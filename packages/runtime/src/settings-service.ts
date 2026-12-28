@@ -3,6 +3,11 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import {
+  readStoredRuntimeLifecycleSettings,
+  writeStoredRuntimeLifecycleSettings,
+  type StoredRuntimeLifecycleSettings,
+} from "./runtime-lifecycle.js";
+import {
   DEFAULT_SETTINGS_CATALOG,
   type ResolvedSetting,
   type SettingCatalogEntry,
@@ -166,9 +171,37 @@ export function defaultSettingsChangeLogPath(): string {
   return join(resolveOpenScoutHome(), "settings-changes.jsonl");
 }
 
-function storedValue(config: OpenScoutUserConfig, setting: ResolvedSetting): unknown {
-  const value = config[setting.field.key];
+function storedValue(
+  userConfig: OpenScoutUserConfig,
+  lifecycleSettings: StoredRuntimeLifecycleSettings,
+  setting: ResolvedSetting,
+): unknown {
+  if (setting.store === "global-settings") {
+    const value = lifecycleSettings[setting.globalField.lifecycleField];
+    return value === undefined ? null : value;
+  }
+  const value = userConfig[setting.field.key];
   return value === undefined ? null : value;
+}
+
+function formatStoredDisplay(
+  userConfig: OpenScoutUserConfig,
+  lifecycleSettings: StoredRuntimeLifecycleSettings,
+  setting: ResolvedSetting,
+): string {
+  if (setting.store === "global-settings") {
+    const value = lifecycleSettings[setting.globalField.lifecycleField];
+    return value === undefined ? setting.globalField.defaultDisplay : setting.globalField.formatValue(value);
+  }
+  return formatUserConfigFieldGet(setting.field, userConfig);
+}
+
+function formatChangeValue(setting: ResolvedSetting, value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (setting.store === "global-settings") {
+    return setting.globalField.formatValue(Number(value));
+  }
+  return formatUserConfigFieldValue(setting.field, value);
 }
 
 function sameValue(left: unknown, right: unknown): boolean {
@@ -195,10 +228,16 @@ function describeKind(entry: SettingCatalogEntry): string {
  * (null, an empty string, or an empty list).
  */
 function normalizeInput(setting: ResolvedSetting, raw: unknown): unknown {
-  const { entry, field } = setting;
+  const { entry } = setting;
   if (raw === null || raw === undefined) return undefined;
   const wrongKind = () => new Error(`expects ${describeKind(entry)}, got ${JSON.stringify(raw)}`);
 
+  if (setting.store === "global-settings") {
+    if (typeof raw !== "number" || !Number.isFinite(raw)) throw wrongKind();
+    return setting.globalField.parseValue(raw);
+  }
+
+  const { field } = setting;
   switch (entry.kind) {
     case "string": {
       if (typeof raw !== "string") throw wrongKind();
@@ -245,12 +284,16 @@ export function createSettingsService(options: CreateSettingsServiceOptions = {}
     return setting;
   }
 
-  function view(setting: ResolvedSetting, config: OpenScoutUserConfig): SettingView {
-    const value = storedValue(config, setting);
+  function view(
+    setting: ResolvedSetting,
+    userConfig: OpenScoutUserConfig,
+    lifecycleSettings: StoredRuntimeLifecycleSettings,
+  ): SettingView {
+    const value = storedValue(userConfig, lifecycleSettings, setting);
     return {
       ...setting.entry,
       value,
-      display: formatUserConfigFieldGet(setting.field, config),
+      display: formatStoredDisplay(userConfig, lifecycleSettings, setting),
       isSet: value !== null,
     };
   }
@@ -274,6 +317,8 @@ export function createSettingsService(options: CreateSettingsServiceOptions = {}
 
     const current = loadUserConfigFresh();
     const next: OpenScoutUserConfig = { ...current };
+    const currentLifecycle = readStoredRuntimeLifecycleSettings();
+    const nextLifecycle: StoredRuntimeLifecycleSettings = { ...currentLifecycle };
     const issues: SettingsIssue[] = [];
     const seen = new Map<string, string>();
     const accepted: Array<{ setting: ResolvedSetting; value: unknown }> = [];
@@ -297,7 +342,13 @@ export function createSettingsService(options: CreateSettingsServiceOptions = {}
       }
       try {
         const value = normalizeInput(setting, patch[id]);
-        if (value === undefined) {
+        if (setting.store === "global-settings") {
+          if (value === undefined) {
+            delete nextLifecycle[setting.globalField.lifecycleField];
+          } else {
+            nextLifecycle[setting.globalField.lifecycleField] = value as number;
+          }
+        } else if (value === undefined) {
           clearUserConfigField(next, setting.field);
         } else {
           applyUserConfigField(next, setting.field, value);
@@ -311,13 +362,17 @@ export function createSettingsService(options: CreateSettingsServiceOptions = {}
 
     const changes: SettingChange[] = [];
     const unchanged: string[] = [];
+    let userConfigChanged = false;
+    let lifecycleSettingsChanged = false;
     for (const { setting } of accepted) {
-      const from = storedValue(current, setting);
-      const to = storedValue(next, setting);
+      const from = storedValue(current, currentLifecycle, setting);
+      const to = storedValue(next, nextLifecycle, setting);
       if (sameValue(from, to)) {
         unchanged.push(setting.entry.id);
         continue;
       }
+      if (setting.store === "global-settings") lifecycleSettingsChanged = true;
+      else userConfigChanged = true;
       const approval: SettingApproval = setting.entry.risk === "confirm"
         ? (writeOptions.actor.authority === "operator" ? "operator" : "required")
         : "not-required";
@@ -327,8 +382,8 @@ export function createSettingsService(options: CreateSettingsServiceOptions = {}
         action: to === null ? "unset" : "set",
         from,
         to,
-        fromDisplay: from === null ? "" : formatUserConfigFieldValue(setting.field, from),
-        toDisplay: to === null ? "" : formatUserConfigFieldValue(setting.field, to),
+        fromDisplay: formatChangeValue(setting, from),
+        toDisplay: formatChangeValue(setting, to),
         approval,
       });
     }
@@ -339,7 +394,8 @@ export function createSettingsService(options: CreateSettingsServiceOptions = {}
     if (needsApproval.length > 0) return result("needs-approval");
 
     if (changes.length > 0) {
-      saveUserConfig(next);
+      if (userConfigChanged) saveUserConfig(next);
+      if (lifecycleSettingsChanged) writeStoredRuntimeLifecycleSettings(nextLifecycle);
       const at = new Date(now()).toISOString();
       const batch = randomUUID();
       appendChangeLog(changes.map((change) => ({
@@ -358,7 +414,9 @@ export function createSettingsService(options: CreateSettingsServiceOptions = {}
     // After-set hooks run for every accepted set, as `scout config set` always
     // did: the name hook also records that the operator answered onboarding.
     for (const { setting, value } of accepted) {
-      await runUserConfigFieldAfterSet(setting.field, writeOptions.context ?? {}, value);
+      if (setting.store === "user-config") {
+        await runUserConfigFieldAfterSet(setting.field, writeOptions.context ?? {}, value);
+      }
     }
     return result(changes.length > 0 ? "applied" : "unchanged");
   }
@@ -367,14 +425,20 @@ export function createSettingsService(options: CreateSettingsServiceOptions = {}
     catalog,
     list() {
       const config = loadUserConfig();
-      return catalog.entries.map((entry) => view(catalog.resolve(entry.id)!, config));
+      const lifecycle = readStoredRuntimeLifecycleSettings();
+      return catalog.entries.map((entry) => view(catalog.resolve(entry.id)!, config, lifecycle));
     },
     get(id) {
-      return view(resolveOrThrow(id), loadUserConfig());
+      return view(resolveOrThrow(id), loadUserConfig(), readStoredRuntimeLifecycleSettings());
     },
     parseInput(id, words) {
       const setting = resolveOrThrow(id);
       try {
+        if (setting.store === "global-settings") {
+          const joined = words.join(" ").trim();
+          if (!joined) return null;
+          return setting.globalField.parseValue(joined);
+        }
         return parseUserConfigFieldValue(setting.field, words) ?? null;
       } catch (error) {
         throw new SettingsError([{

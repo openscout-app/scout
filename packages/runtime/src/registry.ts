@@ -159,9 +159,97 @@ function recordById<T extends { id: string }>(values: Iterable<T>): Record<strin
   return Object.fromEntries([...values].map((value) => [value.id, value]));
 }
 
+/**
+ * Metadata keys representing genuine participant activity (work started,
+ * completed, resumed, or observed). Housekeeping timestamps (`sleptAt`,
+ * `inactiveAt`, `retiredAt`, `lastFailedAt`, `staleAt`, `updatedAt`,
+ * `lastEnsuredAt`) are deliberately excluded so process sleep, sync, and
+ * reconciliation never reset the inactivity clock.
+ */
+export const TRUE_ACTIVITY_METADATA_KEYS = [
+  "lastStartedAt",
+  "lastCompletedAt",
+  "lastResumedAt",
+  "lastActivityAt",
+  "startedAt",
+  "lastSeenAt",
+] as const;
+
+/**
+ * Single shared predicate: is this agent currently on the runtime's active field?
+ * Retired, superseded, dormant (`inactiveAt`), and archived agents stay in
+ * history (and dormant agents remain respawnable on demand), but leave the
+ * active field and roster.
+ */
+export function isAgentOnActiveField(agent: Pick<AgentDefinition, "metadata"> | undefined): boolean {
+  if (!agent) return false;
+  const metadata = agent.metadata;
+  return metadata?.retiredFromFleet !== true
+    && metadata?.staleLocalRegistration !== true
+    && typeof metadata?.inactiveAt !== "number"
+    && typeof metadata?.archivedAt !== "number";
+}
+
+/** Is this agent dormant (off the active field due to inactivity, yet still respawnable)? */
+export function isAgentDormant(agent: Pick<AgentDefinition, "metadata"> | undefined): boolean {
+  if (!agent) return false;
+  const metadata = agent.metadata;
+  return metadata?.retiredFromFleet !== true
+    && metadata?.staleLocalRegistration !== true
+    && typeof metadata?.archivedAt !== "number"
+    && typeof metadata?.inactiveAt === "number";
+}
+
+/** Single shared predicate: is this endpoint currently on the active field? */
+export function isEndpointOnActiveField(
+  endpoint: Pick<AgentEndpoint, "state" | "metadata"> | undefined,
+): boolean {
+  if (!endpoint) return false;
+  const metadata = endpoint.metadata;
+  return endpoint.state !== "stopped"
+    && metadata?.staleLocalRegistration !== true
+    && metadata?.retiredFromFleet !== true
+    && typeof metadata?.inactiveAt !== "number"
+    && typeof metadata?.archivedAt !== "number";
+}
+
+/** Is a human-facing collaboration record aged off the active board (non-destructive)? */
+export function isCollaborationDormant(
+  record: Pick<CollaborationRecord, "metadata"> | undefined,
+): boolean {
+  return typeof record?.metadata?.dormantAt === "number";
+}
+
+function normalizeActivityEpochMs(value: unknown): number {
+  const numeric = typeof value === "number"
+    ? value
+    : typeof value === "string" && value.trim()
+      ? (/^\d+(\.\d+)?$/u.test(value.trim()) ? Number(value.trim()) : Date.parse(value))
+      : Number.NaN;
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return numeric < 1_000_000_000_000 ? Math.round(numeric * 1_000) : numeric;
+}
+
+/** Latest true activity timestamp across a record's metadata (0 if none recorded). */
+export function trueMetadataActivityAt(
+  metadata: Record<string, unknown> | undefined,
+  options: { now?: number; clockSkewMs?: number } = {},
+): number {
+  if (!metadata) return 0;
+  const now = options.now ?? Date.now();
+  const maxAllowed = now + (options.clockSkewMs ?? 5 * 60_000);
+  let latest = 0;
+  for (const key of TRUE_ACTIVITY_METADATA_KEYS) {
+    const ms = normalizeActivityEpochMs(metadata[key]);
+    if (ms > 0 && ms <= maxAllowed) {
+      latest = Math.max(latest, Math.min(ms, now));
+    }
+  }
+  return latest;
+}
+
 function currentAgent(agent: Pick<AgentDefinition, "metadata">): boolean {
-  return agent.metadata?.staleLocalRegistration !== true
-    && agent.metadata?.retiredFromFleet !== true;
+  return isAgentOnActiveField(agent);
 }
 
 /**

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 
 import {
   createSettingsCatalog,
+  GLOBAL_SETTINGS_FIELDS,
   SETTINGS_CATALOG,
   type SettingCatalogEntry,
 } from "./settings-catalog.js";
@@ -64,17 +65,30 @@ afterEach(() => {
 });
 
 describe("settings catalog", () => {
-  test("wraps every profile field once, as a core setting", () => {
-    expect(SETTINGS_CATALOG.map((entry) => entry.id)).toEqual(USER_CONFIG_FIELDS.map((field) => field.id));
+  test("wraps every profile field and host global setting once, as a core setting", () => {
+    expect(SETTINGS_CATALOG.map((entry) => entry.id)).toEqual([
+      ...USER_CONFIG_FIELDS.map((field) => field.id),
+      ...GLOBAL_SETTINGS_FIELDS.map((field) => field.id),
+    ]);
     for (const entry of SETTINGS_CATALOG) {
-      const field = USER_CONFIG_FIELDS.find((candidate) => candidate.id === entry.id)!;
       expect(entry.scope).toBe("core");
-      expect(entry.kind).toBe(field.kind);
-      expect(entry.owner).toEqual({ store: "user-config", path: "~/.openscout/user.json", key: String(field.key) });
-      // Allowed values come from the field registry, not a copy.
-      expect(entry.enumValues).toBe(field.enumValues);
       expect(entry.description.length).toBeGreaterThan(20);
       expect(["apply", "confirm", "never"]).toContain(entry.risk);
+      if (entry.owner.store === "global-settings") {
+        const globalField = GLOBAL_SETTINGS_FIELDS.find((candidate) => candidate.id === entry.id)!;
+        expect(entry.kind).toBe(globalField.kind);
+        expect(entry.owner).toEqual({
+          store: "global-settings",
+          path: "~/.openscout/settings.json",
+          key: globalField.key,
+        });
+      } else {
+        const field = USER_CONFIG_FIELDS.find((candidate) => candidate.id === entry.id)!;
+        expect(entry.kind).toBe(field.kind);
+        expect(entry.owner).toEqual({ store: "user-config", path: "~/.openscout/user.json", key: String(field.key) });
+        // Allowed values come from the field registry, not a copy.
+        expect(entry.enumValues).toBe(field.enumValues);
+      }
     }
   });
 
