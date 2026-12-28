@@ -1,5 +1,22 @@
-import { isAbsolute, relative } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isWatchRemoteRef, type WatchAttachment, type WatchBinding } from "@openscout/protocol";
+
+function canonicalizePath(inputPath: string): string {
+  let current = resolve(inputPath);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(inputPath);
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
 
 /** Watcher settings given as flags. Each one replaces the same setting of the named setup. */
 export interface WatchFlags {
@@ -14,7 +31,8 @@ export interface WatchFlags {
 /** The runtime checks the values, so every client gets the same answer. */
 export function watchRequestFromFlags(flags: WatchFlags, projectRoot: string | undefined): WatchAttachment {
   // A setup names files relative to the project. An absolute path is what a shell completes to.
-  const inProject = (value: string) => projectRoot && isAbsolute(value) ? relative(projectRoot, value) || "." : value;
+  const canonicalRoot = projectRoot ? canonicalizePath(projectRoot) : undefined;
+  const inProject = (value: string) => canonicalRoot && isAbsolute(value) ? relative(canonicalRoot, canonicalizePath(value)) || "." : value;
   return {
     ...(flags.setup ? { setup: flags.setup } : {}),
     ...(flags.every ? { every: flags.every } : {}),

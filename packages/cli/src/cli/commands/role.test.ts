@@ -1,5 +1,10 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 
+import { parseWatchAttachment } from "@openscout/protocol";
+import { watchRequestFromFlags } from "../../lib/watch-flags.ts";
 import { createScoutCommandContext } from "../context.ts";
 import { parseRoleCommandOptions, runRoleCommand } from "./role.ts";
 
@@ -80,5 +85,25 @@ describe("scout role for watchers", () => {
       command: "assign", roleId: "orchestrator", agentId: "a", scope: "mission", missionId: "work-1", projectRoot: undefined,
       assignedById: "operator", allowMultiple: false, json: false,
     });
+  });
+
+  test("resolves absolute watcher flags inside the project across symlinked path aliases", () => {
+    const base = mkdtempSync(join(tmpdir(), "scout-watch-flags-"));
+    const realProject = join(realpathSync(base), "repo");
+    const aliasProject = join(base, "alias-repo");
+    try {
+      mkdirSync(join(realProject, "src"), { recursive: true });
+      writeFileSync(join(realProject, "src", "inbox.ts"), "export const items = 1;\n");
+      symlinkSync(realProject, aliasProject);
+
+      const fromAlias = watchRequestFromFlags(
+        { setup: "watcher", anchors: [join(aliasProject, "STORY.md")], paths: [join(aliasProject, "src", "inbox.ts")] },
+        realProject,
+      );
+      expect(fromAlias).toEqual({ setup: "watcher", anchors: ["STORY.md"], paths: ["src/inbox.ts"] });
+      expect(parseWatchAttachment(fromAlias).ok).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

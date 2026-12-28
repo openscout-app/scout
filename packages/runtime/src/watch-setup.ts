@@ -73,6 +73,10 @@ export async function bindWatch(input: {
     throw new WatchSetupError(`watch: ${input.projectRoot} is not a folder on this machine`);
   }
   const state = input.state ?? loadCrewState({ projectRoot });
+  const setupIssue = state.issues.find((entry) => entry.code === "invalid_setup" && entry.setup === parsed.attachment.setup);
+  if (setupIssue) {
+    throw new WatchSetupError(`watch: ${setupIssue.message}`);
+  }
   const resolved = resolveWatchSetup(parsed.attachment, state.setups);
   if (!resolved.ok) {
     const issue = state.issues.find((entry) => entry.setup === parsed.attachment.setup);
