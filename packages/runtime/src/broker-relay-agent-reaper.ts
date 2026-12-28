@@ -1,5 +1,6 @@
-import { activeFlightForAgent, endpointActivity, lastAgentFlightActivity, matchesReaperAgentId } from "./broker-cardless-session-reaper.js";
+import { activeFlightForAgent, agentAwaitsAnswer, endpointActivity, lastAgentFlightActivity, matchesReaperAgentId } from "./broker-cardless-session-reaper.js";
 import { planIdleWorkerSleeps, type IdleWorker } from "./broker-stdio-session-reaper.js";
+import type { WorkerTurn } from "./harness-adapter/worker-turn.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 
 /**
@@ -80,9 +81,11 @@ export function idleRelayAgentSessionCandidates(input: {
 
     if (Object.values(input.snapshot.flights).some((flight) => activeFlightForAgent(flight, agentId))) continue;
 
-    // tmux's own activity clock is ground truth for the pane: a relay doing
-    // broker-invisible work still produces terminal output. Broker-side
-    // activity extends it so a freshly dispatched-to relay is never clipped.
+    // An answer to its own question is still due.
+    if (agentAwaitsAnswer(input.snapshot, agentId)) continue;
+
+    // A lower bound only. A harness that reports its own turn decides whether
+    // it is idle, and since when (`readTurn` in the sweep).
     const lastActivity = Math.max(
       session.activityAtMs ?? 0,
       session.createdAtMs ?? 0,
@@ -103,6 +106,13 @@ export type RelayAgentSessionReaperOptions = {
   listTmuxSessions: () => Promise<RelayAgentTmuxSession[]>;
   listSessionOwners: () => Promise<RelayAgentSessionOwnership>;
   killSession: (sessionName: string) => Promise<void>;
+  /**
+   * What the harness in the session says about its own turn, or null when that
+   * harness makes no such report and the tmux clock has to do.
+   */
+  readTurn?: (sessionName: string) => Promise<WorkerTurn | null>;
+  /** Close running flights whose session ended its turn at `idleSince` and never replied. */
+  closeSilentTurns?: (input: { agentId: string; idleSince: number }) => Promise<void>;
   listStdioWorkers?: () => Promise<IdleWorker[]>;
   maxIdleWorkers?: number;
   ttlForSession?: (sessionName: string) => number;
@@ -141,12 +151,15 @@ export class RelayAgentSessionReaper {
     const defaultTtl = this.options.idleTtlMs ?? DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS;
     const workers = await this.options.listStdioWorkers?.() ?? [];
     const reapedNames = new Set<string>();
+    const turns = await this.readTurns(sessions ?? [], owners ?? new Map());
     for (const initial of idleRelayAgentSessionCandidates({
       sessions: sessions ?? [], owners: owners ?? new Map(), snapshot: this.options.snapshot(), now, idleTtlMs: 0,
     })) {
+      const turn = turns.get(initial.session.name) ?? null;
+      if (turn && turn.state !== "idle") continue;
       workers.push({
         key: `tmux:${initial.session.name}`,
-        idleMs: initial.idleMs,
+        idleMs: turn ? Math.min(initial.idleMs, Math.max(0, now - turn.since)) : initial.idleMs,
         ttlMs: this.options.ttlForSession?.(initial.session.name) ?? defaultTtl,
         sleep: async () => {
           // Re-probe attached clients and never use stale ownership/activity
@@ -157,6 +170,10 @@ export class RelayAgentSessionReaper {
             sessions: [live], owners: owners ?? new Map(), snapshot: this.options.snapshot(), now, idleTtlMs: 0,
           })[0];
           if (!current || current.idleMs < initial.idleMs) return false;
+          if (turn) {
+            const latest = await this.options.readTurn?.(live.name);
+            if (latest?.state !== "idle" || latest.since !== turn.since) return false;
+          }
           await this.options.killSession(live.name);
           reapedNames.add(live.name);
           return true;
@@ -190,6 +207,26 @@ export class RelayAgentSessionReaper {
     }
 
     return reaped;
+  }
+
+  /** Reads each worker Scout could stop, and settles tasks whose turn ended in silence. */
+  private async readTurns(
+    sessions: RelayAgentTmuxSession[],
+    owners: RelayAgentSessionOwnership,
+  ): Promise<Map<string, WorkerTurn | null>> {
+    const turns = new Map<string, WorkerTurn | null>();
+    if (!this.options.readTurn) return turns;
+    for (const session of sessions) {
+      const agentId = owners.get(session.name);
+      if (!agentId || session.launchedByScout !== true || session.attached > 0) continue;
+      const turn = await this.options.readTurn(session.name).catch((): WorkerTurn => ({ state: "unknown" }));
+      turns.set(session.name, turn);
+      if (turn?.state !== "idle" || agentAwaitsAnswer(this.options.snapshot(), agentId)) continue;
+      await this.options.closeSilentTurns?.({ agentId, idleSince: turn.since }).catch((error) => {
+        this.options.warn?.(`[openscout-runtime] failed to close silent turns of ${session.name}: ${error instanceof Error ? error.message : error}`);
+      });
+    }
+    return turns;
   }
 
   private now(): number {

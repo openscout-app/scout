@@ -1069,6 +1069,39 @@ describe("flight supervisor", () => {
     expect(h.snapshot.flights[running.id].metadata).toMatchObject({ outcome: "dead", deathCause: "no_progress" });
   });
 
+  test("a turn the harness reports ended, with no reply for the idle window, ends its flight", async () => {
+    const minute = 60_000;
+    const endpoint = testEndpoint({ state: "active", metadata: { lastInvocationId: "invocation-1", lastStartedAt: 1_000 } });
+    const open = (state: FlightRecord["state"]) =>
+      testFlight({ state, startedAt: 1_000, metadata: { dispatchAck: { ...ack, acknowledgedAt: 1_000 } } });
+    const at = (flight: FlightRecord, now: number, extra: Partial<Parameters<typeof createHarness>[0]> = {}) => createHarness({
+      snapshot: testSnapshot({ endpoints: { [endpoint.id]: endpoint }, flights: { [flight.id]: flight } }),
+      localNodeId: "node-1", now, ...extra,
+    });
+    const idleSince = 5 * minute;
+
+    const silent = at(open("running"), idleSince + 30 * minute);
+    await silent.service.closeSilentTurns({ agentId: "agent-1", idleSince });
+    expect(silent.snapshot.flights["flight-1"]).toMatchObject({ state: "failed",
+      error: expect.stringContaining("ended its turn without replying"), metadata: { outcome: "dead", deathCause: "no_progress" } });
+
+    for (const [h, input] of [
+      // Not idle long enough.
+      [at(open("running"), idleSince + 29 * minute), { agentId: "agent-1", idleSince }],
+      // Dispatched after the turn that ended.
+      [at(open("running"), 40 * minute), { agentId: "agent-1", idleSince: 500 }],
+      // Waiting on a permission, a question or a review.
+      [at(open("waiting"), idleSince + 90 * minute), { agentId: "agent-1", idleSince }],
+      // The runtime still holds the run.
+      [at(open("running"), idleSince + 90 * minute, { activeInvocationIds: ["invocation-1"] }), { agentId: "agent-1", idleSince }],
+      // Another agent's flight.
+      [at(open("running"), idleSince + 90 * minute), { agentId: "agent-2", idleSince }],
+    ] as const) {
+      await h.service.closeSilentTurns(input);
+      expect(h.committedFlights).toEqual([]);
+    }
+  });
+
   test("a waiting flight has no deadlines", async () => {
     const endpoint = testEndpoint({ state: "active", metadata: {} });
     const waiting = testFlight({ state: "waiting", startedAt: 1_000, metadata: { dispatchAck: { ...ack, acknowledgedAt: 1_000 } } });

@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
-import { flightCompletion, flightSessionTrace, normalizeScoutSessionHost, parseScoutComposerRouteTarget, parseScoutSessionHostAddress, REPLY_POINTS_CAPABILITY, replyPointsRecord, SCOUT_TASKS_CAPABILITY, scoutNodeMatchesSessionHost, validateTaskReply,
+import { completionReply, flightCompletion, flightSessionTrace, isDeadFlight, normalizeScoutSessionHost, parseScoutComposerRouteTarget, parseScoutSessionHostAddress, REPLY_POINTS_CAPABILITY, replyPointsRecord, SCOUT_TASKS_CAPABILITY, scoutNodeMatchesSessionHost, validateTaskReply,
   type AgentEndpoint, type AgentHarness, type FlightRecord, type InvocationRequest, type MessageRecord, type ScoutDeliverRequest,
   type ScoutDeliverResponse, type ScoutExecutionResolution, type ScoutTaskReply, parseReplyWaitingOn, flightWaitingOn } from "@openscout/protocol";
 import { ProvenRequestFailure } from "./broker-request-receipts.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { callerContextForDelivery } from "./broker-delivery-routing.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
-import { resolveBrokerMessageRefAsync, messageVisibilityForConversation } from "./broker-conversation-helpers.js";
+import { blockedFlight, resumedFlight } from "./broker-blocked-reply.js";
+import { completedFlightFromBrokerReply, resolveBrokerMessageRefAsync, messageVisibilityForConversation } from "./broker-conversation-helpers.js";
 import { buildGroundedContinuePrompt } from "./turn-recovery.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 
@@ -665,7 +666,16 @@ export class BrokerTaskService {
       if (bound && (task.flight.id !== bound.flightId || task.invocation.id !== bound.invocationId
         || task.invocation.targetAgentId !== bound.agentId || this.home(task) !== bound.nodeId
         || this.options.currentFlight(bound.invocationId)?.id !== bound.flightId || taskTerminal(task.flight) || !bound.permits())) throw new Error("turn_not_live");
-      if (this.home(task) !== this.options.nodeId) return this.forward(task, "reply", input);
+      if (this.home(task) !== this.options.nodeId) {
+        const response = await this.forward(task, "reply", input);
+        await this.recordForwardedReply(task.invocation, response).catch((error) => {
+          // The task home holds the reply. A retry of the same request, or the
+          // supervisor, settles the local flight.
+          console.warn(`[openscout-runtime] reply for task ${task.invocation.id} reached its home, but the local flight was not updated:`,
+            error instanceof Error ? error.message : String(error));
+        });
+        return response;
+      }
       const { invocation, flight } = task;
       if (input.senderId !== invocation.targetAgentId) throw new Error("only the task's current recipient may reply");
       if (!invocation.conversationId || !invocation.messageId) throw new Error("task has no replyable conversation");
@@ -692,6 +702,23 @@ export class BrokerTaskService {
       visibility: messageVisibilityForConversation(conversation), policy: "durable", createdAt: this.now(),
       metadata: { ...clientReplyMetadata(input.metadata), ...replyPointsMetadata(taskMessageId(input.senderId, input.requestId), input.points),
         source: "scout-conversation-reply", clientMessageId: taskMessageId(input.senderId, input.requestId) } }, input.image);
+  }
+  /**
+   * The task home records the reply on its own flight. This node ran the work
+   * and supervises its own flight for it, so the same outcome goes there too.
+   * Without it that flight stays running, and keeps its worker alive, forever.
+   */
+  private async recordForwardedReply(invocation: InvocationRequest, response: unknown): Promise<void> {
+    const recorded = (response as { message?: MessageRecord } | null | undefined)?.message;
+    // The home decides what the reply means: it may hold a final reply as blocked.
+    const reply = recorded && completionReply(recorded);
+    const flight = this.options.currentFlight(invocation.id);
+    if (!reply || reply.invocationId !== invocation.id || !flight || (taskTerminal(flight) && !isDeadFlight(flight))) return;
+    // The home's clock stamped the message; this node's records use its own.
+    const message = { ...recorded, createdAt: this.now() };
+    const next = reply.kind === "final" ? completedFlightFromBrokerReply(invocation, flight, message)
+      : isDeadFlight(flight) ? undefined : blockedFlight(flight, message) ?? resumedFlight(flight, message);
+    if (next) await this.options.recordFlight(next);
   }
   private postMessage(message: MessageRecord, image?: ScoutTaskReply["image"]): Promise<unknown> {
     if (!image) return this.options.postMessage(message);
