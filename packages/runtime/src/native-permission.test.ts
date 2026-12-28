@@ -45,6 +45,7 @@ function harness(options: {
   });
   let registry: ClaudeSessionRecord | null = (options.records ?? [session()])[0] ?? null;
   const notified: string[] = [];
+  const views: unknown[] = [];
   const watched: string[] = [];
   let unwatched = 0;
   const native = new NativePermissionRequests({
@@ -57,11 +58,11 @@ function harness(options: {
     ...(options.onSupervisorDecision ? { onSupervisorDecision: options.onSupervisorDecision } : {}),
     ...(options.reviewAutoContinue ? { reviewAutoContinue: options.reviewAutoContinue } : {}),
     ...(options.notifyQuestion ? { notifyQuestion: options.notifyQuestion } : {}),
-    notify: ({ requestId }) => { notified.push(requestId); },
+    notify: ({ requestId, view }) => { notified.push(requestId); views.push(view); },
     leaseMs: options.leaseMs ?? 60_000, deliveryTimeoutMs: options.deliveryTimeoutMs ?? 1_000,
   });
   return {
-    service, native, records, notified, watched, unwatched: () => unwatched,
+    service, native, records, notified, views, watched, unwatched: () => unwatched,
     /** Claude Code rewrites the session's registry file. */
     registry: async (next: ClaudeSessionRecord | null) => { registry = next; await native.registryChanged("4242.json"); },
   };
@@ -682,7 +683,7 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
   });
 
   test("reviewAutoContinue can hold an auto-allow for operator review without autoApplyAt", async () => {
-    const classifier = { verdict: "hold" as const, confidence: 0.94, reason: "opinionated judgment call", model: "jev-latest", latencyMs: 110 };
+    const classifier = { provider: "jev" as const, bucket: "hold" as const, verdict: "hold" as const, confidence: 0.94, reason: "opinionated judgment call", model: "jev-latest", latencyMs: 110 };
     const h = harness({
       supervisor: () => ({ act: "continue", reason: "turbo auto", risk: "unknown", grant: "mode:auto", rule: "mode:auto", list: "mode" }),
       reviewAutoContinue: async () => ({ mode: "hold", classifier }),
@@ -695,6 +696,13 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
       expect(h.notified).toEqual([result.requestId]);
       expect(req.autoApplyAt).toBeUndefined();
       expect(req.classifier).toEqual(classifier);
+      expect(h.records.get(result.requestId)?.metadata?.permissionVerdict).toMatchObject({
+        act: "notify", reason: "The classifier paused automatic approval for your review.", rule: "mode:auto",
+      });
+      expect(h.views).toEqual([{
+        view: "turn.approve.command", command: ask.toolInput.command,
+        why: "The classifier paused automatic approval for your review. Remove the build output",
+      }]);
       expect(h.records.get(result.requestId)?.state).toBe("open");
     } finally {
       await h.native.close();
