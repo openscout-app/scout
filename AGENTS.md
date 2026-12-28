@@ -13,6 +13,9 @@ boundary.
 | --- | --- |
 | `packages/protocol` | `@openscout/protocol`: contracts, identities, routing metadata, record types |
 | `packages/runtime` | `@openscout/runtime`: the runtime, persistence, service custody, mesh, delivery |
+| `packages/core` | V2 invocation pipeline, registry, guards and event store |
+| `packages/mesh` | V2 peer resolution, signing and forwarding, not the MCP extension |
+| `packages/adapters` | V2 harness invocation and runtime bridge, not transcript extraction. Local structured invocation requires `OPENSCOUT_V2_LOCAL_INVOCATION=1`. |
 | `packages/client` | HTTP, Unix socket and cursor-stream client for Spine |
 | `packages/board-app` | Host-served Vercel Board MCP App |
 | `packages/vercel-board-worker` | Supervised Node worker for Board operations |
@@ -33,6 +36,8 @@ into a package here first.
 
 ## Rules
 
+- Prose and UI say `runtime`; code, script, and spec filename identifiers remain stable.
+  Keep `runtime:broker`, `broker-daemon.ts` and `broker.agent.md` literal.
 - The runtime is the only writer of Scout records. Clients and adapters send
   commands through its API.
 - Harness transcripts are observed source material. Do not import them as
@@ -64,6 +69,9 @@ person whose machine it is.
 [docs/dev-instances.md](docs/dev-instances.md) has the details.
 
 ## Checks
+
+- For core, mesh or adapters, run `bun run check:v2` separately. It checks
+  the v2 boundaries and all three packages.
 
 - Run the check for each package you change:
   `bun run --cwd packages/<name> check`. Protocol, runtime, pairing, cli, client,

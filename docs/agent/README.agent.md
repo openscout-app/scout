@@ -4,6 +4,9 @@ Verified: 2026-12-26
 
 Purpose: dense context for coding agents working in this repo.
 
+Never resume or send an ask directly to a frozen ID from `base-session.json`.
+Use the agent launcher to fork the base, then resume only the fork for follow-ups.
+
 ## Repository routing
 
 This is the public Scout workspace. Public changes and pull requests belong in

@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "check": "tsc --noEmit",
+    "check": "bun ../../scripts/typecheck.mjs",
     "test": "bun test test/*.test.ts"
   },
   "dependencies": {
