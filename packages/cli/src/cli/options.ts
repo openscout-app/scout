@@ -1025,14 +1025,19 @@ export function parseAskCommandOptions(
     }
   }
   if (onHost) {
-    if (!rawProjectPath?.trim() && !runtimeProfile) {
+    const isCloud = onHost.trim().toLowerCase() === "cloud";
+    if (!rawProjectPath?.trim() && !runtimeProfile && !isCloud) {
       throw new ScoutCliError(`--on ${onHost} needs --project <path on ${onHost}>: the folder the new session starts in, as it exists on ${onHost}`);
     }
     if (targetLabel || existingTargetHandle) {
-      throw new ScoutCliError(`--on ${onHost} starts a fresh session from --project; drop --to/--ref`);
+      throw new ScoutCliError(
+        isCloud
+          ? `--on ${onHost} starts a fresh cloud session; drop --to/--ref`
+          : `--on ${onHost} starts a fresh session from --project; drop --to/--ref`,
+      );
     }
     // The path belongs to the other machine; resolving it here would bake in this machine's home and cwd.
-    projectPath = rawProjectPath?.trim() || parsed.currentDirectory;
+    projectPath = rawProjectPath?.trim() || (isCloud ? "cloud" : parsed.currentDirectory);
     session ??= "new";
   }
   if (!task.operator && !task.ref && !task.continue && !channel && !runtimeProfile && shouldInferCurrentProjectAskTarget({ targetLabel, projectPath, harness, model, reasoningEffort, role, session })) {

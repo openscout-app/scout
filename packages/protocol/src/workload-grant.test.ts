@@ -118,6 +118,41 @@ describe("workload-grant protocol contract", () => {
     expect(verified.claims).toEqual(baseClaims);
   });
 
+  test("verifies an RFC 7519 aud array containing the expected audience and rejects empty/invalid/non-matching arrays", async () => {
+    const header: WorkloadGrantHeader = { typ: WORKLOAD_GRANT_JWT_TYPE, alg: "ES256", kid: "key-2026-12" };
+    const arrayClaims: WorkloadGrantClaims = {
+      ...baseClaims,
+      aud: [CANONICAL_MCP_AUDIENCE, "https://other.example.com"],
+    };
+    const { token, jwks } = await signEs256Grant(header, arrayClaims);
+    const verified = await verifyWorkloadGrantWithJwks(token, jwks, {
+      expectedIssuer: baseClaims.iss,
+      expectedAudience: CANONICAL_MCP_AUDIENCE,
+      nowSeconds: now + 30,
+    });
+    expect(verified.claims.aud).toEqual([CANONICAL_MCP_AUDIENCE, "https://other.example.com"]);
+
+    await expect(verifyWorkloadGrantWithJwks(token, jwks, {
+      expectedIssuer: baseClaims.iss,
+      expectedAudience: "https://wrong.example.com",
+      nowSeconds: now + 30,
+    })).rejects.toThrow(/audience/iu);
+
+    const emptyAud = await signEs256Raw(header, { ...baseClaims, aud: [] });
+    await expect(verifyWorkloadGrantWithJwks(emptyAud.token, emptyAud.jwks, {
+      expectedIssuer: baseClaims.iss,
+      expectedAudience: CANONICAL_MCP_AUDIENCE,
+      nowSeconds: now + 30,
+    })).rejects.toThrow(/invalid aud/iu);
+
+    const badEntry = await signEs256Raw(header, { ...baseClaims, aud: [CANONICAL_MCP_AUDIENCE, "http://insecure.example.com"] });
+    await expect(verifyWorkloadGrantWithJwks(badEntry.token, badEntry.jwks, {
+      expectedIssuer: baseClaims.iss,
+      expectedAudience: CANONICAL_MCP_AUDIENCE,
+      nowSeconds: now + 30,
+    })).rejects.toThrow(/invalid aud/iu);
+  });
+
   test("verifies a valid EdDSA oauth-wag+jwt offline via JWKS", async () => {
     const header: WorkloadGrantHeader = { typ: WORKLOAD_GRANT_JWT_TYPE, alg: "EdDSA", kid: "ed-2026-12" };
     const { token, jwks } = await signEdDsaGrant(header, baseClaims);

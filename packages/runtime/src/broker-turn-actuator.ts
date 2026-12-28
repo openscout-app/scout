@@ -51,6 +51,8 @@ import {
   interruptManagedAgentsSession,
   steerManagedAgentsSession,
 } from "./hub/managed-agents.js";
+import { steerCodexCloudSession } from "./hub/codex-cloud.js";
+export { makeCodexCloudSessionEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { interruptPiRpcAgent, steerPiRpcAgent } from "./pi-rpc.js";
 import { execSystemFile } from "./system-probes/exec.js";
 
@@ -65,6 +67,7 @@ export type TurnActuationMethod =
   | "protocol:pi_rpc_steer"
   | "protocol:managed_agents_interrupt"
   | "protocol:managed_agents_steer"
+  | "protocol:codex_cloud_steer"
   | "tmux:ctrl_c"
   | "tmux:send_keys"
   | "process:sigint"
@@ -281,6 +284,7 @@ export function makeObservedSessionEndpoint(input: {
 export function makeManagedAgentsSessionEndpoint(input: {
   sessionId: string;
   nodeId: string;
+  origin?: "scout" | "external";
 }): AgentEndpoint {
   return {
     id: `managed-agents:${input.sessionId}`,
@@ -291,8 +295,11 @@ export function makeManagedAgentsSessionEndpoint(input: {
     state: "active",
     sessionId: input.sessionId,
     metadata: {
-      observedExternal: true,
+      observedExternal: input.origin !== "scout",
+      cloud: true,
       managedAgents: true,
+      cloudProvider: "managed-agents",
+      origin: input.origin ?? "external",
       externalSessionId: input.sessionId,
       nativeSessionId: input.sessionId,
     },
@@ -773,6 +780,15 @@ export async function interruptEndpointTurn(
       reason: res.code,
       detail: res.detail,
     };
+  } else if ((transport as string) === "codex_cloud" || (endpoint.harness as string) === "codex-cloud") {
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "codex_cloud",
+      reason: "unsupported_transport",
+      detail: "Codex Cloud does not expose a mid-turn interrupt API yet; cancel the Scout flight to abort the local CLI wait.",
+    };
   } else if (transport === "pi_rpc") {
     for (const sessionId of piSessionIdsForEndpoint(endpoint, record)) {
       try {
@@ -1036,6 +1052,41 @@ export async function steerEndpointTurn(
       transport: "managed_agents",
       reason: res.code,
       detail: res.detail,
+    };
+  }
+
+  if ((transport as string) === "codex_cloud" || (endpoint.harness as string) === "codex-cloud") {
+    const sessionId = endpoint.sessionId?.trim()
+      || endpointMetadataString(endpoint, "externalSessionId")
+      || endpointMetadataString(endpoint, "nativeSessionId");
+    if (!sessionId) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "codex_cloud",
+        reason: "invalid_session",
+        detail: "Codex Cloud endpoint is missing a sessionId.",
+      };
+    }
+    const res = await steerCodexCloudSession(sessionId, text);
+    if (res.ok) {
+      return {
+        ok: true,
+        acted: true,
+        method: "protocol:codex_cloud_steer",
+        ...surfaceReceipt("protocol"),
+        transport: "codex_cloud",
+        detail: "Sent follow-up turn to Codex Cloud session.",
+      };
+    }
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "codex_cloud",
+      reason: res.code,
+      detail: res.error,
     };
   }
 

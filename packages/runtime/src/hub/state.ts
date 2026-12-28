@@ -57,6 +57,8 @@ export type CodexCloudSessionMeta = {
   environmentId: string | null;
   environmentLabel: string | null;
   branch: string | null;
+  model?: string | null;
+  origin?: "scout" | "external";
   summary: string | null;
   filesChanged: number | null;
   linesAdded: number | null;
@@ -71,6 +73,7 @@ export type ManagedAgentsSessionMeta = {
   title: string | null;
   status: string;
   agent: { id: string; name: string; version: number } | null;
+  origin?: "scout" | "external";
   createdAt: string;
   updatedAt: string;
   archivedAt: string | null;

@@ -45,6 +45,8 @@ import {
   isA2AHttpEndpoint,
   type A2AHttpInvocationResult,
 } from "./a2a-http-endpoint.js";
+import { invokeCloudAgentEndpoint } from "./cloud-agent-invocation.js";
+import { isCloudAgentEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { latestEndpointForAgent } from "./broker-endpoint-selection.js";
 import {
   localEndpointProviderSessionId,
@@ -1057,6 +1059,7 @@ export class BrokerLocalInvocationService {
     if (
       endpoint.transport !== "pairing_bridge"
       && !isA2AHttpEndpoint(endpoint)
+      && !isCloudAgentEndpoint(endpoint)
       && !isBrokerRunnableLocalAgentTransport(endpoint.transport)
     ) {
       const failedFlight = await this.options.transitionInvocation(invocation.id, {
@@ -1496,6 +1499,9 @@ export class BrokerLocalInvocationService {
     }
     if (isA2AHttpEndpoint(endpoint)) {
       return (this.options.invokeA2AHttpEndpoint ?? invokeA2AHttpEndpoint)(endpoint, invocation);
+    }
+    if (isCloudAgentEndpoint(endpoint)) {
+      return invokeCloudAgentEndpoint(endpoint, invocation, hooks);
     }
     return this.options.invokeLocalAgentEndpoint(endpoint, invocation, hooks);
   }
