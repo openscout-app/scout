@@ -1,4 +1,4 @@
-import { agentDirectory, registryValues, conversationDirectory } from "./registry.js";
+import { agentDirectory, isAgentOnActiveField, registryValues, conversationDirectory } from "./registry.js";
 import { BrokerAssistantClaims, protectAssistantService } from "./broker-assistant-claims.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { messageRecordCount, withMessageCapture, materializeMessageRecords } from "./broker-message-records.js";
@@ -341,8 +341,7 @@ function currentLocalAgentRecords(
 ): Record<string, AgentDefinition> {
   const ids = Object.values(agentDirectory(agents)).filter(agent => (
     (agent.homeNodeId === localNodeId || agent.authorityNodeId === localNodeId)
-    && !metadataBoolean(agent.metadata, "staleLocalRegistration")
-    && !metadataBoolean(agent.metadata, "retiredFromFleet")
+    && isAgentOnActiveField(agent)
   )).map(agent => agent.id);
   return Object.fromEntries(Array.from(registryValues(agents, ids), a => [a.id, a]));
 }
@@ -424,7 +423,7 @@ function scanBrokerAgentCounts(
 
     const retired = metadataBoolean(agent.metadata, "retiredFromFleet");
     const stale = metadataBoolean(agent.metadata, "staleLocalRegistration");
-    const current = !retired && !stale;
+    const current = isAgentOnActiveField(agent);
     const local = agent.homeNodeId === localNodeId || agent.authorityNodeId === localNodeId;
     const lifecycleKind = agentCardLifecycleKind(agent);
     const oneTimeCard = lifecycleKind === "one_time";

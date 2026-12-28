@@ -67,13 +67,15 @@ const RADAR_DEFAULT_LIMIT = 25;
 const RADAR_MAX_LIMIT = 100;
 const RADAR_MAX_CANDIDATE_SCANS = 200;
 const RADAR_SCAN_CONCURRENCY = 8;
-/** Default active roll-call window for radar: active, live process, or touched within 2h. */
-export const RADAR_DEFAULT_MAX_AGE_SECONDS = 2 * 3_600;
+/** Default active roll-call window for radar: aligned to runtime `lifecycle.inactivityHours` (24h). */
+export const RADAR_DEFAULT_MAX_AGE_SECONDS = 24 * 3_600;
 export const RADAR_MAX_AGE_SECONDS_CAP = 365 * 86_400;
 
 export type SessionBriefReadDeps = ObservedSessionReadDeps & {
   readClaudeDelivery?: ReturnType<typeof claudeRadarReader>;
   now?: () => number;
+  /** Optional override for the default roll-call window in seconds (defaults to host `lifecycle.inactivityHours`). */
+  defaultMaxAgeSeconds?: () => number;
   onActivity?: (harness: string, sessionId: string, state: string) => void;
   readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
   /** Optional persistent local swarm attribution store (cached incremental brief + FTS5). */
@@ -1867,9 +1869,12 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
       if (includeAll && explicitMaxAgeSeconds !== null) {
         throw new ObservedSessionReadError(400, "invalid_session_query");
       }
+      const resolvedDefaultMaxAgeSeconds = deps.defaultMaxAgeSeconds
+        ? deps.defaultMaxAgeSeconds()
+        : RADAR_DEFAULT_MAX_AGE_SECONDS;
       effectiveMaxAgeSeconds = includeAll
         ? null
-        : (explicitMaxAgeSeconds ?? RADAR_DEFAULT_MAX_AGE_SECONDS);
+        : (explicitMaxAgeSeconds ?? resolvedDefaultMaxAgeSeconds);
     } catch (error) {
       if (error instanceof ObservedSessionReadError) {
         return { status: error.status, body: { error: error.code } };

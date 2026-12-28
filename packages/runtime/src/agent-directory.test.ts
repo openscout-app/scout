@@ -85,4 +85,20 @@ describe("summarizeAgentDirectory", () => {
     expect(agents.map((row) => row.agentId)).toEqual(["kept"]);
     expect(hiddenAgentIds.sort()).toEqual(["operator", "retired", "scout.main.node", "superseded"]);
   });
+
+  test("excludes dormant inactiveAt agents from the active agent directory", () => {
+    const { agents, hiddenAgentIds } = summarizeAgentDirectory({
+      nodes: {},
+      agents: {
+        active: { id: "active", kind: "agent", definitionId: "active", displayName: "Active", handle: "active", labels: [], metadata: {}, agentClass: "general", capabilities: [], wakePolicy: "on_demand", homeNodeId: "n1", authorityNodeId: "n1", advertiseScope: "local" },
+        dormant: { id: "dormant", kind: "agent", definitionId: "dormant", displayName: "Dormant", handle: "dormant", labels: [], metadata: { inactiveAt: 1_000 }, agentClass: "general", capabilities: [], wakePolicy: "on_demand", homeNodeId: "n1", authorityNodeId: "n1", advertiseScope: "local" },
+      },
+      endpoints: {},
+      messages: {},
+      invocations: {},
+      collaborationRecords: {},
+    }, "n1");
+    expect(agents.map((row) => row.agentId)).toEqual(["active"]);
+    expect(hiddenAgentIds).toEqual(["dormant"]);
+  });
 });

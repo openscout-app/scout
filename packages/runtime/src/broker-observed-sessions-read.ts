@@ -50,6 +50,13 @@ export function buildObservedSessionInventory(deps: ObservedSessionReadDeps, lim
     for (const id in endpoints) {
       if (!Object.hasOwn(endpoints, id)) continue;
       const endpoint = endpoints[id];
+      if (
+        endpoint.state === "stopped"
+        || endpoint.metadata?.staleLocalRegistration === true
+        || endpoint.metadata?.retiredFromFleet === true
+        || typeof endpoint.metadata?.inactiveAt === "number"
+        || typeof endpoint.metadata?.archivedAt === "number"
+      ) continue;
       if (endpoint.nodeId !== deps.nodeId || !valid(endpoint.agentId)) continue;
       // A session Scout resumed keeps the harness's own id in metadata, so
       // match every id the endpoint answers to, not only its sessionId.

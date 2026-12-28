@@ -237,6 +237,8 @@ export type BrokerHttpRouterDeps = {
   telemetry?: TelemetryHttpDeps;
   readObservedSessionCache?: ObservedSessionReadDeps["readCache"];
   readObservedSessionWorkspaceFootprint?: SessionBriefReadDeps["readWorkspaceFootprint"];
+  /** Default active roll-call window for observed-session radar (in seconds). */
+  defaultRadarMaxAgeSeconds?: () => number;
   /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
   searchSessionKnowledge?: (input: SessionKnowledgeSearchInput) => SessionKnowledgeSearchResult;
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
