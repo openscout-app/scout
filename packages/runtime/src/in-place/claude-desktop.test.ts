@@ -54,6 +54,8 @@ function fakeComputer(options: {
   shownAfter?: string[];
   consent?: "active" | "pending";
   leaseStatus?: string[];
+  accessibility?: "granted" | "denied";
+  bundlePath?: string;
   begin?: { ok: boolean; error?: string };
   focus?: { ok: boolean; error?: string };
   recordTurn?: boolean;
@@ -94,6 +96,15 @@ function fakeComputer(options: {
   };
   const token: ComputerAgentCall = async (method, params = {}) => {
     calls.push({ method, params });
+    if (method === "permissions.snapshot") {
+      return {
+        ok: true,
+        result: {
+          accessibility: options.accessibility ?? "granted",
+          ...(options.bundlePath ? { bundlePath: options.bundlePath } : {}),
+        },
+      };
+    }
     if (method !== "composer.focus") throw new Error(`unexpected ${method}`);
     return options.focus ?? { ok: false, error: "The composer changed or lost focus; nothing was submitted." };
   };
@@ -162,6 +173,7 @@ describe("deliverToClaudeDesktop", () => {
     const computer = fakeComputer({ path });
     await deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: BODY }, computer.deps);
     expect(methods(computer.calls)).toEqual([
+      "permissions.snapshot",
       "drive.begin", "windows.list", "open", "windows.list",
       "input.text", "key:shift+return", "input.text",
       "composer.focus", "windows.list", "key:return", "drive.release",
@@ -217,6 +229,21 @@ describe("deliverToClaudeDesktop", () => {
     expect((await refusal(deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: "hi" }, two.deps))).message)
       .toMatch(/more than one main window/);
     expect(methods(two.calls)).not.toContain("input.text");
+  });
+
+  test("refuses before opening a lease when Accessibility permission is denied", async () => {
+    const path = await transcript();
+    const computer = fakeComputer({
+      path,
+      accessibility: "denied",
+      bundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app",
+    });
+    const error = await refusal(deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: "hi" }, computer.deps));
+    expect(error.nothingSent).toBe(true);
+    expect(error.message).toContain("scout-computer://setup?need=accessibility");
+    expect(error.message).toContain("ScoutComputer.app");
+    expect(methods(computer.calls)).toEqual(["permissions.snapshot"]);
+    expect(computer.closed()).toBe(false);
   });
 
   test("refuses when the lease is refused, ends, or nobody allows it", async () => {
