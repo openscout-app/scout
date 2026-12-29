@@ -904,6 +904,8 @@ export function matchEventNotifications(event, subscriptions = [], { stateStore 
 export function resolveAgentApiCommand(env = process.env) {
   const explicit = trimmedString(env.OPENSCOUT_ANTIGRAVITY_AGENTAPI || env.AGENTAPI_BIN);
   if (explicit) return { bin: explicit, prefixArgs: [] };
+  const sidecarExe = trimmedString(env.ANTIGRAVITY_AGENTAPI_EXE);
+  if (sidecarExe) return { bin: sidecarExe, prefixArgs: ["agentapi"] };
   const home = trimmedString(env.OPENSCOUT_APP_HOME || env.HOME) || homedir();
   const appBin = join(home, ".gemini", "antigravity", "bin", "agentapi");
   const pathDirs = trimmedString(env.PATH).split(":").filter(Boolean);
@@ -996,6 +998,7 @@ function defaultSleep(ms) {
  */
 export class AgentApiDeliverer {
   #bin;
+  #prefixArgs;
   #usesCustomBin;
   #exec;
   #dryRun;
@@ -1008,7 +1011,9 @@ export class AgentApiDeliverer {
   #retryDelaysMs;
 
   constructor({
-    bin = resolveAgentApiBin(),
+    bin,
+    prefixArgs,
+    env = process.env,
     exec = execFileAsync,
     dryRun = false,
     log = () => {},
@@ -1018,9 +1023,17 @@ export class AgentApiDeliverer {
     transientErrorTtlMs = 10_000,
     retryDelaysMs = [500, 1500],
   } = {}) {
-    const defaultBin = resolveAgentApiBin();
-    this.#bin = bin ?? defaultBin;
-    this.#usesCustomBin = bin !== undefined && bin !== defaultBin;
+    if (bin !== undefined) {
+      const defaultCmd = resolveAgentApiCommand(env);
+      this.#bin = bin;
+      this.#prefixArgs = Array.isArray(prefixArgs) ? [...prefixArgs] : [];
+      this.#usesCustomBin = bin !== defaultCmd.bin;
+    } else {
+      const resolved = resolveAgentApiCommand(env);
+      this.#bin = resolved.bin;
+      this.#prefixArgs = Array.isArray(prefixArgs) ? [...prefixArgs] : resolved.prefixArgs;
+      this.#usesCustomBin = false;
+    }
     this.#exec = exec;
     this.#dryRun = dryRun;
     this.#log = log;
@@ -1029,6 +1042,14 @@ export class AgentApiDeliverer {
     this.#notFoundTtlMs = notFoundTtlMs;
     this.#transientErrorTtlMs = transientErrorTtlMs;
     this.#retryDelaysMs = retryDelaysMs;
+  }
+
+  #runAgentApi(args, options) {
+    return this.#exec(
+      this.#bin,
+      this.#prefixArgs.length > 0 ? [...this.#prefixArgs, ...args] : args,
+      options,
+    );
   }
 
   async lookupConversation(conversationId) {
@@ -1041,7 +1062,7 @@ export class AgentApiDeliverer {
     const maxLookupAttempts = this.#retryDelaysMs.length > 0 ? 2 : 1;
     for (let attempt = 0; attempt < maxLookupAttempts; attempt++) {
       try {
-        const res = await this.#exec(this.#bin, ["get-conversation-metadata", conversationId], {
+        const res = await this.#runAgentApi(["get-conversation-metadata", conversationId], {
           timeout: 10_000,
         });
         let rootConversationId = "";
@@ -1096,8 +1117,7 @@ export class AgentApiDeliverer {
     let lastError;
     for (let attempt = 0; attempt <= this.#retryDelaysMs.length; attempt++) {
       try {
-        await this.#exec(
-          this.#bin,
+        await this.#runAgentApi(
           ["send-message", `--title=${title}`, targetConversationId, body],
           { timeout: 15_000 },
         );
@@ -1182,19 +1202,22 @@ export class AgentApiDeliverer {
 
     const cleanTitle = trimmedString(title) || "Scout";
     const cleanModel = trimmedString(model);
-    const args = ["send-message", `--title=${cleanTitle}`];
+    const args = ["send-message"];
     if (asUser !== false) {
+      // `agentapi send-message` forbids combining `--title` with `--as-user`.
       args.push("--as-user");
       if (cleanModel) {
         args.push(`--model=${cleanModel}`);
       }
+    } else {
+      args.push(`--title=${cleanTitle}`);
     }
     args.push(targetId, text);
 
     let lastError;
     for (let attempt = 0; attempt <= this.#retryDelaysMs.length; attempt++) {
       try {
-        await this.#exec(this.#bin, args, { timeout: 15_000 });
+        await this.#runAgentApi(args, { timeout: 15_000 });
         return { ok: true, sessionId: targetId };
       } catch (error) {
         lastError = error;
@@ -1311,7 +1334,7 @@ export class AgentApiDeliverer {
       : { timeout: 15_000 };
 
     try {
-      const res = await this.#exec(this.#bin, args, execOptions);
+      const res = await this.#runAgentApi(args, execOptions);
       const stdout = String(res?.stdout ?? "");
       let createdId = "";
       try {
