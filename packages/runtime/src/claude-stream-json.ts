@@ -7,6 +7,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { inspectClaudeResume } from "@openscout/agent-sessions/adapters/claude-code";
 import { isProgressNote } from "@openscout/agent-sessions/adapters/claude-code/progress-notes";
 import type {
   Action,
@@ -173,39 +174,6 @@ function claudeResultErrorMessage(event: Extract<ClaudeEvent, { type: "result" }
 
 function emptyClaudeOutputError(): Error {
   return new Error("Claude stream-json completed without broker-visible output.");
-}
-
-function isMissingClaudeConversationError(error: unknown): boolean {
-  return errorMessage(error).toLowerCase().includes("no conversation found with session id");
-}
-
-/**
- * Why a record from a child launched to resume `nativeId` shows that it did not.
- * Claude resumes under the same ID, so another one names another conversation.
- * The shared Claude Code adapter applies the same rule.
- */
-function resumeFailure(event: Record<string, unknown>, nativeId: string): string | null {
-  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
-  const errors = Array.isArray(event.errors) ? event.errors.map(text) : [];
-  const failed = event.type === "error"
-    || (event.type === "result" && (event.is_error === true || event.subtype === "error_during_execution" || errors.length > 0));
-  const reported = failed
-    ? [...errors, text(event.result), text((event.error as { message?: unknown } | undefined)?.message), text(event.message)]
-      .filter(Boolean).join("; ")
-    : "";
-  if (isMissingClaudeConversationError(reported)) {
-    return `conversation ${nativeId} cannot be resumed: Claude no longer has it`;
-  }
-  const named = namedConversation(event);
-  if (!named || named === nativeId) return null;
-  return `conversation ${nativeId} cannot be resumed: Claude opened conversation ${named} instead${reported ? ` and reported "${reported}"` : ""}`;
-}
-
-/** The conversation a record belongs to. Other system records can precede the resume. */
-function namedConversation(event: Record<string, unknown>): string | null {
-  if (event.type === "system" && event.subtype !== "init") return null;
-  const id = event.session_id ?? event.sessionId;
-  return typeof id === "string" && id.trim() ? id.trim() : null;
 }
 
 function interruptedConversationError(agentName: string, reason: string, promptWasSent = false): Error {
@@ -1060,7 +1028,8 @@ class ClaudeStreamJsonSession {
     try {
       output = await waitForRequesterResult(turn.outputPromise, timeoutMs, this.options.agentName);
     } catch (error) {
-      if (allowStaleResumeRetry && this.resumedSessionId && isMissingClaudeConversationError(error)) {
+      if (allowStaleResumeRetry && this.resumedSessionId
+        && inspectClaudeResume(errorMessage(error), this.resumedSessionId).kind === "missing") {
         await appendBoundedLog(
           this.stderrLogPath,
           `[openscout] Claude resume id ${this.resumedSessionId} was stale for ${this.options.agentName}; resetting and retrying once.\n`,
@@ -1161,12 +1130,12 @@ class ClaudeStreamJsonSession {
    * and so does one told to stop, whose turn the next child has to resume.
    */
   private checkResume(event: ClaudeEvent, nativeId: string): boolean {
-    const reason = resumeFailure(event, nativeId);
+    const { kind, reason } = inspectClaudeResume(event, nativeId);
     if (reason) {
       this.abandonResume(nativeId, reason);
       return false;
     }
-    if (namedConversation(event)) this.resumeWasNamed = true;
+    if (kind === "matched") this.resumeWasNamed = true;
     if ((event.type === "result" || event.type === "error") && this.resumeWasNamed && !this.process?.killed) {
       const key = sessionKey(this.options);
       const { cwd, sessionId } = this.options;
@@ -1399,7 +1368,7 @@ class ClaudeStreamJsonSession {
       if (this.process !== child || !this.resumingInterrupted) return;
       // Claude can report a missing conversation here alone, and exit.
       stderrTail = (stderrTail + chunk).slice(-4_096);
-      const reason = resumeFailure({ type: "error", message: stderrTail }, this.resumingInterrupted);
+      const { reason } = inspectClaudeResume(stderrTail, this.resumingInterrupted);
       if (reason) this.abandonResume(this.resumingInterrupted, reason);
     });
 

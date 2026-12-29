@@ -7,8 +7,8 @@
 // outside this adapter and must be explicit user actions.
 //
 // Spawns `claude --print --input-format stream-json --output-format stream-json`
-// once on start(), keeps it alive, and sends turns by writing JSON messages to
-// stdin.  Claude Code streams responses on stdout as newline-delimited JSON.
+// and sends prompts as newline-delimited JSON. After an interruption, the
+// next prompt runs in a fresh process that resumes the same conversation.
 //
 // Input format:
 //   {"type":"user","message":{"role":"user","content":"..."},"session_id":"","parent_tool_use_id":null}
@@ -39,6 +39,7 @@ import { readClaudeAgentTeamTopology } from "./team-topology.js";
 import {
   ClaudeCodeEventNormalizer,
   createClaudeCodeEventNormalizer,
+  inspectClaudeResume,
 } from "./normalizer.js";
 import {
   spawnHarnessProcess,
@@ -443,7 +444,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
    * names the conversation settles it. Without a name the child stays on watch.
    */
   private checkResume(record: Record<string, unknown>, nativeId: string): boolean {
-    const reason = resumeFailure(record, nativeId);
+    const { kind, reason } = inspectClaudeResume(record, nativeId);
     if (reason) {
       const failure = `An earlier turn was stopped, and ${reason}.`;
       const wasSent = this.normalizer.turnOpen && this.heldPrompt === null;
@@ -452,7 +453,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
         : `${failure} Start a new session.`), `Claude did not get this prompt. ${failure} Start a new session.`);
       return false;
     }
-    if (namedConversation(record)) this.resumeWasNamed = true;
+    if (kind === "matched") this.resumeWasNamed = true;
     if ((record.type === "result" || record.type === "error") && this.resumeWasNamed) this.resuming = null;
     return true;
   }
@@ -897,34 +898,6 @@ export class ClaudeCodeAdapter extends BaseAdapter {
 // ---------------------------------------------------------------------------
 
 export const createAdapter = (config: AdapterConfig) => new ClaudeCodeAdapter(config);
-
-/**
- * Why a record from a child launched to resume `nativeId` shows that it did not.
- * Claude resumes under the same ID, so another one names another conversation.
- * The runtime's direct stream-json launcher applies the same rule.
- */
-function resumeFailure(record: Record<string, unknown>, nativeId: string): string | null {
-  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
-  const errors = Array.isArray(record.errors) ? record.errors.map(text) : [];
-  const failed = record.type === "error"
-    || (record.type === "result" && (record.is_error === true || record.subtype === "error_during_execution" || errors.length > 0));
-  const reported = failed
-    ? [...errors, text(record.result), text(asRecord(record.error)?.message), text(record.message)].filter(Boolean).join("; ")
-    : "";
-  if (reported.toLowerCase().includes("no conversation found with session id")) {
-    return `conversation ${nativeId} cannot be resumed: Claude no longer has it`;
-  }
-  const named = namedConversation(record);
-  if (!named || named === nativeId) return null;
-  return `conversation ${nativeId} cannot be resumed: Claude opened conversation ${named} instead${reported ? ` and reported "${reported}"` : ""}`;
-}
-
-/** The conversation a record belongs to. Other system records can precede the resume. */
-function namedConversation(record: Record<string, unknown>): string | null {
-  if (record.type === "system" && record.subtype !== "init") return null;
-  const id = record.session_id ?? record.sessionId;
-  return typeof id === "string" && id.trim() ? id.trim() : null;
-}
 
 async function stopChild(child: HarnessProcess): Promise<void> {
   if (!child.killed) child.kill("SIGTERM");
