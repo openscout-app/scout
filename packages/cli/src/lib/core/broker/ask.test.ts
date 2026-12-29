@@ -119,6 +119,16 @@ describe("buildScoutAskRoute", () => {
     expect(route(id.slice(0, 8))?.kind).toBe("agent_label");
   });
 
+  test("an opaque native id keeps its @ even when the caller supplies a separate host", () => {
+    const input = { to: "session:tmux@pane", currentDirectory: "." };
+    expect(buildScoutAskRoute(input)).toEqual({
+      kind: "session_id", sessionId: "tmux@pane", value: input.to,
+    });
+    expect(buildScoutAskRoute({ ...input, host: "build-host" })).toMatchObject({
+      kind: "session_id", sessionId: "tmux@pane", host: "build-host",
+    });
+  });
+
   test("routes a copied session address to that exact host-scoped session", () => {
     expect(buildScoutAskRoute({
       to: "sess.6773faf3c863ce885044@arts-mini",

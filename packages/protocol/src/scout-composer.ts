@@ -166,38 +166,30 @@ function parseSessionRouteTarget(rawValue: string): ScoutRouteTarget | null {
     return observedRef;
   }
 
-  let localValue = value;
+  // An unqualified native ID is opaque. Only a handle (above) or a
+  // recognized harness gives @ a routing meaning.
+  const separator = value.indexOf(":");
+  const harness = separator > 0 ? value.slice(0, separator) as AgentHarness : undefined;
+  let sessionId = value.slice(separator + 1);
+  if (!harness || !SESSION_ROUTE_HARNESSES.has(harness) || !isRouteValue(sessionId)) {
+    return { kind: "session_id", sessionId: value, value: `session:${value}` };
+  }
+
   let host: string | undefined;
-  const atIndex = value.indexOf("@");
-  if (atIndex > 0 && atIndex === value.lastIndexOf("@")) {
-    const candidateHost = normalizeScoutSessionHost(value.slice(atIndex + 1));
-    const candidateLocal = value.slice(0, atIndex);
-    if (candidateLocal && SESSION_HOST_QUALIFIER_PATTERN.test(candidateHost)) {
-      localValue = candidateLocal;
-      host = candidateHost;
+  const at = sessionId.indexOf("@");
+  if (at > 0 && at === sessionId.lastIndexOf("@")) {
+    const candidate = normalizeScoutSessionHost(sessionId.slice(at + 1));
+    if (SESSION_HOST_QUALIFIER_PATTERN.test(candidate)) {
+      sessionId = sessionId.slice(0, at);
+      host = candidate;
     }
   }
 
-  const harnessSeparator = localValue.indexOf(":");
-  if (harnessSeparator > 0) {
-    const maybeHarness = localValue.slice(0, harnessSeparator) as AgentHarness;
-    const sessionId = localValue.slice(harnessSeparator + 1);
-    if (SESSION_ROUTE_HARNESSES.has(maybeHarness) && isRouteValue(sessionId)) {
-      const base = `session:${maybeHarness}:${sessionId}`;
-      return {
-        kind: "session_id",
-        sessionId,
-        harness: maybeHarness,
-        ...(host ? { host } : {}),
-        value: host ? `${base}@${host}` : base,
-      };
-    }
-  }
-
-  const base = `session:${localValue}`;
+  const base = `session:${harness}:${sessionId}`;
   return {
     kind: "session_id",
-    sessionId: localValue,
+    sessionId,
+    harness,
     ...(host ? { host } : {}),
     value: host ? `${base}@${host}` : base,
   };

@@ -382,8 +382,11 @@ first.
 `session:sess.<token>@<host>` is the typed form. A bare `sess.<token>@<host>`
 works anywhere a route target does: CLI `--to`, the composer `>>` operator, and
 MCP `ask` `to` or `targetSessionId`. `session:sess.<token>` without a host and
-every legacy selector keep their meaning. A host is parsed only after a
-canonical `sess.*` handle, so a native id containing `@` is unchanged.
+an unqualified native ID such as `session:tmux@pane` keep their meaning.
+For a remote native session, use the `<nodeId>/<harness>/<id>` reference
+returned by Scout, `session:<harness>:<id>@<host>`, or a separate `--on <host>`.
+Scout reads `@` as a host separator only for a canonical `sess.*` handle or
+an ID qualified with a recognized harness.
 
 Routing is an exact-session route scoped to the host:
 
