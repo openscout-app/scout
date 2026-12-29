@@ -155,27 +155,39 @@ headline bullet.
 Scout 0.12.2 adds change-gated crew watcher setups for projects and missions,
 sends work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`
 while returning early from Codex Cloud starts and attaching existing cloud
-sessions, projects paired mobile agent rosters in bounded pages with opt-in
-relay timing traces and Live Activities scoped to tracked work, replays Codex
-realtime voice transcripts and promoted Markdown in session history, names
-foreground Codex threads and releases them between turns, checks Claude folder
-trust per repository and connects directly to untrusted repositories, stops
-marking working agents as stalled, adds an opt-in Cursor cloud sandbox adapter
-with idempotent cloud-start and Session Hub command retry deduplication,
-introduces host lifecycle dormancy, two-tier endpoint pruning, sleep
-reconciliation, and idle Claude `tmux` worker retirement, applies that
-lifecycle to the roster, Radar, agent directory, search, worktree retirement
-and abandoned work, lets MCP `show`, `post` and `notify` take the caller's
-directory, batches cold Home reads, retries missed Codex bundle probes,
-surfaces classifier review holds and stale permission hooks, builds and checks
-packages with Bun instead of `tsc`, and documents the v2 packages and how to
-fork sessions safely.
+sessions, keeps Ask and Board deliveries recoverable across updates and
+restarts, upgrades the inline Radar MCP App with zero-token scope switching,
+wide side-panel layout, and shared MCP module prewarming, streams observed
+session file changes locally and over trusted mesh connections, projects paired
+mobile agent rosters in bounded pages with opt-in relay timing traces and Live
+Activities scoped to tracked work, replays Codex realtime voice transcripts and
+promoted Markdown in session history, names foreground Codex threads and
+releases them between turns, checks Claude folder trust per repository and
+connects directly to untrusted repositories, stops marking working agents as
+stalled, hardens Claude Desktop composer preflight and Accessibility checks,
+delivers in-place Antigravity sidecar wakes without incompatible `--title`
+flags, adds multi-harness wakes, Show feedback contracts, and MCP App
+local-network link fallbacks, adds an opt-in Cursor cloud sandbox adapter with
+idempotent cloud-start and Session Hub command retry deduplication, introduces
+host lifecycle dormancy, two-tier endpoint pruning, sleep reconciliation, and
+idle Claude `tmux` worker retirement, applies that lifecycle to the roster,
+Radar, agent directory, search, worktree retirement and abandoned work, lets
+MCP `show`, `post` and `notify` take the caller's directory, batches cold Home
+reads, retries missed Codex bundle probes, surfaces classifier review holds and
+stale permission hooks, builds and checks packages with Bun instead of `tsc`,
+and documents the v2 packages and how to fork sessions safely.
 Install with `bun add -g @openscout/scout`.
 
 ### What's changed
 
 * Add crew watchers, mobile roster projection, and Codex voice history
 * Send work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`, return early from Codex Cloud starts, and attach existing cloud sessions
+* Keep Ask and Board deliveries recoverable across updates and restarts
+* Upgrade the inline Radar MCP App with scope switching and Peek, fix wide side-panel layout, and prewarm shared MCP modules
+* Stream observed session file changes locally and over trusted mesh connections
+* Harden Claude Desktop composer preflight, rich-text readback, code-block submission, and Accessibility lease checks
+* Deliver in-place Antigravity sidecar wakes without `--title` on `--as-user` messages
+* Add multi-harness wakes, Show feedback contracts, cardless session registration exports, and MCP App local-network link fallbacks
 * Wake crew watcher setups only when repository or mission facts change
 * Project paired mobile agent rosters in bounded pages and trace reads
 * Limit phone Live Activities to tracked work; phones that register no tracked work no longer get new Live Activities automatically
@@ -189,7 +201,7 @@ Install with `bun add -g @openscout/scout`.
 * Settle abandoned work in the runtime and drop the 24-hour board cutoff
 * Publish from the right project when an MCP server starts outside it
 * Batch cold Home reads, retry Codex bundle probes, and preview hook drift
-* Build and check packages with Bun instead of `tsc`
+* Build and check packages with Bun instead of `tsc` and omit private launcher declarations from the CLI tarball
 * Document the v2 packages and how to fork sessions safely
 
 ## 0.12.1 unified Antigravity setup, inline MCP App cards, and cloud sessions
