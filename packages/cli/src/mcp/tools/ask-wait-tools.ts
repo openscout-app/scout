@@ -41,10 +41,10 @@ import {
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
 import { buildExactTargetIdsDiagnostic } from "../target-text.ts";
-import { defaultScoutAskHandler, waitInlineForAskReceipt } from "../default-dependencies.ts";
+import { defaultScoutAskHandler, loadAskContextSplice, waitInlineForAskReceipt } from "../default-dependencies.ts";
 import { lazyCall } from "../lazy.ts";
 import type { McpServerContext } from "../context.ts";
-import { appendContextSpliceToBody, buildCallerContextSplice, ContextSpliceError } from "../../lib/core/broker/context-splice.ts";
+import type { BuiltContextSplice } from "../../lib/core/broker/context-splice.ts";
 import { isRemoteA2AUrl } from "../../lib/core/a2a/url.ts";
 import { randomUUID } from "node:crypto";
 import {
@@ -506,26 +506,25 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
-      let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
+      const splice = hasContextSplice ? await loadAskContextSplice() : null;
+      let contextSplice: BuiltContextSplice | null = null;
       let contextSpliceError: string | null = null;
-      if (hasContextSplice) {
+      if (splice) {
         // Pin caller-side context splicing strictly to the trusted session workspace
         // (`options.defaultCurrentDirectory`), never letting the tool argument
         // `currentDirectory` override the containment root.
         try {
-          contextSplice = await buildCallerContextSplice({
+          contextSplice = await splice.buildCallerContextSplice({
             currentDirectory: ctx.call().defaultCurrentDirectory,
             attachDiff,
             attachFiles,
           });
         } catch (error) {
-          contextSpliceError = error instanceof ContextSpliceError
-            ? error.message
-            : (error instanceof Error ? error.message : String(error));
+          contextSpliceError = error instanceof Error ? error.message : String(error);
         }
       }
       const resolvedPromptBody = await resolveMcpPromptBody({ body: rawBody, promptFile }, "prompt");
-      const body = appendContextSpliceToBody(resolvedPromptBody, contextSplice);
+      const body = splice ? splice.appendContextSpliceToBody(resolvedPromptBody, contextSplice) : resolvedPromptBody;
       const effectiveRequestId = requestId ?? `ask-${randomUUID()}`;
       let askDispatchError: unknown = null;
       let structuredContent: ScoutAskReceipt | null = contextSpliceError

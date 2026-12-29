@@ -461,10 +461,14 @@ describe.if(process.platform === "darwin")("shared server", () => {
       try {
         await client.listTools();
         renameSync(dist, join(directory, "previous"));
+        writeFileSync(join(directory, "context.txt"), "Include the last edit.");
         const result = await client.callTool({ name: "ask", _meta: codexMeta(THREAD, "turn-2"),
-          arguments: { projectPath: directory, runtime: "codex", body: "Check the update", replyMode: "inline", timeoutSeconds: 2 },
+          arguments: { projectPath: directory, runtime: "codex", body: "Check the update", attachFiles: ["context.txt"], replyMode: "inline", timeoutSeconds: 2 },
         });
-        expect(result.structuredContent ?? result.content).toMatchObject({ ok: true, reply: flight.output, ids: { flightId: flight.id } });
+        expect(result.structuredContent ?? result.content).toMatchObject({
+          ok: true, reply: flight.output, ids: { flightId: flight.id },
+          contextSplice: { items: [{ label: "context.txt" }] },
+        });
         const lookup = await client.callTool({ name: "flight_get", _meta: codexMeta(THREAD, "turn-2"), arguments: { flightId: flight.id } });
         expect(lookup.structuredContent ?? lookup.content).toMatchObject({ found: true, flight: { id: flight.id } });
         expect({ attempts, effects }).toEqual({ attempts: 2, effects: 1 });
