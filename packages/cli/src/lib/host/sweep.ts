@@ -444,6 +444,22 @@ function reconcileShadowBinaries(input: {
     const candidateReal = safeRealpath(binPath) ?? resolve(binPath);
     if (candidateReal === activeReal) continue;
 
+    // Never treat a canonical checkout launcher (`~/.local/bin/scout -> <repo>/packages/cli/bin/scout`)
+    // as a shadow shim when `deliver --sweep` is invoked from a linked topic worktree.
+    const isCheckoutLauncher =
+      existsSync(resolve(dirname(candidateReal), "..", "package.json"))
+      && existsSync(resolve(dirname(candidateReal), "..", "..", "..", ".git"));
+    if (input.cliSource === "checkout" && isCheckoutLauncher) {
+      items.push({
+        category: "binary",
+        target: binPath,
+        action: "keep-checkout-launcher",
+        status: "current",
+        detail: `Kept checkout launcher ${binPath} (-> ${candidateReal}).`,
+      });
+      continue;
+    }
+
     // Shadow binary pointing to a different installation than the active owner.
     const isBunGlobalShadow = binPath === join(input.home, ".bun", "bin", "scout")
       || candidateReal.includes("/.bun/install/global/");
@@ -533,7 +549,7 @@ async function defaultKillTmuxSession(sessionName: string): Promise<boolean> {
 async function defaultListActiveFlightIdentifiers(env: NodeJS.ProcessEnv): Promise<Set<string> | null> {
   try {
     const brokerUrl = (env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl()).replace(/\/+$/, "");
-    const response = await fetch(`${brokerUrl}/v1/flights`, {
+    const response = await fetch(`${brokerUrl}/v1/flights?active=1`, {
       signal: AbortSignal.timeout(2_500),
     });
     if (!response.ok) return null;

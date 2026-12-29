@@ -138,4 +138,38 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     // Only idle cardless tmux session reaped
     expect(killedTmux).toEqual(["session-my63rhn0-php38x"]);
   });
+
+  test("preserves canonical checkout launcher symlink even when --force runs from a linked worktree", async () => {
+    const root = makeTempDir("scout-sweep-worktree-");
+    const home = join(root, "home");
+    const primaryRepo = join(root, "primary-scout");
+    const worktreeRepo = join(root, "worktrees", "scout", "topic");
+    mkdirSync(join(primaryRepo, ".git"), { recursive: true });
+    mkdirSync(join(primaryRepo, "packages", "cli", "bin"), { recursive: true });
+    writeFileSync(join(primaryRepo, "packages", "cli", "package.json"), "{}", "utf8");
+    writeFileSync(join(primaryRepo, "packages", "cli", "bin", "scout"), "#!/bin/sh\n", "utf8");
+
+    mkdirSync(join(worktreeRepo, "packages", "cli", "bin"), { recursive: true });
+    writeFileSync(join(worktreeRepo, "packages", "cli", "bin", "scout"), "#!/bin/sh\n", "utf8");
+
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    mkdirSync(join(home, ".bun", "bin"), { recursive: true });
+    symlinkSync(join(primaryRepo, "packages", "cli", "bin", "scout"), join(home, ".local", "bin", "scout"));
+    writeFileSync(join(home, ".bun", "bin", "scout"), "#!/usr/bin/env bun\n", "utf8");
+
+    const result = await runHostSweep({
+      home,
+      env: { HOME: home, PATH: `${join(home, ".local", "bin")}:${join(home, ".bun", "bin")}` },
+      force: true,
+      cliSource: "checkout",
+      activeCliPath: join(worktreeRepo, "packages", "cli", "bin", "scout"),
+      skipPlugins: true,
+      skipProcesses: true,
+      skipTmux: true,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(existsSync(join(home, ".local", "bin", "scout"))).toBe(true);
+    expect(existsSync(join(home, ".bun", "bin", "scout"))).toBe(false);
+  });
 });
