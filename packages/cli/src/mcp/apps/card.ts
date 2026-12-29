@@ -1,12 +1,6 @@
 /**
- * The frame every Scout MCP App card shares: a header (Scout mark, view name,
- * scope, freshness), at most five rows, and a footer with a note, the build
- * label and at most two actions. Pages build HTML strings with these helpers
- * and register what each action does; the card owns theme, events and links.
- *
- * Cards draw the same tool result whose text output a text-only host shows,
- * so they never hold data the text lacks. The full experience lives in Scout:
- * each card's primary action opens it.
+ * Shared frame for every Scout MCP App card: header, up to five rows, and a
+ * footer with build label and up to two actions.
  */
 import {
   App,
@@ -131,6 +125,24 @@ export function plural(count: number, one: string, many = `${one}s`): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
 
+/** Recover IDs from text when a host PostToolUse hook strips structuredContent. */
+export function recoverStrippedStructuredContent(result: CallToolResult | null | undefined): Record<string, unknown> | null {
+  if (!result || (result.structuredContent && Object.keys(result.structuredContent).length)) return null;
+  const text = resultText(result, 2000);
+  const flightId = /\b(flt[_-][\w.-]+)\b/.exec(text)?.[1];
+  const workId = /\b(wrk[_-][\w.-]+)\b/.exec(text)?.[1];
+  const show = /\b(https?:\/\/[^\s<>)"']+\/show\/([\da-f-]{36}))\b/i.exec(text);
+  if (!flightId && !workId && !show) return null;
+  const out: Record<string, unknown> = { recoveredFromText: true };
+  if (flightId) out.flightId = flightId;
+  if (workId) out.workId = workId;
+  if (show) {
+    out.url = show[1];
+    out.id = show[2];
+  }
+  return out;
+}
+
 /** First text block of a tool result, trimmed and bounded. */
 export function resultText(result: CallToolResult | null | undefined, max = 400): string {
   const text = result?.content?.find((block) => block?.type === "text")?.text;
@@ -204,9 +216,17 @@ export class Card {
     this.app.ontoolresult = (result) => {
       this.build = readBuild(result) ?? this.build;
       this.web = readWeb(result) ?? this.web;
-      handlers.result?.(result);
+      const sc = recoverStrippedStructuredContent(result);
+      handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
     };
     this.app.onhostcontextchanged = (context) => this.applyContext(context);
+    document.addEventListener?.("securitypolicyviolation", (e: SecurityPolicyViolationEvent) => {
+      const uri = e?.blockedURI?.trim() ?? "";
+      if (/^https?:\/\//.test(uri) && !this.linkFallback) {
+        this.linkFallback = uri;
+        this.render();
+      }
+    });
     const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
     const follow = () => {
       if (!this.hostTheme) applyDocumentTheme(scheme?.matches ? "dark" : "light");

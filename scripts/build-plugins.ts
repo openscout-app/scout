@@ -218,8 +218,9 @@ export function generateAllPlugins(repoRoot: string): {
   writeJson(join(agyDir, "mcp_config.json"), buildAntigravityMcpServers(manifest));
   writeJson(join(agyDir, "hooks.json"), {
     "scout-task-lifecycle": {
-      SessionStart: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs", timeout: 4 }],
-      Stop: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs", timeout: 4 }],
+      SessionStart: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs --harness antigravity", timeout: 4 }],
+      PreInvocation: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs --harness antigravity", timeout: 4 }],
+      Stop: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs --harness antigravity", timeout: 4 }],
     },
   });
   copyTree(lifecycleHookSrc, join(agyDir, "hooks", "scout-lifecycle.mjs"));
@@ -289,8 +290,9 @@ Evergreen setup guide: https://openscout.app/agy/agents.md
   writeJson(join(claudeDir, ".mcp.json"), buildMcpServers(manifest, manifest.profiles.ui));
   writeJson(join(claudeDir, "hooks", "hooks.json"), {
     hooks: {
-      SessionStart: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs", timeout: 4 }] }],
-      Stop: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs", timeout: 4 }] }],
+      SessionStart: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness claude-code", timeout: 4 }] }],
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness claude-code", timeout: 4 }] }],
+      Stop: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness claude-code", timeout: 4 }] }],
     },
   });
   copyTree(lifecycleHookSrc, join(claudeDir, "hooks", "scout-lifecycle.mjs"));
@@ -422,8 +424,19 @@ Evergreen setup guide: https://openscout.app/agy/agents.md
     license: manifest.license,
     keywords: manifest.keywords,
     mcpServers: "mcp.json",
+    hooks: "hooks/hooks.json",
   });
   writeJson(join(cursorDir, "mcp.json"), buildMcpServers(manifest, manifest.profiles.ui));
+  // Cursor drops `beforeSubmitPrompt` output; use `sessionStart`, `postToolUse`, and `stop` (`followup_message`).
+  writeJson(join(cursorDir, "hooks", "hooks.json"), {
+    version: 1,
+    hooks: {
+      sessionStart: [{ command: "node ./hooks/scout-lifecycle.mjs --harness cursor", timeout: 4 }],
+      postToolUse: [{ command: "node ./hooks/scout-lifecycle.mjs --harness cursor", timeout: 4 }],
+      stop: [{ command: "node ./hooks/scout-lifecycle.mjs --harness cursor", timeout: 4 }],
+    },
+  });
+  copyTree(lifecycleHookSrc, join(cursorDir, "hooks", "scout-lifecycle.mjs"));
   writeText(
     join(cursorDir, ".cursor", "rules", "scout.mdc"),
     `---\ndescription: OpenScout coordination, MCP Apps, and designated listener rules\nalwaysApply: true\n---\n\n${coreRules}`,
@@ -475,6 +488,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
     keywords: manifest.keywords,
     skills: "./skills/",
     mcpServers: "./.mcp.json",
+    hooks: "./hooks/hooks.json",
     interface: {
       ...manifest.codex,
       developerName: manifest.author.name,
@@ -485,6 +499,14 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
     },
   });
   writeJson(join(codexDir, ".mcp.json"), buildMcpServers(manifest, manifest.profiles.codex));
+  writeJson(join(codexDir, "hooks", "hooks.json"), {
+    hooks: {
+      SessionStart: [{ hooks: [{ type: "command", command: "node ${PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness codex", timeout: 4 }] }],
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: "node ${PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness codex", timeout: 4 }] }],
+      Stop: [{ hooks: [{ type: "command", command: "node ${PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness codex", timeout: 4 }] }],
+    },
+  });
+  copyTree(lifecycleHookSrc, join(codexDir, "hooks", "scout-lifecycle.mjs"));
   writeText(join(codexDir, "AGENTS.md"), coreRules);
   copyBundledSkills(repoRoot, join(codexDir, "skills"));
   copyTree(logoSrc, join(codexDir, "assets", "logo.svg"));

@@ -43,6 +43,24 @@
       "import": "./dist/facades/harnesses.js",
       "default": "./dist/facades/harnesses.js"
     },
+    "./antigravity-hub": {
+      "bun": "./src/harness-adapter/antigravity-hub.ts",
+      "types": "./dist/harness-adapter/antigravity-hub.d.ts",
+      "import": "./dist/harness-adapter/antigravity-hub.js",
+      "default": "./dist/harness-adapter/antigravity-hub.js"
+    },
+    "./harness-links": {
+      "bun": "./src/harness-adapter/harness-links.ts",
+      "types": "./dist/harness-adapter/harness-links.d.ts",
+      "import": "./dist/harness-adapter/harness-links.js",
+      "default": "./dist/harness-adapter/harness-links.js"
+    },
+    "./codex-queue": {
+      "bun": "./src/harness-adapter/codex-queue.ts",
+      "types": "./dist/harness-adapter/codex-queue.d.ts",
+      "import": "./dist/harness-adapter/codex-queue.js",
+      "default": "./dist/harness-adapter/codex-queue.js"
+    },
     "./mesh": {
       "bun": "./src/facades/mesh.ts",
       "types": "./dist/facades/mesh.d.ts",

@@ -169,6 +169,92 @@ export const DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS = [
   "https://openscout.app",
 ] as const;
 
+export const SCOUT_MCP_APP_EXTENSION_ID = "io.modelcontextprotocol/ui";
+export const SCOUT_MCP_APP_DISPLAY_MODES = ["inline", "fullscreen"] as const;
+
+export type ScoutMcpAppNetworkPermission = "loopbackNetwork" | "localNetwork";
+
+/**
+ * Classifies an origin for Chromium Local Network Access (`_meta["openai/ui"].permissions`).
+ * Hosts running MCP App sandboxes on public origins block iframes/fetches to loopback
+ * (`127.0.0.1`, `localhost`, `::1`) or LAN / Tailscale CGNAT (`100.64.0.0/10`, RFC1918, `.local`)
+ * unless the app resource declares the corresponding network permission.
+ */
+export function classifyMcpAppNetworkPermission(origin: string): ScoutMcpAppNetworkPermission | null {
+  let host: string;
+  try {
+    host = new URL(origin).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  } catch {
+    return null;
+  }
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    /^127\.\d+\.\d+\.\d+$/.test(host)
+  ) {
+    return "loopbackNetwork";
+  }
+  if (
+    /^(?:10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d+\.\d+$/.test(host) ||
+    /^f[cd][0-9a-f]{2}:|^fe[89ab][0-9a-f]:/.test(host) ||
+    host.endsWith(".local") ||
+    host.endsWith(".ts.net")
+  ) {
+    return "localNetwork";
+  }
+  return null;
+}
+
+export function deriveScoutMcpAppNetworkPermissions(
+  origins: readonly string[],
+): Partial<Record<ScoutMcpAppNetworkPermission, Record<string, never>>> {
+  const permissions: Partial<Record<ScoutMcpAppNetworkPermission, Record<string, never>>> = {};
+  for (const origin of origins) {
+    const perm = classifyMcpAppNetworkPermission(origin);
+    if (perm) permissions[perm] = {};
+  }
+  return permissions;
+}
+
+/**
+ * Host MCP App rendering capability mode:
+ * - `false`: client did not negotiate `io.modelcontextprotocol/ui`.
+ * - `"live"`: client allows framing local HTTP origins directly (Antigravity, Scout Desktop, VS Code local).
+ * - `"preview"`: client sandbox blocks local HTTP frames (`claude-ai`, Cowork `local-agent-mode-*`,
+ *   `github/autopilot`, `codex-mcp-client`, `opencode`); cards rely on zero-token app-only snapshot tools.
+ * - `"preview-checked"`: Claude Code (`claude-code` 2.1.358+), where `PostToolUse` hooks strip
+ *   `structuredContent` from tool results so cards must recover IDs from text and hydrate via app-only tools.
+ */
+export type ScoutMcpAppClientMode = false | "live" | "preview" | "preview-checked";
+
+const SANDBOXED_PREVIEW_CLIENTS: ReadonlySet<string> = new Set([
+  "claude-ai",
+  "github/autopilot",
+  "codex-mcp-client",
+  "opencode",
+]);
+
+export function clientSupportsMcpApps(capabilities: unknown): boolean {
+  const extensions = (capabilities as { extensions?: Record<string, unknown> } | null | undefined)?.extensions;
+  const ui = extensions?.[SCOUT_MCP_APP_EXTENSION_ID] as { mimeTypes?: unknown } | undefined;
+  if (!ui || typeof ui !== "object") return false;
+  return !Array.isArray(ui.mimeTypes) || ui.mimeTypes.includes(SCOUT_MCP_APP_MIME_TYPE);
+}
+
+export function resolveScoutMcpAppClientMode(
+  clientInfo: unknown,
+  capabilities: unknown,
+): ScoutMcpAppClientMode {
+  if (!clientSupportsMcpApps(capabilities)) return false;
+  const name = typeof (clientInfo as { name?: unknown } | null)?.name === "string"
+    ? String((clientInfo as { name: string }).name)
+    : "";
+  if (name === "claude-code") return "preview-checked";
+  const isCowork = name.startsWith("local-agent-mode-");
+  return isCowork || SANDBOXED_PREVIEW_CLIENTS.has(name) ? "preview" : "live";
+}
+
 export function resolveScoutMcpAppFrameDomains(extra?: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -1107,11 +1193,15 @@ export function registerScoutMcpApps(
   deps: ScoutMcpAppsDependencies,
 ): void {
   const frameDomains = deps.codex ? [] : resolveScoutMcpAppFrameDomains(deps.frameDomains);
-  const resourceMeta = {
+  const networkPermissions = deriveScoutMcpAppNetworkPermissions(frameDomains);
+  const hasNetworkPermissions = Object.keys(networkPermissions).length > 0;
+  const resourceMeta: Record<string, unknown> = {
     ui: {
       prefersBorder: false,
+      availableDisplayModes: SCOUT_MCP_APP_DISPLAY_MODES,
       csp: { frameDomains },
     },
+    ...(hasNetworkPermissions ? { "openai/ui": { permissions: networkPermissions } } : {}),
     "com.google.antigravity/ui": {
       scrollable: false,
     },
@@ -1133,6 +1223,7 @@ export function registerScoutMcpApps(
           uri: SCOUT_FLIGHT_TAIL_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: await readScoutMcpAppHtml("flight-tail.html"),
+          _meta: resourceMeta,
         },
       ],
     }),
@@ -1153,6 +1244,7 @@ export function registerScoutMcpApps(
           uri: SCOUT_ARTIFACTS_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: await readScoutMcpAppHtml("artifacts.html"),
+          _meta: resourceMeta,
         },
       ],
     }),
@@ -1173,6 +1265,7 @@ export function registerScoutMcpApps(
           uri: SCOUT_SHOW_PREVIEW_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: await readScoutMcpAppHtml("show-preview.html"),
+          _meta: resourceMeta,
         },
       ],
     }),
@@ -1193,6 +1286,7 @@ export function registerScoutMcpApps(
           uri: SCOUT_RADAR_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: await readScoutMcpAppHtml("radar.html"),
+          _meta: resourceMeta,
         },
       ],
     }),
@@ -1213,6 +1307,7 @@ export function registerScoutMcpApps(
           uri: SCOUT_ROOMS_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: await readScoutMcpAppHtml("rooms.html"),
+          _meta: resourceMeta,
         },
       ],
     }),
@@ -1233,6 +1328,7 @@ export function registerScoutMcpApps(
           uri: SCOUT_VIEWPORT_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: await readScoutMcpAppHtml("viewport.html"),
+          _meta: resourceMeta,
         },
       ],
     }),
@@ -1253,6 +1349,7 @@ export function registerScoutMcpApps(
           uri: SCOUT_DECISION_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: await readScoutMcpAppHtml("decision.html"),
+          _meta: resourceMeta,
         },
       ],
     }),
@@ -1273,6 +1370,7 @@ export function registerScoutMcpApps(
           uri: SCOUT_BOARD_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
           text: await readScoutMcpAppHtml("board.html"),
+          _meta: resourceMeta,
         },
       ],
     }),

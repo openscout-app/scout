@@ -164,3 +164,11 @@ export {
   type IndexedSessionHarness,
   type IndexedSessionSidecarKind,
 } from "./transcript-descriptors.js";
+
+export type {
+  AntigravityHubConnection,
+  AntigravityModelOption,
+  DiscoverAntigravityHubOptions,
+} from "./antigravity-hub.js";
+export type * from "./harness-links.js";
+export type * from "./codex-queue.js";
