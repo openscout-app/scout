@@ -733,8 +733,11 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "tmux";
   }
 
-  if (harness === "claude" && process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim() === "claude_stream_json") {
-    return "claude_stream_json";
+  // stream-json by default; tmux when the agent card asks for it, or when
+  // OPENSCOUT_CLAUDE_TRANSPORT=tmux picks it for the host.
+  if (harness === "claude") {
+    const chosen = value ?? process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim();
+    return chosen === "tmux" ? "tmux" : "claude_stream_json";
   }
 
   return "tmux";

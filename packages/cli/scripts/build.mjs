@@ -598,6 +598,36 @@ if (existsSync(meshExtensionEntry)) {
   console.log(`  bundled extension mesh -> ${meshOutDir} (${meshDigest.slice(0, 12)})`);
 }
 
+// Stage generated IDE/ADE plugins into dist/plugins/ so both dev builds and
+// npm-installed production `scout update` / `scout deliver --apply --sweep`
+// runs can sync Antigravity sidecars, hooks, and ADE skills offline.
+const pluginsSourceDir = resolve(repoRoot, "plugins");
+const stagedPluginTargets = [
+  "antigravity",
+  "claude-code",
+  "claude-desktop",
+  "codex",
+  "cursor",
+  "hermes",
+  "opencode",
+  "t3-code",
+];
+if (existsSync(resolve(pluginsSourceDir, "antigravity", "plugin.json"))) {
+  const pluginsOutDir = resolve(outputDirectory, "plugins");
+  mkdirSync(pluginsOutDir, { recursive: true });
+  for (const targetName of stagedPluginTargets) {
+    const srcTarget = resolve(pluginsSourceDir, targetName);
+    if (existsSync(srcTarget)) {
+      cpSync(srcTarget, resolve(pluginsOutDir, targetName), { recursive: true });
+    }
+  }
+  const manifestIndex = resolve(pluginsSourceDir, "manifest.index.json");
+  if (existsSync(manifestIndex)) {
+    copyFileSync(manifestIndex, resolve(pluginsOutDir, "manifest.index.json"));
+  }
+  console.log(`  staged IDE/ADE plugins -> ${pluginsOutDir}`);
+}
+
 const hostManifest = {
   schema: "scout.host.manifest/v1",
   cliVersion: buildManifest.version ?? "0.0.0",

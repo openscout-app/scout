@@ -192,10 +192,10 @@ describe("choosing ACP or tmux for a cardless Antigravity ask", () => {
   });
 
   test("Claude's override does not move Antigravity, and the reverse", () => {
-    expect(resolveCardlessSessionSpawnTarget("agy", { claudeTransport: "claude_stream_json", cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: current }).transport)
+    expect(resolveCardlessSessionSpawnTarget("agy", { claudeTransport: "tmux", cwd: "/repo", isAntigravityFolderTrusted: trusted, antigravityVersion: current }).transport)
       .toBe("antigravity_acp");
     expect(resolveCardlessSessionSpawnTarget("claude", { antigravityTransport: "tmux", cwd: "/repo", isClaudeFolderTrusted: trusted }).transport)
-      .toBe("tmux");
+      .toBe("claude_stream_json");
   });
 });
 

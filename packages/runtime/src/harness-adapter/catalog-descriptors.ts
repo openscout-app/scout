@@ -213,8 +213,8 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       sessionFlag: "--resume",
     },
     sessionDefaults: {
-      defaultTransport: "tmux",
-      fallbackTransports: ["claude_stream_json"],
+      defaultTransport: "claude_stream_json",
+      fallbackTransports: ["tmux"],
     },
     capabilities: ["chat", "invoke", "deliver", "summarize", "review"],
   },

@@ -193,8 +193,9 @@ describe("scout update — arguments", () => {
 
   test("parses every supported flag", () => {
     expect(parseUpdateArgs(["--check", "-f", "--version=0.7.1", "--json"])).toEqual({
-      all: false, cliOnly: false, check: true, force: true, version: "0.7.1", help: false,
+      all: false, cliOnly: false, check: true, force: true, sweep: false, version: "0.7.1", help: false,
     });
+    expect(parseUpdateArgs(["--sweep"]).sweep).toBe(true);
     expect(parseUpdateArgs(["--cli-only"]).cliOnly).toBe(true);
     expect(parseUpdateArgs(["--tag", "v0.7.1"]).version).toBe("v0.7.1");
     expect(() => parseUpdateArgs(["--version"])).toThrow("--version needs a version");

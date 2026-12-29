@@ -469,7 +469,7 @@ function guessedOperatorName(): string {
 
 export const DEFAULT_OPERATOR_NAME = guessedOperatorName();
 const DEFAULT_CAPABILITIES: AgentCapability[] = ["chat", "invoke", "deliver"];
-const DEFAULT_TRANSPORT: RelayRuntimeTransport = "tmux";
+const DEFAULT_TRANSPORT: RelayRuntimeTransport = "claude_stream_json";
 const DEFAULT_TELEGRAM_MODE: TelegramBridgeMode = "polling";
 const DEFAULT_TELEGRAM_CONVERSATION_ID = "";
 const SETTINGS_VERSION = 1;
@@ -1086,10 +1086,10 @@ function normalizeTransport(
 
   if (harness === "claude") {
     const chosen = value ?? process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim();
-    if (chosen === "claude_stream_json" || (!chosen && fallback === "claude_stream_json")) {
-      return "claude_stream_json";
+    if (chosen === "tmux" || (!chosen && fallback === "tmux")) {
+      return "tmux";
     }
-    return "tmux";
+    return "claude_stream_json";
   }
 
   return harness === "grok" ? "tmux" : fallback;
