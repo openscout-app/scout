@@ -16,7 +16,7 @@ import {
   SubscriptionRegistry,
   flushPendingDeliveries,
   processControlEvent,
-  resolveAgentApiBin,
+  resolveAgentApiCommand,
   serveAntigravityAppSocket,
 } from "./bridge.mjs";
 
@@ -152,9 +152,10 @@ async function main() {
 
   const stateStore = new DeliveredStateStore(join(DATA_DIR, "state.json"));
   const subscriptionRegistry = new SubscriptionRegistry(join(DATA_DIR, "subscriptions.json"));
-  const agentapiBin = resolveAgentApiBin(process.env);
+  const agentapiCmd = resolveAgentApiCommand(process.env);
   const deliverer = new AgentApiDeliverer({
-    bin: agentapiBin,
+    bin: agentapiCmd.bin,
+    prefixArgs: agentapiCmd.prefixArgs,
     dryRun: DRY_RUN,
     log,
   });
@@ -170,7 +171,7 @@ async function main() {
     log(`agy-app socket unavailable (${error?.message || error?.name || "error"})`);
   }
 
-  log(`started (broker=${BROKER_URL}, dataDir=${DATA_DIR}, agentapi=${agentapiBin}, dryRun=${DRY_RUN})`);
+  log(`started (broker=${BROKER_URL}, dataDir=${DATA_DIR}, agentapi=${agentapiCmd.bin}, dryRun=${DRY_RUN})`);
   const deps = {
     stateStore,
     subscriptionRegistry,

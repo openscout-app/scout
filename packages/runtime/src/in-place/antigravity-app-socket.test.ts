@@ -45,6 +45,11 @@ describe("Antigravity App sidecar socket, steer-first delivery, and lock guard (
       bin: "/mock/agentapi",
       retryDelaysMs: [],
       exec: async (bin: string, args: string[]) => {
+        if (args[0] === "send-message" && args.includes("--as-user") && args.some((a) => a.startsWith("--title"))) {
+          const err = new Error("--title cannot be used with --as-user") as Error & { code?: number };
+          err.code = 1;
+          throw err;
+        }
         execCalls.push({ bin, args });
         if (args[0] === "new-conversation") {
           return { stdout: JSON.stringify({ response: { conversationId: createdId } }), stderr: "" };
@@ -97,7 +102,6 @@ describe("Antigravity App sidecar socket, steer-first delivery, and lock guard (
       expect(execCalls).toHaveLength(1);
       expect(execCalls[0]?.args).toEqual([
         "send-message",
-        "--title=Scout",
         "--as-user",
         createdId,
         "Steer into the active cloud task",
