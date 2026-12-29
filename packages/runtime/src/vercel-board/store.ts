@@ -1,4 +1,4 @@
-import type { ScoutDeliverRequest, VercelBoardPlanLineage } from "@openscout/protocol";
+import { VERCEL_BOARD_LABELS, type ScoutDeliverRequest, type VercelBoardPlanLineage } from "@openscout/protocol";
 import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
 import { VERCEL_BOARD_ROOM_ROUTER_SQL } from "./schema.js";
 
@@ -307,6 +307,17 @@ export class VercelBoardStore {
       WHERE connection_id = ?1 AND plan_id = ?2`)
       .run(input.connectionId, input.planId, nextLead, lineageJson, named ? null : existing.lastError, pending && JSON.stringify(pending), at);
     return this.plan(input.connectionId, input.planId)!;
+  }
+
+  /** A finished plan can gain tasks. Keep its cursor, and only reopen it for newer events on its own roots. */
+  reopenPlansWithUnreadEvents(connectionId: string, taskIds?: string[]): void {
+    const filter = taskIds ? "AND e.task_id IN (SELECT value FROM json_each(?2))" : "";
+    this.database.query(`UPDATE vercel_board_leads AS p SET done = 0
+      FROM vercel_board_task_events e JOIN vercel_board_messages m
+        ON m.connection_id = e.connection_id AND m.message_id = e.task_id
+      WHERE p.connection_id = ?1 AND p.done = 1 AND e.connection_id = p.connection_id AND e.rowid > p.cursor
+        AND m.origin = 'scout' AND json_extract(m.labels_json, '$."${VERCEL_BOARD_LABELS.plan}"') = p.plan_id ${filter}`)
+      .run(connectionId, ...(taskIds ? [JSON.stringify(taskIds)] : []));
   }
 
   /** The plans a connection follows, newest first. */

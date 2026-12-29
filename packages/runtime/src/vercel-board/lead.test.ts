@@ -107,8 +107,8 @@ async function runtime(options: { lead?: string; tasks?: number; plans?: string[
   await live.service.connect({ url: "http://127.0.0.1:9/board", id: "c1", channels: ["work"], credential: { backend: "env", key: "VERCEL_BOARD_TEST_TOKEN" } });
   const pump = () => live.service.pump("c1", { dispatch: false });
   await pump();
-  const plan = async (planId: string, lead = options.lead ?? "agent-new", count = options.tasks ?? 2) => (await live.service.plan({
-    connectionId: "c1", channel: "work", planningTaskId: planId, requestId: `req-${planId}`, actorId: "operator", lead,
+  const plan = async (planId: string, lead = options.lead ?? "agent-new", count = options.tasks ?? 2, requestId = `req-${planId}`) => (await live.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: planId, requestId, actorId: "operator", lead,
     tasks: Array.from({ length: count }, (_, index) => ({ text: `${planId} task ${index + 1}` })),
   })).tasks.map(task => task.taskId);
   const tasks = await plan("p");
@@ -263,6 +263,35 @@ test("a lead replaced while another plan's lead is being told does not get the n
   h.hooks.beforeSend = async () => { h.hooks.beforeSend = undefined; await h.setLead("agent-new"); };
   await expectSettled(h, [["agent-new", 1, "end"], ["agent-new", 1, "end"]]);
   expect(h.resolved).toEqual(["agent-new", "agent-new"]);
+});
+
+test("new work on a finished plan survives a lead pass before the next feed read", async () => {
+  const h = await runtime({ tasks: 1 });
+  h.finish(0);
+  await expectSettled(h, [["agent-new", 1, "end"]]);
+
+  // Extend the finished plan between the feed read and the next lead pass.
+  const other = await h.plan("other");
+  await h.pump();
+  h.finish(0, other);
+  let added: string[] = [];
+  h.hooks.beforeSend = async () => {
+    h.hooks.beforeSend = undefined;
+    added = await h.plan("p", "agent-new", 1, "extend-p");
+  };
+  await h.pump();
+  expect(added).toHaveLength(1);
+  const cursor = (await h.status()).cursor;
+  await h.pump();
+  expect(await h.status()).toMatchObject({ done: false, tasks: { open: 1 } });
+
+  // An older runtime committed the feed but left the plan closed at the previous cursor.
+  await h.restart(db => db.query("UPDATE vercel_board_leads SET done = 1, cursor = ?1 WHERE plan_id = 'p'").run(cursor));
+  await h.pump();
+  expect((await h.status()).done).toBe(false);
+  expect((await h.status("other")).done).toBe(true);
+  h.board.completeAs(added[0]!, h.board.principal, "Result 2");
+  await expectSettled(h, [["agent-new", 1, "end"], ["agent-new", 1, "end"], ["agent-new", 2, "end"]]);
 });
 
 test("a result that lands while the lead is being told is told next", async () => {

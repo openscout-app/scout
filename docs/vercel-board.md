@@ -356,6 +356,8 @@ self-serve.
   notice held. A new lead never gets a notice the old one may have received:
   while a receipt is unsettled, `lastError` says `request_outcome_unknown`
   and the plan waits.
+- Adding tasks to a finished plan reopens it when Scout reads the new events.
+  The lead keeps its place and only hears about the new work.
 - Turn it off for a connection with `"swarm": { "enabled": false }`, or for
   one channel with `"swarm": { "channels": { "scout/work": false } }`. In the
   CLI: `scout integration dispatcher vercel-board --connection <id> --swarm

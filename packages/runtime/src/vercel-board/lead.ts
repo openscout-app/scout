@@ -69,6 +69,7 @@ export interface VercelBoardLeadDeps {
 export class VercelBoardLead {
   private running: Promise<void> | null = null;
   private again = false;
+  private checkedBacklog = false;
 
   constructor(private readonly deps: VercelBoardLeadDeps) {}
 
@@ -104,6 +105,12 @@ export class VercelBoardLead {
 
   private async passOnce(): Promise<void> {
     const { connectionId, store } = this.deps;
+    // Repair an old close that raced a feed read before the upgrade.
+    // Subsequent reads reopen affected plans in the feed transaction.
+    if (!this.checkedBacklog) {
+      store.reopenPlansWithUnreadEvents(connectionId);
+      this.checkedBacklog = true;
+    }
     for (const { planId, done } of store.plans(connectionId)) {
       if (done) continue;
       // Telling one lead takes time, and the operator may name another meanwhile: read each plan when its turn comes.
