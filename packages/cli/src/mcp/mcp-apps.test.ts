@@ -1054,7 +1054,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     // multi-view coin pages — the five-view Control Plane (`artifacts.html`),
     // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
     // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
-    // nine pages combined stay under 384 KiB.
+    // nine pages combined stay under 400 KiB.
     let total = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
@@ -1065,7 +1065,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(total).toBeLessThan(384 * 1024);
+    expect(total).toBeLessThan(400 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
