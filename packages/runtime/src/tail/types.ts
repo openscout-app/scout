@@ -44,6 +44,9 @@ export type TailEvent = {
    *  the harness's own markup. Present when the source's adapter classifies
    *  prompts; render from this rather than parsing `summary`. */
   prompt?: ClassifiedPrompt;
+  /** Structured Codex automation heartbeat metadata when an assistant turn
+   *  unwrapped a `<heartbeat>` envelope, preserving `DONT_NOTIFY` quietness. */
+  heartbeat?: { automationId: string; quiet: boolean };
   /** The model the session runs, from what its transcript records (e.g.
    *  "claude-opus-5-5", "gpt-6.1-sol"). The latest one seen for the session
    *  when this line names none. Absent when the harness never records one. */

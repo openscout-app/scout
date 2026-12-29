@@ -61,7 +61,16 @@ const MCP_CLIENTS = [
   { name: "Claude Code", paths: [".claude.json", ".claude/settings.json"], fix: "scout mcp install --host claude --force" },
   { name: "Codex", paths: [".codex/config.toml"], fix: "scout mcp install --host codex --force" },
   { name: "Cursor", paths: [".cursor/mcp.json"], fix: jsonRegistration(".cursor/mcp.json") },
-  { name: "Antigravity", paths: [".gemini/antigravity/mcp_config.json"], fix: jsonRegistration(".gemini/antigravity/mcp_config.json") },
+  {
+    name: "Antigravity",
+    paths: [
+      ".gemini/config/plugins/scout/mcp_config.json",
+      ".gemini/config/mcp_config.json",
+      ".gemini/antigravity-cli/mcp_config.json",
+      ".gemini/antigravity/mcp_config.json",
+    ],
+    fix: "scout setup antigravity",
+  },
 ];
 
 async function mcpCheck(deps: Dependencies) {

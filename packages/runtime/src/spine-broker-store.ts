@@ -1427,7 +1427,7 @@ export class SpineBrokerStore {
       }
     }
     for (const row of msgRows) {
-      const msg = spineRecordToMessage(row);
+      const msg = this.hydrateMessageRow(row);
       if (options.actorId && msg.actorId !== options.actorId) continue;
       if (options.agentId && msg.actorId !== options.agentId) continue;
       if (options.conversationId && msg.conversationId !== options.conversationId) continue;
@@ -1439,7 +1439,7 @@ export class SpineBrokerStore {
         messageId: msg.id,
         actorId: msg.actorId,
         title: msg.class === "status" ? "Status update" : "Message posted",
-        summary: msg.body.replace(/\s+/g, " ").trim().slice(0, 240),
+        summary: (msg.body ?? "").replace(/\s+/g, " ").trim().slice(0, 240),
         payload: msg.metadata,
       });
     }

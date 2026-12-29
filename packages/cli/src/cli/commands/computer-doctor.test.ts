@@ -157,3 +157,28 @@ test("doctor fails host_agent with restart guidance when a stale ScoutComputer b
     fix: expect.stringContaining("scout computer start"),
   });
 });
+
+test("recognizes canonical Antigravity plugin MCP config and recommends scout setup antigravity when missing", async () => {
+  const { "/home/test/.gemini/antigravity/mcp_config.json": _legacy, ...withoutLegacyAgy } = config;
+  const withPlugin = fixture({
+    files: {
+      ...withoutLegacyAgy,
+      "/home/test/.gemini/config/plugins/scout/mcp_config.json": scoutConfig,
+    },
+  });
+  await withPlugin.run(["--strict", "--json"]);
+  expect(JSON.parse(withPlugin.lines[0]!)).toMatchObject({
+    ok: true,
+    summary: { pass: 6, warn: 0, fail: 0 },
+  });
+
+  const missingAgy = fixture({ files: withoutLegacyAgy });
+  await missingAgy.run(["--json"]);
+  const report = JSON.parse(missingAgy.lines[0]!);
+  expect(report.checks[5]).toMatchObject({
+    id: "mcp_clients",
+    status: "warn",
+    detail: expect.stringContaining("Antigravity: not registered"),
+    fix: "scout setup antigravity",
+  });
+});

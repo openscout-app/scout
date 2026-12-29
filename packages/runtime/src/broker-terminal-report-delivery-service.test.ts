@@ -198,12 +198,25 @@ test("report acknowledgement preserves other durable effects when runtime apply 
 });
 
 test("operator defaults have a durable requester notification, distinct from harness final replies", () => {
-  const flight = { ...terminal(), state: "completed" as const, output: "Proceeded with default: staging",
+  const flight = { ...terminal(), state: "completed" as const, summary: "Proceeded with default.",
+    output: "Proceeded with default: staging",
     error: undefined, metadata: { operatorOutcome: "proceeded_with_default" } };
   const prepared = prepareTerminalReport(flight, { ...invocation, metadata: { humanOwned: true } }, context);
   const intent = pendingTerminalReport(prepared);
   expect(intent?.message).toMatchObject({ class: "status", replyToMessageId: "request",
     metadata: { outcome: "proceeded_with_default" } });
-  expect(intent?.message.body).toContain("Proceeded with default: staging");
+  expect(intent?.message.body).toBe("Proceeded with default: staging");
+  // Pre-upgrade pending intents carrying the two-line body remain valid for delivery.
+  const legacyIntent = { ...intent!, message: { ...intent!.message, body: "Proceeded with default.\nProceeded with default: staging" } };
+  expect(pendingTerminalReport({ ...prepared, metadata: { ...prepared.metadata, terminalReport: legacyIntent } })?.message.body)
+    .toBe("Proceeded with default.\nProceeded with default: staging");
   expect(pendingTerminalReport({ ...prepared, metadata: { ...prepared.metadata, operatorOutcome: "answered" } })).toBeNull();
+
+  // Distinct summaries sharing a textual prefix without a delimiter boundary (e.g. "node 1" vs "node 10") must keep both lines.
+  const nonRedundant = prepareTerminalReport(
+    { ...terminal("f-node1", "failed"), summary: "Failed on node 1.", error: "Failed on node 10: timeout" },
+    invocation,
+    context,
+  );
+  expect(pendingTerminalReport(nonRedundant)?.message.body).toBe("Failed on node 1.\nFailed on node 10: timeout");
 });
