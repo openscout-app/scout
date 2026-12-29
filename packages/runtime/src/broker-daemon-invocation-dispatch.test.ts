@@ -309,7 +309,7 @@ describe("broker daemon invocation dispatch", () => {
     broker.harnesses.delete(firstHarness);
 
     const secondHarness = await broker.startBroker({ controlHome });
-    const snapshot = await broker.getJson<{
+    const readInvocation = () => broker.getJson<{
       invocation: { id: string; targetAgentId: string } | null;
       flight: {
         id: string;
@@ -325,6 +325,7 @@ describe("broker daemon invocation dispatch", () => {
       } | null;
     }>(secondHarness.baseUrl, "/v1/invocations/inv-restart-1");
 
+    const snapshot = await readInvocation();
     expect(snapshot.invocation).toEqual(expect.objectContaining({
       id: "inv-restart-1",
       targetAgentId: "ghost",
@@ -334,12 +335,15 @@ describe("broker daemon invocation dispatch", () => {
       targetAgentId: "ghost",
     }));
     expect(["waking", "queued"]).toContain(snapshot.flight?.state);
-    if (snapshot.flight?.state === "queued") {
-      expect(snapshot.flight.metadata?.dispatchOutcome).toEqual(expect.objectContaining({
-        status: "queued_until_online",
-        reason: "no_runnable_endpoint",
-      }));
-    }
+    // The route is readable during launch admission. A queued state alone
+    // does not mean the resolver has finished checking for an endpoint.
+    const parked = await broker.waitFor(readInvocation, result =>
+      result.flight?.metadata?.dispatchOutcome?.reason === "no_runnable_endpoint");
+    expect(parked.flight).toMatchObject({
+      id: snapshot.flight?.id,
+      state: "queued",
+      metadata: { dispatchOutcome: { status: "queued_until_online", reason: "no_runnable_endpoint" } },
+    });
 
     const lifecycle = await broker.getJson<{
       invocationId: string;
