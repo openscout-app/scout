@@ -166,8 +166,13 @@ releases them between turns, checks Claude folder trust per repository and
 connects directly to untrusted repositories, stops marking working agents as
 stalled, hardens Claude Desktop composer preflight and Accessibility checks,
 delivers in-place Antigravity sidecar wakes without incompatible `--title`
-flags, adds multi-harness wakes, Show feedback contracts, and MCP App
-local-network link fallbacks, adds an opt-in Cursor cloud sandbox adapter with
+flags, defaults Claude Code local sessions to `stream-json` with opt-in
+`scout deliver --sweep` and `scout update --sweep` host hygiene, derives CLI
+and runtime versions directly from package manifests, hydrates large
+blob-backed activity feed messages, unwraps Codex automation `<heartbeat>`
+summaries and Antigravity Radar paths, adds multi-harness wakes, Show feedback
+contracts, and MCP App local-network link fallbacks, adds an opt-in Cursor
+cloud sandbox adapter with
 idempotent cloud-start and Session Hub command retry deduplication, introduces
 host lifecycle dormancy, two-tier endpoint pruning, sleep reconciliation, and
 idle Claude `tmux` worker retirement, applies that lifecycle to the roster,
@@ -187,6 +192,9 @@ Install with `bun add -g @openscout/scout`.
 * Stream observed session file changes locally and over trusted mesh connections
 * Harden Claude Desktop composer preflight, rich-text readback, code-block submission, and Accessibility lease checks
 * Deliver in-place Antigravity sidecar wakes without `--title` on `--as-user` messages
+* Default Claude Code local sessions to `stream-json` and sweep stale plugins, broken or shadow shims, dead sidecar sockets, and idle cardless `tmux` panes via `scout deliver --sweep`
+* Derive CLI, runtime, and release script versions directly from package manifests without hardcoded version literals
+* Hydrate large blob-backed activity feed messages, deduplicate overlapping terminal status prefixes, unwrap Codex `<heartbeat>` summaries and Antigravity Radar file paths, and detect unified Antigravity plugin configs in `scout computer doctor`
 * Add multi-harness wakes, Show feedback contracts, cardless session registration exports, and MCP App local-network link fallbacks
 * Wake crew watcher setups only when repository or mission facts change
 * Project paired mobile agent rosters in bounded pages and trace reads
