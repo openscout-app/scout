@@ -609,6 +609,45 @@ test('HTTP response size and cancellation bounds fail closed', async()=>{
   const controller=new AbortController();controller.abort();
   const f=fixture();await expect(f.adapter.call('flight_get',{flightId:'f'},controller.signal)).rejects.toBeDefined();
 });
+test('HTTP asks keep the exact session, host, path hint and fork choice together', async () => {
+  const f = fixture();
+  const id = '5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38';
+  for (const input of [
+    { to: `build-host/claude/${id}` },
+    { targetSessionId: `build-host/claude/${id}` },
+    { to: `session:claude:${id}@build-host` },
+  ]) {
+    await f.adapter.call('ask', { ...input, body: 'continue in a fork', session: 'fork' });
+    expect(f.calls.at(-1)!.body).toMatchObject({
+      target: { kind: 'session_id', sessionId: id, host: 'build-host', harness: 'claude', forkIfLive: true },
+      targetSessionId: id, execution: { session: 'existing' },
+    });
+  }
+  await f.adapter.call('ask', { to: id, on: 'build-host', projectPath: '~/project', body: 'continue' });
+  expect(f.calls.at(-1)!.body).toMatchObject({
+    target: { kind: 'session_id', sessionId: id, host: 'build-host', projectPath: '~/project' },
+    targetSessionId: id, execution: { session: 'existing' },
+  });
+  await f.adapter.call('ask', { targetSessionId: 'session:tmux@pane', body: 'follow up', fyi: true });
+  expect(f.calls.at(-1)!.body.target).toMatchObject({ kind: 'session_id', sessionId: 'tmux@pane' });
+  expect(f.calls.at(-1)!.body.target.host).toBeUndefined();
+  expect(f.calls.at(-1)!.body.execution).toBeUndefined();
+});
+test('HTTP rejects conflicting hosts and ambiguous forks before contacting the runtime', async () => {
+  const f = fixture();
+  for (const input of [
+    { targetSessionId: 'build-host/claude/abc', on: 'other-box' },
+    { targetSessionId: 'native-thread', on: '...' },
+    { to: 'id:target', session: 'fork' },
+    { to: 'session:thread', session: 'fork', fyi: true },
+    { to: 'id:target', targetSessionId: 'thread', session: 'fork' },
+    { targetSessionId: 'build-host/claude/abc', on: 'cloud' },
+  ]) {
+    await expect(f.adapter.call('ask', { ...input, body: 'do not route' })).rejects.toThrow();
+  }
+  expect(f.calls).toHaveLength(0);
+});
+
 test('session targets remain exact continuations and work metadata is requester scoped',async()=>{
   const f=fixture();await f.adapter.call('ask',{to:'session:sess.exact',body:'continue',requestId:'same',workspace:'same',workItem:{title:'Task'}});
   const a=f.calls.at(-1)!.body;expect(a.targetSessionId).toBe('sess.exact');expect(a.execution.session).toBe('existing');

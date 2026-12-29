@@ -150,6 +150,58 @@ function parseObservedSessionRefTarget(rawValue: string): ScoutRouteTarget | nul
   };
 }
 
+// Radar exposes native UUIDs. Only bare v4/v7 IDs are shorthand here, so
+// @<label>, agent:<label> and id:<agent> remain explicit agent selectors.
+const NATIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function nativeSessionUuid(to: string | undefined): string | undefined {
+  const value = to?.trim();
+  return value && NATIVE_SESSION_UUID.test(value) ? value : undefined;
+}
+
+function mergeSessionHostQualifiers(
+  embeddedHost: string | undefined,
+  explicitHost: string | undefined,
+): { ok: true; host?: string } | { ok: false; message: string } {
+  const left = normalizeScoutSessionHost(embeddedHost);
+  const right = normalizeScoutSessionHost(explicitHost);
+  if (explicitHost !== undefined && !right) return { ok: false, message: "invalid session host" };
+  if (!left && !right) return { ok: true };
+  if (!left) return { ok: true, host: right };
+  if (!right || left === right) return { ok: true, host: left };
+  // Allow `<host>-<mesh>` node ids alongside `<host>` machine qualifiers, keeping the more specific one.
+  if (left.startsWith(`${right}-`)) return { ok: true, host: left };
+  if (right.startsWith(`${left}-`)) return { ok: true, host: right };
+  return {
+    ok: false,
+    message: `conflicting session host: target specifies "${embeddedHost}" while --on/on specifies "${explicitHost}"`,
+  };
+}
+
+type SessionRoute = Extract<ScoutRouteTarget, { kind: "session_id" }>;
+
+/** The CLI and the HTTP bridge must deliver the same exact-session target. */
+export function qualifyScoutSessionTarget(
+  parsed: SessionRoute,
+  options: { host?: string; sessionProjectPath?: string; forkIfLive?: boolean } = {},
+): { ok: true; target: SessionRoute } | { ok: false; message: string } {
+  const merged = mergeSessionHostQualifiers(parsed.host, options.host);
+  if (!merged.ok) return merged;
+  const host = merged.host;
+  const projectPath = options.sessionProjectPath?.trim() || parsed.projectPath?.trim();
+  const base = parsed.harness ? `session:${parsed.harness}:${parsed.sessionId}` : `session:${parsed.sessionId}`;
+  return {
+    ok: true,
+    target: {
+      ...parsed,
+      ...(host ? { host } : {}),
+      ...(projectPath ? { projectPath } : {}),
+      ...(options.forkIfLive ? { forkIfLive: true } : {}),
+      value: host ? `${base}@${host}` : (parsed.value ?? base),
+    },
+  };
+}
+
 function parseSessionRouteTarget(rawValue: string): ScoutRouteTarget | null {
   const value = rawValue.replace(/^@+/, "");
   if (!isRouteValue(value)) {

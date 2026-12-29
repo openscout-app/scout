@@ -2,7 +2,7 @@ import { validateTaskAsk } from "@openscout/protocol";
 import { basename, resolve } from "node:path";
 
 import {
-  normalizeScoutSessionHost,
+  qualifyScoutSessionTarget,
   parseScoutComposerRouteTarget,
   flightCompletion,
   resolveRuntimeProfileFromTo,
@@ -331,24 +331,6 @@ export function isExactSessionTargetInput(to: string | undefined): boolean {
   return parseScoutComposerRouteTarget(trimmed)?.kind === "session_id";
 }
 
-function mergeSessionHostQualifiers(
-  embeddedHost: string | undefined,
-  explicitHost: string | undefined,
-): { ok: true; host?: string } | { ok: false; message: string } {
-  const left = normalizeScoutSessionHost(embeddedHost);
-  const right = normalizeScoutSessionHost(explicitHost);
-  if (!left && !right) return { ok: true };
-  if (!left) return { ok: true, host: right };
-  if (!right || left === right) return { ok: true, host: left };
-  // Allow `<host>-<mesh>` node ids alongside `<host>` machine qualifiers, keeping the more specific one.
-  if (left.startsWith(`${right}-`)) return { ok: true, host: left };
-  if (right.startsWith(`${left}-`)) return { ok: true, host: right };
-  return {
-    ok: false,
-    message: `conflicting session host: target specifies "${embeddedHost}" while --on/on specifies "${explicitHost}"`,
-  };
-}
-
 function renderedAskTarget(target: ScoutRouteTarget): string {
   switch (target.kind) {
     case "agent_id":
@@ -395,20 +377,8 @@ function askTargetFor(
     return { kind: "target_handle", handle: parsed.handle, ...(parsed.value ? { value: parsed.value } : {}) };
   }
   if (parsed.kind === "session_id") {
-    const mergedHost = mergeSessionHostQualifiers(parsed.host, sessionQualifiers?.host);
-    const host = mergedHost.ok ? mergedHost.host : parsed.host;
-    const forkIfLive = Boolean(parsed.forkIfLive || sessionQualifiers?.forkIfLive);
-    const projectPath = sessionQualifiers?.sessionProjectPath?.trim() || parsed.projectPath?.trim();
-    const base = parsed.harness ? `session:${parsed.harness}:${parsed.sessionId}` : `session:${parsed.sessionId}`;
-    return {
-      kind: "session_id",
-      sessionId: parsed.sessionId,
-      ...(parsed.harness ? { harness: parsed.harness } : {}),
-      ...(host ? { host } : {}),
-      ...(projectPath ? { projectPath } : {}),
-      ...(forkIfLive ? { forkIfLive: true } : {}),
-      value: host ? `${base}@${host}` : (parsed.value ?? base),
-    };
+    const result = qualifyScoutSessionTarget(parsed, sessionQualifiers);
+    return result.ok ? result.target : null;
   }
   if (parsed.kind === "agent_label") {
     return { kind: "agent_label", label: parsed.label };
@@ -582,7 +552,7 @@ const submitAsk: ScoutAskHandler = async (command, brokerUrl) => {
   if (isSessionTo && host && !isCloudHostTarget) {
     const parsedSession = parseScoutComposerRouteTarget(nativeSessionUuid(requestedTo) ? `session:${requestedTo}` : requestedTo);
     if (parsedSession?.kind === "session_id") {
-      const merged = mergeSessionHostQualifiers(parsedSession.host, host);
+      const merged = qualifyScoutSessionTarget(parsedSession, { host });
       if (!merged.ok) {
         return {
           ok: false,
