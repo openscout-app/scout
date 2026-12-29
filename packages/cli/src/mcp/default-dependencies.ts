@@ -11,6 +11,8 @@ import { resolveScoutSenderId } from "../lib/core/broker/sender.ts";
 // Loaded by the first tool call that needs them. See lazy.ts.
 const agentDirectory = deferred(() => import("./agent-directory.ts"));
 const agents = deferred(() => import("../lib/core/agents.ts"));
+const ask = deferred(() => import("../lib/core/broker/ask.ts"));
+const askInline = deferred(() => import("../lib/core/broker/ask-inline.ts"));
 const board = deferred(() => import("../lib/core/broker/board.ts"));
 const crew = deferred(() => import("../lib/core/crew.ts"));
 const flights = deferred(() => import("../lib/core/broker/flights.ts"));
@@ -29,7 +31,13 @@ const transport = deferred(() => import("../lib/core/broker/transport.ts"));
 
 /** One value, so a tool can tell the default handler from an injected one. */
 export const defaultScoutAskHandler: ScoutMcpDependencies["scoutAskHandler"] =
-  lazyCall(() => import("../lib/core/broker/ask.ts"), "scoutAskHandler");
+  lazyCall(ask, "scoutAskHandler");
+export const waitInlineForAskReceipt = lazyCall(askInline, "waitInlineForAskReceipt");
+
+/** Keep the first Ask and its recovery path available from the moment the shared listener opens. */
+export async function loadAskModules(): Promise<void> {
+  await Promise.all([ask(), askInline(), flights(), runtimeRead(), crew()]);
+}
 
 export function defaultScoutMcpDependencies(
   env: NodeJS.ProcessEnv,

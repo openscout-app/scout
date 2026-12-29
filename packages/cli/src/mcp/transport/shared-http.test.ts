@@ -421,7 +421,8 @@ describe.if(process.platform === "darwin")("shared server", () => {
     let attempts = 0;
     let effects = 0;
     const { home } = codexHomeWithRollout(directory);
-    const env = { HOME: directory, CODEX_HOME: home, OPENSCOUT_STATE_DIR: directory, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1" };
+    // The critical path cannot depend on when the background timer fires.
+    const env = { HOME: directory, CODEX_HOME: home, OPENSCOUT_STATE_DIR: directory, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_MCP_PRELOAD: "0" };
     const originalFetch = globalThis.fetch;
     const previousUrl = process.env.OPENSCOUT_BROKER_URL;
     try {

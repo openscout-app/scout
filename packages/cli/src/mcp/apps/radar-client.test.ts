@@ -170,3 +170,120 @@ test("Radar renders hosts view in the same ledger geometry", async () => {
   const opened = await card.click("host:edge-box-1");
   expect(opened).toContain("Tailscale offline");
 });
+
+test("Radar surfaces recent sessions, renders harness and branch provenance, and switches Local / Fleet / Hosts modes inline", async () => {
+  const now = Date.now();
+  const card = await radarCard((params) => {
+    if (params.name === "scout_radar_snapshot" && params.arguments?.mode === "fleet") {
+      return {
+        content: [],
+        structuredContent: {
+          mode: "fleet",
+          machines: [{ host: "studio-box", local: true }, { host: "build-box", local: false }],
+          waitingOnOperator: [],
+          workingNow: [
+            {
+              identity: { nodeId: "build-node", harness: "antigravity", nativeSessionId: "s-fleet" },
+              host: "build-box",
+              local: false,
+              title: "Audit MCP layout geometry",
+              repoName: "scout",
+              branch: "fix/radar",
+              headline: "Checking CSS containers",
+              activity: { state: "working", lastActivityAt: now - 10_000 },
+            },
+          ],
+          recentlyFinished: [
+            {
+              session: {
+                identity: { nodeId: "studio-node", harness: "codex", nativeSessionId: "s-recent" },
+                host: "studio-box",
+                local: true,
+                title: "Tighten session list alignment",
+                repoName: "scout",
+                branch: "main",
+                activity: { state: "idle", lastActivityAt: now - 300_000 },
+              },
+            },
+          ],
+        },
+      };
+    }
+    if (params.name === "scout_radar_snapshot" && params.arguments?.mode === "hosts") {
+      return {
+        content: [],
+        structuredContent: {
+          mode: "hosts",
+          machines: [
+            { host: "studio-box", local: true, reach: "answering", activity: { working: 0, liveSessions: 1 }, projects: { total: 2 } },
+            { host: "build-box", local: false, reach: "answering", activity: { working: 1, liveSessions: 2 }, projects: { total: 4 } },
+          ],
+        },
+      };
+    }
+    return { content: [], structuredContent: {} };
+  });
+
+  // Initial local snapshot with only recent/idle sessions (0 working) still renders the recent session row instead of hiding it.
+  const initial = await card.result({
+    content: [{ type: "text", text: "Radar" }],
+    structuredContent: {
+      nodeId: "studio-node",
+      totalMatched: 1,
+      sessions: [
+        {
+          identity: { nodeId: "studio-node", harness: "codex", nativeSessionId: "s-idle" },
+          title: "Tighten session list alignment",
+          repoName: "scout",
+          branch: "main",
+          activity: { state: "idle", lastActivityAt: now - 180_000 },
+        },
+      ],
+    },
+    _meta: { "openscout/web": "http://127.0.0.1:43120" },
+  });
+
+  expect(initial).toContain("1 recent session");
+  expect(initial).toContain("Tighten session list alignment");
+  expect(initial).toContain("Codex · scout <code>@main</code>");
+  expect(initial).toContain('data-key="mode:fleet"');
+
+  // Switch inline to Fleet without an LLM round-trip.
+  const fleetHtml = await card.click("mode:fleet");
+  expect(card.calls[0]).toMatchObject({ name: "scout_radar_snapshot", arguments: { mode: "fleet" } });
+  expect(fleetHtml).toContain("1 working — 1 idle · 2 machines");
+  expect(fleetHtml).toContain("Audit MCP layout geometry");
+  expect(fleetHtml).toContain("Antigravity · scout <code>@fix/radar</code> · build-box");
+  expect(fleetHtml).toContain("Recent");
+
+  // Switch inline to Hosts.
+  const hostsHtml = await card.click("mode:hosts");
+  expect(card.calls[1]).toMatchObject({ name: "scout_radar_snapshot", arguments: { mode: "hosts" } });
+  expect(hostsHtml).toContain("2 of 2 machines answering");
+  expect(hostsHtml).toContain("1 working · 2 sessions");
+});
+
+test("Radar hides Fleet and Hosts scope switcher when running in runtime-free local sweep mode", async () => {
+  const card = await radarCard();
+  const swept = await card.result({
+    content: [{ type: "text", text: "Sweep" }],
+    structuredContent: {
+      nodeId: "local",
+      totalMatched: 1,
+      sessions: [
+        {
+          identity: { nodeId: "local", harness: "claude", nativeSessionId: "s-sweep" },
+          title: "Offline sweep session",
+          repoName: "payments",
+          branch: "main",
+          activity: { state: "working", lastActivityAt: Date.now() - 15_000 },
+        },
+      ],
+    },
+    _meta: { "openscout/sweep": { open: 0, read: "Read on this machine without the Scout runtime." } },
+  });
+
+  expect(swept).toContain("Offline sweep session");
+  expect(swept).not.toContain('data-key="mode:fleet"');
+  expect(swept).not.toContain('data-key="mode:hosts"');
+});

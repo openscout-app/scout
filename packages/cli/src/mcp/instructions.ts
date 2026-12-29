@@ -15,7 +15,7 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- Scout Swarms: for one agent, use `ask`; for coordinated multi-agent work, use `work_start` (`scout work --swarm`) with `panel`, `relay`, `bakeoff`, `pool`, or `sweep` (preview with `dryRun: true` / `--dry-run`); read `scout-swarm/SKILL.md`.",
   "- Only look up recipients (`agent_search`, `host_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
   "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
-  "- Where's my stuff (\"where did we discuss X?\", \"what happened in that session?\", \"catch me up on Y\"): search first. Scout indexes native Claude, Codex, Kimi and Antigravity sessions in place on each mesh host (nothing is imported or copied). Find: `scout search query \"<topic>\"` (`--on <host>` for another machine; warm once with `scout search index --days 3`). Peek: `session_radar` then `session_peek`. Resume: `ask` with `targetSessionId`. Never grep raw `~/.claude` or `~/.codex` logs.",
+  "- Where's my stuff (\"where did we discuss X?\", \"what happened in that session?\", \"catch me up on Y\"): search first. Scout indexes native Claude, Codex, Kimi and Antigravity sessions in place on each mesh host (nothing is imported or copied). Find: `scout search query \"<topic>\"` (`--on <host>` for another machine; warm once with `scout search index --days 3`). Peek: `session_radar` (renders the interactive Radar card inline on MCP Apps hosts; keep text beside it to one sentence) then `session_peek`. Resume: `ask` with `targetSessionId`. Never grep raw `~/.claude` or `~/.codex` logs.",
   "- Long waits (>90s): run `scout wait <flightId> --timeout 1800` in the background for zero-polling reactive wakeup (or use `wait` / `flight_get` for short waits and progress keepalives). Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
   "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"regular\"` drives the Scout profile in normal Chrome; set up once with `scout browser setup`) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
@@ -59,7 +59,12 @@ function sessionSearchLine(options: { radarTools: string[]; hasHistory: boolean;
     "Scout indexes native Claude, Codex, Kimi and Antigravity sessions in place on each mesh host (nothing is imported or copied).",
     `Find: ${find}; warm once with \`scout search index --days 3\`.`,
   ];
-  if (options.radarTools.length > 0) parts.push(`Peek: ${options.radarTools.map((t) => `\`${t}\``).join(" then ")}.`);
+  if (options.radarTools.length > 0) {
+    const formatted = options.radarTools.map((t) =>
+      t === "session_radar" ? "`session_radar` (renders the interactive Radar card inline on MCP Apps hosts; keep text beside it to one sentence)" : `\`${t}\``,
+    );
+    parts.push(`Peek: ${formatted.join(" then ")}.`);
+  }
   if (options.hasAsk) parts.push("Resume: `ask` with `targetSessionId`.");
   parts.push("Never grep raw `~/.claude` or `~/.codex` logs.");
   return parts.join(" ");
@@ -104,6 +109,7 @@ export function buildScoutMcpInstructions(
   const hasComputer = hasBrowser || hasDrive || wmTools.length > 0 || toolFilter("scua_act");
   const hasQuery = toolFilter("query");
   const hasBoard = toolFilter("board_read");
+  const hasArtifactView = toolFilter("artifact_view");
   const hasBoardInline = !options.shared && toolFilter("show_board_inline");
   const hasCoord = hasAsk || hasWorkStart || hasReply || waitTools.length > 0 || lookupTools.length > 0 || hasShow;
 
@@ -188,6 +194,14 @@ export function buildScoutMcpInstructions(
   }
   if (hasShow) {
     lines.push("- Visual progress, before/after captures, or diagrams: publish with `show` after writing and checking the files first (never reveal an empty page), and include the clickable URL in your reply.");
+  }
+  if (hasArtifactView) {
+    const inlineExamples = ["session_radar", "board_read"].filter(toolFilter).map((t) => `\`${t}\``);
+    lines.push(
+      inlineExamples.length > 0
+        ? `- Persistent Scout side panel: \`artifact_view\` opens the side panel / control plane; use ${inlineExamples.join(" or ")} when the user wants an inline view in chat.`
+        : "- Persistent Scout side panel: `artifact_view` opens the Scout side panel / control plane.",
+    );
   }
   if (hasQuery) {
     lines.push(

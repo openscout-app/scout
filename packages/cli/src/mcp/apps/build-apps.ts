@@ -35,9 +35,14 @@ async function bundleScript(entry: string): Promise<string> {
     throw new Error(`Failed to bundle ${entry}:\n${messages}`);
   }
   const code = await result.outputs[0].text();
-  // One tab per level instead of two spaces: as readable, and about 5% smaller.
+  // One tab per level instead of two spaces, without bundler path banners, split one-line guards,
+  // or double blank lines: clean for directory review, and ~8% smaller across the nine pages.
   return code
+    .replace(/^\/\/ (?:packages|node_modules)\/[^\n]*\n/gm, "")
     .replace(/^(?: {2})+/gm, (indent) => "\t".repeat(indent.length / 2))
+    .replace(/^(\t*if \([^\n;{}]+\))\n\t+((?:return|continue|break|throw)\b[^\n;{}]*;)$/gm, "$1 $2")
+    .replace(/\n{2,}/g, "\n")
+    .trim()
     .replaceAll("</script>", "<\\/script>");
 }
 
@@ -56,7 +61,7 @@ function wrapCard(title: string, scriptCode: string, work = false, css = cardCss
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 ${constraints}<title>${title}</title>
-<style>${pruneCss(css, scriptCode)}</style>
+<style>${pruneCss(css, scriptCode).replace(/,\s+/g, ",").replace(/\s*\{\s*/g, "{").replace(/\n{2,}/g, "\n").trim()}</style>
 </head>
 <body>
 <div id="app"></div>

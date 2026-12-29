@@ -4,13 +4,12 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Scout Decision</title>
-<style>
-:root{--c-bg:var(--color-background-primary, oklch(0.998 0.001 286));--c-ink:var(--color-text-primary, oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary, oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.475 0.0138 285.9) 62%, oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.82 0.008 286) 48%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.82 0.008 286) 85%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.22 0.004 286) 3.5%, oklch(0.998 0.001 286)));--c-ok:var(--color-text-success, oklch(0.48 0.13 150));--c-warn:var(--color-text-warning, oklch(0.50 0.10 85));--c-bad:var(--color-text-danger, oklch(0.52 0.20 27));color-scheme:light;
+<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.475 0.0138 285.9) 62%,oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light;
 --sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
 --fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
-:root[data-theme="dark"]{--c-bg:var(--color-background-primary, oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary, oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary, oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.79 0.0129 286.1) 55%, oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 55%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 90%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.96 0.0013 286.4) 5%, oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success, oklch(0.76 0.115 155));--c-warn:var(--color-text-warning, oklch(0.82 0.15 85));--c-bad:var(--color-text-danger, oklch(0.72 0.18 25));color-scheme:dark}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.79 0.0129 286.1) 55%,oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
@@ -33,7 +32,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
-.c-btn:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
+.c-btn:focus-visible{outline:2px solid var(--c-muted);outline-offset:1px}
 .c-kv{display:grid;grid-template-columns:72px minmax(0,1fr);gap:4px 10px;margin:8px 0 0;font-size:12px}
 .c-kv dt{color:var(--c-muted)}
 .c-kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
@@ -56,16 +55,13 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-skdot{width:7px;height:7px;border-radius:50%}
 .c-skage{width:28px}
 @media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
-@media (pointer:coarse){:root{--rh:44px;--bh:40px}}
-</style>
+@media (pointer:coarse){:root{--rh:44px;--bh:40px}}</style>
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
-var PROTOCOL_VERSION = "2026-01-26";
+<script type="module">var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
-
 class ProtocolError extends Error {
 	code;
 	data;
@@ -76,7 +72,6 @@ class ProtocolError extends Error {
 		this.data = data;
 	}
 }
-
 class BridgeError extends Error {
 	code;
 	constructor(code, message) {
@@ -90,8 +85,7 @@ function isObject(value) {
 }
 var timeoutError = (reason = "Request timed out") => new BridgeError("REQUEST_TIMEOUT", String(reason));
 function normalizeResult(method, result) {
-	if (!isObject(result))
-		return result;
+	if (!isObject(result)) return result;
 	const { resultType: _omit, ...next } = result;
 	if (method === "tools/call" && next.content === undefined)
 		next.content = [];
@@ -102,7 +96,6 @@ function normalizeToolResult(params) {
 	result.content ??= [];
 	return result;
 }
-
 class App {
 	appInfo;
 	appCapabilities;
@@ -132,8 +125,7 @@ class App {
 		return this.hostContext;
 	}
 	async connect() {
-		if (this.connected)
-			throw new Error("Already connected");
+		if (this.connected) throw new Error("Already connected");
 		this.connected = true;
 		window.addEventListener("message", this.listener);
 		try {
@@ -145,8 +137,7 @@ class App {
 					protocolVersion: PROTOCOL_VERSION
 				}
 			});
-			if (result === undefined)
-				throw new Error("Invalid initialize result");
+			if (result === undefined) throw new Error("Invalid initialize result");
 			this.hostCapabilities = result.hostCapabilities;
 			this.hostInfo = result.hostInfo;
 			this.hostContext = result.hostContext;
@@ -159,8 +150,7 @@ class App {
 		}
 	}
 	close() {
-		if (!this.connected)
-			return;
+		if (!this.connected) return;
 		this.connected = false;
 		window.removeEventListener("message", this.listener);
 		for (const request of [...this.pending.values()]) {
@@ -214,8 +204,7 @@ class App {
 					reject(error);
 				},
 				cancel: (error) => {
-					if (!this.pending.has(id))
-						return;
+					if (!this.pending.has(id)) return;
 					settle();
 					this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
 					reject(error);
@@ -231,40 +220,33 @@ class App {
 		});
 	}
 	notify(method, params) {
-		if (!this.connected)
-			throw new BridgeError("NOT_CONNECTED", "Not connected");
+		if (!this.connected) throw new BridgeError("NOT_CONNECTED", "Not connected");
 		this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
 	}
 	post(message) {
 		window.parent.postMessage(message, "*");
 	}
 	receive(event) {
-		if (event.source !== window.parent)
-			return;
-		const message = event.data;
-		if (!isObject(message) || message.jsonrpc !== "2.0")
-			return;
-		const id = message.id;
-		const hasId = typeof id === "string" || typeof id === "number";
-		if (hasId && (("result" in message) || ("error" in message))) {
-			this.receiveResponse(message);
-		} else if (typeof message.method === "string" && hasId) {
-			this.receiveRequest(id, message.method, message.params);
-		} else if (typeof message.method === "string" && !("id" in message)) {
-			this.receiveNotification(message.method, message.params);
-		}
+		if (event.source !== window.parent) return;
+		const msg = event.data;
+		if (!isObject(msg) || msg.jsonrpc !== "2.0") return;
+		const id = msg.id, hasId = typeof id === "string" || typeof id === "number";
+		if (hasId && (("result" in msg) || ("error" in msg)))
+			this.receiveResponse(msg);
+		else if (typeof msg.method === "string" && hasId)
+			this.receiveRequest(id, msg.method, msg.params);
+		else if (typeof msg.method === "string" && !("id" in msg))
+			this.receiveNotification(msg.method, msg.params);
 	}
 	receiveResponse(message) {
-		const id = Number(message.id);
-		const request = this.pending.get(id);
-		if (!request)
-			return;
+		const req = this.pending.get(Number(message.id));
+		if (!req) return;
 		if ("result" in message) {
-			request.resolve(normalizeResult(request.method, message.result));
+			req.resolve(normalizeResult(req.method, message.result));
 			return;
 		}
-		const error = isObject(message.error) ? message.error : {};
-		request.reject(new ProtocolError(typeof error.code === "number" ? error.code : 0, typeof error.message === "string" ? error.message : "Unknown error", error.data));
+		const err = isObject(message.error) ? message.error : {};
+		req.reject(new ProtocolError(typeof err.code === "number" ? err.code : 0, typeof err.message === "string" ? err.message : "Unknown error", err.data));
 	}
 	receiveRequest(id, method, _params) {
 		if (method === "ping") {
@@ -298,12 +280,10 @@ class App {
 		}
 	}
 	receiveProgress(params) {
-		if (!isObject(params))
-			return;
+		if (!isObject(params)) return;
 		const { progressToken, ...progress } = params;
 		const request = this.pending.get(Number(progressToken));
-		if (!request?.onprogress)
-			return;
+		if (!request?.onprogress) return;
 		if (request.resetTimeoutOnProgress) {
 			clearTimeout(request.timer);
 			request.timer = setTimeout(() => request.cancel(timeoutError()), request.timeout);
@@ -315,8 +295,7 @@ class App {
 		let lastWidth = 0;
 		let lastHeight = 0;
 		const measure = () => {
-			if (scheduled)
-				return;
+			if (scheduled) return;
 			scheduled = true;
 			requestAnimationFrame(() => {
 				scheduled = false;
@@ -350,16 +329,12 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 			root.style.setProperty(name, value);
 	}
 }
-
-// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
 	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 function scoutMark() {
 	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
-
-// packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
 	const caps = app.getHostCapabilities();
 	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -373,23 +348,18 @@ async function openWorkLink(app, url) {
 				arguments: { workId, origin: url.origin }
 			});
 			const receipt = result.structuredContent;
-			if (!result.isError && receipt?.opened === true)
-				return "opened";
+			if (!result.isError && receipt?.opened === true) return "opened";
 		} catch {}
 	}
-	if (!caps?.openLinks)
-		return "failed";
+	if (!caps?.openLinks) return "failed";
 	try {
 		const result = await app.openLink({ url: url.href });
-		if (result.isError)
-			return "failed";
+		if (result.isError) return "failed";
 		return preferLocal ? "unconfirmed" : "opened";
 	} catch {
 		return "failed";
 	}
 }
-
-// packages/cli/src/mcp/apps/card.ts
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
@@ -408,11 +378,9 @@ function skeleton(count = 3) {
 	return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
 }
 function age(ms, now = Date.now()) {
-	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)
-		return "";
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
 	const seconds = Math.max(0, Math.round((now - ms) / 1000));
-	if (seconds < 45)
-		return "now";
+	if (seconds < 45) return "now";
 	if (seconds < 3600)
 		return `${Math.max(1, Math.round(seconds / 60))}m`;
 	if (seconds < 86400)
@@ -420,14 +388,12 @@ function age(ms, now = Date.now()) {
 	return `${Math.round(seconds / 86400)}d`;
 }
 function recoverStrippedStructuredContent(result) {
-	if (!result || result.structuredContent && Object.keys(result.structuredContent).length)
-		return null;
+	if (!result || result.structuredContent && Object.keys(result.structuredContent).length) return null;
 	const text = resultText(result, 2000);
 	const flightId = /\b(flt[_-][\w.-]+)\b/.exec(text)?.[1];
 	const workId = /\b(wrk[_-][\w.-]+)\b/.exec(text)?.[1];
 	const show = /\b(https?:\/\/[^\s<>)"']+\/show\/([\da-f-]{36}))\b/i.exec(text);
-	if (!flightId && !workId && !show)
-		return null;
+	if (!flightId && !workId && !show) return null;
 	const out = { recoveredFromText: true };
 	if (flightId)
 		out.flightId = flightId;
@@ -445,8 +411,7 @@ function resultText(result, max = 400) {
 }
 function readBuild(result) {
 	const raw = result?._meta?.[BUILD_META_KEY];
-	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
-		return null;
+	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string") return null;
 	const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
 	const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
 	return {
@@ -457,8 +422,7 @@ function readBuild(result) {
 }
 function readWeb(result) {
 	const raw = result?._meta?.[WEB_META_KEY];
-	if (typeof raw !== "string")
-		return null;
+	if (typeof raw !== "string") return null;
 	try {
 		const url = new URL(raw);
 		return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
@@ -470,7 +434,6 @@ function runtimeUnavailable(result) {
 	return result?._meta?.[RUNTIME_META_KEY] === "unavailable";
 }
 var INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
-
 class Card {
 	name;
 	draw;
@@ -541,10 +504,8 @@ class Card {
 	}
 	can(capability) {
 		const caps = this.app.getHostCapabilities();
-		if (capability === "links")
-			return Boolean(caps?.openLinks);
-		if (capability === "tools")
-			return Boolean(caps?.serverTools);
+		if (capability === "links") return Boolean(caps?.openLinks);
+		if (capability === "tools") return Boolean(caps?.serverTools);
 		return Boolean(caps?.message);
 	}
 	footer(note, actions) {
@@ -553,15 +514,10 @@ class Card {
 			this.actions.set(action.id, action);
 		const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
 		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
-		const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
-		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
-		const buttons = shown.map((action) => {
-			const off = action.disabled || action.needsSelection && !this.selected;
-			return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
-		}).join("");
+		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>` : "";
+		const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || a.needsSelection && !this.selected ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
 		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
-		if (!note && !label && !buttons)
-			return fallback;
+		if (!note && !label && !buttons) return fallback;
 		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
 	}
 	page(path) {
@@ -571,8 +527,7 @@ class Card {
 		return typeof url === "string" && url !== "";
 	}
 	async open(url) {
-		if (!url)
-			return;
+		if (!url) return;
 		const href = typeof url === "string" ? url : url.href;
 		let parsed = null;
 		try {
@@ -581,21 +536,18 @@ class Card {
 			parsed = null;
 		}
 		if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-			if (await openWorkLink(this.app, parsed) === "opened")
-				return;
+			if (await openWorkLink(this.app, parsed) === "opened") return;
 		} else if (this.can("links")) {
 			try {
 				const result = await this.app.openLink({ url: href });
-				if (!result?.isError)
-					return;
+				if (!result?.isError) return;
 			} catch {}
 		}
 		this.linkFallback = href;
 		this.render();
 	}
 	async say(text) {
-		if (!this.can("message"))
-			return false;
+		if (!this.can("message")) return false;
 		try {
 			const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
 			return !result?.isError;
@@ -630,11 +582,9 @@ class Card {
 			this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
 	}
 	key(event) {
-		if (event.key !== "Enter" && event.key !== " ")
-			return;
+		if (event.key !== "Enter" && event.key !== " ") return;
 		const row = event.target?.closest("[data-key]");
-		if (!row)
-			return;
+		if (!row) return;
 		event.preventDefault();
 		this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
 		this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
@@ -646,8 +596,6 @@ function noRuntime(card, what) {
 		{ id: "setup", label: "Set up Scout", primary: true, run: () => card.say("Help me set up Scout on this machine.") }
 	]);
 }
-
-// packages/cli/src/mcp/apps/decision-client.ts
 var views = null;
 var failure = null;
 var card = new Card("Decision", draw);
@@ -671,21 +619,17 @@ function options(v) {
 }
 function answerText(v) {
 	const a = v.answer;
-	if (!a)
-		return null;
+	if (!a) return null;
 	const said = str(a.text) ?? str(a.answer);
-	if (!said)
-		return null;
+	if (!said) return null;
 	return `${said}${a.by === "default" ? " (default)" : ""}${typeof a.at === "number" ? ` · ${age(a.at)} ago` : ""}`;
 }
 function draw() {
 	if (failure) {
-		if (failure.down)
-			return noRuntime(card, "Decisions");
+		if (failure.down) return noRuntime(card, "Decisions");
 		return header("Decision") + empty("Scout could not read decisions.", failure.text) + card.footer(null, [openInbox()]);
 	}
-	if (!views)
-		return header("Decision", null, "reading…") + skeleton(2);
+	if (!views) return header("Decision", null, "reading…") + skeleton(2);
 	const open = views.filter(isOpen);
 	const shown = open[0] ?? (views.length === 1 ? views[0] : null);
 	if (!shown) {
@@ -725,7 +669,6 @@ card.start({
 		}
 		card.render();
 	}
-});
-</script>
+});</script>
 </body>
 </html>

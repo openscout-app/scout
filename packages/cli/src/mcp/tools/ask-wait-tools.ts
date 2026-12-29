@@ -41,7 +41,7 @@ import {
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
 import { buildExactTargetIdsDiagnostic } from "../target-text.ts";
-import { defaultScoutAskHandler } from "../default-dependencies.ts";
+import { defaultScoutAskHandler, waitInlineForAskReceipt } from "../default-dependencies.ts";
 import { lazyCall } from "../lazy.ts";
 import type { McpServerContext } from "../context.ts";
 import { appendContextSpliceToBody, buildCallerContextSplice, ContextSpliceError } from "../../lib/core/broker/context-splice.ts";
@@ -99,7 +99,6 @@ const diagnosePreciseTargetLabel = lazyCall(() => import("../agent-directory.ts"
 const formatWatch = lazyCall(() => import("../../lib/watch-flags.ts"), "formatWatch");
 const reportFallbackRun = lazyCall(() => import("../../lib/core/broker/transport.ts"), "reportFallbackRun");
 const resolveCliCrewRoleForAsk = lazyCall(() => import("../../lib/core/crew.ts"), "resolveCliCrewRoleForAsk");
-const waitInlineForAskReceipt = lazyCall(() => import("../../lib/core/broker/ask-inline.ts"), "waitInlineForAskReceipt");
 
 const PROFILE_HARNESS_HINTS: Record<string, string> = {
   opus: "claude",
