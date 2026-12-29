@@ -40,6 +40,14 @@ describe("resolveSelfSessionIdentity", () => {
       .toEqual({ kind: "identified", identity: { harness: "claude", sessionId: "claude-1", agentId: "worker" } });
   });
 
+  test("an inner session of the same harness cannot borrow its parent's unconfirmed worker registration", () => {
+    const nested = { ...above("claude"), nestedInSameHarness: (name: string) => name === "claude" };
+    expect(resolveSelfSessionIdentity(MANAGED_CLAUDE, "worker", nested))
+      .toEqual({ kind: "identified", identity: { harness: "claude", sessionId: "claude-1" } });
+    expect(resolveSelfSessionIdentity({ OPENSCOUT_HARNESS: "claude" }, "worker", nested))
+      .toEqual({ kind: "unidentified" });
+  });
+
   test("several harnesses stay ambiguous without decisive process evidence", () => {
     const both = { ...CLAUDE, ...CODEX };
     expect(resolveSelfSessionIdentity(both, undefined, above(undefined)).kind).toBe("ambiguous");

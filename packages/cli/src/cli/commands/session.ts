@@ -280,8 +280,8 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
   }
   if (positional.length > 1) throw new ScoutCliError("session address takes at most one selector");
 
-  const broker = await loadScoutBrokerContextResult();
-  if (!broker.ok) throw new ScoutCliError(`could not read the Scout broker: ${broker.detail}`);
+  const broker = await loadScoutBrokerContextResult(undefined, { scope: "directory" });
+  if (!broker.ok) throw new ScoutCliError(`could not read the Scout runtime: ${broker.detail}`);
   const { node, snapshot } = broker.context;
   const endpoints = Object.values(snapshot.endpoints);
 
@@ -315,7 +315,7 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
     addresses,
     ...(addresses.length === 0
       ? {
-          note: "No broker-attached session matches. Only sessions registered with this runtime have addresses; read-only sessions from `scout radar` need `scout session intake` or `scout session send`. Another host's sessions appear only once that host shares them.",
+          note: "No attached session matches. Only sessions registered with this runtime have addresses; read-only sessions from `scout radar` need `scout session intake` or `scout session send`. Another host's sessions appear only once that host shares them.",
         }
       : {}),
   };
@@ -335,11 +335,18 @@ async function resolveSelfSessionAddress(
     || (resolveHerdrAgentName(context.env)
       ? await resolveScoutSenderId(null, defaultScoutContextDirectory(context), context.env)
       : undefined);
+  let table: ReturnType<typeof readProcessTable> | undefined;
+  const processes = () => table ??= readProcessTable();
   const caller = resolveSelfSessionIdentity(context.env, agentId, {
     recognized: LIVE_TERMINAL_HARNESSES,
     nearest: () => {
-      const rows = readProcessTable();
+      const rows = processes();
       return rows.has(process.pid) ? findHarnessAncestor(rows, process.pid)?.harness ?? null : undefined;
+    },
+    nestedInSameHarness: harness => {
+      const rows = processes();
+      const inner = findHarnessAncestor(rows, process.pid);
+      return inner?.harness === harness && findHarnessAncestor(rows, inner.ppid)?.harness === harness;
     },
   });
   const base = { ok: true, action: "session_address", selector: null, scope: "self" } as const;

@@ -189,6 +189,6 @@ describe("scout session address: explicit selectors", () => {
     expect(listed.addresses.map((entry) => entry.actorId).sort()).toEqual(["far-agent", "folder-agent"]);
     const missing = JSON.parse(await address(CODEX_ENV, all, [CODEX_ID])) as Payload;
     expect(missing).toMatchObject({ scope: "selector", count: 0 });
-    expect(missing.note).toContain("No broker-attached session matches");
+    expect(missing.note).toContain("No attached session matches");
   });
 });

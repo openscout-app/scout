@@ -35,6 +35,8 @@ export type HarnessAncestry = {
   recognized: readonly string[];
   /** The nearest harness above this command, null for none, undefined when the tree cannot be read. */
   nearest: () => string | null | undefined;
+  /** Two copies of the same harness can share a single managed agent variable. */
+  nestedInSameHarness?: (harness: CallerHarnessName) => boolean;
 };
 
 /**
@@ -57,7 +59,10 @@ export function resolveSelfSessionIdentity(
     claim = chosen;
   }
   // The agent id belongs to the harness Scout launched, not to one nested in it.
-  const ownAgentId = !pinnedHarness || !claim || claim.harness === pinnedHarness ? agentId : undefined;
+  const inherited = agentId && claim && (
+    (pinnedHarness && claim.harness !== pinnedHarness) || ancestry.nestedInSameHarness?.(claim.harness)
+  );
+  const ownAgentId = inherited ? undefined : agentId;
   if (!claim?.sessionId && !ownAgentId) return { kind: "unidentified" };
   return { kind: "identified", identity: { ...claim, ...(ownAgentId ? { agentId: ownAgentId } : {}) } };
 }
