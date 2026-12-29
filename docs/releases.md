@@ -155,8 +155,9 @@ headline bullet.
 Scout 0.12.2 adds change-gated crew watcher setups for projects and missions,
 sends work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`
 while returning early from Codex Cloud starts and attaching existing cloud
-sessions, keeps Ask and Board deliveries recoverable across updates and
-restarts, unifies cross-machine observed session discovery across mesh hosts
+sessions, keeps Ask and Board deliveries and handoffs recoverable across
+updates, retries, and restarts while resolving a caller's own session address,
+unifies cross-machine observed session discovery across mesh hosts
 with canonical `<nodeId>/<harness>/<sessionId>` routing, `session="fork"`, and
 trailing-dot MagicDNS peer URL normalization, upgrades the inline Radar MCP App
 with zero-token scope switching, wide side-panel layout, and shared MCP module
@@ -191,6 +192,7 @@ Install with `bun add -g @openscout/scout`.
 * Add crew watchers, mobile roster projection, and Codex voice history
 * Send work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`, return early from Codex Cloud starts, and attach existing cloud sessions
 * Keep Ask and Board deliveries recoverable across updates and restarts
+* Keep Board plan handoffs accurate across retries, resolve a caller's own session return address in `scout session address --json`, preserve exact fork targets across MCP transports, and drain interrupted Claude `stream-json` output before queued prompts
 * Unify cross-machine session discovery in `search`, accept `<nodeId>/<harness>/<sessionId>` refs and `session="fork"` in `ask`, and strip trailing root dots from MagicDNS peer URLs
 * Upgrade the inline Radar MCP App with scope switching and Peek, fix wide side-panel layout, and prewarm shared MCP modules
 * Stream observed session file changes locally and over trusted mesh connections
