@@ -876,8 +876,6 @@ class ClaudeStreamJsonSession {
 
   private process: ChildProcessWithoutNullStreams | null = null;
 
-  private lineBuffer = "";
-
   private activeTurn: ActiveTurn | null = null;
 
   // Claude stream-json has no steer primitive; overlapping broker asks cue here.
@@ -1082,7 +1080,6 @@ class ClaudeStreamJsonSession {
     this.process = null;
     this.starting = null;
     this.startGeneration += 1;
-    this.lineBuffer = "";
     this.resumedSessionId = null;
 
     await stop?.();
@@ -1197,14 +1194,17 @@ class ClaudeStreamJsonSession {
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
 
+    // An interrupted child can be replaced before it finishes its last line.
+    // Those bytes are not the start of this child's output, here or in the log.
+    let unfinishedLine = "";
+    void appendBoundedLog(this.stdoutLogPath, "\n").catch(() => undefined);
     child.stdout.on("data", (chunk: string) => {
       if (this.process !== child) {
         return;
       }
       void appendBoundedLog(this.stdoutLogPath, redactSecrets(chunk)).catch(() => undefined);
-      this.lineBuffer += chunk;
-      const lines = this.lineBuffer.split("\n");
-      this.lineBuffer = lines.pop() ?? "";
+      const lines = (unfinishedLine + chunk).split("\n");
+      unfinishedLine = lines.pop() ?? "";
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) {
@@ -1222,7 +1222,6 @@ class ClaudeStreamJsonSession {
         return;
       }
       this.process = null;
-      this.lineBuffer = "";
       if (this.activeTurn) {
         const turn = this.activeTurn;
         this.activeTurn = null;

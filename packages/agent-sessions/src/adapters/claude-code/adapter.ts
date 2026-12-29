@@ -86,6 +86,16 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   private pendingAnswers = new Map<string, (answer: string[]) => void>();
   private pendingInterrupt: PendingInterrupt | null = null;
   private pendingPrompts: Prompt[] = [];
+  /**
+   * An interrupt reached the current child. Claude's results do not name their
+   * turn, so a late one for the stopped turn reads like the next turn's own,
+   * and every result after it is one turn off. This child gets no more prompts.
+   */
+  private childWasInterrupted = false;
+  /** Settles once the child that takes over after an interrupt runs or fails. */
+  private replacement: Promise<void> | null = null;
+  /** The open turn's prompt while it waits for the replacement child. */
+  private heldPrompt: string | null = null;
   private flushPromptTimer: ReturnType<typeof setTimeout> | null = null;
   private seenResultUuids = new Set<string>();
   private handlingHarnessOutput = false;
@@ -139,6 +149,11 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   }
 
   async start(): Promise<void> {
+    if (await this.launch()) this.setStatus("active");
+  }
+
+  /** Start a child, to continue `nativeId` or as the session options say. */
+  private async launch(nativeId?: string): Promise<boolean> {
     const args = [
       "--print",
       "--input-format", "stream-json",
@@ -178,10 +193,11 @@ export class ClaudeCodeAdapter extends BaseAdapter {
 
     // Resume an existing Claude Code session if specified. `forkSession`
     // branches off it so the resumed session itself is left unchanged.
-    const resumeId = this.config.options?.["resume"] as string | undefined;
+    const resumeId = nativeId ?? this.config.options?.["resume"] as string | undefined;
     if (resumeId) {
       args.push("--resume", resumeId);
-      if (this.config.options?.["forkSession"] === true) {
+      // A replacement child continues the fork; it does not branch again.
+      if (!nativeId && this.config.options?.["forkSession"] === true) {
         args.push("--fork-session");
       }
     }
@@ -202,7 +218,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       ...this.config.env,
     });
     // The session may have been closed while the credential was read.
-    if (this.session.status === "closed") return;
+    if (this.hasEnded()) return false;
     const claudeExecutable = resolveClaudeExecutable(env);
 
     // Its own process group, so MCP servers and tools it starts end with it.
@@ -211,12 +227,17 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       env,
       ownedGroup: true,
     });
+    if (this.hasEnded()) {
+      await stopChild(child);
+      return false;
+    }
     this.process = child;
+    this.childWasInterrupted = false;
     this.stderrTail = [];
 
-    this.readStdout();
+    this.readStdout(child);
     child.readStderrLines((line) => {
-      if (!line.trim()) return;
+      if (this.process !== child || !line.trim()) return;
       this.stderrTail.push(line);
       if (this.stderrTail.length > STDERR_TAIL_LINES) this.stderrTail.shift();
     });
@@ -232,7 +253,6 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       }
       this.clearPendingInterrupt();
       this.clearFlushPromptTimer();
-      this.pendingPrompts = [];
       if (code !== 0) {
         const tail = this.stderrTail.join("\n").trim();
         this.failSession(new Error(
@@ -242,20 +262,30 @@ export class ClaudeCodeAdapter extends BaseAdapter {
           + (tail ? `: ${tail}` : ""),
         ));
       } else {
+        const unread = this.pendingPrompts.splice(0);
         this.emitNormalized(this.normalizer.ingest({
           source: "adapter_control",
           sequence: this.sequence++,
           event: "transport_closed",
         }));
+        for (const prompt of unread) this.refusePrompt(prompt, "Claude Code exited before it read this prompt.");
         this.setStatus("closed");
       }
     });
 
-    this.setStatus("active");
+    return true;
+  }
+
+  private hasEnded(): boolean {
+    return this.shuttingDown || this.session.status === "closed" || this.session.status === "error";
+  }
+
+  private canTakePrompt(): boolean {
+    return !this.hasEnded() && (this.replacement !== null || this.process?.stdin.writable === true);
   }
 
   send(prompt: Prompt): void {
-    if (this.shuttingDown || this.session.status === "closed" || this.session.status === "error" || !this.process?.stdin.writable) {
+    if (!this.canTakePrompt()) {
       this.emitAdapterError(new Error("Claude Code process not running"));
       return;
     }
@@ -278,9 +308,22 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   }
 
   private dispatchPrompt(prompt: Prompt): void {
-    if (this.shuttingDown || this.session.status === "closed" || this.session.status === "error" || !this.process?.stdin.writable) {
+    if (!this.canTakePrompt()) {
       this.emitAdapterError(new Error("Claude Code process not running"));
       return;
+    }
+
+    if (this.childWasInterrupted && this.process) {
+      const nativeId = this.conversationToResume();
+      if (!nativeId) {
+        // Sends from this turn's listeners wait their turn, as after any stop.
+        this.scheduleFlushNextPendingPrompt();
+        this.refusePrompt(prompt, this.config.options?.["persistSession"] === false
+          ? "Claude did not get this prompt. An earlier turn was stopped, and this conversation is not saved, so no new process can continue it safely. Start a new session."
+          : "Claude did not get this prompt. An earlier turn was stopped before Claude named the conversation, so no new process can continue it safely. Start a new session.");
+        return;
+      }
+      this.replacement = this.replaceChild(this.process, nativeId);
     }
 
     // Build the content — text or array with images/files. (stdin side effect)
@@ -315,7 +358,11 @@ export class ClaudeCodeAdapter extends BaseAdapter {
 
     // Write prompt to stdin BEFORE emitting turn:start so a reentrant
     // interrupt() inside a turn:start listener always follows the prompt.
-    if (!this.writeStdin(msg)) {
+    // While a replacement child starts, the turn opens and its prompt waits, so
+    // it can be stopped or failed like any other turn meanwhile.
+    if (this.replacement) {
+      this.heldPrompt = msg;
+    } else if (!this.writeStdin(msg)) {
       return;
     }
 
@@ -328,6 +375,62 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     }));
   }
 
+  /**
+   * The conversation a new child can continue: the one Claude reported, else
+   * the one it was launched to write. A fork's ID is only known once reported.
+   */
+  private conversationToResume(): string | null {
+    const options = this.config.options;
+    if (options?.["persistSession"] === false) return null;
+    const observed = this.claudeSessionId ?? this.normalizer.getClaudeSessionId();
+    if (observed) return observed;
+    const launched = options?.["resume"]
+      ? options["forkSession"] === true ? null : options["resume"]
+      : options?.["claudeSessionId"];
+    return typeof launched === "string" && launched.trim() ? launched.trim() : null;
+  }
+
+  /** Give a prompt Claude will never read a failed turn of its own. */
+  private refusePrompt(prompt: Prompt, reason: string): void {
+    this.emitNormalized([
+      ...this.normalizer.ingest({
+        source: "adapter_control",
+        sequence: this.sequence++,
+        event: "prompt_accepted",
+        payload: { text: prompt.text },
+      }),
+      ...this.normalizer.ingest({
+        source: "adapter_control",
+        sequence: this.sequence++,
+        event: "transport_error",
+        payload: { message: reason },
+      }),
+    ]);
+  }
+
+  /**
+   * Continue the conversation in a new child. Only `this.process` is read, so
+   * the old child's remaining output cannot reach the next turn, and every
+   * error the new child reports is that turn's own. The old child exits first:
+   * two must not write one transcript.
+   */
+  private async replaceChild(interrupted: HarnessProcess, nativeId: string): Promise<void> {
+    this.process = null;
+    try {
+      await stopChild(interrupted);
+      if (!this.hasEnded()) await this.launch(nativeId);
+    } catch (error) {
+      this.failSession(error instanceof Error ? error : new Error(String(error)));
+    } finally {
+      this.replacement = null;
+    }
+    const prompt = this.heldPrompt;
+    this.heldPrompt = null;
+    if (prompt !== null && !this.writeStdin(prompt)) {
+      this.failSession(new Error("Claude Code exited before it could read the prompt"));
+    }
+  }
+
   interrupt(): void {
     // Stop the turn through the stream-json control protocol. SIGINT ends a
     // headless Claude Code process, which closes the session with the turn.
@@ -338,6 +441,19 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       return;
     }
     if (this.pendingInterrupt !== null) {
+      return;
+    }
+    if (this.replacement !== null) {
+      if (this.heldPrompt === null) return;
+      // Claude never read this prompt, so there is no result to wait for. End
+      // the turn after the caller returns: it may be a turn:start listener.
+      this.heldPrompt = null;
+      this.scheduleFlushNextPendingPrompt();
+      queueMicrotask(() => this.emitNormalized(this.normalizer.ingest({
+        source: "adapter_control",
+        sequence: this.sequence++,
+        event: "interrupt",
+      })));
       return;
     }
     if (!this.process?.stdin.writable) {
@@ -377,6 +493,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     this.clearPendingInterrupt();
     this.clearFlushPromptTimer();
     this.pendingPrompts = [];
+    this.heldPrompt = null;
     this.pendingAnswers.clear();
     const child = this.process;
     this.process = null;
@@ -387,17 +504,8 @@ export class ClaudeCodeAdapter extends BaseAdapter {
         event: "transport_closed",
       }));
     }
-    if (child) {
-      if (!child.killed) {
-        child.kill("SIGTERM");
-      }
-      const exited = await waitForSubprocessExit(child, 1_000);
-      if (!exited) {
-        child.kill("SIGKILL");
-        await waitForSubprocessExit(child, 250);
-      }
-      await child.stopOwnedGroup?.().catch(() => undefined);
-    }
+    await this.replacement;
+    if (child) await stopChild(child);
     this.setStatus("closed");
   }
 
@@ -405,9 +513,11 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   // Persistent stdout reader
   // ---------------------------------------------------------------------------
 
-  private readStdout(): void {
-    this.process?.readStdoutLines(
-      (line) => this.handleStdoutLine(line),
+  private readStdout(child: HarnessProcess): void {
+    child.readStdoutLines(
+      (line) => {
+        if (this.process === child) this.handleStdoutLine(line);
+      },
       // Wait for onExit before classifying an open turn. Stdout EOF can arrive
       // before the process exit code; only the exit status distinguishes a
       // clean transport close from a failed transport.
@@ -430,7 +540,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
    * Filesystem topology and stdin writeback remain shell side effects.
    */
   private handleHarnessPayload(payload: unknown): void {
-    if (this.shuttingDown || this.session.status === "error" || this.session.status === "closed") {
+    if (this.hasEnded()) {
       return;
     }
 
@@ -466,6 +576,10 @@ export class ClaudeCodeAdapter extends BaseAdapter {
           if (oldest !== undefined) this.seenResultUuids.delete(oldest);
         }
       }
+      // A turn stopped before init still names its conversation here.
+      if (!this.claudeSessionId && typeof record.session_id === "string" && record.session_id.trim()) {
+        this.claudeSessionId = record.session_id.trim();
+      }
     }
 
     if (
@@ -475,6 +589,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       && this.currentTurn?.id === this.pendingInterrupt.turnId
     ) {
       this.clearPendingInterrupt();
+      this.childWasInterrupted = true;
       const isInterruptTermination = record.subtype === "error_during_execution"
         && !hasExplicitResultError(record);
       if (isInterruptTermination) {
@@ -661,7 +776,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       this.pendingPrompts = [];
       return;
     }
-    if (!this.process?.stdin.writable) {
+    if (!this.canTakePrompt()) {
       if (this.pendingPrompts.length > 0) {
         this.failSession(new Error("Claude Code process stdin became unwritable before queued prompt could be sent"));
       }
@@ -710,7 +825,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
         this.currentTurn = event.turn;
       }
       if (event.event === "turn:end") {
-        this.clearPendingInterrupt();
+        if (this.clearPendingInterrupt()) this.childWasInterrupted = true;
         this.currentTurn = null;
         this.pendingAnswers.clear();
         endedTurn = true;
@@ -728,7 +843,8 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     }
     this.clearPendingInterrupt();
     this.clearFlushPromptTimer();
-    this.pendingPrompts = [];
+    const unread = this.pendingPrompts.splice(0);
+    this.heldPrompt = null;
     this.pendingAnswers.clear();
     const child = this.process;
     this.process = null;
@@ -742,6 +858,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       event: "transport_error",
       payload: { message: error.message },
     }));
+    for (const prompt of unread) this.refusePrompt(prompt, error.message);
     this.emitAdapterError(error);
     this.setStatus("error");
   }
@@ -754,8 +871,13 @@ export class ClaudeCodeAdapter extends BaseAdapter {
 
 export const createAdapter = (config: AdapterConfig) => new ClaudeCodeAdapter(config);
 
-async function waitForSubprocessExit(child: HarnessProcess, timeoutMs: number): Promise<boolean> {
-  return await child.waitForExit(timeoutMs);
+async function stopChild(child: HarnessProcess): Promise<void> {
+  if (!child.killed) child.kill("SIGTERM");
+  if (!await child.waitForExit(1_000)) {
+    child.kill("SIGKILL");
+    await child.waitForExit(250);
+  }
+  await child.stopOwnedGroup?.().catch(() => undefined);
 }
 
 function resolveClaudeResumeContext(config: AdapterConfig): ClaudeResumeContext | null {

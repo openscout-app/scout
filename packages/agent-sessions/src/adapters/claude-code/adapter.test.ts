@@ -351,15 +351,15 @@ for await (const line of rl) {
 
     await adapter.start();
     adapter.send({ sessionId: adapter.session.id, text: "start" });
-    await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+    adapter.send({ sessionId: adapter.session.id, text: "queued" });
+    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 2);
 
+    // The prompt Claude never read is reported too, not dropped with the queue.
+    expect(collector.events.flatMap((event) => event.event === "turn:end" ? [event.status] : []))
+      .toEqual(["stopped", "failed"]);
     expect(collector.events).toContainEqual(expect.objectContaining({
-      event: "turn:end",
-      status: "stopped",
-    }));
-    expect(collector.events).not.toContainEqual(expect.objectContaining({
-      event: "turn:end",
-      status: "completed",
+      event: "block:start",
+      block: expect.objectContaining({ type: "error", message: "Claude Code exited before it read this prompt." }),
     }));
 
     await adapter.shutdown();
@@ -372,11 +372,12 @@ for await (const line of rl) {
     // Exits on SIGINT, as headless Claude Code does, so a signal would close the session.
     writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
 import readline from "node:readline";
+import { readFileSync, writeFileSync } from "node:fs";
 process.on("SIGINT", () => process.exit(130));
 const out = (record) => console.log(JSON.stringify(record));
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let prompts = 0;
-let interrupts = 0;
+let { prompts, interrupts } = process.argv.includes("--resume") ? JSON.parse(readFileSync("counts.json", "utf8")) : { prompts: 0, interrupts: 0 };
+const save = () => writeFileSync("counts.json", JSON.stringify({ prompts, interrupts }));
 for await (const line of rl) {
   if (!line.trim()) continue;
   const record = JSON.parse(line);
@@ -386,12 +387,15 @@ for await (const line of rl) {
       continue;
     }
     interrupts += 1;
+    save();
     out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
     out({ type: "result", subtype: "error_during_execution", is_error: true });
     if (${duplicate === "pipe"}) out({ type: "result", subtype: "error_during_execution", is_error: true });
     continue;
   }
   prompts += 1;
+  save();
+  out({ type: "system", subtype: "init", session_id: "interrupt-test" });
   out({ type: "stream_event", event: { type: "message_start" } });
   out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
   out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: prompts === 1 ? "partial" : "still here:" + interrupts } } });
@@ -694,6 +698,7 @@ for await (const line of rl) {
   }
   const text = record.message.content;
   received.push(text);
+  out({ type: "system", subtype: "init", session_id: "queue-test" });
   out({ type: "stream_event", event: { type: "message_start" } });
   out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
   out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "seen:" + received.join(",") } } });
@@ -808,14 +813,14 @@ for await (const line of rl) {
 
     writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
 import readline from "node:readline";
+import { appendFileSync, readFileSync } from "node:fs";
 const out = (record) => console.log(JSON.stringify(record));
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const stdinOrder = [];
 let mode = "";
 for await (const line of rl) {
   if (!line.trim()) continue;
   const record = JSON.parse(line);
-  stdinOrder.push(record.type === "control_request" ? "interrupt" : "user:" + record.message.content);
+  appendFileSync("stdin-order", (record.type === "control_request" ? "interrupt" : "user:" + record.message.content) + "|");
   if (record.type === "control_request") {
     if (mode === "immediate-interrupt") {
       out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
@@ -831,6 +836,7 @@ for await (const line of rl) {
   }
   const text = record.message.content;
   mode = text;
+  out({ type: "system", subtype: "init", session_id: "round-3-test" });
   if (text === "fail-immediately-bare") {
     out({ type: "result", subtype: "error_during_execution", is_error: true });
     continue;
@@ -838,7 +844,7 @@ for await (const line of rl) {
   if (text === "record-order") {
     out({ type: "stream_event", event: { type: "message_start" } });
     out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
-    out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "order:" + stdinOrder.join("|") } } });
+    out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "order:" + readFileSync("stdin-order", "utf8") } } });
     out({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
     out({ type: "result", subtype: "success", is_error: false });
     continue;
@@ -938,6 +944,239 @@ for await (const line of rl) {
     expect(adapter2.session.status).toBe("error");
     expect(errors2.some((error) => /stdin became unwritable/i.test(error.message))).toBe(true);
     await adapter2.shutdown();
+  });
+
+  // A stopped turn can report twice, and the second report carries nothing that
+  // names its turn. This child holds that late error until the worst moment:
+  // after it has read the next prompt, or, when it is being replaced, after the
+  // next turn has opened. A prompt answered by the late error gets its own
+  // answer only when the child reads one more, so a reader that takes results
+  // in order stays one behind. It keeps its conversation on disk as Claude does.
+  function startLateErrorSession(options: Record<string, unknown> = {}, env: Record<string, string> = {}) {
+    const root = mkdtempSync(join(tmpdir(), "openscout-claude-late-"));
+    tempPaths.add(root);
+    writeFakeClaudeExecutable(root, `#!/usr/bin/env bun
+import readline from "node:readline";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : null;
+const log = (entry) => appendFileSync("wire.jsonl", JSON.stringify({ pid: process.pid, ...entry }) + "\\n");
+const out = (record) => console.log(JSON.stringify(record));
+const bareError = { type: "result", subtype: "error_during_execution", is_error: true };
+const source = flag("--resume");
+const id = source && !args.includes("--fork-session") ? source : flag("--session-id") ?? crypto.randomUUID();
+const saved = (name) => name + ".conversation";
+log({ launch: args });
+if (source && (!existsSync(saved(source)) || process.env.FAKE_RESUME === "fail")) {
+  console.error("No conversation found with session ID: " + source);
+  process.exit(1);
+}
+const conversation = source ? JSON.parse(readFileSync(saved(source), "utf8")) : [];
+let late = null;
+let owed = [];
+const releaseLate = () => { const released = late; late = null; if (released) out(released); return released !== null; };
+process.on("SIGTERM", () => { releaseLate(); log({ stopped: true }); process.exit(0); });
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const record = JSON.parse(line);
+  if (record.type === "control_request") {
+    out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
+    out(bareError);
+    late = bareError;
+    continue;
+  }
+  const text = record.message.content;
+  log({ prompt: text });
+  conversation.push(text);
+  if (!args.includes("--no-session-persistence")) writeFileSync(saved(id), JSON.stringify(conversation));
+  if (process.env.FAKE_ID !== "none") out({ type: "system", subtype: "init", session_id: id });
+  for (const record of owed.splice(0)) out(record);
+  const answer = text === "fail" ? [bareError]
+    : text === "fail loudly" ? [{ ...bareError, errors: ["the real reason"] }]
+    : [{ type: "assistant", message: { content: [{ type: "text", text: conversation.join(" > ") }] } },
+      ...(text.startsWith("hold") ? [] : [{ type: "result", subtype: "success", is_error: false }])];
+  if (process.env.FAKE_LATE === "after content") out(answer.shift());
+  if (releaseLate()) owed = answer;
+  else for (const record of answer) out(record);
+}
+`);
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      cwd: root,
+      env: { PATH: `${root}:${originalPath ?? ""}`, OPENSCOUT_CLAUDE_BIN: join(root, "claude"), ...env },
+      options,
+    });
+    const collector = createEventCollector();
+    const errors: string[] = [];
+    adapter.on("event", (event) => collector.push(event));
+    adapter.on("error", (error) => errors.push(error.message));
+    const send = (text: string) => adapter.send({ sessionId: adapter.session.id, text });
+    const wire = () => readFileSync(join(root, "wire.jsonl"), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line) as { pid: number; launch?: string[]; prompt?: string; stopped?: boolean });
+    const statuses = () => collector.events.flatMap((event) => event.event === "turn:end" ? [event.status] : []);
+    const texts = () => collector.events.flatMap((event) =>
+      event.event === "block:start" && (event.block.type === "text" || event.block.type === "error")
+        ? [event.block.type === "text" ? event.block.text : event.block.message] : []);
+    return {
+      root, adapter, collector, errors, send, statuses, texts,
+      ended: (count: number) => collector.waitFor(() => statuses().length >= count),
+      said: (text: string) => collector.waitFor(() => texts().includes(text)),
+      launches: () => wire().flatMap((entry) => entry.launch ? [entry.launch] : []),
+      prompts: () => wire().flatMap((entry) => entry.prompt ? [entry.prompt] : []),
+      isRunning: () => wire().some(({ pid }) => { try { process.kill(pid, 0); return true; } catch { return false; } }),
+    };
+  }
+
+  test.each([
+    { sent: "while the stop is pending", options: {}, env: {} },
+    { sent: "from the turn:end event", options: {}, env: { FAKE_LATE: "after content" } },
+    { sent: "after the stopped turn ended", options: { claudeSessionId: "named" }, env: {} },
+    { sent: "after the stopped turn ended", options: { resume: "source", forkSession: true }, env: { FAKE_LATE: "after content" } },
+  ])("a stopped turn's late error never ends the next turn, sent $sent with $options", async ({ sent, options, env }) => {
+    const session = startLateErrorSession(options, env as Record<string, string>);
+    const { adapter, send, ended, said, statuses, texts } = session;
+    writeFileSync(join(session.root, "source.conversation"), JSON.stringify(["earlier"]));
+    const past = "resume" in options ? "earlier > " : "";
+    const stopThenSend = async (text: string) => {
+      const count = statuses().length;
+      if (sent === "from the turn:end event") {
+        const onEnd = (event: AgentSessionStreamEvent) => {
+          if (event.event !== "turn:end") return;
+          adapter.off("event", onEnd);
+          send(text);
+        };
+        adapter.on("event", onEnd);
+      }
+      adapter.interrupt();
+      if (sent === "while the stop is pending") send(text);
+      await ended(count + 1);
+      if (sent === "after the stopped turn ended") send(text);
+      await ended(count + 2);
+    };
+
+    await adapter.start();
+    send("hold 1");
+    await said(`${past}hold 1`);
+    await stopThenSend("next");
+    // The next turn keeps the whole conversation, the stopped prompt included.
+    expect(statuses()).toEqual(["stopped", "completed"]);
+    expect(texts().at(-1)).toBe(`${past}hold 1 > next`);
+
+    // An immediate failure with the same shape as the late one still counts.
+    send("hold 2");
+    await said(`${past}hold 1 > next > hold 2`);
+    await stopThenSend("fail");
+    send("last");
+    await ended(5);
+    expect(statuses()).toEqual(["stopped", "completed", "stopped", "failed", "completed"]);
+    expect(texts().at(-1)).toBe(`${past}hold 1 > next > hold 2 > fail > last`);
+
+    expect(session.prompts()).toEqual(["hold 1", "next", "hold 2", "fail", "last"]);
+    const nativeId = adapter.session.providerMeta?.claudeSessionId as string;
+    const resumed = session.launches().slice(1);
+    expect(resumed).toHaveLength(2);
+    for (const args of resumed) {
+      expect(args.slice(args.indexOf("--resume"), args.indexOf("--resume") + 2)).toEqual(["--resume", nativeId]);
+      expect(args).not.toContain("--fork-session");
+      expect(args).not.toContain("--session-id");
+    }
+    expect(session.errors).toEqual([]);
+    await adapter.shutdown();
+    expect(session.isRunning()).toBe(false);
+  });
+
+  // Two prompts wait behind the stopped one. Written to the interrupted child,
+  // the first would take the late error and the second the first one's success,
+  // and the second's real error would vanish. No label on a result repairs that,
+  // so what counts is which prompts the child reads.
+  test.each([
+    { why: "it is not saved", options: { persistSession: false }, env: {}, resumes: false },
+    { why: "Claude never named it", options: {}, env: { FAKE_ID: "none" }, resumes: false },
+    { why: "Claude never named the fork", options: { resume: "source", forkSession: true }, env: { FAKE_ID: "none" }, resumes: false },
+    { why: "Claude named it", options: {}, env: {}, resumes: true },
+    { why: "Scout named it", options: { claudeSessionId: "named" }, env: { FAKE_ID: "none" }, resumes: true },
+  ])("prompts queued behind a stopped turn each get their own outcome when $why", async ({ options, env, resumes }) => {
+    const session = startLateErrorSession(options, env as Record<string, string>);
+    const { adapter, send, ended, statuses, texts } = session;
+    writeFileSync(join(session.root, "source.conversation"), "[]");
+    await adapter.start();
+    send("hold");
+    await session.said("hold");
+    adapter.interrupt();
+    send("next");
+    send("fail loudly");
+    await ended(3);
+    if (resumes) {
+      expect(statuses()).toEqual(["stopped", "completed", "failed"]);
+      expect(texts()).toEqual(["hold", "hold > next", "the real reason"]);
+      expect(session.prompts()).toEqual(["hold", "next", "fail loudly"]);
+      expect(session.launches()).toHaveLength(2);
+    } else {
+      // Refused before anything is written, in the queue and later alike.
+      send("later");
+      await ended(4);
+      expect(statuses()).toEqual(["stopped", "failed", "failed", "failed"]);
+      expect(session.prompts()).toEqual(["hold"]);
+      expect(session.launches()).toHaveLength(1);
+      for (const text of texts().slice(1)) expect(text).toMatch(/did not get this prompt.*Start a new session/);
+      expect(texts()).toHaveLength(4);
+      expect(adapter.session.status).toBe("active");
+    }
+    await adapter.shutdown();
+    expect(session.isRunning()).toBe(false);
+  });
+
+  test("a prompt waiting for the replacement child can be stopped, and shutdown leaves no child", async () => {
+    const session = startLateErrorSession();
+    const { adapter, send, ended, statuses } = session;
+    await adapter.start();
+    send("hold");
+    await session.said("hold");
+    adapter.interrupt();
+    await ended(1);
+    let stopOnStart = true;
+    adapter.on("event", (event) => {
+      if (event.event !== "turn:start" || !stopOnStart) return;
+      stopOnStart = false;
+      adapter.interrupt();
+      adapter.interrupt();
+    });
+    send("changed my mind");
+    send("next");
+    await ended(3);
+    expect(statuses()).toEqual(["stopped", "stopped", "completed"]);
+    expect(session.prompts()).toEqual(["hold", "next"]);
+    expect(session.launches()).toHaveLength(2);
+
+    send("hold again");
+    await session.said("hold > next > hold again");
+    adapter.interrupt();
+    await ended(4);
+    send("never read");
+    await session.collector.waitFor((events) => events.at(-1)?.event === "turn:start");
+    await adapter.shutdown();
+    expect(statuses().slice(3)).toEqual(["stopped", "stopped"]);
+    expect(adapter.session.status).toBe("closed");
+    expect(session.prompts()).not.toContain("never read");
+    expect(session.isRunning()).toBe(false);
+  });
+
+  test("a conversation that fails to resume fails every waiting prompt with the reason", async () => {
+    const session = startLateErrorSession({}, { FAKE_RESUME: "fail" });
+    await session.adapter.start();
+    session.send("hold");
+    await session.said("hold");
+    session.adapter.interrupt();
+    session.send("next");
+    session.send("last");
+    await session.ended(3);
+    expect(session.statuses()).toEqual(["stopped", "failed", "failed"]);
+    for (const reason of [...session.texts().slice(1), ...session.errors]) {
+      expect(reason).toContain("No conversation found with session ID");
+    }
+    expect(session.errors).toHaveLength(1);
+    expect(session.prompts()).toEqual(["hold"]);
+    expect(session.adapter.session.status).toBe("error");
+    await session.adapter.shutdown();
   });
 
   test("fails the turn when Claude reports an API error as a successful result", async () => {

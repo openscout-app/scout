@@ -8,6 +8,7 @@ import {
   buildClaudeStreamJsonSessionSnapshot,
   connectClaudeDeck,
   ensureClaudeStreamJsonAgentOnline,
+  interruptClaudeStreamJsonAgent,
   invokeClaudeStreamJsonAgent,
   resolveClaudeStreamJsonOutput,
   shutdownClaudeStreamJsonAgent,
@@ -472,6 +473,84 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     const catalog = readCatalogFile(runtimeDirectory);
     expect(catalog.activeSessionId).toBeNull();
     expect(catalog.sessions.map((session) => session.id)).toEqual(["ordered-claude-session"]);
+  });
+
+  // SIGINT ends a headless Claude, so the next turn runs in a new child while the
+  // old one may still be writing. This old child leaves its last line cut short
+  // and finishes it only after the new child has read the next prompt.
+  test("a line the stopped child never finished stays out of the next child's output", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-cut-line-"));
+    tempPaths.add(tempRoot);
+    const executablePath = join(tempRoot, "claude");
+    writeFileSync(executablePath, `#!/usr/bin/env bun
+import readline from "node:readline";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const until = async (path) => { while (!existsSync(path)) await Bun.sleep(2); };
+const line = (record) => JSON.stringify(record) + "\\n";
+const resumed = args.includes("--resume");
+const conversation = resumed ? JSON.parse(readFileSync("conversation", "utf8")) : [];
+const stopResult = line({ type: "result", subtype: "error_during_execution", is_error: true });
+let turn = "";
+process.on("SIGINT", async () => {
+  writeFileSync("cut-" + conversation.length, "");
+  process.stdout.write(stopResult + stopResult.slice(0, 10));
+  await until("read-" + (conversation.length + 1));
+  process.stdout.write(stopResult.slice(10), () => {
+    writeFileSync("finished-" + conversation.length, "");
+    process.exit(130);
+  });
+});
+for await (const input of readline.createInterface({ input: process.stdin })) {
+  turn = JSON.parse(input).message.content;
+  const before = conversation.length;
+  conversation.push(turn);
+  writeFileSync("conversation", JSON.stringify(conversation));
+  appendFileSync("prompts", turn + "\\n");
+  writeFileSync("read-" + conversation.length, "");
+  if (existsSync("cut-" + before)) await until("finished-" + before);
+  process.stdout.write(line({ type: "system", subtype: "init", session_id: "native" }));
+  if (turn.startsWith("hold")) continue;
+  process.stdout.write(turn === "fail" ? stopResult
+    : line({ type: "result", session_id: "native", result: conversation.join(" > ") }));
+}
+`);
+    chmodSync(executablePath, 0o755);
+    process.env.OPENSCOUT_CLAUDE_BIN = executablePath;
+    const options = {
+      agentName: "cut-line",
+      sessionId: `cut-line-${crypto.randomUUID()}`,
+      cwd: tempRoot,
+      systemPrompt: "test",
+      runtimeDirectory: join(tempRoot, "runtime"),
+      logsDirectory: join(tempRoot, "logs"),
+    };
+    const invoke = (prompt: string) => invokeClaudeStreamJsonAgent({ ...options, prompt, timeoutMs: 5_000 });
+    const holdThenStop = async (prompt: string) => {
+      const running = Promise.withResolvers<string>();
+      const held = invokeClaudeStreamJsonAgent({ ...options, prompt, timeoutMs: 5_000, onNativeSession: running.resolve })
+        .then(() => "completed", (error: Error) => error.message);
+      expect(await Promise.race([running.promise, held])).toBe("native");
+      await interruptClaudeStreamJsonAgent(options);
+      expect(await held).toBe("error_during_execution");
+    };
+    try {
+      await holdThenStop("hold 1");
+      await holdThenStop("hold 2");
+      expect(await invoke("next")).toMatchObject({ output: "hold 1 > hold 2 > next", sessionId: "native" });
+      // The log starts the new child on its own line too, so its init survives.
+      expect(readFileSync(join(options.logsDirectory, "stdout.log"), "utf8").split("\n")
+        .filter((entry) => entry.includes('"init"')).map((entry) => JSON.parse(entry).session_id)).toEqual(["native", "native", "native"]);
+
+      // An immediate failure of the next turn is still its own.
+      await holdThenStop("hold 3");
+      await expect(invoke("fail")).rejects.toThrow("error_during_execution");
+      expect((await invoke("last")).output).toBe("hold 1 > hold 2 > next > hold 3 > fail > last");
+      expect(readFileSync(join(tempRoot, "prompts"), "utf8").trim().split("\n"))
+        .toEqual(["hold 1", "hold 2", "next", "hold 3", "fail", "last"]);
+    } finally {
+      await shutdownClaudeStreamJsonAgent(options);
+    }
   });
 
   test("reports init catalog write failures instead of leaving them unhandled", async () => {
