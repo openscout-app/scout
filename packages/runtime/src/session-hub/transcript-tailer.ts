@@ -137,10 +137,12 @@ function parseClaudeLine(
       });
     }
 
+    let hasToolUse = false;
     if (Array.isArray(content)) {
       let toolIndex = 0;
       for (const block of content) {
         if (!isRecord(block) || block.type !== "tool_use") continue;
+        hasToolUse = true;
         const toolName = typeof block.name === "string" ? block.name : "unknown";
         const toolUseId = typeof block.id === "string" ? block.id : `${baseKey}:tool:${toolIndex}`;
         const touched = extractCandidatePathsFromToolData(block.input, options.projectRoot);
@@ -159,6 +161,31 @@ function parseClaudeLine(
         toolIndex += 1;
       }
     }
+
+    if (text && !hasToolUse && message.stop_reason === "end_turn") {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.done"]),
+        kind: "turn.done",
+        turnId,
+        payload: { reason: "end_turn" },
+        at,
+      });
+    }
+    return { events, candidatePaths };
+  }
+
+  if (
+    type === "result"
+    || (type === "system" && (record.subtype === "turn_duration" || record.subtype === "stop_hook_summary"))
+  ) {
+    const reason = type === "system" && typeof record.subtype === "string" ? record.subtype : "result";
+    events.push({
+      eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.done"]),
+      kind: "turn.done",
+      turnId,
+      payload: { reason },
+      at,
+    });
     return { events, candidatePaths };
   }
 

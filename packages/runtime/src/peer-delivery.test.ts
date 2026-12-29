@@ -383,8 +383,10 @@ describe("peer-delivery outbox worker", () => {
     const stored = harness.deliveries.get(delivery.id);
     expect(stored?.status).toBe("failed");
     expect(stored?.metadata?.failureReason).toBe("peer_rejected");
+    expect(stored?.metadata?.failureDetail).toContain("unknown_node");
     expect(harness.failedInvocations).toHaveLength(1);
     expect(harness.failedInvocations[0]?.detail).toContain("rejected");
+    expect(harness.failedInvocations[0]?.detail).toContain("unknown_node");
   });
 
   test("on PeerRejectedError 5xx, defers (treated like unreachable)", async () => {

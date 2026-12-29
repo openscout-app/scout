@@ -188,4 +188,63 @@ describe("TranscriptTailer", () => {
       "Keep tests green",
     ]);
   });
+
+  test("emits turn.done for Claude end_turn text replies without closing early on split thinking blocks", async () => {
+    const dir = makeTempDir("scout-tailer-claude-done-");
+    const transcript = join(dir, "claude-done.jsonl");
+    const lines = [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-prompt",
+        timestamp: "2026-12-01T12:10:00.000Z",
+        message: { role: "user", content: "Inspect README.md and summarize." },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-think",
+        timestamp: "2026-12-01T12:10:01.000Z",
+        message: {
+          id: "msg_final",
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "thinking", thinking: "Reading and formatting." }],
+        },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-answer",
+        timestamp: "2026-12-01T12:10:02.000Z",
+        message: {
+          id: "msg_final",
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "**Ready**\n\n- Bullet one\n- Bullet two" }],
+        },
+      }),
+      JSON.stringify({
+        type: "system",
+        uuid: "u-stop-hook",
+        subtype: "stop_hook_summary",
+        timestamp: "2026-12-01T12:10:03.000Z",
+      }),
+    ];
+    writeFileSync(transcript, `${lines.join("\n")}\n`, "utf8");
+
+    const tailer = new TranscriptTailer();
+    const result = await tailer.tail(transcript, {
+      sessionId: "sess_claude_done",
+      harness: "claude",
+      projectRoot: dir,
+    });
+
+    expect(result.events.map((e) => e.kind)).toEqual([
+      "turn.user",
+      "turn.assistant",
+      "turn.done",
+      "turn.done",
+    ]);
+    expect(result.events[1]?.payload.text).toContain("Bullet two");
+    expect(result.events[2]?.payload.reason).toBe("end_turn");
+    expect(result.events[3]?.payload.reason).toBe("stop_hook_summary");
+  });
 });
