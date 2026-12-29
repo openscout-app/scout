@@ -10,6 +10,7 @@ import {
   ensureClaudeStreamJsonAgentOnline,
   interruptClaudeStreamJsonAgent,
   invokeClaudeStreamJsonAgent,
+  getClaudeStreamJsonAgentSnapshot,
   resolveClaudeStreamJsonOutput,
   shutdownClaudeStreamJsonAgent,
 } from "./claude-stream-json";
@@ -556,6 +557,7 @@ for await (const input of readline.createInterface({ input: process.stdin })) {
   // Keeps each conversation on disk by ID, as Claude does. When asked to resume
   // one that is gone it says so but keeps running, and would answer the prompt
   // after that with no context: the worst case for a prompt still in the queue.
+  // A "misresume" file makes a resumed child open conversation "different".
   function interruptibleClaude(overrides: { launchArgs?: string[]; nativeSession?: { id: string; forkFrom?: string } } = {}, named: boolean | "as it stops" = true) {
     const root = mkdtempSync(join(tmpdir(), "openscout-claude-interrupted-"));
     tempPaths.add(root);
@@ -575,9 +577,10 @@ const conversation = resume && !gone ? JSON.parse(readFileSync(resume + ".saved"
 const init = (session_id) => out({ type: "system", subtype: "init", session_id });
 let reported = false;
 log({ launch: args });
+const misresume = () => resume && existsSync("misresume") ? readFileSync("misresume", "utf8") : null;
 process.on("SIGINT", () => {
   if (existsSync("slow-to-stop")) return;
-  if (${named === "as it stops"}) init(id);
+  if (${named === "as it stops"}) init(misresume() ? "different" : id);
   out(gone && !reported ? missing : failure());
   process.exit(130);
 });
@@ -592,8 +595,18 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   }
   conversation.push(text);
   if (!args.includes("--no-session-persistence")) writeFileSync(id + ".saved", JSON.stringify(conversation));
-  if (text === "crash") { init("another-id"); process.exit(1); }
-  if (${named === true}) init(id);
+  const how = misresume();
+  if (how === "stderr") { console.error("No conversation found with session ID: " + resume); process.exit(1); }
+  if (how === "init") init("different");
+  if (how === "result") { out({ type: "result", result: "plausible", session_id: "different" }); continue; }
+  if (how === "failure") { out({ ...failure("the real reason"), session_id: "different" }); continue; }
+  if (how === "one chunk") {
+    const record = { type: "result", result: "plausible", session_id: "different" };
+    process.stdout.write([record, { type: "system", subtype: "init", session_id: "different" }, record].map((r) => JSON.stringify(r) + "\\n").join(""));
+    continue;
+  }
+  if (!how && (${named === true} || (${named === "as it stops"} && resume))) init(id);
+  if (text === "crash") process.exit(1);
   if (text === "hold") continue;
   out(text === "fail" ? failure("the real reason") : { type: "result", result: conversation.join(" > ") });
 }
@@ -638,7 +651,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     };
   }
 
-  const startOver = /last turn was stopped.*cannot be resumed.*No new prompt ran.*Start a new session.*scout down interrupted-agent/;
+  const recovery = "Start a new session.*scout down interrupted-agent";
+  const notSent = new RegExp(`last turn was stopped.*cannot be resumed.*No prompt was sent.*${recovery}`);
+  // Claude read this one, so the refusal must not say otherwise.
+  const sentInVain = new RegExp(`last turn was stopped.*cannot be resumed: .*This prompt was sent.*may have acted on it.*${recovery}`);
 
   test.each([
     { why: "it is not saved", launchArgs: ["--no-session-persistence"], named: true, by: "an interrupt" },
@@ -654,11 +670,13 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 
     // Both queued prompts learn why, and so does one sent through a new session
     // object, which the runtime creates when the configuration differs.
-    for (const reply of await Promise.all([ask("next"), ask("last")])) expect(reply).toMatch(startOver);
-    expect(await ask("later", { systemPrompt: "changed" })).toMatch(startOver);
-    await held;
-    // Only a resume can show that a saved copy is gone, so that one was tried, once.
+    // Only a resume can show that a saved copy is gone, so that one is tried, once.
     const tried = why === "its saved copy is gone";
+    const [next, last] = await Promise.all([ask("next"), ask("last")]);
+    expect(next).toMatch(tried ? sentInVain : notSent);
+    expect(last).toMatch(notSent);
+    expect(await ask("later", { systemPrompt: "changed" })).toMatch(notSent);
+    await held;
     expect(claude.prompts()).toEqual(["before", "hold", ...(tried ? ["next"] : [])]);
     expect(claude.launches()).toHaveLength(tried ? 2 : 1);
 
@@ -680,9 +698,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     await held;
     const past = nativeSession ? "source > hold" : "hold";
     const [id] = claude.savedIds().filter((name) => name !== "source");
-    // A child that dies before it finishes a turn settles nothing, whatever ID it
-    // reported. A failure Claude reports for the next prompt is that prompt's own.
-    expect(await ask("crash")).toContain(`before it finished a turn in conversation ${id}, which was stopped earlier`);
+    // A child that dies without a result settles nothing. A failure Claude
+    // reports for the next prompt is that prompt's own.
+    expect(await ask("crash")).toMatch(new RegExp(`exited with code 1 while it resumed conversation ${id}.*may have run in part.*Ask again`));
     expect(await ask("fail")).toBe("refused: the real reason");
     expect(await ask("next")).toBe(`${past} > crash > fail > next`);
     const resumes = claude.launches().slice(1).map((args) => args.slice(args.indexOf("--resume")));
@@ -690,7 +708,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     await shutdownClaudeStreamJsonAgent(options);
     const catalog = readCatalogFile(options.runtimeDirectory);
     expect(catalog.activeSessionId).toBe(id!);
-    expect(catalog).not.toHaveProperty("interrupted");
+    // Claude never confirmed the fork's ID, so its next child is checked as well.
+    expect("interrupted" in catalog).toBe(Boolean(nativeSession));
 
     // The stop is settled: a later cold start treats a stale ID as it always has.
     if (!nativeSession) {
@@ -710,8 +729,78 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     const { held } = await claude.holdThenStop();
     expect(await held).toContain("No conversation found");
     expect(claude.prompts()).toEqual(["hold"]);
-    expect(await claude.ask("next")).toMatch(startOver);
+    expect(await claude.ask("next")).toMatch(sentInVain);
     await shutdownClaudeStreamJsonAgent(claude.options);
+  });
+
+  test.each([
+    { how: "init", fork: false },
+    { how: "init", fork: true },
+    { how: "result", fork: false },
+    { how: "failure", fork: false },
+    { how: "one chunk", fork: false },
+    { how: "stderr", fork: false },
+  ])("a resume that opens another conversation gets one prompt and no more (by $how, fork $fork)", async ({ how, fork }) => {
+    const claude = interruptibleClaude(fork ? { nativeSession: { id: "fork", forkFrom: "source" } } : {}, !fork);
+    const { options, ask, prompts, root } = claude;
+    if (fork) writeFileSync(join(root, "source.saved"), "[]");
+    await (await claude.holdThenStop()).held;
+    const [id] = claude.savedIds().filter((name) => name !== "source");
+    writeFileSync(join(root, "misresume"), how);
+
+    const published: string[] = [];
+    const next = invokeClaudeStreamJsonAgent({ ...options, prompt: "next", timeoutMs: 5_000, onNativeSession: (seen) => { published.push(seen); } })
+      .then(() => "answered", (error: Error) => error.message);
+    const [first, second] = await Promise.all([next, ask("last")]);
+    expect(first).toMatch(sentInVain);
+    if (how !== "stderr") expect(first).toContain(`conversation ${id} cannot be resumed: Claude opened conversation different instead`);
+    if (how === "failure") expect(first).toContain("the real reason");
+    expect(second).toMatch(notSent);
+    expect(await ask("later", { systemPrompt: "changed" })).toMatch(notSent);
+    expect(prompts()).toEqual(["hold", "next"]);
+    expect(claude.launches()).toHaveLength(2);
+
+    // Nothing takes the other conversation for this session's.
+    await claude.shutdown({ resetSession: false });
+    expect(published).toEqual([]);
+    expect(readCatalogFile(options.runtimeDirectory).activeSessionId).toBe(id!);
+    const seen = [readFileSync(join(options.runtimeDirectory, "session-catalog.json"), "utf8"), JSON.stringify(await getClaudeStreamJsonAgentSnapshot(options))];
+    for (const record of seen) expect(record).not.toMatch(/different|plausible/);
+
+    rmSync(join(root, "misresume"));
+    await claude.shutdown({ resetSession: true });
+    if (!fork) expect(await ask("fresh")).toBe("fresh");
+    await shutdownClaudeStreamJsonAgent(options);
+  });
+
+  test("a resumed conversation Claude has not named yet stays under watch", async () => {
+    const claude = interruptibleClaude({ nativeSession: { id: "fork", forkFrom: "source" } }, false);
+    writeFileSync(join(claude.root, "source.saved"), JSON.stringify(["source"]));
+    await (await claude.holdThenStop()).held;
+    expect(await claude.ask("next")).toBe("source > hold > next");
+    writeFileSync(join(claude.root, "misresume"), "init");
+    const replies = await Promise.all([claude.ask("wrong"), claude.ask("last")]);
+    expect(replies[0]).toMatch(sentInVain);
+    expect(replies[1]).toMatch(notSent);
+    expect(claude.prompts()).toEqual(["hold", "next", "wrong"]);
+    expect(claude.launches()).toHaveLength(2);
+    await shutdownClaudeStreamJsonAgent(claude.options);
+  });
+
+  test.each([
+    { then: "its saved copy goes", named: true },
+    { then: "it opened another conversation", named: "as it stops" },
+  ] as const)("a resuming turn that is stopped too leaves the resume unproven when $then", async ({ then, named }) => {
+    const claude = interruptibleClaude({}, named);
+    await (await claude.holdThenStop()).held;
+    const [id] = claude.savedIds();
+    if (named !== true) writeFileSync(join(claude.root, "misresume"), "as it stops");
+    await (await claude.holdThenStop()).held;
+    if (named === true) rmSync(join(claude.root, `${id}.saved`));
+    expect(await claude.ask("next")).toMatch(named === true ? sentInVain : notSent);
+    expect(await claude.ask("last")).toMatch(notSent);
+    await claude.shutdown({ resetSession: false });
+    expect(readCatalogFile(claude.options.runtimeDirectory).activeSessionId).toBe(id!);
   });
 
   test("sessions that share a catalog each keep their own stopped conversation", async () => {
@@ -722,7 +811,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     // Starting one over leaves the other bound to the conversation it lost.
     await claude.shutdown({ resetSession: true }, other);
     expect(await claude.ask("fresh", other)).toBe("fresh");
-    expect(await claude.ask("next")).toMatch(startOver);
+    expect(await claude.ask("next")).toMatch(notSent);
     await shutdownClaudeStreamJsonAgent(other);
   });
 
@@ -744,6 +833,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       await (await claude.holdThenStop(stopTwice)).held;
       expect(await claude.ask("next", { systemPrompt: "changed" })).toBe("hold > next");
       await (await claude.holdThenStop(stopTwice)).held;
+      // Once Claude says the conversation is gone, no later prompt tries it.
+      for (const id of claude.savedIds()) rmSync(join(claude.root, `${id}.saved`));
+      const replies = await Promise.all([claude.ask("gone"), claude.ask("last")]);
+      expect(replies[0]).toMatch(sentInVain);
+      expect(replies[1]).toMatch(notSent);
+      expect(claude.prompts()).toEqual(["hold", "next", "hold", "gone"]);
       rmSync(catalogPath, { recursive: true });
       await claude.shutdown({ resetSession: true });
       expect(await claude.ask("fresh")).toBe("fresh");

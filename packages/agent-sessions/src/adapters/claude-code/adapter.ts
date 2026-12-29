@@ -96,6 +96,9 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   private replacement: Promise<void> | null = null;
   /** The open turn's prompt while it waits for the replacement child. */
   private heldPrompt: string | null = null;
+  /** The conversation the current child has yet to show it resumed after a stop. */
+  private resuming: string | null = null;
+  private resumeWasNamed = false;
   private flushPromptTimer: ReturnType<typeof setTimeout> | null = null;
   private seenResultUuids = new Set<string>();
   private handlingHarnessOutput = false;
@@ -233,6 +236,8 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     }
     this.process = child;
     this.childWasInterrupted = false;
+    this.resuming = nativeId ?? null;
+    this.resumeWasNamed = false;
     this.stderrTail = [];
 
     this.readStdout(child);
@@ -259,7 +264,8 @@ export class ClaudeCodeAdapter extends BaseAdapter {
           `claude exited`
           + (code !== null ? ` with code ${code}` : "")
           + (signal ? ` (${signal})` : "")
-          + (tail ? `: ${tail}` : ""),
+          + (tail ? `: ${tail}` : "")
+          + (this.resuming ? `. It was resuming conversation ${this.resuming} after a stopped turn. Start a new session.` : ""),
         ));
       } else {
         const unread = this.pendingPrompts.splice(0);
@@ -412,7 +418,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
    * Continue the conversation in a new child. Only `this.process` is read, so
    * the old child's remaining output cannot reach the next turn, and every
    * error the new child reports is that turn's own. The old child exits first:
-   * two must not write one transcript.
+   * two must not write one transcript. `checkResume` watches what it opens.
    */
   private async replaceChild(interrupted: HarnessProcess, nativeId: string): Promise<void> {
     this.process = null;
@@ -429,6 +435,26 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     if (prompt !== null && !this.writeStdin(prompt)) {
       this.failSession(new Error("Claude Code exited before it could read the prompt"));
     }
+  }
+
+  /**
+   * Whether the replacement child may go on. Another conversation's ID or a
+   * missing conversation ends the session. The first turn to finish after Claude
+   * names the conversation settles it. Without a name the child stays on watch.
+   */
+  private checkResume(record: Record<string, unknown>, nativeId: string): boolean {
+    const reason = resumeFailure(record, nativeId);
+    if (reason) {
+      const failure = `An earlier turn was stopped, and ${reason}.`;
+      const wasSent = this.normalizer.turnOpen && this.heldPrompt === null;
+      this.failSession(new Error(wasSent
+        ? `${failure} This prompt was sent to the new Claude process, which may have acted on it without that context. Ignore any answer to it, and check before sending it again. Start a new session.`
+        : `${failure} Start a new session.`), `Claude did not get this prompt. ${failure} Start a new session.`);
+      return false;
+    }
+    if (namedConversation(record)) this.resumeWasNamed = true;
+    if ((record.type === "result" || record.type === "error") && this.resumeWasNamed) this.resuming = null;
+    return true;
   }
 
   interrupt(): void {
@@ -559,6 +585,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       this.handleControlResponse(record);
       return;
     }
+    if (record && this.resuming && !this.checkResume(record, this.resuming)) return;
 
     const hasExplicitResultError = (record: Record<string, unknown>): boolean =>
       (typeof record.result === "string" && record.result.trim().length > 0)
@@ -837,7 +864,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     }
   }
 
-  private failSession(error: Error): void {
+  private failSession(error: Error, unreadReason = error.message): void {
     if (this.session.status === "error" || this.session.status === "closed") {
       return;
     }
@@ -858,7 +885,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       event: "transport_error",
       payload: { message: error.message },
     }));
-    for (const prompt of unread) this.refusePrompt(prompt, error.message);
+    for (const prompt of unread) this.refusePrompt(prompt, unreadReason);
     this.emitAdapterError(error);
     this.setStatus("error");
   }
@@ -870,6 +897,34 @@ export class ClaudeCodeAdapter extends BaseAdapter {
 // ---------------------------------------------------------------------------
 
 export const createAdapter = (config: AdapterConfig) => new ClaudeCodeAdapter(config);
+
+/**
+ * Why a record from a child launched to resume `nativeId` shows that it did not.
+ * Claude resumes under the same ID, so another one names another conversation.
+ * The runtime's direct stream-json launcher applies the same rule.
+ */
+function resumeFailure(record: Record<string, unknown>, nativeId: string): string | null {
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const errors = Array.isArray(record.errors) ? record.errors.map(text) : [];
+  const failed = record.type === "error"
+    || (record.type === "result" && (record.is_error === true || record.subtype === "error_during_execution" || errors.length > 0));
+  const reported = failed
+    ? [...errors, text(record.result), text(asRecord(record.error)?.message), text(record.message)].filter(Boolean).join("; ")
+    : "";
+  if (reported.toLowerCase().includes("no conversation found with session id")) {
+    return `conversation ${nativeId} cannot be resumed: Claude no longer has it`;
+  }
+  const named = namedConversation(record);
+  if (!named || named === nativeId) return null;
+  return `conversation ${nativeId} cannot be resumed: Claude opened conversation ${named} instead${reported ? ` and reported "${reported}"` : ""}`;
+}
+
+/** The conversation a record belongs to. Other system records can precede the resume. */
+function namedConversation(record: Record<string, unknown>): string | null {
+  if (record.type === "system" && record.subtype !== "init") return null;
+  const id = record.session_id ?? record.sessionId;
+  return typeof id === "string" && id.trim() ? id.trim() : null;
+}
 
 async function stopChild(child: HarnessProcess): Promise<void> {
   if (!child.killed) child.kill("SIGTERM");

@@ -952,6 +952,8 @@ for await (const line of rl) {
   // next turn has opened. A prompt answered by the late error gets its own
   // answer only when the child reads one more, so a reader that takes results
   // in order stays one behind. It keeps its conversation on disk as Claude does.
+  // FAKE_RESUME makes a resumed child open conversation "different", or report
+  // the saved one missing, and keep running.
   function startLateErrorSession(options: Record<string, unknown> = {}, env: Record<string, string> = {}) {
     const root = mkdtempSync(join(tmpdir(), "openscout-claude-late-"));
     tempPaths.add(root);
@@ -988,6 +990,18 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   log({ prompt: text });
   conversation.push(text);
   if (!args.includes("--no-session-persistence")) writeFileSync(saved(id), JSON.stringify(conversation));
+  const how = source ? process.env.FAKE_RESUME : null;
+  const missing = "No conversation found with session ID: " + source;
+  const plausible = { type: "result", subtype: "success", is_error: false, result: "plausible" };
+  if (how === "missing") { out({ ...bareError, errors: [missing], session_id: crypto.randomUUID() }); continue; }
+  if (how === "missing error") { out({ type: "error", error: { message: missing } }); continue; }
+  if (how === "result") { out({ ...plausible, session_id: "different" }); continue; }
+  if (how === "failure") { out({ ...bareError, errors: ["the real reason"], session_id: "different" }); continue; }
+  if (how === "init" || (how === "init later" && text !== "next")) {
+    out({ type: "system", subtype: "init", session_id: "different" });
+    out(plausible);
+    continue;
+  }
   if (process.env.FAKE_ID !== "none") out({ type: "system", subtype: "init", session_id: id });
   for (const record of owed.splice(0)) out(record);
   const answer = text === "fail" ? [bareError]
@@ -1174,9 +1188,47 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       expect(reason).toContain("No conversation found with session ID");
     }
     expect(session.errors).toHaveLength(1);
+    expect(session.errors[0]).toMatch(/after a stopped turn. Start a new session/);
     expect(session.prompts()).toEqual(["hold"]);
     expect(session.adapter.session.status).toBe("error");
     await session.adapter.shutdown();
+  });
+
+  test.each([
+    { how: "init", named: true, opened: "opened conversation different instead" },
+    { how: "init", named: false, opened: "opened conversation different instead" },
+    { how: "result", named: true, opened: "opened conversation different instead" },
+    { how: "failure", named: true, opened: 'opened conversation different instead and reported "the real reason"' },
+    { how: "missing", named: true, opened: "no longer has it" },
+    { how: "missing error", named: true, opened: "no longer has it" },
+    // Claude never names the fork Scout named, and answers one prompt first.
+    { how: "init later", named: false, opened: "opened conversation different instead" },
+  ])("a resume that opens another conversation gets one prompt and no more ($how, named by Claude: $named)", async ({ how, named, opened }) => {
+    const session = startLateErrorSession({ claudeSessionId: "prior" }, { FAKE_RESUME: how, ...(named ? {} : { FAKE_ID: "none" }) });
+    const { adapter, send, statuses, texts } = session;
+    await adapter.start();
+    send("hold");
+    await session.said("hold");
+    adapter.interrupt();
+    const answered = how === "init later" ? ["next"] : [];
+    for (const text of [...answered, "wrong", "last"]) send(text);
+    await session.ended(answered.length + 3);
+
+    expect<string[]>(statuses()).toEqual(["stopped", ...answered.map(() => "completed"), "failed", "failed"]);
+    expect(texts().slice(0, -2)).toEqual(["hold", ...answered.map((text) => `hold > ${text}`)]);
+    const [wrong, last] = texts().slice(-2);
+    for (const reason of [wrong, last]) expect(reason).toContain(`conversation prior cannot be resumed: Claude ${opened}`);
+    // Claude read the first one, so its refusal must not say otherwise.
+    expect(wrong).toMatch(/This prompt was sent .*may have acted on it.*Start a new session/);
+    expect(last).toMatch(/did not get this prompt.*Start a new session/);
+    expect(session.errors).toEqual([wrong!]);
+    expect(session.prompts()).toEqual(["hold", ...answered, "wrong"]);
+    expect(session.launches()).toHaveLength(2);
+    expect(adapter.session.status).toBe("error");
+    expect(JSON.stringify(session.collector.events.filter((event) => event.event === "session:update"))).not.toContain("different");
+    // A failed session ends its child without waiting for it.
+    while (session.isRunning()) await Bun.sleep(5);
+    await adapter.shutdown();
   });
 
   test("fails the turn when Claude reports an API error as a successful result", async () => {
