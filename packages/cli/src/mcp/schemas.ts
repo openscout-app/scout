@@ -301,7 +301,7 @@ export const targetAgentIdInputSchema = z
 
 export const targetSessionIdInputSchema = z
   .string()
-  .describe("Exact Scout session to continue: a copyable session address (sess.<token>@<host>, from `scout session address` or a receipt's targetSessionAddress / returnAddress.sessionAddress) or a session id. Agent-card targets create fresh sessions; pass targetSessionId only when you intentionally want prior context from a specific CODEX_THREAD_ID or attached runtime session. An address never falls back to a fresh session.")
+  .describe("Exact Scout session to continue: a canonical session ref (<nodeId>/<harness>/<sessionId> from search/session_radar/session_peek), a copyable session address (sess.<token>@<host>), or a session id. Pair with session='fork' to branch a live terminal session without interrupting it. An address never falls back to a fresh session.")
   .optional();
 
 export const projectPathInputSchema = z

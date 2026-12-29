@@ -3,7 +3,7 @@ import type { ScoutErrorOrigin } from "./broker-capability.ts";
 import type { ContextSpliceSummary } from "./context-splice.ts";
 
 export type ScoutAskWorkspace = "same" | "new_worktree";
-export type ScoutAskSession = "reuse" | "new";
+export type ScoutAskSession = "reuse" | "new" | "fork";
 export type ScoutAskReplyMode = "inline" | "notify" | "none";
 
 export type ScoutAskSenderContext = {
@@ -64,8 +64,13 @@ type ScoutAskCommandBase = {
   source?: string;
   aliasScope?: RouteAliasScope;
   /**
-   * The mesh machine to start the session on (`--on archie`). Requires a
-   * projectPath, which is then read as a path on that machine, unresolved here.
+   * Optional working-directory hint on the owning host when `to` addresses an
+   * exact `session_id` route, distinct from `projectPath` capability launches.
+   */
+  sessionProjectPath?: string;
+  /**
+   * The mesh machine to start the session on (`--on archie`), or the owning
+   * machine qualifier for an exact `session_id` route.
    */
   host?: string;
 };

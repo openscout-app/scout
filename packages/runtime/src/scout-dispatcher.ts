@@ -943,7 +943,15 @@ function sessionHostScope(
   const nodeIds = new Set(sessionHostNodeIds(snapshot, host));
   // The local broker always answers for itself, even before its own node
   // record is registered in the snapshot.
-  if (localNodeId && sessionHostForNodeId(snapshot, localNodeId) === host) {
+  const normalizedWanted = normalizeScoutSessionHost(host);
+  if (
+    localNodeId
+    && normalizedWanted
+    && (
+      sessionHostForNodeId(snapshot, localNodeId) === normalizedWanted
+      || normalizeScoutSessionHost(localNodeId) === normalizedWanted
+    )
+  ) {
     nodeIds.add(localNodeId);
   }
   return { nodeIds, includesLocal: Boolean(localNodeId && nodeIds.has(localNodeId)) };

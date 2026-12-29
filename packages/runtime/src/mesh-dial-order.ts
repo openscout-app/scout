@@ -11,10 +11,33 @@ export type MeshDialRank = 0 | 1 | 2;
 
 const TAILSCALE_MAGIC_DNS = /\.(ts\.net|tailscale\.net)$/i;
 
+/**
+ * Strip trailing `/` and trailing DNS root dots (e.g. Tailscale `DNSName`
+ * `"host.tailnet.ts.net."` -> `"https://host.tailnet.ts.net:43110"`). Under
+ * Bun/macOS, passing a trailing-dot hostname with a port causes `getaddrinfo`
+ * to append a second dot (`..`) and fail with `ENOTFOUND`.
+ */
+export function canonicalizeMeshHttpUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const url = new URL(trimmed);
+    if (!url.hostname.startsWith("[") && url.hostname.endsWith(".")) {
+      const cleanHost = url.hostname.replace(/\.+$/, "");
+      if (!cleanHost) return "";
+      url.hostname = cleanHost;
+      return url.toString().replace(/\/$/, "");
+    }
+    return trimmed.replace(/\/$/, "");
+  } catch {
+    return trimmed.replace(/\/$/, "");
+  }
+}
+
 export function meshDialRank(url: string): MeshDialRank {
   let hostname: string;
   try {
-    hostname = new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    hostname = new URL(canonicalizeMeshHttpUrl(url)).hostname.replace(/^\[|\]$/g, "").toLowerCase();
   } catch {
     return 2;
   }
@@ -32,10 +55,10 @@ export function orderMeshDialUrls(urls: readonly string[]): string[] {
   const seen = new Set<string>();
   const unique: string[] = [];
   for (const url of urls) {
-    const trimmed = url.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    unique.push(trimmed);
+    const normalized = canonicalizeMeshHttpUrl(url);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    unique.push(normalized);
   }
   return unique
     .map((url, index) => ({ url, index, rank: meshDialRank(url) }))
@@ -52,7 +75,7 @@ export function httpMeshUrlsForNode(node: Pick<NodeDefinition, "brokerUrl" | "me
     }
   }
   const ordered = orderMeshDialUrls(urls);
-  const preferred = node.brokerUrl?.trim();
+  const preferred = node.brokerUrl ? canonicalizeMeshHttpUrl(node.brokerUrl) : "";
   return preferred ? [preferred, ...ordered.filter((url) => url !== preferred)] : ordered;
 }
 

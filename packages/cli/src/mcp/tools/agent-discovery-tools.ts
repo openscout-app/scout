@@ -21,6 +21,7 @@ import {
   matchAndScoreSearchCandidate,
   normalizeScoutSearchScopes,
   normalizeScoutSearchTerms,
+  normalizeScoutSessionHost,
   parseScoutSearchSinceMs,
   SCOUT_ASSISTANT_WAKE_MODES,
   SCOUT_SEARCH_STATES,
@@ -214,7 +215,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
       ?? ((machine?: string, opts?: { requireUnique?: boolean; skipStale?: boolean }) =>
         loadScoutMeshOverview(machine ? { machine, ...opts } : {}));
     try {
-      const overview = await load(host, { requireUnique: true, skipStale: true });
+      const overview = await load(host, { requireUnique: true, skipStale: false });
       return overview.machines.length === 1 ? overview.machines[0] : undefined;
     } catch {
       // Not a machine name, or the broker could not list machines: the agent
@@ -346,6 +347,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
 
       const isRemote = ctx.remotePrincipal === true;
       const needAgents = scopeSet.has("agents") || (isRemote && scopeSet.has("sessions"));
+      const needMeshOverview = scopeSet.has("hosts") || (!isRemote && scopeSet.has("sessions") && !filters.node);
       let agentCandidateTotal: number | undefined;
       const loadAgentsPromise = needAgents
         ? ctx.deps.searchAgents({
@@ -360,44 +362,15 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
           })
         : Promise.resolve([] as ScoutMcpAgentCandidate[]);
 
-      const loadHostsPromise = scopeSet.has("hosts")
+      const loadHostsPromise = needMeshOverview
         ? (ctx.deps.loadMeshOverview
-            ? ctx.deps.loadMeshOverview(filters.node || undefined, { skipStale: true })
-            : loadScoutMeshOverview(filters.node ? { machine: filters.node, skipStale: true } : {}))
+            ? ctx.deps.loadMeshOverview(filters.node || undefined, { skipStale: !filters.node })
+            : loadScoutMeshOverview(filters.node ? { machine: filters.node, skipStale: false } : { skipStale: true }))
             .catch(() => {
-              scopeStatus.hosts = "error";
+              if (scopeSet.has("hosts")) scopeStatus.hosts = "error";
               return null as ScoutMeshOverview | null;
             })
         : Promise.resolve(null as ScoutMeshOverview | null);
-
-      const loadSessionsPromise = scopeSet.has("sessions")
-        ? (async () => {
-            try {
-              const cutoffMs = parseScoutSearchSinceMs(filters.since, now);
-              const maxAgeSeconds = cutoffMs !== undefined
-                ? Math.max(1, Math.min(365 * 86_400, Math.ceil((now - cutoffMs) / 1_000)))
-                : undefined;
-              const radar = await (ctx.deps.readSessionRadar ?? ((radarInput) => readObservedSessionRadar({ env: ctx.call().env }, radarInput)))({
-                ...(filters.node ? { on: filters.node } : {}),
-                ...(filters.project ? { project: filters.project } : {}),
-                ...(filters.state === "active" || filters.state === "working" ? { activeOnly: true } : {}),
-                ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
-                limit: 50,
-              });
-              const availability = radar && typeof radar === "object" ? String(radar.availability ?? "") : "";
-              if (availability !== "available" && availability !== "partial") {
-                scopeStatus.sessions = "unavailable";
-                return [] as ObservedSessionRadar["sessions"];
-              }
-              scopeStatus.sessions = "checked";
-              radarTruncated = Boolean(radar.truncated || availability === "partial");
-              return radar.sessions;
-            } catch {
-              scopeStatus.sessions = "unavailable";
-              return [] as ObservedSessionRadar["sessions"];
-            }
-          })()
-        : Promise.resolve([] as ObservedSessionRadar["sessions"]);
 
       const loadRoomsPromise = scopeSet.has("rooms")
         ? requestScoutBrokerJson<{ conversations?: Record<string, Record<string, unknown>> }>(
@@ -417,12 +390,110 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
             })
         : Promise.resolve([] as Array<Record<string, unknown>>);
 
-      const [candidates, overview, sessions, conversations] = await Promise.all([
+      const [candidates, overview, conversations] = await Promise.all([
         loadAgentsPromise,
         loadHostsPromise,
-        loadSessionsPromise,
         loadRoomsPromise,
       ]);
+
+      // Support natural trailing "on <known-machine>" syntax (e.g. "website on build-host")
+      // without erasing ordinary words when <known-machine> is not in the mesh inventory.
+      let effectiveTerms = terms;
+      let effectiveFilters = filters;
+      if (!filters.node && typeof input.query === "string" && overview?.machines?.length) {
+        const suffix = /(?:^|\s)on\s+(@?\S+)$/i.exec(input.query.trim());
+        if (suffix) {
+          const wantedHost = normalizeScoutSessionHost(suffix[1]!.replace(/^@+/, ""));
+          const matchedMachine = wantedHost
+            ? overview.machines.find((machine) =>
+                [machine.host, machine.nodeId, machine.nodeName]
+                  .some((alias) => normalizeScoutSessionHost(alias) === wantedHost))
+            : undefined;
+          if (matchedMachine) {
+            const strippedTopic = input.query.trim().slice(0, suffix.index).trim();
+            effectiveTerms = normalizeScoutSearchTerms(strippedTopic);
+            effectiveFilters = { ...filters, node: matchedMachine.host.toLowerCase() };
+          }
+        }
+      }
+
+      const sessions = scopeSet.has("sessions")
+        ? await (async () => {
+            try {
+              const cutoffMs = parseScoutSearchSinceMs(effectiveFilters.since, now);
+              const maxAgeSeconds = cutoffMs !== undefined
+                ? Math.max(1, Math.min(365 * 86_400, Math.ceil((now - cutoffMs) / 1_000)))
+                : undefined;
+              const readRadar = ctx.deps.readSessionRadar
+                ?? ((radarInput) => readObservedSessionRadar({ env: ctx.call().env }, radarInput));
+              const baseRadarQuery = {
+                ...(effectiveFilters.project ? { project: effectiveFilters.project } : {}),
+                ...(effectiveFilters.state === "active" || effectiveFilters.state === "working" ? { activeOnly: true } : {}),
+                ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
+                limit: 50,
+              };
+              const targetMachines = effectiveFilters.node
+                ? [effectiveFilters.node]
+                : [
+                    undefined,
+                    ...(!isRemote && overview?.machines?.length
+                      ? overview.machines
+                          .filter((machine) => !machine.local && machine.reach === "answering")
+                          .map((machine) => machine.host)
+                      : []),
+                  ];
+              const outcomes = await Promise.all(
+                targetMachines.map((targetHost) =>
+                  readRadar({
+                    ...baseRadarQuery,
+                    ...(targetHost ? { on: targetHost } : {}),
+                  }).then((radar) => ({ ok: true as const, radar }), () => ({ ok: false as const })),
+                ),
+              );
+              const merged: ObservedSessionRadar["sessions"] = [];
+              const seenRefs = new Set<string>();
+              let anyChecked = false;
+              for (const outcome of outcomes) {
+                if (!outcome.ok) {
+                  if (targetMachines.length > 1) radarTruncated = true;
+                  continue;
+                }
+                const radar = outcome.radar;
+                const availability = radar && typeof radar === "object" ? String(radar.availability ?? "") : "";
+                if (availability !== "available" && availability !== "partial") {
+                  if (targetMachines.length > 1) radarTruncated = true;
+                  continue;
+                }
+                anyChecked = true;
+                if (radar.truncated || availability === "partial") {
+                  radarTruncated = true;
+                }
+                for (const row of radar.sessions) {
+                  const ref = sessionRadarRef(row);
+                  if (seenRefs.has(ref)) continue;
+                  seenRefs.add(ref);
+                  merged.push(row);
+                }
+              }
+              if (!anyChecked) {
+                scopeStatus.sessions = "unavailable";
+                return [] as ObservedSessionRadar["sessions"];
+              }
+              scopeStatus.sessions = "checked";
+              return merged;
+            } catch {
+              scopeStatus.sessions = "unavailable";
+              return [] as ObservedSessionRadar["sessions"];
+            }
+          })()
+        : ([] as ObservedSessionRadar["sessions"]);
+
+      const hostAliasByNodeId = new Map<string, string>();
+      for (const machine of overview?.machines ?? []) {
+        if (machine.nodeId && machine.host) {
+          hostAliasByNodeId.set(machine.nodeId, machine.host);
+        }
+      }
 
       const verifiedRemoteAgentsById = new Map<string, { agentId: string; routable: boolean }>();
       for (const candidate of candidates) {
@@ -458,7 +529,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
             project: safeProject,
             transport: candidate.transport ?? "local",
             state,
-          }, terms, filters, now);
+          }, effectiveTerms, effectiveFilters, now);
           if (!match.matched) continue;
           agentTotal += 1;
           results.push({
@@ -512,7 +583,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
             lastSeenAt,
             projects: projectPaths,
             detail: hostDetail,
-          }, terms, filters, now);
+          }, effectiveTerms, effectiveFilters, now);
           if (!match.matched) continue;
           hostTotal += 1;
           results.push({
@@ -578,7 +649,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
               transport: "local",
               state,
               lastSeenAt,
-            }, terms, filters, now);
+            }, effectiveTerms, effectiveFilters, now);
             if (!match.matched) continue;
             sessionTotal += 1;
             results.push({
@@ -605,21 +676,32 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
 
           const linkedAgent = row.links.find((link) => link.kind === "agent");
           const handle = linkedAgent?.id ?? row.agentNickname ?? row.identity.nativeSessionId;
-          const title = row.headline || row.title || row.goal || row.identity.nativeSessionId;
+          const title = row.title || row.headline || row.goal || row.identity.nativeSessionId;
           const project = row.cwd ?? row.repoName ?? null;
+          const needsForkHint =
+            !linkedAgent
+            && row.identity.harness === "claude"
+            && (state === "working" || (row.activity.ageSeconds !== null && row.activity.ageSeconds < 600))
+            && !row.delivery?.via;
           const detailParts = [
             row.repoName && row.branch ? `${row.repoName}@${row.branch}` : row.branch,
-            row.goal && row.goal !== title ? row.goal : null,
+            row.headline && row.headline !== title ? row.headline : null,
+            row.goal && row.goal !== title && row.goal !== row.headline ? row.goal : null,
             row.blockers?.length ? `waiting: ${row.blockers[0]}` : null,
             row.files?.length ? `files: ${row.files.slice(0, 6).join(", ")}` : null,
+            needsForkHint ? `live terminal: pass session="fork" to branch without interrupting` : null,
           ].filter((part): part is string => Boolean(part));
           const detail = detailParts.length > 0 ? detailParts.join(" · ") : null;
+          const hostAlias = hostAliasByNodeId.get(row.identity.nodeId);
+          const searchableNode = hostAlias && hostAlias !== row.identity.nodeId
+            ? `${row.identity.nodeId} ${hostAlias}`
+            : row.identity.nodeId;
           const match = matchAndScoreSearchCandidate({
             id: ref,
             handle,
             displayName: title,
             selector: ref,
-            node: row.identity.nodeId,
+            node: searchableNode,
             harness: row.identity.harness,
             model: row.model ?? null,
             project,
@@ -627,7 +709,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
             state,
             lastSeenAt,
             detail,
-          }, terms, filters, now);
+          }, effectiveTerms, effectiveFilters, now);
           if (!match.matched) continue;
           sessionTotal += 1;
           results.push({
@@ -675,7 +757,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
             state: "active",
             lastSeenAt,
             detail: topic,
-          }, terms, filters, now);
+          }, effectiveTerms, effectiveFilters, now);
           if (!match.matched) continue;
           roomTotal += 1;
           results.push({
@@ -706,7 +788,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
       const requestedDegraded = scopes.some((s) => scopeStatus[s] === "error" || scopeStatus[s] === "unavailable");
       const structuredContent = {
         ...(isRemote ? {} : { currentDirectory: resolvedCurrentDirectory }),
-        query: terms,
+        query: effectiveTerms,
         scopes,
         results: sliced,
         coverage: {
@@ -728,7 +810,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
     {
       title: "Search Scout Agents",
       description:
-        "Search the live Scout broker and discovered agent inventory for routing candidates. Use this when the target is unknown or ambiguous, not as a required preflight for every send. When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down. To find a past conversation by topic, run `scout search query \"<topic>\"` instead.",
+        "Search registered Scout broker agent cards (and probe a named machine). Prefer `search` for unified discovery across live observed sessions, mesh hosts, rooms, and agents (e.g. \"who is working on X on <host>?\"). When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down.",
       inputSchema: agentsSearchInputSchema,
       outputSchema: searchResultSchema,
       annotations: {
