@@ -14,7 +14,7 @@ const nodeId = "node-test";
 
 /**
  * A tmux server with one Scout-marked pane, %17. It logs every call, shows an
- * empty composer until a submit key arrives, then shows harness activity.
+ * empty composer, then the pasted text, then activity after Enter.
  */
 function writeFakeTmux(directory: string): string {
   const path = join(directory, "tmux");
@@ -27,9 +27,10 @@ function writeFakeTmux(directory: string): string {
     `  list-panes) printf '${session}|1|%%17|0|%s\\n' "$dir/tmux.sock" ;;`,
     "  capture-pane)",
     "    if [ -f \"$dir/submitted\" ]; then printf '● Reading file...\\n  notes.md\\n╭────────╮\\n│ >      │\\n╰────────╯\\n';",
+    "    elif [ -f \"$dir/pasted\" ]; then printf '❯ %s\\n' \"$(cat \"$dir/pasted\")\";",
     "    else printf '❯ \\n'; fi ;;",
     "  load-buffer) cat > \"$dir/buffer\" ;;",
-    "  paste-buffer) ;;",
+    "  paste-buffer) cp \"$dir/buffer\" \"$dir/pasted\" ;;",
     "  send-keys) case \"$*\" in *Enter*) : > \"$dir/submitted\" ;; esac ;;",
     "  *) exit 64 ;;",
     "esac",
@@ -92,6 +93,8 @@ test("a direct send finds the marked pane and stays on its tmux socket", async (
   const paneCalls = log.slice(1);
   expect(paneCalls.map(call => call.split(" ")[2])).toEqual(expect.arrayContaining(["capture-pane", "load-buffer", "paste-buffer", "send-keys"]));
   for (const call of paneCalls) expect(call).toStartWith(`-S ${socket} `);
+  expect(paneCalls.filter(call => call.includes(" paste-buffer "))).toHaveLength(1);
+  expect(paneCalls.filter(call => call.includes(" send-keys ") && call.endsWith(" Enter"))).toHaveLength(1);
   expect(paneCalls.filter(call => call.includes(" send-keys ")).every(call => call.includes("-t %17"))).toBe(true);
 });
 

@@ -12,6 +12,7 @@ export const scoutBrokerPaths = {
     coordinationHead: "/v1/coordination/head",
     coordinationWork: "/v1/coordination/work",
     coordinationChats: "/v1/coordination/chats",
+    coordinationAgents: "/v1/coordination/agents",
     coordinationInbox: "/v1/coordination/inbox",
     coordinationStream: "/v1/coordination/stream",
     node: "/v1/node",
@@ -29,6 +30,7 @@ export const scoutBrokerPaths = {
     // through its own signed/pinned mesh client.
     meshPeerRead: "/v1/mesh/peer-read",
     tailDiscover: "/v1/tail/discover",
+    meshTailDiscover: "/v1/mesh/tail/discover",
     tailRecent: "/v1/tail/recent",
     tailUsage: "/v1/tail/usage",
     telemetryAgents: "/v1/telemetry/agents",

@@ -54,11 +54,47 @@ export function resolveControlPlaneDbPath(env: NodeJS.ProcessEnv): string {
   return join(controlHome, "control-plane.sqlite");
 }
 
+export function resolveSpineDbPath(env: NodeJS.ProcessEnv): string {
+  const controlHome = env.OPENSCOUT_CONTROL_HOME?.trim()
+    || join(resolveOpenScoutHomeForEnv(env), "control-plane");
+  return join(controlHome, "spine.sqlite");
+}
+
+export function resolveDrainDbPath(env: NodeJS.ProcessEnv): string {
+  const explicitPath = env.OPENSCOUT_CONTROL_PLANE_DB?.trim();
+  if (explicitPath) return explicitPath;
+  const spinePath = resolveSpineDbPath(env);
+  if (existsSync(spinePath)) return spinePath;
+  return resolveControlPlaneDbPath(env);
+}
+
 export function readActiveFlights(dbPath: string): ActiveFlight[] {
   if (!existsSync(dbPath)) return [];
   const db = new Database(dbPath, { readonly: true });
   try {
     db.exec("PRAGMA busy_timeout = 2000");
+    const hasSpineFlight = Boolean(
+      db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'flight' LIMIT 1",
+      ).get(),
+    );
+    if (hasSpineFlight) {
+      return db.query<{
+        id: string;
+        target_actor_id: string;
+        state: string;
+        started_at: number | null;
+        summary: string | null;
+      }, []>(
+        "SELECT id, target_actor_id, state, started_at, json_extract(data_json, '$.summary') AS summary FROM flight WHERE state IN ('waking', 'running') ORDER BY started_at",
+      ).all().map((row) => ({
+        id: row.id,
+        targetAgentId: row.target_actor_id,
+        state: row.state,
+        startedAt: row.started_at,
+        summary: row.summary,
+      }));
+    }
     return db.query<{
       id: string;
       target_agent_id: string;

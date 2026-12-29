@@ -1203,7 +1203,7 @@ async function ensureTargetRelayAgentRegistered(
   }
 
   await syncBrokerBinding(baseUrl, snapshot, binding, {
-    includeEndpoint: binding.endpoint.state !== "waiting",
+    includeEndpoint: binding.endpoint.state !== "waiting" && binding.endpoint.state !== "offline",
   });
   return Boolean(binding);
 }

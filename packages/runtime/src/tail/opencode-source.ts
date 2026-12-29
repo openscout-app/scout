@@ -21,8 +21,14 @@ import {
   readOpenCodeStoreFingerprint,
   readOpenCodeStoreTurns,
   type OpenCodeStoreSession,
+  type OpenCodeStoreTurns,
   type OpenCodeV2Row,
 } from "./opencode-store.js";
+import {
+  readPositiveIntEnvVars,
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+} from "./lifecycle-policy.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
 import { resolveTailThinkingMode } from "../user-config.js";
 import type {
@@ -38,12 +44,6 @@ import type {
 
 const SOURCE_NAME = "opencode";
 const MAX_SUMMARY_LEN = 200;
-const DEFAULT_HOT_DISCOVERY_WINDOW_MS = 10 * 60 * 1000;
-const DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DEEP_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_HOT_DISCOVERY_LIMIT = 32;
-const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 80;
-const DEFAULT_DEEP_DISCOVERY_LIMIT = 80;
 const DEFAULT_MESSAGES_PER_SESSION = 50;
 /** SQLite reads are indexed by session, so a store-backed session replays a longer history. */
 const DEFAULT_STORE_ROWS_PER_SESSION = 500;
@@ -60,40 +60,20 @@ type OpenCodePart = JsonRecord & {
   __mtimeMs: number;
 };
 
-function readPositiveIntEnv(names: string[], fallback: number): number {
-  for (const name of names) {
-    const raw = Number.parseInt(process.env[name] ?? "", 10);
-    if (Number.isFinite(raw) && raw > 0) return raw;
-  }
-  return fallback;
-}
-
-function discoveryWindowMs(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_WINDOW_MS
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_WINDOW_MS
-      : DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_WINDOW_MS`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_WINDOW_MS"], fallback);
+function discoveryCutoffMs(scope: TailDiscoveryScope): number {
+  return resolveTailDiscoveryCutoffMs(scope);
 }
 
 function discoveryLimit(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_LIMIT
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_LIMIT
-      : DEFAULT_SHALLOW_DISCOVERY_LIMIT;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_LIMIT`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_LIMIT"], fallback);
+  return resolveTailDiscoveryLimit(scope);
 }
 
 function messagesPerSession(): number {
-  return readPositiveIntEnv(["OPENSCOUT_TAIL_OPENCODE_MESSAGES_PER_SESSION"], DEFAULT_MESSAGES_PER_SESSION);
+  return readPositiveIntEnvVars(["OPENSCOUT_TAIL_OPENCODE_MESSAGES_PER_SESSION"]) ?? DEFAULT_MESSAGES_PER_SESSION;
 }
 
 function storeRowsPerSession(): number {
-  return readPositiveIntEnv(["OPENSCOUT_TAIL_OPENCODE_STORE_ROWS_PER_SESSION"], DEFAULT_STORE_ROWS_PER_SESSION);
+  return readPositiveIntEnvVars(["OPENSCOUT_TAIL_OPENCODE_STORE_ROWS_PER_SESSION"]) ?? DEFAULT_STORE_ROWS_PER_SESSION;
 }
 
 function opencodeStorageRoots(): string[] {
@@ -214,7 +194,7 @@ function partTimestamp(part: JsonRecord): number | null {
 }
 
 function walkRecentSessionFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
+  const cutoff = discoveryCutoffMs(scope);
   const found: TranscriptFileStat[] = [];
   const stack = [join(root, "session")];
   while (stack.length > 0) {
@@ -240,7 +220,7 @@ function walkRecentSessionFiles(root: string, scope: TailDiscoveryScope): Transc
 }
 
 function walkRecentMessageSessionFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
+  const cutoff = discoveryCutoffMs(scope);
   const messageRoot = join(root, "message");
   const sessionDirs = discoveryDirectoryEntries(messageRoot);
 
@@ -342,7 +322,7 @@ function discoverOpenCodeStoreTranscripts(scope: TailDiscoveryScope): {
   transcripts: DiscoveredTranscript[];
   unavailable: boolean;
 } {
-  const since = Date.now() - discoveryWindowMs(scope);
+  const since = discoveryCutoffMs(scope);
   const limit = discoveryLimit(scope);
   const transcripts: DiscoveredTranscript[] = [];
   let unavailable = false;
@@ -360,12 +340,15 @@ function discoverOpenCodeStoreTranscripts(scope: TailDiscoveryScope): {
 }
 
 function discoverOpenCodeTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
+  return mergeOpenCodeTranscripts(scope, discoverOpenCodeStoreTranscripts(scope));
+}
+
+function mergeOpenCodeTranscripts(scope: TailDiscoveryScope, store: ReturnType<typeof discoverOpenCodeStoreTranscripts>): DiscoveredTranscript[] {
   lastDiscoveryAvailability = "available";
   // The SQLite store is current; the JSON tree is what older installs wrote.
   // A session migrated from JSON into SQLite is read from SQLite.
   const bySession = new Map<string, DiscoveredTranscript>();
   try {
-    const store = discoverOpenCodeStoreTranscripts(scope);
     if (store.unavailable) lastDiscoveryAvailability = "unavailable";
     for (const transcript of store.transcripts) {
       const existing = bySession.get(transcript.sessionId!);
@@ -821,10 +804,12 @@ function parseOpenCodeStoreSession(ctx: TailContext): TailEvent[] | null {
   const sessionId = ctx.transcript.sessionId?.trim();
   if (!sessionId) return [];
   const dbPath = ctx.transcriptPath;
-  const cwd = ctx.transcript.cwd ?? ctx.process.cwd ?? "";
-  const limit = storeRowsPerSession();
+  return eventsFromStore(ctx, sessionId, readOpenCodeStoreTurns(dbPath, sessionId, storeRowsPerSession()));
+}
 
-  const turns = readOpenCodeStoreTurns(dbPath, sessionId, limit);
+function eventsFromStore(ctx: TailContext, sessionId: string, turns: OpenCodeStoreTurns | null): TailEvent[] | null {
+  const dbPath = ctx.transcriptPath;
+  const cwd = ctx.transcript.cwd ?? ctx.process.cwd ?? "";
   if (turns === null) return null;
   if (turns.schema === "missing") return [];
   if (turns.schema === "v2") {
@@ -935,4 +920,38 @@ export const OpenCodeSource: TranscriptSource = {
   },
   findTranscript: findOpenCodeTranscript,
   readStoreState: readOpenCodeStoreState,
+};
+
+// Broker discovery and watcher/replay reads must not run synchronous SQLite
+// on the request loop. The plain source remains available for sync adapters.
+export const OpenCodeTailSource: TranscriptSource = {
+  ...OpenCodeSource,
+  async discoverTranscripts(_processes, scope = "shallow") {
+    const transcripts: DiscoveredTranscript[] = [];
+    let unavailable = false;
+    const since = discoveryCutoffMs(scope);
+    for (const path of opencodeDbPaths(opencodeDataDir())) {
+      const { queryStore } = await import("./opencode-worker.js");
+      const sessions = await queryStore({ kind: "list", path, since, limit: discoveryLimit(scope) });
+      if (sessions === null) unavailable = true;
+      else transcripts.push(...sessions.map(storeTranscript));
+    }
+    return mergeOpenCodeTranscripts(scope, { transcripts, unavailable });
+  },
+  async readStoreState(transcript) {
+    const path = transcript.transcriptPath;
+    if (!isOpenCodeDbPath(path)) return undefined;
+    const id = transcript.sessionId?.trim();
+    if (!id) return null;
+    const { queryStore } = await import("./opencode-worker.js");
+    const state = await queryStore({ kind: "state", path, id });
+    return state && { size: state.rows, mtimeMs: state.updatedAt, watchPath: opencodeDbWatchPath(path) };
+  },
+  async parseStore(ctx) {
+    const id = ctx.transcript.sessionId?.trim();
+    if (!id) return [];
+    const { queryStore } = await import("./opencode-worker.js");
+    const turns = await queryStore({ kind: "turns", path: ctx.transcriptPath, id, limit: storeRowsPerSession() });
+    return eventsFromStore(ctx, id, turns);
+  },
 };

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { countWords, timeOf } from "./ledger-row.ts";
-import { cleanTitle, compactTarget, isUsageEvent, latestStep, ledgerTitle, toLedgerRow, type LedgerTask } from "./ledger.ts";
+import { cleanTitle, compactActor, compactTarget, inferTargetHarness, isUsageEvent, latestStep, ledgerTitle, shortSessionRef, summarySentence, toLedgerRow, type LedgerTask } from "./ledger.ts";
 import { ledgerHtml } from "./ledger-view.ts";
 
 const NOW = 1_800_000_000_000;
@@ -28,8 +28,16 @@ describe("title", () => {
   test("drops the markup an ask's first line carries, and never shows a session id as a name", () => {
     expect(cleanTitle("\n## Task: `Fix` the build\nMore detail")).toBe("Fix the build");
     expect(compactTarget("session-abc123-def456.build-host", "reviewer.build-host")).toBe("reviewer");
+    expect(compactTarget("flat-antigravity-55d6a8a8-1e42-4858-a842-6ff5704873e8", "Update v1.2 layout")).toBe("Update v1.2 layout");
+    expect(compactTarget("flat-codex-019b1234-5678-7000-8000-000000000001")).toBeNull();
+    expect(compactTarget("channel:shared")).toBe("#shared");
     expect(compactTarget("session-abc123-def456", "session-abc123-def456")).toBeNull();
     expect(compactTarget("operator")).toBe("you");
+    expect(inferTargetHarness("flat-antigravity-55d6a8a8-1e42-4858-a842-6ff5704873e8")).toBe("antigravity");
+    expect(inferTargetHarness("flat-codex-native-1.build-host")).toBe("codex");
+    expect(inferTargetHarness("builder.build-host")).toBeNull();
+    expect(shortSessionRef("session-my65etr3-5s39im")).toBe("5s39im");
+    expect(shortSessionRef("flat-antigravity-55d6a8a8-1e42-4858-a842-6ff5704873e8")).toBe("55d6a8");
   });
 });
 
@@ -82,6 +90,46 @@ describe("status", () => {
     expect(timeOf(toLedgerRow(task()), NOW)).toBe("20m");
   });
 
+  test("marks explicit review BLOCK replies as blocked instead of done, and swaps relay slugs for model names inline", () => {
+    const blocked = toLedgerRow(task({
+      phase: "completed", completedAt: ago(3), name: "scout-drover-10", model: "claude-opus-5-6",
+      output: "BLOCK: PR #1054 at 1ed2a259. Backticked paths leaked.",
+    }));
+    expect(blocked).toMatchObject({ mark: "blocked", actor: "Opus", name: "scout-drover-10", status: "BLOCK: PR #1054 at 1ed2a259." });
+    expect(compactActor("scout-platform-virgil-5", "gpt-6.3-astra")).toBe("Astra");
+    expect(compactActor("scout-platform-virgil-5", null)).toBeNull();
+    expect(compactActor("builder", null)).toBe("builder");
+  });
+
+  test("summarySentence produces a calm state line without redundant 'all'", () => {
+    expect(summarySentence([
+      { mark: "waiting", onYou: true, actor: "Opus", name: null },
+      { mark: "working", onYou: false, actor: "Astra", name: null },
+      { mark: "done", onYou: false, actor: "Opus", name: null },
+    ], 4)).toBe("Waiting on you — 1 working, 1 done, 4 more");
+    expect(summarySentence([
+      { mark: "working", onYou: false, actor: "Opus", name: null },
+      { mark: "done", onYou: false, actor: "Astra", name: null },
+    ], 6)).toBe("Opus is working — 1 done, 6 more");
+    expect(summarySentence([
+      { mark: "done", onYou: false, actor: "Opus", name: null },
+      { mark: "done", onYou: false, actor: "Astra", name: null },
+    ], 6)).toBe("8 finished");
+    expect(summarySentence([
+      { mark: "blocked", onYou: false, actor: "Opus", name: null },
+      { mark: "done", onYou: false, actor: "Astra", name: null },
+    ])).toBe("1 blocked — 1 done");
+    expect(summarySentence([
+      { mark: "done", onYou: false, actor: null, name: null, kind: "note" },
+      { mark: "done", onYou: false, actor: null, name: null, kind: "note" },
+    ], 4)).toBe("6 notes sent");
+    expect(summarySentence([
+      { mark: "working", onYou: false, actor: "Opus", name: null, kind: "task" },
+      { mark: "done", onYou: false, actor: null, name: null, kind: "note" },
+      { mark: "done", onYou: false, actor: null, name: null, kind: "note" },
+    ])).toBe("Opus is working — 2 notes sent");
+  });
+
   test("counts say waiting on you only when every waiting task is the operator's", () => {
     const you = { mark: "waiting", onYou: true } as const;
     const other = { mark: "waiting", onYou: false } as const;
@@ -92,15 +140,32 @@ describe("status", () => {
 });
 
 describe("markup", () => {
-  const draw = (rows = [toLedgerRow(task())], over = {}) => ledgerHtml({ rows, more: 0, open: null, canCall: true, web: true, now: NOW, ...over });
+  const draw = (rows = [toLedgerRow(task())], over: { more?: number; summary?: string | null; expanded?: boolean; open?: string | null; canCall?: boolean; web?: boolean; notice?: string | null } = {}) =>
+    ledgerHtml({ rows, more: 0, summary: summarySentence(rows, over.more ?? 0), open: null, canCall: true, web: true, now: NOW, ...over });
 
-  test("one task has no header; several share one header with counts and one link out", () => {
+  test("one task has no header; several share a summary sentence header and one link out", () => {
     expect(draw()).not.toContain("<header");
     const html = draw([toLedgerRow(task()), toLedgerRow(task({ key: "inv-2", phase: "completed" }))]);
-    expect(html).toContain("<b>Work</b>");
-    expect(html).toContain("1 working · 1 done");
+    expect(html).not.toContain("<b>Work</b>");
+    expect(html).toContain("builder is working — 1 done");
     expect(html).toMatch(/data-key="scout"[^>]*role="link"[^>]*aria-label="Open Scout"[^>]*>Scout <svg/u);
     expect(draw([toLedgerRow(task()), toLedgerRow(task({ key: "inv-2" }))], { web: false })).not.toContain('data-key="scout"');
+  });
+
+  test("renders clickable overflow controls, distinct block/cancel badges, and strips scout- from fallback initials", () => {
+    const blocked = toLedgerRow(task({ key: "b", phase: "completed", name: "scout-drover-10", model: "claude-opus-5-6", output: "BLOCK: PR #1054." }));
+    const cancelled = toLedgerRow(task({ key: "c", phase: "cancelled", harness: null, name: "scout-platform-virgil-5" }));
+    const html = draw([blocked, cancelled], { more: 4 });
+    expect(html).toContain('class="l-block"');
+    expect(html).toContain('class="l-stop"');
+    expect(html).toContain("<b>V</b>");
+    expect(html).toContain("<small>Opus</small>");
+    expect(html).not.toContain("<small>scout-platform-virgil-5</small>");
+    expect(html).toContain('data-key="more"');
+    expect(html).toContain("Show 4 more");
+    const expanded = draw(Array.from({ length: 6 }, (_, i) => toLedgerRow(task({ key: `t${i}` }))), { expanded: true });
+    expect(expanded).toContain('data-key="less"');
+    expect(expanded).toContain("Show fewer");
   });
 
   test("names the agent once, and not beside a title that already is its name", () => {

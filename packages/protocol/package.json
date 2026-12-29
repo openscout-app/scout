@@ -1,6 +1,6 @@
 {
   "name": "@openscout/protocol",
-  "version": "0.11.3",
+  "version": "0.12.2",
   "description": "Typed protocol for the OpenScout local control plane",
   "license": "Apache-2.0",
   "type": "module",
@@ -47,7 +47,7 @@
   },
   "scripts": {
     "prebuild": "bun ../../scripts/generate-runtime-catalog.ts",
-    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "build": "bun ../../scripts/build-package.mjs",
     "check": "bun ../../scripts/typecheck.mjs && bun ../../scripts/typecheck.mjs -p tsconfig.test.json && bun run check:catalog",
     "check:aot": "rm -rf node_modules/.cache/protocol-aot && bun build src/index.ts --target=bun --dts --external zod --outdir=node_modules/.cache/protocol-aot && test -s node_modules/.cache/protocol-aot/index.aot.ts",
     "check:catalog": "bun ../../scripts/generate-runtime-catalog.ts --check",

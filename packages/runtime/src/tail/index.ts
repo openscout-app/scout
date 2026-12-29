@@ -15,9 +15,12 @@ export {
   readRecentTranscriptEvents,
   readTailEventsForSession,
   readTailSessionUsage,
+  scanReadOnlyTailDiscovery,
   snapshotRecentEvents,
   subscribeTail,
 } from "./service.js";
+
+export * from "./lifecycle-policy.js";
 
 export { filterTailEventsForDisplay, isPlainTailEvent, isTailNoiseEvent } from "./display.js";
 

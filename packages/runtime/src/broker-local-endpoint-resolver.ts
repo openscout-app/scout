@@ -32,8 +32,12 @@ import {
 import type { InPlaceProbe } from "./in-place/deliver.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
+  cloudProviderAcceptsHarness,
   harnessFailsClosedOnUnboundHeldSession,
   harnessUsesTmuxSessionObservation,
+  isAntigravityHarness,
+  isCloudAgentEndpoint,
+  isCloudAgentProvider,
   transportAllowsOfflineCandidateReuse,
   transportDefaultSessionPlacement,
   transportSupportsDirectSessionPreparation,
@@ -166,11 +170,18 @@ export class BrokerLocalEndpointResolver {
     targetSessionId?: string,
     options: { includeWakeable?: boolean } = {},
   ): AgentEndpoint | undefined {
+    const matchesRequestedHarness = (endpoint: AgentEndpoint): boolean => {
+      if (!harness) return true;
+      if (endpoint.harness === harness) return true;
+      return isCloudAgentEndpoint(endpoint)
+        && isCloudAgentProvider(endpoint.harness)
+        && cloudProviderAcceptsHarness(endpoint.harness, harness);
+    };
     const candidates = this.options.runtime.endpointsForAgent(agentId, {
       nodeId: this.options.nodeId,
-      harness,
       includeOffline: true,
     }).filter((endpoint) => {
+      if (!matchesRequestedHarness(endpoint)) return false;
       if (endpoint.state === "offline"
         && (!transportAllowsOfflineCandidateReuse(endpoint.transport) || hasRetiredEndpointRegistration(endpoint))) return false;
       if (endpoint.metadata?.staleLocalRegistration === true) {
@@ -182,7 +193,7 @@ export class BrokerLocalEndpointResolver {
       ? candidates
       : [...candidates].sort(compareLocalEndpointPreference);
     return orderedCandidates.find((endpoint) => (
-      isA2AHttpEndpoint(endpoint)
+      isA2AHttpEndpoint(endpoint) || isCloudAgentEndpoint(endpoint)
         ? true
         : endpoint.transport === "pairing_bridge"
         ? endpoint.state !== "offline"
@@ -208,6 +219,9 @@ export class BrokerLocalEndpointResolver {
       // Repair historical turn-failure latches without replacing the session.
       existing = { ...existing, state: "idle", metadata: clearEndpointFailureMetadata(existing.metadata) };
       await this.options.persistEndpoint(existing);
+    }
+    if (existing && isCloudAgentEndpoint(existing)) {
+      return existing;
     }
     const remoteA2AIsolationRequired =
       sessionPreference === "new"
@@ -585,6 +599,11 @@ ForInvocation` settles that debt for the transports that can be asked directly
         throw new Error(`${probe.code}: could not verify which pane holds ${session.harness} session ${session.sessionId}; nothing was started`);
       }
       // Codex guards its own thread: the revive below parks on the lock.
+      if (probe.held && probe.antigravityDesktop) {
+        throw new Error(
+          "session_live_unbound: This conversation is open in Antigravity App. Enable the Scout plugin in Antigravity App to message it in place, or close it there to resume headlessly.",
+        );
+      }
       if (probe.held && probe.claudeDesktop) {
         throw new Error(
           `session_live_unbound: Claude session ${session.sessionId} is open in the Claude desktop app, but Scout Computer `
@@ -592,6 +611,11 @@ ForInvocation` settles that debt for the transports that can be asked directly
         );
       }
       if (probe.held && harnessFailsClosedOnUnboundHeldSession(session.harness)) {
+        if (isAntigravityHarness(session.harness)) {
+          throw new Error(
+            "session_live_unbound: This conversation is open in another Antigravity process without a reachable Scout bridge; close it there to resume headlessly.",
+          );
+        }
         throw new Error(
           `session_live_unbound: Claude session ${session.sessionId} is running, but not in Herdr, Orca, tmux, a terminal `
             + "Scout can type into, or with the Scout channel; nothing was started",
@@ -674,7 +698,7 @@ ForInvocation` settles that debt for the transports that can be asked directly
     endpoint: AgentEndpoint,
     options: { includeWakeable?: boolean } = {},
   ): boolean {
-    if (isA2AHttpEndpoint(endpoint)) {
+    if (isA2AHttpEndpoint(endpoint) || isCloudAgentEndpoint(endpoint)) {
       return true;
     }
     if (endpoint.transport === "pairing_bridge") {

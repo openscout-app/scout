@@ -9,6 +9,8 @@ import {
   assertValidCollaborationRecord,
   bindRunContract,
   rolePassAssignmentId,
+  workClaimOf,
+  workClaimStatus,
   workRevisionOf,
   type CollaborationEvent,
   type CollaborationPriority,
@@ -16,9 +18,11 @@ import {
   type FlightRecord,
   type InvocationRequest,
   type ScoutDeliverRequest,
+  type WorkItemRecord,
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
+import { isCollaborationDormant } from "./registry.js";
 import { planDoneWorkItem, planReadyWorkItem, TASK_READY_PRIOR_ACCEPTANCE_KEY } from "./broker-task-ready.js";
 
 type DurableStore = {
@@ -499,18 +503,66 @@ export class BrokerWorkItemStore {
       try {
         const entries = await this.options.durableStore.runWrite(async () => {
           const record = this.options.durableWorkItem?.(candidate.id) ?? this.options.runtime.collaborationRecord(candidate.id);
+          if (!record || record.kind !== "work_item" || workItemProtected(record)) return [];
           const latest = this.options.newestFlightForWork?.(candidate.id);
-          if (!record || !latest || !isFailedWork(record, latest) || workItemProtected(record)) return [];
-          const now = Math.max(record.updatedAt, latest.completedAt ?? latest.startedAt ?? 0);
-          const projected = projectWorkFlight(record, latest, now, { operatorActorId: this.options.operatorActorId });
-          if (sameDeliveryWorkItemValue(record, projected)) return [];
-          const eventId = `work-failed-reconcile-${createHash("sha256").update(JSON.stringify([record.id, latest.id, latest.state])).digest("hex").slice(0, 32)}`;
-          const placed = this.options.placeWorkChange?.(record, projected, { now, actorId: latest.targetAgentId, moveId: `${eventId}:move` });
+          if (!isFailedWork(record, latest)) return [];
+
+          let now: number;
+          let projected: WorkItemRecord;
+          let actorId: string;
+          let eventId: string;
+          let flightId: string | undefined;
+
+          if (latest) {
+            now = Math.max(record.updatedAt, latest.completedAt ?? latest.startedAt ?? 0);
+            projected = projectWorkFlight(record, latest, now, { operatorActorId: this.options.operatorActorId });
+            if (sameDeliveryWorkItemValue(record, projected)) return [];
+            actorId = latest.targetAgentId;
+            flightId = latest.id;
+            eventId = `work-failed-reconcile-${createHash("sha256").update(JSON.stringify([record.id, latest.id, latest.state])).digest("hex").slice(0, 32)}`;
+          } else {
+            // Flight already rotated out of hot storage: still settle legacy
+            // failed_run `waiting` items into terminal `cancelled` so they do
+            // not stay permanently blocked on the active board.
+            if (record.state !== "waiting") return [];
+            now = Math.max(record.updatedAt, Date.now());
+            const waitingMeta = record.waitingOn?.metadata ?? {};
+            const failedFlightId = typeof waitingMeta.flightId === "string" ? waitingMeta.flightId : undefined;
+            projected = {
+              ...record,
+              state: "cancelled",
+              updatedAt: now,
+              completedAt: record.completedAt ?? now,
+              waitingOn: undefined,
+              nextMoveOwnerId: undefined,
+              metadata: {
+                ...(record.metadata ?? {}),
+                reconcileReason: "orphaned_failed_run",
+                reconciledAt: now,
+                ...(record.metadata?.failedRun
+                  ? {}
+                  : {
+                      failedRun: {
+                        kind: "failed_run",
+                        cause: "legacy_reconciled",
+                        ...(failedFlightId ? { flightId: failedFlightId } : {}),
+                        retryable: true,
+                        label: record.waitingOn?.label ?? "Previous run failed before flight rotated out.",
+                      },
+                    }),
+              },
+            };
+            actorId = record.ownerId ?? record.createdById;
+            flightId = failedFlightId;
+            eventId = `work-failed-reconcile-orphan-${createHash("sha256").update(JSON.stringify([record.id, record.updatedAt])).digest("hex").slice(0, 32)}`;
+          }
+
+          const placed = this.options.placeWorkChange?.(record, projected, { now, actorId, moveId: `${eventId}:move` });
           const next = placed?.record ?? projected;
           const event: CollaborationEvent = { id: eventId, recordId: record.id, recordKind: "work_item",
             kind: next.state === "review" ? "review_requested" : next.state === "working" ? "progressed" : next.state as "waiting" | "done" | "cancelled",
-            actorId: latest.targetAgentId, at: now, summary: projected.progress?.summary,
-            metadata: { source: "failed_run_reconciliation", flightId: latest.id, ...(placed?.move ? { workMove: placed.move } : {}) } };
+            actorId, at: now, summary: projected.progress?.summary ?? projected.summary ?? "Reconciled failed run.",
+            metadata: { source: "failed_run_reconciliation", ...(flightId ? { flightId } : {}), ...(placed?.move ? { workMove: placed.move } : {}) } };
           assertValidCollaborationRecord(next);
           assertValidCollaborationEvent(event, next);
           return this.options.durableStore.commitEntries([
@@ -523,6 +575,176 @@ export class BrokerWorkItemStore {
       }
       await yieldTurn();
     }
+  };
+
+  /**
+   * Runtime lifecycle pass over non-terminal collaboration records:
+   * - Abandoned execution work items (`working` or non-human `waiting`) older
+   *   than `inactivityMs` with no active flight or active claim lease settle to
+   *   `cancelled` (or land via `projectWorkFlight` if their newest flight
+   *   already completed) with an auditable `CollaborationEvent`.
+   * - Untouched human-facing items (`work_item` in `review`, `waiting` on
+   *   operator/approval, or `question` in `open`) older than `reviewStaleMs`
+   *   receive non-destructive `metadata.dormantAt = now` (preserving state and
+   *   acceptance so human decisions are never silently assumed or discarded).
+   */
+  readonly reconcileInactiveCollaborationRecords = async (
+    records: Iterable<CollaborationRecord>,
+    options: {
+      now?: number;
+      inactivityMs: number;
+      reviewStaleMs: number | null;
+      hasActiveFlight?: (workId: string) => boolean;
+    },
+  ): Promise<{ cancelledExecution: number; landedCompleted: number; dormantHuman: number }> => {
+    const now = options.now ?? Date.now();
+    const inactivityCutoff = now - Math.max(60 * 60_000, options.inactivityMs);
+    const reviewCutoff = options.reviewStaleMs !== null && options.reviewStaleMs > 0
+      ? now - options.reviewStaleMs
+      : null;
+    const result = { cancelledExecution: 0, landedCompleted: 0, dormantHuman: 0 };
+
+    for (const candidate of records) {
+      try {
+        const applied = await this.options.durableStore.runWrite(async (): Promise<{
+          entries: BrokerJournalEntry[];
+          outcome: "none" | "cancelled" | "landed" | "dormant";
+        }> => {
+          const record = this.options.durableWorkItem?.(candidate.id) ?? this.options.runtime.collaborationRecord(candidate.id);
+          if (!record) return { entries: [], outcome: "none" };
+
+          if (record.kind === "question") {
+            if (record.state !== "open" || isCollaborationDormant(record) || reviewCutoff === null) return { entries: [], outcome: "none" };
+            if (record.updatedAt <= 0 || record.updatedAt > reviewCutoff) return { entries: [], outcome: "none" };
+            const next: CollaborationRecord = {
+              ...record,
+              metadata: { ...(record.metadata ?? {}), dormantAt: now },
+            };
+            assertValidCollaborationRecord(next);
+            const entries = await this.options.durableStore.commitEntries([
+              { kind: "collaboration.record", record: next },
+            ], async () => { await this.options.runtime.upsertCollaboration(next); }, { enqueueProjection: false });
+            return { entries, outcome: "dormant" };
+          }
+
+          if (record.kind !== "work_item") return { entries: [], outcome: "none" };
+          if (record.state === "done" || record.state === "cancelled") return { entries: [], outcome: "none" };
+          if (workItemProtected(record)) return { entries: [], outcome: "none" };
+          if (workClaimStatus(workClaimOf(record), now) === "active") return { entries: [], outcome: "none" };
+          if (options.hasActiveFlight?.(record.id)) return { entries: [], outcome: "none" };
+
+          const latest = this.options.newestFlightForWork?.(record.id);
+          if (latest && !isTerminalFlightState(latest.state)) return { entries: [], outcome: "none" };
+
+          const waitingOnHuman = record.state === "review"
+            || (record.state === "waiting" && (
+              record.waitingOn?.kind === "approval"
+              || (Boolean(this.options.operatorActorId) && record.waitingOn?.targetId === this.options.operatorActorId)
+            ));
+
+          if (waitingOnHuman) {
+            if (isCollaborationDormant(record) || reviewCutoff === null) return { entries: [], outcome: "none" };
+            if (record.updatedAt <= 0 || record.updatedAt > reviewCutoff) return { entries: [], outcome: "none" };
+            const next: WorkItemRecord = {
+              ...record,
+              metadata: { ...(record.metadata ?? {}), dormantAt: now },
+            };
+            const eventId = `work-dormant-${createHash("sha256").update(JSON.stringify([record.id, record.updatedAt])).digest("hex").slice(0, 32)}`;
+            const event: CollaborationEvent = {
+              id: eventId,
+              recordId: record.id,
+              recordKind: "work_item",
+              kind: "progressed",
+              actorId: record.ownerId ?? record.createdById,
+              at: now,
+              summary: "Aged untouched review off the active board into stale triage.",
+              metadata: { source: "lifecycle_review_dormancy", dormantAt: now },
+            };
+            assertValidCollaborationRecord(next);
+            assertValidCollaborationEvent(event, next);
+            const entries = await this.options.durableStore.commitEntries([
+              { kind: "collaboration.record", record: next }, { kind: "collaboration.event.record", event },
+            ], async () => { await this.options.runtime.upsertCollaboration(next); await this.options.runtime.appendCollaborationEvent(event); }, { enqueueProjection: false });
+            return { entries, outcome: "dormant" };
+          }
+
+          // Execution-owned work (`working` or non-human `waiting`):
+          if (record.state !== "working" && record.state !== "waiting") return { entries: [], outcome: "none" };
+          if (record.updatedAt <= 0 || record.updatedAt > inactivityCutoff) return { entries: [], outcome: "none" };
+
+          if (latest?.state === "completed") {
+            const projected = projectWorkFlight(record, latest, Math.max(record.updatedAt, latest.completedAt ?? now), {
+              operatorActorId: this.options.operatorActorId,
+            });
+            if (sameDeliveryWorkItemValue(record, projected)) return { entries: [], outcome: "none" };
+            const eventId = `work-inactive-land-${createHash("sha256").update(JSON.stringify([record.id, latest.id])).digest("hex").slice(0, 32)}`;
+            const placed = this.options.placeWorkChange?.(record, projected, { now, actorId: latest.targetAgentId, moveId: `${eventId}:move` });
+            const next = placed?.record ?? projected;
+            const event: CollaborationEvent = {
+              id: eventId,
+              recordId: record.id,
+              recordKind: "work_item",
+              kind: next.state === "review" ? "review_requested" : next.state === "done" ? "done" : "progressed",
+              actorId: latest.targetAgentId,
+              at: now,
+              summary: projected.progress?.summary ?? "Completed flight landed by lifecycle reconciliation.",
+              metadata: { source: "lifecycle_inactivity_reconciliation", flightId: latest.id, ...(placed?.move ? { workMove: placed.move } : {}) },
+            };
+            assertValidCollaborationRecord(next);
+            assertValidCollaborationEvent(event, next);
+            const entries = await this.options.durableStore.commitEntries([
+              { kind: "collaboration.record", record: next }, { kind: "collaboration.event.record", event },
+            ], async () => { await this.options.runtime.upsertCollaboration(next); await this.options.runtime.appendCollaborationEvent(event); }, { enqueueProjection: false });
+            return { entries, outcome: "landed" };
+          }
+
+          const projected: WorkItemRecord = {
+            ...record,
+            state: "cancelled",
+            updatedAt: now,
+            completedAt: record.completedAt ?? now,
+            waitingOn: undefined,
+            nextMoveOwnerId: undefined,
+            metadata: {
+              ...(record.metadata ?? {}),
+              reconcileReason: "lifecycle_inactivity_expired",
+              reconciledAt: now,
+            },
+          };
+          const eventId = `work-inactive-cancel-${createHash("sha256").update(JSON.stringify([record.id, record.updatedAt])).digest("hex").slice(0, 32)}`;
+          const actorId = record.ownerId ?? record.createdById;
+          const placed = this.options.placeWorkChange?.(record, projected, { now, actorId, moveId: `${eventId}:move` });
+          const next = placed?.record ?? projected;
+          const event: CollaborationEvent = {
+            id: eventId,
+            recordId: record.id,
+            recordKind: "work_item",
+            kind: "cancelled",
+            actorId,
+            at: now,
+            summary: "Closed abandoned execution after host inactivity threshold.",
+            metadata: { source: "lifecycle_inactivity_reconciliation", ...(placed?.move ? { workMove: placed.move } : {}) },
+          };
+          assertValidCollaborationRecord(next);
+          assertValidCollaborationEvent(event, next);
+          const entries = await this.options.durableStore.commitEntries([
+            { kind: "collaboration.record", record: next }, { kind: "collaboration.event.record", event },
+          ], async () => { await this.options.runtime.upsertCollaboration(next); await this.options.runtime.appendCollaborationEvent(event); }, { enqueueProjection: false });
+          return { entries, outcome: "cancelled" };
+        });
+        await this.options.durableStore.applyProjectedEntries(applied.entries);
+        if (applied.entries.length > 0) {
+          if (applied.outcome === "cancelled") result.cancelledExecution += 1;
+          else if (applied.outcome === "landed") result.landedCompleted += 1;
+          else if (applied.outcome === "dormant") result.dormantHuman += 1;
+        }
+      } catch (error) {
+        this.options.warn?.(`[openscout-runtime] inactive collaboration reconcile ${candidate.id} skipped:`, error);
+      }
+      await yieldTurn();
+    }
+
+    return result;
   };
 
   /**

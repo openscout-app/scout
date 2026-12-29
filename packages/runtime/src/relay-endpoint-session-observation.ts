@@ -1,3 +1,4 @@
+import { endpointDirectory, registryValues } from "./registry.js";
 import type { AgentEndpoint } from "@openscout/protocol";
 
 /**
@@ -57,12 +58,14 @@ function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-function isTmuxClaudeEndpoint(endpoint: AgentEndpoint): boolean {
+type TmuxRoutingFields = Pick<AgentEndpoint, "transport" | "harness" | "sessionId" | "metadata">;
+
+function isTmuxClaudeEndpoint(endpoint: TmuxRoutingFields): boolean {
   return endpoint.transport === "tmux" && endpoint.harness === "claude";
 }
 
 /** The tmux session name a tmux endpoint runs in. */
-export function tmuxSessionNameForEndpoint(endpoint: AgentEndpoint): string | null {
+export function tmuxSessionNameForEndpoint(endpoint: TmuxRoutingFields): string | null {
   if (endpoint.transport !== "tmux") return null;
   const surface = recordValue(endpoint.metadata?.terminalSurface);
   const surfaceSession = typeof surface?.sessionName === "string" && surface.sessionName.trim()
@@ -73,8 +76,20 @@ export function tmuxSessionNameForEndpoint(endpoint: AgentEndpoint): string | nu
     ?? (endpoint.sessionId?.trim() || null);
 }
 
-export function isRelayRegistryTmuxClaudeEndpoint(endpoint: AgentEndpoint): boolean {
+export function isRelayRegistryTmuxClaudeEndpoint(endpoint: TmuxRoutingFields): boolean {
   return isTmuxClaudeEndpoint(endpoint) && endpoint.metadata?.source === RELAY_AGENT_REGISTRY_SOURCE;
+}
+
+// This generator is only entered after the source observation passes verification.
+export function* relayObservationCandidates(view: Record<string, AgentEndpoint>, source: AgentEndpoint) {
+  const session = tmuxSessionNameForEndpoint(source);
+  if (!session) return;
+  const ids: string[] = [];
+  for (const e of Object.values(endpointDirectory(view))) {
+    if (e.nodeId !== source.nodeId || e.id === source.id) continue;
+    if (isRelayRegistryTmuxClaudeEndpoint(e) && tmuxSessionNameForEndpoint(e) === session) ids.push(e.id);
+  }
+  yield* registryValues(view, ids);
 }
 
 /**

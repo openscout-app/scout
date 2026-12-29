@@ -59,6 +59,13 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
             naming: "broker-health-responder-worker-entry.js",
           }),
           Bun.build({
+            entrypoints: [join(runtimeDir, "src", "opencode-reader-worker-entry.ts")],
+            outdir: distDir,
+            target: "bun",
+            format: "esm",
+            naming: "opencode-reader-worker-entry.js",
+          }),
+          Bun.build({
             entrypoints: [join(runtimeDir, "src", "sqlite-wal-checkpointer-worker-entry.ts")],
             outdir: distDir,
             target: "bun",
@@ -592,10 +599,13 @@ export function createBrokerDaemonTestHarness() {
         "    exit 0",
         "    ;;",
         "  capture-pane)",
-        // Simulate the Claude activity marker that appears after a submitted
-        // prompt. A permanently blank pane is ambiguous to dispatch verification
-        // and correctly triggers the stalled-composer path.
-        "    printf '● Working…\\n'",
+        // A paste is visible in the composer until Enter consumes it.
+        "    if [ -s \"$0.composer\" ]; then",
+        "      printf '❯ [Pasted text #1]\\n'",
+        "    else",
+        "      printf '● Working…\\n❯ \\n'",
+        "    fi",
+        "    printf '────────────────────────\\n'",
         "    exit 0",
         "    ;;",
         "  list-sessions)",
@@ -610,7 +620,13 @@ export function createBrokerDaemonTestHarness() {
         "    printf '%%1\\n'",
         "    exit 0",
         "    ;;",
-        "  paste-buffer|send-keys|delete-buffer|pipe-pane)",
+        "  paste-buffer)",
+        "    echo pasted > \"$0.composer\"",
+        "    ;;",
+        "  send-keys)",
+        "    case \" $* \" in *' Enter '*) : > \"$0.composer\" ;; esac",
+        "    ;;",
+        "  delete-buffer|pipe-pane)",
         "    exit 0",
         "    ;;",
         "  *)",

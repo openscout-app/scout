@@ -196,6 +196,9 @@ function renderCompactLines(report: ControlPlaneCompactReport): string[] {
     lines.push(`  Dead freelist:      ${formatStorageBytes(report.freelistBytesBefore)}`);
     lines.push(`  Legacy events rows: ${report.legacyEventsCount}`);
     lines.push(`  Migrated briefings: ${report.migratedBriefingsConfirmed ? `${report.migratedBriefingsCount} (confirmed in web-state.sqlite)` : "not confirmed (kept)"}`);
+    if (report.supersededCoreConfirmed) {
+      lines.push(`  Superseded aux core:${` ${report.supersededCoreRows ?? 0} row(s) (Spine authoritative; thread_events + reactions backfilled first)`}`);
+    }
     lines.push(`  Free disk check:    ${formatStorageBytes(report.freeDiskBytes)} available / ${formatStorageBytes(report.requiredFreeDiskBytes)} required`);
     if (report.catalog?.exists) {
       lines.push(`History catalog preview (${report.catalog.dbPath}):`);
@@ -231,6 +234,11 @@ function renderCompactLines(report: ControlPlaneCompactReport): string[] {
     if (report.deletedLegacyEvents > 0 || report.deletedMigratedBriefings > 0) {
       lines.push(
         `  Cleared ${report.deletedLegacyEvents} legacy event row(s) and ${report.deletedMigratedBriefings} migrated briefing row(s).`,
+      );
+    }
+    if ((report.deletedSupersededCoreRows ?? 0) > 0 || (report.backfilledThreadEvents ?? 0) > 0 || (report.backfilledReactions ?? 0) > 0) {
+      lines.push(
+        `  Backfilled ${report.backfilledThreadEvents ?? 0} thread event(s) and ${report.backfilledReactions ?? 0} reaction(s) to Spine; cleared ${report.deletedSupersededCoreRows ?? 0} superseded core aux row(s).`,
       );
     }
   }

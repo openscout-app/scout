@@ -4,6 +4,7 @@
  */
 
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { observeSqliteDatabase } from "@openscout/runtime/storage";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -16,9 +17,16 @@ export function resolveDbPath(): string {
   return join(controlHome, "control-plane.sqlite");
 }
 
+export function resolveSpineDbPath(): string {
+  const controlHome = resolveOpenScoutSupportPaths().controlHome;
+  return join(controlHome, "spine.sqlite");
+}
+
 /* ── Readonly connection (WAL-visible without periodic reopen) ── */
 
 let _db: Database | null = null;
+let _spineDb: Database | null = null;
+let _spineDbPath: string | null = null;
 const DB_BUSY_TIMEOUT_MS = 250; // keep UI reads short under broker write contention
 
 /**
@@ -59,8 +67,39 @@ export function db(): Database {
   return _db;
 }
 
+/** Readonly Spine handle when `spine.sqlite` exists alongside `control-plane.sqlite`. */
+export function spineDb(): Database | null {
+  const path = resolveSpineDbPath();
+  if (_spineDb && _spineDbPath === path) {
+    return _spineDb;
+  }
+  if (_spineDb) {
+    _spineDb.close();
+    _spineDb = null;
+    _spineDbPath = null;
+  }
+  if (!existsSync(path)) {
+    return null;
+  }
+  const connection = observeSqliteDatabase(new Database(path, { readonly: true }), {
+    database: "web-control-plane",
+  });
+  try {
+    configureReadonlyDb(connection);
+    _spineDb = connection;
+    _spineDbPath = path;
+    return _spineDb;
+  } catch {
+    connection.close();
+    return null;
+  }
+}
+
 /** Call on server shutdown. */
 export function closeDb(): void {
   _db?.close();
   _db = null;
+  _spineDb?.close();
+  _spineDb = null;
+  _spineDbPath = null;
 }

@@ -43,12 +43,15 @@ If a call fails, read `data.retryable` and `data.next` in the receipt (for examp
 
 ### Browser adapters & profiles (`scua_browser_*` / `scout browser`)
 
-Default fallback when `adapter` and `mode` are omitted: `scout-companion` → `scout-native` → `scout-safari` → `browser-use`.
+Default fallback when `adapter` and `mode` are omitted: `scout-companion` → `scout-desktop` → `scout-native` → `scout-safari` → `browser-use`.
+
+Check `scua_browser_status` (`readiness.ready` / `readiness.recommendedAdapter`). When `scout-desktop` is available, you can drive Scout Desktop's built-in browser tabs immediately (`adapter: "scout-desktop"`, `mode: "managed"`) for `open`, `tabs`, `snapshot`, `click`, `fill`, `resize`, and `screenshot` — do not block on optional dedicated Chrome `"Scout"` profile setup when a ready adapter is already available.
 
 | Adapter | Backing Browser | Best For | Key Notes |
 | --- | --- | --- | --- |
-| **`scout-native`** (`mode: "managed"`) | Real non-headless Chrome over CDP | Screenshots, responsive `resize`, `label` matching, clean persistent profiles | Full suite (`profiles`, `open`, `tabs`, `snapshot`, `click`, `fill`, `resize`, `screenshot`, `close`). `mode: "regular"` is open-only. |
-| **`scout-companion`** | Signed-in Chrome or Safari via MV3 extension | Inspecting/acting on an already signed-in tab | Active tab, CSS selectors only (no `screenshot`, `resize`, or `label` matching). |
+| **`scout-desktop`** (`mode: "managed"`) | Scout Desktop's built-in Chromium tabs over local relay | Immediate screenshots, responsive `resize`, DOM `snapshot`, `click`/`fill` with visible operator takeover | Full suite (`open`, `tabs`, `snapshot`, `click`, `fill`, `resize`, `screenshot`); tabs belong to the operator (`close` is refused). |
+| **`scout-native`** (`mode: "managed"`) | Real non-headless Chrome over CDP | Isolated managed Chromium profiles when an optional separate Chromium-family browser is installed | Full suite (`profiles`, `open`, `tabs`, `snapshot`, `click`, `fill`, `resize`, `screenshot`, `close`). `mode: "regular"` is open-only. |
+| **`scout-companion`** | Signed-in Chrome or Safari via MV3 extension | Inspecting/acting on an already signed-in tab | Active tab, CSS selectors only (no `screenshot`, `resize`, or `label` matching). Personal profile requires explicit approval. |
 | **`scout-safari`** | macOS Safari via Apple Events | Testing directly in Safari | CSS selectors only; needs *Safari > Developer > Allow JavaScript from Apple Events*. |
 | **`browser-use`** | External `browser-use` CLI | Goal-driven CLI runs (`scout browser run <goal>`) | `open`, `goal`, `snapshot`, `screenshot`. |
 

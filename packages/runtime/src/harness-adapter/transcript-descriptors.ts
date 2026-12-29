@@ -151,3 +151,11 @@ export function dispatchIndexedSessionHarness<T>(
       return handlers.antigravity();
   }
 }
+
+/** Harnesses whose transcripts say who wrote a turn well enough to tell a person's words from a delivered ask. */
+export const PERSON_TURN_HARNESSES = ["claude", "codex"] as const;
+export type PersonTurnHarness = typeof PERSON_TURN_HARNESSES[number];
+
+export function isPersonTurnHarness(harness: string): harness is PersonTurnHarness {
+  return (PERSON_TURN_HARNESSES as readonly string[]).includes(harness);
+}

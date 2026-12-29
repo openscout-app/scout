@@ -6,7 +6,7 @@ One canonical plugin source in [`shared/`](./shared) generates thin, host-native
 
 | Target | Path | Profile | Native format | Install / Deploy |
 | --- | --- | --- | --- | --- |
-| **Antigravity** | [`plugins/antigravity/`](./antigravity) | `ui` (`+apps`) | `plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md` | `bun run deploy:plugins --host antigravity` |
+| **Antigravity** | [`plugins/antigravity/`](./antigravity) | `default` | `plugin.json`, `mcp_config.json`, `hooks.json`, `sidecars/scout-events`, `rules/AGENTS.md` | `scout setup antigravity --plugin` (or `bun run deploy:plugins --host antigravity`) |
 | **Claude Code** | [`plugins/claude-code/`](./claude-code) | `ui` (`+apps`) | `.claude-plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json`, `CLAUDE.md` | `claude plugin install ./plugins/claude-code` |
 | **Claude Desktop** | [`plugins/claude-desktop/`](./claude-desktop) | `ui` (`+apps`) | `manifest.json` (`.mcpb` v0.3), `claude_desktop_config.json`, `skills/` | `scout mcp install --host claude-desktop` |
 | **T3 Code** | [`plugins/t3-code/`](./t3-code) | `ui` (`+apps`) | `settings.json` (`~/.t3/userdata/settings.json`), `AGENTS.md`, `skills/` | `scout mcp install --host t3` |

@@ -115,6 +115,26 @@ test("MCP ask and work_start reject invalid contracts before dispatch and forwar
   } finally { await close(); }
 });
 
+test("MCP work_start takes a watcher setup by name or with changes, and shows it in the preview", async () => {
+  const sent: Array<{ watch?: unknown }> = [];
+  const { client, close } = await connectMcp({
+    startWorkPlan: async (_url, spec) => {
+      sent.push(spec);
+      return {
+        workers: [], topology: { kind: "swarm" }, workId: "root", mode: "panel", dryRun: true,
+        watch: { setup: "design", every: "4h", runtime: "claude/opus", session: "fresh", executionMode: "work", paths: [], anchors: ["STORY.md"], assignmentId: null },
+      } as never;
+    },
+  });
+  try {
+    await client.callTool({ name: "work_start", arguments: { brief: "Ship", watch: "watcher", dryRun: true } });
+    const watch = { setup: "design", every: "4h", anchors: ["STORY.md"] };
+    const result = await client.callTool({ name: "work_start", arguments: { brief: "Ship", watch, dryRun: true } });
+    expect(sent.map((spec) => spec.watch)).toEqual(["watcher", watch]);
+    expect(JSON.stringify(result.content)).toContain("design · every 4h · claude/opus");
+  } finally { await close(); }
+});
+
 describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => {
   test("MCP ask and reply accept absolute promptFile paths outside repo (e.g. scratch/tmp) with 200-line briefs", async () => {
     const scratchDir = makeTempDir("openscout-scratch-");

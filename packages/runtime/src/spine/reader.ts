@@ -126,6 +126,14 @@ function encodeCursor(tuple: CursorTuple): string {
   return Buffer.from(JSON.stringify(tuple), "utf8").toString("base64url");
 }
 
+/** Exact wire size for a list page, before its records have to be materialized. */
+export function listEnvelopeBytes(collection: SpineCollection, head: SpineHead) {
+  const last = Buffer.byteLength(JSON.stringify({ collection, items: [], nextCursor: null, hasMore: false, head }));
+  const more = Buffer.byteLength(JSON.stringify({ collection, items: [], nextCursor: "", hasMore: true, head }));
+  return (payloadBytes: number, next: CursorTuple | null) =>
+    payloadBytes + (next === null ? last : more + Buffer.byteLength(encodeCursor(next)));
+}
+
 function decodeCursor(raw: string, expectedLength: number): CursorTuple {
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
@@ -137,6 +145,17 @@ function decodeCursor(raw: string, expectedLength: number): CursorTuple {
   } catch {
     throw new SpineError(400, "invalid_cursor", "Malformed keyset pagination cursor.");
   }
+}
+
+// One lookahead distinguishes the terminal envelope (null cursor) from a
+// paginated one. Breaking out of the loop closes the underlying SQLite iterator.
+function* pageRows(rows: Iterable<Record<string, unknown>>) {
+  let previous: Record<string, unknown> | undefined;
+  for (const row of rows) {
+    if (previous) yield { row: previous, isTerminal: false };
+    previous = row;
+  }
+  if (previous) yield { row: previous, isTerminal: true };
 }
 
 function clampLimit(limit?: number): number {
@@ -721,39 +740,23 @@ export class SpineReaderPool {
 
     return this.withReadTx((db) => {
       const head = readSpineHead(db);
-      const rows = db.query<Record<string, unknown>>(built.sql).all(...built.params);
-      const hasExtraRow = rows.length > limit;
-      const candidates = hasExtraRow ? rows.slice(0, limit) : rows;
+      // Large records can fill the byte budget long before the row limit.
+      const statement = db.query<Record<string, unknown>>(built.sql);
+      const rows = statement.iterate?.(...built.params) ?? statement.all(...built.params);
 
-      // Account for exact worst-case JSON envelope bytes (both hasMore=false and hasMore=true+cursor).
-      const baseFalseBytes = Buffer.byteLength(
-        JSON.stringify({ collection, items: [], nextCursor: null, hasMore: false, head }),
-        "utf8",
-      );
-      const baseTrueEmptyCursorBytes = Buffer.byteLength(
-        JSON.stringify({ collection, items: [], nextCursor: "", hasMore: true, head }),
-        "utf8",
-      );
-
+      const size = listEnvelopeBytes(collection, head);
       const items: SpineRecordObject[] = [];
       let itemsPayloadBytes = 0;
-      let truncatedByBytes = false;
       let lastRow: Record<string, unknown> | null = null;
 
-      for (let idx = 0; idx < candidates.length; idx += 1) {
-        const row = candidates[idx]!;
+      let hasMore = false;
+      for (const { row, isTerminal } of pageRows(rows)) {
         const item = projectEdges(db, collection, built.hydrateRow(row));
         const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
         const commaBytes = items.length > 0 ? 1 : 0;
         const nextItemsPayloadBytes = itemsPayloadBytes + commaBytes + itemBytes;
-        const isTerminal = !hasExtraRow && idx === candidates.length - 1;
 
-        const cursorBytes = isTerminal
-          ? 0
-          : Buffer.byteLength(encodeCursor(built.cursorTuple(row)), "utf8");
-        const projectedEnvelopeBytes = isTerminal
-          ? baseFalseBytes + nextItemsPayloadBytes
-          : baseTrueEmptyCursorBytes + cursorBytes + nextItemsPayloadBytes;
+        const projectedEnvelopeBytes = size(nextItemsPayloadBytes, isTerminal ? null : built.cursorTuple(row));
 
         if (projectedEnvelopeBytes > maxBytes) {
           if (items.length === 0) {
@@ -764,16 +767,19 @@ export class SpineReaderPool {
               { collection, bytes: projectedEnvelopeBytes, maxBytes },
             );
           }
-          truncatedByBytes = true;
+          hasMore = true;
           break;
         }
 
         items.push(item);
         itemsPayloadBytes = nextItemsPayloadBytes;
         lastRow = row;
+        if (items.length === limit) {
+          hasMore = !isTerminal;
+          break;
+        }
       }
 
-      const hasMore = hasExtraRow || truncatedByBytes;
       const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
       const actualEnvelopeBytes = Buffer.byteLength(
         JSON.stringify({ collection, items, nextCursor, hasMore, head }),

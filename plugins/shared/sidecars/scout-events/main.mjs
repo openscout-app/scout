@@ -17,12 +17,13 @@ import {
   flushPendingDeliveries,
   processControlEvent,
   resolveAgentApiBin,
+  serveAntigravityAppSocket,
 } from "./bridge.mjs";
 
 const BROKER_URL = (process.env.OPENSCOUT_BROKER_URL || "http://127.0.0.1:43110").replace(/\/+$/, "");
 const DATA_DIR =
   process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
-  || join(homedir(), ".gemini", "antigravity", "sidecar_data", "scout-antigravity", "scout-events", "data");
+  || join(homedir(), ".gemini", "antigravity", "sidecar_data", "scout", "scout-events", "data");
 const DRY_RUN = process.env.SCOUT_EVENTS_DRY_RUN === "1";
 
 const INITIAL_BACKOFF_MS = 1000;
@@ -158,6 +159,17 @@ async function main() {
     log,
   });
 
+  let appSocket = null;
+  try {
+    appSocket = await serveAntigravityAppSocket({
+      deliverer,
+      env: process.env,
+      log,
+    });
+  } catch (error) {
+    log(`agy-app socket unavailable (${error?.message || error?.name || "error"})`);
+  }
+
   log(`started (broker=${BROKER_URL}, dataDir=${DATA_DIR}, agentapi=${agentapiBin}, dryRun=${DRY_RUN})`);
   const deps = {
     stateStore,
@@ -180,6 +192,7 @@ async function main() {
     await streamLoop(controller.signal, deps);
   } finally {
     clearInterval(retryTimer);
+    await appSocket?.close().catch(() => {});
   }
 }
 

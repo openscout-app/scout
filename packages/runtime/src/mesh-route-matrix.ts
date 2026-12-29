@@ -189,6 +189,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/mesh/harnesses/login/:id/cancel": "control",
   "GET /v1/mesh/provider-quotas": "control",
   "GET /v1/mesh/skills": "control",
+  // Cross-host bounded observed session/transcript discovery (redacted, parentChain stripped).
+  "GET /v1/mesh/tail/discover": "control",
   // Cross-host bounded live flight/session tail read (redacted, requires sessionId or query).
   "GET /v1/mesh/tail/recent": "control",
   "POST /v1/tail/files": "local",
@@ -259,6 +261,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/work/board": "local",
   "GET /v1/work/lifecycles": "local",
   "GET /v1/work/moves": "local",
+  "GET /v1/work/plan": "local",
   "GET /v1/work/runs": "local",
   "GET /v1/work/sweeps": "local",
   "GET /v1/conversations": "local",
@@ -266,6 +269,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/conversations/:id/read-cursors": "local",
   "GET /v1/conversations/:id/thread-events": "local",
   "GET /v1/conversations/:id/thread-snapshot": "local",
+  "GET /v1/coordination/agents": "local",
   "GET /v1/coordination/changes/stream": "local",
   "GET /v1/coordination/chats": "local",
   "GET /v1/coordination/head": "local",
@@ -286,6 +290,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // Harness settings on this login; the handler also refuses remote transport.
   "GET /v1/lifecycle/tail": "local",
   "POST /v1/lifecycle/raw": "local",
+  "GET /v1/hub/share/status": "local",
   "GET /v1/hub/status": "local",
   "GET /v1/connections": "local",
   "GET /v1/hub/notifications/prefs": "local",
@@ -298,6 +303,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/hub/proposals": "local",
   "POST /v1/hub/proposals/:id/approve": "local",
   "POST /v1/hub/proposals/:id/decline": "local",
+  "POST /v1/hub/share/start": "local",
+  "POST /v1/hub/share/stop": "local",
 
   "GET /v1/hooks": "local",
   "POST /v1/hooks/apply": "local",

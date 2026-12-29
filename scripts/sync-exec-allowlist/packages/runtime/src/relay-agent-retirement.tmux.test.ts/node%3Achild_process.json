@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/relay-agent-retirement.tmux.test.ts",
+  "symbol": "node:child_process",
+  "category": "test",
+  "reason": "imports spawnSync for a private tmux server and process checks in an isolated temporary directory",
+  "owner": "tests"
+}

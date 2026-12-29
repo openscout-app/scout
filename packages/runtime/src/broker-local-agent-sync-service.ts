@@ -7,6 +7,7 @@ import type {
   AgentEndpoint,
 } from "@openscout/protocol";
 
+import { activeFlightForAgent } from "./broker-cardless-session-reaper.js";
 import type { LocalAgentBinding } from "./local-agents.js";
 import { latestTmuxSessionObservations, withObservedTmuxSession } from "./relay-endpoint-session-observation.js";
 import type { RelayAgentOverride } from "./setup.js";
@@ -36,6 +37,8 @@ export type BrokerLocalAgentSyncServiceOptions = {
   isLocalAgentEndpointAliveAsync?: (endpoint: AgentEndpoint) => Promise<boolean>;
   isLocalAgentSessionAlive: (sessionId: string) => boolean;
   isLocalAgentSessionAliveAsync?: (sessionId: string) => Promise<boolean>;
+  /** Optional ACP pool liveness probe used only for reconciling idle/active ACP endpoints offline. */
+  isAcpEndpointAlive?: (endpoint: AgentEndpoint) => Promise<boolean>;
   shouldDisableGeneratedCodexEndpoint: (endpoint: AgentEndpoint) => boolean;
   upsertActor: (actor: ActorIdentity) => Promise<void>;
   upsertAgent: (agent: AgentDefinition) => Promise<void>;
@@ -150,25 +153,36 @@ export function preserveMissingTmuxEndpointState(
   previous: AgentEndpoint | undefined,
   next: AgentEndpoint,
 ): AgentEndpoint {
-  if (
-    previous?.state !== "offline"
-    || next.state !== "waiting"
-    || next.transport !== "tmux"
-    || previous.metadata?.lastError !== missingTmuxSessionError(next)
-  ) {
+  if (previous?.state !== "offline") {
     return next;
   }
-
-  const lastFailedAt = previous.metadata?.lastFailedAt;
-  return {
-    ...next,
-    state: "offline",
-    metadata: {
-      ...(next.metadata ?? {}),
-      lastError: previous.metadata.lastError,
-      ...(lastFailedAt === undefined ? {} : { lastFailedAt }),
-    },
-  };
+  if (
+    (next.state === "waiting" || next.state === "offline")
+    && next.transport === "tmux"
+    && previous.metadata?.lastError === missingTmuxSessionError(next)
+  ) {
+    const lastFailedAt = previous.metadata?.lastFailedAt;
+    return {
+      ...next,
+      state: "offline",
+      metadata: {
+        ...(next.metadata ?? {}),
+        lastError: previous.metadata.lastError,
+        ...(lastFailedAt === undefined ? {} : { lastFailedAt }),
+      },
+    };
+  }
+  if (next.state === "offline" && typeof previous.metadata?.sleepReason === "string") {
+    return {
+      ...next,
+      metadata: {
+        ...(next.metadata ?? {}),
+        sleepReason: previous.metadata.sleepReason,
+        ...(typeof previous.metadata.sleptAt === "number" ? { sleptAt: previous.metadata.sleptAt } : {}),
+      },
+    };
+  }
+  return next;
 }
 
 export function coreAgentPreferenceRank(agentId: string): number {
@@ -275,6 +289,7 @@ export class BrokerLocalAgentSyncService {
       `[openscout-runtime] local agent sync found ${bindings.length} registered agent${bindings.length === 1 ? "" : "s"}`,
     );
 
+    let processed = 0;
     for (const binding of bindings) {
       if (binding.actor.id !== binding.agent.id) {
         await this.options.upsertActor(binding.actor);
@@ -291,6 +306,12 @@ export class BrokerLocalAgentSyncService {
       this.options.log?.(
         `[openscout-runtime] local agent ${binding.agent.id} -> ${endpoint.transport}:${endpoint.sessionId ?? endpoint.id}`,
       );
+      processed += 1;
+      // Yield periodically to the event loop so startup HTTP requests (/health,
+      // /v1/web/start) are not starved behind large local agent registries.
+      if (processed % 20 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
 
     await this.archiveSupersededLocalTransportEndpoints(bindings);
@@ -302,6 +323,12 @@ export class BrokerLocalAgentSyncService {
 
   async archiveStaleRegisteredLocalAgents(bindings: LocalAgentBinding[]): Promise<void> {
     const activeAgentIds = new Set(bindings.map((binding) => binding.agent.id));
+    const overrides = await this.options.readRelayAgentOverrides().catch(() => ({} as RelayAgentOverrides));
+    const dormantAgentIds = new Set(
+      Object.entries(overrides)
+        .filter(([, override]) => typeof override?.inactiveAt === "number")
+        .map(([agentId]) => agentId),
+    );
     const activeAgentIdsByDefinition = bindings.reduce((map, binding) => {
       const definitionId = binding.agent.definitionId?.trim();
       if (!definitionId) {
@@ -326,6 +353,23 @@ export class BrokerLocalAgentSyncService {
 
       const agent = agents.get(endpoint.agentId);
       if (agent?.authorityNodeId && agent.authorityNodeId !== this.options.nodeId) {
+        continue;
+      }
+      // Dormant agents remain in relay-agents.json with `inactiveAt` so they
+      // can respawn on demand. Never stamp them `staleLocalRegistration`.
+      if (dormantAgentIds.has(endpoint.agentId) || typeof agent?.metadata?.inactiveAt === "number") {
+        const inactiveAt = overrides[endpoint.agentId]?.inactiveAt
+          ?? (typeof agent?.metadata?.inactiveAt === "number" ? agent.metadata.inactiveAt : staleAt);
+        if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+          await this.options.persistEndpoint({
+            ...endpoint,
+            state: "offline",
+            metadata: {
+              ...(endpoint.metadata ?? {}),
+              inactiveAt,
+            },
+          });
+        }
         continue;
       }
       // Archived registrations are durable history, not candidates for
@@ -468,7 +512,8 @@ export class BrokerLocalAgentSyncService {
   }
 
   private async reconcileLocalEndpointStates(): Promise<void> {
-    const snapshot = captureRegistries(this.options.runtime, ["endpoints"]);
+    const snapshot = captureRegistries(this.options.runtime, ["endpoints", "flights"]);
+    const flights = Object.values(snapshot.flights ?? {});
     for (const endpoint of Object.values(snapshot.endpoints)) {
       // This service owns only the current node's process/session liveness.
       // Probing remote tmux identifiers locally is both expensive and can
@@ -478,7 +523,7 @@ export class BrokerLocalAgentSyncService {
       }
 
       if ((endpoint.transport === "ghostty" || endpoint.transport === "rex") && isAttachedLiveTerminalEndpoint(endpoint)) {
-        if (endpoint.state === "offline") continue;
+        if (endpoint.state === "offline" || endpoint.state === "stopped") continue;
         // An unreachable Rex server is not evidence that its harness exited.
         const alive = endpoint.transport === "rex" ? isAttachedLiveTerminalEndpointAliveSnapshot(endpoint)
           : await isAttachedLiveTerminalEndpointAlive(endpoint);
@@ -497,7 +542,7 @@ export class BrokerLocalAgentSyncService {
       }
 
       if (endpoint.transport === "tmux") {
-        if (endpoint.state === "offline") {
+        if (endpoint.state === "offline" || endpoint.state === "stopped") {
           continue;
         }
         const sessionId = endpoint.sessionId
@@ -520,23 +565,77 @@ export class BrokerLocalAgentSyncService {
         }
       }
 
-      if (!this.options.shouldDisableGeneratedCodexEndpoint(endpoint)) {
+      if (this.options.shouldDisableGeneratedCodexEndpoint(endpoint)) {
+        if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+          await this.options.persistEndpoint({
+            ...endpoint,
+            state: "offline",
+            metadata: {
+              ...(endpoint.metadata ?? {}),
+              disabledReason: "synthetic_executor_disabled",
+            },
+          });
+          this.options.log?.(`[openscout-runtime] disabled synthetic endpoint ${endpoint.id}`);
+        }
         continue;
       }
 
-      if (endpoint.state === "offline") {
+      // Reconcile local stdio, ACP, and heartbeat-backed transports whose
+      // process or poll lease is gone. Never touch endpoints with an active
+      // flight or mid-wake state, and stamp `sleepReason`/`sleptAt` instead of
+      // `lastFailedAt` so clean process absence never poisons activity clocks.
+      if (
+        endpoint.state === "offline"
+        || endpoint.state === "stopped"
+        || endpoint.state === "waking"
+        || endpoint.state === "attaching"
+      ) {
+        continue;
+      }
+      if (flights.some((flight) => activeFlightForAgent(flight, endpoint.agentId))) {
         continue;
       }
 
-      await this.options.persistEndpoint({
-        ...endpoint,
-        state: "offline",
-        metadata: {
-          ...(endpoint.metadata ?? {}),
-          disabledReason: "synthetic_executor_disabled",
-        },
-      });
-      this.options.log?.(`[openscout-runtime] disabled synthetic endpoint ${endpoint.id}`);
+      const isAcpTransport = endpoint.transport.endsWith("_acp");
+      const isStdioProcessTransport = !isAcpTransport
+        && endpoint.transport !== "tmux"
+        && managedLocalSessionTransports.has(endpoint.transport);
+      const isHeartbeatTransport = endpoint.transport.endsWith("_channel")
+        || endpoint.transport === "mcp_poll";
+
+      if (isStdioProcessTransport || isHeartbeatTransport) {
+        if (endpoint.metadata?.codexConnection === "attach") continue;
+        const alive = await this.isLocalAgentEndpointAlive(endpoint);
+        if (!alive) {
+          await this.options.persistEndpoint({
+            ...endpoint,
+            state: "offline",
+            metadata: {
+              ...(endpoint.metadata ?? {}),
+              sleepReason: isHeartbeatTransport ? "heartbeat_expired" : "process_not_running",
+              sleptAt: this.now(),
+            },
+          });
+          this.options.log?.(`[openscout-runtime] marked inactive ${endpoint.transport} endpoint offline ${endpoint.id}`);
+        }
+        continue;
+      }
+
+      if (isAcpTransport && this.options.isAcpEndpointAlive) {
+        const alive = await this.options.isAcpEndpointAlive(endpoint);
+        if (!alive) {
+          await this.options.persistEndpoint({
+            ...endpoint,
+            state: "offline",
+            metadata: {
+              ...(endpoint.metadata ?? {}),
+              sleepReason: "process_not_running",
+              sleptAt: this.now(),
+            },
+          });
+          this.options.log?.(`[openscout-runtime] marked inactive ${endpoint.transport} endpoint offline ${endpoint.id}`);
+        }
+      }
     }
   }
 

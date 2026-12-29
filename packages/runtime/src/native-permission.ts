@@ -348,6 +348,7 @@ export class NativePermissionRequests {
         return { skipped: "defer" };
       }
 
+      let heldVerdict: PermissionSupervisorVerdict | undefined;
       let delayedAutoApplyMs: number | undefined;
       let autoApplyVerdict: PermissionSupervisorVerdict | undefined;
       let classifier: JevPermissionClassification | undefined;
@@ -375,6 +376,12 @@ export class NativePermissionRequests {
           return { decision: "allow", reason: claudeVerdict.reason, grant: claudeVerdict.grant };
         }
         classifier = review.classifier;
+        if (review.mode === "hold") {
+          // Keep the policy provenance, but report the decision that reached the operator.
+          // Never copy model-generated text into the audit reason or notification.
+          heldVerdict = { ...claudeVerdict, act: "notify", reason: "The classifier paused automatic approval for your review." };
+          delete heldVerdict.level;
+        }
         if (review.mode === "delay" && review.delayMs && Number.isFinite(review.delayMs) && Math.round(review.delayMs) > 0) {
           delayedAutoApplyMs = review.delayMs;
           autoApplyVerdict = claudeVerdict;
@@ -441,9 +448,18 @@ export class NativePermissionRequests {
       };
       const context = await nativePermissionContext(ask, record);
       const actorId = `native:${ask.harness}:${ask.sessionId}`;
-      const notify = () => this.deps.notify?.({ requestId: live.id, prompt, actorId, view: nativePermissionView(ask, context?.text) });
+      const view = nativePermissionView(ask, context?.text);
+      if (heldVerdict) {
+        if (view.view === "turn.approve.command" || view.view === "turn.approve.tool") {
+          view.why = [heldVerdict.reason, view.why].filter(Boolean).join(" ");
+        } else if (view.view === "turn.approve.edit") {
+          view.summary = [heldVerdict.reason, view.summary].filter(Boolean).join(" ");
+        }
+      }
+      const notify = () => this.deps.notify?.({ requestId: live.id, prompt, actorId, view });
+      const requestVerdict = heldVerdict ?? claudeVerdict;
       live.id = await this.deps.permissions.raise({
-        prompt, actorId, ...(claudeVerdict ? { verdict: claudeVerdict } : {}),
+        prompt, actorId, ...(requestVerdict ? { verdict: requestVerdict } : {}),
         ...(delayedAutoApplyMs ? {
           autoApplyDelayMs: delayedAutoApplyMs,
           onAutoApplyRevoked: notify,

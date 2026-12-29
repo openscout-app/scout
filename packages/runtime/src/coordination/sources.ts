@@ -1,9 +1,9 @@
 import type {
   CollaborationEvent, CollaborationRecord, DeliveryIntent, FlightRecord, InvocationRequest, QuestionRecord, WorkItemRecord,
 } from "@openscout/protocol";
-import { decodeWorkEvent, decodeWorkRead, readWorkRows } from "../spine/work-codec.js";
+import { decodeWorkEvent } from "../spine/work-codec.js";
 import {
-  type CollaborationEventRow, collaborationEventFromRow, SPINE_WORK_COUNT, workMigrationPhase,
+  type CollaborationEventRow, collaborationEventFromRow, SPINE_WORK_COUNT, spineWorkRecords, workMigrationPhase,
   buildCollaborationRecord, type CollaborationRecordRow,
 } from "../sqlite-store.js";
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
@@ -43,14 +43,6 @@ function batched<T>(ids: Iterable<string>, read: (batch: string[], marks: string
 }
 type Stored = { data_json: string };
 const parse = <T>(row: Stored) => JSON.parse(row.data_json) as T;
-/** A page of Spine work records in two statements (rows, then edges), in the page's order. */
-function workRecords(db: ControlPlaneSqliteDatabase, ids: readonly string[]): WorkItemRecord[] {
-  const rows = readWorkRows(db, ids);
-  return ids.flatMap(id => {
-    const row = rows.get(id);
-    return row ? [decodeWorkRead(row).record as WorkItemRecord] : [];
-  });
-}
 
 function keyset(select: string, table: string, at: string, where = "") {
   const prefix = `SELECT ${select}, ${at} AS at, id AS cursor_id FROM ${table} WHERE ${where}`;
@@ -231,7 +223,7 @@ export class Sources {
     return this.tally(batched<CollaborationRecord>(ids, (b, m) => {
       const aux = this.db.query<CollaborationRecordRow>(SQL.records(m)).all(...b);
       if (!this.authoritative) return aux.map(buildCollaborationRecord);
-      const work = this.spine(db => workRecords(db, b));
+      const work = this.spine(db => spineWorkRecords(db, b));
       return [...work, ...aux.filter(row => row.kind === "question").map(buildCollaborationRecord)];
     }));
   }
@@ -244,7 +236,7 @@ export class Sources {
         let at = TOP, id = "";
         for (;;) {
           const page = query.all(group, at, id, BATCH);
-          records.push(...workRecords(db, page.map(row => row.id)));
+          records.push(...spineWorkRecords(db, page.map(row => row.id)));
           if (page.length < BATCH) break;
           const last = page.at(-1)!;
           at = last.updated_at;
@@ -270,7 +262,7 @@ export class Sources {
   recentWork(before: number, limit: number): Chunk<WorkItemRecord> {
     if (this.authoritative) return this.tally(this.spine(db => {
       const chunk = this.recent<{ id: string }>(db, SQL.spineRecent, before, limit);
-      return { ...chunk, rows: workRecords(db, chunk.rows.map(row => row.id)) };
+      return { ...chunk, rows: spineWorkRecords(db, chunk.rows.map(row => row.id)) };
     }));
     const chunk = this.recent<CollaborationRecordRow & { at: number }>(this.db, SQL.recentWork, before, limit);
     return this.tally({ ...chunk, rows: chunk.rows.map(buildCollaborationRecord) as WorkItemRecord[] });

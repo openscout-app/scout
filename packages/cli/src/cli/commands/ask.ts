@@ -517,6 +517,8 @@ export async function runAskWithOptions(
       ? { existingHandle: options.existingTargetHandle }
       : options.projectPath
       ? { projectPath: options.projectPath }
+      : options.onHost?.trim().toLowerCase() === "cloud"
+      ? { projectPath: "cloud" }
       : { to: to ?? "" };
   context.stderr(`request ${requestId} (reuse with --request-id after an uncertain receipt)`);
   const callerSessionId = claimedSessionId(context.env);

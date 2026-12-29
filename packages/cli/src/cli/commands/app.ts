@@ -50,7 +50,7 @@ import {
   describeActiveFlight,
   formatDuration,
   readActiveFlights,
-  resolveControlPlaneDbPath,
+  resolveDrainDbPath,
   waitForIdleFleet,
 } from "../app-drain.ts";
 import type { ScoutCommandContext } from "../context.ts";
@@ -585,7 +585,7 @@ async function drainFleet(
   command: ScoutAppCommand,
   steps: string[],
 ): Promise<void> {
-  const dbPath = resolveControlPlaneDbPath(context.env);
+  const dbPath = resolveDrainDbPath(context.env);
   const readFlights = () => {
     try {
       return readActiveFlights(dbPath);

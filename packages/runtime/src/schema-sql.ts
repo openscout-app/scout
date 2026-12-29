@@ -380,6 +380,14 @@ CREATE INDEX IF NOT EXISTS idx_role_slots_role
   ON role_slots (role_id);
 `;
 
+export const CONTROL_PLANE_WATCH_STATES_SQLITE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS watch_states (
+  assignment_id TEXT PRIMARY KEY,
+  state_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
 export const CONTROL_PLANE_TERMINAL_WORKSPACE_SQLITE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS terminal_workspaces (
   id TEXT PRIMARY KEY,

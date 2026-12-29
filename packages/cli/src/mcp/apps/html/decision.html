@@ -9,53 +9,54 @@
 --sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
---fs:13px;--rh:34px;--bh:30px;--br:var(--border-radius-md,8px)}
+--fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
 :root[data-theme="dark"]{--c-bg:var(--color-background-primary, oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary, oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary, oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.79 0.0129 286.1) 55%, oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 55%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 90%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.96 0.0013 286.4) 5%, oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success, oklch(0.76 0.115 155));--c-warn:var(--color-text-warning, oklch(0.82 0.15 85));--c-bad:var(--color-text-danger, oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
 html::-webkit-scrollbar{display:none}
-body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:var(--c-ink);-webkit-font-smoothing:antialiased}
+body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-variant-numeric:tabular-nums;color:var(--c-ink);-webkit-font-smoothing:antialiased}
 [hidden]{display:none!important}
-.card{padding:2px 4px 6px;min-width:0}
-.c-hd{display:flex;align-items:center;gap:7px;min-height:24px;min-width:0}
-.scout-mark{width:14px;height:14px;flex:none;color:var(--c-ink)}
-.c-name{font-weight:500;white-space:nowrap}
-.c-scope{color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.c-fresh{margin-left:auto;padding-left:8px;font:11px var(--mono);color:var(--c-faint);white-space:nowrap}
-.c-ft{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
-.c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
-.c-acts{display:flex;gap:8px;margin-left:auto}
-.c-build{font:10.5px var(--mono);border:1px solid var(--c-line2);border-radius:4px;padding:0 4px;line-height:16px}
-.c-build.stale{border-color:var(--c-warn);color:var(--c-warn)}
-.c-btn{font:inherit;font-size:calc(var(--fs) - .5px);min-height:var(--bh);padding:0 12px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
+.card{padding:2px 4px 6px;min-width:0;max-width:960px}
+.c-hd{display:flex;align-items:center;gap:10px;height:30px;padding:0 2px;border-bottom:1px solid var(--c-line);min-width:0}
+.scout-mark{width:16px;height:16px;flex:none;color:var(--c-ink);opacity:.9}
+.c-name{font-size:13px;font-weight:500;white-space:nowrap}
+.c-scope{font-size:12px;color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.c-fresh{margin-left:auto;padding-left:8px;font-size:12px;color:var(--c-muted);white-space:nowrap}
+.c-ft{display:flex;align-items:center;gap:8px;margin-top:8px;padding-top:6px;border-top:1px solid var(--c-line);flex-wrap:wrap}
+.c-note{font-size:12px;color:var(--c-muted);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.c-acts{display:flex;gap:6px;margin-left:auto}
+.c-build{font:11px var(--mono);color:var(--c-muted)}
+.c-build.stale{color:var(--c-warn)}
+.c-btn{font:inherit;font-size:12px;font-weight:500;min-height:var(--bh);padding:0 10px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
 .c-btn:hover:not([disabled]){background:var(--c-hover)}
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
 .c-btn:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
-.c-kv{display:grid;grid-template-columns:72px minmax(0,1fr);gap:4px 10px;margin:8px 0 0;font-size:calc(var(--fs) - .5px)}
+.c-kv{display:grid;grid-template-columns:72px minmax(0,1fr);gap:4px 10px;margin:8px 0 0;font-size:12px}
 .c-kv dt{color:var(--c-muted)}
 .c-kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
-.c-opts{margin:8px 0 0;padding-left:20px;color:var(--c-muted);font-size:calc(var(--fs) - .5px)}
+.c-opts{margin:8px 0 0;padding-left:20px;color:var(--c-muted);font-size:12px}
 .c-opts li{margin:3px 0;overflow-wrap:anywhere}
 .c-opts b{color:var(--c-ink);font-weight:500}
-.c-q{margin:10px 0 0;font-size:calc(var(--fs) + .5px);overflow-wrap:anywhere}
-.c-ctx{color:var(--c-muted);margin:4px 0 0;font-size:calc(var(--fs) - .5px);overflow-wrap:anywhere}
-.c-empty{color:var(--c-muted);padding:12px 0 4px;border-top:1px solid var(--c-line);margin-top:10px;overflow-wrap:anywhere}
-.c-empty b{color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
-.c-cmd{font:calc(var(--fs) - 1px) var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
+.c-q{margin:8px 0 0;font-size:13px;overflow-wrap:anywhere}
+.c-ctx{color:var(--c-muted);margin:4px 0 0;font-size:12px;overflow-wrap:anywhere}
+.c-empty{font-size:12px;color:var(--c-muted);padding:8px 2px 2px;overflow-wrap:anywhere}
+.c-empty b{font-size:13px;color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
+.c-cmd{font:12px var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
 .c-sel{user-select:all;-webkit-user-select:all}
-.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:8px;overflow-wrap:anywhere}
+.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:6px;overflow-wrap:anywhere}
 .c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
-.c-skel{margin-top:6px}
+.c-skel{margin-top:4px}
 .c-skrow{display:grid;grid-template-columns:12px minmax(0,1fr) 36px;gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line)}
+.c-skrow:first-child{border-top-color:transparent}
 .c-sk{height:10px;border-radius:5px;background:var(--c-line2);opacity:.6}
 .c-sk.s{width:40%}.c-sk.m{width:68%}.c-sk.l{width:86%}
 .c-skdot{width:7px;height:7px;border-radius:50%}
 .c-skage{width:28px}
 @media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
-@media (pointer:coarse){:root{--rh:44px;--bh:44px}}
+@media (pointer:coarse){:root{--rh:44px;--bh:40px}}
 </style>
 </head>
 <body>
@@ -66,355 +67,348 @@ var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
 
 class ProtocolError extends Error {
-  code;
-  data;
-  constructor(code, message, data) {
-    super(message);
-    this.name = "ProtocolError";
-    this.code = code;
-    this.data = data;
-  }
+	code;
+	data;
+	constructor(code, message, data) {
+		super(message);
+		this.name = "ProtocolError";
+		this.code = code;
+		this.data = data;
+	}
 }
 
 class BridgeError extends Error {
-  code;
-  constructor(code, message) {
-    super(message);
-    this.name = "SdkError";
-    this.code = code;
-  }
+	code;
+	constructor(code, message) {
+		super(message);
+		this.name = "SdkError";
+		this.code = code;
+	}
 }
 function isObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function normalizeResult(method, result) {
-  if (!isObject(result))
-    return result;
-  const next = { ...result };
-  delete next.resultType;
-  if (method === "tools/call" && next.content === undefined)
-    next.content = [];
-  return next;
+	if (!isObject(result))
+		return result;
+	const next = { ...result };
+	delete next.resultType;
+	if (method === "tools/call" && next.content === undefined)
+		next.content = [];
+	return next;
 }
 function normalizeToolResult(params) {
-  const result = isObject(params) ? { ...params } : {};
-  if (result.content === undefined)
-    result.content = [];
-  return result;
+	const result = isObject(params) ? { ...params } : {};
+	if (result.content === undefined)
+		result.content = [];
+	return result;
 }
 
 class App {
-  appInfo;
-  appCapabilities;
-  options;
-  hostCapabilities;
-  hostInfo;
-  hostContext;
-  connected = false;
-  nextRequestId = 0;
-  pending = new Map;
-  listener = (event) => this.receive(event);
-  ontoolinput;
-  ontoolinputpartial;
-  ontoolresult;
-  ontoolcancelled;
-  onhostcontextchanged;
-  constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
-    this.appInfo = appInfo;
-    this.appCapabilities = appCapabilities;
-    this.options = options;
-  }
-  getHostCapabilities() {
-    return this.hostCapabilities;
-  }
-  getHostVersion() {
-    return this.hostInfo;
-  }
-  getHostContext() {
-    return this.hostContext;
-  }
-  async connect() {
-    if (this.connected)
-      throw new Error("App is already connected. Call close() before connecting again.");
-    this.connected = true;
-    window.addEventListener("message", this.listener);
-    try {
-      const result = await this.request({
-        method: "ui/initialize",
-        params: {
-          appCapabilities: this.appCapabilities,
-          appInfo: this.appInfo,
-          protocolVersion: PROTOCOL_VERSION
-        }
-      });
-      if (result === undefined)
-        throw new Error(`Server sent invalid initialize result: ${result}`);
-      this.hostCapabilities = result.hostCapabilities;
-      this.hostInfo = result.hostInfo;
-      this.hostContext = result.hostContext;
-      this.notify("ui/notifications/initialized");
-      if (this.options.autoResize)
-        this.watchSize();
-    } catch (error) {
-      this.close();
-      throw error;
-    }
-  }
-  close() {
-    if (!this.connected)
-      return;
-    this.connected = false;
-    window.removeEventListener("message", this.listener);
-    for (const request of [...this.pending.values()]) {
-      request.reject(new BridgeError("CONNECTION_CLOSED", "Connection closed"));
-    }
-  }
-  callServerTool(params, options) {
-    if (typeof params === "string") {
-      throw new Error(`callServerTool() expects an object as its first argument, but received a string ("${params}"). Did you mean: callServerTool({ name: "${params}", arguments: { ... } })?`);
-    }
-    return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
-  }
-  sendMessage(params, options) {
-    return this.request({ method: "ui/message", params }, undefined, options);
-  }
-  updateModelContext(params, options) {
-    return this.request({ method: "ui/update-model-context", params }, undefined, options);
-  }
-  openLink(params, options) {
-    return this.request({ method: "ui/open-link", params }, undefined, options);
-  }
-  sendSizeChanged(params) {
-    this.notify("ui/notifications/size-changed", params);
-    return Promise.resolve();
-  }
-  request(request, _resultSchema, options = {}) {
-    return new Promise((resolve, reject) => {
-      if (!this.connected) {
-        reject(new Error("Not connected"));
-        return;
-      }
-      const { signal } = options;
-      if (signal?.aborted) {
-        reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
-        return;
-      }
-      const id = this.nextRequestId++;
-      let params = request.params;
-      if (options.onprogress) {
-        params = { ...params, _meta: { ...params?._meta, progressToken: id } };
-      }
-      const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
-      const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
-      const settle = () => {
-        this.pending.delete(id);
-        clearTimeout(entry.timer);
-        signal?.removeEventListener("abort", onAbort);
-      };
-      const entry = {
-        method: request.method,
-        resolve: (result) => {
-          settle();
-          resolve(result);
-        },
-        reject: (error) => {
-          settle();
-          reject(error);
-        },
-        cancel: (error) => {
-          if (!this.pending.has(id))
-            return;
-          settle();
-          this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
-          reject(error);
-        },
-        timeout,
-        timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
-        resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
-        onprogress: options.onprogress
-      };
-      this.pending.set(id, entry);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      this.post({ jsonrpc: "2.0", id, method: request.method, ...params !== undefined && { params } });
-    });
-  }
-  notify(method, params) {
-    if (!this.connected)
-      throw new BridgeError("NOT_CONNECTED", "Not connected");
-    this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
-  }
-  post(message) {
-    window.parent.postMessage(message, "*");
-  }
-  receive(event) {
-    if (event.source !== window.parent)
-      return;
-    const message = event.data;
-    if (!isObject(message) || message.jsonrpc !== "2.0")
-      return;
-    const id = message.id;
-    const hasId = typeof id === "string" || typeof id === "number";
-    if (hasId && (("result" in message) || ("error" in message))) {
-      this.receiveResponse(message);
-    } else if (typeof message.method === "string" && hasId) {
-      this.receiveRequest(id, message.method, message.params);
-    } else if (typeof message.method === "string" && !("id" in message)) {
-      this.receiveNotification(message.method, message.params);
-    } else {
-      console.error("Failed to parse message", message);
-    }
-  }
-  receiveResponse(message) {
-    const id = Number(message.id);
-    const request = this.pending.get(id);
-    if (!request) {
-      console.error(`Received a response for an unknown message ID: ${JSON.stringify(message)}`);
-      return;
-    }
-    if ("result" in message) {
-      request.resolve(normalizeResult(request.method, message.result));
-      return;
-    }
-    const error = isObject(message.error) ? message.error : {};
-    request.reject(new ProtocolError(typeof error.code === "number" ? error.code : 0, typeof error.message === "string" ? error.message : "Unknown error", error.data));
-  }
-  receiveRequest(id, method, _params) {
-    if (method === "ping") {
-      this.post({ jsonrpc: "2.0", id, result: {} });
-      return;
-    }
-    this.post({ jsonrpc: "2.0", id, error: { code: METHOD_NOT_FOUND, message: "Method not found" } });
-  }
-  receiveNotification(method, params) {
-    if (method === "notifications/progress") {
-      this.receiveProgress(params);
-      return;
-    }
-    queueMicrotask(() => {
-      try {
-        this.dispatch(method, params);
-      } catch (error) {
-        console.error(`Uncaught error in notification handler: ${error}`);
-      }
-    });
-  }
-  dispatch(method, params) {
-    switch (method) {
-      case "ui/notifications/tool-input":
-        this.ontoolinput?.(params ?? {});
-        return;
-      case "ui/notifications/tool-input-partial":
-        this.ontoolinputpartial?.(params ?? {});
-        return;
-      case "ui/notifications/tool-result":
-        this.ontoolresult?.(normalizeToolResult(params));
-        return;
-      case "ui/notifications/tool-cancelled":
-        this.ontoolcancelled?.(params ?? {});
-        return;
-      case "ui/notifications/host-context-changed": {
-        const changed = isObject(params) ? params : {};
-        this.hostContext = { ...this.hostContext, ...changed };
-        this.onhostcontextchanged?.(changed);
-        return;
-      }
-      default:
-        return;
-    }
-  }
-  receiveProgress(params) {
-    if (!isObject(params))
-      return;
-    const { progressToken, ...progress } = params;
-    const id = Number(progressToken);
-    const request = this.pending.get(id);
-    if (!request?.onprogress) {
-      console.error(`Received a progress notification for an unknown token: ${JSON.stringify(params)}`);
-      return;
-    }
-    if (request.resetTimeoutOnProgress) {
-      clearTimeout(request.timer);
-      request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
-    }
-    request.onprogress(progress);
-  }
-  watchSize() {
-    let scheduled = false;
-    let lastWidth = 0;
-    let lastHeight = 0;
-    const measure = () => {
-      if (scheduled)
-        return;
-      scheduled = true;
-      requestAnimationFrame(() => {
-        scheduled = false;
-        const root = document.documentElement;
-        const previousHeight = root.style.height;
-        root.style.height = "max-content";
-        const height = Math.ceil(root.getBoundingClientRect().height);
-        root.style.height = previousHeight;
-        const width = Math.ceil(window.innerWidth);
-        if (width !== lastWidth || height !== lastHeight) {
-          lastWidth = width;
-          lastHeight = height;
-          this.sendSizeChanged({ width, height });
-        }
-      });
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(document.documentElement);
-    observer.observe(document.body);
-  }
+	appInfo;
+	appCapabilities;
+	options;
+	hostCapabilities;
+	hostInfo;
+	hostContext;
+	connected = false;
+	nextRequestId = 0;
+	pending = new Map;
+	listener = (event) => this.receive(event);
+	ontoolinput;
+	ontoolinputpartial;
+	ontoolresult;
+	ontoolcancelled;
+	onhostcontextchanged;
+	constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
+		this.appInfo = appInfo;
+		this.appCapabilities = appCapabilities;
+		this.options = options;
+	}
+	getHostCapabilities() {
+		return this.hostCapabilities;
+	}
+	getHostVersion() {
+		return this.hostInfo;
+	}
+	getHostContext() {
+		return this.hostContext;
+	}
+	async connect() {
+		if (this.connected)
+			throw new Error("Already connected");
+		this.connected = true;
+		window.addEventListener("message", this.listener);
+		try {
+			const result = await this.request({
+				method: "ui/initialize",
+				params: {
+					appCapabilities: this.appCapabilities,
+					appInfo: this.appInfo,
+					protocolVersion: PROTOCOL_VERSION
+				}
+			});
+			if (result === undefined)
+				throw new Error("Invalid initialize result");
+			this.hostCapabilities = result.hostCapabilities;
+			this.hostInfo = result.hostInfo;
+			this.hostContext = result.hostContext;
+			this.notify("ui/notifications/initialized");
+			if (this.options.autoResize)
+				this.watchSize();
+		} catch (error) {
+			this.close();
+			throw error;
+		}
+	}
+	close() {
+		if (!this.connected)
+			return;
+		this.connected = false;
+		window.removeEventListener("message", this.listener);
+		for (const request of [...this.pending.values()]) {
+			request.reject(new BridgeError("CONNECTION_CLOSED", "Connection closed"));
+		}
+	}
+	callServerTool(params, options) {
+		if (typeof params === "string")
+			throw new Error("callServerTool expects { name, arguments }");
+		return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
+	}
+	sendMessage(params, options) {
+		return this.request({ method: "ui/message", params }, undefined, options);
+	}
+	updateModelContext(params, options) {
+		return this.request({ method: "ui/update-model-context", params }, undefined, options);
+	}
+	openLink(params, options) {
+		return this.request({ method: "ui/open-link", params }, undefined, options);
+	}
+	sendSizeChanged(params) {
+		this.notify("ui/notifications/size-changed", params);
+		return Promise.resolve();
+	}
+	request(request, _resultSchema, options = {}) {
+		return new Promise((resolve, reject) => {
+			if (!this.connected) {
+				reject(new Error("Not connected"));
+				return;
+			}
+			const { signal } = options;
+			if (signal?.aborted) {
+				reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
+				return;
+			}
+			const id = this.nextRequestId++;
+			let params = request.params;
+			if (options.onprogress) {
+				params = { ...params, _meta: { ...params?._meta, progressToken: id } };
+			}
+			const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
+			const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
+			const settle = () => {
+				this.pending.delete(id);
+				clearTimeout(entry.timer);
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const entry = {
+				method: request.method,
+				resolve: (result) => {
+					settle();
+					resolve(result);
+				},
+				reject: (error) => {
+					settle();
+					reject(error);
+				},
+				cancel: (error) => {
+					if (!this.pending.has(id))
+						return;
+					settle();
+					this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
+					reject(error);
+				},
+				timeout,
+				timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
+				resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
+				onprogress: options.onprogress
+			};
+			this.pending.set(id, entry);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			this.post({ jsonrpc: "2.0", id, method: request.method, ...params !== undefined && { params } });
+		});
+	}
+	notify(method, params) {
+		if (!this.connected)
+			throw new BridgeError("NOT_CONNECTED", "Not connected");
+		this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
+	}
+	post(message) {
+		window.parent.postMessage(message, "*");
+	}
+	receive(event) {
+		if (event.source !== window.parent)
+			return;
+		const message = event.data;
+		if (!isObject(message) || message.jsonrpc !== "2.0")
+			return;
+		const id = message.id;
+		const hasId = typeof id === "string" || typeof id === "number";
+		if (hasId && (("result" in message) || ("error" in message))) {
+			this.receiveResponse(message);
+		} else if (typeof message.method === "string" && hasId) {
+			this.receiveRequest(id, message.method, message.params);
+		} else if (typeof message.method === "string" && !("id" in message)) {
+			this.receiveNotification(message.method, message.params);
+		}
+	}
+	receiveResponse(message) {
+		const id = Number(message.id);
+		const request = this.pending.get(id);
+		if (!request)
+			return;
+		if ("result" in message) {
+			request.resolve(normalizeResult(request.method, message.result));
+			return;
+		}
+		const error = isObject(message.error) ? message.error : {};
+		request.reject(new ProtocolError(typeof error.code === "number" ? error.code : 0, typeof error.message === "string" ? error.message : "Unknown error", error.data));
+	}
+	receiveRequest(id, method, _params) {
+		if (method === "ping") {
+			this.post({ jsonrpc: "2.0", id, result: {} });
+			return;
+		}
+		this.post({ jsonrpc: "2.0", id, error: { code: METHOD_NOT_FOUND, message: "Method not found" } });
+	}
+	receiveNotification(method, params) {
+		if (method === "notifications/progress") {
+			this.receiveProgress(params);
+			return;
+		}
+		queueMicrotask(() => {
+			try {
+				this.dispatch(method, params);
+			} catch (error) {
+				console.error(error);
+			}
+		});
+	}
+	dispatch(method, params) {
+		switch (method) {
+			case "ui/notifications/tool-input":
+				this.ontoolinput?.(params ?? {});
+				return;
+			case "ui/notifications/tool-input-partial":
+				this.ontoolinputpartial?.(params ?? {});
+				return;
+			case "ui/notifications/tool-result":
+				this.ontoolresult?.(normalizeToolResult(params));
+				return;
+			case "ui/notifications/tool-cancelled":
+				this.ontoolcancelled?.(params ?? {});
+				return;
+			case "ui/notifications/host-context-changed": {
+				const changed = isObject(params) ? params : {};
+				this.hostContext = { ...this.hostContext, ...changed };
+				this.onhostcontextchanged?.(changed);
+				return;
+			}
+			default:
+				return;
+		}
+	}
+	receiveProgress(params) {
+		if (!isObject(params))
+			return;
+		const { progressToken, ...progress } = params;
+		const id = Number(progressToken);
+		const request = this.pending.get(id);
+		if (!request?.onprogress)
+			return;
+		if (request.resetTimeoutOnProgress) {
+			clearTimeout(request.timer);
+			request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
+		}
+		request.onprogress(progress);
+	}
+	watchSize() {
+		let scheduled = false;
+		let lastWidth = 0;
+		let lastHeight = 0;
+		const measure = () => {
+			if (scheduled)
+				return;
+			scheduled = true;
+			requestAnimationFrame(() => {
+				scheduled = false;
+				const root = document.documentElement;
+				const previousHeight = root.style.height;
+				root.style.height = "max-content";
+				const height = Math.ceil(root.getBoundingClientRect().height);
+				root.style.height = previousHeight;
+				const width = Math.ceil(window.innerWidth);
+				if (width !== lastWidth || height !== lastHeight) {
+					lastWidth = width;
+					lastHeight = height;
+					this.sendSizeChanged({ width, height });
+				}
+			});
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(document.documentElement);
+		observer.observe(document.body);
+	}
 }
 function applyDocumentTheme(theme) {
-  const root = document.documentElement;
-  root.setAttribute("data-theme", theme);
-  root.style.colorScheme = theme;
+	const root = document.documentElement;
+	root.setAttribute("data-theme", theme);
+	root.style.colorScheme = theme;
 }
 function applyHostStyleVariables(variables, root = document.documentElement) {
-  for (const [name, value] of Object.entries(variables)) {
-    if (value !== undefined)
-      root.style.setProperty(name, value);
-  }
+	for (const [name, value] of Object.entries(variables)) {
+		if (value !== undefined)
+			root.style.setProperty(name, value);
+	}
 }
 
 // packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
-  return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 function scoutMark() {
-  return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
+	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
 
 // packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
-  const caps = app.getHostCapabilities();
-  const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-  const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
-  const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
-  const preferLocal = local && (openAIHost || !caps?.openLinks);
-  if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
-    try {
-      const result = await app.callServerTool({
-        name: "scout_work_open",
-        arguments: { workId, origin: url.origin }
-      });
-      const receipt = result.structuredContent;
-      if (!result.isError && receipt?.opened === true)
-        return "opened";
-    } catch {}
-  }
-  if (!caps?.openLinks)
-    return "failed";
-  try {
-    const result = await app.openLink({ url: url.href });
-    if (result.isError)
-      return "failed";
-    return preferLocal ? "unconfirmed" : "opened";
-  } catch {
-    return "failed";
-  }
+	const caps = app.getHostCapabilities();
+	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+	const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
+	const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
+	const preferLocal = local && (openAIHost || !caps?.openLinks);
+	if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
+		try {
+			const result = await app.callServerTool({
+				name: "scout_work_open",
+				arguments: { workId, origin: url.origin }
+			});
+			const receipt = result.structuredContent;
+			if (!result.isError && receipt?.opened === true)
+				return "opened";
+		} catch {}
+	}
+	if (!caps?.openLinks)
+		return "failed";
+	try {
+		const result = await app.openLink({ url: url.href });
+		if (result.isError)
+			return "failed";
+		return preferLocal ? "unconfirmed" : "opened";
+	} catch {
+		return "failed";
+	}
 }
 
 // packages/cli/src/mcp/apps/card.ts
@@ -423,225 +417,228 @@ var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
 var RUNTIME_META_KEY = "openscout/runtime";
 function header(name, scope, fresh) {
-  return `<header class="c-hd">${scoutMark()}<span class="c-name">${esc(name)}</span>${scope ? `<span class="c-scope">· ${esc(scope)}</span>` : ""}${fresh ? `<span class="c-fresh">${esc(fresh)}</span>` : ""}</header>`;
+	return `<header class="c-hd">${scoutMark()}<span class="c-name">${esc(name)}</span>${scope ? `<span class="c-scope">· ${esc(scope)}</span>` : ""}${fresh ? `<span class="c-fresh">${esc(fresh)}</span>` : ""}</header>`;
 }
 function empty(title, detail) {
-  return `<div class="c-empty"><b>${esc(title)}</b>${detail ? esc(detail) : ""}</div>`;
+	return `<div class="c-empty"><b>${esc(title)}</b>${detail ? esc(detail) : ""}</div>`;
 }
 function skeleton(count = 3) {
-  let out = "";
-  for (let i = 0;i < count; i += 1) {
-    out += `<div class="c-skrow"><span class="c-sk c-skdot"></span><span class="c-sk ${["l", "m", "s"][i % 3]}"></span><span class="c-sk c-skage"></span></div>`;
-  }
-  return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
+	let out = "";
+	for (let i = 0;i < count; i += 1) {
+		out += `<div class="c-skrow"><span class="c-sk c-skdot"></span><span class="c-sk ${["l", "m", "s"][i % 3]}"></span><span class="c-sk c-skage"></span></div>`;
+	}
+	return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
 }
 function age(ms, now = Date.now()) {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)
-    return "";
-  const seconds = Math.max(0, Math.round((now - ms) / 1000));
-  if (seconds < 45)
-    return "now";
-  if (seconds < 3600)
-    return `${Math.max(1, Math.round(seconds / 60))}m`;
-  if (seconds < 86400)
-    return `${Math.round(seconds / 3600)}h`;
-  return `${Math.round(seconds / 86400)}d`;
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)
+		return "";
+	const seconds = Math.max(0, Math.round((now - ms) / 1000));
+	if (seconds < 45)
+		return "now";
+	if (seconds < 3600)
+		return `${Math.max(1, Math.round(seconds / 60))}m`;
+	if (seconds < 86400)
+		return `${Math.round(seconds / 3600)}h`;
+	return `${Math.round(seconds / 86400)}d`;
 }
 function resultText(result, max = 400) {
-  const text = result?.content?.find((block) => block?.type === "text")?.text;
-  return typeof text === "string" ? text.trim().slice(0, max) : "";
+	const text = result?.content?.find((block) => block?.type === "text")?.text;
+	return typeof text === "string" ? text.trim().slice(0, max) : "";
 }
 function readBuild(result) {
-  const raw = result?._meta?.[BUILD_META_KEY];
-  if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
-    return null;
-  const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
-  const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
-  return {
-    channel: raw.channel,
-    version: raw.version.slice(0, 40),
-    ...stale ? { diskVersion, stale: true } : {}
-  };
+	const raw = result?._meta?.[BUILD_META_KEY];
+	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
+		return null;
+	const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
+	const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
+	return {
+		channel: raw.channel,
+		version: raw.version.slice(0, 40),
+		...stale ? { diskVersion, stale: true } : {}
+	};
 }
 function readWeb(result) {
-  const raw = result?._meta?.[WEB_META_KEY];
-  if (typeof raw !== "string")
-    return null;
-  try {
-    const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
-  } catch {
-    return null;
-  }
+	const raw = result?._meta?.[WEB_META_KEY];
+	if (typeof raw !== "string")
+		return null;
+	try {
+		const url = new URL(raw);
+		return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+	} catch {
+		return null;
+	}
 }
 function runtimeUnavailable(result) {
-  return result?._meta?.[RUNTIME_META_KEY] === "unavailable";
+	return result?._meta?.[RUNTIME_META_KEY] === "unavailable";
 }
 var INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
 
 class Card {
-  name;
-  draw;
-  app;
-  selected = null;
-  build = null;
-  web = null;
-  displayMode = "inline";
-  root;
-  actions = new Map;
-  linkFallback = null;
-  hostTheme = false;
-  onSelect = null;
-  constructor(name, draw) {
-    this.name = name;
-    this.draw = draw;
-    this.app = new App({ name: `Scout ${name}`, version: "1.0.0" }, {});
-    this.root = document.getElementById("app") ?? document.body;
-    this.root.addEventListener("click", (event) => this.click(event));
-    this.root.addEventListener("keydown", (event) => this.key(event));
-  }
-  start(handlers) {
-    this.app.ontoolinput = (input) => handlers.input?.(input);
-    this.app.ontoolresult = (result) => {
-      this.build = readBuild(result) ?? this.build;
-      this.web = readWeb(result) ?? this.web;
-      handlers.result?.(result);
-    };
-    this.app.onhostcontextchanged = (context) => this.applyContext(context);
-    const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
-    const follow = () => {
-      if (!this.hostTheme)
-        applyDocumentTheme(scheme?.matches ? "dark" : "light");
-    };
-    follow();
-    scheme?.addEventListener?.("change", follow);
-    this.render();
-    this.app.connect().then(() => {
-      const context = this.app.getHostContext();
-      if (context)
-        this.applyContext(context);
-      this.render();
-    }).catch(() => this.render());
-  }
-  applyContext(context) {
-    if (context.theme) {
-      this.hostTheme = true;
-      applyDocumentTheme(context.theme);
-    }
-    if (context.styles?.variables)
-      applyHostStyleVariables(context.styles.variables);
-    if (context.displayMode && context.displayMode !== this.displayMode) {
-      this.displayMode = context.displayMode;
-      this.render();
-    }
-  }
-  render() {
-    this.actions.clear();
-    this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
-  }
-  can(capability) {
-    const caps = this.app.getHostCapabilities();
-    if (capability === "links")
-      return Boolean(caps?.openLinks);
-    if (capability === "tools")
-      return Boolean(caps?.serverTools);
-    return Boolean(caps?.message);
-  }
-  footer(note, actions) {
-    const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
-    for (const action of shown)
-      this.actions.set(action.id, action);
-    const buildLabelText = this.build ? this.build.stale && this.build.diskVersion ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}` : `${this.build.channel} · ${this.build.version}` : "";
-    const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
-    const label = this.build ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
-    const buttons = shown.map((action) => {
-      const off = action.disabled || action.needsSelection && !this.selected;
-      return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
-    }).join("");
-    const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
-    return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
-  }
-  noRuntime(what) {
-    return header(this.name, "this machine") + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>` + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>` + this.footer(null, [
-      { id: "copy-install", label: "Copy commands", run: () => this.copy(INSTALL_COMMANDS) },
-      { id: "setup", label: "Set up Scout", primary: true, run: () => this.say("Help me set up Scout on this machine.") }
-    ]);
-  }
-  page(path) {
-    return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
-  }
-  linkable(url) {
-    return typeof url === "string" && url !== "";
-  }
-  async open(url) {
-    if (!url)
-      return;
-    const href = typeof url === "string" ? url : url.href;
-    let parsed = null;
-    try {
-      parsed = new URL(href);
-    } catch {
-      parsed = null;
-    }
-    if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-      if (await openWorkLink(this.app, parsed) === "opened")
-        return;
-    } else if (this.can("links")) {
-      try {
-        const result = await this.app.openLink({ url: href });
-        if (!result?.isError)
-          return;
-      } catch {}
-    }
-    this.linkFallback = href;
-    this.render();
-  }
-  async say(text) {
-    if (!this.can("message"))
-      return false;
-    try {
-      const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
-      return !result?.isError;
-    } catch {
-      return false;
-    }
-  }
-  async call(params) {
-    return this.app.callServerTool(params);
-  }
-  async copy(text) {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {}
-  }
-  select(key) {
-    this.selected = key;
-    this.onSelect?.(key);
-    this.render();
-  }
-  click(event) {
-    const target = event.target;
-    const button = target?.closest("[data-act]");
-    if (button) {
-      const action = this.actions.get(button.dataset.act ?? "");
-      if (action && !button.disabled)
-        action.run();
-      return;
-    }
-    const row = target?.closest("[data-key]");
-    if (row)
-      this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
-  }
-  key(event) {
-    if (event.key !== "Enter" && event.key !== " ")
-      return;
-    const row = event.target?.closest("[data-key]");
-    if (!row)
-      return;
-    event.preventDefault();
-    this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
-    this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
-  }
+	name;
+	draw;
+	app;
+	selected = null;
+	build = null;
+	web = null;
+	displayMode = "inline";
+	root;
+	actions = new Map;
+	linkFallback = null;
+	hostTheme = false;
+	onSelect = null;
+	constructor(name, draw) {
+		this.name = name;
+		this.draw = draw;
+		this.app = new App({ name: `Scout ${name}`, version: "1.0.0" }, {});
+		this.root = document.getElementById("app") ?? document.body;
+		this.root.addEventListener("click", (event) => this.click(event));
+		this.root.addEventListener("keydown", (event) => this.key(event));
+	}
+	start(handlers) {
+		this.app.ontoolinput = (input) => handlers.input?.(input);
+		this.app.ontoolresult = (result) => {
+			this.build = readBuild(result) ?? this.build;
+			this.web = readWeb(result) ?? this.web;
+			handlers.result?.(result);
+		};
+		this.app.onhostcontextchanged = (context) => this.applyContext(context);
+		const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+		const follow = () => {
+			if (!this.hostTheme)
+				applyDocumentTheme(scheme?.matches ? "dark" : "light");
+		};
+		follow();
+		scheme?.addEventListener?.("change", follow);
+		this.render();
+		this.app.connect().then(() => {
+			const context = this.app.getHostContext();
+			if (context)
+				this.applyContext(context);
+			this.render();
+		}).catch(() => this.render());
+	}
+	applyContext(context) {
+		if (context.theme) {
+			this.hostTheme = true;
+			applyDocumentTheme(context.theme);
+		}
+		if (context.styles?.variables)
+			applyHostStyleVariables(context.styles.variables);
+		if (context.displayMode && context.displayMode !== this.displayMode) {
+			this.displayMode = context.displayMode;
+			this.render();
+		}
+	}
+	render() {
+		this.actions.clear();
+		this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+	}
+	can(capability) {
+		const caps = this.app.getHostCapabilities();
+		if (capability === "links")
+			return Boolean(caps?.openLinks);
+		if (capability === "tools")
+			return Boolean(caps?.serverTools);
+		return Boolean(caps?.message);
+	}
+	footer(note, actions) {
+		const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
+		for (const action of shown)
+			this.actions.set(action.id, action);
+		const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
+		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
+		const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
+		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
+		const buttons = shown.map((action) => {
+			const off = action.disabled || action.needsSelection && !this.selected;
+			return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
+		}).join("");
+		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		if (!note && !label && !buttons)
+			return fallback;
+		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
+	}
+	page(path) {
+		return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
+	}
+	linkable(url) {
+		return typeof url === "string" && url !== "";
+	}
+	async open(url) {
+		if (!url)
+			return;
+		const href = typeof url === "string" ? url : url.href;
+		let parsed = null;
+		try {
+			parsed = new URL(href);
+		} catch {
+			parsed = null;
+		}
+		if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
+			if (await openWorkLink(this.app, parsed) === "opened")
+				return;
+		} else if (this.can("links")) {
+			try {
+				const result = await this.app.openLink({ url: href });
+				if (!result?.isError)
+					return;
+			} catch {}
+		}
+		this.linkFallback = href;
+		this.render();
+	}
+	async say(text) {
+		if (!this.can("message"))
+			return false;
+		try {
+			const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+			return !result?.isError;
+		} catch {
+			return false;
+		}
+	}
+	async call(params) {
+		return this.app.callServerTool(params);
+	}
+	async copy(text) {
+		try {
+			await navigator.clipboard.writeText(text);
+		} catch {}
+	}
+	select(key) {
+		this.selected = key;
+		this.onSelect?.(key);
+		this.render();
+	}
+	click(event) {
+		const target = event.target;
+		const button = target?.closest("[data-act]");
+		if (button) {
+			const action = this.actions.get(button.dataset.act ?? "");
+			if (action && !button.disabled)
+				action.run();
+			return;
+		}
+		const row = target?.closest("[data-key]");
+		if (row)
+			this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
+	}
+	key(event) {
+		if (event.key !== "Enter" && event.key !== " ")
+			return;
+		const row = event.target?.closest("[data-key]");
+		if (!row)
+			return;
+		event.preventDefault();
+		this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
+		this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
+	}
+}
+function noRuntime(card, what) {
+	return header(card.name, "this machine") + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>` + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>` + card.footer(null, [
+		{ id: "copy-install", label: "Copy commands", run: () => card.copy(INSTALL_COMMANDS) },
+		{ id: "setup", label: "Set up Scout", primary: true, run: () => card.say("Help me set up Scout on this machine.") }
+	]);
 }
 
 // packages/cli/src/mcp/apps/decision-client.ts
@@ -649,79 +646,79 @@ var views = null;
 var failure = null;
 var card = new Card("Decision", draw);
 function str(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+	return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 function isOpen(v) {
-  return v.state === "open" || v.state === "needs_material";
+	return v.state === "open" || v.state === "needs_material";
 }
 function question(v) {
-  return str(v.card?.question) ?? str(v.plain?.question) ?? str(v.card?.action?.summary) ?? "A decision is waiting.";
+	return str(v.card?.question) ?? str(v.plain?.question) ?? str(v.card?.action?.summary) ?? "A decision is waiting.";
 }
 function options(v) {
-  if (v.card?.kind === "permission" && Array.isArray(v.card.answers)) {
-    return v.card.answers.map((a) => ({ label: str(a.label) ?? str(a.kind) ?? "Answer", result: null }));
-  }
-  if (Array.isArray(v.card?.options) && v.card.options.length) {
-    return v.card.options.map((o) => ({ label: str(o.label) ?? str(o.key) ?? "Option", result: str(o.result) }));
-  }
-  return (v.plain?.options ?? []).filter((o) => typeof o === "string" && o.trim()).map((o) => ({ label: o.trim(), result: null }));
+	if (v.card?.kind === "permission" && Array.isArray(v.card.answers)) {
+		return v.card.answers.map((a) => ({ label: str(a.label) ?? str(a.kind) ?? "Answer", result: null }));
+	}
+	if (Array.isArray(v.card?.options) && v.card.options.length) {
+		return v.card.options.map((o) => ({ label: str(o.label) ?? str(o.key) ?? "Option", result: str(o.result) }));
+	}
+	return (v.plain?.options ?? []).filter((o) => typeof o === "string" && o.trim()).map((o) => ({ label: o.trim(), result: null }));
 }
 function answerText(v) {
-  const a = v.answer;
-  if (!a)
-    return null;
-  const said = str(a.text) ?? str(a.answer);
-  if (!said)
-    return null;
-  return `${said}${a.by === "default" ? " (default)" : ""}${typeof a.at === "number" ? ` · ${age(a.at)} ago` : ""}`;
+	const a = v.answer;
+	if (!a)
+		return null;
+	const said = str(a.text) ?? str(a.answer);
+	if (!said)
+		return null;
+	return `${said}${a.by === "default" ? " (default)" : ""}${typeof a.at === "number" ? ` · ${age(a.at)} ago` : ""}`;
 }
 function draw() {
-  if (failure) {
-    if (failure.down)
-      return card.noRuntime("Decisions");
-    return header("Decision") + empty("Scout could not read decisions.", failure.text) + card.footer(null, [openInbox()]);
-  }
-  if (!views)
-    return header("Decision", null, "reading…") + skeleton(2);
-  const open = views.filter(isOpen);
-  const shown = open[0] ?? (views.length === 1 ? views[0] : null);
-  if (!shown) {
-    return header("Decision") + empty("Nothing to decide.", "No operator asks are open.") + card.footer(null, [openInbox()]);
-  }
-  const settled = !isOpen(shown);
-  const because = str(shown.plain?.because) ?? str(shown.card?.reason);
-  const opts = options(shown);
-  let body = `<div class="c-q">${esc(question(shown))}</div>`;
-  if (because)
-    body += `<div class="c-ctx">${esc(because)}</div>`;
-  if (settled) {
-    const said = answerText(shown);
-    body += `<dl class="c-kv"><dt>Answer</dt><dd>${esc(said ?? shown.state ?? "settled")}</dd></dl>`;
-  } else if (opts.length) {
-    body += `<ol class="c-opts">${opts.slice(0, 5).map((o) => `<li><b>${esc(o.label)}</b>${o.result ? ` — ${esc(o.result)}` : ""}</li>`).join("")}</ol>`;
-  }
-  const more = open.length - (settled ? 0 : 1);
-  const note = more > 0 ? `${more} more waiting` : null;
-  return header("Decision", str(shown.askedBy), settled ? shown.state ?? null : age(shown.createdAt)) + body + card.footer(note, [
-    !settled && card.can("message") ? { id: "discuss", label: "Discuss", run: () => card.say(`Help me decide on Scout decision ${shown.id}.`) } : null,
-    openInbox()
-  ]);
+	if (failure) {
+		if (failure.down)
+			return noRuntime(card, "Decisions");
+		return header("Decision") + empty("Scout could not read decisions.", failure.text) + card.footer(null, [openInbox()]);
+	}
+	if (!views)
+		return header("Decision", null, "reading…") + skeleton(2);
+	const open = views.filter(isOpen);
+	const shown = open[0] ?? (views.length === 1 ? views[0] : null);
+	if (!shown) {
+		return header("Decision") + empty("Nothing to decide.", "No operator asks are open.") + card.footer(null, [openInbox()]);
+	}
+	const settled = !isOpen(shown);
+	const because = str(shown.plain?.because) ?? str(shown.card?.reason);
+	const opts = options(shown);
+	let body = `<div class="c-q">${esc(question(shown))}</div>`;
+	if (because)
+		body += `<div class="c-ctx">${esc(because)}</div>`;
+	if (settled) {
+		const said = answerText(shown);
+		body += `<dl class="c-kv"><dt>Answer</dt><dd>${esc(said ?? shown.state ?? "settled")}</dd></dl>`;
+	} else if (opts.length) {
+		body += `<ol class="c-opts">${opts.slice(0, 5).map((o) => `<li><b>${esc(o.label)}</b>${o.result ? ` — ${esc(o.result)}` : ""}</li>`).join("")}</ol>`;
+	}
+	const more = open.length - (settled ? 0 : 1);
+	const note = more > 0 ? `${more} more waiting` : null;
+	return header("Decision", str(shown.askedBy), settled ? shown.state ?? null : age(shown.createdAt)) + body + card.footer(note, [
+		!settled && card.can("message") ? { id: "discuss", label: "Discuss", primary: true, run: () => card.say(`Help me decide on Scout decision ${shown.id}.`) } : null,
+		openInbox()
+	]);
 }
 function openInbox() {
-  const url = card.page("/inbox");
-  return card.linkable(url) ? { id: "inbox", label: "Open inbox", primary: true, run: () => card.open(url) } : null;
+	const url = card.page("/inbox");
+	return card.linkable(url) ? { id: "inbox", label: "Open inbox", run: () => card.open(url) } : null;
 }
 card.start({
-  result: (result) => {
-    if (result.isError) {
-      failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
-    } else {
-      failure = null;
-      const sc = result.structuredContent ?? {};
-      views = Array.isArray(sc.decisions) ? sc.decisions : sc.decision ? [sc.decision] : [];
-    }
-    card.render();
-  }
+	result: (result) => {
+		if (result.isError) {
+			failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
+		} else {
+			failure = null;
+			const sc = result.structuredContent ?? {};
+			views = Array.isArray(sc.decisions) ? sc.decisions : sc.decision ? [sc.decision] : [];
+		}
+		card.render();
+	}
 });
 </script>
 </body>

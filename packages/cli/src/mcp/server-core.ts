@@ -9,6 +9,7 @@ import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { installScoutMcpAppResultMeta, resolveScoutBuildChannel } from "./app-result-meta.ts";
 import type { registerBoardApp } from "./apps/board-app.ts";
+import { LedgerCards } from "./apps/ledger-cards.ts";
 import { registerScoutMcpAppSurfaces } from "./apps/register-mcp-apps.ts";
 import { registerAttachmentReaderTool } from "./tools/attachment-reader.ts";
 import type { BoardToolDeps } from "./tools/board-tools.ts";
@@ -257,6 +258,8 @@ export function createServerCore(options: {
     },
   });
 
+  const ledgerCards = new LedgerCards();
+
   const ctx: McpServerContext = {
     server,
     deps,
@@ -276,6 +279,7 @@ export function createServerCore(options: {
     brokerRequest,
     aliasToolCaller,
     boardReadDeps,
+    ledgerCards,
   };
 
   registerScoutMcpAppSurfaces(ctx, { computerClient, windowManager });

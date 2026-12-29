@@ -1,4 +1,13 @@
 import {
+  DEFAULT_LIFECYCLE_INACTIVITY_HOURS,
+  DEFAULT_LIFECYCLE_RETENTION_DAYS,
+  DEFAULT_LIFECYCLE_REVIEW_STALE_DAYS,
+  parseLifecycleInactivityHours,
+  parseLifecycleRetentionDays,
+  parseLifecycleReviewStaleDays,
+  type StoredRuntimeLifecycleSettings,
+} from "./runtime-lifecycle.js";
+import {
   USER_CONFIG_FIELDS,
   type UserConfigFieldDefinition,
   type UserConfigFieldKind,
@@ -39,8 +48,8 @@ export type SettingKind = UserConfigFieldKind;
 
 /** Where a setting's value lives. */
 export type SettingOwner = {
-  /** `user-config` is `user.json` in the OpenScout home directory. */
-  store: "user-config";
+  /** `user-config` is `user.json`; `global-settings` is `~/.openscout/settings.json`. */
+  store: "user-config" | "global-settings";
   /** Display path of the store. */
   path: string;
   /** Key inside the store. */
@@ -67,6 +76,68 @@ type SettingPolicy = {
 };
 
 const USER_CONFIG_STORE_PATH = "~/.openscout/user.json";
+const GLOBAL_SETTINGS_STORE_PATH = "~/.openscout/settings.json";
+
+export type GlobalSettingsFieldKey = keyof StoredRuntimeLifecycleSettings;
+
+export type GlobalSettingsFieldDefinition = {
+  id: string;
+  key: `lifecycle.${GlobalSettingsFieldKey}`;
+  lifecycleField: GlobalSettingsFieldKey;
+  kind: "number";
+  label: string;
+  defaultDisplay: string;
+  parseValue: (raw: unknown) => number;
+  formatValue: (value: number) => string;
+};
+
+export const GLOBAL_SETTINGS_FIELDS: readonly GlobalSettingsFieldDefinition[] = [
+  {
+    id: "lifecycle.inactivity-hours",
+    key: "lifecycle.inactivityHours",
+    lifecycleField: "inactivityHours",
+    kind: "number",
+    label: "Active field inactivity window (hours)",
+    defaultDisplay: `${DEFAULT_LIFECYCLE_INACTIVITY_HOURS} (default)`,
+    parseValue: parseLifecycleInactivityHours,
+    formatValue: (value) => String(value),
+  },
+  {
+    id: "lifecycle.review-stale-days",
+    key: "lifecycle.reviewStaleDays",
+    lifecycleField: "reviewStaleDays",
+    kind: "number",
+    label: "Stale review dormancy window (days)",
+    defaultDisplay: `${DEFAULT_LIFECYCLE_REVIEW_STALE_DAYS} (default)`,
+    parseValue: parseLifecycleReviewStaleDays,
+    formatValue: (value) => String(value),
+  },
+  {
+    id: "lifecycle.retention-days",
+    key: "lifecycle.retentionDays",
+    lifecycleField: "retentionDays",
+    kind: "number",
+    label: "Inactive registry retention (days)",
+    defaultDisplay: `${DEFAULT_LIFECYCLE_RETENTION_DAYS} (default)`,
+    parseValue: parseLifecycleRetentionDays,
+    formatValue: (value) => String(value),
+  },
+] as const;
+
+const GLOBAL_SETTINGS_POLICY: Record<string, SettingPolicy> = {
+  "lifecycle.inactivity-hours": {
+    risk: "confirm",
+    description: "Hours of inactivity before agents, sessions, and abandoned executions move off the active field into trace history. Default is 24 (range 1-720).",
+  },
+  "lifecycle.review-stale-days": {
+    risk: "confirm",
+    description: "Days untouched human-facing reviews and open questions stay on the active board before ageing into the stale triage view. Default is 7; 0 disables.",
+  },
+  "lifecycle.retention-days": {
+    risk: "confirm",
+    description: "Days before already-inactive, unreferenced registrations and dormant uncustomized manual entries are purged. Default is 7; 0 disables.",
+  },
+};
 
 /**
  * Risk and description for each profile field, keyed by field id.
@@ -192,13 +263,39 @@ function catalogEntryFromUserConfigField(field: UserConfigFieldDefinition): Sett
   };
 }
 
-export const SETTINGS_CATALOG: readonly SettingCatalogEntry[] = USER_CONFIG_FIELDS.map(catalogEntryFromUserConfigField);
+function catalogEntryFromGlobalSettingsField(field: GlobalSettingsFieldDefinition): SettingCatalogEntry {
+  const policy = GLOBAL_SETTINGS_POLICY[field.id];
+  if (!policy) {
+    throw new Error(`settings catalog: global settings field "${field.id}" has no risk or description`);
+  }
+  return {
+    id: field.id,
+    scope: "core",
+    owner: { store: "global-settings", path: GLOBAL_SETTINGS_STORE_PATH, key: field.key },
+    kind: field.kind,
+    label: field.label,
+    description: policy.description,
+    risk: policy.risk,
+  };
+}
 
-/** A catalog entry and the profile field that stores it. */
-export type ResolvedSetting = {
-  entry: SettingCatalogEntry;
-  field: UserConfigFieldDefinition;
-};
+export const SETTINGS_CATALOG: readonly SettingCatalogEntry[] = [
+  ...USER_CONFIG_FIELDS.map(catalogEntryFromUserConfigField),
+  ...GLOBAL_SETTINGS_FIELDS.map(catalogEntryFromGlobalSettingsField),
+];
+
+/** A catalog entry and the field definition that stores it. */
+export type ResolvedSetting =
+  | {
+      entry: SettingCatalogEntry;
+      store: "user-config";
+      field: UserConfigFieldDefinition;
+    }
+  | {
+      entry: SettingCatalogEntry;
+      store: "global-settings";
+      globalField: GlobalSettingsFieldDefinition;
+    };
 
 /**
  * A settings catalog the service reads. The default catalog is
@@ -214,16 +311,28 @@ export function createSettingsCatalog(
   entries: readonly SettingCatalogEntry[],
   findField: (key: string) => UserConfigFieldDefinition | undefined = (key) =>
     USER_CONFIG_FIELDS.find((field) => String(field.key) === key),
+  findGlobalField: (key: string) => GlobalSettingsFieldDefinition | undefined = (key) =>
+    GLOBAL_SETTINGS_FIELDS.find((field) => field.key === key),
 ): SettingsCatalog {
   const index = new Map<string, ResolvedSetting>();
   for (const entry of entries) {
-    const field = findField(entry.owner.key);
-    if (!field) {
-      throw new Error(`settings catalog: entry "${entry.id}" has no field for key "${entry.owner.key}"`);
+    let resolved: ResolvedSetting;
+    if (entry.owner.store === "global-settings") {
+      const globalField = findGlobalField(entry.owner.key);
+      if (!globalField) {
+        throw new Error(`settings catalog: entry "${entry.id}" has no global settings field for key "${entry.owner.key}"`);
+      }
+      resolved = { entry, store: "global-settings", globalField };
+    } else {
+      const field = findField(entry.owner.key);
+      if (!field) {
+        throw new Error(`settings catalog: entry "${entry.id}" has no field for key "${entry.owner.key}"`);
+      }
+      resolved = { entry, store: "user-config", field };
     }
     for (const name of [entry.id, ...(entry.aliases ?? [])]) {
       if (index.has(name)) throw new Error(`settings catalog: duplicate id "${name}"`);
-      index.set(name, { entry, field });
+      index.set(name, resolved);
     }
   }
   return {

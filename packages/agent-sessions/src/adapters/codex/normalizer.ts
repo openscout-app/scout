@@ -1,6 +1,9 @@
 // Pure Codex harness-event normalizer (SCO-042).
 // No filesystem, process, network, environment, stdin, or stdout access.
 
+import { classifyCodexPrompt } from "./prompt-markup.js";
+import { boundUserMessage } from "../../protocol/journal.js";
+import { CodexRealtime, decodeRealtimeItem, type Speech } from "./realtime.js";
 import {
   projectCodexAssistantStreamText,
   projectCodexAssistantText,
@@ -174,6 +177,9 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
   private currentTurnState: ActiveTurnState | null = null;
   private codexHostMetadataRaw = new Set<string>();
   private agentMessageStreams = new Map<string, AgentMessageStreamState>();
+  private readonly voice = new CodexRealtime();
+  private readonly pendingSpeech = new Map<string, Speech>();
+  private readonly canonicalRoles = new Set<Speech["role"]>();
   private blockIndex = 0;
   private currentThreadId: string | null = null;
   private currentThreadPath: string | null = null;
@@ -212,7 +218,92 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
   }
 
   finishReplay(): readonly AgentSessionStreamEvent[] {
-    return [];
+    return this.flushSpeech();
+  }
+
+  // The flat transcript is a mirror on servers that publish canonical items.
+  // Hold partial words until commit so a corrected final needs no retraction.
+  private handleRealtime(method: string, params: Record<string, unknown>): AgentSessionStreamEvent[] {
+    if (this.currentThreadId && params.threadId && params.threadId !== this.currentThreadId) return [];
+    if (method === "thread/realtime/item/transcript/delta") {
+      const speech = this.pendingSpeech.get(String(params.itemId));
+      if (speech && typeof params.delta === "string") speech.text += params.delta;
+      return [];
+    }
+    if (method === "thread/realtime/transcript/delta" || method === "thread/realtime/transcript/done") {
+      const role = params.role;
+      if ((role !== "user" && role !== "assistant") || this.canonicalRoles.has(role)) return [];
+      const speech = this.pendingSpeech.get(role) ?? { role, id: this.context.nextId("event"), text: "" };
+      if (method.endsWith("/delta")) {
+        if (typeof params.delta === "string") speech.text += params.delta;
+        this.pendingSpeech.set(role, speech);
+        return [];
+      }
+      this.pendingSpeech.delete(role);
+      if (typeof params.text === "string" && params.text) speech.text = params.text;
+      return this.emitSpeech(speech);
+    }
+    if (method === "thread/realtime/closed" || method === "thread/realtime/started") return this.flushSpeech();
+    if (method !== "thread/realtime/item/started" && method !== "thread/realtime/item/completed") return [];
+    const item = decodeRealtimeItem(asRecord(params.item) ?? {});
+    if (!item) return [];
+    if (item.kind === "start" || item.kind === "close") {
+      const events = this.flushSpeech();
+      this.voice.observe(item);
+      return events;
+    }
+    if (item.kind !== "speech") {
+      this.voice.observe(item);
+      return [];
+    }
+    const speech = item.speech;
+    this.canonicalRoles.add(speech.role);
+    this.pendingSpeech.delete(speech.role);
+    if (method.endsWith("/started")) {
+      this.pendingSpeech.set(speech.id, speech);
+      return [];
+    }
+    const partial = this.pendingSpeech.get(speech.id);
+    this.pendingSpeech.delete(speech.id);
+    return this.emitSpeech(!speech.text && partial ? partial : speech);
+  }
+
+  private flushSpeech(): AgentSessionStreamEvent[] {
+    const events = [...this.pendingSpeech.values()].flatMap(speech => this.emitSpeech(speech));
+    this.pendingSpeech.clear();
+    this.canonicalRoles.clear();
+    this.voice.boundary();
+    return events;
+  }
+
+  private emitSpeech(speech: Speech): AgentSessionStreamEvent[] {
+    if (!this.voice.observe({ kind: "speech", speech }, this.currentTurnState?.turn.id)) return [];
+    // Speech doesn't start or interrupt agent work. A standalone utterance
+    // needs a closed container only while we emit its ordinary session events.
+    const standalone = !this.currentTurnState;
+    const events = standalone ? this.ensureTurn("voice:" + speech.id) : [];
+    const state = this.currentTurnState!;
+    if (speech.role === "user") {
+      events.push(this.userEvent(speech.id, state.turn.id, speech.text, standalone));
+    } else {
+      const block = this.ensureTextBlock(state, speech.id, "", events);
+      this.emitTextDelta(state.turn, block, speech.text, events);
+      this.completeBlock(state.turn, block, "completed", events);
+      state.blocksByItemId.delete(speech.id);
+    }
+    if (standalone) events.push(...this.finishTurn(state, "completed"));
+    return events;
+  }
+
+  private userEvent(id: string, turnId: string, text: string, opener: boolean): AgentSessionStreamEvent {
+    return {
+      event: "user:message",
+      sessionId: this.session.id,
+      message: boundUserMessage({
+        id, sessionId: this.session.id, turnId, index: this.blockIndex,
+        placement: opener ? "opens_turn" : "mid_turn", text, at: Date.parse(this.context.now()),
+      }),
+    };
   }
 
   private ingestControl(
@@ -250,12 +341,12 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
         return this.failTurn(message);
       }
       case "transport_closed": {
+        const events = this.flushSpeech();
         const turnState = this.currentTurnState;
         if (!turnState) {
           this.session.status = "closed";
-          return [this.sessionUpdateEvent()];
+          return [...events, this.sessionUpdateEvent()];
         }
-        const events: AgentSessionStreamEvent[] = [];
         events.push(...this.closeOpenBlocks(turnState, "failed"));
         events.push(...this.finishTurn(turnState, "stopped"));
         this.session.status = "closed";
@@ -275,6 +366,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     }
 
     const { method, params } = message;
+    if (method.startsWith("thread/realtime/")) return this.handleRealtime(method, params);
     const turnId = typeof params.turnId === "string" ? params.turnId : null;
 
     switch (method) {
@@ -316,6 +408,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
       case "item/completed":
         return this.handleItemCompleted(params);
       case "turn/completed":
+        this.voice.boundary();
         return this.handleTurnCompleted(params as TurnCompletedParams);
       case "error": {
         const detail = typeof params.message === "string"
@@ -361,6 +454,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
         const initialText = typeof item.text === "string"
           ? this.projectAgentMessageStreamText(itemId, item.text, events)
           : "";
+        if (!initialText && this.voice.holdPrefix(this.agentMessageStreams.get(itemId)?.rawText ?? "", turnId)) return events;
         const inline = utf8ByteLength(JSON.stringify(initialText))
           <= MAX_OPAQUE_BLOCK_VALUE_UTF8_BYTES;
         const block = this.ensureTextBlock(turnState, itemId, inline ? initialText : "", events);
@@ -391,8 +485,9 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
 
     const events = this.ensureTurn(turnId);
     const turnState = this.currentTurnState!;
-    const block = this.ensureTextBlock(turnState, itemId, "", events);
     const nextText = this.projectAgentMessageStreamText(itemId, delta, events, { append: true });
+    if (!nextText) return events;
+    const block = this.ensureTextBlock(turnState, itemId, "", events);
     if (nextText.startsWith(block.text)) {
       this.emitTextDelta(turnState.turn, block, nextText.slice(block.text.length), events);
     }
@@ -462,16 +557,30 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     const itemId = typeof item?.id === "string" ? item.id : null;
     const itemType = typeof item?.type === "string" ? item.type : null;
 
-    if (!turnId || !item || !itemId || !itemType || itemType === "userMessage") {
-      return [];
+    if (!turnId || !item || !itemId || !itemType) return [];
+    if (itemType === "userMessage") {
+      const input = Array.isArray(item.content) ? item.content.map(part => asRecord(part)?.text).join("\n").trim() : "";
+      const fallback = this.voice.user(input, itemId, turnId);
+      // Ordinary adapter prompts already have a sender. A mixed voice
+      // timeline can also include typed input from the realtime client.
+      if (fallback === undefined && !this.voice.hasSpeech) return [];
+      const text = fallback ?? classifyCodexPrompt(input).words;
+      if (!text) return [];
+      const events = this.ensureTurn(turnId);
+      events.push(this.userEvent(itemId, turnId, text, this.blockIndex === 0));
+      return events;
     }
 
     const events = this.ensureTurn(turnId);
     const turnState = this.currentTurnState!;
     switch (itemType) {
       case "agentMessage": {
-        const block = this.ensureTextBlock(turnState, itemId, "", events);
-        const finalText = typeof item.text === "string" ? this.projectAgentMessageText(item.text, events) : "";
+        const raw = typeof item.text === "string" && item.text ? item.text : this.agentMessageStreams.get(itemId)?.rawText ?? "";
+        const voice = this.voice.assistant(raw.trimStart(), itemId, turnId);
+        const block = voice?.kind === "activity"
+          ? this.ensureReasoningBlock(turnState, itemId, "", events)
+          : this.ensureTextBlock(turnState, itemId, "", events);
+        const finalText = this.projectAgentMessageText(voice?.text ?? raw, events);
         this.emitMissingText(turnState.turn, block, finalText, events);
         this.completeBlock(turnState.turn, block, "completed", events);
         turnState.blocksByItemId.delete(itemId);
@@ -705,6 +814,8 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     };
     state.rawText = options.append ? state.rawText + text : text;
 
+    this.agentMessageStreams.set(itemId, state);
+    if (this.voice.holdPrefix(state.rawText, this.currentTurnState?.turn.id)) return "";
     const projected = projectCodexAssistantStreamText(state.rawText);
     if (this.recordCodexHostMetadata(projected.hostMetadata)) {
       events.push(this.sessionUpdateEvent());
@@ -712,7 +823,6 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     if (projected.text.startsWith(state.emittedText)) {
       state.emittedText = projected.text;
     }
-    this.agentMessageStreams.set(itemId, state);
     return state.emittedText;
   }
 
@@ -894,6 +1004,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
       );
     }
     turnState.blocksByItemId.clear();
+    this.agentMessageStreams.clear();
     return events;
   }
 

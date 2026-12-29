@@ -1,6 +1,8 @@
-import { createTextContent, resolveToolCurrentDirectory } from "../helpers.ts";
+import { resolve } from "node:path";
+import { createTextContent } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
 import { resolveShowInputs } from "../../lib/core/show-brief.ts";
+import { resolveCallerSessionEnv } from "../../lib/session-env.ts";
 import { setShowVisibility, showVisibilityId } from "../../lib/core/broker/show-visibility.ts";
 import { detectBeforeAfterPairs, readSafeArtifactPreview, SCOUT_SHOW_PREVIEW_TOOL_META } from "../mcp-apps.ts";
 import { announcementInput, announcementResult } from "@openscout/runtime/client";
@@ -13,6 +15,18 @@ import * as z from "zod/v4";
 const reporterHarness = lazyCall(() => import("../runtime-tools.ts"), "reporterHarness");
 
 export function registerOperatorTools(ctx: McpServerContext): void {
+  // The runtime publishes only files inside this directory's worktree, so a
+  // remote principal must not choose it.
+  const callerDirectoryField = ctx.remotePrincipal ? {} : {
+    currentDirectory: z.string().max(4096).optional().describe("Your project or worktree path (absolute). Pass it when the MCP server may have started in another folder."),
+  };
+  const callerDirectory = (input: object): string => {
+    const explicit = ctx.remotePrincipal ? undefined : (input as { currentDirectory?: string }).currentDirectory;
+    const fallback = ctx.call().defaultCurrentDirectory;
+    // The runtime has its own working directory, so never send it a relative one.
+    return explicit?.trim() ? resolve(fallback, explicit.trim()) : fallback;
+  };
+
   ctx.registerTool("announce", {
     title: "Voice Announcement",
     description: "Speak a short milestone to the local operator. Use sparingly when they are away from the keyboard: a release shipped, a long build finished, or approval is needed. Never speak secrets.",
@@ -63,10 +77,11 @@ export function registerOperatorTools(ctx: McpServerContext): void {
           style: z.enum(["default", "primary", "destructive"]).optional(),
         }),
       ])).max(6).optional().describe("Optional action choices attached to the notification."),
+      ...callerDirectoryField,
     }),
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
   }, async input => {
-    const currentDirectory = resolveToolCurrentDirectory(undefined, ctx.call().defaultCurrentDirectory);
+    const currentDirectory = callerDirectory(input);
     const caller = await ctx.aliasToolCaller(undefined, currentDirectory).catch(() => null);
     const result = await sendOperatorNotification(ctx.deps.resolveBrokerUrl(), {
       title: input.title,
@@ -109,11 +124,13 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       caption: z.string().max(4000).optional().describe("Summary note shown with the material."),
       questions: z.array(z.string().min(1).max(400)).max(8).optional().describe("Questions or decisions for the operator."),
       audience: z.enum(["pair", "review", "social"]).optional().describe("Framing: pair (default), review, or social (strips internal metadata)."),
+      ...callerDirectoryField,
     }),
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
     _meta: SCOUT_SHOW_PREVIEW_TOOL_META,
   }, async input => {
-    const { remove, restore, dryRun = false, ...publication } = input;
+    // The directory says who is calling, not what to publish, so visibility changes ignore it.
+    const { remove, restore, dryRun = false, currentDirectory: _directory, ...publication } = input as typeof input & { currentDirectory?: string };
     const id = remove ?? restore;
     if (id !== undefined) {
       if (ctx.remotePrincipal || typeof id !== "string" || typeof dryRun !== "boolean"
@@ -129,7 +146,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
     if (!input.path && (!input.paths || input.paths.length === 0)) {
       throw new Error("show requires either `path` or `paths`");
     }
-    const currentDirectory = resolveToolCurrentDirectory(undefined, ctx.call().defaultCurrentDirectory);
+    const currentDirectory = callerDirectory(input);
     const rawPaths = input.paths && input.paths.length > 0 ? input.paths : [input.path!];
     const resolved = await resolveShowInputs({
       paths: rawPaths,
@@ -140,6 +157,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       audience: input.audience,
     });
     const caller = await ctx.aliasToolCaller(undefined, currentDirectory);
+    const { harness } = resolveCallerSessionEnv(ctx.call().env);
     const payload = {
       ...(resolved.paths.length === 1 ? { path: resolved.paths[0] } : { paths: resolved.paths }),
       ...(resolved.title ? { title: resolved.title } : {}),
@@ -150,7 +168,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
         ...caller,
         metadata: {
           ...caller.metadata,
-          harness: ctx.call().env.CODEX_THREAD_ID ? "codex" : ctx.call().env.CLAUDE_CODE_SESSION_ID ? "claude" : ctx.call().env.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : undefined,
+          harness,
         },
       },
     };
@@ -195,13 +213,15 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       file: z.string().min(1).optional().describe("Workspace path of a screenshot, short clip, or finished doc to attach."),
       links: z.array(z.object({ url: z.string().url(), title: z.string().max(200).optional() })).max(8).optional(),
       milestone: z.boolean().optional().describe("True only for a real milestone."),
+      ...callerDirectoryField,
     }),
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
   }, async input => {
-    const currentDirectory = resolveToolCurrentDirectory(undefined, ctx.call().defaultCurrentDirectory);
+    const currentDirectory = callerDirectory(input);
     const caller = await ctx.aliasToolCaller(undefined, currentDirectory);
+    const { currentDirectory: _directory, ...post } = input as typeof input & { currentDirectory?: string };
     const result = await ctx.brokerRequest("/v1/posts", { method: "POST", body: JSON.stringify({
-      ...input, caller: { ...caller, metadata: { ...caller.metadata,
+      ...post, caller: { ...caller, metadata: { ...caller.metadata,
         harness: await reporterHarness(ctx.call().env),
       } },
     }) });

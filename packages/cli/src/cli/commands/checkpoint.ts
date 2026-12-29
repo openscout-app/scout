@@ -26,6 +26,7 @@ import {
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { resolveCallerSessionEnv } from "../../lib/session-env.ts";
 
 const CHECKPOINT_HELP = `scout checkpoint — create or verify a revision-bound checkpoint (scout.checkpoint/v1)
 
@@ -485,11 +486,7 @@ async function publishCheckpointToShow(
     ]);
 
   const agentId = await resolveScoutSenderId(null, context.cwd, context.env);
-  const sessionId =
-    context.env.OPENSCOUT_SESSION_ID ||
-    context.env.CODEX_THREAD_ID ||
-    context.env.CLAUDE_CODE_SESSION_ID ||
-    context.env.ANTIGRAVITY_CONVERSATION_ID;
+  const { sessionId, harness } = resolveCallerSessionEnv(context.env);
   const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl();
   const assetPaths = input.checkpoint.assets.map((asset) => resolve(input.worktreeRoot, asset.path));
   const defaultTitle = input.title
@@ -509,13 +506,7 @@ async function publishCheckpointToShow(
       currentDirectory: input.worktreeRoot,
       metadata: {
         sessionId,
-        harness: context.env.CODEX_THREAD_ID
-          ? "codex"
-          : context.env.CLAUDE_CODE_SESSION_ID
-            ? "claude"
-            : context.env.ANTIGRAVITY_CONVERSATION_ID
-              ? "antigravity"
-              : undefined,
+        harness,
       },
     },
   };

@@ -1,7 +1,9 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
-import { resolveBrokerControlUrl } from "@openscout/runtime/config";
+import { resolve } from "node:path";
+import { SCOUT_WATCHER_ROLE_ID, type WatchStatus } from "@openscout/protocol";
+import { formatWatch, watchRequestFromFlags, type WatchFlags } from "../../lib/watch-flags.ts";
+import { WATCH_REQUEST_TIMEOUT_MS, assignWatcher, requestRoleJson, type WatcherAssignment } from "../role-requests.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h", "help"]);
 
@@ -19,7 +21,9 @@ type RoleCommand =
   | {
       command: "assign";
       roleId: string;
-      agentId: string;
+      /** Optional for a watcher, which runs in sessions of its own. */
+      agentId?: string;
+      watch?: WatchFlags;
       scope: "mission" | "agent" | "project";
       missionId?: string;
       projectRoot?: string;
@@ -33,6 +37,8 @@ type RoleCommand =
       revokedById: string;
       json: boolean;
     }
+  | { command: "slots"; roleId: string; json: boolean }
+  | { command: "run"; assignmentId: string; ifChanged: boolean; json: boolean }
   | {
       command: "log";
       missionId: string;
@@ -56,7 +62,7 @@ export function renderRoleCommandHelp(): string {
   return [
     "Usage: scout role <command> [options]",
     "",
-    "Assigned roles (orchestrator first) and mission log.",
+    "Assigned roles (orchestrator, PM, watcher) and mission log.",
     "Only assigned orchestrators write mission logs — no global spam.",
     "",
     "Commands:",
@@ -64,6 +70,12 @@ export function renderRoleCommandHelp(): string {
     "  list [--agent <id>] [--mission <id>] [--role <id>] [--all]",
     "  assign --role orchestrator --agent <id> --mission <workId>",
     "  assign --role orchestrator --agent <id> --standing",
+    "  assign --role watcher --mission <workId>|--project <root> [--setup <name>]",
+    "         [--every <dur>] [--anchor <ref>...] [--path <path>...] [--session fresh|warm]",
+    "         [--execution-mode work|workload] [--allow-multiple]",
+    "                                       Attach a watcher setup from crew.json (`watcher` is built in)",
+    "  slots --role <id> [--json]           What each holder last wrote, and when a watcher looks next",
+    "  run <assignmentId> [--if-changed]    Start a pass now",
     "  revoke <assignmentId>",
     "  log <missionId> [--limit N]",
     "  log-append <missionId> --actor <id> --kind progress --intent \"...\" --status \"...\"",
@@ -71,6 +83,8 @@ export function renderRoleCommandHelp(): string {
     "",
     "Examples:",
     "  scout role assign --role orchestrator --agent premotion.main --mission work-abc",
+    "  scout role assign --role watcher --project . --every 4h --anchor STORY.md --path src/ui",
+    "  scout role assign --role watcher --setup design-watcher --mission work-abc",
     "  scout role log work-abc",
     "  scout role log-append work-abc --actor premotion.main --kind progress \\",
     "    --intent \"Ship unify-send\" --status \"Linking child asks\"",
@@ -87,6 +101,10 @@ function takeFlag(args: string[], name: string): string | undefined {
     throw new ScoutCliError(`${name} requires a value`);
   }
   return value;
+}
+
+function takeFlags(args: string[], name: string): string[] {
+  return args.flatMap((arg, index) => arg === name ? [takeFlag(args.slice(index), name)!] : []);
 }
 
 function hasFlag(args: string[], name: string): boolean {
@@ -117,8 +135,20 @@ export function parseRoleCommandOptions(args: string[]): RoleCommand {
     case "assign": {
       const roleId = takeFlag(rest, "--role");
       const agentId = takeFlag(rest, "--agent");
-      if (!roleId || !agentId) {
+      const watcher = roleId === SCOUT_WATCHER_ROLE_ID;
+      if (!roleId || (!agentId && !watcher)) {
         throw new ScoutCliError("role assign requires --role and --agent");
+      }
+      const watch: WatchFlags = {
+        setup: takeFlag(rest, "--setup"),
+        every: takeFlag(rest, "--every"),
+        session: takeFlag(rest, "--session"),
+        executionMode: takeFlag(rest, "--execution-mode"),
+        anchors: takeFlags(rest, "--anchor"),
+        paths: takeFlags(rest, "--path"),
+      };
+      if (!watcher && Object.values(watch).some((value) => Array.isArray(value) ? value.length : value)) {
+        throw new ScoutCliError("--setup, --every, --anchor, --path, --session and --execution-mode need --role watcher");
       }
       const missionId = takeFlag(rest, "--mission");
       const projectRoot = takeFlag(rest, "--project");
@@ -135,7 +165,8 @@ export function parseRoleCommandOptions(args: string[]): RoleCommand {
       return {
         command: "assign",
         roleId,
-        agentId,
+        ...(agentId ? { agentId } : {}),
+        ...(watcher ? { watch } : {}),
         scope,
         missionId,
         projectRoot,
@@ -143,6 +174,16 @@ export function parseRoleCommandOptions(args: string[]): RoleCommand {
         allowMultiple: hasFlag(rest, "--allow-multiple"),
         json,
       };
+    }
+    case "slots": {
+      const roleId = takeFlag(rest, "--role");
+      if (!roleId) throw new ScoutCliError("role slots requires --role <id>");
+      return { command: "slots", roleId, json };
+    }
+    case "run": {
+      const assignmentId = rest.find((a) => !a.startsWith("--"));
+      if (!assignmentId) throw new ScoutCliError("role run requires <assignmentId>");
+      return { command: "run", assignmentId, ifChanged: hasFlag(rest, "--if-changed"), json };
     }
     case "revoke": {
       const assignmentId = rest.find((a) => !a.startsWith("--"));
@@ -195,31 +236,7 @@ export function parseRoleCommandOptions(args: string[]): RoleCommand {
   }
 }
 
-// Roles and the mission log live in the runtime, so these commands need no web app.
-async function requestRoleJson<T>(
-  context: ScoutCommandContext,
-  path: string,
-  body?: unknown,
-): Promise<T> {
-  const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
-  try {
-    return await requestScoutBrokerJson<T>(baseUrl, path, {
-      method: body === undefined ? "GET" : "POST",
-      body,
-      socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
-      signal: AbortSignal.timeout(10_000),
-    });
-  } catch (error) {
-    if (!(error instanceof ScoutBrokerHttpError)) throw error;
-    const detail = /returned \d+: (.*)$/s.exec(error.message)?.[1] ?? "";
-    let parsed: { error?: unknown; detail?: unknown } = {};
-    try { parsed = JSON.parse(detail); } catch {}
-    if (parsed.error === "roles_unavailable") {
-      throw new ScoutCliError("Roles are unavailable: the runtime has no roles store open (HTTP 503).");
-    }
-    throw new ScoutCliError(typeof parsed.error === "string" ? parsed.error : `runtime returned HTTP ${error.status}`);
-  }
-}
+const timeOf = (at: number | null) => at === null ? "never" : new Date(at).toLocaleString();
 
 export async function runRoleCommand(
   context: ScoutCommandContext,
@@ -277,6 +294,63 @@ export async function runRoleCommand(
         `${row.id}\t${row.roleId}\t${row.agentId}\t${scopeLabel}\t${row.active ? "active" : "revoked"}`,
       );
     }
+    return;
+  }
+
+  if (options.command === "assign" && options.watch) {
+    const projectRoot = options.projectRoot ? resolve(context.cwd, options.projectRoot) : undefined;
+    if (options.scope === "agent") throw new ScoutCliError("a watcher needs --mission <workId> or --project <root>");
+    const assignment = await assignWatcher(context, {
+      watch: watchRequestFromFlags(options.watch, projectRoot ?? context.cwd),
+      scope: options.scope === "mission" ? { kind: "mission", missionId: options.missionId! } : { kind: "project", projectRoot: projectRoot! },
+      ...(options.scope === "mission" && projectRoot ? { projectRoot } : {}),
+      ...(options.agentId ? { agentId: options.agentId } : {}),
+      assignedById: options.assignedById,
+      allowMultiple: options.allowMultiple,
+    });
+    context.output.writeText(options.json ? JSON.stringify({ assignment }, null, 2) : [
+      `Watching ${assignment.scope.missionId ?? assignment.scope.projectRoot} (${assignment.id})`,
+      ...(assignment.metadata?.watch ? [formatWatch(assignment.metadata.watch)] : []),
+      `next: scout role slots --role watcher | scout role run ${assignment.id} | scout role revoke ${assignment.id}`,
+    ].join("\n"));
+    return;
+  }
+
+  if (options.command === "slots") {
+    const data = await requestRoleJson<{ slots: Array<{
+      assignment: WatcherAssignment;
+      slot: { sentences: Array<{ text: string; cites: string[] }>; writtenAt?: number } | null;
+      behind: boolean | null;
+      pass: { flightId: string } | null;
+      watch?: WatchStatus;
+    }> }>(context, `/v1/roles/slots?roleId=${encodeURIComponent(options.roleId)}`);
+    if (options.json) {
+      context.output.writeText(JSON.stringify(data, null, 2));
+      return;
+    }
+    if (!data.slots.length) context.output.writeText(`No active ${options.roleId} assignments.`);
+    for (const { assignment, slot, pass, watch } of data.slots) {
+      const { scope } = assignment;
+      context.output.writeText([
+        `${assignment.id}  ${assignment.agentId}  ${scope.missionId ?? scope.projectRoot ?? "standing"}${pass ? `  running ${pass.flightId}` : ""}`,
+        ...(watch ? [`  last look ${timeOf(watch.lastCheckedAt)} (${watch.lastOutcome ?? "none"}) · next ${timeOf(watch.nextCheckAt)} · ${watch.quietChecks} quiet checks`] : []),
+        ...(watch?.held ? [`  held: ${watch.held}`] : []),
+        ...(slot?.sentences ?? []).map((sentence) => `  - ${sentence.text} [${sentence.cites.join(", ")}]`),
+      ].join("\n"));
+    }
+    return;
+  }
+
+  if (options.command === "run") {
+    const result = await requestRoleJson<{ flightId: string | null; started: boolean; behind: boolean }>(
+      context,
+      `/v1/roles/slots/${encodeURIComponent(options.assignmentId)}/pass`,
+      { trigger: "manual", ifChanged: options.ifChanged },
+      WATCH_REQUEST_TIMEOUT_MS,
+    );
+    context.output.writeText(options.json ? JSON.stringify(result, null, 2)
+      : result.started ? `Started ${result.flightId}\nnext: scout wait ${result.flightId}`
+      : result.flightId ? `Already running: ${result.flightId}` : "Nothing changed since the last look.");
     return;
   }
 

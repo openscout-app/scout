@@ -1,3 +1,4 @@
+import { planOf } from "./apps/plan.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -554,8 +555,13 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailHtml).toContain("Open work");
 
       const artifactsHtml = await page(SCOUT_ARTIFACTS_APP_URI);
-      expect(artifactsHtml).toContain("<title>Scout Overview</title>");
+      expect(artifactsHtml).toContain("<title>Scout</title>");
       expect(artifactsHtml).toContain("Needs you");
+      // Every view reads its own app-only tool; moving between them never asks the model.
+      for (const tool of ["artifact_view", "scout_board_snapshot", "scout_radar_snapshot", "scout_session_peek", "scout_decisions_snapshot", "scout_rooms_snapshot"]) {
+        expect(artifactsHtml).toContain(`"${tool}"`);
+      }
+      expect(artifactsHtml).not.toContain("Show my Scout radar");
       expect(artifactsHtml).not.toContain("Syncing…");
 
       const showHtml = await page(SCOUT_SHOW_PREVIEW_APP_URI);
@@ -878,6 +884,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(started.workId).toBe("work-run-mcp1");
       expect(started.flightId).toBe("flt-mcp-1");
       expect(started.followUrl).toBe("http://127.0.0.1:43120/work/work-run-mcp1");
+      const preview = await client.callTool({ name: "work_start", arguments: { brief: "Review auth middleware", workers: ["codex", "opus"], dryRun: true } });
+      expect(planOf(preview.structuredContent)).toMatchObject({ source: "dry-run", stages: [{ target: "Codex" }, { target: "Opus" }] });
+      expect(planOf(started)).toBeNull();
       expect(started.topology.isSwarm).toBe(true);
     } finally {
       await client.close();
@@ -1041,18 +1050,22 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
   test("the pages stay small and readable for MCP Apps directory review", async () => {
     // Claude's directory review allows 2,048 KB per page and 2 MB for all
     // pages, and rejects scrambled code. Plugin review holds files over
-    // 256 KiB and minified code. The pages are small cards that share one
-    // frame, so each stays under 48 KiB and all of them under 320 KiB.
+    // 256 KiB and minified code. Single-view cards stay under 48 KiB;
+    // multi-view coin pages — the five-view Control Plane (`artifacts.html`),
+    // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
+    // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
+    // nine pages combined stay under 384 KiB.
     let total = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
       total += bytes;
-      expect({ fileName, overBudget: bytes > 48 * 1024 }).toEqual({ fileName, overBudget: false });
+      const limit = ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 * 1024 : 48 * 1024;
+      expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(total).toBeLessThan(320 * 1024);
+    expect(total).toBeLessThan(384 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
@@ -1144,6 +1157,41 @@ test("the Work card gets one chat's titled tasks, and a guest or a failed read o
   expect(titleReads).toContainEqual(["work-flt-a", "c1"]);
 });
 
+test("the plan card reads its own plan through the app-only tail, on every profile that can plan, and a guest cannot", async () => {
+  const paths: string[] = [];
+  const status = { rootWorkId: "swarm-1", title: "Ship", tasks: [
+    { key: "a", workId: "work-a", readiness: "completed", unmetNeeds: [], summary: "Spec written", updatedAt: 1 },
+    { key: "b", workId: "work-b", readiness: "claimed", unmetNeeds: [], summary: null, updatedAt: 2 },
+  ] };
+  const broker = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/v1/work/plan") return new Response(null, { status: 404 });
+    paths.push(`${request.method} ${url.pathname}${url.search}`);
+    return Response.json(status);
+  } });
+  try {
+    for (const { profile, guest } of [{ profile: "lean,tasks", guest: false }, { profile: "default,tasks", guest: true }]) {
+      const server = createScoutMcpServer({ defaultCurrentDirectory: tmpdir(), env: { OPENSCOUT_MCP_PROFILE: profile }, remotePrincipal: guest,
+        dependencies: { resolveBrokerUrl: () => broker.url.origin } });
+      const client = new Client({ name: "test", version: "1" });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(a), client.connect(b)]);
+      try {
+        const read = (args: object) => client.callTool({ name: "scout_flight_tail", arguments: args as Record<string, unknown> });
+        const result = await read({ workId: "swarm-1" });
+        expect(Boolean(result.isError)).toBe(guest);
+        if (!guest) expect(result.structuredContent).toEqual({ plan: status });
+        expect((await read({})).isError).toBe(true);
+      } finally {
+        await Promise.all([client.close(), server.close()]);
+      }
+    }
+    expect(paths).toEqual(["GET /v1/work/plan?workId=swarm-1"]);
+  } finally {
+    broker.stop(true);
+  }
+});
+
 test("Work launch and app-only refresh share filtered pages, drop expired next once and never forward resume", async () => {
   const reads: string[] = [];
   const broker = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
@@ -1177,5 +1225,114 @@ test("Work launch and app-only refresh share filtered pages, drop expired next o
     await client.close();
     await server.close();
     broker.stop(true);
+  }
+});
+
+test("parallel FYI asks enrich card rows from Radar and consolidate into one Work ledger card", async () => {
+  let msgSeq = 0;
+  const server = createScoutMcpServer({
+    defaultCurrentDirectory: tmpdir(),
+    env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:9" },
+    dependencies: {
+      resolveSenderId: async () => "coordinator.local",
+      readSessionRadar: async () => ({
+        schema: "scout.session-radar/v1",
+        nodeId: "local",
+        scannedAt: Date.now(),
+        availability: "available",
+        totalMatched: 6,
+        truncated: false,
+        sessions: Array.from({ length: 6 }, (_, i) => ({
+          identity: {
+            harness: i % 2 === 0 ? "antigravity" : "claude",
+            nativeSessionId: `55d6a8a8-1e42-4858-a842-6ff5704873e${i}`,
+            nodeId: "local",
+          },
+          links: [{ kind: "agent", id: `flat-${i % 2 === 0 ? "antigravity" : "claude"}-55d6a8a8-1e42-4858-a842-6ff5704873e${i}` }],
+          title: `Active Session ${i + 1}`,
+          cwd: "/workspace/project-alpha",
+          repoName: "project-alpha",
+          branch: "main",
+          activity: { state: "working", lastActivityAt: Date.now(), ageSeconds: 2, activeTool: null },
+          headline: null,
+          changedFileCount: 0,
+          hasBlocker: false,
+          model: i % 2 === 0 ? null : "claude-opus-5-6",
+        })),
+      }) as any,
+      scoutAskHandler: async (cmd) => {
+        msgSeq += 1;
+        const idx = msgSeq - 1;
+        return {
+          ok: true,
+          state: "queued",
+          recording: "recorded",
+          ids: {
+            targetAgentId: `flat-${idx % 2 === 0 ? "antigravity" : "claude"}-55d6a8a8-1e42-4858-a842-6ff5704873e${idx}`,
+            sessionId: `55d6a8a8-1e42-4858-a842-6ff5704873e${idx}`,
+            conversationId: `conv-${msgSeq}`,
+            messageId: `m-${msgSeq}`,
+          },
+        };
+      },
+    },
+  });
+  const client = new Client({ name: "antigravity-test", version: "1.0.0" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  try {
+    const resources = await client.listResources();
+    const flightTailRes = resources.resources.find((r) => r.uri === SCOUT_FLIGHT_TAIL_APP_URI);
+    expect((flightTailRes?._meta as any)?.["com.google.antigravity/ui"]).toEqual({ scrollable: false });
+
+    const chatMeta = { "antigravity.google/conversation_id": "71d6e624-04dc-4dfe-b32a-54299bd7344f" };
+    const results = [];
+    for (let i = 0; i < 6; i += 1) {
+      results.push(await client.callTool({
+        name: "ask",
+        arguments: {
+          to: `55d6a8a8-1e42-4858-a842-6ff5704873e${i}`,
+          fyi: true,
+          body: "FYI: Runtime restart complete; health checks green.",
+        },
+        _meta: chatMeta,
+      }));
+    }
+
+    const firstRow = (results[0] as any)._meta?.["openscout/card-row"];
+    expect(firstRow).toMatchObject({
+      key: "note:m-1",
+      kind: "note",
+      title: "Active Session 1",
+      project: "project-alpha",
+      harness: "antigravity",
+      mark: "done",
+      status: "FYI · Runtime restart complete; health checks green.",
+    });
+    expect(firstRow.followUrl).toContain("/sessions/55d6a8a8-1e42-4858-a842-6ff5704873e0");
+
+    const lastAt = (results[5] as any)._meta?.["openscout/card-at"];
+    const firstAt = (results[0] as any)._meta?.["openscout/card-at"];
+    const newestTail = await client.callTool({
+      name: "scout_flight_tail",
+      arguments: { flightId: "note:m-6", card: { at: lastAt } },
+    });
+    const newestLedger = (newestTail.structuredContent as any).ledger;
+    expect(newestLedger.superseded).toBe(false);
+    expect(newestLedger.summary).toBe("6 notes sent");
+    expect(newestLedger.rows).toHaveLength(5);
+    expect(newestLedger.more).toBe(1);
+
+    const olderTail = await client.callTool({
+      name: "scout_flight_tail",
+      arguments: { flightId: "note:m-1", card: { at: firstAt } },
+    });
+    expect((olderTail.structuredContent as any).ledger).toEqual({
+      superseded: true,
+      rows: null,
+      more: 0,
+    });
+  } finally {
+    await Promise.all([client.close(), server.close()]);
   }
 });

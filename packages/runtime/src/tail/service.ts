@@ -34,8 +34,9 @@ import { CursorSource } from "./cursor-source.js";
 import { DevinSource } from "./devin-source.js";
 import { GrokSource } from "./grok-source.js";
 import { KimiSource } from "./kimi-source.js";
-import { OpenCodeSource } from "./opencode-source.js";
+import { OpenCodeTailSource } from "./opencode-source.js";
 import { ManagedAgentsSource } from "./managed-agents-source.js";
+import { CodexCloudSource } from "./codex-cloud-source.js";
 import { PiSource } from "./pi-source.js";
 import { compareTailTimes, normalizedFilterSet, tailEventMatchesSessionRef, tailLineKey } from "./recent-filter.js";
 import { sessionRegistryKey } from "./registry.js";
@@ -288,7 +289,7 @@ type Watcher = {
 };
 
 // Each source's events carry the model its session runs (see session-model.ts).
-const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeSource, PiSource, DevinSource, ManagedAgentsSource]
+const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeTailSource, PiSource, DevinSource, ManagedAgentsSource, CodexCloudSource]
   .map((source) => withSessionModels(source));
 
 const watchers = new Map<string, Watcher>(); // key = `${source}:${transcriptPath}` (one watcher per file, regardless of how many processes share it)
@@ -315,6 +316,9 @@ let shallowDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
 let deepDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
 let discoveryInFlight: Promise<DiscoverySnapshot> | null = null;
 let lastDiscovery: DiscoverySnapshot | null = null;
+let readOnlyAllDiscoveryInFlight: Promise<DiscoverySnapshot> | null = null;
+let lastReadOnlyAllDiscovery: DiscoverySnapshot | null = null;
+const READ_ONLY_ALL_DISCOVERY_CACHE_TTL_MS = 5_000;
 let activeFsWatcherCount = 0;
 
 function detachWatcherFsWatch(watcher: Watcher): void {
@@ -431,16 +435,26 @@ function virtualPidForPath(path: string): number {
   return -((hash >>> 0) % 900_000 + 1_000);
 }
 
+function processMatchesTranscriptSession(proc: DiscoveredProcess, sessionId: string | null): boolean | undefined {
+  if (Array.isArray(proc.nativeSessionIds)) {
+    return sessionId !== null && proc.nativeSessionIds.includes(sessionId);
+  }
+  if (proc.nativeSessionId !== undefined) {
+    return proc.nativeSessionId !== null && proc.nativeSessionId === sessionId;
+  }
+  return undefined;
+}
+
 function processForTranscript(
   transcript: DiscoveredTranscript,
   processes: DiscoveredProcess[],
 ): DiscoveredProcess {
   const cwd = transcript.cwd?.trim();
-  const matches = processes.filter((proc) => proc.source === transcript.source && (
-    proc.nativeSessionId !== undefined
-      ? proc.nativeSessionId !== null && proc.nativeSessionId === transcript.sessionId
-      : cwd && proc.cwd === cwd
-  ));
+  const matches = processes.filter((proc) => {
+    if (proc.source !== transcript.source) return false;
+    const bySession = processMatchesTranscriptSession(proc, transcript.sessionId);
+    return bySession !== undefined ? bySession : Boolean(cwd && proc.cwd === cwd);
+  });
   if (matches.length > 0) return pickPrimaryProcess(matches);
 
   return {
@@ -896,7 +910,7 @@ async function transcriptStatus(
   transcript: DiscoveredTranscript,
   transcriptPath: string,
 ): Promise<TranscriptStatus | null> {
-  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  const store = await source.readStoreState?.({ ...transcript, transcriptPath });
   if (store === null) return null;
   if (store) return { size: store.size, mtimeMs: store.mtimeMs, store: true, watchPath: store.watchPath ?? null };
   const stats = await stat(transcriptPath);
@@ -910,11 +924,16 @@ async function wholeFileText(
   transcriptPath: string,
   maxBytes: number,
 ): Promise<string | null> {
-  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  const store = await source.readStoreState?.({ ...transcript, transcriptPath });
   if (store === null) return null;
   if (store) return "";
   const text = await readTranscriptText(transcriptPath, maxBytes);
   return text || null;
+}
+
+async function parseWholeFile(source: TranscriptSource, text: string, ctx: TailContext, store: boolean) {
+  if (store && source.parseStore) return source.parseStore(ctx);
+  return source.parseFile!(text, ctx);
 }
 
 async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<void> {
@@ -936,13 +955,13 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
         observeWatcherStaleness(watcher, observedAt);
         return;
       }
-      const raw = watcher.source.parseFile("", {
+      const raw = await parseWholeFile(watcher.source, "", {
         process: watcher.process,
         transcript: watcher.transcript,
         transcriptPath: watcher.transcriptPath,
         lineOffset: watcher.lineCounter,
         state: watcher.state,
-      });
+      }, true);
       if (raw === null) {
         // Store read failed transiently: leave fingerprint, offset, and
         // lastPumpAt untouched so the next tick retries without waiting.
@@ -1141,13 +1160,13 @@ async function seedTail(
       return;
     }
     try {
-      const raw = watcher.source.parseFile("", {
+      const raw = await parseWholeFile(watcher.source, "", {
         process: watcher.process,
         transcript: watcher.transcript,
         transcriptPath: watcher.transcriptPath,
         lineOffset: 0,
         state: watcher.state,
-      });
+      }, true);
       if (raw === null) {
         // Transient store contention during initial reconciliation: keep offset
         // and fingerprint uncommitted so the next pump retries as internal-only.
@@ -1582,7 +1601,10 @@ async function refreshDiscoveryPass(
         // Whole-file sources may use a primary metadata file as a dependency
         // root while discovery's mtime includes sibling message/part files.
         // Force one bounded reparse when that aggregate fingerprint advances.
-        if (watcher.source.parseFile) watcher.offset = 0;
+        if (watcher.source.parseFile && !(watcher.source.parseStore
+          && watcher.lastKnownMtimeMs === transcript.mtimeMs && watcher.lastKnownSize === transcript.size)) {
+          watcher.offset = 0;
+        }
       }
       watcher.process = primary;
       watcher.transcript = transcript;
@@ -1726,10 +1748,140 @@ export function getCachedTailDiscovery(): DiscoverySnapshot {
   return lastDiscovery ?? emptyDiscoverySnapshot();
 }
 
+/**
+ * Read-only full inventory scan (`scope === "all"`, or explicit scope) without
+ * installing live file watchers on cold historical transcripts.
+ */
+export async function scanReadOnlyTailDiscovery(
+  scope: TailDiscoveryScope = "all",
+  options: { force?: boolean } = {},
+): Promise<DiscoverySnapshot> {
+  if (
+    scope === "all"
+    && !options.force
+    && lastReadOnlyAllDiscovery
+    && Date.now() - lastReadOnlyAllDiscovery.generatedAt <= READ_ONLY_ALL_DISCOVERY_CACHE_TTL_MS
+  ) {
+    return lastReadOnlyAllDiscovery;
+  }
+  if (scope === "all" && readOnlyAllDiscoveryInFlight) {
+    return readOnlyAllDiscoveryInFlight;
+  }
+
+  const work = withProcessListPass(async (): Promise<DiscoverySnapshot> => {
+    const allProcesses: DiscoveredProcess[] = [];
+    const byKey = new Map<string, DiscoveredTranscript>();
+    const sourceStatus: NonNullable<DiscoverySnapshot["readStatus"]>["sources"] = [];
+    const discoveryIssues: TailDiscoveryIssue[] = [];
+    const discoveryIssueKeys = new Set<string>();
+    const freshCachedProcesses = lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS
+      ? lastDiscovery.processes
+      : null;
+
+    for (const source of sources) {
+      let processesAvailability: "available" | "unavailable" | "unknown" = "available";
+      let processes: DiscoveredProcess[] = [];
+      if (freshCachedProcesses) {
+        processes = freshCachedProcesses.filter((proc) => proc.source === source.name);
+        const cachedState = lastDiscovery?.readStatus?.sources.find((s) => s.harness === source.name)?.processes;
+        processesAvailability = cachedState === "available" || cachedState === "unavailable" ? cachedState : "available";
+      } else {
+        try {
+          processes = await source.discoverProcesses();
+        } catch {
+          processes = [];
+          processesAvailability = "unavailable";
+        }
+      }
+      allProcesses.push(...processes);
+
+      let transcripts: DiscoveredTranscript[] = [];
+      let transcriptAvailability: "available" | "unavailable" | "unknown" = "unavailable";
+      try {
+        transcripts = await source.discoverTranscripts(processes, scope);
+        transcriptAvailability = source.discoveryAvailability?.() ?? "available";
+      } catch {
+        transcripts = [];
+      }
+      sourceStatus.push({ harness: source.name, availability: transcriptAvailability, processes: processesAvailability });
+
+      for (const transcript of transcripts) {
+        const sessionKey = sessionRegistryKey(transcript);
+        const prior = byKey.get(sessionKey);
+        if (transcript.source !== "cursor" && prior && prior.transcriptPath !== transcript.transcriptPath) {
+          const issueKey = `${sessionKey}\u0000${prior.transcriptPath}\u0000${transcript.transcriptPath}`;
+          if (!discoveryIssueKeys.has(issueKey)) {
+            discoveryIssueKeys.add(issueKey);
+            const kept = transcript.mtimeMs >= prior.mtimeMs ? transcript.transcriptPath : prior.transcriptPath;
+            discoveryIssues.push({
+              kind: "transcript_path_collision",
+              sessionKey,
+              message: `Session ${sessionKey} maps to multiple transcript files; using ${kept}.`,
+              transcriptPaths: [prior.transcriptPath, transcript.transcriptPath],
+            });
+          }
+        }
+        if (!prior || transcript.mtimeMs >= prior.mtimeMs) {
+          byKey.set(sessionKey, transcript);
+        }
+      }
+    }
+
+    const allTranscripts = joinSessionModels(await withPendingToolCalls(
+      joinAntigravitySessionStatus(
+        joinClaudeRegistryStatus(
+          [...byKey.values()].sort((a, b) => b.mtimeMs - a.mtimeMs),
+          await readClaudeSessionRecords().catch(() => []),
+        ),
+        await readAntigravitySessionRecords().catch(() => []),
+      ),
+    ));
+
+    let scoutManaged = 0;
+    let hudsonManaged = 0;
+    let unattributed = 0;
+    for (const proc of allProcesses) {
+      if (proc.harness === "scout-managed") scoutManaged++;
+      else if (proc.harness === "hudson-managed") hudsonManaged++;
+      else unattributed++;
+    }
+
+    const snapshot: DiscoverySnapshot = {
+      generatedAt: Date.now(),
+      readStatus: { initialized: true, scope, sources: sourceStatus },
+      processes: allProcesses,
+      transcripts: allTranscripts,
+      issues: discoveryIssues.length > 0 ? discoveryIssues : undefined,
+      totals: {
+        total: allProcesses.length,
+        scoutManaged,
+        hudsonManaged,
+        unattributed,
+        transcripts: allTranscripts.length,
+      },
+    };
+    if (scope === "all") {
+      lastReadOnlyAllDiscovery = snapshot;
+    }
+    return snapshot;
+  });
+
+  if (scope === "all") {
+    readOnlyAllDiscoveryInFlight = work.finally(() => {
+      readOnlyAllDiscoveryInFlight = null;
+    });
+    return readOnlyAllDiscoveryInFlight;
+  }
+  return work;
+}
+
 export async function getTailDiscovery(
   options: boolean | TailDiscoveryOptions = false,
 ): Promise<DiscoverySnapshot> {
   const { force, scope } = normalizeTailDiscoveryOptions(options);
+  if (scope === "all") {
+    return scanReadOnlyTailDiscovery("all", { force });
+  }
   const discoveryScope: TailDiscoveryScope = scope ?? (force ? "deep" : "shallow");
   if (force) {
     scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
@@ -1947,7 +2099,10 @@ async function installWatcherForTest(input: {
 export const __testing = {
   redactTailEvent,
   installDiscovery,
-  resetDiscovery: () => installDiscovery(null),
+  resetDiscovery: () => {
+    lastReadOnlyAllDiscovery = null;
+    installDiscovery(null);
+  },
   refreshDiscovery: (
     testSources: readonly TranscriptSource[],
     scope: TailDiscoveryScope = "hot",
@@ -2188,7 +2343,7 @@ async function appendWatcherTranscriptEvents(
     const readBytes = options?.kinds?.size
       ? RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES
       : RECENT_TRANSCRIPT_READ_BYTES;
-    const store = source.readStoreState?.(transcript);
+    const store = await source.readStoreState?.(transcript);
     if (store === null) return;
     const parsed = await memoizedTranscriptReplay(
       transcriptPath,
@@ -2198,13 +2353,13 @@ async function appendWatcherTranscriptEvents(
           ? ""
           : await wholeFileText(source, transcript, transcriptPath, readBytes);
         if (text === null) return null;
-        const raw = source.parseFile!(text, {
+        const raw = await parseWholeFile(source, text, {
           process,
           transcript,
           transcriptPath,
           lineOffset: 0,
           state: {},
-        });
+        }, store !== undefined);
         if (raw === null) return null;
         return parsedEventsToArray(raw);
       },
@@ -2464,7 +2619,7 @@ async function parseTranscriptSessionEvents(
     ? `session:file:${source.name}:${replayContextKey(transcript, process)}:${maxReadBytes}:${kindKey}`
     : `session:lines:${source.name}:${replayContextKey(transcript, process)}:${lineBudget}:${maxReadBytes}:${kindKey}:${options?.kindQuota ?? ""}`;
 
-  const store = source.parseFile ? source.readStoreState?.(transcript) : undefined;
+  const store = source.parseFile ? await source.readStoreState?.(transcript) : undefined;
   if (store === null) return [];
   const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async (kept) => {
     if (source.parseFile) {
@@ -2472,7 +2627,7 @@ async function parseTranscriptSessionEvents(
         ? ""
         : await wholeFileText(source, transcript, transcript.transcriptPath, maxReadBytes);
       if (text === null) return null;
-      const raw = source.parseFile(text, ctxBase);
+      const raw = await parseWholeFile(source, text, ctxBase, store !== undefined);
       if (raw === null) return null;
       return parsedEventsToArray(raw)
         .map(redactTailEvent);

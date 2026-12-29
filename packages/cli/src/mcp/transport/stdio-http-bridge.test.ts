@@ -6,9 +6,11 @@ import { resolveLocalMcpProfile } from "../local-tool-profile.ts";
 import { startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
 import type { PeerIdentity } from "./peer-process.ts";
 import {
+  healthMatchesRequestedProfile,
   profileRequiresStdioOnlyTools,
   resolveSharedMcpBridgeTarget,
   runStdioToSharedHttpBridge,
+  SHARED_MCP_PROFILE_HEADER,
 } from "./stdio-http-bridge.ts";
 
 function stubIdentity(overrides: Partial<PeerIdentity> = {}): (pid: number) => Promise<PeerIdentity> {
@@ -147,6 +149,62 @@ describe("resolveSharedMcpBridgeTarget", () => {
       resolveSupportDirectory: () => "/tmp",
       probeHealth: healthy,
     })).toBeNull();
+  });
+
+  test("bridges UI profiles to a multiProfile shared daemon and compares canonical profile names", async () => {
+    const optIn = () => ({ url: "http://127.0.0.1:43115/mcp", port: 43115, enabledAt: 1, state: "on" as const });
+    const uiProfile = resolveLocalMcpProfile("default,chat,routing,operator,apps,tasks");
+
+    const multiProfileTarget = await resolveSharedMcpBridgeTarget({
+      profile: uiProfile,
+      env: {},
+      readOptIn: optIn,
+      resolveSupportDirectory: () => "/tmp",
+      probeHealth: async () => ({
+        reachable: true,
+        ok: true,
+        version: "0.12.0",
+        profile: "default",
+        multiProfile: true,
+        pid: 100,
+        startedAt: "2026-12-27T00:00:00.000Z",
+        connections: 0,
+        status: 200,
+        error: null,
+      }),
+    });
+    expect(multiProfileTarget).toEqual({
+      url: "http://127.0.0.1:43115/mcp",
+      healthUrl: "http://127.0.0.1:43115/health",
+      port: 43115,
+      profile: uiProfile.name,
+      version: "0.12.0",
+    });
+
+    // Stdio-only profiles still fall back even when multiProfile is advertised.
+    expect(await resolveSharedMcpBridgeTarget({
+      profile: resolveLocalMcpProfile("full"),
+      env: {},
+      readOptIn: optIn,
+      resolveSupportDirectory: () => "/tmp",
+      probeHealth: async () => ({
+        reachable: true,
+        ok: true,
+        version: "0.12.0",
+        profile: "default",
+        multiProfile: true,
+        pid: 100,
+        startedAt: "2026-12-27T00:00:00.000Z",
+        connections: 0,
+        status: 200,
+        error: null,
+      }),
+    })).toBeNull();
+
+    // Canonical matching handles equivalent spellings with or without `default` prefix.
+    expect(healthMatchesRequestedProfile({ profile: "default,tasks,apps" }, resolveLocalMcpProfile("apps,tasks"))).toBe(true);
+    expect(healthMatchesRequestedProfile({ profile: null }, resolveLocalMcpProfile("apps,tasks"))).toBe(false);
+    expect(healthMatchesRequestedProfile({ profile: null }, resolveLocalMcpProfile("default"))).toBe(true);
   });
 });
 
@@ -329,5 +387,328 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
     const summary = await bridgeDone;
     expect(summary.reconnects).toBe(1);
     expect(summary.lastDaemonVersion).toBe("0.11.3");
+  });
+
+  test("recovers on the next request instead of wedging on -32000 after a slow restart timeout", async () => {
+    let daemonOnline = true;
+    let initCalls = 0;
+    let currentSession = "sess-1";
+    let headerlessNonInitSeen = 0;
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        if (!daemonOnline) throw new Error("ECONNREFUSED");
+        return Response.json({ ok: true, version: "0.12.0" });
+      }
+      if (init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      const headers = new Headers(init?.headers);
+      const sid = headers.get("mcp-session-id");
+      const body = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method?: string };
+      if (body.method === "initialize") {
+        if (!daemonOnline) throw new Error("ECONNREFUSED");
+        initCalls += 1;
+        currentSession = `sess-${initCalls}`;
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "openscout", version: "0.12.0" } },
+          },
+          { headers: { "mcp-session-id": currentSession } },
+        );
+      }
+      if (!sid) {
+        headerlessNonInitSeen += 1;
+        return Response.json(
+          { jsonrpc: "2.0", error: { code: -32000, message: "Bad Request: Server not initialized" }, id: null },
+          { status: 400 },
+        );
+      }
+      if (!daemonOnline) throw new Error("ECONNREFUSED");
+      if (sid !== currentSession) {
+        return new Response("unknown session", { status: 404 });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "whoami" }] } });
+    }) as unknown as typeof fetch;
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const collector = createLineCollector(stdout);
+
+    const bridgeDone = runStdioToSharedHttpBridge({
+      url: "http://127.0.0.1:43115/mcp",
+      input: stdin,
+      output: stdout,
+      fetchImpl: mockFetch,
+      enableNotificationStream: false,
+      reconnectTimeoutMs: 60,
+      reconnectBackoffMs: [15],
+      log: () => {},
+    });
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } })}\n`);
+    await collector.waitFor((items) => items.some((f) => f.id === 1));
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+
+    // Daemon goes down long enough for reconnectSession() to time out, leaving sessionId=null.
+    daemonOnline = false;
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+    await collector.waitFor((items) => items.some((f) => f.id === 2));
+    expect((collector.frames.find((f) => f.id === 2)?.error as { code?: number })?.code).toBe(-32001);
+
+    // Daemon comes back; subsequent call must lazily reconnect instead of hitting HTTP 400 -32000.
+    daemonOnline = true;
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} })}\n`);
+    await collector.waitFor((items) => items.some((f) => f.id === 3));
+    const recoveredFrame = collector.frames.find((f) => f.id === 3)!;
+    expect(recoveredFrame.error).toBeUndefined();
+    expect(Array.isArray((recoveredFrame.result as { tools?: unknown[] })?.tools)).toBe(true);
+    expect(headerlessNonInitSeen).toBe(0);
+
+    stdin.end();
+    const summary = await bridgeDone;
+    expect(summary.reconnects).toBe(1);
+  });
+
+  test("serializes concurrent calls across a restart without sending headerless requests", async () => {
+    let initCalls = 0;
+    let currentSession = "sess-1";
+    let headerlessCount = 0;
+    let firstListDropped = false;
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        await Bun.sleep(25);
+        return Response.json({ ok: true, version: "0.12.0" });
+      }
+      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      const headers = new Headers(init?.headers);
+      const sid = headers.get("mcp-session-id");
+      const body = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method?: string };
+      if (body.method === "initialize") {
+        initCalls += 1;
+        currentSession = `sess-${initCalls}`;
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "openscout", version: "0.12.0" } },
+          },
+          { headers: { "mcp-session-id": currentSession } },
+        );
+      }
+      if (!sid) {
+        headerlessCount += 1;
+        return Response.json(
+          { jsonrpc: "2.0", error: { code: -32000, message: "Bad Request: Server not initialized" }, id: null },
+          { status: 400 },
+        );
+      }
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (!firstListDropped && sid === "sess-1") {
+        firstListDropped = true;
+        currentSession = "sess-expired";
+        return new Response("unknown session", { status: 404 });
+      }
+      if (sid !== currentSession) return new Response("unknown session", { status: 404 });
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { ok: true } });
+    }) as unknown as typeof fetch;
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const collector = createLineCollector(stdout);
+
+    const bridgeDone = runStdioToSharedHttpBridge({
+      url: "http://127.0.0.1:43115/mcp",
+      input: stdin,
+      output: stdout,
+      fetchImpl: mockFetch,
+      enableNotificationStream: false,
+      reconnectTimeoutMs: 1_000,
+      reconnectBackoffMs: [10],
+      log: () => {},
+    });
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } })}\n`);
+    await collector.waitFor((items) => items.some((f) => f.id === 1));
+    // Fire two concurrent requests right as the session expires.
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping", params: {} })}\n`);
+    await collector.waitFor((items) => items.some((f) => f.id === 2) && items.some((f) => f.id === 3));
+
+    expect(collector.frames.find((f) => f.id === 2)?.error).toBeUndefined();
+    expect(collector.frames.find((f) => f.id === 3)?.error).toBeUndefined();
+    expect(headerlessCount).toBe(0);
+
+    stdin.end();
+    const summary = await bridgeDone;
+    expect(summary.reconnects).toBe(1);
+  });
+
+  test("serves UI profile (artifact_view with Antigravity entrypoints + board_read) alongside default on one shared HTTP server", async () => {
+    const server = startSharedScoutMcpServer({
+      profile: resolveLocalMcpProfile("default"),
+      port: 0,
+      resolveIdentity: stubIdentity(),
+      log: () => {},
+    });
+    try {
+      const health = await probeSharedMcpHealth(server.port);
+    expect(health.ok).toBe(true);
+    expect(health.profile).toBe("default");
+    expect(health.multiProfile).toBe(true);
+
+    const uiProfile = resolveLocalMcpProfile("default,chat,routing,operator,apps,tasks");
+    const uiStdin = new PassThrough();
+    const uiStdout = new PassThrough();
+    const uiCollector = createLineCollector(uiStdout);
+    const uiBridge = runStdioToSharedHttpBridge({
+      url: server.url,
+      profile: uiProfile.name,
+      input: uiStdin,
+      output: uiStdout,
+      enableNotificationStream: false,
+      log: () => {},
+    });
+
+    uiStdin.write(`${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "antigravity", version: "1.0" } },
+    })}\n`);
+    await uiCollector.waitFor((items) => items.some((f) => f.id === 1));
+    uiStdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    uiStdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+    await uiCollector.waitFor((items) => items.some((f) => f.id === 2));
+
+    const uiTools = ((uiCollector.frames.find((f) => f.id === 2)?.result as { tools?: Array<{ name: string; _meta?: Record<string, unknown> }> })?.tools) ?? [];
+    const uiToolNames = new Set(uiTools.map((t) => t.name));
+    expect(uiToolNames.has("artifact_view")).toBe(true);
+    expect(uiToolNames.has("board_read")).toBe(true);
+    expect(uiToolNames.has("decision_read")).toBe(true);
+    const artifactView = uiTools.find((t) => t.name === "artifact_view");
+    expect(artifactView?._meta?.["com.google.antigravity/ui"]).toEqual({
+      entrypoints: [
+        { type: "aux_pane", title: "Scout" },
+        { type: "global", title: "Scout" },
+      ],
+    });
+
+    // Meanwhile, a default-profile connection on the exact same shared server still sees only default tools.
+    const defaultStdin = new PassThrough();
+    const defaultStdout = new PassThrough();
+    const defaultCollector = createLineCollector(defaultStdout);
+    const defaultBridge = runStdioToSharedHttpBridge({
+      url: server.url,
+      profile: "default",
+      input: defaultStdin,
+      output: defaultStdout,
+      enableNotificationStream: false,
+      log: () => {},
+    });
+    defaultStdin.write(`${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "default-client", version: "1.0" } },
+    })}\n`);
+    await defaultCollector.waitFor((items) => items.some((f) => f.id === 1));
+    defaultStdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+    await defaultCollector.waitFor((items) => items.some((f) => f.id === 2));
+    const defaultTools = ((defaultCollector.frames.find((f) => f.id === 2)?.result as { tools?: Array<{ name: string }> })?.tools) ?? [];
+    const defaultToolNames = new Set(defaultTools.map((t) => t.name));
+    expect(defaultToolNames.has("artifact_view")).toBe(false);
+    expect(defaultToolNames.has("board_read")).toBe(false);
+
+    // Reject stdio-only profile header cleanly on shared HTTP.
+    const badProfileRes = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        [SHARED_MCP_PROFILE_HEADER]: "full",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "bad", version: "1.0" } },
+      }),
+    });
+    expect(badProfileRes.status).toBe(400);
+
+      uiStdin.end();
+      defaultStdin.end();
+      await Promise.all([uiBridge, defaultBridge]);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("refuses to reconnect if restarted daemon drops multiProfile and returns a mismatched profile", async () => {
+    let healthCalls = 0;
+    let initCalls = 0;
+    let firstList = true;
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        healthCalls += 1;
+        return Response.json({ ok: true, profile: "default", multiProfile: false, version: "0.11.0" });
+      }
+      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      const body = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method?: string };
+      if (body.method === "initialize") {
+        initCalls += 1;
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "openscout", version: "0.12.0" } },
+          },
+          { headers: { "mcp-session-id": "sess-1" } },
+        );
+      }
+      if (firstList) {
+        firstList = false;
+        return new Response("unknown session", { status: 404 });
+      }
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { ok: true } });
+    }) as unknown as typeof fetch;
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const collector = createLineCollector(stdout);
+    const bridgeDone = runStdioToSharedHttpBridge({
+      url: "http://127.0.0.1:43115/mcp",
+      profile: "apps,tasks",
+      input: stdin,
+      output: stdout,
+      fetchImpl: mockFetch,
+      enableNotificationStream: false,
+      reconnectTimeoutMs: 120,
+      reconnectBackoffMs: [20],
+      log: () => {},
+    });
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } })}\n`);
+    await collector.waitFor((items) => items.some((f) => f.id === 1));
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+    await collector.waitFor((items) => items.some((f) => f.id === 2));
+
+    expect(healthCalls).toBeGreaterThan(0);
+    expect(initCalls).toBe(1);
+    expect(collector.frames.find((f) => f.id === 2)?.error).toBeDefined();
+
+    stdin.end();
+    const summary = await bridgeDone;
+    expect(summary.reconnects).toBe(0);
   });
 });

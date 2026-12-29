@@ -23,6 +23,8 @@ import { registerBoardTools } from "./board-tools.ts";
 import * as z from "zod/v4";
 import { deferred, lazyCall } from "../lazy.ts";
 import type { ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
+import { scoutBrokerPaths } from "../../lib/core/broker/paths.ts";
+import type { ScoutSessionHostNode } from "@openscout/protocol";
 
 const board = deferred(() => import("../../lib/core/broker/board.ts"));
 const moveScoutWorkItem = lazyCall(board, "moveScoutWorkItem");
@@ -382,6 +384,15 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
     checkpointWorkItem: request => (ctx.deps.checkpointWorkItem ?? checkpointScoutWorkItem)(ctx.deps.resolveBrokerUrl(), request),
     resolveSender: async (senderId, currentDirectory) => resolveMcpSenderId(ctx.deps, senderId, resolveToolCurrentDirectory(currentDirectory, ctx.call().defaultCurrentDirectory), ctx.call().env),
     sessionAddress: () => claimedSessionId(ctx.call().env),
+    codex: ctx.codex,
+    // A guest learns nothing about the owner's other hosts.
+    readHosts: ctx.remotePrincipal ? undefined : async () => {
+      const [local, nodes] = await Promise.all([
+        ctx.deps.getLocalNode?.(ctx.deps.resolveBrokerUrl()),
+        ctx.brokerRequest<Record<string, ScoutSessionHostNode>>(scoutBrokerPaths.v1.meshNodes),
+      ]);
+      return { localId: local?.id ?? null, nodes: Object.values(nodes) };
+    },
   });
 
   ctx.registerTool(

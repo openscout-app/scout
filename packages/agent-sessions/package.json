@@ -1,6 +1,6 @@
 {
   "name": "@openscout/agent-sessions",
-  "version": "0.11.3",
+  "version": "0.12.2",
   "description": "Browser-safe session boundary for OpenScout agent sessions",
   "license": "Apache-2.0",
   "type": "module",
@@ -307,7 +307,7 @@
   },
   "scripts": {
     "prebuild": "bun ../../scripts/generate-runtime-catalog.ts",
-    "build": "rm -rf dist && tsc -p tsconfig.json && bun build ./src/adapters/opencode-v2/upstream.ts --target=node --format=esm --minify --outfile ./dist/adapters/opencode-v2/upstream.js",
+    "build": "bun ../../scripts/build-package.mjs && bun build ./src/adapters/opencode-v2/upstream.ts --target=node --format=esm --minify --outfile ./dist/adapters/opencode-v2/upstream.js",
     "precheck": "bun ../../scripts/generate-runtime-catalog.ts",
     "check": "bun ../../scripts/typecheck.mjs && bun ../../scripts/typecheck.mjs -p tsconfig.test.json",
     "test": "bun test src",
@@ -317,6 +317,7 @@
     "adapter:validate-specs": "node ./src/adapters/spec/tools/validate-adapter-specs.mjs",
     "adapter:conformance": "bun ./scripts/adapter-conformance.ts",
     "event-types": "bun ./src/adapters/tools/extract-event-types.ts",
+    "codex:check-voice": "bun scripts/check-codex-voice.ts && bun test src/adapters/codex/realtime.test.ts",
     "codex:extract-protocol": "node ./src/adapters/codex/tools/extract-rust-protocol-spec.mjs",
     "prepack": "npm run build && node ../../scripts/prepare-publish-manifest.mjs .",
     "postpack": "node ../../scripts/restore-publish-manifest.mjs .",

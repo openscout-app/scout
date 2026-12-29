@@ -1,12 +1,12 @@
 /** Builds the rows of the Work card: one chat's active and recent tasks. */
-import type { InvocationRequest, OperatorCardView, WorkRunSummary } from "@openscout/protocol";
+import { supersedingFlightId, type InvocationRequest, type OperatorCardView, type WorkRunSummary } from "@openscout/protocol";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import { metadataStringValue } from "../target-text.ts";
 import { extractFlightRuntimeMetadata } from "./flight-metadata.ts";
 import type { LedgerCards } from "./ledger-cards.ts";
 import type { LedgerQuestion, LedgerRow, WorkLedger } from "./ledger-row.ts";
 import {
-  LEDGER_ROW_CAP, compactTarget, isDone, isFiller, ledgerTitle, phaseOf, stepText, toLedgerRow,
+  LEDGER_ROW_CAP, compactTarget, inferTargetHarness, isDone, isFiller, ledgerTitle, phaseOf, stepText, summarySentence, toLedgerRow,
   type LedgerPart, type LedgerPhase, type LedgerStep,
 } from "./ledger.ts";
 
@@ -28,8 +28,25 @@ export type LedgerSource = {
 
 export type LedgerRequest = {
   flightId: string;
-  card: { at?: number; idle?: boolean; pinned?: boolean };
+  card: { at?: number; idle?: boolean; pinned?: boolean; expanded?: boolean };
 };
+
+const MAX_SUPERSEDED_HOPS = 5;
+
+/** Follow `supersededByFlightId` so a placeholder flight resolves to the flight that actually ran. */
+async function resolveFlight(source: Pick<LedgerSource, "flight">, initial: ScoutFlightRecord): Promise<ScoutFlightRecord> {
+  let current = initial;
+  const seen = new Set<string>([initial.id]);
+  for (let hop = 0; hop < MAX_SUPERSEDED_HOPS; hop += 1) {
+    const nextId = supersedingFlightId(current);
+    if (!nextId || seen.has(nextId)) break;
+    seen.add(nextId);
+    const next = await source.flight(nextId).catch(() => null);
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
 
 const ASKS_READ = 24;
 /** Finished tasks stay listed for half an hour, unfinished ones for a day. */
@@ -108,6 +125,27 @@ function phaseOfRun(run: WorkRunSummary): LedgerPhase {
 
 const membersOf = (run: WorkRunSummary) => [...run.workers, ...(run.synthesizer ? [run.synthesizer] : [])];
 
+function invocationHarness(invocation: InvocationRequest | null): string | null {
+  const raw = metadataStringValue(invocation?.metadata, "harness")
+    ?? metadataStringValue(invocation?.metadata, "targetHarness")
+    ?? metadataStringValue(invocation?.metadata, "requestedHarness");
+  if (raw) return raw;
+  const runtime = metadataStringValue(invocation?.metadata, "runtime");
+  return runtime ? runtime.split("/")[0]?.trim() || null : null;
+}
+
+function invocationModel(invocation: InvocationRequest | null): string | null {
+  const raw = metadataStringValue(invocation?.metadata, "model")
+    ?? metadataStringValue(invocation?.metadata, "requestedModel");
+  if (raw) return raw;
+  const runtime = metadataStringValue(invocation?.metadata, "runtime");
+  return runtime ? runtime.split("/")[1]?.trim() || null : null;
+}
+
+function rowHarness(asks: readonly Ask[], fallback: Ask): string | null {
+  const values = [...new Set(asks.map((ask) => ask.meta.harness ?? invocationHarness(ask.invocation) ?? inferTargetHarness(ask.flight.targetAgentId)).filter(Boolean))];
+  return values.length === 1 ? values[0]! : (asks.length === 1 ? fallback.meta.harness ?? invocationHarness(fallback.invocation) ?? inferTargetHarness(fallback.flight.targetAgentId) : null);
+}
 function hostOf(ask: Ask): string | null {
   const target = ask.flight.targetAgentId ?? "";
   const node = ask.meta.nodeId ?? ask.invocation?.targetNodeId ?? (target.includes(".") ? target.slice(target.lastIndexOf(".") + 1) : null);
@@ -200,10 +238,11 @@ async function rowOf(source: LedgerSource, stream: Stream, questions: Map<string
     flightId: flight.id,
     title: ledgerTitle(
       stream.runRoot ? run?.title ?? metadataStringValue(invocation?.metadata, "workPlanTitle") : workTitle,
-      metadataStringValue(flight.metadata, "title"), name, meta.harness,
+      metadataStringValue(flight.metadata, "title"), name, rowHarness(stream.asks, lead),
     ),
     name,
-    harness: new Set(stream.asks.map((ask) => ask.meta.harness)).size === 1 ? meta.harness : null,
+    model: meta.model ?? invocationModel(invocation),
+    harness: rowHarness(stream.asks, lead),
     host: operator ? null : hostOf(lead),
     phase,
     canCancel: !stream.runRoot && !operator && (phase === "queued" || phase === "waking"),
@@ -228,44 +267,127 @@ export async function readWorkLedger(
   { flightId, card }: LedgerRequest,
   now = Date.now(),
 ): Promise<WorkLedger | null> {
-  // A finished card asks only whether it is still the newest: no runtime reads.
-  if (card.idle && card.at) {
+  // A finished card asks only whether it is still the newest: no runtime reads (unless expanding).
+  if (card.idle && card.at && !card.expanded) {
     const known = cards.placeKnown({ flightId, at: card.at }, now);
     if (known) return { superseded: known === "superseded" && !card.pinned, rows: null, more: 0 };
   }
-  const flight = await source.flight(flightId);
-  if (!flight) return null;
-  const invocation = await source.invocation(flight.invocationId).catch(() => null);
-  const anchor = askOf(flight, invocation);
-  const chat = chatKeyOf(invocation);
-  const ref = { flightId, at: card.at ?? anchor.sentAt };
+
+  const noteAnchor = flightId.startsWith("note:") ? cards.note(flightId, now) : null;
+  let anchor: Ask | null = null;
+  let chat: string | null = null;
+  let requesterId: string | null = null;
+  let anchorAt = card.at ?? now;
+
+  if (noteAnchor) {
+    chat = noteAnchor.chat;
+    requesterId = noteAnchor.requesterId;
+    anchorAt = card.at ?? noteAnchor.at;
+  } else {
+    const initialFlight = await source.flight(flightId);
+    if (!initialFlight) return null;
+    const flight = await resolveFlight(source, initialFlight);
+    const invocation = await source.invocation(flight.invocationId).catch(() => null);
+    anchor = askOf(flight, invocation);
+    chat = chatKeyOf(invocation);
+    requesterId = flight.requesterId;
+    anchorAt = card.at ?? anchor.sentAt;
+  }
+
+  const ref = { flightId, at: anchorAt };
   const place = chat ? cards.place(chat, ref, now) : "solo";
   if (place === "superseded" && !card.pinned) return { superseded: true, rows: null, more: 0 };
 
-  let asks = [anchor];
-  if (chat && ((place === "newest" && !card.pinned) || anchor.runRoot)) {
-    const sent = (await source.asksFrom(flight.requesterId, ASKS_READ).catch(() => []))
-      .filter((ask) => ask.id !== anchor.id && chatKeyOf(ask) === chat && now - ask.createdAt < ACTIVE_MS)
-      .filter((ask) => place === "newest" || metadataStringValue(ask.metadata, "workPlanRootWorkId") === anchor.runRoot);
-    const flights = await Promise.all(sent.map((ask) => source.latestFlight(ask.id).catch(() => null)));
-    asks = [anchor, ...sent.flatMap((ask, index) => flights[index] ? [askOf(flights[index], ask)] : [])]
-      .sort((a, b) => a.sentAt - b.sentAt);
+  let asks: Ask[] = anchor ? [anchor] : [];
+  if (chat && requesterId && ((place === "newest" && !card.pinned) || anchor?.runRoot)) {
+    const sent = (await source.asksFrom(requesterId, ASKS_READ).catch(() => []))
+      .filter((ask) => (!anchor || ask.id !== anchor.id) && chatKeyOf(ask) === chat && now - ask.createdAt < ACTIVE_MS)
+      .filter((ask) => place === "newest" || metadataStringValue(ask.metadata, "workPlanRootWorkId") === anchor?.runRoot);
+    const flights = await Promise.all(sent.map(async (ask) => {
+      const latest = await source.latestFlight(ask.id).catch(() => null);
+      return latest ? resolveFlight(source, latest) : null;
+    }));
+    const seenFlights = new Set<string>(anchor ? [anchor.flight.id] : []);
+    asks = [...asks, ...sent.flatMap((ask, index) => {
+      const resolved = flights[index];
+      if (!resolved || seenFlights.has(resolved.id)) return [];
+      seenFlights.add(resolved.id);
+      return [askOf(resolved, ask)];
+    })].sort((a, b) => a.sentAt - b.sentAt);
   }
 
   const streams = streamsOf(asks);
-  const own = (stream: Stream) => stream.asks.includes(anchor);
-  const listed = streams.filter((stream) => own(stream) || isListed(stream, now));
-  const kept = [...listed]
-    .sort((a, b) => Number(own(b)) - Number(own(a)) || Number(isActive(b)) - Number(isActive(a)) || b.sentAt - a.sentAt)
-    .slice(0, LEDGER_ROW_CAP)
-    .sort((a, b) => a.sentAt - b.sentAt);
+  const ownStreamPred = (stream: Stream) => Boolean(anchor && stream.asks.includes(anchor));
+  const listed = streams.filter((stream) => ownStreamPred(stream) || isListed(stream, now));
+  const streamPhase = (stream: Stream) => phaseOfAll(stream.asks.map((ask) => ask.phase));
+  const streamRank = (stream: Stream) => {
+    const phase = streamPhase(stream);
+    if (phase === "waiting") return 0;
+    if (!isDone(phase)) return 1;
+    if (phase === "failed") return 2;
+    return 3;
+  };
+  const streamAt = (stream: Stream) => {
+    const phase = streamPhase(stream);
+    if (phase === "waiting") return Math.min(...stream.asks.map((ask) => ask.meta.waitingOnSince ?? ask.sentAt));
+    if (!isDone(phase)) return Math.max(...stream.asks.map((ask) => ask.sentAt));
+    return Math.max(...stream.asks.map((ask) => ask.flight.completedAt ?? ask.sentAt));
+  };
 
-  const shown = kept.flatMap((stream) => stream.asks);
+  const chatNotes = chat && place === "newest" && !card.pinned
+    ? cards.notesForChat(chat, now)
+    : noteAnchor ? [noteAnchor] : [];
+
+  type Item =
+    | { kind: "stream"; stream: Stream; rank: number; at: number; own: boolean }
+    | { kind: "note"; note: typeof chatNotes[number]; rank: number; at: number; own: boolean };
+
+  const items: Item[] = [
+    ...listed.map((stream) => ({
+      kind: "stream" as const,
+      stream,
+      rank: streamRank(stream),
+      at: streamAt(stream),
+      own: ownStreamPred(stream),
+    })),
+    ...chatNotes.map((note) => ({
+      kind: "note" as const,
+      note,
+      rank: 3,
+      at: note.at,
+      own: Boolean(noteAnchor && note.key === noteAnchor.key),
+    })),
+  ].sort((a, b) => {
+    const rankDiff = a.rank - b.rank;
+    if (rankDiff) return rankDiff;
+    return a.rank === 0 ? a.at - b.at : b.at - a.at;
+  });
+
+  const cap = card.expanded ? items.length : LEDGER_ROW_CAP;
+  let kept = items.slice(0, cap);
+  // Keep the card's own task or note visible when not expanded if it fell past the cap.
+  if (!card.expanded && !kept.some((item) => item.own)) {
+    const ownItem = items.find((item) => item.own);
+    if (ownItem) kept = [...kept.slice(0, Math.max(0, cap - 1)), ownItem];
+  }
+
+  const keptStreams = kept.flatMap((item) => (item.kind === "stream" ? [item.stream] : []));
+  const shown = keptStreams.flatMap((stream) => stream.asks);
   const views = shown.some((ask) => !isDone(ask.phase)) ? await source.openQuestions().catch(() => []) : [];
   const questions = assignQuestions(views, shown.map((ask) => ({
     id: ask.id, sentAt: ask.sentAt, active: !isDone(ask.phase), targetAgentId: ask.flight.targetAgentId,
   })));
-  const rows = await Promise.all(kept.map((stream) => rowOf(source, stream, questions)));
-  if (chat && place === "newest") cards.lists(chat, ref, shown.map((ask) => ask.flight.id));
-  return { superseded: false, rows, more: listed.length - kept.length };
+  const streamRows = new Map<Stream, LedgerRow>(
+    await Promise.all(keptStreams.map(async (stream) => [stream, await rowOf(source, stream, questions)] as const)),
+  );
+  const rows = kept.map((item) => (item.kind === "stream" ? streamRows.get(item.stream)! : item.note.row));
+
+  // Register original + resolved flight IDs and note keys so older cards in the chat fold cleanly.
+  const listedIds = new Set<string>([
+    flightId,
+    ...items.flatMap((item) => (item.kind === "stream" ? item.stream.asks.map((ask) => ask.flight.id) : [item.note.key])),
+  ]);
+  if (chat && place === "newest") cards.lists(chat, ref, listedIds);
+  const more = Math.max(0, items.length - kept.length);
+  return { superseded: false, rows, more, summary: summarySentence(rows, more) };
 }

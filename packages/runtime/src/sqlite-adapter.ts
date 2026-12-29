@@ -22,6 +22,7 @@ export type ControlPlaneSqliteBinding =
 
 export type ControlPlaneSqliteStatement<Row = unknown> = {
   all(...params: any[]): Row[];
+  iterate?(...params: any[]): Iterable<Row>;
   get(...params: any[]): Row | null;
   run(...params: any[]): unknown;
 };
@@ -44,6 +45,7 @@ type ControlPlaneSqliteDatabaseConstructor = {
 
 type NodeSqliteStatementSync = {
   all(...params: unknown[]): unknown[];
+  iterate(...params: unknown[]): Iterable<unknown>;
   get(...params: unknown[]): unknown | undefined;
   run(...params: unknown[]): unknown;
 };
@@ -208,6 +210,10 @@ class NodeSqliteStatementAdapter<Row = unknown> implements ControlPlaneSqliteSta
 
   all(...params: unknown[]): Row[] {
     return this.statement.all(...bindNodeSqliteParams(this.numberedParamIndexes, params)) as Row[];
+  }
+
+  iterate(...params: unknown[]): Iterable<Row> {
+    return this.statement.iterate(...bindNodeSqliteParams(this.numberedParamIndexes, params)) as Iterable<Row>;
   }
 
   get(...params: unknown[]): Row | null {

@@ -4,7 +4,7 @@
  *
  * 1. Regenerates all 8 target packages from `plugins/shared/` via `generateAllPlugins()`.
  * 2. Syncs full plugin / skill directories for installed hosts on this machine:
- *    - Antigravity (`~/.gemini/config/plugins/scout-antigravity`)
+ *    - Antigravity (`~/.gemini/config/plugins/scout`, retiring legacy `scout-antigravity`)
  *    - Claude Desktop, T3 Code, Cursor, OpenCode, Hermes skills & MCP configs
  *    - Codex & Claude Code via `scout mcp install`
  *
@@ -115,13 +115,14 @@ export function deployPlugins(options: {
   const wanted = new Set<ScoutMcpInstallHost>(options.hosts ?? []);
   const wants = (host: ScoutMcpInstallHost) => !explicit || wanted.size === 0 || wanted.has(host);
 
-  // 1. Full Antigravity plugin directory sync (hooks, rules, agents, skills, mcp_config)
+  // 1. Canonical Antigravity plugin directory sync (hooks, sidecar, rules, agents, skills, mcp_config)
   if (wants("antigravity")) {
+    const agyPluginsDir = join(home, ".gemini", "config", "plugins");
     const agyAction = syncDirectoryIfParentExists({
       target: "antigravity",
       kind: "plugin-dir",
       src: join(options.repoRoot, "plugins", "antigravity"),
-      dest: join(home, ".gemini", "config", "plugins", "scout-antigravity"),
+      dest: join(agyPluginsDir, "scout"),
       detectDir: join(home, ".gemini", "config"),
       dryRun,
       explicit,
@@ -129,6 +130,25 @@ export function deployPlugins(options: {
     });
     if (explicit || agyAction.status !== "skipped") {
       actions.push(agyAction);
+    }
+    const legacyAgyDir = join(agyPluginsDir, "scout-antigravity");
+    if (existsSync(legacyAgyDir)) {
+      if (dryRun) {
+        actions.push({
+          target: "antigravity",
+          kind: "plugin-dir",
+          status: "installed",
+          detail: `Would remove legacy duplicate plugin ${legacyAgyDir}`,
+        });
+      } else {
+        rmSync(legacyAgyDir, { recursive: true, force: true });
+        actions.push({
+          target: "antigravity",
+          kind: "plugin-dir",
+          status: "installed",
+          detail: `Removed legacy duplicate plugin ${legacyAgyDir}`,
+        });
+      }
     }
   }
 

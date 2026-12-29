@@ -1,3 +1,4 @@
+import type { WatchBinding, WatchRequest } from "./watch.js";
 import type { WorkTopology } from "./work-topology.js";
 
 export type WorkPlanMode = "panel" | "relay" | "bakeoff" | "pool" | "sweep";
@@ -66,6 +67,8 @@ export interface ParsedWorkWorkerSpec {
 }
 
 export const WORK_COVERAGE_CAPABILITY = "scout.work-coverage/v1";
+/** Runtimes older than this capability would drop `watch` without a word. */
+export const WATCH_SETUPS_CAPABILITY = "scout.watch-setups/v1";
 
 export interface WorkCoveragePolicy {
   /** Zero-based resolved member indices (items in pools). Excluded from the minimum. */
@@ -120,10 +123,20 @@ export interface WorkPlanSpec extends WorkCoveragePolicy {
   baseSha?: string;
   role?: string;
   lead?: string;
+  /**
+   * Attach a watcher to this mission: a setup name from crew.json, or a setup
+   * with changes. It stops when the mission reaches a terminal state.
+   */
+  watch?: WatchRequest;
   runId?: string;
   requestId?: string;
   requesterId?: string;
   dryRun?: boolean;
+}
+
+/** The watcher a plan attaches. `assignmentId` is null on a dry run. */
+export interface WorkWatchSummary extends WatchBinding {
+  assignmentId: string | null;
 }
 
 export type WorkPlanWorkerState =
@@ -147,6 +160,12 @@ export interface WorkPlanResolvedWorker {
   profile?: string | null;
   harness?: string | null;
   model?: string | null;
+  /**
+   * The model the runtime resolves this worker to now: a profile's model, with
+   * aliases expanded. Null when the runtime cannot say. Set on responses only;
+   * dispatch reads `model`.
+   */
+  resolvedModel?: string | null;
   reasoningEffort?: string | null;
   host?: string | null;
   agentTarget?: string | null;
@@ -210,6 +229,7 @@ export interface WorkStartResponse {
   synthesizer: WorkPlanResolvedWorker | null;
   concurrency?: number | null;
   worktrees?: boolean;
+  watch?: WorkWatchSummary;
   warnings?: string[];
   sweep?: Record<string, unknown> | null;
 }
@@ -229,6 +249,8 @@ export interface WorkRunSummary {
   synthesizer: WorkPlanResolvedWorker | null;
   concurrency?: number | null;
   worktrees?: boolean;
+  /** The watcher attached to this plan, and its assignment. */
+  watch?: WorkWatchSummary;
   /** Why the run is paused or held for partial coverage repair. */
   pausedReason?: string | null;
   createdAt: number;

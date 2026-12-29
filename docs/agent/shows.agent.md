@@ -8,7 +8,7 @@ in this repository.
 ## Agent entry points
 
 - CLI: `scout show <path> [--caption <text>]`
-- MCP: `show { path, caption? }`
+- MCP: `show { path, caption?, currentDirectory? }`
 
 ## Share with teammates
 
@@ -50,6 +50,9 @@ files stay intact. Normal eviction still applies. Replaying a publication's
 ## Publishing
 
 Publishing uses ordinary Scout sender resolution and the process's current directory.
+Some harnesses start their MCP server outside the project. There, pass the
+project or worktree path as `currentDirectory`: relative paths resolve from it
+and it sets the caller's worktree. A remote MCP principal cannot set it.
 Session and harness context are supplied when available. Registered endpoints
 supply harness identity. A native harness session id matches the endpoint
 that observed it; only an id held by another agent's endpoint fails with HTTP

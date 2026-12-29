@@ -8,7 +8,7 @@
  */
 import type { CallToolResult } from "./host-bridge.ts";
 import { channelRead, type ChannelQuery } from "./channel-read.ts";
-import { Card, ROW_CAP, age, empty, esc, header, more, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
+import { Card, ROW_CAP, age, empty, esc, header, noRuntime, more, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
 
 type Kind = "inbox" | "channel" | "feed" | "room" | "chat";
 type Message = Record<string, unknown>;
@@ -123,7 +123,7 @@ function draw(): string {
     openAction(),
   ];
   if (failure) {
-    if (failure.down) return card.noRuntime("Messages");
+    if (failure.down) return noRuntime(card, "Messages");
     return header("Messages", channel?.query.channel) + empty("Scout could not read messages.", failure.text) + identity + card.footer(null, actions);
   }
   if (!ready) return header("Messages", null, "reading…") + skeleton(3);
@@ -138,7 +138,7 @@ function draw(): string {
 function openAction() {
   const url = card.page(openPath());
   const label = kind === "inbox" ? "Open inbox" : kind === "feed" ? "Open activity" : "Open conversation";
-  return card.linkable(url) ? { id: "open", label, primary: true, run: () => card.open(url) } : null;
+  return card.linkable(url) ? { id: "open", label, run: () => card.open(url) } : null;
 }
 
 card.start({ result: hydrate });

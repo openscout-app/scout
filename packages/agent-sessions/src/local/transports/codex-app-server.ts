@@ -1468,6 +1468,7 @@ export class CodexAppServerTransport {
         this.writeLog(this.stderrLogPath, `[openscout] ${scoutMcp.unknownReason}\n`);
       }
       setPhase("spawn");
+      this.writeLog(this.stderrLogPath, `[openscout] launching Codex app-server with ${JSON.stringify(codexExecutable)}\n`);
       connection = spawnCodexAppServerStdioConnection({
         executable: codexExecutable,
         args: [
@@ -2472,12 +2473,12 @@ export class CodexAppServerClient {
     }
     // Retire idle tokens handed out before parking: a revive must re-observe.
     this.liveRevision++;
-    const minutes = Math.round(idleParkMs / 60_000);
+    const idleSeconds = Math.ceil(idleParkMs / 1_000);
     void this.enqueue(async () => {
       // Serialized behind any send that arrived meanwhile; that send wins.
       if (this.queuedOperations > 1 || !this.isIdleIgnoringQueue()) return;
       await this.transport.park(
-        `OpenScout parked the app-server after ${minutes} idle minute${minutes === 1 ? "" : "s"}; the next message resumes thread ${this.threadId}`,
+        `OpenScout parked the app-server after ${idleSeconds} idle second${idleSeconds === 1 ? "" : "s"}; the next message resumes thread ${this.threadId}`,
       );
     }).catch(() => undefined);
   }

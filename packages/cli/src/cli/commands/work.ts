@@ -1,7 +1,8 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { formatWorkUsage } from "../../lib/work-usage.ts";
 import { readRunContract } from "../run-contract.ts";
-import { requireRunContracts, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
+import { requireRunContracts, requireWatchSetups, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
+import { formatWatch, watchRequestFromFlags, type WatchFlags } from "../../lib/watch-flags.ts";
 import { workEvidence, formatWorkEvidence } from "./work-evidence.ts";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -81,6 +82,10 @@ export const WORK_COMMAND_HELP = [
   "  --rep <route>                   Representative route for --mode sweep",
   "  --pages <r1,r2,...>             Comma-separated routes for --mode sweep",
   "  --lifecycle <id>                Lifecycle preset id (e.g. design-sweep)",
+  "  --watch <setup>                 Attach a watcher from crew.json (`watcher` is built in); it stops with the work",
+  "  --watch-every <dur>             How often it looks, e.g. 30m, 1h, 1d",
+  "  --watch-anchor <ref>            File, Studio or https ref to compare against (repeatable)",
+  "  --watch-path <path>             Look only when something under this path lands (repeatable)",
   "  --request-id <id>               Idempotency key for safe retries",
   "  --dry-run                       Resolve workers and preview plan without dispatching",
   "  --json                          Output structured JSON",
@@ -92,6 +97,7 @@ export const WORK_COMMAND_HELP = [
   "  scout work --swarm --mode bakeoff --workers codex,claude --synthesize opus \"Implement fast LRU cache\"",
   "  scout work --swarm --mode pool --workers codex --items a.ts,b.ts,c.ts --concurrency 2 \"Add unit tests\"",
   "  scout work --swarm --mode sweep --rep /home --pages /home,/work \"Tighten card spacing\"",
+  "  scout work --swarm --watch watcher --watch-every 1h --watch-anchor STORY.md --dry-run --json \"Ship the new inbox\"",
   "  scout work --spec ./plan.json --dry-run --json",
   "  scout work list --swarm",
   "  scout work wait work-run-1234abcd --timeout 300",
@@ -176,6 +182,7 @@ export interface ParsedWorkStartCommand {
   lead?: string;
   runId?: string;
   runContract?: string;
+  watch?: WatchFlags;
   requestId?: string;
   dryRun: boolean;
 }
@@ -514,6 +521,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
   let lead: string | undefined;
   let runId: string | undefined;
   let runContract: string | undefined;
+  const watch: WatchFlags = { anchors: [], paths: [] };
   let requestId: string | undefined;
   let dryRun = false;
   const positional: string[] = [];
@@ -660,6 +668,14 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
       const read = readFlagValue(args, i, "--request-id");
       requestId = read.value.trim();
       i = read.nextIndex;
+    } else if (/^--watch(-every|-anchor|-path)?(=|$)/.test(arg)) {
+      const flag = arg.split("=", 1)[0]!;
+      const read = readFlagValue(args, i, flag);
+      const value = read.value.trim();
+      if (flag === "--watch") watch.setup = value;
+      else if (flag === "--watch-every") watch.every = value;
+      else (flag === "--watch-anchor" ? watch.anchors : watch.paths).push(value);
+      i = read.nextIndex;
     } else if (arg.startsWith("-")) {
       throw new ScoutCliError(`Unknown flag for scout work start: ${arg}\n\n${WORK_COMMAND_HELP}`);
     } else {
@@ -705,6 +721,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     runId,
     requestId,
     runContract,
+    ...(watch.setup || watch.every || watch.anchors.length || watch.paths.length ? { watch } : {}),
     dryRun,
   };
 }
@@ -1022,6 +1039,7 @@ function formatWorkStartReceipt(result: WorkStartResponse): string {
     `follow    ${result.followUrl}`,
     `project   ${result.projectPath}`,
     ...(result.coverage ? [formatWorkCoverage(result)] : []),
+    ...(result.watch ? [formatWatch(result.watch)] : []),
   ];
   if (result.workers.length > 0) {
     lines.push("", unit);
@@ -1066,6 +1084,7 @@ function formatWorkRunDetail(run: WorkRunSummary): string {
     `project   ${run.projectPath}`,
     `title     ${run.title}`,
     ...(run.coverage ? [formatWorkCoverage(run)] : []),
+    ...(run.watch ? [formatWatch(run.watch)] : []),
     ...(run.pausedReason ? [`held      ${run.pausedReason}`] : []),
   ];
   if (run.workers.length > 0) {
@@ -1235,6 +1254,11 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
     if (spec.minCompleted !== undefined || spec.optionalIndices !== undefined) {
       await requireWorkCoverage(brokerUrl, socketPath);
     }
+    if (parsed.watch) {
+      const planned = typeof baseSpec.watch === "string" ? { setup: baseSpec.watch } : baseSpec.watch;
+      spec.watch = { ...planned, ...watchRequestFromFlags(parsed.watch, spec.projectPath) };
+    }
+    if (spec.watch !== undefined) await requireWatchSetups(brokerUrl, socketPath);
     const result = await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
       method: "POST",
       body: spec,

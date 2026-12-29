@@ -15,10 +15,14 @@ export function resolveSessionDeliveryLadder(
 }
 
 export function inPlaceReceipt(place: { via: InPlaceVia; location: string }) {
-  const surface: SessionSurfaceKind = place.via === "t3" || place.via === "claude-channel" || place.via === "codex-daemon"
-    ? "protocol"
-    : place.via === "scout-app" || (place.via === "scout-computer" && !place.location.startsWith("terminal "))
-      ? "gui" : "terminal";
+  const surface: SessionSurfaceKind =
+    place.via === "t3"
+    || place.via === "claude-channel"
+    || place.via === "codex-daemon"
+    || place.via === "antigravity-app"
+      ? "protocol"
+      : place.via === "scout-app" || (place.via === "scout-computer" && !place.location.startsWith("terminal "))
+        ? "gui" : "terminal";
   return { ...surfaceReceipt(surface), method: place.via };
 }
 

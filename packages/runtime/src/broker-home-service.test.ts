@@ -12,7 +12,8 @@ import {
 import { BrokerHomeService } from "./broker-home-service.js";
 import { brokerActorDisplayName } from "./broker-conversation-helpers.js";
 import { homeEndpointForAgent } from "./broker-endpoint-selection.js";
-import { createRuntimeRegistrySnapshot, type RuntimeRegistrySnapshot } from "./registry.js";
+import { ColdRegistry, agentDirectory, endpointDirectory, createRuntimeRegistrySnapshot, type RuntimeRegistrySnapshot } from "./registry.js";
+import { repoWatchHintsFromBrokerSnapshot } from "./repo-watch/index.js";
 import type { ActivityItem } from "./sqlite-store.js";
 
 function actor(input: Partial<ActorIdentity> = {}): ActorIdentity {
@@ -211,6 +212,46 @@ describe("broker home service", () => {
       reachable: false,
       statusLabel: "Offline",
     }));
+  });
+
+  test("Home batches cold cards and Repo Watch needs only the resident paths", async () => {
+    const snapshot = createRuntimeRegistrySnapshot();
+    const cold = createRuntimeRegistrySnapshot();
+    const batches: string[][] = [];
+    function load<T>(rows: Record<string, T>, ids: string[]) {
+      batches.push(ids);
+      return new Map(ids.map(id => [id, rows[id]!]));
+    }
+    const registry = new ColdRegistry({
+      agents: ids => load(snapshot.agents, ids),
+      endpoints: ids => load(snapshot.endpoints, ids),
+      actors: ids => load(snapshot.actors, ids),
+      conversations: () => new Map(),
+    });
+    registry.attach(cold);
+    for (let i = 0; i < 400; i++) {
+      const id = "card" + i;
+      const card = agent({ id, displayName: i ? id : "", metadata: {
+        staleLocalRegistration: i >= 40, role: "reviewer", summary: id,
+        workspaceRoot: "/repos/workspace" + i, cwd: i === 2 ? "/repos/cwd" : undefined,
+      } });
+      snapshot.agents[id] = card;
+      registry.agents.add(card, false);
+      if (i === 1 || i === 2) continue;
+      const ep = endpoint({ id, agentId: id, state: "idle", projectRoot: undefined, cwd: undefined,
+        metadata: { lastStartedAt: 42, projectRoot: "/repos/endpoint" + i } });
+      snapshot.endpoints[id] = ep;
+      registry.endpoints.add(ep, false);
+    }
+    snapshot.actors.card0 = actor({ id: "card0", displayName: "Actor fallback" });
+    registry.actors.add(snapshot.actors.card0, false);
+    const expected = await createService({ snapshot }).service.read();
+    expect(await createService({ snapshot: cold }).service.read()).toEqual(expected);
+    expect(batches.map(batch => batch.length)).toEqual([38, 40]);
+    expect(repoWatchHintsFromBrokerSnapshot({
+      agents: agentDirectory(cold.agents), endpoints: endpointDirectory(cold.endpoints),
+    })).toEqual(repoWatchHintsFromBrokerSnapshot(snapshot));
+    expect(batches).toHaveLength(2);
   });
 
   test("does not keep an attached agent working after its flight completes", async () => {

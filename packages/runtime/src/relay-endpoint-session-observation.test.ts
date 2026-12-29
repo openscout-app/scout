@@ -5,12 +5,14 @@ import { join } from "node:path";
 
 import type { AgentEndpoint } from "@openscout/protocol";
 
+import { ColdRegistry } from "./registry.js";
 import { buildCardlessSessionEndpoint } from "./broker-cardless-session.js";
 import { flatDispatchSessionId } from "./broker-session-wake.js";
 import { loadRegisteredLocalAgentBindings, type LocalAgentBinding } from "./local-agents.js";
 import {
   latestTmuxSessionObservations,
   relayEndpointsTakingObservation,
+  relayObservationCandidates,
   verifiedTmuxSessionObservation,
   withObservedTmuxSession,
 } from "./relay-endpoint-session-observation.js";
@@ -143,7 +145,19 @@ describe("Scout session card relay copy", () => {
       tmuxObservation(CARD_ID, CLAUDE_SESSION_ID, 2_000),
     );
 
-    const [updated, ...rest] = relayEndpointsTakingObservation(card, [card, relay.endpoint]);
+    const reads: string[][] = [];
+    const cold = new ColdRegistry({
+      agents: () => new Map(), actors: () => new Map(), conversations: () => new Map(),
+      endpoints: ids => { reads.push(ids); return new Map([[relay.endpoint.id, relay.endpoint]]); },
+    });
+    cold.endpoints.add(card, false);
+    cold.endpoints.add(relay.endpoint, false);
+    cold.endpoints.add({ ...relay.endpoint, id: "remote", nodeId: "other-node" }, false);
+    const candidates = () => relayObservationCandidates(cold.endpoints.view, card);
+    expect(relayEndpointsTakingObservation({ ...card, metadata: {} }, candidates())).toEqual([]);
+    expect(reads).toEqual([]);
+    const [updated, ...rest] = relayEndpointsTakingObservation(card, candidates());
+    expect(reads).toEqual([[relay.endpoint.id]]);
 
     expect(rest).toHaveLength(0);
     expect(updated?.id).toBe(relay.endpoint.id);

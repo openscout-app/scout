@@ -1,5 +1,5 @@
 import { snapshotQuery, workQuery, workResult } from "./work-read.ts";
-import type { CoordinationWorkPage, WorkQuery } from "@openscout/protocol";
+import type { CoordinationWorkPage, WorkQuery, WorkSwarmStatusResponse } from "@openscout/protocol";
 import { createHash } from "node:crypto";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
@@ -21,7 +21,8 @@ import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
 import type { LedgerRequest } from "./apps/ledger-read.ts";
 import type { WorkLedger } from "./apps/ledger-row.ts";
 import { compactTarget, isUsageEvent, ledgerTitle, toLedgerRow } from "./apps/ledger.ts";
-import { downscaleImageToJpeg, type DownscaledImage } from "./image-downscale.ts";
+import { lazyCall } from "./lazy.ts";
+import type { DownscaledImage } from "./image-downscale.ts";
 import {
   checkpointReviewToolResult,
   checkpointReviewUnavailableToolResult,
@@ -34,6 +35,8 @@ export type ScoutMcpAppHtmlFile = keyof typeof SCOUT_MCP_APP_HTML_SHA256;
 export const SCOUT_MCP_APP_HTML_FILES = Object.keys(
   SCOUT_MCP_APP_HTML_SHA256,
 ) as readonly ScoutMcpAppHtmlFile[];
+
+const downscaleImageToJpeg = lazyCall(() => import("./image-downscale.ts"), "downscaleImageToJpeg");
 
 const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
 const SCOUT_MCP_APP_HTML_CACHE = new Map<string, Promise<string>>();
@@ -407,6 +410,8 @@ export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
   /** The Work card's rows: this chat's active and recent tasks. Null falls back to the one flight. */
   readLedger?: (request: LedgerRequest) => Promise<WorkLedger | null>;
+  /** Where each task of one `board_plan` stands. Absent for a guest, whose card keeps what the result said. */
+  readPlan?: (rootWorkId: string) => Promise<WorkSwarmStatusResponse>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
   openWork?: (workId: string, origin: string) => Promise<boolean>;
   readCoordinationWork?: (input: WorkQuery) => Promise<CoordinationWorkPage>;
@@ -1107,6 +1112,9 @@ export function registerScoutMcpApps(
       prefersBorder: false,
       csp: { frameDomains },
     },
+    "com.google.antigravity/ui": {
+      scrollable: false,
+    },
   };
 
   // 1. Register ui:// resources (SEP-1865 MCP Apps)
@@ -1292,13 +1300,16 @@ export function registerScoutMcpApps(
       title: "Scout Flight Tail Snapshot",
       description: "App-only live flight progress, task lifecycle, and harness tail snapshot for Scout MCP Apps.",
       inputSchema: z.object({
-        flightId: z.string().min(1),
+        flightId: z.string().min(1).optional(),
+        // The root of a `board_plan`. The result carries `plan` instead of a flight.
+        workId: z.string().min(1).optional(),
         limit: z.number().int().min(1).max(60).optional(),
         // Which card asks. With it, the result carries `ledger`: the chat's tasks, or that a newer card has them.
         card: z.object({
           at: z.number().positive().optional(),
           idle: z.boolean().optional(),
           pinned: z.boolean().optional(),
+          expanded: z.boolean().optional(),
         }).optional(),
       }),
       annotations: {
@@ -1309,8 +1320,15 @@ export function registerScoutMcpApps(
       },
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
-    async ({ flightId, limit, card }) => {
-      const trimmed = flightId.trim();
+    async ({ flightId, workId, limit, card }) => {
+      if (workId) {
+        if (!deps.readPlan) throw new Error("Following a plan is available on the local Scout runtime only.");
+        const plan = await deps.readPlan(workId.trim());
+        const done = plan.tasks.filter((task) => task.readiness === "completed").length;
+        return { content: [{ type: "text" as const, text: `${done} of ${plan.tasks.length} tasks done` }], structuredContent: { plan } };
+      }
+      const trimmed = flightId?.trim();
+      if (!trimmed) throw new Error("Pass a flightId or a plan's workId.");
       const ledger = card ? await deps.readLedger?.({ flightId: trimmed, card }) : null;
       if (ledger) {
         const text = ledger.superseded ? "A newer Work card lists this task." : `${ledger.rows?.length ?? 0} tasks`;
@@ -1813,9 +1831,10 @@ export function registerScoutMcpApps(
     {
       title: "Scout",
       description:
-        "Show a Scout overview: sessions that need the operator, sessions working, open decisions, recent previews and recent asks, with links into Scout.",
+        "Open the Scout Control Plane: live overview, Scout Board, Radar & session peek, operator decisions, and rooms/inbox, with zero-token in-panel switching.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(50).optional(),
+        tab: z.enum(["overview", "board", "radar", "decisions", "rooms"]).optional(),
       }),
       annotations: {
         readOnlyHint: true,
@@ -1825,13 +1844,16 @@ export function registerScoutMcpApps(
       },
       _meta: SCOUT_ARTIFACTS_TOOL_META,
     },
-    async ({ limit }) => {
+    async ({ limit, tab }) => {
       const capped = limit ?? 25;
-      const [shows, rawFlights, attention] = await Promise.all([
+      const [shows, rawFlights, attention, boardPreview] = await Promise.all([
         deps.listShows(capped).catch(() => [] as ScoutMcpAppShowSummary[]),
         deps.listRecentFlights(capped).catch(() => [] as ScoutMcpAppFlightSummary[]),
         deps.readAttention
           ? deps.readAttention().catch((): ScoutMcpAppAttention => ({ needsYou: null, working: null, decisions: null }))
+          : Promise.resolve(null),
+        deps.readBoard
+          ? deps.readBoard({ perColumn: 1 }).catch(() => null)
           : Promise.resolve(null),
       ]);
       const flights = rawFlights.map((f) => {
@@ -1868,10 +1890,23 @@ export function registerScoutMcpApps(
         };
       });
       const activeCount = flights.filter((f) => !f.terminal).length;
+      const rawBoardCounts = (boardPreview as { filterCounts?: { ready?: number; blocked?: number; claimed?: number }; board?: { id?: string; name?: string }; boards?: unknown[] } | null);
+      const boardSummary = rawBoardCounts?.filterCounts
+        ? {
+          boardId: rawBoardCounts.board?.id ?? null,
+          boardName: rawBoardCounts.board?.name ?? null,
+          boardCount: Array.isArray(rawBoardCounts.boards) ? rawBoardCounts.boards.length : 1,
+          ready: Number(rawBoardCounts.filterCounts.ready) || 0,
+          blocked: Number(rawBoardCounts.filterCounts.blocked) || 0,
+          claimed: Number(rawBoardCounts.filterCounts.claimed) || 0,
+        }
+        : null;
       const structuredContent = {
         generatedAt: Date.now(),
+        initialTab: tab ?? "overview",
         counts: { shows: shows.length, flights: flights.length, activeFlights: activeCount },
         attention,
+        boardSummary,
         shows,
         flights,
       };

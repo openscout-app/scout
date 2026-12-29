@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
+import { existingCodexNativeSession, ownsCodexThreadProcess } from "@openscout/agent-sessions/local";
 import type { ActorIdentity, AgentEndpoint, InvocationExecutionPreference, NodeDefinition } from "@openscout/protocol";
 import { scoutNodeMatchesSessionHost, scoutSessionHostForNode } from "@openscout/protocol";
 
@@ -15,8 +16,13 @@ import {
   type CardlessSessionRegistry,
 } from "./broker-cardless-session.js";
 import { compareLocalEndpointPreference, endpointCandidateState } from "./broker-endpoint-selection.js";
-import { isCardlessSessionSpawnTransport } from "./harness-adapter/runtime-descriptors.js";
+import {
+  ANTIGRAVITY_HARNESS,
+  isAntigravityHarness,
+  isCardlessSessionSpawnTransport,
+} from "./harness-adapter/runtime-descriptors.js";
 import { findLiveClaudeSession } from "./claude-session-records.js";
+import type { antigravitySessionLockOwner } from "./harness-adapter/antigravity-app-socket.js";
 import { sessionObservationMetadata, type LocalEndpointSessionObservation } from "./session-observation.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 import { locateHarnessSession } from "./session-locator.js";
@@ -62,13 +68,17 @@ export type LocalSessionWakeDeps = {
    * live Claude session there gets an endpoint and the ask is delivered in
    * place; without it, every live Claude session is refused as before.
    */
-  probeInPlace?: (input: { sessionId: string; harness: string; requireExactHarness: true }) => Promise<{ live: boolean; claudeDesktop?: true; code?: string }>;
+  probeInPlace?: (input: { sessionId: string; harness: string; requireExactHarness: true }) => Promise<{ live: boolean; claudeDesktop?: true; antigravityDesktop?: true; code?: string }>;
+  /** Lock ownership check for Antigravity conversations (`presence/<id>.lock` via `lsof`). */
+  antigravityLockOwner?: typeof antigravitySessionLockOwner;
   /**
    * Whether a Codex thread is held open by another writer (its CLI, desktop
    * app, or another app-server). Only consulted when the caller opts into
    * `forkIfLive`; plain exact-session wakes keep the park-until-released path.
    */
   isCodexThreadLive?: (threadId: string, options?: { codexHome?: string }) => Promise<boolean>;
+  /** Live thread id currently owned in memory by a local Codex app-server endpoint. */
+  observeCodexEndpointThreadId?: (endpoint: AgentEndpoint) => string | null;
   /** Mints the native id for a new fork. Test seam. */
   createForkSessionId?: () => string;
   log?: (message: string) => void;
@@ -77,19 +87,25 @@ export type LocalSessionWakeDeps = {
 /**
  * Codex enforces one writer per thread with a lock file under
  * `$CODEX_HOME/thread-writer-locks/<thread>.lock`, removed on release. The lock
- * file is live evidence only while a process holds it open; a leftover file
- * with no holder (crash) is stale. Probe failures fail closed (throw).
+ * file is live evidence only while a process outside this broker holds it open;
+ * Scout's own live app-server clients belong to Scout, and a leftover file with
+ * no holder (crash) is stale. Probe failures fail closed (throw).
  */
 export async function isCodexThreadHeldByWriter(threadId: string, options: {
   codexHome?: string;
   exists?: (path: string) => boolean;
   holders?: (path: string) => Promise<string[]>;
+  ownsThreadProcess?: (threadId: string, pid: number) => boolean;
 } = {}): Promise<boolean> {
   const codexHome = options.codexHome ?? (process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"));
   const lockPath = join(codexHome, "thread-writer-locks", `${threadId}.lock`);
   if (!(options.exists ?? existsSync)(lockPath)) return false;
   const holders = await (options.holders ?? lockFileHolders)(lockPath);
-  return holders.length > 0;
+  const ownsProcess = options.ownsThreadProcess ?? ownsCodexThreadProcess;
+  return holders.some((rawPid) => {
+    const pid = Number(rawPid);
+    return !(Number.isInteger(pid) && pid > 0 && ownsProcess(threadId, pid));
+  });
 }
 
 async function lockFileHolders(path: string): Promise<string[]> {
@@ -185,7 +201,11 @@ export async function wakeLocalHarnessSession(
     };
   }
 
-  const cwd = session.cwd || input.projectPath?.trim() || input.fallbackCwd?.trim();
+  const cwd =
+    session.cwd
+    || input.projectPath?.trim()
+    || input.fallbackCwd?.trim()
+    || (isAntigravityHarness(session.harness) ? homedir() : undefined);
   if (!cwd) {
     return {
       ok: false,
@@ -256,8 +276,104 @@ export async function wakeLocalHarnessSession(
       .map((value) => typeof value === "string" ? value.trim() : "");
     return aliases.includes(session.nativeSessionId) || endpoint.agentId === scoutSessionId;
   });
+  // Single-writer guard for Antigravity: `language_server` (Antigravity App) and
+  // `agy acp` cannot both open `conversations/<id>.db` for writes. Check
+  // `presence/<id>.lock` BEFORE reusing any existing `antigravity_acp` endpoint
+  // so a conversation opened in Antigravity App either steers in place via the
+  // sidecar socket or fails closed with calm human guidance.
+  if (isAntigravityHarness(session.harness)) {
+    try {
+      const lockOwnerFn =
+        deps.antigravityLockOwner
+        ?? (await import("./harness-adapter/antigravity-app-socket.js")).antigravitySessionLockOwner;
+      const lock = await lockOwnerFn(session.nativeSessionId);
+      if (lock.held) {
+        const probe = deps.probeInPlace
+          ? await deps.probeInPlace({ sessionId: session.nativeSessionId, harness: ANTIGRAVITY_HARNESS, requireExactHarness: true })
+          : null;
+        if (probe && !probe.live && probe.code === "session_ambiguous") {
+          return {
+            ok: false,
+            reason: "session_ambiguous",
+            detail: "Multiple active owners claim this Antigravity conversation. Nothing was sent.",
+            remediation: "Check the open conversation in Antigravity App before retrying.",
+          };
+        }
+        if (!probe?.live) {
+          return {
+            ok: false,
+            reason: "session_live_unbound",
+            detail: lock.heldByDesktopApp
+              ? "This conversation is open in Antigravity App, and the Scout plugin sidecar is not reachable."
+              : "This conversation is already open in another Antigravity process.",
+            remediation: lock.heldByDesktopApp
+              ? "Enable the Scout plugin in Antigravity App to message it in place, or close the conversation there to resume headlessly."
+              : "Close the running Antigravity session before resuming it headlessly.",
+          };
+        }
+        if (existing && existing.state !== "offline" && existing.state !== "failed" && existing.state !== "stopped") {
+          const routedInPlace: AgentEndpoint = {
+            ...existing,
+            metadata: {
+              ...(existing.metadata ?? {}),
+              inPlace: true,
+              nativeSessionId: session.nativeSessionId,
+              externalSessionId: session.nativeSessionId,
+            },
+          };
+          await deps.registry.upsertEndpoint(routedInPlace);
+          return {
+            ok: true,
+            endpoint: routedInPlace,
+            ...(deps.actorFor?.(routedInPlace.agentId) ? { actor: deps.actorFor(routedInPlace.agentId) } : {}),
+          };
+        }
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        reason: "session_runtime_unobserved",
+        detail: `Could not verify lock ownership for Antigravity conversation ${session.nativeSessionId}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
   if (existing && existing.state !== "offline" && existing.state !== "failed" && existing.state !== "stopped") {
     return { ok: true, endpoint: existing, ...(deps.actorFor?.(existing.agentId) ? { actor: deps.actorFor(existing.agentId) } : {}) };
+  }
+  const observeCodexEndpoint = deps.observeCodexEndpointThreadId
+    ?? ((endpoint: AgentEndpoint) => {
+      const meta = endpoint.metadata ?? {};
+      const agentName = (typeof meta.agentName === "string" && meta.agentName.trim())
+        || (typeof meta.definitionId === "string" && meta.definitionId.trim())
+        || endpoint.agentId;
+      const runtimeId = (typeof meta.runtimeInstanceId === "string" && meta.runtimeInstanceId.trim())
+        || (typeof meta.runtimeSessionId === "string" && meta.runtimeSessionId.trim())
+        || endpoint.sessionId
+        || `relay-${agentName}`;
+      return existingCodexNativeSession(agentName, runtimeId)?.observe().sessionId ?? null;
+    });
+  const liveOwned = endpoints.find((endpoint) =>
+    endpoint.transport === spawn.transport
+    && !isTerminalEndpointState(endpoint.state)
+    && typeof endpoint.metadata?.externalSessionAdoptedAt !== "number"
+    && observeCodexEndpoint(endpoint) === session.nativeSessionId);
+  if (liveOwned) {
+    const promoted: AgentEndpoint = {
+      ...liveOwned,
+      metadata: {
+        ...(liveOwned.metadata ?? {}),
+        externalSessionId: session.nativeSessionId,
+        threadId: session.nativeSessionId,
+        pendingExternalSession: false,
+      },
+    };
+    await deps.registry.upsertEndpoint(promoted);
+    return {
+      ok: true,
+      endpoint: promoted,
+      ...(deps.actorFor?.(promoted.agentId) ? { actor: deps.actorFor(promoted.agentId) } : {}),
+    };
   }
 
   if (session.harness === "claude") {

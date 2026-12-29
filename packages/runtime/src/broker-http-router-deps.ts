@@ -1,4 +1,5 @@
 /** What the broker daemon injects into the HTTP router and its route modules. */
+import type { WatchService } from "./watch-service.js";
 import type {
   ActorIdentity,
   AgentEndpoint,
@@ -236,6 +237,8 @@ export type BrokerHttpRouterDeps = {
   telemetry?: TelemetryHttpDeps;
   readObservedSessionCache?: ObservedSessionReadDeps["readCache"];
   readObservedSessionWorkspaceFootprint?: SessionBriefReadDeps["readWorkspaceFootprint"];
+  /** Default active roll-call window for observed-session radar (in seconds). */
+  defaultRadarMaxAgeSeconds?: () => number;
   /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
   searchSessionKnowledge?: (input: SessionKnowledgeSearchInput) => SessionKnowledgeSearchResult;
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
@@ -253,6 +256,7 @@ export type BrokerHttpRouterDeps = {
   meshId: string;
   operatorActorId: string;
   operatorHub?: OperatorHubStore;
+  sessionShares?: import("./session-hub/session-shares.js").SessionShares;
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
@@ -601,8 +605,13 @@ export type BrokerHttpRouterDeps = {
   terminalSessions?: () => TerminalSessionRegistryStore | null;
   /** The unended flight holding a role pass lock, for the slot read. */
   runningRolePass?: (assignmentId: string) => { flightId: string } | null;
-  /** Page open: return the running pass, or start one when the slot is behind. */
-  ensureRolePass?: (assignmentId: string) => Promise<{ flightId: string | null; started: boolean; behind: boolean }>;
+  /** Attaches watchers and reports what each last did. When absent, assigning one returns 503. */
+  watchers?: Pick<WatchService, "attach" | "statuses">;
+  /**
+   * Page open: return the running pass, or start one when the slot is behind.
+   * A watcher starts only with `run`: always, or only when something changed.
+   */
+  ensureRolePass?: (assignmentId: string, run?: "always" | "if_changed") => Promise<{ flightId: string | null; started: boolean; behind: boolean }>;
   /**
    * Mesh trust cone (docs/proposals/mesh-trust-cone.md): enrollment handshake
    * endpoints and the signed node card. When absent, the trust routes 404 and

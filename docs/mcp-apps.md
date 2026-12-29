@@ -2,11 +2,12 @@
 
 `scout mcp` ships eight interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `session_radar`, `message_inbox`, `scua_screenshot`, `decision_read`, `board_read`, `show`, `artifact_view`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
 
-The Antigravity plugin adds lifecycle hooks, the Scout Events sidecar and
-the `scout-listener` subagent. Its [MCP config](../plugins/antigravity/mcp_config.json)
-declares only `scout-chat-hosted` (`https://chat.openscout.app/mcp`). The
-universal core `scout mcp` server provides local tools separately.
-Deploy it with `bun run deploy:plugins --host antigravity`.
+The canonical Antigravity plugin (`plugins/antigravity`, deployed to
+`~/.gemini/config/plugins/scout`) bundles the `scout` MCP server with the full
+UI profile (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps,tasks`),
+optional Hosted Chat (`scout-chat-hosted`), lifecycle hooks, the Scout Events
+sidecar, `scout-liaison` + `scout-listener` agents, and the shared Scout skills.
+Deploy it with `bun run deploy:plugins --host antigravity` or `scout setup antigravity --plugin`.
 
 ## Available MCP Apps
 
@@ -14,16 +15,30 @@ All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/a
 
 | Resource URI | Attached tools | What the card shows |
 | --- | --- | --- |
-| `ui://scout/flight-tail.html` | `ask`, `work_start`, `flight_get`, `wait` | The Work card: one line per task with its title, how it stands and for how long. The newest card of a chat lists the chat's active and recent tasks. See [The Work card](#the-work-card). |
+| `ui://scout/flight-tail.html` | `ask`, `work_start`, `board_plan`, `flight_get`, `wait` | The Work card: one line per task with its title, how it stands and for how long. The newest card of a chat lists the chat's active and recent tasks. See [The Work card](#the-work-card). For `board_plan` and a `work_start` dry run it draws the plan instead. See [The plan card](#the-plan-card). |
 | `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` | Sessions that need the operator, then sessions working, at most five rows. Pick a row and Peek for a short brief (goal, blockers, last steps). Refresh rereads that session, including on a remote host. For `host_list`, which machines answer. |
 | `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` | The five latest messages, or the rooms an agent listens to with unread counts. Channel reads show the resolved name and conversation ID. Refresh repeats the requested channel read; failures are distinct from empty history. Replies go through the chat. |
 | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | One capture with its caption, one status line, the drive leases, or the windows. No actions. |
 | `ui://scout/decision.html` | `decision_read` | The first open operator decision: the question, why it is asked, and each option with what it does. A settled decision shows its answer. Discuss takes it to the chat; Open inbox goes to where Scout records the answer. |
 | `ui://scout/board.html` | `board_read` | Scout's own board filtered to Ready, Blocked or Claimed, with counts and five cards. Pick a ready card and Claim asks Claude to claim it for 15 minutes. `board_read` is in the `tasks` tool group, which every generated plugin loads. |
 | `ui://scout/show-preview.html` | `show` | Publications show the title, Show ID, first block and one question. Looks good replies in chat; Open page appears when there’s a URL. In Codex Canvas, only Send to chat sends feedback. Remove and restore show the ID, item count and outcome (dry run, applied or unchanged) without review actions. |
-| `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | An overview of this machine: how many sessions need the operator, how many are working, open decisions and previews, and the three latest asks and previews. |
+| `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | The Scout Control Plane: Overview, Board, Radar, Decisions and Rooms in one panel. See [The Control Plane](#the-control-plane). |
 
 Card results carry `_meta["openscout/build"]` (`live` or `dev`, and the version), which the card shows in its footer, and, where web links are enabled, `_meta["openscout/web"]`, the web origin of the instance that answered, so links open the right Scout. When the Scout runtime does not answer, the result carries `_meta["openscout/runtime"] = "unavailable"` and the card shows how to install and start Scout instead of an error.
+
+## The Control Plane
+
+`ui://scout/artifacts.html` is a panel rather than a card. It reads Scout through app-only tools, so changing view, filter, board or mode, opening a session brief and refreshing cost no model turn. Only Claim and Discuss send a message to the chat, and they are hidden where the host has no chat. `artifact_view` takes an optional `tab` to open a view directly.
+
+- **Overview** counts what needs the operator, what is working, open decisions and ready tasks. Each count opens its view. Asks and previews link to their Scout page.
+- **Board** lists Ready, Blocked or Claimed tasks of the chosen board, with the reason a task waits or the time left on its claim.
+- **Radar** lists sessions on this machine or across the fleet, and the machines themselves. A session opens its brief in place.
+- **Decisions** shows one open question in full, the other open ones under it, and the settled ones last.
+- **Rooms** shows the inbox, recent activity, or the rooms an agent listens to with unread counts.
+
+The panel fills a side pane or a full page, where the header and footer stay and the list scrolls. From 860px wide, an open row shows its detail beside the list. In a chat it stays a card of at most five rows that grows with its content. It treats the frame as a pane when the host reports `fullscreen`, or when the frame is at least 520px tall and taller than the card.
+
+Keys: `1` to `5` change view, `r` refreshes, and `Escape` closes an open row. A view that was read already draws at once, and is read again when it is over a minute old.
 
 ## The Work card
 
@@ -47,6 +62,20 @@ The server orders cards by `_meta["openscout/card-at"]`, the time at which the t
 
 `scout_flight_tail` takes an optional `card` (`at`, `idle`, `pinned`). With it, the result carries `ledger`: the rows, or that a newer card has them. A finished or folded card sends `idle`, which reads nothing from the runtime.
 
+### The plan card
+
+A `work_start` with `dryRun: true` sends nothing, and `board_plan` creates tasks that nobody works on yet. For these results the same page draws a table of the plan: one row per stage with its target, its host and what it owns. The heading is `Preview` for a dry run and `Planned` for a plan that is saved. It never says that work was sent.
+
+- **Order.** A rail beside the rows draws the order: a line from stage to stage, a bus where one stage waits for several, and a dashed line where a stage can send work back. One rail can draw a chain, one join, or loops back to one stage. For any other plan the rows are numbered and a `Starts` column gives the order in words, such as `After 2 and 3`.
+- **Target.** The model when the plan or the runtime's catalog names one, else the launch profile, the runtime or the agent.
+- **Host.** Tasks on a board have lanes, which are free text. When every lane names a host that the runtime knows, the column is `Host`, and hosts other than this one stand out. Otherwise it is `Lane`.
+- **Details.** Select a row to see its whole scope, what it starts after, the runtime, model and host, and its work ID.
+- **Long plans.** The card lists eight stages, then "Show all N stages".
+- **Live state.** The card follows a `board_plan` in place. Each stage goes from planned to `Working`, `In review`, `Done` or `Failed`, and the rows keep their order and words. A dry run has nothing to follow.
+- **Start.** On hosts that let a card speak in the chat, Start asks the agent there to start the plan. The card itself starts nothing.
+
+The card refreshes through `scout_flight_tail` with `workId` set to the plan's `rootWorkId`. The result carries `plan`, which is the runtime's `GET /v1/work/plan?workId=<rootWorkId>`: the readiness, unmet needs and latest checkpoint summary of every task, in plan order. Guest connections cannot read it, so their card keeps what the tool result said.
+
 ## Zero-token app-only tools
 
 Interactive refresh, peek, preview, reply, and operator controls run through app-only tools (`_meta.ui.visibility = ["app"]`), listed in `SCOUT_MCP_APP_BACKING_TOOLS` (`@openscout/protocol`) and registered in the default profile. Models never see these tools in their tool list, and UI updates consume zero LLM tokens. They keep these wire names because built app bundles call them:
@@ -67,7 +96,7 @@ Configure `OPENSCOUT_MCP_PROFILE` based on whether the host renders SEP-1865 UI 
 
 | Host class | Profile | Behavior |
 | --- | --- | --- |
-| UI hosts (Claude Desktop, Claude Code, T3 Code, Cursor, Scout Desktop) | `default,chat,routing,operator,apps,tasks` | Exposes `artifact_view` side-pane entrypoints alongside inline `_meta.ui` cards, and Scout's board. |
+| UI hosts (Antigravity, Claude Desktop, Claude Code, T3 Code, Cursor, Scout Desktop) | `default,chat,routing,operator,apps,tasks` | Exposes `artifact_view` side-pane/sidebar entrypoints alongside inline `_meta.ui` cards, and Scout's board. |
 | Codex | `default,chat,routing,operator,tasks` | The CLI profile's tools. Codex renders the inline cards, including the board page. |
 | CLI and TUI hosts (OpenCode, Hermes, headless agents) | `default,chat,routing,operator,tasks` | Keeps context lean; tools still return full plain-text and `structuredContent` receipts. |
 

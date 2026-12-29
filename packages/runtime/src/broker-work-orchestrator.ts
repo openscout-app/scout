@@ -20,6 +20,7 @@ import {
   type ScoutAttribution,
   type ScoutDeliverRequest,
   type ScoutDeliverResponse,
+  type ScoutOwnedRuntimeCatalog,
   type ScoutRouteTarget,
   type WorkCancelResponse,
   type WorkCoverage,
@@ -32,6 +33,7 @@ import {
   type WorkPlanResolvedWorker,
   type WorkPlanRunState,
   type WorkPlanSpec,
+  type WorkWatchSummary,
   type WorkPlanWorkerState,
   type WorkRunSummary,
   type WorkStartResponse,
@@ -39,10 +41,12 @@ import {
   type WorkTopologyMember,
 } from "@openscout/protocol";
 
+import { resolveLaunchRuntime } from "./broker-runtime-profiles.js";
 import type { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import { PROFILE_DEFAULT_HARNESS } from "./harness-adapter/coding-agent-descriptors.js";
 import type { DesignSweepParams } from "./vercel-board/design-sweep.js";
 import type { WorkRunStore, WorkRunRecord, WorkRunState } from "./work-evidence.js";
+import type { WatchService } from "./watch-service.js";
 
 const WORK_PLAN_LIFECYCLE_PREFIX = "scout.work.";
 
@@ -53,6 +57,8 @@ type RootSettlement = "done" | "waiting" | "cancelled";
 interface PersistedWorkPlanParams extends WorkCoveragePolicy {
   coverageHeld?: boolean;
   waivers?: WorkCoverageWaiver[];
+  /** The plan's watcher, with its assignment once attached. */
+  watch?: WorkWatchSummary;
   version: 1;
   kind: "work_plan";
   mode: WorkPlanMode;
@@ -122,7 +128,11 @@ export interface BrokerWorkOrchestratorDeps {
   resolveCrewRole?: (role: string, projectPath: string) => Promise<WorkOrchestratorCrewResolution | null>;
   listConfiguredCrewRoles?: (projectPath: string) => Promise<WorkOrchestratorCrewResolution[]>;
   listReadyHarnesses?: (projectPath: string) => Promise<string[]>;
+  /** The catalog dispatch resolves model aliases with. */
+  runtimeCatalog?: () => ScoutOwnedRuntimeCatalog | undefined;
   prepareWorkerWorktree?: (input: PrepareWorkPlanWorktreeInput) => Promise<PreparedWorkPlanWorktree>;
+  /** Resolves and attaches a plan's watcher. */
+  watch?: Pick<WatchService, "bind" | "attachBound">;
   now?: () => number;
 }
 
@@ -322,6 +332,7 @@ function fingerprintSpec(
 ): string {
   return sha256Hex(JSON.stringify({
     ...(spec.runContract ? { runContract: canonicalRequest(spec.runContract) } : {}),
+    ...(spec.watch === undefined ? {} : { watch: canonicalRequest(spec.watch) }),
     brief: spec.brief.trim(),
     title: spec.title?.trim() ?? null,
     mode,
@@ -1227,6 +1238,12 @@ export class BrokerWorkOrchestrator {
     return null;
   }
 
+  /** Name what a worker runs, on a response only: a persisted model would override the profile at dispatch. */
+  private readonly withRuntime = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
+    const { harness, model } = resolveLaunchRuntime(worker, this.deps.runtimeCatalog?.());
+    return { ...worker, harness, resolvedModel: model };
+  };
+
   private toSummary(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkRunSummary {
     // Refresh live flight states from the runtime registry when available.
     const refreshWorker = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
@@ -1247,8 +1264,8 @@ export class BrokerWorkOrchestrator {
       };
     };
 
-    const workers = params.workers.map(refreshWorker);
-    const synthesizer = params.synthesizer ? refreshWorker(params.synthesizer) : null;
+    const workers = params.workers.map(refreshWorker).map(this.withRuntime);
+    const synthesizer = params.synthesizer ? this.withRuntime(refreshWorker(params.synthesizer)) : null;
     const topology = deriveRunTopology(run.rootWorkId, params.mode, workers, synthesizer);
     return {
       runId: run.id,
@@ -1266,9 +1283,36 @@ export class BrokerWorkOrchestrator {
       ...(params.mode === "pool" ? { concurrency: params.concurrency ?? null } : {}),
       ...(params.mode === "bakeoff" ? { worktrees: Boolean(params.useWorktrees) } : {}),
       ...(run.state === "paused" ? { pausedReason: params.pausedReason ?? null } : {}),
+      ...(params.watch ? { watch: params.watch } : {}),
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
     };
+  }
+
+  /** Check a plan's watcher before anything starts. */
+  private async resolveWatch(spec: WorkPlanSpec, workId: string, projectPath: string): Promise<WorkWatchSummary | undefined> {
+    if (spec.watch === undefined) return undefined;
+    if (!this.deps.watch) throw makeHttpError(503, "Watchers are unavailable on this runtime.", "watchers_unavailable");
+    try {
+      return { ...await this.deps.watch.bind({ watch: spec.watch, scope: { kind: "mission", missionId: workId }, projectRoot: projectPath }), assignmentId: null };
+    } catch (error) {
+      throw makeHttpError(400, error instanceof Error ? error.message : String(error), "invalid_watch");
+    }
+  }
+
+  /** Attach before the first worker starts, so the watcher's baseline is the code they start from. A failure never stops the plan. */
+  private attachWatch(workId: string, requesterId: string, watch: WorkWatchSummary, warnings: string[]): WorkWatchSummary {
+    const { assignmentId, ...binding } = watch;
+    try {
+      return {
+        ...binding,
+        assignmentId: assignmentId
+          ?? this.deps.watch!.attachBound({ scope: { kind: "mission", missionId: workId }, assignedById: requesterId }, binding).id,
+      };
+    } catch (error) {
+      warnings.push(`The watcher was not attached: ${error instanceof Error ? error.message : String(error)}`);
+      return watch;
+    }
   }
 
   private async upsertRootWorkItem(input: {
@@ -1483,6 +1527,11 @@ export class BrokerWorkOrchestrator {
       }
 
       const afterUpsertParams = afterUpsert.params;
+      if (afterUpsertParams.watch && !afterUpsertParams.watch.assignmentId) {
+        // Later writes start from the saved params, so the assignment is saved here.
+        afterUpsertParams.watch = this.attachWatch(workId, requesterId, afterUpsertParams.watch, warnings);
+        this.deps.runs.updateRunParams(runId, afterUpsertParams as unknown as Record<string, unknown>);
+      }
       const currentWorkers = afterUpsertParams.workers;
       const updatedWorkers = [...currentWorkers];
       const dispatchedIndices = new Set<number>();
@@ -1991,17 +2040,19 @@ export class BrokerWorkOrchestrator {
 
       const runId = spec.runId?.trim() || `run-${randomUUID().slice(0, 8)}`;
       const workId = `work-${runId}`;
+      const watch = await this.resolveWatch(spec, workId, projectPath);
 
       if (spec.dryRun) {
-        const previewWorkers = mode === "bakeoff" && useWorktrees
+        const previewWorkers = (mode === "bakeoff" && useWorktrees
           ? workers.map((w, idx) => (w.host
             ? w
             : {
               ...w,
               branchName: previewBakeoffBranchName(runId, idx, w.label),
             }))
-          : workers;
-        const topology = deriveRunTopology(workId, mode, previewWorkers, synthesizer);
+          : workers).map(this.withRuntime);
+        const previewSynthesizer = synthesizer && this.withRuntime(synthesizer);
+        const topology = deriveRunTopology(workId, mode, previewWorkers, previewSynthesizer);
         return {
           dryRun: true,
           workId,
@@ -2015,9 +2066,10 @@ export class BrokerWorkOrchestrator {
           topology,
           coverage,
           workers: previewWorkers,
-          synthesizer,
+          synthesizer: previewSynthesizer,
           ...(mode === "pool" ? { concurrency } : {}),
           ...(mode === "bakeoff" ? { worktrees: useWorktrees } : {}),
+          ...(watch ? { watch } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),
         };
       }
@@ -2039,6 +2091,7 @@ export class BrokerWorkOrchestrator {
         requestId,
         requestFingerprint: fingerprint,
         ...(runContract ? { runContract } : {}),
+        ...(watch ? { watch } : {}),
         workers,
         synthesizer,
         ...(mode === "pool" ? { concurrency } : {}),
@@ -2093,6 +2146,7 @@ export class BrokerWorkOrchestrator {
     const pageList = Array.from(new Set([rep, ...(spec.pages ?? []).map((p) => p.trim()).filter(Boolean)]));
     const runId = spec.runId?.trim() || `sweep-${randomUUID().slice(0, 8)}`;
     const workId = `work-${runId}`;
+    const watch = await this.resolveWatch(spec, workId, ctx.projectPath);
 
     if (spec.dryRun) {
       const workers: WorkPlanResolvedWorker[] = pageList.map((pageKey, index) => ({
@@ -2134,6 +2188,7 @@ export class BrokerWorkOrchestrator {
         }),
         workers,
         synthesizer: null,
+        ...(watch ? { watch } : {}),
       };
     }
 
@@ -2167,9 +2222,13 @@ export class BrokerWorkOrchestrator {
     });
 
     const summary = this.toSweepSummary(started.run, started.params);
+    const warnings: string[] = [];
+    const attached = watch && this.attachWatch(started.run.rootWorkId, ctx.requesterId, watch, warnings);
     return {
       dryRun: false,
       ...summary,
+      ...(attached ? { watch: attached } : {}),
+      ...(warnings.length ? { warnings } : {}),
       sweep: started as unknown as Record<string, unknown>,
     };
   }

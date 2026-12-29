@@ -6,6 +6,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
+import { resolveCallerSessionEnv } from "../../lib/session-env.ts";
 
 const USAGE = "Usage: scout post <text> [--file <path>] [--link <url>]... [--milestone] [--text-file <path>]";
 export const POST_HELP = `${USAGE}
@@ -34,7 +35,7 @@ export function parsePostArgs(args: string[]): { text?: string; textFile?: strin
 }
 
 export function callerHarness(env: NodeJS.ProcessEnv): string | undefined {
-  return env.CODEX_THREAD_ID ? "codex" : env.CLAUDE_CODE_SESSION_ID ? "claude" : env.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : undefined;
+  return resolveCallerSessionEnv(env).harness;
 }
 
 export async function runPostCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
@@ -42,7 +43,7 @@ export async function runPostCommand(context: ScoutCommandContext, args: string[
   const parsed = parsePostArgs(args);
   const text = parsed.text ?? await readFile(resolve(context.cwd, parsed.textFile!), "utf8");
   const agentId = await resolveScoutSenderId(null, context.cwd, context.env);
-  const sessionId = context.env.OPENSCOUT_SESSION_ID || context.env.CODEX_THREAD_ID || context.env.CLAUDE_CODE_SESSION_ID || context.env.ANTIGRAVITY_CONVERSATION_ID;
+  const { sessionId, harness } = resolveCallerSessionEnv(context.env);
   const baseUrl = resolveScoutBrokerUrl();
   let result: { error?: string; detail?: string; post?: { id: string } };
   try {
@@ -53,7 +54,7 @@ export async function runPostCommand(context: ScoutCommandContext, args: string[
         ...(parsed.file ? { file: resolve(context.cwd, parsed.file) } : {}),
         ...(parsed.links.length ? { links: parsed.links.map(url => ({ url })) } : {}),
         ...(parsed.milestone ? { milestone: true } : {}),
-        caller: { actorId: agentId, currentDirectory: context.cwd, metadata: { sessionId, harness: callerHarness(context.env) } },
+        caller: { actorId: agentId, currentDirectory: context.cwd, metadata: { sessionId, harness } },
       },
       socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined,
     });

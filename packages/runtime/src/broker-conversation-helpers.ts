@@ -1,4 +1,4 @@
-import { matchingConversations } from "./registry.js";
+import { actorDirectory, agentDirectory, matchingConversations } from "./registry.js";
 import { completionReply, hasExplicitCompletion } from "@openscout/protocol";
 import { iterateMessageRecords, iterateMessageRecordsAsync, readMessageRecord } from "./broker-message-records.js";
 import {
@@ -36,12 +36,12 @@ export function brokerActorDisplayName(
     return options.operatorDisplayName?.().trim() || actorId;
   }
 
-  const agent = snapshot.agents[actorId];
+  const agent = agentDirectory(snapshot.agents)[actorId];
   if (typeof agent?.displayName === "string" && agent.displayName.trim().length > 0) {
     return agent.displayName;
   }
 
-  const actor = snapshot.actors[actorId];
+  const actor = actorDirectory(snapshot.actors)[actorId];
   if (typeof actor?.displayName === "string" && actor.displayName.trim().length > 0) {
     return actor.displayName;
   }
@@ -364,6 +364,10 @@ export function completedFlightFromBrokerReply(
 ): FlightRecord {
   const replySource = metadataStringValue(reply.metadata, "source");
   const { waitingOn: _waitingOn, ...metadata } = flight.metadata ?? {};
+  const outcome = metadata.dispatchOutcome as { status?: string; reason?: string } | undefined;
+  if (outcome?.status === "submission_unknown" && outcome.reason === "dispatch_stalled") {
+    metadata.dispatchOutcome = { ...outcome, status: "submitted", reason: "broker_reply", checkedAt: reply.createdAt };
+  }
   const { waitingOn: _projected, ...record } = flight;
   return {
     ...record,

@@ -1,5 +1,5 @@
 import { flightCompletion, isCollaborationTerminalState, type CollaborationRecord, type InvocationRequest } from "@openscout/protocol";
-import { agentDirectory, endpointDirectory, conversationDirectory, indexedCollection, type RuntimeRegistrySnapshot } from "./registry.js";
+import { agentDirectory, endpointDirectory, conversationDirectory, indexedCollection, isAgentOnActiveField, isCollaborationDormant, isEndpointOnActiveField, type RuntimeRegistrySnapshot } from "./registry.js";
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
 
 function workParticipants(r: CollaborationRecord) {
@@ -40,7 +40,7 @@ export function pinRegistry(snapshot: RuntimeRegistrySnapshot, active: Iterable<
     if (inv.conversationId) chats.add(inv.conversationId);
   }
   for (const r of Object.values(snapshot.collaborationRecords)) {
-    if (isCollaborationTerminalState(r)) continue;
+    if (isCollaborationTerminalState(r) || isCollaborationDormant(r)) continue;
     if (r.conversationId) chats.add(r.conversationId);
     for (const id of workParticipants(r)) if (id) ids.add(id);
   }
@@ -55,7 +55,7 @@ export function pinRegistry(snapshot: RuntimeRegistrySnapshot, active: Iterable<
   conversations.pin(chats);
   const agents = agentDirectory(snapshot.agents);
   for (const a of Object.values(agents)) {
-    if (a.metadata?.staleLocalRegistration || a.metadata?.retiredFromFleet) continue;
+    if (!isAgentOnActiveField(a)) continue;
     const source = a.metadata?.source;
     if (a.metadata?.managedByScout === true || !source || source === "relay-agent-registry" || source === "scout-managed") {
       ids.add(a.id);
@@ -65,10 +65,11 @@ export function pinRegistry(snapshot: RuntimeRegistrySnapshot, active: Iterable<
   const endpoints = Object.values(endpointDirectory(snapshot.endpoints));
   const pinnedEndpoints = new Set<string>();
   for (const e of endpoints) {
+    if (!isEndpointOnActiveField(e)) continue;
     if (e.metadata?.managedByScout === true || !["offline", "stopped", "failed", "superseded", "unreachable"].includes(e.state)) ids.add(e.agentId);
   }
   for (const e of endpoints) {
-    if (ids.has(e.agentId)) pinnedEndpoints.add(e.id);
+    if (isEndpointOnActiveField(e) && ids.has(e.agentId)) pinnedEndpoints.add(e.id);
   }
   for (const id of ids) if (agents[id]?.ownerId) ids.add(agents[id]!.ownerId!);
   for (const [view, keep] of [[snapshot.actors, ids], [snapshot.agents, ids], [snapshot.endpoints, pinnedEndpoints]] as const) {

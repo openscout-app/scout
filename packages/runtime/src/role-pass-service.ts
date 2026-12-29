@@ -8,14 +8,15 @@ import type {
   ScoutRoleAssignment,
   ScoutRoleSlot,
 } from "@openscout/protocol";
-import { SCOUT_ROLE_CATALOG, roleSlotBehind, rolePassAssignmentId } from "@openscout/protocol";
+import { SCOUT_ROLE_CATALOG, SCOUT_WATCHER_ROLE_ID, roleSlotBehind, rolePassAssignmentId } from "@openscout/protocol";
 
-import { listRoleAssignments } from "./assigned-roles-store.js";
+import { getRoleAssignment, listRoleAssignments } from "./assigned-roles-store.js";
 import { roleSlotBoardCards, type RoleSlotBoardCard } from "./broker-roles-http.js";
 import { applyRolePassAnswer, rolePassBundleFor, rolePassDeliverRequest } from "./role-pass-runner.js";
 import { RolePassScheduler, type RolePassEnsureResult } from "./role-pass-scheduler.js";
 import { readRoleSlot } from "./role-slots-store.js";
 import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
+import { WatchService, type WatchServiceDeps } from "./watch-service.js";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
@@ -33,6 +34,8 @@ export interface RolePassServiceDeps {
   deliver(request: ScoutDeliverRequest): Promise<ScoutDeliverResponse>;
   /** Live fan-out of `role.slot.written`. */
   publish(event: ControlEvent): void;
+  /** What a watcher reads. Without it, watchers do not run. */
+  watch?: Pick<WatchServiceDeps, "operatorActorId" | "sources" | "sessions" | "missionProject" | "crew">;
   now?: () => number;
   warn?: (message: string, error?: unknown) => void;
   setTimer?: (run: () => void, ms: number) => unknown;
@@ -40,12 +43,14 @@ export interface RolePassServiceDeps {
 }
 
 /**
- * Role passes on one runtime: the scheduler, the pass lock read from flights,
- * starting a pass, and writing its answer. The runtime feeds it every control
- * event and every terminal flight.
+ * Role passes on one runtime: the pass lock read from flights, starting a
+ * pass, and writing its answer. The scheduler starts passes on work changes
+ * (the PM); the watch service starts them on an interval (watchers). The
+ * runtime feeds it every control event and every terminal flight.
  */
 export class RolePassService {
   readonly scheduler: RolePassScheduler;
+  readonly watch: WatchService | null;
   /** The latest pass invocation per assignment. Only the latest can be unended: passes never overlap. */
   private readonly latestPass = new Map<string, { invocationId: string; createdAt: number }>();
   private readonly now: () => number;
@@ -65,22 +70,64 @@ export class RolePassService {
       setTimer: deps.setTimer,
       clearTimer: deps.clearTimer,
     });
+    this.watch = deps.watch ? new WatchService({
+      ...deps.watch,
+      nodeId: deps.nodeId,
+      openDb: deps.openDb,
+      latestPass: (assignmentId) => this.latest(assignmentId),
+      deliver: async (request) => {
+        const response = await deps.deliver(request);
+        const assignmentId = rolePassAssignmentId(request.invocationMetadata);
+        if (assignmentId && response.kind === "delivery" && response.flight) {
+          this.latestPass.set(assignmentId, { invocationId: response.flight.invocationId, createdAt: this.now() });
+        }
+        return response;
+      },
+      publishWritten: (slot) => this.publishWritten(slot),
+      now: this.now,
+      warn: deps.warn,
+      setTimer: deps.setTimer ?? ((run, ms) => {
+        const handle = setTimeout(run, ms);
+        (handle as { unref?: () => void }).unref?.();
+        return handle;
+      }),
+      clearTimer: deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>)),
+    }) : null;
+  }
+
+  /** Begin interval looks. Call once the runtime's records are loaded. */
+  start(): void {
+    this.watch?.start();
   }
 
   noteEvent(event: ControlEvent): void {
     if (event.kind === "invocation.requested") this.notePassInvocation(event.payload.invocation);
     this.scheduler.noteEvent(event);
+    this.watch?.noteEvent(event);
   }
 
-  ensure(assignmentId: string): Promise<RolePassEnsureResult> {
-    return this.scheduler.ensure(assignmentId);
+  /**
+   * A page opened, or someone asked for a pass. Opening a page never starts a
+   * watcher: `run` does, always or only when something changed.
+   */
+  async ensure(assignmentId: string, run?: "always" | "if_changed"): Promise<RolePassEnsureResult> {
+    const db = this.deps.openDb();
+    if (!db || getRoleAssignment(db, assignmentId)?.roleId !== SCOUT_WATCHER_ROLE_ID) return this.scheduler.ensure(assignmentId);
+    if (!run) return { flightId: this.runningPass(assignmentId)?.flightId ?? null, started: false, behind: false };
+    if (!this.watch) throw new Error("watchers are not running");
+    return this.watch.look(assignmentId, run === "always" ? "manual" : "check");
   }
 
   runningPass(assignmentId: string): { flightId: string } | null {
-    const latest = this.latestPass.get(assignmentId);
-    if (!latest) return null;
-    const flight = this.deps.runtime.flightForInvocation(latest.invocationId);
+    const flight = this.latest(assignmentId)?.flight;
     return flight && !TERMINAL.has(flight.state) ? { flightId: flight.id } : null;
+  }
+
+  private latest(assignmentId: string): { invocation: InvocationRequest; flight: FlightRecord } | null {
+    const invocationId = this.latestPass.get(assignmentId)?.invocationId;
+    const invocation = invocationId ? this.deps.runtime.invocation(invocationId) : undefined;
+    const flight = invocationId ? this.deps.runtime.flightForInvocation(invocationId) : undefined;
+    return invocation && flight ? { invocation, flight } : null;
   }
 
   /**
@@ -88,6 +135,9 @@ export class RolePassService {
    * answer to the slot and announce the new version.
    */
   applyTerminalFlight(db: ControlPlaneSqliteDatabase, flight: FlightRecord, invocation: InvocationRequest | undefined): string | null {
+    const assignmentId = rolePassAssignmentId(invocation?.metadata);
+    const watched = assignmentId && invocation ? this.watch?.applyTerminalFlight(db, assignmentId, flight, invocation) : null;
+    if (watched) return watched;
     const result = applyRolePassAnswer(db, { flight, invocation, now: this.now() });
     if (result.kind === "not_a_pass") return null;
     if (result.kind === "skipped") return `role pass ${flight.id} left the slot alone: ${result.reason}`;
@@ -107,6 +157,7 @@ export class RolePassService {
 
   stop(): void {
     this.scheduler.stop();
+    this.watch?.stop();
   }
 
   private notePassInvocation(invocation: InvocationRequest): void {
@@ -121,8 +172,8 @@ export class RolePassService {
     const db = this.deps.openDb();
     if (!db) return [];
     // Per role, so many assignments of other roles never crowd out a pass role.
-    return SCOUT_ROLE_CATALOG.flatMap((role) => role.pass
-      ? listRoleAssignments(db, { roleId: role.id, activeOnly: true }).map((assignment) => ({ assignment, policy: role.pass! }))
+    return SCOUT_ROLE_CATALOG.flatMap(({ id, pass }) => pass && pass.trigger !== "cadence"
+      ? listRoleAssignments(db, { roleId: id, activeOnly: true }).map((assignment) => ({ assignment, policy: pass }))
       : []);
   }
 

@@ -4,6 +4,7 @@
  *   identity.json  this runtime's X25519 key pair (0600)
  *   claude/projects/<label>/…  mirrored cloud transcripts, read by the Claude source
  *   managed-agents/<label>/…   mirrored Managed Agents sessions, read by their own source
+ *   codex-cloud/<label>/…      mirrored Codex Cloud tasks, read by their own source
  */
 
 import { randomBytes } from "node:crypto";
@@ -43,12 +44,36 @@ export function resolveManagedAgentsMirrorRoot(env: NodeJS.ProcessEnv = process.
   return env.OPENSCOUT_HUB_MANAGED_AGENTS_MIRROR_ROOT?.trim() || join(resolveHubHome(env), "managed-agents");
 }
 
+export function resolveCodexCloudMirrorRoot(env: NodeJS.ProcessEnv = process.env): string {
+  return env.OPENSCOUT_HUB_CODEX_CLOUD_MIRROR_ROOT?.trim() || join(resolveHubHome(env), "codex-cloud");
+}
+
+/** Sidecar beside each mirrored Codex Cloud task: what Scout shows for it. */
+export type CodexCloudSessionMeta = {
+  id: string;
+  title: string | null;
+  status: string;
+  url: string | null;
+  environmentId: string | null;
+  environmentLabel: string | null;
+  branch: string | null;
+  model?: string | null;
+  origin?: "scout" | "external";
+  summary: string | null;
+  filesChanged: number | null;
+  linesAdded: number | null;
+  linesRemoved: number | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
 /** Sidecar beside each mirrored Managed Agents session: what Scout shows for it. */
 export type ManagedAgentsSessionMeta = {
   id: string;
   title: string | null;
   status: string;
   agent: { id: string; name: string; version: number } | null;
+  origin?: "scout" | "external";
   createdAt: string;
   updatedAt: string;
   archivedAt: string | null;

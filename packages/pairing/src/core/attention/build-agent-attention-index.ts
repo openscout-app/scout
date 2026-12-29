@@ -13,6 +13,7 @@
  * how the resulting index is applied (`applyAgentAttention`).
  */
 
+import type { AgentEndpoint } from "@openscout/protocol";
 import { projectSessionsAttention } from "@openscout/runtime";
 
 import { getScoutWebPairingSessionSnapshots } from "../../pairing.ts";
@@ -42,12 +43,18 @@ export async function buildAgentAttentionIndexSnapshot(
     const agentIdBySessionId = queryAgentIdsByEndpointSessionId(sessionItems.map((item) => item.sessionId));
     // The broker snapshot is the live authority on which agent currently holds a
     // session — it overrides any stale endpoint row in the db.
-    for (const agent of Object.values(broker?.snapshot.agents ?? {})) {
-      const sessionId = broker
-        ? selectPreferredAgentEndpoint(broker.snapshot, agent.id)?.sessionId?.trim()
-        : null;
-      if (sessionId) {
-        agentIdBySessionId.set(sessionId, agent.id);
+    if (broker && sessionItems.length > 0) {
+      const endpointsByAgent = new Map<string, Record<string, AgentEndpoint>>();
+      for (const endpoint of Object.values(broker.snapshot.endpoints ?? {})) {
+        const endpoints = endpointsByAgent.get(endpoint.agentId);
+        if (endpoints) endpoints[endpoint.id] = endpoint;
+        else endpointsByAgent.set(endpoint.agentId, { [endpoint.id]: endpoint });
+      }
+      for (const agent of Object.values(broker.snapshot.agents)) {
+        const sessionId = selectPreferredAgentEndpoint({ endpoints: endpointsByAgent.get(agent.id) }, agent.id)?.sessionId?.trim();
+        if (sessionId) {
+          agentIdBySessionId.set(sessionId, agent.id);
+        }
       }
     }
     return buildAgentAttentionIndex({

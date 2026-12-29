@@ -796,7 +796,7 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     expect(brief.activity.activeTool).toBeNull();
   });
 
-  test("default radar roll call constrains idle history to 2h while keeping live processes and honoring maxAgeSeconds/all", async () => {
+  test("default radar roll call uses runtime lifecycle inactivityHours (default 24h) while keeping live processes and honoring maxAgeSeconds/all", async () => {
     const dir = join(root, "radar-roll-call");
     mkdirSync(dir, { recursive: true });
     const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
@@ -820,9 +820,9 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     };
 
     const cached = makeCache([
-      makeIdleTranscript("recent-idle", "2026-11-29T11:30:00.000Z"),
-      makeIdleTranscript("old-live-proc", "2026-11-29T06:00:00.000Z"),
-      makeIdleTranscript("old-idle", "2026-11-29T06:00:00.000Z"),
+      makeIdleTranscript("recent-idle", "2026-11-29T06:00:00.000Z"),
+      makeIdleTranscript("old-live-proc", "2026-11-28T06:00:00.000Z"),
+      makeIdleTranscript("old-idle", "2026-11-28T06:00:00.000Z"),
     ]);
     cached.processes = [
       {
@@ -830,7 +830,7 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
         pid: 4242,
         ppid: 1,
         command: "claude",
-        etime: "06:00:00",
+        etime: "30:00:00",
         cwd: dir,
         harness: "unattributed",
         parentChain: [],
@@ -845,12 +845,12 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
       readWorkspaceFootprint: async () => STUB_WORKSPACE,
     });
 
-    // Default 2h window keeps recent-idle + live process, drops 6h-old idle.
+    // Default 24h runtime lifecycle window keeps recent-idle (6h) + live process, drops 30h-old idle.
     const defaultRadar = (await radarRead(new URL("http://local/v1/observed-sessions/radar"))).body as ObservedSessionRadar;
     expect(defaultRadar.sessions.map((row) => row.identity.nativeSessionId)).toEqual(["recent-idle", "old-live-proc"]);
 
-    // Explicit maxAgeSeconds=28800 (8h) and all=1 both include old-idle.
-    const widened = (await radarRead(new URL("http://local/v1/observed-sessions/radar?maxAgeSeconds=28800"))).body as ObservedSessionRadar;
+    // Explicit maxAgeSeconds=129600 (36h) and all=1 both include old-idle.
+    const widened = (await radarRead(new URL("http://local/v1/observed-sessions/radar?maxAgeSeconds=129600"))).body as ObservedSessionRadar;
     expect(widened.sessions.map((row) => row.identity.nativeSessionId)).toEqual(["recent-idle", "old-idle", "old-live-proc"]);
 
     const allRadar = (await radarRead(new URL("http://local/v1/observed-sessions/radar?all=1"))).body as ObservedSessionRadar;

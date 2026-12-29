@@ -6,7 +6,7 @@
  * Discuss takes it to the chat, and Open inbox goes to where Scout records it.
  */
 import type { CallToolResult } from "./host-bridge.ts";
-import { Card, age, empty, esc, header, resultText, runtimeUnavailable, skeleton } from "./card.ts";
+import { Card, age, empty, esc, header, noRuntime, resultText, runtimeUnavailable, skeleton } from "./card.ts";
 
 type Option = { key?: string; label?: string; result?: string };
 type View = {
@@ -64,7 +64,7 @@ function answerText(v: View): string | null {
 
 function draw(): string {
   if (failure) {
-    if (failure.down) return card.noRuntime("Decisions");
+    if (failure.down) return noRuntime(card, "Decisions");
     return header("Decision") + empty("Scout could not read decisions.", failure.text) + card.footer(null, [openInbox()]);
   }
   if (!views) return header("Decision", null, "reading…") + skeleton(2);
@@ -93,7 +93,7 @@ function draw(): string {
     + body
     + card.footer(note, [
       !settled && card.can("message")
-        ? { id: "discuss", label: "Discuss", run: () => card.say(`Help me decide on Scout decision ${shown.id}.`) }
+        ? { id: "discuss", label: "Discuss", primary: true, run: () => card.say(`Help me decide on Scout decision ${shown.id}.`) }
         : null,
       openInbox(),
     ]);
@@ -101,7 +101,7 @@ function draw(): string {
 
 function openInbox() {
   const url = card.page("/inbox");
-  return card.linkable(url) ? { id: "inbox", label: "Open inbox", primary: true, run: () => card.open(url) } : null;
+  return card.linkable(url) ? { id: "inbox", label: "Open inbox", run: () => card.open(url) } : null;
 }
 
 card.start({

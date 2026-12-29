@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  extractHubCommandIdempotencyKey,
   HUB_ARTIFACT_FORMATS,
   HUB_COMMAND_KINDS,
   HUB_EVENT_KINDS,
   HUB_MAX_BLOB_BYTES,
   HUB_MAX_DIFF_PATCH_BYTES,
+  HUB_MAX_IDEMPOTENCY_KEY_LENGTH,
   HUB_MAX_REVISION_BYTES,
   isHubArtifactFormat,
   isHubCommandKind,
   isHubEventKind,
+  isHubIdempotencyKey,
 } from "./session-hub.js";
 
 describe("session-hub protocol contract", () => {
@@ -61,5 +64,39 @@ describe("session-hub protocol contract", () => {
       expect(isHubCommandKind(kind)).toBe(true);
     }
     expect(isHubCommandKind("shell.exec")).toBe(false);
+  });
+
+  test("validates and extracts command idempotency keys consistently", () => {
+    expect(HUB_MAX_IDEMPOTENCY_KEY_LENGTH).toBe(256);
+    expect(isHubIdempotencyKey("idem_req-123:abc")).toBe(true);
+    expect(isHubIdempotencyKey("x".repeat(256))).toBe(true);
+    expect(isHubIdempotencyKey("")).toBe(false);
+    expect(isHubIdempotencyKey("has space")).toBe(false);
+    expect(isHubIdempotencyKey("bad\nkey")).toBe(false);
+    expect(isHubIdempotencyKey("x".repeat(257))).toBe(false);
+    expect(isHubIdempotencyKey(42)).toBe(false);
+
+    expect(extractHubCommandIdempotencyKey({ payload: { text: "hi" } })).toEqual({ valid: true });
+    expect(
+      extractHubCommandIdempotencyKey({ idempotencyKey: "k_1", payload: { text: "hi" } }),
+    ).toEqual({ valid: true, key: "k_1" });
+    expect(
+      extractHubCommandIdempotencyKey({ payload: { text: "hi", idempotencyKey: "k_2" } }),
+    ).toEqual({ valid: true, key: "k_2" });
+    expect(
+      extractHubCommandIdempotencyKey({
+        idempotencyKey: "k_same",
+        payload: { text: "hi", idempotencyKey: "k_same" },
+      }),
+    ).toEqual({ valid: true, key: "k_same" });
+    expect(
+      extractHubCommandIdempotencyKey({
+        idempotencyKey: "k_top",
+        payload: { text: "hi", idempotencyKey: "k_nested" },
+      }),
+    ).toEqual({ valid: false });
+    expect(
+      extractHubCommandIdempotencyKey({ idempotencyKey: "bad\nkey", payload: { text: "hi" } }),
+    ).toEqual({ valid: false });
   });
 });

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
+import { buildCodexEndpointSessionOptions } from "./local-agents.js";
 import { compileCodexPermissionProfile, isolatedCodexPermissionMetadata } from "./permission-policy.js";
+import { readOnlySessionLaunch } from "./harness-adapter/read-only-session.js";
 
 describe("permission policy", () => {
   test("defaults unspecified Codex posture to workspace-write + on-request, keeping trusted_local opt-in", () => {
@@ -16,6 +18,21 @@ describe("permission policy", () => {
       sandbox: "danger-full-access",
       enforcement: "native",
     });
+  });
+
+  test("a read-only session gets no writing tool, no MCP server and nobody to ask, or does not start", () => {
+    const codex = readOnlySessionLaunch("codex", "codex_app_server");
+    expect(buildCodexEndpointSessionOptions({
+      id: "endpoint.watcher", agentId: "session-watcher", nodeId: "node-1", harness: "codex", transport: "codex_app_server", state: "idle",
+      cwd: "/tmp/openscout", metadata: { placement: "background", ...codex.permissions },
+    })).toMatchObject({ sandbox: "read-only", approvalPolicy: "never", noMcp: true });
+
+    const { launchArgs } = readOnlySessionLaunch("claude", "claude_stream_json");
+    expect(launchArgs).toEqual([
+      "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--permission-mode", "dontAsk", "--strict-mcp-config",
+    ]);
+    expect(() => readOnlySessionLaunch("claude", "tmux")).toThrow("read-only");
+    expect(() => readOnlySessionLaunch("kimi", "kimi_acp")).toThrow("read-only");
   });
 
   test("compiles Scout profiles into native Codex thread parameters", () => {

@@ -30,8 +30,11 @@ import {
   validateWorkLifecycle,
   workLifecycleToXState,
   workPlacementOf,
+  workCardReadiness,
   workRevisionOf,
   workSwarmNodeOf,
+  workSwarmRootOf,
+  workTaskCheckpointsOf,
   type CollaborationEvent,
   type CollaborationEventKind,
   type CollaborationRecord,
@@ -54,6 +57,7 @@ import {
   type WorkClaimResponse,
   type WorkSwarmPlanRequest,
   type WorkSwarmPlanResponse,
+  type WorkSwarmStatusResponse,
   type WorkTaskCheckpointRequest,
   type WorkTaskCheckpointResponse,
   type WorkUpdateRequest,
@@ -61,8 +65,9 @@ import {
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
+import { isCollaborationDormant } from "./registry.js";
 import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
-import { planNativeWorkSwarm, planWorkTaskCheckpoint } from "./broker-board-swarm.js";
+import { planNativeWorkSwarm, planWorkTaskCheckpoint, swarmBackEdgesFor } from "./broker-board-swarm.js";
 import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, planWorkClaim } from "./broker-work-claims.js";
 import {
   WORK_UPDATE_FINGERPRINT_METADATA_KEY,
@@ -479,6 +484,8 @@ export interface BrokerWorkLifecycleServiceOptions {
   childrenOf(recordId: string): CollaborationRecord[];
   listWorkItems(): WorkItemRecord[];
   durableWorkItem?: (workId: string) => CollaborationRecord | undefined;
+  /** These work items as one batch. */
+  durableWorkItems?: (workIds: readonly string[]) => WorkItemRecord[];
   latestFlightForWork?: (workId: string) => FlightRecord | undefined;
   requestReceipts?: BrokerRequestReceipts | (() => BrokerRequestReceipts | undefined);
   createId(prefix: string): string;
@@ -597,6 +604,7 @@ export class BrokerWorkLifecycleService {
     const stationOf = (record: WorkItemRecord) => currentWorkStation(machine, { ...record, placement: workPlacementOf(record) });
     const records = this.options.listWorkItems()
       .filter(record => this.options.registry.forRecord(record).id === lifecycleId)
+      .filter(record => query.includeDormant === true || !isCollaborationDormant(record))
       .filter(record => !isWorkItemTerminalState(record.state) || record.updatedAt >= closedSince)
       .filter(record => !matches || matches(record, stationOf(record)))
       .sort((a, b) => b.updatedAt - a.updatedAt || (paged ? compareBoardId(a.id, b.id) : 0));
@@ -723,6 +731,38 @@ export class BrokerWorkLifecycleService {
       await this.commitBatch(planned.entries);
       return planned.response;
     });
+
+  /** Every task of one plan as it stands now. Reads the root's own task list, never the whole board. */
+  readonly swarmStatus = (rootWorkId: string): WorkSwarmStatusResponse => {
+    const records: Record<string, WorkItemRecord> = Object.create(null);
+    const load = (ids: readonly string[]) => {
+      const wanted = [...new Set(ids)].filter(id => !records[id]);
+      if (!wanted.length) return;
+      const found = this.options.durableWorkItems?.(wanted) ?? wanted.map(id => this.options.runtime.collaborationRecord(id));
+      for (const record of found) if (record?.kind === "work_item") records[record.id] = record;
+    };
+    load([rootWorkId]);
+    const root = records[rootWorkId];
+    const plan = workSwarmRootOf(root);
+    if (!root || !plan) throw new WorkLifecycleError(404, `No work plan ${rootWorkId}.`);
+    load(plan.taskWorkIds);
+    const tasks = plan.taskWorkIds.flatMap(id => records[id] ?? []);
+    // A need can name work outside the plan.
+    load(tasks.flatMap(task => workSwarmNodeOf(task)?.needs ?? []));
+    const backEdges = swarmBackEdgesFor(records)(rootWorkId);
+    const now = this.now();
+    return {
+      rootWorkId,
+      title: root.title,
+      tasks: tasks.map(task => {
+        const { readiness, unmetNeeds } = workCardReadiness(task, records, now, backEdges);
+        return {
+          key: workSwarmNodeOf(task)?.key ?? task.id, workId: task.id, readiness, unmetNeeds,
+          summary: workTaskCheckpointsOf(task).at(-1)?.summary ?? null, updatedAt: task.updatedAt,
+        };
+      }),
+    };
+  };
 
   /** Publish an epoch-fenced, CAS-guarded checkpoint and atomically unblock or reopen swarm tasks. */
   readonly checkpoint = (request: WorkTaskCheckpointRequest): Promise<WorkTaskCheckpointResponse> =>

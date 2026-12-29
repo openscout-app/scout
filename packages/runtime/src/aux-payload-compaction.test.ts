@@ -160,7 +160,7 @@ describe("aux payload compaction", () => {
   });
 });
 
-test("Spine keeps the acceptance envelope and the aux projection does not", async () => {
+test("Spine keeps the acceptance envelope and no longer double-writes messages into aux", async () => {
   const journal = new SpineFixture(join(tempDir(), "journal"));
   const posted = message("msg_1", "conv_1", 1_000, { scoutAcceptance: { version: 1, requestId: "r" }, keep: true });
   await journal.appendEntries([
@@ -169,5 +169,5 @@ test("Spine keeps the acceptance envelope and the aux projection does not", asyn
   ]);
   expect(journal.getMessage("msg_1")?.metadata).toEqual(posted.metadata!);
   const aux = (journal as unknown as { options: { aux: SQLiteControlPlaneStore } }).options.aux;
-  expect(aux.readMessages(["msg_1"]).get("msg_1")?.metadata).toEqual({ keep: true });
+  expect(aux.readMessages(["msg_1"]).get("msg_1")).toBeUndefined();
 });

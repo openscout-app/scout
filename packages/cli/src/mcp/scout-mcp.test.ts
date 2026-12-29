@@ -65,6 +65,12 @@ async function connectTestServer(
       // inside Claude Code, Cursor, Antigravity or Herdr gives the same result.
       ...HOST_HARNESS_SIGNALS_CLEARED,
       OPENSCOUT_BROKER_URL: "http://broker.test",
+      // An inherited socket outranks the URL, so a Scout session running this
+      // suite would write to its live runtime. A managed session also refuses
+      // any other local URL.
+      OPENSCOUT_BROKER_SOCKET_PATH: "",
+      OPENSCOUT_MANAGED_AGENT: "",
+      OPENSCOUT_CLIENT_INSTANCE: "",
       CODEX_THREAD_ID: "019ddb1b-test-thread",
       OPENSCOUT_MCP_PROFILE: "full",
       OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1",
@@ -3704,6 +3710,65 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("show, post and notify MCP act from the caller's directory when the server started elsewhere", async () => {
+  const originalFetch = globalThis.fetch;
+  const project = mkdtempSync(join(tmpdir(), "mcp-caller-directory-"));
+  tempPaths.add(project);
+  mkdirSync(join(project, "brief"));
+  writeFileSync(join(project, "brief", "README.md"), "# Project brief\n\nReady to review.\n");
+  const requests: Array<{ path: string; body: any }> = [];
+  const senders: string[] = [];
+  try {
+    globalThis.fetch = (async (input, init) => {
+      requests.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
+      return Response.json({ show: { id: "show-test" }, post: { id: "post-test" } }, { status: 201 });
+    }) as typeof fetch;
+    const { client } = await connectTestServer({
+      resolveBrokerUrl: () => "http://127.0.0.1:43997",
+      resolveSenderId: async (_senderId, currentDirectory) => { senders.push(currentDirectory); return "agent-test"; },
+    });
+    const tools = (await client.listTools()).tools;
+    for (const name of ["show", "post", "notify"]) {
+      expect(tools.find(t => t.name === name)?.inputSchema.properties).toHaveProperty("currentDirectory");
+    }
+    const call = async (name: string, args: Record<string, unknown>) =>
+      expect((await client.callTool({ name, arguments: args })).isError).not.toBe(true);
+    await call("show", { path: "brief", currentDirectory: project });
+    await call("post", { text: "Shipped", file: "shot.png", currentDirectory: project });
+    await call("notify", { title: "Done", currentDirectory: project });
+    await call("show", { path: "shot.png", currentDirectory: "nested" });
+    await call("show", { path: "shot.png", currentDirectory: "  " });
+
+    expect(senders).toEqual([project, project, project, "/tmp/openscout-test/nested", "/tmp/openscout-test"]);
+    const [brief, post, , nested, blank] = requests;
+    expect(brief!.body).toMatchObject({ path: join(project, "brief", "README.md"), title: "Project brief", caller: { currentDirectory: project } });
+    expect(post!.body).toMatchObject({ file: "shot.png", caller: { currentDirectory: project } });
+    expect(nested!.body.caller.currentDirectory).toBe("/tmp/openscout-test/nested");
+    expect(blank!.body.caller.currentDirectory).toBe("/tmp/openscout-test");
+    // The runtime's schemas are strict: the directory travels only inside caller.
+    for (const request of requests) expect(request.body).not.toHaveProperty("currentDirectory");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("a remote principal cannot choose the directory show and post publish from", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: any[] = [];
+  try {
+    globalThis.fetch = (async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({ post: { id: "post-test" } }, { status: 201 });
+    }) as typeof fetch;
+    const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:43997", resolveSenderId: async () => "agent-remote" }, {}, true);
+    const tools = (await client.listTools()).tools;
+    for (const name of ["show", "post", "notify"]) {
+      expect(tools.find(t => t.name === name)?.inputSchema.properties).not.toHaveProperty("currentDirectory");
+    }
+    expect((await client.callTool({ name: "show", arguments: { path: "notes.md", currentDirectory: "/private" } })).isError).toBe(true);
+    await client.callTool({ name: "post", arguments: { text: "Hi", file: "notes.md", currentDirectory: "/private" } });
+    expect(requests.map(body => body.caller.currentDirectory)).toEqual(["/tmp/openscout-test"]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("show MCP shares with the team through the Scout app, and a refusal never hides the work", async () => {
   const originalFetch = globalThis.fetch;
   const shares: unknown[] = [];
@@ -3753,7 +3818,7 @@ test("show MCP keeps removal and restoration distinct from publishing", async ()
     const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:1" });
     const tool = (await client.listTools()).tools.find(t => t.name === "show");
     expect(tool?.inputSchema.properties).toMatchObject({ remove: expect.anything(), restore: expect.anything(), dryRun: expect.anything() });
-    for (const args of [{ remove: id, dryRun: true }, { remove: id }, { restore: id, dryRun: true }, { restore: id }]) {
+    for (const args of [{ remove: id, dryRun: true }, { remove: id, currentDirectory: dir }, { restore: id, dryRun: true }, { restore: id }]) {
       const result = await client.callTool({ name: "show", arguments: args });
       expect(result.structuredContent).toMatchObject({ id, removed: !!args.remove, dryRun: !!args.dryRun });
     }

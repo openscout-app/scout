@@ -16,7 +16,7 @@
  *
  * Run via: `bun run build:plugins`
  */
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -48,6 +48,7 @@ export interface SharedPluginManifest {
 
 export interface PluginTargetDescriptor {
   id: string;
+  pluginName: string;
   displayName: string;
   path: string;
   profileKind: "ui" | "cli";
@@ -57,6 +58,7 @@ export interface PluginTargetDescriptor {
   defaultUserConfig: string;
   installCommand: string;
   mcpInstallHost: string;
+  docUrl: string;
 }
 
 function writeText(filePath: string, content: string): void {
@@ -83,10 +85,17 @@ export const BUNDLED_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   { id: "vercel-board", relativeSourceDir: "plugins/shared/skills/vercel-board" },
 ];
 
-/** Antigravity-only companion skills; core Scout skills ship through the core `scout` plugin / ~/.agents/skills. */
-export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
-  { id: "scout-listener", relativeSourceDir: "plugins/shared/skills/scout-listener" },
+const ANTIGRAVITY_EXTRA_SKILLS: readonly BundledPluginSkill[] = [
+  { id: "show", relativeSourceDir: "plugins/shared/skills/show" },
   { id: "swarm-liaison", relativeSourceDir: "plugins/shared/skills/swarm-liaison" },
+];
+
+/** Canonical Antigravity plugin skills: full shared Scout suite plus /show and /swarm liaison. */
+export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
+  ...BUNDLED_PLUGIN_SKILLS,
+  ...ANTIGRAVITY_EXTRA_SKILLS.filter(
+    (extra) => !BUNDLED_PLUGIN_SKILLS.some((base) => base.id === extra.id),
+  ),
 ];
 
 function copyTree(src: string, dest: string): void {
@@ -110,9 +119,16 @@ export function copyBundledSkills(
   return copied;
 }
 
-function buildHostedChatOnlyMcpServers(manifest: SharedPluginManifest) {
+function buildAntigravityMcpServers(manifest: SharedPluginManifest) {
   return {
     mcpServers: {
+      scout: {
+        command: "scout",
+        args: ["mcp"],
+        env: {
+          OPENSCOUT_MCP_PROFILE: manifest.profiles.ui,
+        },
+      },
       "scout-chat-hosted": {
         url: manifest.hostedChatUrl,
       },
@@ -172,26 +188,34 @@ export function generateAllPlugins(repoRoot: string): {
   const antigravityRules = readFileSync(join(sharedDir, "rules", "antigravity.md"), "utf8");
   const lifecycleHookSrc = join(sharedDir, "hooks", "scout-lifecycle.mjs");
   const listenerAgentSrc = join(sharedDir, "agents", "scout-listener.md");
+  const liaisonAgentSrc = join(sharedDir, "agents", "scout-liaison.md");
+  const launcherScriptSrc = join(sharedDir, "scripts", "run-scout-mcp.sh");
   const logoSrc = join(sharedDir, "assets", "logo.svg");
   const eventsSidecarSrc = join(sharedDir, "sidecars", "scout-events");
 
   const descriptors: PluginTargetDescriptor[] = [];
 
-  // 1. Antigravity (`plugins/antigravity`) — thin Antigravity-only companion.
-  // Core local runtime, routing, computer-use, and browser tools come from the
-  // universal core `scout` MCP server (`scout mcp`), never a duplicate server here.
+  // 1. Antigravity (`plugins/antigravity`) — single canonical `scout` plugin
+  // bundling the `scout` MCP server, lifecycle hooks, `scout-events` sidecar,
+  // `scout-liaison` + `scout-listener` agents, skills, and `/swarm` rules.
   const agyDir = join(repoRoot, "plugins", "antigravity");
   writeJson(join(agyDir, "plugin.json"), {
-    name: "scout-antigravity",
-    displayName: "Scout for Antigravity",
+    name: "scout",
+    displayName: "Scout",
     version: manifest.version,
-    description: "Add external Scout agents to /swarm with swarm-liaison. Includes lifecycle hooks, scout-listener, and optional hosted chat.",
+    description: "Coordinate with local and mesh coding agents over Scout, run Antigravity over ACP, bring external agents into /swarm with swarm-liaison, and publish work with /show.",
+    logo: "assets/logo.svg",
     author: manifest.author,
-    homepage: manifest.homepage,
+    homepage: "https://openscout.app/agy",
     repository: manifest.repository,
-    suggestedPrompts: [...manifest.suggestedPrompts, "Add Kimi to this /swarm as @sc-kimi via Scout"],
+    license: manifest.license,
+    suggestedPrompts: [
+      manifest.suggestedPrompts[0]!,
+      manifest.suggestedPrompts[2]!,
+      "Add Kimi to this /swarm as @sc-kimi via Scout",
+    ],
   });
-  writeJson(join(agyDir, "mcp_config.json"), buildHostedChatOnlyMcpServers(manifest));
+  writeJson(join(agyDir, "mcp_config.json"), buildAntigravityMcpServers(manifest));
   writeJson(join(agyDir, "hooks.json"), {
     "scout-task-lifecycle": {
       SessionStart: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs", timeout: 4 }],
@@ -199,7 +223,12 @@ export function generateAllPlugins(repoRoot: string): {
     },
   });
   copyTree(lifecycleHookSrc, join(agyDir, "hooks", "scout-lifecycle.mjs"));
+  rmSync(join(agyDir, "agents"), { recursive: true, force: true });
   copyTree(listenerAgentSrc, join(agyDir, "agents", "scout-listener.md"));
+  copyTree(liaisonAgentSrc, join(agyDir, "agents", "scout-liaison.md"));
+  const agyLauncherDest = join(agyDir, "scripts", "run-scout-mcp.sh");
+  copyTree(launcherScriptSrc, agyLauncherDest);
+  chmodSync(agyLauncherDest, 0o755);
   const agySidecarDir = join(agyDir, "sidecars", "scout-events");
   rmSync(agySidecarDir, { recursive: true, force: true });
   for (const file of ["sidecar.json", "main.mjs", "bridge.mjs"]) {
@@ -215,38 +244,34 @@ export function generateAllPlugins(repoRoot: string): {
 
 > Generated from \`plugins/shared/\` via \`bun run build:plugins\`. Do not edit generated files by hand.
 
-Thin Antigravity companion for Scout: lifecycle hooks (\`hooks.json\`), the \`Scout Events\` background sidecar (\`sidecars/scout-events/\`), the \`scout-listener\` subagent, and optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`).
-
-All local Scout runtime, routing, computer-use (\`scua_*\`), and browser (\`scua_browser_*\`) tools are served by the universal core \`scout\` MCP server (\`scout mcp\`) rather than a duplicate server in this plugin.
-
-## Scout Swarm Liaison
-
-Try “Add Kimi to this /swarm as @sc-kimi via Scout.” The coordinator uses
-[swarm-liaison](./skills/swarm-liaison/SKILL.md) to add a lightweight worker
-for an external harness, model, or mesh host. Mention the same \`@sc-<slug>\`
-or \`@scout-<slug>\` to continue its Scout session. Each reply comes back
-verbatim with its flight ID, ref, and Work URL.
+Single canonical Antigravity plugin for Scout (\`~/.gemini/config/plugins/scout\`): bundles the \`scout\` MCP server (\`scout mcp\` with \`OPENSCOUT_MCP_PROFILE=${manifest.profiles.ui}\` for inline MCP Apps, Scout Board, and the \`Plugins > Scout\` side-pane/sidebar panel), optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`), lifecycle hooks (\`hooks.json\`), the \`Scout Events\` background sidecar (\`sidecars/scout-events/\`), \`scout-liaison\` and \`scout-listener\` subagents, the full shared Scout skill suite plus \`show\` and \`swarm-liaison\`, and ACP + \`/swarm\` rules.
 
 ## Install
 
-With \`scout\` on PATH, deploy the companion to \`~/.gemini/config/plugins/scout-antigravity\`:
+With \`scout\` on PATH, install or sync to \`~/.gemini/config/plugins/scout\` (and remove any retired \`scout-antigravity\` duplicate or standalone \`scout\` entry in \`~/.gemini/config/mcp_config.json\`):
 
 \`\`\`bash
+scout setup antigravity --plugin
+# or from a local scout checkout:
 bun run deploy:plugins --host antigravity
 \`\`\`
+
+Evergreen setup guide: https://openscout.app/agy/agents.md
 `,
   );
   descriptors.push({
     id: "antigravity",
+    pluginName: "scout",
     displayName: "Antigravity",
     path: "plugins/antigravity",
     profileKind: "ui",
     profile: manifest.profiles.ui,
     mcpApps: "native",
     configFormat: "plugin.json + mcp_config.json + hooks.json + sidecars/scout-events",
-    defaultUserConfig: "~/.gemini/config/plugins/scout-antigravity",
-    installCommand: "bun run deploy:plugins --host antigravity",
+    defaultUserConfig: "~/.gemini/config/plugins/scout",
+    installCommand: "scout setup antigravity --plugin",
     mcpInstallHost: "antigravity",
+    docUrl: "https://openscout.app/agy/agents.md",
   });
 
   // 2. Claude Code (`plugins/claude-code`)
@@ -278,6 +303,7 @@ bun run deploy:plugins --host antigravity
   );
   descriptors.push({
     id: "claude-code",
+    pluginName: "scout@openscout",
     displayName: "Claude Code",
     path: "plugins/claude-code",
     profileKind: "ui",
@@ -287,6 +313,7 @@ bun run deploy:plugins --host antigravity
     defaultUserConfig: "~/.claude.json",
     installCommand: "claude plugin install ./plugins/claude-code",
     mcpInstallHost: "claude",
+    docUrl: "https://openscout.app/claude/agents.md",
   });
 
   // 3. Claude Desktop (`plugins/claude-desktop`) — .mcpb Desktop Extension + claude_desktop_config.json
@@ -337,6 +364,7 @@ bun run deploy:plugins --host antigravity
   );
   descriptors.push({
     id: "claude-desktop",
+    pluginName: "openscout",
     displayName: "Claude Desktop",
     path: "plugins/claude-desktop",
     profileKind: "ui",
@@ -346,6 +374,7 @@ bun run deploy:plugins --host antigravity
     defaultUserConfig: "~/Library/Application Support/Claude/claude_desktop_config.json",
     installCommand: "scout mcp install --host claude-desktop",
     mcpInstallHost: "claude-desktop",
+    docUrl: "https://openscout.app/claude-desktop/agents.md",
   });
 
   // 4. T3 Code (`plugins/t3-code`) — ~/.t3/userdata/settings.json + AGENTS.md + skills
@@ -368,6 +397,7 @@ bun run deploy:plugins --host antigravity
   );
   descriptors.push({
     id: "t3-code",
+    pluginName: "scout",
     displayName: "T3 Code",
     path: "plugins/t3-code",
     profileKind: "ui",
@@ -377,6 +407,7 @@ bun run deploy:plugins --host antigravity
     defaultUserConfig: "~/.t3/userdata/settings.json",
     installCommand: "scout mcp install --host t3",
     mcpInstallHost: "t3",
+    docUrl: "https://openscout.app/t3/agents.md",
   });
 
   // 5. Cursor (`plugins/cursor`)
@@ -404,6 +435,7 @@ bun run deploy:plugins --host antigravity
   );
   descriptors.push({
     id: "cursor",
+    pluginName: "openscout",
     displayName: "Cursor",
     path: "plugins/cursor",
     profileKind: "ui",
@@ -413,6 +445,7 @@ bun run deploy:plugins --host antigravity
     defaultUserConfig: "~/.cursor/mcp.json",
     installCommand: "scout mcp install --host cursor",
     mcpInstallHost: "cursor",
+    docUrl: "https://openscout.app/cursor/agents.md",
   });
 
   // 6. Codex (`plugins/codex`) — Scout's board tools, whose board page Codex renders inline.
@@ -479,6 +512,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
   );
   descriptors.push({
     id: "codex",
+    pluginName: "scout@openscout",
     displayName: "Codex",
     path: "plugins/codex",
     profileKind: "cli",
@@ -488,6 +522,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
     defaultUserConfig: "~/.codex/config.toml",
     installCommand: "scout mcp install --host codex",
     mcpInstallHost: "codex",
+    docUrl: "https://openscout.app/codex/agents.md",
   });
 
   // 7. OpenCode (`plugins/opencode`) — opencode.json + AGENTS.md + .opencode/skills/
@@ -524,6 +559,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
   );
   descriptors.push({
     id: "opencode",
+    pluginName: "scout",
     displayName: "OpenCode",
     path: "plugins/opencode",
     profileKind: "cli",
@@ -533,6 +569,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
     defaultUserConfig: "~/.config/opencode/opencode.json",
     installCommand: "scout mcp install --host opencode",
     mcpInstallHost: "opencode",
+    docUrl: "https://openscout.app/opencode/agents.md",
   });
 
   // 8. Hermes (`plugins/hermes`) — config.yaml (mcp_servers) + AGENTS.md + skills/
@@ -566,6 +603,7 @@ mcp_servers:
   );
   descriptors.push({
     id: "hermes",
+    pluginName: "hermes-scout",
     displayName: "Hermes",
     path: "plugins/hermes",
     profileKind: "cli",
@@ -575,6 +613,7 @@ mcp_servers:
     defaultUserConfig: "~/.hermes/config.yaml",
     installCommand: "scout mcp install --host hermes",
     mcpInstallHost: "hermes",
+    docUrl: "https://openscout.app/hermes/agents.md",
   });
 
   writeJson(join(repoRoot, "plugins", "manifest.index.json"), {

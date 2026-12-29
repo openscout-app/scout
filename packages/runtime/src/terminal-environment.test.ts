@@ -4,6 +4,7 @@ import {
   buildInteractiveTerminalEnvironment,
   buildInteractiveTerminalShellDirectives,
   INHERITED_CLAUDE_SESSION_ENV_KEYS,
+  INHERITED_HARNESS_SESSION_ENV_KEYS,
   INHERITED_MULTIPLEXER_PANE_ENV_KEYS,
   INHERITED_INSTANCE_ENV_KEYS,
   wrapUserSpawnPaneCommand,
@@ -58,6 +59,25 @@ describe("buildInteractiveTerminalEnvironment", () => {
     }
     // Only the parent-session markers go; deliberate configuration stays.
     expect(env.CLAUDE_CODE_FORCE_SESSION_PERSISTENCE).toBe("1");
+  });
+
+  test("does not leak foreign harness session markers such as CODEX_THREAD_ID or CODEX_SESSION_ID", () => {
+    const inherited = Object.fromEntries(
+      INHERITED_HARNESS_SESSION_ENV_KEYS.map((key) => [key, "inherited"]),
+    );
+    const env = buildInteractiveTerminalEnvironment(
+      { PATH: "/usr/bin", ...inherited, CODEX_HOME: "/custom/codex" },
+      { OPENSCOUT_AGENT: "explicit-override-agent" },
+    );
+
+    for (const key of INHERITED_HARNESS_SESSION_ENV_KEYS) {
+      if (key === "OPENSCOUT_AGENT") {
+        expect(env[key]).toBe("explicit-override-agent");
+      } else {
+        expect(env[key]).toBeUndefined();
+      }
+    }
+    expect(env.CODEX_HOME).toBe("/custom/codex");
   });
 
   test("does not leak the pane identity of a multiplexer Scout was launched inside", () => {
@@ -191,9 +211,11 @@ describe("instance env at user-facing spawns", () => {
       OPENSCOUT_BROKER_PORT: "24400",
       OPENSCOUT_CONTROL_HOME: "/x/dev/control-plane",
       OPENSCOUT_PARENT_PID: "1",
+      CODEX_THREAD_ID: "01a2b366-9286-7d00-b8d6-c313390e494e",
+      CODEX_SESSION_ID: "01a2b366-9286-7d00-b8d6-c313390e494e",
     };
     try {
-      // The server is first started from a shell that carried a dev instance.
+      // The server is first started from a shell that carried a dev instance and Codex session ids.
       expect(Bun.spawnSync(["tmux", "-S", socket, "new-session", "-d", "-s", "first", "sleep 30"], { env: leaky }).exitCode).toBe(0);
       const outFile = join(dir, "pane-env");
       // Scout later opens a pane from a prod service, through the wrapper.
@@ -208,6 +230,8 @@ describe("instance env at user-facing spawns", () => {
       expect(paneEnv).not.toMatch(/^OPENSCOUT_BROKER_PORT=/m);
       expect(paneEnv).not.toMatch(/^OPENSCOUT_CONTROL_HOME=/m);
       expect(paneEnv).not.toMatch(/^OPENSCOUT_PARENT_PID=/m);
+      expect(paneEnv).not.toMatch(/^CODEX_THREAD_ID=/m);
+      expect(paneEnv).not.toMatch(/^CODEX_SESSION_ID=/m);
       expect(paneEnv).toMatch(/^OPENSCOUT_CLIENT_INSTANCE=prod$/m);
 
       // Without the wrapper the same server would have leaked them (control).
@@ -226,10 +250,10 @@ describe("instance env at user-facing spawns", () => {
 });
 
 describe("buildInteractiveTerminalShellDirectives", () => {
-  test("removes an inherited color opt-out and preserves explicit capabilities", () => {
+  test("removes an inherited color opt-out and parent harness session ids while preserving explicit capabilities", () => {
     expect(buildInteractiveTerminalShellDirectives({})).toEqual([
       "unset NO_COLOR",
-      `unset ${INHERITED_CLAUDE_SESSION_ENV_KEYS.join(" ")}`,
+      `unset ${INHERITED_HARNESS_SESSION_ENV_KEYS.join(" ")}`,
       `unset ${INHERITED_INSTANCE_ENV_KEYS.join(" ")}`,
       "export OPENSCOUT_CLIENT_INSTANCE=prod",
       'export COLORTERM="${COLORTERM:-truecolor}"',

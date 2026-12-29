@@ -444,7 +444,10 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
 
       // Direct Spine reads return messages and bounded activity items cleanly.
       expect([...store.readMessages(["msg_direct_1"]).keys()]).toEqual(["msg_direct_1"]);
+      let servedPendingTimer = false;
+      setTimeout(() => { servedPendingTimer = true; }, 1);
       expect((await store.listActivityItems({ limit: 10 })).some((item) => item.messageId === "msg_direct_1")).toBe(true);
+      expect(servedPendingTimer).toBe(true);
       expect(store.getCollaborationRecord("rec_direct_1")?.title).toBe("Ready?");
 
       // decodeLegacyJournalLine handles single entries, batches, and skips generation headers.

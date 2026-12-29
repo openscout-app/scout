@@ -129,7 +129,7 @@ const LOCAL_MCP_GROUP_APP_BACKING_TOOLS: Partial<
   Record<keyof typeof LOCAL_MCP_TOOL_GROUPS, readonly string[]>
 > = {
   work: ["scout_work_snapshot"],
-  tasks: ["scout_board_snapshot"],
+  tasks: ["scout_board_snapshot", "scout_flight_tail"],
 };
 
 export type LocalMcpProfile = {

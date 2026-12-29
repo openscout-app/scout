@@ -1,7 +1,27 @@
+import { setTimeout as pause } from "node:timers/promises";
 import { registryCountsSql, retiredActorPage, type RegistryCounts } from "./spine/schema.js";
 import { pinRegistry } from "./broker-cold-registry.js";
 import { ColdRegistry, matchingConversations, conversationDirectory } from "./registry.js";
 import { HISTORY_PAGE, SESSION_PAGE, REQUESTER_PAGE } from "./spine/session-index.js";
+import {
+  formatSpineThreadSnapshotMessages,
+  hydrateSpineThreadEventRows,
+  latestSpineThreadSeq,
+  listSpineMessageReactions,
+  listSpineThreadSnapshotFlights,
+  oldestSpineThreadSeq,
+  pruneSpineThreadEvents,
+  readSpineThreadEventRows,
+  readSpineThreadSnapshotMessageRows,
+  recordSpineCollaborationEventThreadEvent,
+  recordSpineCollaborationRecordThreadEvent,
+  recordSpineFlightThreadEvent,
+  recordSpineMessageThreadEvent,
+  removeSpineMessageReaction,
+  upsertSpineMessageReaction,
+  type SpineReactionLookup,
+  type SpineThreadEventHydrators,
+} from "./spine/thread-reactions.js";
 import { normalizeSpineInvocation, normalizeSpineFlight, normalizeSpineDelivery } from "./spine/shadow.js";
 import {
   flightCompletion,
@@ -17,11 +37,13 @@ import {
   type DurableAction,
   type FlightRecord,
   type InvocationRequest,
+  type MessageReactionRecord,
   type MessageRecord,
   type NodeDefinition,
   type ScoutDispatchRecord,
   type ThreadEventEnvelope,
   type ThreadSnapshot,
+  type WorkItemRecord,
 } from "@openscout/protocol";
 
 import type { ScoutBrokerMessageQuery } from "./broker-api.js";
@@ -52,7 +74,7 @@ import {
   type SpineCollection,
   type SpineRecordObject,
 } from "./spine/types.js";
-import { type ActivityItem, SQLiteControlPlaneStore, spineWorkRecord, workMigrationPhase, SPINE_WORK_COUNT } from "./sqlite-store.js";
+import { type ActivityItem, SQLiteControlPlaneStore, spineWorkRecord, spineWorkRecords, workMigrationPhase, SPINE_WORK_COUNT } from "./sqlite-store.js";
 
 const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
 const ACTIVE_WORK_ITEM_STATES = ["open", "working", "waiting", "review"] as const;
@@ -266,6 +288,43 @@ export class SpineBrokerStore {
     this.options.aux?.enableAuxMode();
     this.options.aux?.bindWorkAuthority(options.kernel.reader);
     this.mirror = options.kernel.createShadowMirror();
+    this.reconcileOpenAuxFlightsFromSpine();
+  }
+
+  /**
+   * Settle any legacy open aux `flights` rows once on boot now that
+   * `flight.record` writes exclusively to Spine. Without this, an aux flight
+   * still open at upgrade time would stay open forever, blocking legacy
+   * pruning and agent cleanup guards.
+   */
+  private reconcileOpenAuxFlightsFromSpine(): void {
+    const aux = this.options.aux;
+    if (!aux) return;
+    try {
+      const openRows = aux.readerDb.query<{ id: string }>(
+        "SELECT id FROM flights WHERE state NOT IN ('completed', 'failed', 'cancelled')",
+      ).all();
+      if (openRows.length === 0) return;
+      const now = Date.now();
+      const updateStmt = aux.writerDb.query(
+        "UPDATE flights SET state = ?1, completed_at = COALESCE(completed_at, ?2) WHERE id = ?3",
+      );
+      aux.runReplayTransaction(() => {
+        for (const { id } of openRows) {
+          const spineFlight = this.getFlight(id);
+          if (
+            spineFlight
+            && (spineFlight.state === "completed" || spineFlight.state === "failed" || spineFlight.state === "cancelled")
+          ) {
+            updateStmt.run(spineFlight.state, spineFlight.completedAt ?? now, id);
+          } else {
+            updateStmt.run("cancelled", now, id);
+          }
+        }
+      });
+    } catch (error) {
+      console.warn("[openscout-runtime] open aux flight reconciliation failed:", error);
+    }
   }
 
   get kernel(): SpineKernel {
@@ -596,22 +655,107 @@ export class SpineBrokerStore {
     }
 
     const threadEvents: ThreadEventEnvelope[] = [];
+    const hydrators = this.threadEventHydrators();
     if (auxEntries.length > 0 && this.options.aux) {
       const aux = this.options.aux;
       aux.runReplayTransaction(() => {
         for (const entry of auxEntries) {
-          if (entry.kind === "collaboration.record") {
-            threadEvents.push(...aux.recordCollaborationRecord(entry.record));
-          } else if (entry.kind === "collaboration.event.record") {
-            threadEvents.push(...aux.recordCollaborationEvent(entry.event));
-          } else {
-            applyAuxEntryToSqlite(aux, entry);
-          }
+          applyAuxEntryToSqlite(aux, entry);
         }
       });
     }
 
-    // Mirror message/flight thread watch events into aux thread_events table when aux SQLite is active.
+    // Authoritative Spine thread events for messages, flights, and collaboration
+    // records/events (zero dependency on aux conversations or aux thread_events).
+    const spineWriterDb = this.options.kernel.writer.db;
+    const preWriteAuxSeqFloors = new Map<string, number>();
+    const auxSeqFloorFor = (conversationId: string): number => {
+      if (!this.options.aux) return 0;
+      let floor = preWriteAuxSeqFloors.get(conversationId);
+      if (floor === undefined) {
+        try { floor = this.options.aux.latestThreadSeq(conversationId); } catch { floor = 0; }
+        preWriteAuxSeqFloors.set(conversationId, floor);
+      }
+      return floor;
+    };
+    for (const entry of entries) {
+      if (entry.kind === "message.record") {
+        const message = withoutAcceptanceEnvelope(entry.message);
+        const conversation = this.getConversation(message.conversationId);
+        if (conversation) {
+          const replyToActorId = message.replyToMessageId
+            ? this.getMessage(message.replyToMessageId)?.actorId
+            : undefined;
+          try {
+            threadEvents.push(recordSpineMessageThreadEvent(
+              spineWriterDb,
+              message,
+              conversation,
+              replyToActorId,
+              auxSeqFloorFor(conversation.id),
+              hydrators,
+            ));
+          } catch (error) {
+            console.warn("[openscout-runtime] spine message thread_event write failed:", error);
+          }
+        }
+      } else if (entry.kind === "flight.record") {
+        const invocation = this.getInvocation(entry.flight.invocationId);
+        const conversation = invocation?.conversationId
+          ? this.getConversation(invocation.conversationId)
+          : undefined;
+        if (conversation) {
+          try {
+            threadEvents.push(recordSpineFlightThreadEvent(
+              spineWriterDb,
+              entry.flight,
+              conversation,
+              auxSeqFloorFor(conversation.id),
+              hydrators,
+            ));
+          } catch (error) {
+            console.warn("[openscout-runtime] spine flight thread_event write failed:", error);
+          }
+        }
+      } else if (entry.kind === "collaboration.record") {
+        const conversation = entry.record.conversationId
+          ? this.getConversation(entry.record.conversationId)
+          : undefined;
+        if (conversation) {
+          try {
+            threadEvents.push(recordSpineCollaborationRecordThreadEvent(
+              spineWriterDb,
+              entry.record,
+              conversation,
+              auxSeqFloorFor(conversation.id),
+              hydrators,
+            ));
+          } catch (error) {
+            console.warn("[openscout-runtime] spine collaboration thread_event write failed:", error);
+          }
+        }
+      } else if (entry.kind === "collaboration.event.record") {
+        const record = this.getCollaborationRecord(entry.event.recordId);
+        const conversation = record?.conversationId
+          ? this.getConversation(record.conversationId)
+          : undefined;
+        if (conversation) {
+          try {
+            threadEvents.push(recordSpineCollaborationEventThreadEvent(
+              spineWriterDb,
+              entry.event,
+              conversation,
+              auxSeqFloorFor(conversation.id),
+              hydrators,
+            ));
+          } catch (error) {
+            console.warn("[openscout-runtime] spine collaboration event thread_event write failed:", error);
+          }
+        }
+      }
+    }
+
+    // Budget projections into aux SQLite while core entities live exclusively in Spine.
     if (this.options.aux) {
       const aux = this.options.aux;
       // Invocations and endpoints live only in Spine. Project their budget
@@ -624,20 +768,13 @@ export class SpineBrokerStore {
         catch { console.warn("[openscout-runtime] flight budget parent lookup failed"); }
       }
       for (const entry of spineEntries) {
-        if (entry.kind === "conversation.upsert") {
-          try { aux.upsertConversation(entry.conversation); } catch {}
-        } else if (entry.kind === "message.record") {
-          // Spine keeps the acceptance envelope; no aux reader uses it.
-          try { threadEvents.push(...aux.recordMessage(withoutAcceptanceEnvelope(entry.message))); } catch {}
-        } else if (entry.kind === "agent.endpoint.upsert") {
+        if (entry.kind === "agent.endpoint.upsert") {
           try { aux.recordEndpointBudgetObservations(entry.endpoint); }
           catch { console.warn("[openscout-runtime] endpoint budget projection failed"); }
         } else if (entry.kind === "flight.record") {
           try {
-            threadEvents.push(...aux.recordFlight(entry.flight, {
-              preserveCurrent: entry.preserveCurrent, invocation: parents?.get(entry.flight.invocationId),
-            }));
-          } catch { console.warn("[openscout-runtime] flight projection failed"); }
+            aux.recordFlightBudgetUsage(entry.flight, parents?.get(entry.flight.invocationId));
+          } catch { console.warn("[openscout-runtime] flight budget usage projection failed"); }
         }
       }
     }
@@ -1262,6 +1399,15 @@ export class SpineBrokerStore {
       : 100;
     const items: ActivityItem[] = [];
 
+    // These streams are independent reads. Do not hold the broker's HTTP loop
+    // through every cold conversation, flight and invocation page in one turn.
+    // Yield only between completed transactions, never with a cursor open.
+    let lastTurn = performance.now();
+    const yieldTurn = async () => {
+      await pause(1);
+      lastTurn = performance.now();
+    };
+
     // Messages (always indexed: by conversationId, by actorId, or across the most recent conversations)
     const msgRows: SpineRecordObject[] = [];
     if (options.conversationId || options.actorId || options.agentId) {
@@ -1276,6 +1422,7 @@ export class SpineBrokerStore {
       for (const conv of recentConvs) {
         const convId = typeof conv.id === "string" ? conv.id : "";
         if (!convId) continue;
+        if (performance.now() - lastTurn >= 8) await yieldTurn();
         msgRows.push(...this.collectionPages("message", { conversationId: convId }, perConvLimit));
       }
     }
@@ -1298,6 +1445,7 @@ export class SpineBrokerStore {
     }
 
     // Flights
+    await yieldTurn();
     const flightFilter: Record<string, unknown> = {};
     if (options.agentId) flightFilter.targetActorId = options.agentId;
     for (const row of this.collectionPages("flight", flightFilter, limit)) {
@@ -1327,6 +1475,7 @@ export class SpineBrokerStore {
     }
 
     // Invocations
+    await yieldTurn();
     const invFilter: Record<string, unknown> = {};
     if (options.conversationId) invFilter.conversationId = options.conversationId;
     else if (options.agentId) invFilter.targetActorId = options.agentId;
@@ -1366,12 +1515,29 @@ export class SpineBrokerStore {
     });
   }
 
+  /** These work items, read as one batch. An id with no work item is left out. */
+  getWorkItems(workIds: readonly string[]): WorkItemRecord[] {
+    return this.kernel.reader.readInternal(db => workMigrationPhase(db) === "spine_authoritative"
+      ? spineWorkRecords(db, workIds)
+      : (this.aux?.getCollaborationRecords(workIds) ?? []).filter((record): record is WorkItemRecord => record.kind === "work_item"));
+  }
+
   listCollaborationRecords(
     options?: Parameters<SQLiteControlPlaneStore["listCollaborationRecords"]>[0],
   ): CollaborationRecord[] {
-    return this.kernel.reader.readInternal(db => workMigrationPhase(db) === "spine_authoritative"
-      ? SQLiteControlPlaneStore.readCollaborationRecordsPage(this.aux?.readerDb, options, db)
-      : this.aux?.listCollaborationRecords(options) ?? []);
+    return this.kernel.reader.readInternal((db) => {
+      const resolvedOptions = options?.conversationId && options.includeThreads && !options.threadConversationIds
+        ? {
+          ...options,
+          threadConversationIds: db.query<{ id: string }>(
+            "SELECT id FROM conversation WHERE kind = 'thread' AND json_extract(data_json, '$.parentConversationId') = ?1",
+          ).all(options.conversationId).map((row) => row.id),
+        }
+        : options;
+      return workMigrationPhase(db) === "spine_authoritative"
+        ? SQLiteControlPlaneStore.readCollaborationRecordsPage(this.aux?.readerDb, resolvedOptions, db)
+        : this.aux?.listCollaborationRecords(resolvedOptions) ?? [];
+    });
   }
 
   listCollaborationEvents(
@@ -1467,14 +1633,94 @@ export class SpineBrokerStore {
     return this.options.aux?.listScoutDispatches(options) ?? [];
   }
 
-  // ── ThreadEventPlane Storage Interface ────────────────────────────────────
+  // ── ThreadEventPlane & Message Reactions (Spine-authoritative) ────────────
+
+  private threadEventHydrators(): SpineThreadEventHydrators {
+    const aux = this.options.aux;
+    return {
+      readMessages: (ids) => this.readMessages(ids),
+      readFlights: (ids) => this.readFlights(ids),
+      readCollaborationRecords: aux ? (ids) => aux.readCollaborationRecordsByIds(ids) : undefined,
+      readCollaborationEvents: aux ? (ids) => aux.readCollaborationEventsByIds(ids) : undefined,
+    };
+  }
+
+  private reactionLookup(): SpineReactionLookup {
+    return {
+      getMessage: (messageId) => this.getMessage(messageId),
+      getConversation: (conversationId) => this.getConversation(conversationId),
+      hasActor: (actorId) => Boolean(this.options.kernel.reader.get("actor", actorId).record),
+    };
+  }
+
+  upsertMessageReaction(input: {
+    channelId: string;
+    messageId: string;
+    actorId: string;
+    emoji: string;
+    createdAt: number;
+  }): { replayed: boolean } {
+    return upsertSpineMessageReaction(this.options.kernel.writer.db, this.reactionLookup(), input);
+  }
+
+  removeMessageReaction(input: {
+    channelId: string;
+    messageId: string;
+    actorId: string;
+    emoji: string;
+  }): { replayed: boolean } {
+    const spine = removeSpineMessageReaction(this.options.kernel.writer.db, this.reactionLookup(), input);
+    let auxDeleted = 0;
+    if (this.options.aux) {
+      try {
+        auxDeleted = this.options.aux.deleteLegacyMessageReaction({
+          messageId: input.messageId,
+          actorId: input.actorId,
+          emoji: input.emoji,
+        });
+      } catch {
+        auxDeleted = 0;
+      }
+    }
+    return { replayed: spine.deleted + auxDeleted === 0 };
+  }
+
+  listMessageReactions(channelId: string): MessageReactionRecord[] {
+    const spineRows = this.options.kernel.reader.readInternal((db) =>
+      listSpineMessageReactions(db, channelId),
+    );
+    const auxRows = this.options.aux ? this.options.aux.listMessageReactions(channelId) : [];
+    if (auxRows.length === 0) return spineRows;
+    if (spineRows.length === 0) return auxRows;
+    const merged = new Map<string, MessageReactionRecord>();
+    for (const row of auxRows) {
+      merged.set(`${row.messageId}\0${row.actorId}\0${row.emoji}`, row);
+    }
+    for (const row of spineRows) {
+      merged.set(`${row.messageId}\0${row.actorId}\0${row.emoji}`, row);
+    }
+    return [...merged.values()].sort((a, b) => a.createdAt - b.createdAt || a.emoji.localeCompare(b.emoji));
+  }
+
+  pruneThreadEvents(options: { cutoff: number; maxRows?: number }): number {
+    return pruneSpineThreadEvents(this.options.kernel.writer.db, options);
+  }
 
   async oldestThreadSeq(conversationId: string): Promise<number> {
-    return this.options.aux?.oldestThreadSeq(conversationId) ?? 0;
+    const spineOldest = this.options.kernel.reader.readInternal((db) =>
+      oldestSpineThreadSeq(db, conversationId),
+    );
+    const auxOldest = this.options.aux?.oldestThreadSeq(conversationId) ?? 0;
+    if (spineOldest > 0 && auxOldest > 0) return Math.min(spineOldest, auxOldest);
+    return spineOldest || auxOldest;
   }
 
   async latestThreadSeq(conversationId: string): Promise<number> {
-    return this.options.aux?.latestThreadSeq(conversationId) ?? 0;
+    const spineLatest = this.options.kernel.reader.readInternal((db) =>
+      latestSpineThreadSeq(db, conversationId),
+    );
+    const auxLatest = this.options.aux?.latestThreadSeq(conversationId) ?? 0;
+    return Math.max(spineLatest, auxLatest);
   }
 
   async listThreadEvents(options: {
@@ -1482,10 +1728,81 @@ export class SpineBrokerStore {
     afterSeq?: number;
     limit?: number;
   }): Promise<ThreadEventEnvelope[]> {
-    return this.options.aux?.listThreadEvents(options) ?? [];
+    const limit = options.limit ?? 500;
+    const hydrators = this.threadEventHydrators();
+    const rawSpineRows = this.options.kernel.reader.readInternal((db) =>
+      readSpineThreadEventRows(db, options),
+    );
+    const spineEvents = hydrateSpineThreadEventRows(rawSpineRows, hydrators);
+    if (!this.options.aux) return spineEvents;
+    const auxOldest = this.options.aux.oldestThreadSeq(options.conversationId);
+    const afterSeq = options.afterSeq ?? 0;
+    const firstSpineSeq = spineEvents[0]?.seq ?? Number.POSITIVE_INFINITY;
+    if (auxOldest === 0 || auxOldest >= firstSpineSeq) {
+      return spineEvents;
+    }
+    const auxEvents = this.options.aux.listThreadEvents({
+      conversationId: options.conversationId,
+      afterSeq,
+      limit,
+    });
+    if (auxEvents.length === 0) return spineEvents;
+    const byId = new Map<string, ThreadEventEnvelope>();
+    for (const event of auxEvents) {
+      if (event.seq >= firstSpineSeq) continue;
+      // Hydrate legacy aux thread_events against Spine so messages corrected or
+      // flights settled after the Seam 7 double-write cut never replay stale rows.
+      if (event.kind === "message.posted") {
+        const msgId = (event.payload as { message?: { id?: string } })?.message?.id;
+        const spineMsg = msgId ? this.getMessage(msgId) : undefined;
+        if (spineMsg) {
+          byId.set(event.id, { ...event, payload: { message: spineMsg } as ThreadEventEnvelope["payload"] });
+          continue;
+        }
+      } else if (event.kind === "flight.updated") {
+        const fltId = (event.payload as { flight?: { id?: string } })?.flight?.id;
+        const spineFlt = fltId ? this.getFlight(fltId) : undefined;
+        if (spineFlt) {
+          byId.set(event.id, { ...event, payload: { flight: spineFlt } as ThreadEventEnvelope["payload"] });
+          continue;
+        }
+      }
+      byId.set(event.id, event);
+    }
+    for (const event of spineEvents) {
+      byId.set(event.id, event);
+    }
+    return [...byId.values()]
+      .sort((a, b) => a.seq - b.seq)
+      .slice(0, limit);
   }
 
   async getThreadSnapshot(conversationId: string): Promise<ThreadSnapshot | null> {
-    return this.options.aux?.getThreadSnapshot(conversationId) ?? null;
+    const conversation = this.getConversation(conversationId);
+    if (!conversation) {
+      return null;
+    }
+    const latestSeq = await this.latestThreadSeq(conversationId);
+    const rawMessageRows = this.options.kernel.reader.readInternal((db) =>
+      readSpineThreadSnapshotMessageRows(db, conversation.id),
+    );
+    const messages = formatSpineThreadSnapshotMessages(
+      rawMessageRows,
+      conversation,
+      (row) => this.hydrateMessageRow(row),
+    );
+    const activeFlights = this.options.kernel.reader.readInternal((db) =>
+      listSpineThreadSnapshotFlights(db, conversation, spineRecordToFlight),
+    );
+    const collaboration = this.options.aux
+      ? this.options.aux.listThreadCollaboration(conversation)
+      : [];
+    return {
+      conversation,
+      latestSeq,
+      messages,
+      collaboration,
+      activeFlights,
+    };
   }
 }

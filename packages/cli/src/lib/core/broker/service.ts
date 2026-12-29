@@ -335,6 +335,8 @@ export type ScoutAskResult = {
   accepted?: boolean;
   deliveryMessage?: MessageRecord;
   usedBroker: boolean;
+  targetAgentId?: string;
+  targetSessionId?: string;
   flight?: ScoutFlightRecord;
   conversationId?: string;
   messageId?: string;
@@ -1186,7 +1188,7 @@ async function ensureTargetRelayAgentRegistered(
   }
 
   await syncBrokerBinding(baseUrl, snapshot, binding, {
-    includeEndpoint: binding.endpoint.state !== "waiting",
+    includeEndpoint: binding.endpoint.state !== "waiting" && binding.endpoint.state !== "offline",
   });
   return Boolean(binding);
 }
@@ -2864,6 +2866,8 @@ export async function deliverScoutAsk(input: {
     usedBroker: true,
     accepted: true,
     deliveryMessage: delivery.message,
+    targetAgentId: delivery.targetAgentId ?? delivery.receipt?.targetAgentId,
+    targetSessionId: delivery.targetSessionId ?? delivery.receipt?.targetSessionId,
     flight: delivery.flight,
     conversationId: delivery.conversation.id,
     messageId: delivery.message.id,

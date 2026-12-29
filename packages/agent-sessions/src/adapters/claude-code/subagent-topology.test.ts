@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { readClaudeSubagentTopology } from "./subagent-topology.ts";
+import { readClaudeSubagentTopology, readClaudeSubagentTopologyAsync } from "./subagent-topology.ts";
 
 const tempPaths = new Set<string>();
 
@@ -166,7 +166,7 @@ describe("readClaudeSubagentTopology", () => {
     ]));
   });
 
-  test("can filter direct subagent topology by parent session id", () => {
+  test("can filter direct subagent topology by parent session id", async () => {
     const home = makeTempHome();
     for (const [sessionId, agentId] of [["session-a", "a111"], ["session-b", "b222"]] as const) {
       const projectDir = join(home, ".claude", "projects", "-Users-you-dev-openscout");
@@ -178,10 +178,9 @@ describe("readClaudeSubagentTopology", () => {
       ]), "utf8");
     }
 
-    const topology = readClaudeSubagentTopology({
-      homeDir: home,
-      claudeSessionId: "session-b",
-    });
+    const options = { homeDir: home, claudeSessionId: "session-b", now: () => new Date(0) };
+    const topology = await readClaudeSubagentTopologyAsync(options);
+    expect(topology).toEqual(readClaudeSubagentTopology(options));
 
     expect(topology?.groups).toHaveLength(1);
     expect(topology?.groups[0]?.providerMeta?.claudeSessionId).toBe("session-b");
@@ -189,7 +188,7 @@ describe("readClaudeSubagentTopology", () => {
     expect(topology?.agents.some((agent) => agent.id.includes("session-b"))).toBe(true);
   });
 
-  test("streams multi-chunk and oversized noise lines without dropping subagent metadata or status", () => {
+  test("streams multi-chunk and oversized noise lines without dropping subagent metadata or status", async () => {
     const home = makeTempHome();
     const sessionId = "session-huge-lines";
     const agentId = "a999999999";
@@ -284,10 +283,9 @@ describe("readClaudeSubagentTopology", () => {
       },
     ]), "utf8");
 
-    const topology = readClaudeSubagentTopology({
-      homeDir: home,
-      claudeSessionId: sessionId,
-    });
+    const options = { homeDir: home, claudeSessionId: sessionId, now: () => new Date(0) };
+    const topology = await readClaudeSubagentTopologyAsync(options);
+    expect(topology).toEqual(readClaudeSubagentTopology(options));
 
     const subagent = topology?.agents.find((agent) => agent.role === "subagent");
     expect(subagent).toMatchObject({

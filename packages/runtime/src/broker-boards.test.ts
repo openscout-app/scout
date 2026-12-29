@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import type { CollaborationEvent, CollaborationRecord, FlightRecord, InvocationRequest, WorkItemRecord } from "@openscout/protocol";
+import { WORK_SWARM_NODE_METADATA_KEY, type CollaborationEvent, type CollaborationRecord, type FlightRecord, type InvocationRequest, type WorkItemRecord } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
 import { BrokerBoardService, type BoardRegistryView } from "./broker-boards.js";
@@ -207,6 +207,104 @@ describe("boards", () => {
     expect(() => boards.read("default", { ...next, filter: "claimed" })).toThrow("Invalid cursor");
     expect(boards.read("default", { filter: "blocked" }).cards).toMatchObject([{ workId: "wait", waitingOn: "Approval" }]);
     expect(boards.read("default", { filter: "ready", limit: 1 }).cards).toHaveLength(1);
+  });
+
+  test("reflects runtime state without observer-side age filters, hides dormant reviews by default, and surfaces them with includeDormant", async () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const NOW = 100 * DAY;
+    const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
+    const records: CollaborationRecord[] = [
+      // 1. Legacy failed run parked in `waiting` (must NOT be blocked or on the active board)
+      workItem({
+        id: "failed-zombie",
+        title: "Failed ask from 2 months ago",
+        state: "waiting",
+        waitingOn: {
+          kind: "failed_run",
+          cause: "harness_error",
+          flightId: "flt-dead",
+          retryable: false,
+          label: "harness_error: Inspect the failed run",
+        } as WorkItemRecord["waitingOn"],
+        createdAt: NOW - 60 * DAY,
+        updatedAt: NOW - 60 * DAY,
+      }),
+      // 2. Dormant human review aged by runtime lifecycle (hidden by default, shown with includeDormant)
+      workItem({
+        id: "dormant-review",
+        title: "Untouched review from 10 days ago",
+        state: "review",
+        acceptanceState: "pending",
+        requestedById: "operator",
+        createdAt: NOW - 10 * DAY,
+        updatedAt: NOW - 10 * DAY,
+        metadata: { dormantAt: NOW - DAY },
+      }),
+      // 3. Live `doing` item with a waiting flight (MUST be blocked)
+      workItem({
+        id: "live-flight-work",
+        title: "Active waiting flight",
+        state: "working",
+        createdAt: NOW - 20 * 60_000,
+        updatedAt: NOW - 10 * 60_000,
+      }),
+      // 4. Active swarm chain: step 2 waits on live step 1 (MUST be blocked)
+      workItem({
+        id: "swarm-step-2",
+        title: "Downstream task on live chain",
+        state: "waiting",
+        waitingOn: { kind: "condition", label: "Waiting on prerequisite tasks" },
+        createdAt: NOW - 15 * 60_000,
+        updatedAt: NOW - 5 * 60_000,
+        metadata: {
+          [WORK_SWARM_NODE_METADATA_KEY]: { rootWorkId: "swarm-root", key: "step-2", needs: ["live-flight-work"] },
+        },
+      }),
+    ];
+    for (const record of records) await runtime.upsertCollaboration(record);
+    const durableStore = boardTestStore();
+    const lifecycleRegistry = new WorkLifecycleRegistry();
+    const work = new BrokerWorkLifecycleService({
+      registry: lifecycleRegistry,
+      durableStore,
+      runtime,
+      listEvents: () => [],
+      listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((r): r is WorkItemRecord => r.kind === "work_item"),
+      childrenOf: () => [],
+      createId: (prefix) => `${prefix}-1`,
+      operatorActorId: "operator",
+      now: () => NOW,
+    });
+    const invocations: Record<string, InvocationRequest> = {
+      "inv-live": invocation("inv-live", "live-flight-work"),
+    };
+    const flights: Record<string, FlightRecord> = {
+      "flt-live": { id: "flt-live", invocationId: "inv-live", requesterId: "operator", targetAgentId: "agent-1", state: "waiting", startedAt: NOW - 10 * 60_000 },
+    };
+    const boards = new BrokerBoardService({
+      work,
+      defaultLifecycleId: lifecycleRegistry.defaultId,
+      now: () => NOW,
+      registry: () => ({
+        actors: {},
+        agents: {},
+        invocations,
+        flights,
+        endpoints: {},
+        collaborationRecords: runtime.peek().collaborationRecords,
+      }),
+      latestEvents: () => new Map(),
+    });
+
+    const blocked = boards.read("default", { filter: "blocked" });
+    expect(blocked.filterCounts).toEqual({ ready: 0, blocked: 2, claimed: 0 });
+    expect(blocked.cards.map((c) => c.workId).sort()).toEqual(["live-flight-work", "swarm-step-2"]);
+
+    const overview = boards.read("default");
+    expect(overview.cards.map((c) => c.workId).sort()).toEqual(["live-flight-work", "swarm-step-2"]);
+
+    const withDormant = boards.read("default", { includeDormant: true });
+    expect(withDormant.cards.map((c) => c.workId).sort()).toEqual(["dormant-review", "live-flight-work", "swarm-step-2"]);
   });
 
   test("an unknown board is a 404", async () => {

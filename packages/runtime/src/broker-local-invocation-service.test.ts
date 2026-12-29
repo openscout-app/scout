@@ -20,8 +20,10 @@ import {
   type FlightRecord,
   type InvocationRequest,
   type MessageRecord,
+  type WorkItemRecord,
 } from "@openscout/protocol";
 
+import { buildCodexEndpointSessionOptions } from "./local-agents.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import {
   BrokerLocalEndpointResolver,
@@ -181,6 +183,11 @@ function createHarness(input: {
     endpoint: AgentEndpoint,
     invocation: InvocationRequest,
     hooks?: {
+      onCodexSubmission?: (input: {
+        threadId: string;
+        method: "turn/start" | "turn/steer";
+        turnId?: string;
+      }) => Promise<void> | void;
       onSessionObserved?: (metadata: Record<string, unknown>) => Promise<void> | void;
       onProgress?: (summary: string) => Promise<void> | void;
       shouldContinue?: () => boolean;
@@ -188,6 +195,7 @@ function createHarness(input: {
       saveInPlaceCheckpoint?: (checkpoint: never) => Promise<void> | void;
     },
   ) => Promise<{ output: string; externalSessionId?: string; metadata?: Record<string, unknown> }>;
+  work?: WorkItemRecord;
   ensureResult?: { externalSessionId?: string | null; metadata?: Record<string, unknown> };
   ensureEndpoint?: (endpoint: AgentEndpoint) => Promise<{ externalSessionId?: string | null; metadata?: Record<string, unknown> }>;
   previousEndpoint?: AgentEndpoint;
@@ -284,7 +292,7 @@ function createHarness(input: {
         readCursors: {},
         invocations: {},
         flights,
-        collaborationRecords: {},
+        collaborationRecords: input.work ? { [input.work.id]: input.work } : {},
       }),
     },
     endpointResolver: {
@@ -1354,6 +1362,40 @@ describe("BrokerLocalInvocationService", () => {
       .toEqual({ harness: "claude", model: "claude-opus-5-5", reasoningEffort: "high" });
   });
 
+  test("foreground Codex gets the task title before startup and releases its writer when idle", async () => {
+    const work: WorkItemRecord = {
+      id: "work-1", kind: "work_item", title: "Style the session viewer", state: "working",
+      acceptanceState: "none", createdById: "operator", createdAt: 1, updatedAt: 1,
+    };
+    for (const [placement, workId, threadId, expectedName] of [
+      ["foreground", work.id, undefined, work.title],
+      ["foreground", undefined, undefined, "Review the viewer"],
+      ["foreground", work.id, "existing", undefined],
+      ["background", work.id, undefined, undefined],
+      ["attached", work.id, undefined, undefined],
+    ] as const) {
+      const observed: Array<string | undefined> = [];
+      const harness = createHarness({
+        work,
+        endpoint: testEndpoint({ transport: "codex_app_server", cwd: "/tmp/viewer",
+          metadata: { placement, sessionBacked: true, pendingExternalSession: !threadId, threadId } }),
+        async ensureEndpoint(endpoint) {
+          const options = buildCodexEndpointSessionOptions(endpoint);
+          observed.push(options.threadName);
+          expect(options.idleParkMs).toBe(placement === "foreground" ? 1_000 : 0);
+          return { externalSessionId: threadId ?? "new-thread" };
+        },
+        async invokeEndpoint(endpoint) {
+          observed.push(buildCodexEndpointSessionOptions(endpoint).threadName);
+          return { output: "done" };
+        },
+      });
+      harness.seedFlight(testFlight());
+      await harness.service.execute(testInvocation({ collaborationRecordId: workId, task: "## Review the viewer\nDetails" }));
+      expect(observed).toEqual([expectedName, expectedName]);
+    }
+  });
+
   test("records which Codex app-server served an attached session in the dispatch trace", async () => {
     const endpoint = testEndpoint({
       harness: "codex",
@@ -1694,6 +1736,79 @@ describe("BrokerLocalInvocationService", () => {
     }));
   });
 
+  test("promotes Codex thread identity onto the active endpoint as soon as turn/start is acknowledged", async () => {
+    const turnGate = deferred<void>();
+    const submittedGate = deferred<void>();
+    const threadId = "019ff3f8-7777-7572-990f-447725ffd349";
+    const sessionActor = testActor({
+      id: "session-prokofiev",
+      kind: "session",
+      displayName: "example-app-prokofiev",
+      handle: "project-prokofiev",
+    });
+    const endpoint = testEndpoint({
+      id: "endpoint-session-prokofiev",
+      agentId: sessionActor.id,
+      transport: "codex_app_server",
+      harness: "codex",
+      sessionId: sessionActor.id,
+      projectRoot: "/Users/you/dev/example-app",
+      cwd: "/Users/you/dev/example-app",
+      metadata: {
+        cardless: true,
+        placement: "background",
+        handle: "project-prokofiev",
+        sessionBacked: true,
+        pendingExternalSession: true,
+      },
+    });
+    let beforeTurnIdEndpoint: AgentEndpoint | undefined;
+    const harness = createHarness({
+      agent: null,
+      actor: sessionActor,
+      endpoint,
+      ensureResult: { externalSessionId: null },
+      async invokeEndpoint(_nextEndpoint, _invocation, hooks) {
+        await hooks?.onCodexSubmission?.({ threadId, method: "turn/start" });
+        beforeTurnIdEndpoint = harness.persistedEndpoints.at(-1);
+        await hooks?.onCodexSubmission?.({ threadId, method: "turn/start", turnId: "turn-1" });
+        submittedGate.resolve();
+        await turnGate.promise;
+        return { output: "first turn done", externalSessionId: threadId };
+      },
+      now: 40_000,
+    });
+
+    harness.seedFlight(testFlight({ targetAgentId: sessionActor.id }));
+    const execution = harness.service.execute(testInvocation({ targetAgentId: sessionActor.id }));
+
+    await submittedGate.promise;
+    expect(beforeTurnIdEndpoint?.metadata?.externalSessionId).toBeUndefined();
+    expect(harness.persistedEndpoints.at(-1)).toEqual(expect.objectContaining({
+      id: endpoint.id,
+      state: "active",
+      sessionId: sessionActor.id,
+      metadata: expect.objectContaining({
+        externalSessionId: threadId,
+        threadId,
+        pendingExternalSession: false,
+      }),
+    }));
+
+    turnGate.resolve();
+    await execution;
+
+    expect(harness.persistedFlights.at(-1)).toEqual(expect.objectContaining({
+      state: "completed",
+      metadata: expect.objectContaining({
+        dispatchAck: expect.objectContaining({
+          sessionId: threadId,
+          refinesSessionId: sessionActor.id,
+        }),
+      }),
+    }));
+  });
+
   test("adds originating message attachments to local invocation context", async () => {
     let capturedInvocation: InvocationRequest | null = null;
     const endpoint = testEndpoint({
@@ -1817,20 +1932,17 @@ describe("BrokerLocalInvocationService", () => {
     harness.seedFlight(testFlight());
     await harness.service.execute(testInvocation());
 
-    expect(harness.persistedFlights.map((flight) => flight.state)).toEqual(["running", "failed"]);
-    expect(harness.persistedEndpoints).toHaveLength(2);
-    expect(harness.persistedEndpoints[0]).toEqual(expect.objectContaining({
-      state: "active",
-    }));
-    expect(harness.persistedEndpoints[1]).toEqual(expect.objectContaining({
-      state: "working",
-      metadata: expect.objectContaining({
-        lastFailureStage: "dispatch_stalled",
-        lastError: "tmux dispatch for session session-live left the prompt in the composer after submit + 1 retry.",
-      }),
-    }));
-    expect(harness.statusMessages).toHaveLength(1);
-    expect(harness.persistedFlights.at(-1)?.metadata?.failureCause).toBe("harness_start");
+    expect(harness.persistedFlights.map(f => f.state)).toEqual(["running", "waiting"]);
+    const pending = harness.persistedFlights.at(-1);
+    expect(pending?.metadata?.dispatchOutcome).toEqual({
+      status: "submission_unknown", method: "tmux", reason: "dispatch_stalled", checkedAt: 32_000,
+    });
+    expect(pending?.completedAt).toBeUndefined();
+    expect(pending?.error).toBeUndefined();
+    expect(pending?.metadata?.dispatchStalledPaneTail).toBeUndefined();
+    expect(harness.endpointPersistence.at(-1)?.recoverQueuedFlights).toBe(false);
+    expect(harness.persistedEndpoints.map(e => e.state)).toEqual(["active", "working"]);
+    expect(harness.statusMessages).toEqual([]);
   });
 
   test("a logged-out harness fails the ask with the reason and keeps the endpoint routable", async () => {

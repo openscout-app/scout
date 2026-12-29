@@ -107,6 +107,7 @@ guarantee parallel execution.
   baseSha?: string;
   role?: string;
   lead?: string;
+  watch?: string | { setup?: string; every?: string; anchors?: string[]; paths?: string[]; /* any setup field */ };
   runId?: string;
   requestId?: string;
   requesterId?: string;
@@ -124,6 +125,13 @@ optional `currentDirectory` (it does not accept `promptFile`, `baseSha`,
 `connectionId`, `runId`, or `requesterId`; pass `--prompt-file` on CLI,
 `baseSha` / `connectionId` / `runId` via `--spec` or `POST /v1/work/start`, or
 `promptFile` on individual MCP `ask` / `reply` calls).
+
+Pass `watch` (`--watch <setup>`, `--watch-every`, `--watch-anchor`,
+`--watch-path`) to attach a [watcher](./crew.md#watcher-setups) to the mission.
+A dry run resolves it and returns it as `watch` with `assignmentId: null`. A
+setup that cannot run refuses the plan before anything starts. The watcher is
+attached before the first worker starts, and it stops when the mission is done
+or cancelled.
 
 ### Worker Selector Grammar
 
@@ -219,7 +227,11 @@ records, not automatic worker dispatches.** Every write accepts optional
   `model`, `needs`, `feedsBackTo`, `contextPaths` (prerequisites and feedback
   reference task keys or work IDs). Optional root fields: `summary`, `parentId`,
   `lifecycleId`, `conversationId`, `deputizeLead`, `requestId`. Returns IDs,
-  readiness, unmet needs, `readyWorkIds`, and `backEdges`.
+  readiness, unmet needs, `readyWorkIds`, and `backEdges`, and each task's
+  `harness`, `model`, `summary` and `host`. `host` is set when the lane names a
+  host that this runtime knows. MCP Apps hosts draw the result as
+  [the plan card](./mcp-apps.md#the-plan-card), which follows the tasks live.
+  `GET /v1/work/plan?workId=<rootWorkId>` reads the same state.
 - **`board_read`** — read-only inspection. Accepts `boardId`, `filter`
   (`blocked | ready | claimed`), `perColumn`, `column`, `cursor`,
   `closedSince`, `limit`. Returns boards, columns, transitions, cards, lease

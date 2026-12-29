@@ -82,3 +82,14 @@ test("approval baseline initializes a fresh owner root without granting trust", 
  expect(owner.openPairingOpportunity("request",Date.now()+1000,key,stamp).isOpen()).toBe(true);
  expect(owner.read()).toEqual({revision:0,peers:[]});
 });
+
+test("browser-scoped pairing opportunity persists peer scope while native peers omit scope", () => {
+ const owner=setup();
+ const stamp=owner.pairingAuthorityStamp();
+ expect(owner.openPairingOpportunity("account-room",Date.now()+1000,key,stamp,"browser").admit(key,"account-room",()=>true)).toBe(true);
+ expect(owner.openPairingOpportunity("qr-room",Date.now()+1000).admit(other,"qr-room",()=>true)).toBe(true);
+ const peers=owner.read().peers;
+ expect(peers.find(p=>p.publicKey===key)?.scope).toBe("browser");
+ expect(peers.find(p=>p.publicKey===other)?.scope).toBeUndefined();
+ expect(()=>owner.openPairingOpportunity("bad-room",Date.now()+1000,key,undefined,"invalid" as never)).toThrow("pairing_trust_invalid_pairing_opportunity");
+});

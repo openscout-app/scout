@@ -9,8 +9,8 @@ import { join } from "path";
 import { homedir } from "os";
 import { generateKeyPair, type KeyPair } from "./noise.js";
 import { randomUUID } from "node:crypto";
-import { pairingTrustOwner, type TrustedPeer } from "./trust-owner.js";
-export type { TrustedPeer } from "./trust-owner.js";
+import { pairingTrustOwner, type TrustedPeer, type TrustedPeerScope } from "./trust-owner.js";
+export type { TrustedPeer, TrustedPeerScope } from "./trust-owner.js";
 import { resolveOpenScoutPairingHome } from "../support-paths.js";
 
 // ---------------------------------------------------------------------------
@@ -117,6 +117,12 @@ export function refreshTrustedPeer(publicKey: string, lastSeen: string): void {
 
 export function isTrustedPeer(publicKeyHex: string): boolean {
   return loadTrustedPeers().has(publicKeyHex);
+}
+
+export function trustedPeerScope(publicKeyHex: string): TrustedPeerScope | null {
+  const peer = loadTrustedPeers().get(publicKeyHex);
+  if (!peer) return null;
+  return peer.scope === "browser" ? "browser" : "full";
 }
 
 // ---------------------------------------------------------------------------

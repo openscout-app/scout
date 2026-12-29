@@ -1,3 +1,4 @@
+import { tmuxPasteMatcher } from "./harness-adapter/tmux-paste.js";
 import type { LaunchScopes } from "./memory/session-bootstrap.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { existingCodexNativeSession } from "@openscout/agent-sessions/local";
@@ -66,7 +67,7 @@ import {
   readTmuxSessionExists,
   tmuxSessionsProbe,
 } from "./system-probes/index.js";
-import { idleAcpWorker, invokeAntigravityAcpAgent, shutdownAcpAgentSession } from "./acp-agent-invocation.js";
+import { existingAcpNativeSession, idleAcpWorker, invokeAntigravityAcpAgent, shutdownAcpAgentSession } from "./acp-agent-invocation.js";
 import { findHarnessEntry } from "./harness-catalog.js";
 import {
   answerClaudeStreamJsonQuestion,
@@ -150,6 +151,12 @@ import {
   compileCodexPermissionProfile,
   parseScoutPermissionProfile,
 } from "./permission-policy.js";
+import {
+  ANTIGRAVITY_ACP_ADAPTER_TYPE,
+  ANTIGRAVITY_HARNESS,
+  isAntigravityAcpTransport,
+} from "./harness-adapter/runtime-descriptors.js";
+import { RequesterWaitTimeoutError } from "./requester-timeout.js";
 import { deliverInPlace, probeInPlace } from "./in-place/deliver.js";
 import type { InPlaceCheckpoint } from "./in-place/checkpoint.js";
 import { inPlaceSessionForEndpoint, invokeSessionInPlace, IN_PLACE_HOLD_MS, IN_PLACE_REPLY_WAIT_MS } from "./in-place/invoke.js";
@@ -272,6 +279,7 @@ import {
   waitForReadyComposer,
   handleManagedTmuxPermission,
   tmuxPaneTailContainsPromptFragment,
+  tmuxPaneTailComposerState,
   tmuxPaneTailShowsClaudePromptAccepted,
   stripTerminalControlSequences,
   findActiveTmuxComposerAnchor,
@@ -723,6 +731,10 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
 
   if (value === "tmux") {
     return "tmux";
+  }
+
+  if (harness === "claude" && process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim() === "claude_stream_json") {
+    return "claude_stream_json";
   }
 
   return "tmux";
@@ -2651,8 +2663,13 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
       } : {}),
     },
     launchArgs: attachedCodexEndpointLaunchArgs(endpoint),
-    idleParkMs: 0,
+    // Release the operator's writer lock between turns. The adapter parks
+    // only durable, idle, Scout-owned threads and resumes the same id.
+    idleParkMs: endpoint.metadata?.placement === "foreground" ? 1_000 : 0,
+    threadName: endpoint.metadata?.placement === "foreground"
+      ? endpointMetadataString(endpoint, "initialTaskTitle") : undefined,
     minimalBackgroundMcp: endpoint.metadata?.placement === "background",
+    ...(endpoint.metadata?.noMcp === true ? { noMcp: true } : {}),
     ...(crewRole ? { crewRole } : {}),
     ...(isScoutbot ? { profiledScoutMcp: scoutbotMcpConfig() } : {}),
     approvalPolicy: attachedCodexApprovalPolicy(endpoint),
@@ -3096,6 +3113,29 @@ export async function sendTmuxPrompt(
   };
   await guardLivePermissionDialog();
   const effectiveStrategy = strategy ?? buildTmuxDispatchStrategy("claude", prompt);
+  const matchPaste = tmuxPasteMatcher(effectiveStrategy.harness);
+  // Preserve styles to distinguish idle suggestions from actual input.
+  const captureStyledFrame = async () => (await run(
+    ["capture-pane", "-pe", "-t", sessionName, "-S", "-80"],
+    { timeoutMs: 2_000, maxStdoutBytes: 256 * 1024 },
+  )).stdout;
+  if (matchPaste && tmuxPaneTailComposerState(await captureStyledFrame()) !== null) {
+    throw new DeliveryBlockedError({
+      stage: "in_place_unverified",
+      summary: "Waiting for an empty composer.",
+      message: "Scout could not confirm an empty input before pasting.",
+    });
+  }
+  // Once pasted, a missing or unsafe frame leaves delivery uncertain.
+  // Never turn a failed capture into a retry of the entire prompt.
+  const stalled = () => new DispatchStalledError({ sessionName, paneTail: "", retries: 0 });
+  const guardedPasteFrame = async () => {
+    const frame = await captureStyledFrame().catch(() => "");
+    if (classifyTmuxDispatchGuard(stripTerminalControlSequences(frame), effectiveStrategy.harness) !== "clear") {
+      throw stalled();
+    }
+    return frame;
+  };
   const bufferName = `openscout-prompt-${randomUUID()}`;
   let bufferOwned = true;
   try {
@@ -3112,12 +3152,22 @@ export async function sendTmuxPrompt(
     // paste-buffer -d deletes the buffer after consumption; no manual cleanup needed.
     bufferOwned = false;
 
-    // Let the target PTY drain the bracketed paste before the submit chord lands —
-    // without this gap, the submit keys can race the paste tail and get swallowed.
+    let pasted: string | null = null;
     await tmuxDispatchSleep(TMUX_PASTE_DRAIN_MS);
-    // Re-check immediately before sending submit keys so a dialog that opened
-    // during paste/drain can never receive an accidental Enter.
-    await guardLivePermissionDialog();
+    if (matchPaste) {
+      // tmux acknowledges the write, not consumption by Claude. Under load
+      // the first paint can lag both of the old, timer-based Enter attempts.
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const frame = await guardedPasteFrame();
+        pasted = matchPaste(frame, prompt);
+        if (pasted) break;
+        if (Date.now() >= deadline) throw stalled();
+        await tmuxDispatchSleep(TMUX_VERIFY_POLL_MS);
+      }
+    } else {
+      await guardLivePermissionDialog();
+    }
     await run(["send-keys", "-t", sessionName, ...effectiveStrategy.submit], { timeoutMs: 2_000 });
 
     // Sample twice: a fast probe at ~250ms catches the common-case clear; a
@@ -3132,7 +3182,13 @@ export async function sendTmuxPrompt(
 
     // Never send a blind retry Enter into a live permission dialog — doing so
     // could accept the highlighted option without an operator decision.
-    if (await guardLivePermissionDialog()) {
+    if (matchPaste) {
+      const frame = await guardedPasteFrame();
+      if (tmuxPaneTailComposerState(frame) === null) return { submitted: true, retries: 0 };
+      if (matchPaste(frame, prompt) !== pasted) {
+        throw stalled();
+      }
+    } else if (await guardLivePermissionDialog()) {
       return { submitted: true, retries: 0 };
     }
 
@@ -3182,6 +3238,7 @@ async function dispatchVerifiedAfter(
   await tmuxDispatchSleep(delayMs);
   const paneTail = await captureTmuxPaneTail(sessionName, TMUX_CAPTURE_TAIL_LINES, socketPath);
   if (!paneTail) {
+    if (tmuxPasteMatcher(strategy.harness)) return false;
     // Capture failed (session gone, tmux unavailable). Treat as verified to avoid
     // throwing a spurious stall — the broker's normal error paths will surface any
     // real session loss.
@@ -4528,6 +4585,51 @@ export async function startLocalAgent(input: StartLocalAgentInput): Promise<Scou
   return localAgentStatusFromRecord(targetAgentId, record, localAgentStatusSource(targetAgentId, finalOverrides));
 }
 
+async function stopOrInterruptTransport(
+  agentId: string,
+  normalizedRecord: ReturnType<typeof normalizeLocalAgentRecord>,
+  sessionName: string,
+  mode: "stop" | "interrupt",
+): Promise<void> {
+  if (normalizedRecord.transport === "codex_app_server") {
+    if (mode === "interrupt") {
+      await interruptCodexAppServerAgent({
+        ...codexAgentLocation(agentId, normalizedRecord),
+        sessionId: sessionName,
+      });
+    } else {
+      await shutdownCodexAppServerAgent({
+        ...codexAgentLocation(agentId, normalizedRecord),
+        sessionId: sessionName,
+      }, {
+        resetThread: true,
+      });
+    }
+  } else if (normalizedRecord.transport === "claude_stream_json") {
+    await shutdownClaudeStreamJsonAgent({
+      ...buildClaudeAgentSessionOptions(agentId, normalizedRecord),
+      sessionId: sessionName,
+    }, {
+      resetSession: mode === "stop",
+    });
+  } else if (normalizedRecord.transport === "pi_rpc") {
+    await shutdownPiRpcAgent({
+      ...buildPiAgentSessionOptions(agentId, normalizedRecord),
+      sessionId: sessionName,
+    });
+  } else if (isLazyAcpTransport(normalizedRecord.transport)) {
+    await shutdownAcpAgentSession({
+      adapterType: acpAdapterByTransport[normalizedRecord.transport],
+      sessionId: sessionName,
+      poolKey: localAgentAcpPoolKey(agentId, normalizedRecord),
+    });
+  } else if (mode === "interrupt") {
+    await execSystemFile("tmux", ["send-keys", "-t", sessionName, "C-c"], { timeoutMs: 2_000 });
+  } else {
+    await killAgentSession(sessionName);
+  }
+}
+
 export async function stopLocalAgent(agentId: string): Promise<ScoutLocalAgentStatus | null> {
   const [registry, overrides] = await Promise.all([
     readLocalAgentRegistry(),
@@ -4540,44 +4642,8 @@ export async function stopLocalAgent(agentId: string): Promise<ScoutLocalAgentSt
 
   const normalizedRecord = normalizeLocalAgentRecord(agentId, record);
   const sessionsToStop = new Set<string>([normalizedRecord.tmuxSession]);
-
-  if (normalizedRecord.transport === "codex_app_server") {
-    for (const sessionName of sessionsToStop) {
-      await shutdownCodexAppServerAgent({
-        ...codexAgentLocation(agentId, normalizedRecord),
-        sessionId: sessionName,
-      }, {
-        resetThread: true,
-      });
-    }
-  } else if (normalizedRecord.transport === "claude_stream_json") {
-    for (const sessionName of sessionsToStop) {
-      await shutdownClaudeStreamJsonAgent({
-        ...buildClaudeAgentSessionOptions(agentId, normalizedRecord),
-        sessionId: sessionName,
-      }, {
-        resetSession: true,
-      });
-    }
-  } else if (normalizedRecord.transport === "pi_rpc") {
-    for (const sessionName of sessionsToStop) {
-      await shutdownPiRpcAgent({
-        ...buildPiAgentSessionOptions(agentId, normalizedRecord),
-        sessionId: sessionName,
-      });
-    }
-  } else if (isLazyAcpTransport(normalizedRecord.transport)) {
-    for (const sessionName of sessionsToStop) {
-      await shutdownAcpAgentSession({
-        adapterType: acpAdapterByTransport[normalizedRecord.transport],
-        sessionId: sessionName,
-        poolKey: localAgentAcpPoolKey(agentId, normalizedRecord),
-      });
-    }
-  } else {
-    for (const sessionName of sessionsToStop) {
-      await killAgentSession(sessionName);
-    }
+  for (const sessionName of sessionsToStop) {
+    await stopOrInterruptTransport(agentId, normalizedRecord, sessionName, "stop");
   }
 
   return {
@@ -4598,7 +4664,7 @@ export async function interruptLocalAgent(agentId: string, expectedSessionId?: s
   if (expectedSessionId && sessionName !== expectedSessionId) return { ok: false, agentId };
 
   try {
-    await execSystemFile("tmux", ["send-keys", "-t", sessionName, "C-c"], { timeoutMs: 2_000 });
+    await stopOrInterruptTransport(agentId, normalizedRecord, sessionName, "interrupt");
     return { ok: true, agentId };
   } catch {
     return { ok: false, agentId };
@@ -4791,7 +4857,7 @@ function buildLocalAgentBinding(
       nodeId,
       harness: normalizeLocalAgentHarness(normalizedRecord.harness),
       transport: normalizedRecord.transport,
-      state: alive ? "idle" : "waiting",
+      state: alive ? "idle" : "offline",
       cwd: normalizedRecord.cwd,
       projectRoot,
       sessionId: normalizedRecord.tmuxSession,
@@ -4839,21 +4905,29 @@ function buildLocalAgentBinding(
 export const SCOUT_LAUNCHED_TMUX_OPTION = "@openscout-launched";
 
 export async function listScoutLaunchedTmuxSessions(): Promise<Set<string>> {
+  return new Set((await listScoutLaunchedTmuxActivity()).keys());
+}
+
+/**
+ * Scout's tmux sessions with the last output time of each one's window. A
+ * detached session's own `session_activity` never moves past its creation.
+ */
+export async function listScoutLaunchedTmuxActivity(): Promise<Map<string, number | null>> {
   try {
     const { stdout } = await execSystemFile(
       "tmux",
-      ["list-sessions", "-F", `#{session_name}|#{${SCOUT_LAUNCHED_TMUX_OPTION}}`],
+      ["list-sessions", "-F", `#{session_name}|#{window_activity}|#{${SCOUT_LAUNCHED_TMUX_OPTION}}`],
       { timeoutMs: 2_000, maxStdoutBytes: 512 * 1024 },
     );
-    const launched = new Set<string>();
+    const launched = new Map<string, number | null>();
     for (const line of stdout.split("\n")) {
-      const cut = line.lastIndexOf("|");
-      if (cut > 0 && line.slice(cut + 1).trim() === "1") launched.add(line.slice(0, cut));
+      const [, name, activity, tag] = /^(.+)\|(\d*)\|(.*)$/u.exec(line) ?? [];
+      if (name && tag?.trim() === "1") launched.set(name, activity ? Number(activity) * 1_000 : null);
     }
     return launched;
   } catch {
     // No tmux server, or tmux missing: nothing is provably Scout's.
-    return new Set();
+    return new Map();
   }
 }
 
@@ -4895,18 +4969,116 @@ export async function listRelayAgentTmuxSessionOwners(): Promise<Map<string, str
   return owners;
 }
 
+export async function markRelayAgentOverridesInactive(
+  agentIds: Iterable<string>,
+  inactiveAt = Date.now(),
+): Promise<number> {
+  const targets = new Set(agentIds);
+  if (targets.size === 0) return 0;
+  const overrides = await readRelayAgentOverrides();
+  let updated = 0;
+  for (const agentId of targets) {
+    const existing = overrides[agentId];
+    if (!existing || typeof existing.inactiveAt === "number") continue;
+    overrides[agentId] = { ...existing, inactiveAt };
+    updated += 1;
+  }
+  if (updated > 0) {
+    await writeRelayAgentOverrides(overrides);
+  }
+  return updated;
+}
+
+export async function clearRelayAgentOverrideInactive(agentId: string): Promise<boolean> {
+  const cleanId = agentId.trim();
+  if (!cleanId) return false;
+  const overrides = await readRelayAgentOverrides();
+  const existing = overrides[cleanId];
+  if (!existing || typeof existing.inactiveAt !== "number") return false;
+  const next = { ...existing };
+  delete next.inactiveAt;
+  overrides[cleanId] = next;
+  await writeRelayAgentOverrides(overrides);
+  return true;
+}
+
+function isProtectedRelayAgentOverride(
+  agentId: string,
+  override: RelayAgentOverride,
+  coreAgentIds: ReadonlySet<string>,
+): boolean {
+  if (override.source === "manifest") return true;
+  if (coreAgentIds.has(agentId) || (override.definitionId && coreAgentIds.has(override.definitionId))) return true;
+  if (typeof override.systemPrompt === "string" && override.systemPrompt.trim().length > 0) return true;
+  if (typeof override.projectConfigPath === "string" && override.projectConfigPath.trim().length > 0) return true;
+  if (override.threading !== undefined) return true;
+  return false;
+}
+
+/**
+ * Two-tier pruning for dormant `relay-agents.json` entries:
+ * 1. Immediate prune for dormant uncustomized non-manifest entries whose cwd
+ *    no longer exists on disk (respawn into a deleted directory cannot succeed).
+ * 2. Retention prune for dormant uncustomized manual entries past
+ *    `retentionDays` after `inactiveAt`.
+ * Manifest agents, core agents, and operator-customized entries stay dormant
+ * indefinitely so they remain respawnable on demand.
+ */
+export async function pruneDormantRelayAgentOverrides(input: {
+  now?: number;
+  retentionDays: number;
+  coreAgentIds?: ReadonlySet<string>;
+  excludeAgentIds?: ReadonlySet<string>;
+  exists?: (path: string) => boolean;
+}): Promise<{ prunedMissingCwd: string[]; prunedRetention: string[] }> {
+  const now = input.now ?? Date.now();
+  const coreAgentIds = input.coreAgentIds ?? new Set<string>();
+  const excluded = input.excludeAgentIds ?? new Set<string>();
+  const pathExists = input.exists ?? existsSync;
+  const retentionMs = input.retentionDays > 0 ? input.retentionDays * 24 * 60 * 60_000 : null;
+  const overrides = await readRelayAgentOverrides();
+  const prunedMissingCwd: string[] = [];
+  const prunedRetention: string[] = [];
+
+  for (const [agentId, override] of Object.entries(overrides)) {
+    if (excluded.has(agentId)) continue;
+    if (typeof override.inactiveAt !== "number") continue;
+    if (isProtectedRelayAgentOverride(agentId, override, coreAgentIds)) continue;
+
+    const cwd = (override.runtime?.cwd || override.projectRoot || "").trim();
+    if (cwd && !pathExists(cwd)) {
+      delete overrides[agentId];
+      prunedMissingCwd.push(agentId);
+      continue;
+    }
+
+    if (retentionMs !== null && override.source === "manual" && now - override.inactiveAt >= retentionMs) {
+      delete overrides[agentId];
+      prunedRetention.push(agentId);
+    }
+  }
+
+  if (prunedMissingCwd.length > 0 || prunedRetention.length > 0) {
+    await writeRelayAgentOverrides(overrides);
+  }
+  return { prunedMissingCwd, prunedRetention };
+}
+
 export async function loadRegisteredLocalAgentBindings(
   nodeId: string,
-  options: { ensureOnline?: boolean; agentIds?: string[]; harness?: AgentHarness } = {},
+  options: { ensureOnline?: boolean; agentIds?: string[]; harness?: AgentHarness; includeArchived?: boolean; includeInactive?: boolean } = {},
 ): Promise<LocalAgentBinding[]> {
   const [registry, overrides] = await Promise.all([
     readLocalAgentRegistry(),
     readRelayAgentOverrides(),
   ]);
   const requestedAgentIds = new Set((options.agentIds ?? []).filter(Boolean));
-  const selectedEntries = Object.entries(registry).filter(([agentId]) => (
-    requestedAgentIds.size === 0 || requestedAgentIds.has(agentId)
-  ));
+  const selectedEntries = Object.entries(registry).filter(([agentId]) => {
+    if (requestedAgentIds.size > 0) return requestedAgentIds.has(agentId);
+    if (!options.includeArchived && typeof overrides[agentId]?.archivedAt === "number") return false;
+    if (!options.includeInactive && typeof overrides[agentId]?.inactiveAt === "number") return false;
+    return true;
+  });
 
   const results = await Promise.all(selectedEntries.map(async ([agentId, record]) => {
     const baseRecord = overrides[agentId]?.projectRoot
@@ -4979,9 +5151,11 @@ export async function ensureLocalAgentBindingOnline(
   const registeredBinding = (await loadRegisteredLocalAgentBindings(nodeId, {
     agentIds: [agentId],
     ensureOnline: true,
+    includeInactive: true,
     harness: options.harness,
   }))[0];
   if (registeredBinding) {
+    await clearRelayAgentOverrideInactive(agentId).catch(() => false);
     return registeredBinding;
   }
 
@@ -5025,6 +5199,9 @@ export async function ensureLocalAgentBindingOnline(
     agentId,
     recordForHarness(localAgentRecordFromRelayAgentOverride(agentId, override), options.harness),
   );
+  if (typeof override.inactiveAt === "number") {
+    await clearRelayAgentOverrideInactive(agentId).catch(() => false);
+  }
 
   return buildLocalAgentBinding(
     agentId,
@@ -5054,8 +5231,18 @@ async function invokeFlatSessionInPlace(
     ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
   if (!session) return null;
   const agentRuntimeId = endpoint.agentId;
+  if (isAntigravityAcpTransport(endpoint.transport) && endpoint.metadata?.inPlace === true) {
+    await shutdownAcpAgentSession({
+      adapterType: ANTIGRAVITY_ACP_ADAPTER_TYPE,
+      sessionId: endpointRuntimeInstanceId(endpoint),
+      poolKey: endpoint.id,
+    }).catch(() => undefined);
+  }
+  const managedEndpointAlive = isAntigravityAcpTransport(endpoint.transport)
+    ? endpoint.metadata?.inPlace !== true && (await existingAcpNativeSession(endpoint.id)) !== undefined
+    : await isLocalAgentEndpointAliveAsync(endpoint);
   // An attached managed endpoint already owns the session.
-  if (await isLocalAgentEndpointAliveAsync(endpoint)) {
+  if (managedEndpointAlive) {
     const left = hooks.inPlaceCheckpoint?.() ?? null;
     if (flatSessionWasTypedInPlace(left)) {
       // An earlier runtime typed this ask where the session was open. Sending
@@ -5093,6 +5280,9 @@ async function invokeFlatSessionInPlace(
   const askedAt = nowSeconds();
   const marker = invocation.id;
   const tagged = (words: string) => withScoutTaskMarker(words, marker);
+  const queueIfBusy =
+    invocation.metadata?.deliveryMode === "queue"
+    || (invocation.execution as Record<string, unknown> | undefined)?.queue === true;
   const result = await invokeSessionInPlace({
     ...session,
     cwds: [endpoint.cwd, endpoint.projectRoot],
@@ -5102,6 +5292,7 @@ async function invokeFlatSessionInPlace(
     explicitReplyPrompt: tagged(buildLocalAgentNudge(agentRuntimeId, invocation, flightId)),
     marker,
     wake: invocation.action === "wake",
+    queueIfBusy,
     holdMs: inPlaceBudgetMs("OPENSCOUT_IN_PLACE_HOLD_MS", IN_PLACE_HOLD_MS),
     replyWaitMs: inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS),
   }, {
@@ -5343,6 +5534,7 @@ export async function invokeLocalAgentEndpoint(
     const result = await invokeClaudeStreamJsonAgent({
       ...buildClaudeEndpointSessionOptions(launchEndpoint),
       ...(crewRole ? { crewRole } : {}),
+      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       prompt,
     });
 
@@ -5376,18 +5568,130 @@ export async function invokeLocalAgentEndpoint(
 
   if (!existing && (endpoint.transport === "grok_acp" || endpoint.transport === "antigravity_acp")) {
     const antigravity = endpoint.transport === "antigravity_acp";
+    const requestedPlacement = invocation.execution?.placement ?? endpointMetadataString(endpoint, "placement");
+    const resumeSessionId = endpointMetadataString(endpoint, "externalSessionId") ?? endpointMetadataString(endpoint, "nativeSessionId");
+    const model = endpointMetadataString(endpoint, "model");
+    const reasoningEffort = endpointMetadataString(endpoint, "reasoningEffort");
+
+    // Context-aware interactive pairing / in-app review launch: when the caller
+    // requests `foreground` or `attached` placement for a fresh Antigravity
+    // conversation, open it inside the live Antigravity App view rather than
+    // spawning a background headless ACP worker.
+    if (antigravity && !resumeSessionId && (requestedPlacement === "foreground" || requestedPlacement === "attached")) {
+      const { ANTIGRAVITY_APP_LOCATION, askAntigravityApp } = await import("./harness-adapter/antigravity-app-socket.js");
+      const flightId = createLocalAgentFlightId();
+      const askedAt = nowSeconds();
+      const marker = invocation.id;
+      const createPrompt = invocation.action === "wake"
+        ? transcriptInvocationPrompt(invocation, agentRuntimeId)
+        : withScoutTaskMarker(buildLocalAgentNudge(agentRuntimeId, invocation, flightId), marker);
+      const created = await askAntigravityApp({
+        op: "create",
+        title: String(endpoint.metadata?.displayName ?? definitionId),
+        ...(model ? { model } : {}),
+        prompt: createPrompt,
+      });
+      if (!created.ok || !created.sessionId) {
+        throw new DeliveryBlockedError({
+          stage: "in_place_unreachable",
+          summary: "Antigravity App is not reachable for an in-app pairing session.",
+          message:
+            created.ok
+              ? "Antigravity App did not return a conversation ID."
+              : `${created.message} Open Antigravity App with the Scout plugin enabled to pair in the app view, or use background placement for headless execution.`,
+        });
+      }
+      await acpNativeSession?.(created.sessionId);
+      if (invocation.action === "wake") {
+        return {
+          output: "",
+          externalSessionId: created.sessionId,
+          metadata: {
+            nativeSurface: "antigravity_app",
+            placement: requestedPlacement,
+            lastInPlaceDelivery: {
+              via: "antigravity-app",
+              location: ANTIGRAVITY_APP_LOCATION,
+              surface: "protocol",
+              replySource: "none",
+              at: Date.now(),
+            },
+          },
+        };
+      }
+      const replyWaitMs = inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS);
+      const deadline = Date.now() + replyWaitMs;
+      let reader: SessionReplyReader | null = null;
+      while (Date.now() < deadline) {
+        if (hooks.shouldContinue?.() === false) {
+          return { output: "", externalSessionId: created.sessionId };
+        }
+        const explicit = localAgentReplyFromSnapshot(
+          await readBrokerReplySnapshot({ agentRuntimeId, invocation, askedAt, flightId }),
+          { agentRuntimeId, invocation, flightId, askedAt },
+        );
+        if (explicit !== null) {
+          return {
+            output: explicit,
+            externalSessionId: created.sessionId,
+            metadata: {
+              nativeSurface: "antigravity_app",
+              placement: requestedPlacement,
+              lastInPlaceDelivery: {
+                via: "antigravity-app",
+                location: ANTIGRAVITY_APP_LOCATION,
+                surface: "protocol",
+                replySource: "scout_reply",
+                at: Date.now(),
+              },
+            },
+          };
+        }
+        reader ??= await openSessionReplyReader({
+          sessionId: created.sessionId,
+          harness: ANTIGRAVITY_HARNESS,
+          marker,
+          fromOffset: 0,
+        }).catch(() => null);
+        if (reader) {
+          const holder = await readSessionHolderState(created.sessionId, ANTIGRAVITY_HARNESS, { outsideScout: true }).catch(() => null);
+          const reply = await reader.read({ idle: Boolean(holder?.idle) });
+          if (reply.state === "answered") {
+            return {
+              output: reply.text,
+              externalSessionId: created.sessionId,
+              metadata: {
+                nativeSurface: "antigravity_app",
+                placement: requestedPlacement,
+                lastInPlaceDelivery: {
+                  via: "antigravity-app",
+                  location: ANTIGRAVITY_APP_LOCATION,
+                  surface: "protocol",
+                  replySource: "transcript",
+                  at: Date.now(),
+                },
+              },
+            };
+          }
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+      }
+      throw new RequesterWaitTimeoutError({
+        label: String(endpoint.metadata?.displayName ?? agentRuntimeId),
+        timeoutMs: replyWaitMs,
+      });
+    }
+
     const { invokeGrokAcpAgent } = await import("./local-agents/acp-providers.js");
     const invoke = antigravity ? invokeAntigravityAcpAgent : invokeGrokAcpAgent;
     const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
     const sessionId = endpointRuntimeInstanceId(endpoint);
-    const model = endpointMetadataString(endpoint, "model");
-    const reasoningEffort = endpointMetadataString(endpoint, "reasoningEffort");
     const adapterOptions = acpModelOptions(model, reasoningEffort);
     const result = await invoke({
       sessionId,
       poolKey: endpoint.id,
       ...endpointBootstrap(launchEndpoint),
-      resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
+      resumeSessionId,
       cwd,
       prompt,
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
@@ -5601,6 +5905,7 @@ export async function invokeLocalAgentEndpoint(
           { transport: "claude_stream_json" },
         ),
       ),
+      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       prompt,
     });
 

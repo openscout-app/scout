@@ -9,7 +9,7 @@ import {
   resolveSessionTaskLink,
   type SessionTaskLink,
 } from "@openscout/protocol";
-import { db } from "./db.ts";
+import { db, spineDb } from "./db.ts";
 import {
   latestPerConversationArmsSql,
   pickLatestPerRequest,
@@ -112,6 +112,60 @@ export function querySessionTaskLinksForConversations(
 export function querySessionTaskLinksForAgents(agentIds: string[]): Map<string, SessionTaskLink> {
   const links = new Map<string, SessionTaskLink>();
   if (agentIds.length === 0) return links;
+  const spine = spineDb();
+  if (spine) {
+    let rows: Array<{
+      target_agent_id: string;
+      task: string | null;
+      collaboration_record_id: string | null;
+      action: string | null;
+      created_at_ms: number | null;
+    }>;
+    try {
+      rows = spine.prepare(
+        `SELECT target_agent_id, task, collaboration_record_id, action, created_at_ms
+         FROM (
+           SELECT
+             i.target_actor_id AS target_agent_id,
+             json_extract(i.data_json, '$.task') AS task,
+             json_extract(i.data_json, '$.collaborationRecordId') AS collaboration_record_id,
+             i.action,
+             i.created_at AS created_at_ms,
+             ROW_NUMBER() OVER (
+               PARTITION BY i.target_actor_id
+               ORDER BY i.created_at DESC, i.id DESC
+             ) AS rank
+           FROM invocation i
+           WHERE i.target_actor_id IN (SELECT value FROM json_each(?))
+             AND i.action != 'wake'
+         )
+         WHERE rank = 1`,
+      ).all(JSON.stringify(agentIds)) as typeof rows;
+    } catch (error) {
+      if (isMissingTable(error)) return links;
+      throw error;
+    }
+    const collabIds = [...new Set(rows.map((r) => r.collaboration_record_id).filter((id): id is string => Boolean(id)))];
+    const titles = new Map<string, string>();
+    if (collabIds.length > 0) {
+      try {
+        for (const r of db().prepare(
+          "SELECT id, title FROM collaboration_records WHERE id IN (SELECT value FROM json_each(?))",
+        ).all(JSON.stringify(collabIds)) as Array<{ id: string; title: string }>) {
+          titles.set(r.id, r.title);
+        }
+      } catch {
+        // optional title lookup
+      }
+    }
+    for (const row of rows) {
+      links.set(row.target_agent_id, linkFromRow({
+        ...row,
+        work_item_title: row.collaboration_record_id ? (titles.get(row.collaboration_record_id) ?? null) : null,
+      }));
+    }
+    return links;
+  }
   let rows: TaskLinkRow[];
   try {
     rows = db().prepare(

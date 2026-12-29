@@ -10,7 +10,7 @@ export type TailAttribution = "scout-managed" | "hudson-managed" | "unattributed
 /** @deprecated Use TailAttribution for the `harness` field. */
 export type TailHarness = TailAttribution;
 
-export type TailDiscoveryScope = "hot" | "shallow" | "deep";
+export type TailDiscoveryScope = "hot" | "shallow" | "deep" | "all";
 
 export type TailDiscoveryOptions = {
   force?: boolean;
@@ -54,6 +54,8 @@ export type TailEvent = {
 export type DiscoveredProcess = {
   /** When supplied, only a proven native session can be associated with this process. */
   nativeSessionId?: string | null;
+  /** When one host process (e.g. Antigravity's language_server) holds multiple live session locks. */
+  nativeSessionIds?: readonly string[] | null;
   pid: number;
   ppid: number;
   command: string;
@@ -147,6 +149,12 @@ export type DiscoveredTranscript = {
   lastEventAt?: number | null;
   /** The latest model the session's transcript has named, once Scout has read one. */
   model?: string;
+  /** True when an active OS process/presence lock currently holds this session open. */
+  isOpen?: boolean;
+  /** Concrete Antigravity/harness surface store owning the session on disk, when distinct. */
+  surface?: "desktop" | "cli" | "ide" | null;
+  /** True when the session's transcript file has not flushed yet (DB/lock-only early stage). */
+  transcriptPending?: boolean;
   mtimeMs: number;
   size: number;
 };
@@ -246,5 +254,8 @@ export interface TranscriptSource<LineEvents extends ParsedTailEvents = TailEven
    * this state in place of the file's size and mtime, and calls `parseFile`
    * with empty text: the source reads the session's own rows.
    */
-  readStoreState?(transcript: DiscoveredTranscript): TranscriptStoreState | null | undefined;
+  readStoreState?(transcript: DiscoveredTranscript): TranscriptStoreState | null | undefined
+    | Promise<TranscriptStoreState | null | undefined>;
+  /** Store-backed replay may need to wait for a dedicated database reader. */
+  parseStore?(ctx: TailContext): Promise<ParsedTailEvents>;
 }

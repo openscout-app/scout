@@ -7,6 +7,7 @@ import {
   interruptEndpointTurn,
   isInterruptibleLocalEndpoint,
   isSafeTargetPid,
+  makeManagedAgentsSessionEndpoint,
   makeObservedSessionEndpoint,
   resolveRemoteFlightExecutionNodeId,
   resolveTmuxSessionTarget,
@@ -872,5 +873,41 @@ describe("broker turn actuator", () => {
       transport: "codex-daemon",
     });
     expect(guiCalls).toEqual([]);
+  });
+
+  test("Rung 1: managed_agents endpoints steer and interrupt through cloud protocol", async () => {
+    const endpoint = makeManagedAgentsSessionEndpoint({
+      sessionId: "sesn_014ymJaV6VrVE4b3ErmXizRi",
+      nodeId: "node-local",
+    });
+    expect(isInterruptibleLocalEndpoint(endpoint)).toBe(true);
+    const steered: Array<{ sessionId: string; prompt: string }> = [];
+    const interrupted: string[] = [];
+    const deps: BrokerTurnActuatorDeps = {
+      readRegistry: async () => ({}),
+      steerManagedAgents: async (sessionId, prompt) => {
+        steered.push({ sessionId, prompt });
+        return { ok: true, sessionId, code: "accepted", detail: "Sent user.message." };
+      },
+      interruptManagedAgents: async (sessionId) => {
+        interrupted.push(sessionId);
+        return { ok: true, sessionId, code: "accepted", detail: "Sent user.interrupt." };
+      },
+    };
+
+    expect(await steerEndpointTurn(endpoint, "Switch to plan B", {}, deps)).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "protocol:managed_agents_steer",
+      transport: "managed_agents",
+    });
+    expect(await interruptEndpointTurn(endpoint, {}, deps)).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "protocol:managed_agents_interrupt",
+      transport: "managed_agents",
+    });
+    expect(steered).toEqual([{ sessionId: "sesn_014ymJaV6VrVE4b3ErmXizRi", prompt: "Switch to plan B" }]);
+    expect(interrupted).toEqual(["sesn_014ymJaV6VrVE4b3ErmXizRi"]);
   });
 });

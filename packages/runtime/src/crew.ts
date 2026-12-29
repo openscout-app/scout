@@ -25,6 +25,8 @@ import {
   type ResolvedCrewRole,
   type SanitizedCrewLayer,
   type ScoutRuntimeSpec,
+  type WatchAttachment,
+  type WatchSetup,
 } from "@openscout/protocol";
 
 import {
@@ -50,6 +52,8 @@ export interface LoadedCrewState {
   activePreset?: string;
   roles: Record<string, ResolvedCrewRole>;
   presets: Record<string, CrewPreset>;
+  setups: Record<string, WatchSetup>;
+  watchers: WatchAttachment[];
   issues: CrewConfigIssue[];
 }
 
@@ -280,6 +284,8 @@ export function loadCrewState(options: {
     ...(merged.activePreset ? { activePreset: merged.activePreset } : {}),
     roles: merged.roles,
     presets: merged.presets,
+    setups: merged.setups,
+    watchers: merged.watchers,
     issues,
   };
 }
@@ -296,7 +302,16 @@ export type CrewWriteConfig = {
   activePreset?: string;
   roles: Record<string, CrewRolePartialOverride>;
   presets?: Record<string, CrewPreset>;
+  /** Written back exactly as read, so `crew set` never drops an entry it could not parse. */
+  setups?: unknown;
+  watchers?: unknown;
 };
+
+/** The watcher keys of a crew.json, untouched. */
+function rawWatchKeys(data: unknown): Pick<CrewWriteConfig, "setups" | "watchers"> {
+  const { setups, watchers } = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  return { ...(setups !== undefined ? { setups } : {}), ...(watchers !== undefined ? { watchers } : {}) };
+}
 
 function formatCrewConfigJson(config: CrewConfig | CrewWriteConfig): string {
   const payload: CrewWriteConfig = {
@@ -304,6 +319,8 @@ function formatCrewConfigJson(config: CrewConfig | CrewWriteConfig): string {
     ...(config.activePreset ? { activePreset: config.activePreset } : {}),
     roles: config.roles,
     ...(config.presets && Object.keys(config.presets).length > 0 ? { presets: config.presets } : {}),
+    ...(config.setups !== undefined ? { setups: config.setups } : {}),
+    ...(config.watchers !== undefined ? { watchers: config.watchers } : {}),
   };
   return `${JSON.stringify(payload, null, 2)}\n`;
 }
@@ -365,6 +382,7 @@ function readTargetCrewConfigForWrite(options: {
           ...(layer.activePreset ? { activePreset: layer.activePreset } : {}),
           roles: layer.roles,
           presets: layer.presets,
+          ...rawWatchKeys(raw.data),
         },
       };
     }
@@ -374,8 +392,8 @@ function readTargetCrewConfigForWrite(options: {
   const path = options.globalPath ?? resolveGlobalCrewConfigPath(options.env);
   assertNotSymlinkTarget(path, "crew config");
   const raw = readRawJsonFileSafe(path, "global");
-  const config = raw.exists
-    ? sanitizeCrewConfig(raw.data, { source: "global", path }).config
+  const config: CrewWriteConfig = raw.exists
+    ? { ...sanitizeCrewConfig(raw.data, { source: "global", path }).config, ...rawWatchKeys(raw.data) }
     : createEmptyCrewConfig();
   return { path, config };
 }

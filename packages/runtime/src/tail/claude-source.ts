@@ -10,6 +10,11 @@ import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent
 import { claudeProjectForPath, claudeProjectRoots, claudeProjectsRoot, hubLabelForPath } from "../claude-projects.js";
 import { resolveTailThinkingMode } from "../user-config.js";
 import { discoverClaudeProcesses } from "./discover.js";
+import {
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  TAIL_METADATA_CACHE_LIMIT,
+} from "./lifecycle-policy.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
 import {
   offsetPastLastNewline,
@@ -32,15 +37,9 @@ import type {
 
 const SOURCE_NAME = "claude";
 const MAX_SUMMARY_LEN = 200;
-const DEFAULT_HOT_DISCOVERY_WINDOW_MS = 10 * 60 * 1000;
-const DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DEEP_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_HOT_DISCOVERY_LIMIT = 64;
-const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 160;
-const DEFAULT_DEEP_DISCOVERY_LIMIT = 160;
 const HEAD_READ_BYTES = 256 * 1024;
 const TAIL_READ_BYTES = 512 * 1024;
-const METADATA_CACHE_LIMIT = 512;
+const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 
 type TranscriptMetadata = {
   cwd: string | null;
@@ -115,32 +114,12 @@ function pickMostRecentJsonl(dir: string): string | null {
   return best ? join(dir, best.name) : null;
 }
 
-function readPositiveIntEnv(names: string[], fallback: number): number {
-  for (const name of names) {
-    const raw = Number.parseInt(process.env[name] ?? "", 10);
-    if (Number.isFinite(raw) && raw > 0) return raw;
-  }
-  return fallback;
-}
-
-function discoveryWindowMs(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_WINDOW_MS
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_WINDOW_MS
-      : DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_WINDOW_MS`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_WINDOW_MS"], fallback);
+function discoveryCutoffMs(scope: TailDiscoveryScope): number {
+  return resolveTailDiscoveryCutoffMs(scope);
 }
 
 function discoveryLimit(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_LIMIT
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_LIMIT
-      : DEFAULT_SHALLOW_DISCOVERY_LIMIT;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_LIMIT`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_LIMIT"], fallback);
+  return resolveTailDiscoveryLimit(scope);
 }
 
 function readFileHead(filePath: string): string {
@@ -401,7 +380,7 @@ async function listRecentClaudeProjectTranscripts(
   root: string,
   scope: TailDiscoveryScope,
 ): Promise<ClaudeTranscriptFile[]> {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
+  const cutoff = discoveryCutoffMs(scope);
   const found: ClaudeTranscriptFile[] = [];
   const projectDirs = await readdir(root).catch(emptyIfMissing);
 

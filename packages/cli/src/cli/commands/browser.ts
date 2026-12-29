@@ -253,6 +253,15 @@ function renderReadiness(report: Readiness): string {
   ].filter(Boolean).join("\n");
 }
 
+function renderStatusReport(report: ScoutProfileSetupReport, summary: Readiness): string {
+  if (summary.recommendedAdapter) {
+    const others = summary.readyAdapters.slice(1);
+    const extra = others.length ? ` (also available: ${others.join(", ")})` : "";
+    return `Browser ready: ${summary.recommendedAdapter}${extra}\n${renderReadiness(summary)}`;
+  }
+  return renderSetupReport(report, summary);
+}
+
 function renderSetupReport(report: ScoutProfileSetupReport, summary: Readiness): string {
   const state = report.ok ? "is ready to drive" : "is not set up yet";
   return `${report.dryRun ? "Dry run: " : ""}Chrome profile '${report.profileDirectory}' ${state}\n${renderReadiness(summary)}`;
@@ -288,7 +297,7 @@ export async function runBrowserCommand(
     const lease = router.currentLease();
     const setup = await setupScoutProfile({ dryRun: true });
     const summary = readiness(adapters, setup);
-    context.output.writeValue({ adapters, lease, setup, readiness: summary }, () => renderSetupReport(setup, summary));
+    context.output.writeValue({ adapters, lease, setup, readiness: summary }, () => renderStatusReport(setup, summary));
     return;
   }
 

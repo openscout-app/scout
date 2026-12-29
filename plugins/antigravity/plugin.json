@@ -1,19 +1,19 @@
 {
-  "name": "scout-antigravity",
-  "displayName": "Scout for Antigravity",
-  "version": "0.2.0",
-  "description": "Add external Scout agents to /swarm with swarm-liaison. Includes lifecycle hooks, scout-listener, and optional hosted chat.",
+  "name": "scout",
+  "displayName": "Scout",
+  "version": "0.3.0",
+  "description": "Coordinate with local and mesh coding agents over Scout, run Antigravity over ACP, bring external agents into /swarm with swarm-liaison, and publish work with /show.",
+  "logo": "assets/logo.svg",
   "author": {
     "name": "OpenScout",
     "url": "https://openscout.app"
   },
-  "homepage": "https://openscout.app",
+  "homepage": "https://openscout.app/agy",
   "repository": "https://github.com/openscout-app/scout",
+  "license": "Apache-2.0",
   "suggestedPrompts": [
     "Preview a Scout Swarm review panel across my configured Scout Crew roles",
-    "Show blocked and ready work on my Scout Board",
     "Show me Scout Radar across all my mesh hosts and peek any active sessions",
-    "Show an architecture diagram or before/after preview inline with Scout",
     "Add Kimi to this /swarm as @sc-kimi via Scout"
   ]
 }

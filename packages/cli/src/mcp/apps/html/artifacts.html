@@ -3,752 +3,1619 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Scout Overview</title>
+<title>Scout</title>
 <style>
 :root{--c-bg:var(--color-background-primary, oklch(0.998 0.001 286));--c-ink:var(--color-text-primary, oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary, oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.475 0.0138 285.9) 62%, oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.82 0.008 286) 48%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.82 0.008 286) 85%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.22 0.004 286) 3.5%, oklch(0.998 0.001 286)));--c-ok:var(--color-text-success, oklch(0.54 0.13 155));--c-warn:var(--color-text-warning, oklch(0.72 0.15 85));--c-bad:var(--color-text-danger, oklch(0.62 0.19 25));color-scheme:light;
 --sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
---fs:13px;--rh:34px;--bh:30px;--br:var(--border-radius-md,8px)}
+--fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
 :root[data-theme="dark"]{--c-bg:var(--color-background-primary, oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary, oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary, oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.79 0.0129 286.1) 55%, oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 55%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 90%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.96 0.0013 286.4) 5%, oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success, oklch(0.76 0.115 155));--c-warn:var(--color-text-warning, oklch(0.82 0.15 85));--c-bad:var(--color-text-danger, oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
 html::-webkit-scrollbar{display:none}
-body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:var(--c-ink);-webkit-font-smoothing:antialiased}
+body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-variant-numeric:tabular-nums;color:var(--c-ink);-webkit-font-smoothing:antialiased}
 [hidden]{display:none!important}
-.card{padding:2px 4px 6px;min-width:0}
-.c-hd{display:flex;align-items:center;gap:7px;min-height:24px;min-width:0}
-.scout-mark{width:14px;height:14px;flex:none;color:var(--c-ink)}
-.c-name{font-weight:500;white-space:nowrap}
-.c-scope{color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.c-fresh{margin-left:auto;padding-left:8px;font:11px var(--mono);color:var(--c-faint);white-space:nowrap}
-.c-grp{font-size:11px;color:var(--c-muted);margin:10px 0 0;display:flex;gap:6px}
-.c-grp span{color:var(--c-faint)}
-.c-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto;column-gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line);padding:5px 4px;margin:0 -4px;border-radius:6px}
-.c-grp+.c-row{border-top-color:transparent}
-.c-tall{align-items:start}
-.c-tall .c-dot{margin-top:calc((var(--fs) * 1.45 - 7px) / 2)}
-.c-pick{cursor:pointer}
-.c-pick:hover,.c-row.sel{background:var(--c-hover)}
-.c-dot{width:7px;height:7px;border-radius:50%;justify-self:center;background:var(--c-faint)}
-.c-dot.need{background:var(--c-warn)}
-.c-dot.work{background:var(--c-ok)}
-.c-dot.bad{background:var(--c-bad)}
-.c-dot.done{background:var(--c-muted)}
-.c-dot.off{background:transparent;box-shadow:inset 0 0 0 1.5px var(--c-faint)}
-.c-main{min-width:0}
-.c-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.c-m{color:var(--c-muted);font-size:calc(var(--fs) - 1px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.c-ask{font:calc(var(--fs) - 1.5px)/1.45 var(--mono);background:var(--c-inset);border-radius:6px;padding:3px 7px;margin-top:3px;overflow-wrap:anywhere;white-space:pre-wrap}
-.c-age{font:11px var(--mono);color:var(--c-faint);white-space:nowrap;align-self:start;padding-top:2px}
-.c-ft{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
-.c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
-.c-acts{display:flex;gap:8px;margin-left:auto}
-.c-build{font:10.5px var(--mono);border:1px solid var(--c-line2);border-radius:4px;padding:0 4px;line-height:16px}
-.c-build.stale{border-color:var(--c-warn);color:var(--c-warn)}
-.c-btn{font:inherit;font-size:calc(var(--fs) - .5px);min-height:var(--bh);padding:0 12px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
+.card{padding:2px 4px 6px;min-width:0;max-width:960px}
+.scout-mark{width:16px;height:16px;flex:none;color:var(--c-ink);opacity:.9}
+.c-grp{font-size:11px;font-weight:500;color:var(--c-muted);margin:10px 0 2px;display:flex;gap:6px}
+.c-grp span{font-weight:400;color:var(--c-faint)}
+.c-dot{width:7px;height:7px;border-radius:50%;justify-self:center;background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-line2)}
+.c-dot.need{background:var(--c-warn);box-shadow:none}
+.c-dot.work{background:transparent;box-shadow:inset 0 0 0 1.6px var(--c-ink)}
+.c-dot.bad{background:var(--c-bad);box-shadow:none}
+.c-dot.done{background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-muted)}
+.c-dot.off{background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-line2)}
+.c-t{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-m{color:var(--c-muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-more{font-size:12px;color:var(--c-muted);border-top:1px solid var(--c-line);padding:6px 2px 0;margin-top:2px}
+.c-ft{display:flex;align-items:center;gap:8px;margin-top:8px;padding-top:6px;border-top:1px solid var(--c-line);flex-wrap:wrap}
+.c-note{font-size:12px;color:var(--c-muted);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.c-acts{display:flex;gap:6px;margin-left:auto}
+.c-build{font:11px var(--mono);color:var(--c-muted)}
+.c-build.stale{color:var(--c-warn)}
+.c-btn{font:inherit;font-size:12px;font-weight:500;min-height:var(--bh);padding:0 10px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
 .c-btn:hover:not([disabled]){background:var(--c-hover)}
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
-.c-btn:focus-visible, .c-pick:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
-.c-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:10px 0 2px}
-.c-stat{min-width:0;border-top:1px solid var(--c-line);padding-top:6px}
-.c-stat b{display:block;font:500 calc(var(--fs) + 5px)/1.25 var(--sans);font-variant-numeric:tabular-nums}
-.c-stat span{display:block;font-size:11px;color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.c-stat.need b{color:var(--c-warn)}
-.c-empty{color:var(--c-muted);padding:12px 0 4px;border-top:1px solid var(--c-line);margin-top:10px;overflow-wrap:anywhere}
-.c-empty b{color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
-.c-cmd{font:calc(var(--fs) - 1px) var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
+.c-btn:focus-visible, .c-tab:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
+.c-kv{display:grid;grid-template-columns:72px minmax(0,1fr);gap:4px 10px;margin:8px 0 0;font-size:12px}
+.c-kv dt{color:var(--c-muted)}
+.c-kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.c-tabs{display:flex;flex-wrap:wrap;gap:2px;margin:8px 0 4px;background:var(--c-inset);border-radius:var(--br);padding:2px;width:max-content;max-width:100%}
+.c-tab{font:inherit;font-size:12px;border:0;background:transparent;color:var(--c-muted);padding:3px 9px;border-radius:5px;cursor:pointer;white-space:nowrap}
+.c-tab[aria-pressed="true"]{background:var(--c-bg);color:var(--c-ink);font-weight:500;box-shadow:0 0 0 1px var(--c-line2)}
+.c-tab b{font-weight:500;font-size:11px;color:var(--c-muted);margin-left:4px}
+.c-opts{margin:8px 0 0;padding-left:20px;color:var(--c-muted);font-size:12px}
+.c-opts li{margin:3px 0;overflow-wrap:anywhere}
+.c-opts b{color:var(--c-ink);font-weight:500}
+.c-empty{font-size:12px;color:var(--c-muted);padding:8px 2px 2px;overflow-wrap:anywhere}
+.c-empty b{font-size:13px;color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
+.c-cmd{font:12px var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
 .c-sel{user-select:all;-webkit-user-select:all}
-.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:8px;overflow-wrap:anywhere}
+.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:6px;overflow-wrap:anywhere}
 .c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
-.c-skel{margin-top:6px}
+.c-skel{margin-top:4px}
 .c-skrow{display:grid;grid-template-columns:12px minmax(0,1fr) 36px;gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line)}
+.c-skrow:first-child{border-top-color:transparent}
 .c-sk{height:10px;border-radius:5px;background:var(--c-line2);opacity:.6}
 .c-sk.s{width:40%}.c-sk.m{width:68%}.c-sk.l{width:86%}
 .c-skdot{width:7px;height:7px;border-radius:50%}
 .c-skage{width:28px}
 @media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
-@media (pointer:coarse){:root{--rh:44px;--bh:44px}}
+@media (pointer:coarse){:root{--rh:44px;--bh:40px}}
+
+@property --sweep{syntax:"<angle>";inherits:false;initial-value:0deg}
+.l-coin{position:relative;display:block;width:16px;height:16px;color:var(--tint,var(--c-ink))}
+.l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:color-mix(in srgb,var(--c-ink) 6%,var(--c-bg));box-shadow:0 0 0 1px var(--c-line2)}
+.l-coin>span svg{display:block;width:9px;height:9px}
+.l-coin>span svg:not(.scout-mark){fill:currentColor}
+.l-coin b{font:600 9px/1 var(--mono)}
+.l-coin::before,.l-coin::after{content:"";position:absolute;inset:-2.5px;border:1px solid transparent;border-radius:7px;pointer-events:none}
+:is(.m-working,.m-part) .l-coin::before{border-color:color-mix(in srgb,currentColor 40%,transparent)}
+:is(.m-working,.m-part) .l-coin::after{inset:-3px;border:0;padding:1.5px;border-radius:7.5px;background:conic-gradient(from var(--sweep),transparent 0 240deg,currentColor 345deg,transparent);mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);animation:l-orbit 2.4s linear var(--l-phase,0ms) infinite}
+.m-waiting .l-coin::before{border:1.5px solid var(--c-warn)}
+.m-failed .l-coin::before{border:1.5px solid var(--c-bad)}
+.m-cancelled .l-coin>span{opacity:.5}
+.l-notch,.l-stop,.l-tick,.l-block{position:absolute;right:-4px;bottom:-4px;border:1.5px solid var(--c-bg);border-radius:50%}
+.l-notch,.l-stop{width:9px;height:9px;background:var(--c-muted)}
+.l-notch{background:var(--c-warn)}
+.l-tick,.l-block{width:11px;height:11px;fill:none;stroke:var(--c-bg);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;background:var(--c-ok)}
+.l-block{background:linear-gradient(transparent 3px,var(--c-bg) 0 5px,transparent 0) center/5px 8px no-repeat,var(--c-bad)}
+@keyframes l-orbit{to{--sweep:360deg}}
+@media (prefers-reduced-motion:reduce){.l-coin::after{animation:none}}
+
+.cp{display:flex;flex-direction:column;min-width:0}
+.cp :is(button,select){font:inherit;color:inherit}
+.cp button{cursor:pointer}
+.cp :is(button,select):focus-visible{outline:2px solid var(--c-muted);outline-offset:-2px}
+.cp-top{display:flex;flex-wrap:wrap;align-items:center;gap:0 10px;min-height:30px;flex:none;border-bottom:1px solid var(--c-line)}
+.cp-brand{display:flex;align-items:center;gap:8px;height:30px;font-size:13px;font-weight:500}
+.cp-status{display:flex;align-items:center;gap:6px;margin-left:auto;font-size:12px;color:var(--c-muted);white-space:nowrap}
+.cp-icon{display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:5px;background:none;color:var(--c-muted)}
+.cp-icon:hover{background:var(--c-hover);color:var(--c-ink)}
+.cp-icon svg{width:13px;height:13px}
+.cp-open{display:inline-flex;align-items:center;gap:2px;height:24px;padding:0 2px;border:0;background:none;font-size:12px;color:var(--c-muted)}
+.cp-open:hover{color:var(--c-ink)}
+.cp-open .l-go{width:7px;height:7px;margin-left:2px;fill:none;stroke:currentColor;stroke-width:1.2}
+.cp-nav{display:flex;align-items:center;margin:0 0 -1px 2px}
+.cp-tab{height:30px;padding:0 7px;border:0;border-bottom:1.5px solid transparent;background:none;font-size:12px;line-height:28px;color:var(--c-muted);white-space:nowrap}
+.cp-tab:hover{color:var(--c-ink)}
+.cp-tab[aria-current]{border-color:var(--c-ink);color:var(--c-ink);font-weight:500}
+.cp-tab b{margin-left:4px;font-size:11px;font-weight:500;color:var(--c-muted)}
+.cp b.cp-warn{color:var(--c-warn);font-weight:600}
+.cp b.cp-zero{color:var(--c-muted);font-weight:400}
+.cp-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:6px 0 4px}
+.cp-bar .c-tabs{margin:0;flex-wrap:nowrap}
+.cp .c-tab{padding:2px 8px}
+.cp-bar select{flex:1 1 92px;max-width:168px;min-width:0;min-height:26px;padding:0 6px;border:1px solid var(--c-line2);border-radius:var(--br);background:var(--c-bg);font-size:12px}
+.cp-tiles{display:inline-flex;flex-wrap:wrap;align-items:center;width:max-content;max-width:100%;margin:6px 0 2px;border:1px solid var(--c-line);border-radius:var(--br);overflow:hidden}
+.cp-tile{display:inline-flex;align-items:baseline;gap:5px;min-height:24px;padding:2px 9px;border:0;border-left:1px solid var(--c-line);background:none;text-align:left;font-size:12px;line-height:18px;color:var(--c-muted);white-space:nowrap}
+.cp-tile:first-child{border-left:0}
+.cp-tile:hover{background:var(--c-hover)}
+.cp-tile b{font-size:12px;font-weight:600;color:var(--c-ink)}
+.cp-tile i{font-style:normal;color:var(--c-warn)}
+.cp .c-grp{margin:6px 0 1px}
+.cp-row{display:grid;grid-template-columns:10px minmax(0,1fr) auto;gap:0 9px;align-items:center;width:100%;min-height:30px;padding:3px 0;border:0;border-top:1px solid var(--c-line);background:none;text-align:left}
+.cp-coined{grid-template-columns:16px minmax(0,1fr) auto;gap:0 10px}
+.c-grp+.cp-row{border-top-color:transparent}
+button.cp-row:hover{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover);border-radius:4px}
+.cp-main{display:flex;align-items:baseline;gap:8px;min-width:0}
+.cp-t{min-width:0;overflow:hidden;font-size:13px;line-height:18px;text-overflow:ellipsis;white-space:nowrap}
+.cp-m{margin-left:auto;flex:0 1 auto;max-width:46%;overflow:hidden;font-size:12px;line-height:16px;color:var(--c-muted);text-overflow:ellipsis;white-space:nowrap}
+.cp-2{align-items:start;padding:5px 0}
+.cp-2 .cp-main{flex-direction:column;align-items:stretch;gap:0}
+.cp-2 .cp-m{margin-left:0;max-width:none}
+.cp-2 .l-coin{margin-top:1px}
+.cp-2 .c-dot{margin-top:6px}
+.cp-m b{font-weight:400;color:var(--c-ink)}
+.cp-msg .cp-m b{font-weight:500}
+.cp-d{margin-top:2px;white-space:pre-line;font-size:12px;line-height:16px;overflow-wrap:anywhere}
+.cp-age{font-size:12px;line-height:18px;color:var(--c-muted)}
+.cp-new{min-width:18px;padding:0 5px;border-radius:9px;background:var(--c-warn);font:600 11px/18px var(--mono);text-align:center;color:var(--c-bg)}
+.cp-msg .cp-m{order:-1}
+:is(.cp-msg,.cp-ask) .cp-t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere}
+:is(.cp-msg,.cp-quiet) .cp-t{color:var(--c-muted);font-weight:400}
+.cp-row[aria-expanded=true] .cp-t{color:var(--c-ink);font-weight:500}
+html:not([data-view=wide]) .cp-row[aria-expanded=true] .cp-t{display:block;white-space:pre-line;overflow-wrap:anywhere}
+.cp-step{min-height:22px;padding:2px 0;border:0}
+.cp-step .cp-t{font:11px/18px var(--mono)}
+.cp-under{padding:0 0 10px 26px}
+.cp p{margin:4px 0 8px;font-size:12px;line-height:18px;color:var(--c-muted);overflow-wrap:anywhere}
+.cp p.cp-full{color:var(--c-ink);white-space:pre-wrap}
+.cp p.cp-gap{margin:8px 0 0;white-space:pre-line}
+.cp .c-kv{margin:4px 0 0;line-height:18px}
+.cp .c-kv dd{white-space:pre-line}
+.cp .c-opts{margin:6px 0 0;padding-left:18px;line-height:18px}
+.cp .c-opts li{margin:0 0 6px}
+.cp .c-opts li span{display:block}
+.cp-acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.cp .c-ft{flex:none}
+.cp .c-more{margin:0;padding:6px 0 0}
+.cp-wait{animation:cp-late .2s step-end backwards}
+@keyframes cp-late{from{opacity:0}}
+[data-pane] .card{padding:0}
+[data-pane] .cp{height:100vh;--edge:max(16px,(100vw - 1000px)/2)}
+[data-pane] .cp-top{padding:4px var(--edge) 0}
+[data-pane] .cp-body{flex:1;min-height:0;padding:0 var(--edge) 16px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+[data-pane] .c-ft{margin:0;padding:8px var(--edge);border-top:1px solid var(--c-line)}
+[data-view=wide] .cp-top{padding-block:0;gap:16px}
+[data-view=wide] .cp-tab{height:40px;padding:0 9px;font-size:13px}
+[data-view=wide] .cp-tiles{margin-top:12px}
+[data-view=wide] .cp-tile{min-height:32px;padding:6px 14px}
+[data-view=wide] .cp-cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:32px}
+[data-view=wide] .cp-split{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:28px;align-items:start}
+[data-view=wide] .cp-row[aria-expanded=true]{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover)}
+.cp aside{position:sticky;top:12px;max-height:calc(100vh - 130px);overflow-y:auto;margin-top:12px;padding:14px 16px 16px;border:1px solid var(--c-line2);border-radius:var(--br)}
+.cp aside h2{margin:0 0 8px;font-size:14px;line-height:20px;font-weight:600;overflow-wrap:anywhere}
+@media (max-width:460px){.cp-nav{order:1;width:100%;margin:0 -7px -1px}.cp-row{align-items:start;padding:5px 0}.cp-main{flex-direction:column;gap:0}.cp-m{margin-left:0;max-width:none}.cp-row .l-coin{margin-top:1px}.cp-row .c-dot{margin-top:6px}}
+@media (prefers-reduced-motion:no-preference){.cp-icon[aria-busy=true] svg{animation:cp-turn .9s linear infinite}@keyframes cp-turn{to{transform:rotate(1turn)}}}
+@media (pointer:coarse){.cp-row{padding:8px 0}.cp-icon{width:36px;height:36px}}
 </style>
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
+<script type="module">// packages/cli/src/mcp/apps/brief-actions.ts
+function briefActionRows(actions) {
+	const rows = [];
+	const clean = (value) => typeof value === "string" ? value.trim() : "";
+	for (const action of actions) {
+		const a = action && typeof action === "object" ? action : {};
+		const kind = clean(a.kind) || "action";
+		const tool = clean(a.tool);
+		const summary = clean(action) || clean(a.summary);
+		const target = clean(a.target);
+		const detail = summary !== tool && summary || target;
+		const text = detail || tool || clean(a.kind);
+		if (!text)
+			continue;
+		const status = clean(a.status);
+		const at = typeof a.at === "number" ? a.at : null;
+		const last = rows.at(-1);
+		if (last && last.kind === kind && last.tool === tool && last.target === target && last.text === text && last.status === status) {
+			last.count++;
+			last.at = at;
+		} else {
+			rows.push({ kind, tool, text, target, at, status, count: 1, detailed: Boolean(detail) });
+		}
+	}
+	return rows;
+}
+
+// packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
 
 class ProtocolError extends Error {
-  code;
-  data;
-  constructor(code, message, data) {
-    super(message);
-    this.name = "ProtocolError";
-    this.code = code;
-    this.data = data;
-  }
+	code;
+	data;
+	constructor(code, message, data) {
+		super(message);
+		this.name = "ProtocolError";
+		this.code = code;
+		this.data = data;
+	}
 }
 
 class BridgeError extends Error {
-  code;
-  constructor(code, message) {
-    super(message);
-    this.name = "SdkError";
-    this.code = code;
-  }
+	code;
+	constructor(code, message) {
+		super(message);
+		this.name = "SdkError";
+		this.code = code;
+	}
 }
 function isObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function normalizeResult(method, result) {
-  if (!isObject(result))
-    return result;
-  const next = { ...result };
-  delete next.resultType;
-  if (method === "tools/call" && next.content === undefined)
-    next.content = [];
-  return next;
+	if (!isObject(result))
+		return result;
+	const next = { ...result };
+	delete next.resultType;
+	if (method === "tools/call" && next.content === undefined)
+		next.content = [];
+	return next;
 }
 function normalizeToolResult(params) {
-  const result = isObject(params) ? { ...params } : {};
-  if (result.content === undefined)
-    result.content = [];
-  return result;
+	const result = isObject(params) ? { ...params } : {};
+	if (result.content === undefined)
+		result.content = [];
+	return result;
 }
 
 class App {
-  appInfo;
-  appCapabilities;
-  options;
-  hostCapabilities;
-  hostInfo;
-  hostContext;
-  connected = false;
-  nextRequestId = 0;
-  pending = new Map;
-  listener = (event) => this.receive(event);
-  ontoolinput;
-  ontoolinputpartial;
-  ontoolresult;
-  ontoolcancelled;
-  onhostcontextchanged;
-  constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
-    this.appInfo = appInfo;
-    this.appCapabilities = appCapabilities;
-    this.options = options;
-  }
-  getHostCapabilities() {
-    return this.hostCapabilities;
-  }
-  getHostVersion() {
-    return this.hostInfo;
-  }
-  getHostContext() {
-    return this.hostContext;
-  }
-  async connect() {
-    if (this.connected)
-      throw new Error("App is already connected. Call close() before connecting again.");
-    this.connected = true;
-    window.addEventListener("message", this.listener);
-    try {
-      const result = await this.request({
-        method: "ui/initialize",
-        params: {
-          appCapabilities: this.appCapabilities,
-          appInfo: this.appInfo,
-          protocolVersion: PROTOCOL_VERSION
-        }
-      });
-      if (result === undefined)
-        throw new Error(`Server sent invalid initialize result: ${result}`);
-      this.hostCapabilities = result.hostCapabilities;
-      this.hostInfo = result.hostInfo;
-      this.hostContext = result.hostContext;
-      this.notify("ui/notifications/initialized");
-      if (this.options.autoResize)
-        this.watchSize();
-    } catch (error) {
-      this.close();
-      throw error;
-    }
-  }
-  close() {
-    if (!this.connected)
-      return;
-    this.connected = false;
-    window.removeEventListener("message", this.listener);
-    for (const request of [...this.pending.values()]) {
-      request.reject(new BridgeError("CONNECTION_CLOSED", "Connection closed"));
-    }
-  }
-  callServerTool(params, options) {
-    if (typeof params === "string") {
-      throw new Error(`callServerTool() expects an object as its first argument, but received a string ("${params}"). Did you mean: callServerTool({ name: "${params}", arguments: { ... } })?`);
-    }
-    return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
-  }
-  sendMessage(params, options) {
-    return this.request({ method: "ui/message", params }, undefined, options);
-  }
-  updateModelContext(params, options) {
-    return this.request({ method: "ui/update-model-context", params }, undefined, options);
-  }
-  openLink(params, options) {
-    return this.request({ method: "ui/open-link", params }, undefined, options);
-  }
-  sendSizeChanged(params) {
-    this.notify("ui/notifications/size-changed", params);
-    return Promise.resolve();
-  }
-  request(request, _resultSchema, options = {}) {
-    return new Promise((resolve, reject) => {
-      if (!this.connected) {
-        reject(new Error("Not connected"));
-        return;
-      }
-      const { signal } = options;
-      if (signal?.aborted) {
-        reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
-        return;
-      }
-      const id = this.nextRequestId++;
-      let params = request.params;
-      if (options.onprogress) {
-        params = { ...params, _meta: { ...params?._meta, progressToken: id } };
-      }
-      const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
-      const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
-      const settle = () => {
-        this.pending.delete(id);
-        clearTimeout(entry.timer);
-        signal?.removeEventListener("abort", onAbort);
-      };
-      const entry = {
-        method: request.method,
-        resolve: (result) => {
-          settle();
-          resolve(result);
-        },
-        reject: (error) => {
-          settle();
-          reject(error);
-        },
-        cancel: (error) => {
-          if (!this.pending.has(id))
-            return;
-          settle();
-          this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
-          reject(error);
-        },
-        timeout,
-        timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
-        resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
-        onprogress: options.onprogress
-      };
-      this.pending.set(id, entry);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      this.post({ jsonrpc: "2.0", id, method: request.method, ...params !== undefined && { params } });
-    });
-  }
-  notify(method, params) {
-    if (!this.connected)
-      throw new BridgeError("NOT_CONNECTED", "Not connected");
-    this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
-  }
-  post(message) {
-    window.parent.postMessage(message, "*");
-  }
-  receive(event) {
-    if (event.source !== window.parent)
-      return;
-    const message = event.data;
-    if (!isObject(message) || message.jsonrpc !== "2.0")
-      return;
-    const id = message.id;
-    const hasId = typeof id === "string" || typeof id === "number";
-    if (hasId && (("result" in message) || ("error" in message))) {
-      this.receiveResponse(message);
-    } else if (typeof message.method === "string" && hasId) {
-      this.receiveRequest(id, message.method, message.params);
-    } else if (typeof message.method === "string" && !("id" in message)) {
-      this.receiveNotification(message.method, message.params);
-    } else {
-      console.error("Failed to parse message", message);
-    }
-  }
-  receiveResponse(message) {
-    const id = Number(message.id);
-    const request = this.pending.get(id);
-    if (!request) {
-      console.error(`Received a response for an unknown message ID: ${JSON.stringify(message)}`);
-      return;
-    }
-    if ("result" in message) {
-      request.resolve(normalizeResult(request.method, message.result));
-      return;
-    }
-    const error = isObject(message.error) ? message.error : {};
-    request.reject(new ProtocolError(typeof error.code === "number" ? error.code : 0, typeof error.message === "string" ? error.message : "Unknown error", error.data));
-  }
-  receiveRequest(id, method, _params) {
-    if (method === "ping") {
-      this.post({ jsonrpc: "2.0", id, result: {} });
-      return;
-    }
-    this.post({ jsonrpc: "2.0", id, error: { code: METHOD_NOT_FOUND, message: "Method not found" } });
-  }
-  receiveNotification(method, params) {
-    if (method === "notifications/progress") {
-      this.receiveProgress(params);
-      return;
-    }
-    queueMicrotask(() => {
-      try {
-        this.dispatch(method, params);
-      } catch (error) {
-        console.error(`Uncaught error in notification handler: ${error}`);
-      }
-    });
-  }
-  dispatch(method, params) {
-    switch (method) {
-      case "ui/notifications/tool-input":
-        this.ontoolinput?.(params ?? {});
-        return;
-      case "ui/notifications/tool-input-partial":
-        this.ontoolinputpartial?.(params ?? {});
-        return;
-      case "ui/notifications/tool-result":
-        this.ontoolresult?.(normalizeToolResult(params));
-        return;
-      case "ui/notifications/tool-cancelled":
-        this.ontoolcancelled?.(params ?? {});
-        return;
-      case "ui/notifications/host-context-changed": {
-        const changed = isObject(params) ? params : {};
-        this.hostContext = { ...this.hostContext, ...changed };
-        this.onhostcontextchanged?.(changed);
-        return;
-      }
-      default:
-        return;
-    }
-  }
-  receiveProgress(params) {
-    if (!isObject(params))
-      return;
-    const { progressToken, ...progress } = params;
-    const id = Number(progressToken);
-    const request = this.pending.get(id);
-    if (!request?.onprogress) {
-      console.error(`Received a progress notification for an unknown token: ${JSON.stringify(params)}`);
-      return;
-    }
-    if (request.resetTimeoutOnProgress) {
-      clearTimeout(request.timer);
-      request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
-    }
-    request.onprogress(progress);
-  }
-  watchSize() {
-    let scheduled = false;
-    let lastWidth = 0;
-    let lastHeight = 0;
-    const measure = () => {
-      if (scheduled)
-        return;
-      scheduled = true;
-      requestAnimationFrame(() => {
-        scheduled = false;
-        const root = document.documentElement;
-        const previousHeight = root.style.height;
-        root.style.height = "max-content";
-        const height = Math.ceil(root.getBoundingClientRect().height);
-        root.style.height = previousHeight;
-        const width = Math.ceil(window.innerWidth);
-        if (width !== lastWidth || height !== lastHeight) {
-          lastWidth = width;
-          lastHeight = height;
-          this.sendSizeChanged({ width, height });
-        }
-      });
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(document.documentElement);
-    observer.observe(document.body);
-  }
+	appInfo;
+	appCapabilities;
+	options;
+	hostCapabilities;
+	hostInfo;
+	hostContext;
+	connected = false;
+	nextRequestId = 0;
+	pending = new Map;
+	listener = (event) => this.receive(event);
+	ontoolinput;
+	ontoolinputpartial;
+	ontoolresult;
+	ontoolcancelled;
+	onhostcontextchanged;
+	constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
+		this.appInfo = appInfo;
+		this.appCapabilities = appCapabilities;
+		this.options = options;
+	}
+	getHostCapabilities() {
+		return this.hostCapabilities;
+	}
+	getHostVersion() {
+		return this.hostInfo;
+	}
+	getHostContext() {
+		return this.hostContext;
+	}
+	async connect() {
+		if (this.connected)
+			throw new Error("Already connected");
+		this.connected = true;
+		window.addEventListener("message", this.listener);
+		try {
+			const result = await this.request({
+				method: "ui/initialize",
+				params: {
+					appCapabilities: this.appCapabilities,
+					appInfo: this.appInfo,
+					protocolVersion: PROTOCOL_VERSION
+				}
+			});
+			if (result === undefined)
+				throw new Error("Invalid initialize result");
+			this.hostCapabilities = result.hostCapabilities;
+			this.hostInfo = result.hostInfo;
+			this.hostContext = result.hostContext;
+			this.notify("ui/notifications/initialized");
+			if (this.options.autoResize)
+				this.watchSize();
+		} catch (error) {
+			this.close();
+			throw error;
+		}
+	}
+	close() {
+		if (!this.connected)
+			return;
+		this.connected = false;
+		window.removeEventListener("message", this.listener);
+		for (const request of [...this.pending.values()]) {
+			request.reject(new BridgeError("CONNECTION_CLOSED", "Connection closed"));
+		}
+	}
+	callServerTool(params, options) {
+		if (typeof params === "string")
+			throw new Error("callServerTool expects { name, arguments }");
+		return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
+	}
+	sendMessage(params, options) {
+		return this.request({ method: "ui/message", params }, undefined, options);
+	}
+	updateModelContext(params, options) {
+		return this.request({ method: "ui/update-model-context", params }, undefined, options);
+	}
+	openLink(params, options) {
+		return this.request({ method: "ui/open-link", params }, undefined, options);
+	}
+	sendSizeChanged(params) {
+		this.notify("ui/notifications/size-changed", params);
+		return Promise.resolve();
+	}
+	request(request, _resultSchema, options = {}) {
+		return new Promise((resolve, reject) => {
+			if (!this.connected) {
+				reject(new Error("Not connected"));
+				return;
+			}
+			const { signal } = options;
+			if (signal?.aborted) {
+				reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
+				return;
+			}
+			const id = this.nextRequestId++;
+			let params = request.params;
+			if (options.onprogress) {
+				params = { ...params, _meta: { ...params?._meta, progressToken: id } };
+			}
+			const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
+			const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
+			const settle = () => {
+				this.pending.delete(id);
+				clearTimeout(entry.timer);
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const entry = {
+				method: request.method,
+				resolve: (result) => {
+					settle();
+					resolve(result);
+				},
+				reject: (error) => {
+					settle();
+					reject(error);
+				},
+				cancel: (error) => {
+					if (!this.pending.has(id))
+						return;
+					settle();
+					this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
+					reject(error);
+				},
+				timeout,
+				timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
+				resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
+				onprogress: options.onprogress
+			};
+			this.pending.set(id, entry);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			this.post({ jsonrpc: "2.0", id, method: request.method, ...params !== undefined && { params } });
+		});
+	}
+	notify(method, params) {
+		if (!this.connected)
+			throw new BridgeError("NOT_CONNECTED", "Not connected");
+		this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
+	}
+	post(message) {
+		window.parent.postMessage(message, "*");
+	}
+	receive(event) {
+		if (event.source !== window.parent)
+			return;
+		const message = event.data;
+		if (!isObject(message) || message.jsonrpc !== "2.0")
+			return;
+		const id = message.id;
+		const hasId = typeof id === "string" || typeof id === "number";
+		if (hasId && (("result" in message) || ("error" in message))) {
+			this.receiveResponse(message);
+		} else if (typeof message.method === "string" && hasId) {
+			this.receiveRequest(id, message.method, message.params);
+		} else if (typeof message.method === "string" && !("id" in message)) {
+			this.receiveNotification(message.method, message.params);
+		}
+	}
+	receiveResponse(message) {
+		const id = Number(message.id);
+		const request = this.pending.get(id);
+		if (!request)
+			return;
+		if ("result" in message) {
+			request.resolve(normalizeResult(request.method, message.result));
+			return;
+		}
+		const error = isObject(message.error) ? message.error : {};
+		request.reject(new ProtocolError(typeof error.code === "number" ? error.code : 0, typeof error.message === "string" ? error.message : "Unknown error", error.data));
+	}
+	receiveRequest(id, method, _params) {
+		if (method === "ping") {
+			this.post({ jsonrpc: "2.0", id, result: {} });
+			return;
+		}
+		this.post({ jsonrpc: "2.0", id, error: { code: METHOD_NOT_FOUND, message: "Method not found" } });
+	}
+	receiveNotification(method, params) {
+		if (method === "notifications/progress") {
+			this.receiveProgress(params);
+			return;
+		}
+		queueMicrotask(() => {
+			try {
+				this.dispatch(method, params);
+			} catch (error) {
+				console.error(error);
+			}
+		});
+	}
+	dispatch(method, params) {
+		switch (method) {
+			case "ui/notifications/tool-input":
+				this.ontoolinput?.(params ?? {});
+				return;
+			case "ui/notifications/tool-input-partial":
+				this.ontoolinputpartial?.(params ?? {});
+				return;
+			case "ui/notifications/tool-result":
+				this.ontoolresult?.(normalizeToolResult(params));
+				return;
+			case "ui/notifications/tool-cancelled":
+				this.ontoolcancelled?.(params ?? {});
+				return;
+			case "ui/notifications/host-context-changed": {
+				const changed = isObject(params) ? params : {};
+				this.hostContext = { ...this.hostContext, ...changed };
+				this.onhostcontextchanged?.(changed);
+				return;
+			}
+			default:
+				return;
+		}
+	}
+	receiveProgress(params) {
+		if (!isObject(params))
+			return;
+		const { progressToken, ...progress } = params;
+		const id = Number(progressToken);
+		const request = this.pending.get(id);
+		if (!request?.onprogress)
+			return;
+		if (request.resetTimeoutOnProgress) {
+			clearTimeout(request.timer);
+			request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
+		}
+		request.onprogress(progress);
+	}
+	watchSize() {
+		let scheduled = false;
+		let lastWidth = 0;
+		let lastHeight = 0;
+		const measure = () => {
+			if (scheduled)
+				return;
+			scheduled = true;
+			requestAnimationFrame(() => {
+				scheduled = false;
+				const root = document.documentElement;
+				const previousHeight = root.style.height;
+				root.style.height = "max-content";
+				const height = Math.ceil(root.getBoundingClientRect().height);
+				root.style.height = previousHeight;
+				const width = Math.ceil(window.innerWidth);
+				if (width !== lastWidth || height !== lastHeight) {
+					lastWidth = width;
+					lastHeight = height;
+					this.sendSizeChanged({ width, height });
+				}
+			});
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(document.documentElement);
+		observer.observe(document.body);
+	}
 }
 function applyDocumentTheme(theme) {
-  const root = document.documentElement;
-  root.setAttribute("data-theme", theme);
-  root.style.colorScheme = theme;
+	const root = document.documentElement;
+	root.setAttribute("data-theme", theme);
+	root.style.colorScheme = theme;
 }
 function applyHostStyleVariables(variables, root = document.documentElement) {
-  for (const [name, value] of Object.entries(variables)) {
-    if (value !== undefined)
-      root.style.setProperty(name, value);
-  }
+	for (const [name, value] of Object.entries(variables)) {
+		if (value !== undefined)
+			root.style.setProperty(name, value);
+	}
 }
 
 // packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
-  return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 function scoutMark() {
-  return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
+	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
+}
+var HARNESS_ALIASES = {
+	claude: "claude",
+	"claude-code": "claude",
+	claudecode: "claude",
+	anthropic: "claude",
+	codex: "codex",
+	"codex-cli": "codex",
+	openai: "codex",
+	cursor: "cursor",
+	"cursor-agent": "cursor",
+	grok: "grok",
+	xai: "grok",
+	pi: "pi",
+	antigravity: "antigravity",
+	agy: "antigravity",
+	gemini: "gemini",
+	kimi: "kimi",
+	moonshot: "kimi",
+	devin: "devin",
+	opencode: "opencode",
+	amp: "amp",
+	github: "github"
+};
+var HARNESS_NAMES = {
+	claude: "Claude Code",
+	codex: "Codex",
+	cursor: "Cursor",
+	grok: "Grok",
+	pi: "Pi",
+	antigravity: "Antigravity",
+	gemini: "Gemini",
+	kimi: "Kimi",
+	devin: "Devin",
+	opencode: "OpenCode",
+	amp: "Amp",
+	github: "GitHub"
+};
+function harnessKey(raw) {
+	if (!raw)
+		return null;
+	return HARNESS_ALIASES[raw.trim().toLowerCase()] ?? null;
+}
+function harnessName(key) {
+	return HARNESS_NAMES[key] ?? key;
 }
 
 // packages/cli/src/mcp/apps/work-link.ts
+function workLink(data) {
+	for (const value of [data.workUrl, data.followUrl]) {
+		if (!value)
+			continue;
+		try {
+			const url = new URL(value);
+			if ((url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password)
+				return url;
+		} catch {}
+	}
+	return null;
+}
 async function openWorkLink(app, url) {
-  const caps = app.getHostCapabilities();
-  const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-  const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
-  const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
-  const preferLocal = local && (openAIHost || !caps?.openLinks);
-  if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
-    try {
-      const result = await app.callServerTool({
-        name: "scout_work_open",
-        arguments: { workId, origin: url.origin }
-      });
-      const receipt = result.structuredContent;
-      if (!result.isError && receipt?.opened === true)
-        return "opened";
-    } catch {}
-  }
-  if (!caps?.openLinks)
-    return "failed";
-  try {
-    const result = await app.openLink({ url: url.href });
-    if (result.isError)
-      return "failed";
-    return preferLocal ? "unconfirmed" : "opened";
-  } catch {
-    return "failed";
-  }
+	const caps = app.getHostCapabilities();
+	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+	const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
+	const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
+	const preferLocal = local && (openAIHost || !caps?.openLinks);
+	if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
+		try {
+			const result = await app.callServerTool({
+				name: "scout_work_open",
+				arguments: { workId, origin: url.origin }
+			});
+			const receipt = result.structuredContent;
+			if (!result.isError && receipt?.opened === true)
+				return "opened";
+		} catch {}
+	}
+	if (!caps?.openLinks)
+		return "failed";
+	try {
+		const result = await app.openLink({ url: url.href });
+		if (result.isError)
+			return "failed";
+		return preferLocal ? "unconfirmed" : "opened";
+	} catch {
+		return "failed";
+	}
 }
 
 // packages/cli/src/mcp/apps/card.ts
+var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
 var RUNTIME_META_KEY = "openscout/runtime";
-function header(name, scope, fresh) {
-  return `<header class="c-hd">${scoutMark()}<span class="c-name">${esc(name)}</span>${scope ? `<span class="c-scope">· ${esc(scope)}</span>` : ""}${fresh ? `<span class="c-fresh">${esc(fresh)}</span>` : ""}</header>`;
-}
 function group(label, count) {
-  return `<div class="c-grp">${esc(label)}${count !== undefined ? ` <span>${count}</span>` : ""}</div>`;
+	return `<div class="c-grp">${esc(label)}${count !== undefined ? ` <span>${count}</span>` : ""}</div>`;
 }
-function rows(list, selected = null) {
-  return list.map((row) => {
-    const meta = (row.meta ?? []).filter((part) => typeof part === "string" && part.trim() !== "");
-    const selectable = typeof row.key === "string" && row.key !== "";
-    const attrs = selectable ? ` data-key="${esc(row.key)}" tabindex="0" role="button" aria-pressed="${row.key === selected}"` : "";
-    return `<div class="c-row${row.detail ? " c-tall" : ""}${selectable ? " c-pick" : ""}${selectable && row.key === selected ? " sel" : ""}"${attrs}>` + `<span class="c-dot${row.tone ? ` ${row.tone}` : ""}"></span>` + `<div class="c-main"><div class="c-t">${esc(row.title)}</div>` + (meta.length ? `<div class="c-m">${meta.map(esc).join(" · ")}</div>` : "") + (row.detail ? `<div class="c-ask">${esc(row.detail)}</div>` : "") + `</div><span class="c-age">${esc(row.age ?? "")}</span></div>`;
-  }).join("");
+function more(text) {
+	return text ? `<div class="c-more">${esc(text)}</div>` : "";
 }
 function empty(title, detail) {
-  return `<div class="c-empty"><b>${esc(title)}</b>${detail ? esc(detail) : ""}</div>`;
+	return `<div class="c-empty"><b>${esc(title)}</b>${detail ? esc(detail) : ""}</div>`;
 }
 function skeleton(count = 3) {
-  let out = "";
-  for (let i = 0;i < count; i += 1) {
-    out += `<div class="c-skrow"><span class="c-sk c-skdot"></span><span class="c-sk ${["l", "m", "s"][i % 3]}"></span><span class="c-sk c-skage"></span></div>`;
-  }
-  return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
+	let out = "";
+	for (let i = 0;i < count; i += 1) {
+		out += `<div class="c-skrow"><span class="c-sk c-skdot"></span><span class="c-sk ${["l", "m", "s"][i % 3]}"></span><span class="c-sk c-skage"></span></div>`;
+	}
+	return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
 }
 function age(ms, now = Date.now()) {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)
-    return "";
-  const seconds = Math.max(0, Math.round((now - ms) / 1000));
-  if (seconds < 45)
-    return "now";
-  if (seconds < 3600)
-    return `${Math.max(1, Math.round(seconds / 60))}m`;
-  if (seconds < 86400)
-    return `${Math.round(seconds / 3600)}h`;
-  return `${Math.round(seconds / 86400)}d`;
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)
+		return "";
+	const seconds = Math.max(0, Math.round((now - ms) / 1000));
+	if (seconds < 45)
+		return "now";
+	if (seconds < 3600)
+		return `${Math.max(1, Math.round(seconds / 60))}m`;
+	if (seconds < 86400)
+		return `${Math.round(seconds / 3600)}h`;
+	return `${Math.round(seconds / 86400)}d`;
 }
 function clock(ms = Date.now()) {
-  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+	return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+function plural(count, one, many = `${one}s`) {
+	return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
 function resultText(result, max = 400) {
-  const text = result?.content?.find((block) => block?.type === "text")?.text;
-  return typeof text === "string" ? text.trim().slice(0, max) : "";
+	const text = result?.content?.find((block) => block?.type === "text")?.text;
+	return typeof text === "string" ? text.trim().slice(0, max) : "";
 }
 function readBuild(result) {
-  const raw = result?._meta?.[BUILD_META_KEY];
-  if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
-    return null;
-  const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
-  const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
-  return {
-    channel: raw.channel,
-    version: raw.version.slice(0, 40),
-    ...stale ? { diskVersion, stale: true } : {}
-  };
+	const raw = result?._meta?.[BUILD_META_KEY];
+	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
+		return null;
+	const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
+	const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
+	return {
+		channel: raw.channel,
+		version: raw.version.slice(0, 40),
+		...stale ? { diskVersion, stale: true } : {}
+	};
 }
 function readWeb(result) {
-  const raw = result?._meta?.[WEB_META_KEY];
-  if (typeof raw !== "string")
-    return null;
-  try {
-    const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
-  } catch {
-    return null;
-  }
+	const raw = result?._meta?.[WEB_META_KEY];
+	if (typeof raw !== "string")
+		return null;
+	try {
+		const url = new URL(raw);
+		return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+	} catch {
+		return null;
+	}
 }
 function runtimeUnavailable(result) {
-  return result?._meta?.[RUNTIME_META_KEY] === "unavailable";
+	return result?._meta?.[RUNTIME_META_KEY] === "unavailable";
 }
 var INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
 
 class Card {
-  name;
-  draw;
-  app;
-  selected = null;
-  build = null;
-  web = null;
-  displayMode = "inline";
-  root;
-  actions = new Map;
-  linkFallback = null;
-  hostTheme = false;
-  onSelect = null;
-  constructor(name, draw) {
-    this.name = name;
-    this.draw = draw;
-    this.app = new App({ name: `Scout ${name}`, version: "1.0.0" }, {});
-    this.root = document.getElementById("app") ?? document.body;
-    this.root.addEventListener("click", (event) => this.click(event));
-    this.root.addEventListener("keydown", (event) => this.key(event));
-  }
-  start(handlers) {
-    this.app.ontoolinput = (input) => handlers.input?.(input);
-    this.app.ontoolresult = (result) => {
-      this.build = readBuild(result) ?? this.build;
-      this.web = readWeb(result) ?? this.web;
-      handlers.result?.(result);
-    };
-    this.app.onhostcontextchanged = (context) => this.applyContext(context);
-    const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
-    const follow = () => {
-      if (!this.hostTheme)
-        applyDocumentTheme(scheme?.matches ? "dark" : "light");
-    };
-    follow();
-    scheme?.addEventListener?.("change", follow);
-    this.render();
-    this.app.connect().then(() => {
-      const context = this.app.getHostContext();
-      if (context)
-        this.applyContext(context);
-      this.render();
-    }).catch(() => this.render());
-  }
-  applyContext(context) {
-    if (context.theme) {
-      this.hostTheme = true;
-      applyDocumentTheme(context.theme);
-    }
-    if (context.styles?.variables)
-      applyHostStyleVariables(context.styles.variables);
-    if (context.displayMode && context.displayMode !== this.displayMode) {
-      this.displayMode = context.displayMode;
-      this.render();
-    }
-  }
-  render() {
-    this.actions.clear();
-    this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
-  }
-  can(capability) {
-    const caps = this.app.getHostCapabilities();
-    if (capability === "links")
-      return Boolean(caps?.openLinks);
-    if (capability === "tools")
-      return Boolean(caps?.serverTools);
-    return Boolean(caps?.message);
-  }
-  footer(note, actions) {
-    const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
-    for (const action of shown)
-      this.actions.set(action.id, action);
-    const buildLabelText = this.build ? this.build.stale && this.build.diskVersion ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}` : `${this.build.channel} · ${this.build.version}` : "";
-    const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
-    const label = this.build ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
-    const buttons = shown.map((action) => {
-      const off = action.disabled || action.needsSelection && !this.selected;
-      return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
-    }).join("");
-    const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
-    return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
-  }
-  noRuntime(what) {
-    return header(this.name, "this machine") + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>` + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>` + this.footer(null, [
-      { id: "copy-install", label: "Copy commands", run: () => this.copy(INSTALL_COMMANDS) },
-      { id: "setup", label: "Set up Scout", primary: true, run: () => this.say("Help me set up Scout on this machine.") }
-    ]);
-  }
-  page(path) {
-    return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
-  }
-  linkable(url) {
-    return typeof url === "string" && url !== "";
-  }
-  async open(url) {
-    if (!url)
-      return;
-    const href = typeof url === "string" ? url : url.href;
-    let parsed = null;
-    try {
-      parsed = new URL(href);
-    } catch {
-      parsed = null;
-    }
-    if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-      if (await openWorkLink(this.app, parsed) === "opened")
-        return;
-    } else if (this.can("links")) {
-      try {
-        const result = await this.app.openLink({ url: href });
-        if (!result?.isError)
-          return;
-      } catch {}
-    }
-    this.linkFallback = href;
-    this.render();
-  }
-  async say(text) {
-    if (!this.can("message"))
-      return false;
-    try {
-      const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
-      return !result?.isError;
-    } catch {
-      return false;
-    }
-  }
-  async call(params) {
-    return this.app.callServerTool(params);
-  }
-  async copy(text) {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {}
-  }
-  select(key) {
-    this.selected = key;
-    this.onSelect?.(key);
-    this.render();
-  }
-  click(event) {
-    const target = event.target;
-    const button = target?.closest("[data-act]");
-    if (button) {
-      const action = this.actions.get(button.dataset.act ?? "");
-      if (action && !button.disabled)
-        action.run();
-      return;
-    }
-    const row = target?.closest("[data-key]");
-    if (row)
-      this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
-  }
-  key(event) {
-    if (event.key !== "Enter" && event.key !== " ")
-      return;
-    const row = event.target?.closest("[data-key]");
-    if (!row)
-      return;
-    event.preventDefault();
-    this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
-    this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
-  }
+	name;
+	draw;
+	app;
+	selected = null;
+	build = null;
+	web = null;
+	displayMode = "inline";
+	root;
+	actions = new Map;
+	linkFallback = null;
+	hostTheme = false;
+	onSelect = null;
+	constructor(name, draw) {
+		this.name = name;
+		this.draw = draw;
+		this.app = new App({ name: `Scout ${name}`, version: "1.0.0" }, {});
+		this.root = document.getElementById("app") ?? document.body;
+		this.root.addEventListener("click", (event) => this.click(event));
+		this.root.addEventListener("keydown", (event) => this.key(event));
+	}
+	start(handlers) {
+		this.app.ontoolinput = (input) => handlers.input?.(input);
+		this.app.ontoolresult = (result) => {
+			this.build = readBuild(result) ?? this.build;
+			this.web = readWeb(result) ?? this.web;
+			handlers.result?.(result);
+		};
+		this.app.onhostcontextchanged = (context) => this.applyContext(context);
+		const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+		const follow = () => {
+			if (!this.hostTheme)
+				applyDocumentTheme(scheme?.matches ? "dark" : "light");
+		};
+		follow();
+		scheme?.addEventListener?.("change", follow);
+		this.render();
+		this.app.connect().then(() => {
+			const context = this.app.getHostContext();
+			if (context)
+				this.applyContext(context);
+			this.render();
+		}).catch(() => this.render());
+	}
+	applyContext(context) {
+		if (context.theme) {
+			this.hostTheme = true;
+			applyDocumentTheme(context.theme);
+		}
+		if (context.styles?.variables)
+			applyHostStyleVariables(context.styles.variables);
+		if (context.displayMode && context.displayMode !== this.displayMode) {
+			this.displayMode = context.displayMode;
+			this.render();
+		}
+	}
+	render() {
+		this.actions.clear();
+		this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+	}
+	can(capability) {
+		const caps = this.app.getHostCapabilities();
+		if (capability === "links")
+			return Boolean(caps?.openLinks);
+		if (capability === "tools")
+			return Boolean(caps?.serverTools);
+		return Boolean(caps?.message);
+	}
+	footer(note, actions) {
+		const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
+		for (const action of shown)
+			this.actions.set(action.id, action);
+		const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
+		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
+		const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
+		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
+		const buttons = shown.map((action) => {
+			const off = action.disabled || action.needsSelection && !this.selected;
+			return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
+		}).join("");
+		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		if (!note && !label && !buttons)
+			return fallback;
+		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
+	}
+	page(path) {
+		return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
+	}
+	linkable(url) {
+		return typeof url === "string" && url !== "";
+	}
+	async open(url) {
+		if (!url)
+			return;
+		const href = typeof url === "string" ? url : url.href;
+		let parsed = null;
+		try {
+			parsed = new URL(href);
+		} catch {
+			parsed = null;
+		}
+		if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
+			if (await openWorkLink(this.app, parsed) === "opened")
+				return;
+		} else if (this.can("links")) {
+			try {
+				const result = await this.app.openLink({ url: href });
+				if (!result?.isError)
+					return;
+			} catch {}
+		}
+		this.linkFallback = href;
+		this.render();
+	}
+	async say(text) {
+		if (!this.can("message"))
+			return false;
+		try {
+			const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+			return !result?.isError;
+		} catch {
+			return false;
+		}
+	}
+	async call(params) {
+		return this.app.callServerTool(params);
+	}
+	async copy(text) {
+		try {
+			await navigator.clipboard.writeText(text);
+		} catch {}
+	}
+	select(key) {
+		this.selected = key;
+		this.onSelect?.(key);
+		this.render();
+	}
+	click(event) {
+		const target = event.target;
+		const button = target?.closest("[data-act]");
+		if (button) {
+			const action = this.actions.get(button.dataset.act ?? "");
+			if (action && !button.disabled)
+				action.run();
+			return;
+		}
+		const row = target?.closest("[data-key]");
+		if (row)
+			this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
+	}
+	key(event) {
+		if (event.key !== "Enter" && event.key !== " ")
+			return;
+		const row = event.target?.closest("[data-key]");
+		if (!row)
+			return;
+		event.preventDefault();
+		this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
+		this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
+	}
+}
+
+// packages/cli/src/mcp/apps/control-plane-store.ts
+var CONTROL_PLANE_TABS = [
+	"overview",
+	"board",
+	"radar",
+	"decisions",
+	"rooms"
+];
+var STALE_MS = 60000;
+function emptySlice() {
+	return { data: null, loading: false, error: null, updatedAt: null };
+}
+function extractError(result, fallback) {
+	const detail = result.structuredContent?.detail;
+	return {
+		text: typeof detail === "string" && detail.trim().slice(0, 240) || resultText(result, 240) || fallback,
+		down: runtimeUnavailable(result)
+	};
+}
+function isControlPlaneTab(value) {
+	return typeof value === "string" && CONTROL_PLANE_TABS.includes(value);
+}
+function radarSessions(data) {
+	if (Array.isArray(data.sessions))
+		return data.sessions;
+	const finished = (data.recentlyFinished ?? []).map((entry) => entry.session);
+	return [...data.waitingOnOperator ?? [], ...data.workingNow ?? [], ...finished].filter((session) => Boolean(session));
+}
+function sessionRef(session, nodeId) {
+	const id = session.identity;
+	if (!id?.nativeSessionId)
+		return null;
+	const node = id.nodeId ?? nodeId;
+	return node && id.harness ? `${node}/${id.harness}/${id.nativeSessionId}` : id.nativeSessionId;
+}
+
+class ControlPlaneStore {
+	transport;
+	state;
+	seq = { overview: 0, board: 0, radar: 0, peek: 0, decisions: 0, rooms: 0 };
+	seen = new Map;
+	now;
+	constructor(transport) {
+		this.transport = transport;
+		this.now = transport.now ?? (() => Date.now());
+		this.state = {
+			activeTab: "overview",
+			overview: emptySlice(),
+			board: { ...emptySlice(), filter: "ready", boardId: null, selectedWorkId: null },
+			radar: { ...emptySlice(), mode: "local", selectedRef: null, peek: { ...emptySlice(), ref: null, host: null } },
+			decisions: { ...emptySlice(), selectedId: null },
+			rooms: { ...emptySlice(), view: "inbox" }
+		};
+	}
+	hydrateInitialResult(result) {
+		this.seq.overview += 1;
+		const slice = this.state.overview;
+		slice.loading = false;
+		if (result.isError) {
+			slice.error = extractError(result, "Scout did not answer.");
+			this.transport.onChange();
+			return;
+		}
+		const payload = result.structuredContent ?? {};
+		this.adopt("overview", payload);
+		slice.error = null;
+		if (payload.boardSummary?.boardId && !this.state.board.boardId) {
+			this.state.board.boardId = payload.boardSummary.boardId;
+		}
+		const tab = isControlPlaneTab(payload.initialTab) ? payload.initialTab : "overview";
+		this.state.activeTab = tab;
+		this.transport.onChange();
+		this.ensureTabLoaded(tab, false);
+	}
+	async selectTab(tab, options = {}) {
+		if (!isControlPlaneTab(tab))
+			return;
+		const changed = this.state.activeTab !== tab;
+		this.state.activeTab = tab;
+		if (changed)
+			this.transport.onChange();
+		await this.ensureTabLoaded(tab, Boolean(options.forceRefresh));
+	}
+	async refreshActiveTab() {
+		const { activeTab, radar } = this.state;
+		await Promise.all([
+			this.ensureTabLoaded(activeTab, true),
+			activeTab === "radar" && radar.selectedRef ? this.load("peek") : null
+		]);
+	}
+	async ensureTabLoaded(tab, force) {
+		const { data, loading, updatedAt } = this.state[tab];
+		const fresh = loading || data && this.now() - (updatedAt ?? 0) < STALE_MS;
+		if (force || !fresh)
+			await this.load(tab);
+	}
+	async setBoardFilter(filter) {
+		const { board } = this.state;
+		board.filter = filter;
+		board.selectedWorkId = null;
+		this.recall("board", board.data && { ...board.data, filter, cards: undefined });
+		await this.load("board");
+	}
+	async setBoardId(boardId) {
+		const { board } = this.state;
+		if (boardId === board.boardId && board.data)
+			return;
+		board.boardId = boardId;
+		board.selectedWorkId = null;
+		this.recall("board", board.data && { boards: board.data.boards });
+		await this.load("board");
+	}
+	selectBoardWork(workId) {
+		this.state.board.selectedWorkId = this.state.board.selectedWorkId === workId ? null : workId;
+		this.transport.onChange();
+	}
+	async setRadarMode(mode) {
+		this.state.radar.mode = mode;
+		this.clearPeek(false);
+		this.recall("radar");
+		await this.load("radar");
+	}
+	async peekSession(ref, host) {
+		if (!ref.trim())
+			return;
+		if (this.state.radar.selectedRef === ref) {
+			this.clearPeek();
+			return;
+		}
+		this.clearPeek(false);
+		this.state.radar.selectedRef = ref;
+		Object.assign(this.state.radar.peek, { ref, host: host ?? null });
+		this.recall("peek");
+		if (!this.transport.canTools())
+			this.transport.onChange();
+		await this.load("peek");
+	}
+	clearPeek(notify = true) {
+		this.seq.peek += 1;
+		this.state.radar.selectedRef = null;
+		this.state.radar.peek = { ...emptySlice(), ref: null, host: null };
+		if (notify)
+			this.transport.onChange();
+	}
+	selectDecision(id) {
+		this.state.decisions.selectedId = this.state.decisions.selectedId === id ? null : id;
+		this.transport.onChange();
+	}
+	async setRoomsView(view) {
+		this.state.rooms.view = view;
+		this.recall("rooms");
+		await this.load("rooms");
+	}
+	async load(name) {
+		if (!this.transport.canTools())
+			return;
+		const token = ++this.seq[name];
+		const slice = this.slice(name);
+		const failed = `Could not read ${name === "peek" ? "this session" : name}.`;
+		let error = null;
+		slice.loading = true;
+		this.transport.onChange();
+		try {
+			const result = await this.transport.callTool(this.request(name));
+			if (token !== this.seq[name])
+				return;
+			const payload = result.structuredContent ?? {};
+			if (result.isError || payload.ok === false)
+				error = extractError(result, failed);
+			else
+				this.adopt(name, payload);
+		} catch (cause) {
+			if (token !== this.seq[name])
+				return;
+			error = { text: cause instanceof Error ? cause.message : failed, down: false };
+		}
+		slice.error = error;
+		slice.loading = false;
+		this.transport.onChange();
+	}
+	slice(name) {
+		return name === "peek" ? this.state.radar.peek : this.state[name];
+	}
+	request(name) {
+		const { board, radar, rooms } = this.state;
+		switch (name) {
+			case "overview":
+				return { name: "artifact_view", arguments: {} };
+			case "board":
+				return {
+					name: "scout_board_snapshot",
+					arguments: { filter: board.filter, perColumn: 12, ...board.boardId ? { boardId: board.boardId } : {} }
+				};
+			case "radar":
+				return { name: "scout_radar_snapshot", arguments: { mode: radar.mode, limit: 25 } };
+			case "peek":
+				return {
+					name: "scout_session_peek",
+					arguments: { ref: radar.peek.ref, ...radar.peek.host ? { on: radar.peek.host } : {} }
+				};
+			case "decisions":
+				return { name: "scout_decisions_snapshot", arguments: { all: true } };
+			case "rooms":
+				return { name: "scout_rooms_snapshot", arguments: { view: rooms.view, limit: 25 } };
+		}
+	}
+	adopt(name, payload) {
+		const slice = this.slice(name);
+		slice.data = payload;
+		slice.updatedAt = payload.generatedAt ?? this.now();
+		if (name === "board") {
+			const { overview, board } = this.state;
+			const summary = overview.data?.boardSummary;
+			const counts = payload.filterCounts;
+			if (payload.board?.id)
+				board.boardId = payload.board.id;
+			if (counts && overview.data) {
+				overview.data = {
+					...overview.data,
+					boardSummary: {
+						boardId: payload.board?.id ?? summary?.boardId ?? null,
+						boardName: payload.board?.name ?? summary?.boardName ?? null,
+						boardCount: payload.boards?.length ?? summary?.boardCount ?? 1,
+						ready: Number(counts.ready) || 0,
+						blocked: Number(counts.blocked) || 0,
+						claimed: Number(counts.claimed) || 0
+					}
+				};
+			}
+		}
+		this.seen.set(JSON.stringify(this.request(name)), { data: payload, updatedAt: slice.updatedAt });
+	}
+	recall(name, rest = null) {
+		const hit = this.seen.get(JSON.stringify(this.request(name)));
+		Object.assign(this.slice(name), { data: hit?.data ?? rest, updatedAt: hit?.updatedAt ?? null, error: null });
+	}
+	tabBadges() {
+		const badges = {};
+		const { overview, board, decisions } = this.state;
+		const attention = overview.data?.attention;
+		const badge = (tab, urgent, calm) => {
+			if (Number(urgent) > 0)
+				badges[tab] = { count: Number(urgent), attention: true };
+			else if (Number(calm) > 0)
+				badges[tab] = { count: Number(calm) };
+		};
+		const counts = board.data?.filterCounts ?? overview.data?.boardSummary;
+		badge("board", counts?.blocked, counts?.ready);
+		badge("radar", attention?.needsYou, attention?.working);
+		const read = decisions.data;
+		const all = read?.decisions ?? (read?.decision ? [read.decision] : []);
+		badge("decisions", read ? all.filter(isOpenDecision).length : attention?.decisions);
+		return badges;
+	}
+}
+function isOpenDecision(decision) {
+	return decision.state === "open" || decision.state === "needs_material";
+}
+
+// packages/cli/src/mcp/apps/control-plane-view.ts
+var PANE_MIN_HEIGHT = 520;
+var WIDE_MIN_WIDTH = 860;
+function surfaceOf(view) {
+	const pane = view.displayMode === "fullscreen" || !view.maxHeight && view.height >= PANE_MIN_HEIGHT && view.height > (view.cardHeight ?? 0) + 8;
+	if (!pane)
+		return "inline";
+	return view.width >= WIDE_MIN_WIDTH ? "wide" : "pane";
+}
+function unmarked(text) {
+	return text.replace(/!?\[([^\]]*)\]\([^)\s]*\)?/g, "$1").replace(/^#{1,6}\s+/gm, "").replace(/\*\*|`+/g, "").trim();
+}
+function plainText(value) {
+	if (typeof value !== "string")
+		return null;
+	const text = unmarked(value).replace(/\s+/g, " ");
+	return text && text !== "[redacted]" ? text : null;
+}
+function firstText(...values) {
+	for (const value of values) {
+		const text = plainText(value);
+		if (text && !/^session-\w+-\w+/.test(text))
+			return text;
+	}
+	return null;
+}
+function agentLabel(id) {
+	return plainText(id)?.replace(/^session-\w+-\w+\.?/, "") || null;
+}
+
+// packages/cli/src/mcp/apps/harness-marks.ts
+var HARNESS_MARKS = {
+	claude: { tint: "#d97757", svg: "<svg viewBox='0 0 24 24'><path d='m4.7 16l4.7-2.7 .1-.2-.1-.1h-.2l-.8-.1-2.7-.1-2.3-.1-2.3-.1-.6-.1-.5-.7 .1-.4 .4-.3 .7 .1 1.5 .1 2.3 .1 1.7 .1 2.4 .3h.4l.1-.2-.2-.1-.1-.1-2.3-1.6-2.6-1.7-1.3-.9-.7-.5-.4-.5-.2-1 .7-.7 .9 .1h.2l.9 .7 1.9 1.5 2.5 1.8 .4 .3 .1-.1v-.1l-.1-.2-1.4-2.5-1.4-2.5-.7-1-.2-.6c0-.3-.1-.5-.1-.8l.8-1 .4-.1 1 .1 .4 .4 .6 1.4 1 2.2 1.6 3.1 .4 .9 .3 .8 .1 .3h.1v-.2l.2-1.7 .2-2.1 .2-2.7 .1-.7 .4-1 .7-.4 .6 .2 .5 .7-.1 .5-.3 1.8-.5 2.9-.4 2h.2l.3-.3 1-1.3 1.6-2.1 .7-.8 .9-.9 .5-.4h1.1l.7 1.1-.3 1.2-1.1 1.3-.9 1.2-1.2 1.7-.8 1.3 .1 .1h.2l2.8-.6 1.5-.3 1.9-.3 .8 .4 .1 .4-.3 .8-2 .5-2.3 .5-3.4 .8h-.1l.1 .1 1.5 .1h.7 1.6l3 .3 .8 .5 .5 .6-.1 .5-1.2 .6-1.6-.4-3.9-.9-1.3-.3h-.2v.1l1.1 1.1 2 1.8 2.5 2.3 .2 .6-.4 .5-.3-.1-2.2-1.6-.8-.8-2-1.6h-.1v.2l.4 .6 2.4 3.5 .1 1.1-.2 .4-.6 .2-.6-.1-1.4-2-1.4-2.1-1.2-2-.1 .1-.7 7.3-.3 .3-.7 .3-.6-.5-.3-.7 .3-1.5 .4-1.9 .3-1.5 .3-1.9 .1-.7h-.1l-1.5 2-2.1 2.9-1.8 1.9-.4 .1-.7-.3 .1-.7 .4-.6 2.4-3 1.4-1.9 .9-1.1v-.2l-6.4 4.2-1.1 .1-.5-.4 .1-.8 .2-.2 1.9-1.4z'/></svg>" },
+	codex: { tint: "#4c6ef5", svg: "<svg viewBox='0 0 24 24'><path fill-rule='evenodd' d='m8.1 .5a6.1 6.1 0 0 1 3-.5c1.4 .2 2.6 .8 3.6 1.7a.1 .1 0 0 0 .1 .1c1.4-.4 2.8-.3 4.1 .3v.1h.2c1.3 .7 2.3 1.8 2.9 3.2 .3 .7 .4 1.4 .4 2.2a5.7 5.7 0 0 1-.2 1.6 .2 .2 0 0 0 .1 .2 6 6 0 0 1 1.6 2.8c.3 1.9-.1 3.7-1.2 5.2l-.2 .2a6.1 6.1 0 0 1-2.9 1.9 .2 .2 0 0 0-.1 .1c-.3 .7-.6 1.3-1 1.9-1.2 1.6-3 2.5-5 2.5-1.6 0-3-.6-4.2-1.7a.1 .1 0 0 0-.1-.1c-.6 .2-1.1 .2-1.6 .2a5.9 5.9 0 0 1-2.6-.6 6.1 6.1 0 0 1-2.2-1.8c-.2-.3-.4-.5-.5-.8a7.7 7.7 0 0 1-.5-1.3 6.1 6.1 0 0 1 0-3.1 .2 .2 0 0 0 0 0 .1 .1 0 0 0-.1-.1 6 6 0 0 1-1.4-2.2 5.2 5.2 0 0 1-.3-1.6 6.9 6.9 0 0 1 .2-2.1c.5-1.5 1.3-2.7 2.6-3.5 .3-.2 .5-.3 .8-.4 .3-.2 .6-.3 .8-.4a.1 .1 0 0 0 .1 0 6 6 0 0 1 1.1-2.2c.7-.8 1.5-1.5 2.5-1.8zm-.8 7.8a.8 .8 0 0 0-1.5 .8l1.7 3-1.7 2.9a.8 .8 0 0 0 1.5 .8l1.9-3.2a.8 .8 0 0 0 0-.9l-1.9-3.4zm5.4 6.2a.8 .8 0 0 0 0 1.7h4.9a.8 .8 0 0 0 0-1.7h-4.9z'/></svg>" },
+	cursor: { svg: "<svg viewBox='0 0 24 24'><path d='m11.5 .1l-9.6 5.6a.8 .8 0 0 0-.4 .7v11.2c0 .3 .1 .6 .4 .7l9.6 5.6a1 1 0 0 0 1 0l9.6-5.6a.8 .8 0 0 0 .4-.7v-11.2a.8 .8 0 0 0-.4-.7l-9.6-5.6a1 1 0 0 0-1 0m-8.8 6.2h18.5c.3 0 .4 .3 .3 .6l-9.3 16c0 .1-.2 .1-.2 0v-10.6a.6 .6 0 0 0-.3-.5l-9.1-5.2c-.1-.1-.1-.3 .1-.3'/></svg>" },
+	grok: { svg: "<svg viewBox='0 0 34 33'><path d='m13.2 21l11.1-8.1c.6-.5 1.3-.3 1.6 .3 1.4 3.3 .8 7.3-2 10-2.7 2.7-6.4 3.3-9.9 1.9l-3.8 1.8c5.4 3.7 12 2.8 16.1-1.3 3.3-3.3 4.3-7.7 3.3-11.7-1.3-5.9 .4-8.3 3.8-13.1 .1-.1 .2-.2 .3-.3l-4.6 4.6-15.9 15.9'/><path d='m11 23c-3.9-3.7-3.3-9.4 0-12.7 2.5-2.5 6.5-3.5 10-2l3.8-1.7c-.7-.5-1.6-1.1-2.6-1.4-4.5-1.9-9.9-1-13.5 2.7-3.5 3.5-4.7 8.9-2.8 13.6 1.5 3.4-.9 5.9-3.2 8.3-.8 .9-1.7 1.8-2.3 2.7l10.5-9.5'/></svg>" },
+	pi: { svg: "<svg viewBox='165 165 470 470'><path fill-rule='evenodd' d='m165 165h352v235h-117v117h-117v118h-118zm118 118v117h117v-117z'/><path d='m517 400h118v235h-118z'/></svg>" },
+	antigravity: { tint: "#4285f4", svg: "<svg viewBox='0 0 180 180'><path d='m144 149c8 6 19 2 9-8-31-30-25-113-63-113-39 0-32 83-63 113-11 11 1 14 8 8 30-20 28-54 55-54 27 0 25 34 54 54z'/></svg>" },
+	gemini: { tint: "#4285f4", svg: "<svg viewBox='0 0 24 24'><path d='m11 19.3q1 2.2 1 4.7 0-2.5 .9-4.7 1-2.2 2.6-3.8t3.8-2.5q2.2-1 4.7-1-2.5 0-4.7-.9a12.3 12.3 0 0 1-3.8-2.6 12.3 12.3 0 0 1-2.6-3.8q-.9-2.2-.9-4.7 0 2.5-1 4.7-.9 2.2-2.5 3.8a12.3 12.3 0 0 1-3.8 2.6q-2.2 .9-4.7 .9 2.5 0 4.7 1 2.2 .9 3.8 2.5t2.5 3.8'/></svg>" },
+	kimi: { tint: "#2f80ed", svg: "<svg viewBox='0 0 24 24'><g><path d='m4.5 3h3.4v7.4l6.8-7.4h4.5l-7.9 8.5 8.5 9.5h-4.6l-7.3-8.2v8.2h-3.4z'/><circle cx='20.2' cy='3.8' r='1.8'/></g></svg>" },
+	opencode: { tint: "#ea8c3b", svg: "<svg viewBox='0 0 24 24'><g transform='translate(-7.2 -7.2) scale(0.075)'><path d='m320 224v128h-128v-128h128z' opacity='0.4'/><path fill-rule='evenodd' d='m384 416h-256v-320h256v320zm-64-256h-128v192h128v-192z'/></g></svg>" },
+	amp: { tint: "#f2543a", svg: "<svg viewBox='0.6 1.4 8.8 8.8'><path d='m2.38 9.23l1.97-1.99 .71 2.72 1.05-.29-1.04-3.95-3.89-1.05-.28 1.06 2.68 .73-1.96 1.99 .76 .78z'/><path d='m8.06 6.92l1.04-.29-1.04-3.95-3.89-1.05-.27 1.06 3.28 .9 .88 3.33z'/><path d='m6.56 8.44l1.04-.29-1.03-3.95-3.89-1.05-.28 1.06 3.28 .89 .88 3.34z'/></svg>" }
+};
+
+// packages/cli/src/mcp/apps/coin.ts
+var ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
+function coin(r) {
+	const sp = r.harness === "scout" ? scoutMark() : r.harness === "channel" ? "<b>#</b>" : null;
+	const g = sp ? undefined : HARNESS_MARKS[harnessKey(r.harness) ?? ""];
+	const badge = r.mark === "part" ? `<i class="l-notch"></i>` : r.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>` : r.mark === "blocked" ? `<i class="l-block"></i>` : r.mark === "cancelled" ? `<i class="l-stop"></i>` : "";
+	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
+	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
 }
 
 // packages/cli/src/mcp/apps/artifacts-client.ts
-var data = null;
-var failure = null;
-var card = new Card("Overview", draw);
-function str(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+var PANE_CAP = 15;
+var surface = "inline";
+var cardHeight = 0;
+var openMessage = null;
+var said = null;
+var drawn = "overview";
+var scrolled = new Map;
+function measure(panel) {
+	if (surface === "inline")
+		cardHeight = Math.max(cardHeight, document.documentElement.getBoundingClientRect().height);
+	return surfaceOf({
+		displayMode: panel.displayMode,
+		maxHeight: panel.app.getHostContext()?.containerDimensions?.maxHeight,
+		width: innerWidth,
+		height: innerHeight,
+		cardHeight
+	});
 }
-function phaseTone(phase) {
-  if (phase === "waiting")
-    return "need";
-  if (phase === "queued" || phase === "waking" || phase === "running")
-    return "work";
-  if (phase === "failed")
-    return "bad";
-  return "done";
+
+class Panel extends Card {
+	render() {
+		const root = document.documentElement;
+		const body = () => document.querySelector(".cp-body");
+		const focused = document.activeElement?.dataset?.go;
+		surface = measure(this);
+		root.dataset.view = surface;
+		root.toggleAttribute("data-pane", surface !== "inline");
+		scrolled.set(drawn, body()?.scrollTop ?? 0);
+		super.render();
+		drawn = store.state.activeTab;
+		body()?.scrollTo(0, scrolled.get(drawn) ?? 0);
+		if (focused)
+			document.querySelector(`[data-go="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+	}
 }
-function stat(label, value, need = false) {
-  const shown = typeof value === "number" ? String(value) : "–";
-  return `<div class="c-stat${need && typeof value === "number" && value > 0 ? " need" : ""}"><b>${esc(shown)}</b><span>${esc(label)}</span></div>`;
-}
-function latest(d) {
-  const items = [];
-  for (const f of d.flights ?? []) {
-    const at = f.completedAt ?? f.startedAt ?? 0;
-    items.push({
-      at,
-      row: {
-        tone: phaseTone(f.phase),
-        title: str(f.title) ?? str(f.prompt) ?? "Ask",
-        meta: ["Ask", str(f.targetAgentId) ?? str(f.harness), str(f.host), str(f.phase)],
-        age: age(at)
-      }
-    });
-  }
-  for (const s of d.shows ?? []) {
-    items.push({
-      at: s.createdAt ?? 0,
-      row: { tone: "done", title: str(s.title) ?? str(s.caption) ?? "Preview", meta: ["Preview", str(s.author)], age: age(s.createdAt) }
-    });
-  }
-  return items.sort((a, b) => b.at - a.at).slice(0, 3).map((item) => item.row);
-}
-function draw() {
-  if (failure) {
-    if (failure.down)
-      return card.noRuntime("The overview");
-    return header("Scout") + empty("Scout could not read this.", failure.text) + card.footer(null, [openScout()]);
-  }
-  if (!data)
-    return header("Scout", "this machine", "reading…") + skeleton(3);
-  const a = data.attention;
-  const stats = `<div class="c-stats">${stat("Needs you", a?.needsYou, true)}${stat("Working", a?.working)}${stat("Decisions", a?.decisions, true)}${stat("Previews", data.counts?.shows ?? data.shows?.length ?? 0)}</div>`;
-  const recent = latest(data);
-  const body = recent.length ? group("Latest") + rows(recent) : empty("Nothing new.", "No recent asks or previews.");
-  const active = data.counts?.activeFlights ?? 0;
-  return header("Scout", "this machine", clock(data.generatedAt)) + stats + body + card.footer(active ? `${active} ask${active === 1 ? "" : "s"} running` : null, [
-    card.can("message") ? { id: "radar", label: "Open Radar", run: () => card.say("Show my Scout radar.") } : null,
-    openScout()
-  ]);
-}
-function openScout() {
-  const url = card.page("/");
-  return card.linkable(url) ? { id: "open", label: "Open Scout", primary: true, run: () => card.open(url) } : null;
-}
-card.start({
-  result: (result) => {
-    if (result.isError) {
-      failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
-    } else {
-      failure = null;
-      data = result.structuredContent ?? {};
-    }
-    card.render();
-  }
+var card = new Panel("Overview", draw);
+var store = new ControlPlaneStore({
+	canTools: () => card.can("tools"),
+	callTool: (params) => card.call(params),
+	onChange: () => card.render()
 });
+var cap = () => surface === "inline" ? ROW_CAP : PANE_CAP;
+function item(row) {
+	const meta = (row.meta ?? []).filter(Boolean).map((part, i) => row.lead && !i ? `<b>${esc(part)}</b>` : esc(part));
+	const useCoin = row.coinMark !== undefined;
+	const tall = Boolean(row.detail || row.open || row.kind === "msg" || row.kind === "ask");
+	const leadMark = useCoin ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark }) : `<span class="c-dot ${row.tone ?? ""}"></span>`;
+	const inner = `${leadMark}<span class="cp-main"><span class="cp-t">${esc(row.title)}</span>` + (meta.length ? `<span class="cp-m">${meta.join(" · ")}</span>` : "") + (row.detail ? `<span class="cp-d">${esc(row.detail)}</span>` : "") + `</span>${row.unread ? `<span class="cp-new" aria-label="${row.unread} unread">${row.unread}</span>` : `<span class="cp-age">${esc(row.age)}</span>`}`;
+	const kind = `cp-row${tall ? " cp-2" : ""}${useCoin ? ` cp-coined m-${row.coinMark}` : ""}${row.kind ? ` cp-${row.kind}` : ""}`;
+	if (!row.go)
+		return `<div class="${kind}">${inner}</div>`;
+	const expands = row.open === undefined ? "" : ` aria-expanded="${row.open}"`;
+	return `<button type="button" class="${kind}" data-go="${esc(row.go)}"${expands}>${inner}</button>` + (row.open && row.body && surface !== "wide" ? `<div class="cp-under">${row.body()}</div>` : "");
+}
+function groups(list, room = cap(), beyond = 0) {
+	let html = "";
+	for (const [label, items] of list) {
+		const shown = items.slice(0, room);
+		room -= shown.length;
+		beyond += items.length - shown.length;
+		if (shown.length)
+			html += `<section>${label ? group(label, items.length) : ""}${shown.map(item).join("")}</section>`;
+	}
+	return html + more(beyond > 0 ? `+ ${beyond.toLocaleString()} more` : "");
+}
+function split(list, open) {
+	if (surface !== "wide" || !open?.body)
+		return list;
+	return `<div class="cp-split"><div>${list}</div><aside><h2>${esc(open.heading ?? open.title)}</h2>${open.body()}</aside></div>`;
+}
+function segments(verb, on, options) {
+	return `<div class="c-tabs" role="group">${options.map(([key, label, count]) => `<button type="button" class="c-tab" data-go="${verb}:${key}" aria-pressed="${key === on}">${label}${count === undefined ? "" : `<b>${count}</b>`}</button>`).join("")}</div>`;
+}
+function button(go, label, primary = false) {
+	return `<button type="button" class="c-btn${primary ? " pri" : ""}" data-go="${esc(go)}">${label}</button>`;
+}
+function buttons(...list) {
+	const shown = list.filter(Boolean).join("");
+	return shown && `<div class="cp-acts">${shown}</div>`;
+}
+function facts(list) {
+	const shown = list.filter(([, value]) => value);
+	return shown.length ? `<dl class="c-kv">${shown.map(([key, value]) => `<dt>${key}</dt><dd>${esc(value)}</dd>`).join("")}</dl>` : "";
+}
+function linkTo(link) {
+	const url = workLink(link);
+	return url ? `open:${url.href}` : undefined;
+}
+function harness(raw) {
+	const key = harnessKey(raw);
+	return key ? harnessName(key) : plainText(raw);
+}
+function tile(go, count, label, urgent = false, aside = "") {
+	const tone = !count ? " cp-zero" : urgent ? " cp-warn" : "";
+	return `<button type="button" class="cp-tile" data-go="${go}"><b class="${tone}">${count?.toLocaleString() ?? "–"}</b><span>${label}</span>${aside ? `<i>· ${aside}</i>` : ""}</button>`;
+}
+function ask(f) {
+	const agent = agentLabel(f.targetAgentId);
+	const active = !f.terminal;
+	const coinMark = f.phase === "waiting" ? "waiting" : f.phase === "failed" ? "failed" : active ? "working" : "done";
+	return {
+		go: linkTo(f),
+		tone: f.phase === "waiting" ? "need" : f.phase === "failed" ? "bad" : active ? "work" : "done",
+		coinHarness: f.harness ?? null,
+		coinMark,
+		title: firstText(f.title, f.prompt) ?? "Ask",
+		meta: [agent, f.phase !== "completed" ? f.phase : harness(f.harness), f.host && !agent?.endsWith(f.host) && f.host],
+		age: age(f.completedAt ?? f.startedAt)
+	};
+}
+function overview(d) {
+	const a = d.attention;
+	const b = d.boardSummary;
+	const when = (f) => (f.terminal ? 0 : 1000000000000000) + (f.completedAt ?? f.startedAt ?? 0);
+	const asks = [...d.flights ?? []].sort((x, y) => when(y) - when(x)).map(ask);
+	const shows = [...d.shows ?? []].sort((x, y) => (y.createdAt ?? 0) - (x.createdAt ?? 0)).map((s) => ({
+		go: linkTo({ workUrl: s.url }),
+		tone: "off",
+		title: firstText(s.title, s.caption) ?? "Preview",
+		meta: [agentLabel(s.author)],
+		age: age(s.createdAt)
+	}));
+	const inline = surface === "inline";
+	return `<div class="cp-tiles">${tile("tab:radar", a?.needsYou, "Needs you", true)}${tile("tab:radar", a?.working, "Working")}${tile("tab:decisions", a?.decisions, "Decisions", true)}${tile(`board:${b && !b.ready && b.blocked ? "blocked" : "ready"}`, b?.ready, "Ready", false, b?.blocked ? `${b.blocked.toLocaleString()} blocked` : "")}</div>` + (asks.length + shows.length ? `<div class="cp-cols"><div>${groups([["Asks", asks]], inline ? 3 : 10)}</div><div>${groups([["Previews", shows]], inline ? 2 : 10)}</div></div>` : empty("Nothing new.", "No recent asks or previews."));
+}
+function boardItem(c, d) {
+	const { filter, selectedWorkId } = store.state.board;
+	const holder = c.claim?.claimantName ?? c.claim?.claimantId;
+	const left = Math.ceil(((c.claim?.leaseExpiresAt ?? 0) - Date.now()) / 60000);
+	const needs = c.swarm?.unmetNeeds?.length ?? 0;
+	const url = linkTo({ workUrl: c.url });
+	const reason = filter === "blocked" ? plainText(c.waitingOn) : null;
+	return {
+		go: `work:${c.workId}`,
+		open: c.workId === selectedWorkId,
+		tone: filter === "blocked" ? "need" : filter === "claimed" ? "work" : "off",
+		title: plainText(c.title) ?? c.workId,
+		lead: Boolean(reason),
+		meta: [
+			reason,
+			c.column !== filter && !reason && (d.columns?.find((column) => column.id === c.column)?.name ?? c.column),
+			holder ? `claimed by ${agentLabel(holder) ?? "an agent"}` : c.ownerName ?? agentLabel(c.ownerId),
+			left > 0 && `${left}m left`,
+			c.reviewPending && "review pending"
+		],
+		body: () => (plainText(c.summary) ? `<p>${esc(plainText(c.summary))}</p>` : "") + facts([
+			["Waiting on", reason],
+			["Task", c.workId],
+			["Needs", needs ? `${plural(needs, "earlier task")} to finish` : null],
+			["Run", c.activeFlight ? [harness(c.activeFlight.harness), c.activeFlight.state].filter(Boolean).join(" · ") : null]
+		]) + buttons(filter === "ready" && card.can("message") && button(`claim:${c.workId}`, "Claim for 15 min", true), url ? button(url, "Open task") : null)
+	};
+}
+function board(d) {
+	const { filter, boardId } = store.state.board;
+	const n = d.filterCounts;
+	const boards = d.boards ?? [];
+	const bar = `<div class="cp-bar">${segments("filter", filter, [["ready", "Ready", n?.ready], ["blocked", "Blocked", n?.blocked], ["claimed", "Claimed", n?.claimed]])}${boards.length > 1 ? `<select aria-label="Board" data-go="board">${boards.map((b) => `<option value="${esc(b.id)}"${b.id === boardId ? " selected" : ""}>${esc(b.name ?? b.id)}</option>`).join("")}</select>` : ""}</div>`;
+	if (!d.cards)
+		return bar + waiting();
+	const items = d.cards.map((c) => boardItem(c, d));
+	return bar + (items.length ? split(groups([["", items]], cap(), Math.max(0, (n?.[filter] ?? 0) - items.length)), items.find((i) => i.open)) : empty(`Nothing is ${filter}.`, filter === "ready" ? "No open task is waiting for someone to pick it up." : null));
+}
+function repoAt(repo, branch, cwd) {
+	const name = plainText(repo) ?? cwd?.replace(/\/+$/, "").split("/").pop();
+	return [name, plainText(branch)].filter(Boolean).join(" @ ") || null;
+}
+var needsYou = (s) => s.activity?.state === "waiting_for_approval" || Boolean(s.approval);
+function sessionItem(s, d) {
+	const ref = sessionRef(s, d.nodeId);
+	const open = Boolean(ref) && ref === store.state.radar.selectedRef;
+	const on = s.host && !s.local ? s.host : "";
+	const state = s.activity?.state;
+	const by = harness(s.identity?.harness);
+	const waits = needsYou(s) ? plainText(s.approval) ?? plainText(s.blockers?.[0]) : null;
+	const waiting = needsYou(s);
+	const coinMark = waiting ? "waiting" : state === "working" ? "working" : state === "errored" ? "failed" : "idle";
+	return {
+		go: ref ? `peek:${ref}|${on}` : undefined,
+		open,
+		tone: waiting ? "need" : state === "working" ? "work" : state === "errored" ? "bad" : "idle",
+		coinHarness: s.identity?.harness ?? null,
+		coinMark,
+		title: firstText(s.title, s.headline, s.goal) ?? `${by ?? "Agent"} session`,
+		meta: [by, repoAt(s.repoName, s.branch, s.cwd), on],
+		detail: !open || surface === "wide" ? waits : null,
+		age: age(s.activity?.lastActivityAt),
+		body: () => brief(on, waits)
+	};
+}
+function brief(on, waits) {
+	const { data, error } = store.state.radar.peek;
+	if (error)
+		return `<p>${esc(error.text)}</p>${buttons(button("again:", "Try again"))}`;
+	if (!data)
+		return waiting(2);
+	const b = data.brief ?? data;
+	const w = b.workspace;
+	const files = w?.dirtyFiles ?? [];
+	const steps = briefActionRows(b.recentActions ?? []).slice(-4).reverse().map((step) => ({
+		kind: "step",
+		tone: step.status === "failed" ? "bad" : step.status === "running" ? "work" : "done",
+		title: step.text + (step.count > 1 ? ` ×${step.count}` : ""),
+		age: age(step.at)
+	}));
+	const id = b.identity;
+	const session = id?.nativeSessionId && encodeURIComponent(`session:${harnessKey(id.harness) ?? id.harness}:${id.nativeSessionId}`);
+	const page = session && card.page(on ? `/sessions/hosts/${encodeURIComponent(on)}/${session}` : `/sessions/${session}`);
+	return facts([
+		["Waiting for", (b.blockers ?? []).map(plainText).filter(Boolean).join(`
+`) || waits],
+		["Goal", plainText(b.goal)],
+		["Now", plainText(b.latestIntent)],
+		["Workspace", repoAt(w?.repoName, w?.branch, b.cwd)],
+		["Changed", w?.changedCount ? `${plural(w.changedCount, "file")}${files.length ? `: ${files.slice(0, 4).map((f) => f.split("/").pop()).join(", ")}${w.changedCount > 4 ? "…" : ""}` : ""}` : null]
+	]) + (steps.length ? group("Last steps") + steps.map(item).join("") : "") + buttons(page ? button(`open:${page}`, "Open session") : null);
+}
+function radar(d) {
+	const all = radarSessions(d).map((s) => sessionItem(s, d));
+	const of = (...tones) => all.filter((i) => tones.includes(i.tone));
+	const gaps = (d.cantSee ?? []).map((gap) => `${gap.host}: ${gap.why}`);
+	if (d.availability === "partial")
+		gaps.push("Some harnesses did not answer this scan.");
+	return (all.length ? split(groups([["Needs you", of("need")], ["Working", of("work")], ["Recent", of("idle", "bad")]], cap(), Math.max(0, (d.totalMatched ?? 0) - all.length)), all.find((i) => i.open)) : empty("Nothing needs you.", "No session is working right now.")) + (gaps.length ? `<p class="cp-gap">${esc(gaps.join(`
+`))}</p>` : "");
+}
+function hosts(d) {
+	const items = (d.machines ?? []).map((m) => {
+		const up = m.reach === "answering";
+		const a = m.activity ?? {};
+		return {
+			tone: !up ? "off" : a.working ? "work" : "done",
+			title: m.host ?? m.nodeName ?? "Machine",
+			meta: up ? [
+				m.local && "this machine",
+				a.working ? `${a.working} working` : "idle",
+				a.agents ? plural(a.agents, "agent") : null,
+				a.liveSessions ? plural(a.liveSessions, "session") : null,
+				m.projects?.total ? plural(m.projects.total, "project") : null
+			] : ["not answering"],
+			detail: up ? null : [m.error, m.next && `Next: ${m.next}`].filter(Boolean).join(`
+`)
+		};
+	});
+	return items.length ? groups([["", items]]) : empty("No machines yet.", "This machine has not joined a mesh.");
+}
+function decisionItem(v, open) {
+	const c = v.card;
+	const asked = c?.question ?? v.plain?.question ?? c?.action?.summary ?? "A decision is waiting.";
+	const [first = "", ...rest] = asked.trim().split(/\n\s*\n/);
+	const settled = !isOpenDecision(v);
+	const options = c?.kind === "permission" && c.answers ? c.answers.map((o) => ({ label: o.label ?? o.kind, result: "" })) : c?.options?.length ? c.options : (v.plain?.options ?? []).map((label) => ({ label, result: "" }));
+	const context = [...rest, v.plain?.because ?? c?.reason].map(plainText).filter(Boolean);
+	const answer = plainText(v.answer?.text ?? v.answer?.answer);
+	return {
+		go: settled ? undefined : `decide:${v.id}`,
+		open: settled ? undefined : open,
+		kind: settled ? "quiet" : "ask",
+		tone: settled ? "idle" : "need",
+		title: plainText(first) ?? "A decision is waiting.",
+		meta: settled ? [answer ?? v.state, v.answer?.by === "default" && "default"] : [agentLabel(v.askedBy), !open && options.length ? plural(options.length, "option") : null],
+		age: age(v.answer?.at ?? v.createdAt),
+		body: () => context.map((text) => `<p>${esc(text)}</p>`).join("") + (options.length ? `<ol class="c-opts">${options.map((o) => `<li><b>${esc(plainText(o.label))}</b>${o.result ? `<span>${esc(plainText(o.result))}</span>` : ""}</li>`).join("")}</ol>` : "") + buttons(card.can("message") && button(`discuss:${v.id}`, "Discuss"))
+	};
+}
+function decisions(d) {
+	const all = d.decisions ?? (d.decision ? [d.decision] : []);
+	const waiting = all.filter(isOpenDecision);
+	const picked = waiting.find((v) => v.id === store.state.decisions.selectedId) ?? waiting[0];
+	const open = waiting.map((v) => decisionItem(v, v === picked));
+	const settled = all.filter((v) => !isOpenDecision(v)).map((v) => decisionItem(v, false));
+	return split((open.length ? groups([["Open", open]], surface === "inline" ? 3 : 12) : empty("Nothing to decide.", "No operator asks are open.")) + (surface === "inline" ? "" : groups([["Settled", settled]], 8)), open.find((i) => i.open));
+}
+function sentAt(m) {
+	const at = m.createdAt ?? m.at ?? m.ts ?? m.updatedAt;
+	return typeof at === "number" ? at < 1000000000000 ? at * 1000 : at : Date.parse(String(at)) || 0;
+}
+function messageItem(m, i) {
+	const meta = m.metadata;
+	const channel = plainText(m.channel ?? meta?.relayChannel);
+	const sender = m.senderId ?? m.author ?? m.actorId ?? m.agentId;
+	const text = String(m.body ?? m.text ?? m.summary ?? m.title ?? "").trim();
+	const key = String(m.id ?? i);
+	const long = text.length > 110 || text.includes(`
+`);
+	const open = key === openMessage;
+	const full = unmarked(text.length > 1500 ? `${text.slice(0, 1500)}…` : text);
+	const from = agentLabel(sender) ?? plainText(sender) ?? "Scout";
+	return {
+		go: long ? `message:${key}` : undefined,
+		open: long ? open : undefined,
+		kind: "msg",
+		lead: true,
+		tone: m.severity === "error" ? "bad" : m.severity === "warning" || m.severity === "attention" ? "need" : "off",
+		heading: from,
+		title: open && surface !== "wide" ? full : plainText(text) ?? "(no text)",
+		meta: [
+			from,
+			channel && channel !== "dm" ? `#${channel.replace(/^#/, "")}` : channel,
+			m.body || !m.summary ? null : plainText(m.title)
+		],
+		age: age(sentAt(m)),
+		body: surface === "wide" ? () => `<p class="cp-full">${esc(full)}</p>` : undefined
+	};
+}
+function rooms(d) {
+	if (store.state.rooms.view === "chat") {
+		const subs = (d.subscriptions ?? d.rooms ?? []).map((s) => {
+			const unread = Number(s.pendingCount ?? s.unread) || 0;
+			return {
+				tone: s.connected === false ? "off" : unread ? "need" : "work",
+				title: plainText(s.roomName ?? s.channel ?? s.id) ?? "Room",
+				meta: [!unread && "caught up", s.connected === false ? "disconnected" : plainText(s.state), plainText(s.policy)],
+				unread
+			};
+		});
+		return subs.length ? groups([["", subs]]) : empty("Not listening to any room.", "Rooms this agent joins show up here with their unread count.");
+	}
+	const list = [...d.messages ?? d.items ?? []].sort((a, b) => sentAt(b) - sentAt(a)).map(messageItem);
+	return list.length ? split(groups([["", list]]), list.find((i) => i.open)) : empty("Nothing new.", "No messages here yet.");
+}
+function waiting(count = surface === "inline" ? 3 : 6) {
+	return `<div class="cp-wait">${skeleton(count)}</div>`;
+}
+function bodyOf(tab) {
+	const { state } = store;
+	const slice = state[tab];
+	let bar = "";
+	if (tab === "radar")
+		bar = segments("mode", state.radar.mode, [["local", "Local"], ["fleet", "Fleet"], ["hosts", "Hosts"]]);
+	if (tab === "rooms")
+		bar = segments("view", state.rooms.view, [["inbox", "Inbox"], ["feed", "Activity"], ["chat", "Chat"]]);
+	if (bar)
+		bar = `<div class="cp-bar">${bar}</div>`;
+	if (slice.error?.down) {
+		return empty("Scout isn't running on this machine.", "This panel needs the Scout runtime. Install it once, then start it:") + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>` + buttons(button("copy:", "Copy commands"), card.can("message") && button("setup:", "Set up Scout", true));
+	}
+	if (!slice.data) {
+		if (slice.error)
+			return bar + empty("Scout could not read this.", slice.error.text) + buttons(button("refresh:", "Try again"));
+		return bar + waiting();
+	}
+	const stale = slice.error ? `<p class="cp-gap">Refresh failed: ${esc(slice.error.text)} Showing the last answer.</p>` : "";
+	switch (tab) {
+		case "overview":
+			return stale + overview(state.overview.data);
+		case "board":
+			return stale + board(state.board.data);
+		case "radar":
+			return bar + stale + (state.radar.mode === "hosts" ? hosts : radar)(state.radar.data);
+		case "decisions":
+			return stale + decisions(state.decisions.data);
+		case "rooms":
+			return bar + stale + rooms(state.rooms.data);
+	}
+}
+var PAGES = {
+	overview: ["Scout", "/"],
+	board: ["Board", "/work/board"],
+	radar: ["Sessions", "/sessions"],
+	hosts: ["Hosts", "/hosts"],
+	decisions: ["Inbox", "/inbox"],
+	rooms: ["Inbox", "/inbox"],
+	feed: ["Activity", "/activity"],
+	chat: ["Chats", "/chats"]
+};
+function draw() {
+	const tab = store.state.activeTab;
+	const slice = store.state[tab];
+	const badges = store.tabBadges();
+	const nav = CONTROL_PLANE_TABS.map((name, i) => {
+		const badge = badges[name];
+		const label = name[0].toUpperCase() + name.slice(1);
+		return `<button type="button" class="cp-tab" data-go="tab:${name}" title="${label} (${i + 1})"${name === tab ? ` aria-current="page"` : ""}>${label}${badge ? `<b class="${badge.attention ? "cp-warn" : ""}">${badge.count > 99 ? "99+" : badge.count}</b>` : ""}</button>`;
+	}).join("");
+	const refresh = `<button type="button" class="cp-icon" data-go="refresh:" title="Refresh (r)" aria-label="Refresh" aria-busy="${slice.loading}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.6-3.7L13 5.8M13 2.6v3.2H9.8"/></svg></button>`;
+	const { radar: r, rooms: m } = store.state;
+	const [open, path] = PAGES[tab === "radar" ? r.mode : tab === "rooms" ? m.view : tab] ?? PAGES[tab];
+	const url = card.page(path);
+	const openLink = url ? `<button type="button" class="cp-open" data-go="open:${esc(url)}" aria-label="Open ${esc(open)}">${esc(open)} ${ARROW}</button>` : "";
+	return `<div class="cp"><header class="cp-top"><span class="cp-brand">${scoutMark()}Scout</span>${card.can("tools") ? `<nav class="cp-nav" aria-label="Scout views">${nav}</nav>` : ""}<span class="cp-status">${surface !== "inline" && slice.updatedAt ? clock(slice.updatedAt) : ""}${card.can("tools") ? refresh : ""}${openLink}</span></header><main class="cp-body">${bodyOf(tab)}</main>${card.footer(said, [])}</div>`;
+}
+async function tell(text) {
+	const sent = await card.say(text);
+	said = sent ? "Sent to the chat." : "The chat did not take the message.";
+	card.render();
+}
+var verbs = {
+	tab: (tab) => store.selectTab(tab),
+	board: (filter) => {
+		store.selectTab("board");
+		if (store.state.board.filter !== filter)
+			store.setBoardFilter(filter);
+	},
+	refresh: () => store.refreshActiveTab(),
+	filter: (filter) => store.setBoardFilter(filter),
+	work: (id) => store.selectBoardWork(id),
+	mode: (mode) => store.setRadarMode(mode),
+	peek: (arg) => store.peekSession(arg.slice(0, arg.lastIndexOf("|")), arg.slice(arg.lastIndexOf("|") + 1) || null),
+	again: () => store.load("peek"),
+	decide: (id) => store.selectDecision(id),
+	view: (view) => {
+		openMessage = null;
+		return store.setRoomsView(view);
+	},
+	message: (key) => {
+		openMessage = key === openMessage ? null : key;
+		card.render();
+	},
+	open: (url) => card.open(url),
+	claim: (id) => tell(`Claim board task ${id} for 15 minutes.`),
+	discuss: (id) => tell(`Help me decide on Scout decision ${id}.`),
+	setup: () => tell("Help me set up Scout on this machine."),
+	copy: () => card.copy(INSTALL_COMMANDS)
+};
+function go(target) {
+	const at = target.indexOf(":");
+	said = card.linkFallback = null;
+	verbs[target.slice(0, at)]?.(target.slice(at + 1));
+}
+function closeDetail() {
+	const { board: b, decisions: d } = store.state;
+	openMessage = b.selectedWorkId = d.selectedId = null;
+	store.clearPeek();
+}
+document.addEventListener("click", (event) => {
+	const target = event.target?.closest("button[data-go]");
+	if (target)
+		go(target.dataset.go);
+});
+document.addEventListener("change", (event) => {
+	const target = event.target;
+	if (target.dataset.go === "board")
+		store.setBoardId(target.value);
+});
+document.addEventListener("keydown", (event) => {
+	if (event.metaKey || event.ctrlKey || event.altKey || event.target.closest?.("input,select,textarea"))
+		return;
+	const tab = CONTROL_PLANE_TABS[Number(event.key) - 1];
+	if (event.key === "Escape")
+		closeDetail();
+	else if (!card.can("tools"))
+		return;
+	else if (tab)
+		go(`tab:${tab}`);
+	else if (event.key === "r")
+		go("refresh:");
+});
+addEventListener("resize", () => {
+	if (measure(card) !== surface)
+		card.render();
+});
+document.addEventListener("visibilitychange", () => {
+	if (!document.hidden)
+		store.ensureTabLoaded(store.state.activeTab, false);
+});
+card.start({ result: (result) => store.hydrateInitialResult(result) });
 </script>
 </body>
 </html>

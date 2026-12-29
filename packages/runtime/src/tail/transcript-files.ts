@@ -228,12 +228,42 @@ export function walkRecentFiles(
   matches: (name: string) => boolean,
   options: { followLinks?: boolean } = {},
 ): TranscriptFileStat[] {
-  const followLinks = options.followLinks ?? true;
+  const walk = recentFileBatches(root, cutoff, matches, options.followLinks ?? true);
+  let step = walk.next();
+  while (!step.done) step = walk.next();
+  return step.value;
+}
+
+/** Give broker probes an event-loop turn between batches, even in trees with no matches. */
+export async function walkRecentFilesAsync(
+  root: string,
+  cutoff: number,
+  matches: (name: string) => boolean,
+): Promise<TranscriptFileStat[]> {
+  const walk = recentFileBatches(root, cutoff, matches, true);
+  for (;;) {
+    const step = walk.next();
+    if (step.done) return step.value;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+function* recentFileBatches(
+  root: string,
+  cutoff: number,
+  matches: (name: string) => boolean,
+  followLinks: boolean,
+): Generator<void, TranscriptFileStat[]> {
+  // Count both directory reads and entries so empty folders and wide folders both yield.
+  const batchSize = 64;
+  let work = 0;
   const found: TranscriptFileStat[] = [];
   const stack = [root];
   while (stack.length > 0) {
+    if (++work % batchSize === 0) yield;
     const dir = stack.pop()!;
     for (const entry of discoveryDirectoryDirents(dir)) {
+      if (++work % batchSize === 0) yield;
       const path = join(dir, entry.name);
       if (entry.isDirectory()) {
         stack.push(path);
