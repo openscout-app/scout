@@ -263,6 +263,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     if (
       this.handlingHarnessOutput
       || this.pendingInterrupt !== null
+      || this.flushPromptTimer !== null
       || this.normalizer.turnOpen
       || this.pendingPrompts.length > 0
     ) {
@@ -477,6 +478,10 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       const isInterruptTermination = record.subtype === "error_during_execution"
         && !hasExplicitResultError(record);
       if (isInterruptTermination) {
+        // A turn:end waiter may send between stdout chunks. Keep that prompt
+        // behind the same deferred flush as an already queued one so a trailing
+        // untagged result in this burst still belongs to the stopped turn.
+        this.scheduleFlushNextPendingPrompt();
         this.emitNormalized(this.normalizer.ingest({
           source: "adapter_control",
           sequence: this.sequence++,
@@ -639,7 +644,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   }
 
   private scheduleFlushNextPendingPrompt(): void {
-    if (this.flushPromptTimer !== null || this.pendingPrompts.length === 0) return;
+    if (this.flushPromptTimer !== null) return;
     if (this.session.status !== "active") {
       this.pendingPrompts = [];
       return;
