@@ -114,13 +114,19 @@ export type PeerNotPostQuantumDetail = {
   requirement?: string;
 };
 
+/** Historical protocol cutover: hybrid ML-DSA-65 mesh requests became mandatory in this release series. */
+const POST_QUANTUM_CUTOVER_RELEASE = [0, 7, 2] as const;
+
 function isPostQuantumScoutRelease(version: string): boolean {
   const [major = 0, minor = 0, patch = 0] = version
     .replace(/^v/, "")
     .split(/[.-]/)
     .slice(0, 3)
     .map((part) => Number.parseInt(part, 10) || 0);
-  return major > 0 || minor > 7 || (minor === 7 && patch >= 2);
+  const [minMajor, minMinor, minPatch] = POST_QUANTUM_CUTOVER_RELEASE;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
 }
 
 /** One sentence the operator can act on. Always starts with the code. */
