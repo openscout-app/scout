@@ -153,30 +153,44 @@ headline bullet.
 ## 0.12.2 crew watchers, mobile roster projection, and Codex voice history
 
 Scout 0.12.2 adds change-gated crew watcher setups for projects and missions,
-projects paired mobile agent rosters in bounded pages with opt-in relay timing
-traces, replays Codex realtime voice transcripts and promoted Markdown in
-session history, adds an opt-in Cursor cloud sandbox adapter with idempotent
-cloud-start and Session Hub command retry deduplication, introduces host
-lifecycle dormancy, two-tier endpoint pruning, sleep reconciliation, and idle
-Claude `tmux` worker retirement, applies that lifecycle to the roster, Radar,
-agent directory, search, worktree retirement and abandoned work, lets MCP
-`show`, `post` and `notify` take the caller's directory, batches cold Home
-reads, retries missed Codex bundle probes, and surfaces classifier review holds
-and stale permission hooks.
+sends work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`
+while returning early from Codex Cloud starts and attaching existing cloud
+sessions, projects paired mobile agent rosters in bounded pages with opt-in
+relay timing traces and Live Activities scoped to tracked work, replays Codex
+realtime voice transcripts and promoted Markdown in session history, names
+foreground Codex threads and releases them between turns, checks Claude folder
+trust per repository and connects directly to untrusted repositories, stops
+marking working agents as stalled, adds an opt-in Cursor cloud sandbox adapter
+with idempotent cloud-start and Session Hub command retry deduplication,
+introduces host lifecycle dormancy, two-tier endpoint pruning, sleep
+reconciliation, and idle Claude `tmux` worker retirement, applies that
+lifecycle to the roster, Radar, agent directory, search, worktree retirement
+and abandoned work, lets MCP `show`, `post` and `notify` take the caller's
+directory, batches cold Home reads, retries missed Codex bundle probes,
+surfaces classifier review holds and stale permission hooks, builds and checks
+packages with Bun instead of `tsc`, and documents the v2 packages and how to
+fork sessions safely.
 Install with `bun add -g @openscout/scout`.
 
 ### What's changed
 
 * Add crew watchers, mobile roster projection, and Codex voice history
+* Send work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`, return early from Codex Cloud starts, and attach existing cloud sessions
 * Wake crew watcher setups only when repository or mission facts change
 * Project paired mobile agent rosters in bounded pages and trace reads
+* Limit phone Live Activities to tracked work; phones that register no tracked work no longer get new Live Activities automatically
 * Replay Codex voice transcripts and promoted Markdown in session history
+* Name foreground Codex threads and release them between turns for other clients
+* Check Claude folder trust per repository and connect directly to untrusted repositories
+* Stop marking working agents as stalled
 * Add an opt-in Cursor cloud sandbox adapter and deduplicate slow starts
 * Reconcile sleeping endpoints, relay-agent dormancy, and idle reapers
 * Use one host inactivity window for roster, Radar, search, and worktrees
 * Settle abandoned work in the runtime and drop the 24-hour board cutoff
 * Publish from the right project when an MCP server starts outside it
 * Batch cold Home reads, retry Codex bundle probes, and preview hook drift
+* Build and check packages with Bun instead of `tsc`
+* Document the v2 packages and how to fork sessions safely
 
 ## 0.12.1 unified Antigravity setup, inline MCP App cards, and cloud sessions
 
