@@ -176,13 +176,16 @@ export function explainSelfSessionAddress(
   const session = identity?.sessionId
     ? `${identity.harness ? `${identity.harness} ` : ""}session ${identity.sessionId}`
     : `agent ${identity?.agentId ?? "unknown"}`;
+  const attach = identity?.harness === "codex" && identity.sessionId
+    ? "Try session_attach_current with the pairing bridge running. If another app has the thread open, use session_attach in the MCP mailbox profile. Pass this thread ID as nativeSessionId and read incoming asks with session_poll."
+    : "Attach it with the Scout MCP tool session_attach_current, then run this again.";
   switch (status) {
     case "unidentified":
       return "Nothing in this environment names a harness session, so it has no return address. The folder's agent is not this session. Run this inside the session, or pass its id: scout session address <id>.";
     case "unregistered":
-      return `This is ${session}, and it is not registered with this runtime, so it has no return address yet. Attach it with the Scout MCP tool session_attach_current, then run this again.`;
+      return `This ${session} has no return address on this runtime yet. ${attach}`;
     case "unavailable":
-      return `The registration for ${session} has ended or been replaced, so asks to it fail. Attach the session again with the Scout MCP tool session_attach_current. Do not use the listed candidates as a return address.`;
+      return `The registration for ${session} has ended or been replaced. Do not use the listed candidates as a return address. ${attach}`;
     case "mismatch":
       return `This process carries the agent id ${identity?.agentId ?? "unknown"}, but that agent is registered to a different session than this ${session}. This is usually a session started inside the managed one. The listed candidate reaches the other session.`;
     case "ambiguous":

@@ -84,6 +84,9 @@ describe("scout session address: this session", () => {
     });
     expect(result.candidates).toBeUndefined();
     expect(result.note).toContain("session_attach_current");
+    expect(result.note).toContain("pairing bridge");
+    expect(result.note).toMatch(/\bsession_attach\b/u);
+    expect(result.note).toContain("session_poll");
   });
 
   test("an attached native session gets its own address, including a polling mailbox", async () => {
