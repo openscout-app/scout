@@ -62,15 +62,21 @@ export interface PluginTargetDescriptor {
 }
 
 function unlinkIfSymlink(targetPath: string): boolean {
+  let stat;
   try {
-    if (lstatSync(targetPath).isSymbolicLink()) {
-      unlinkSync(targetPath);
-      return true;
+    stat = lstatSync(targetPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
     }
-  } catch {
-    // Path does not exist.
+    throw error;
   }
-  return false;
+  if (!stat.isSymbolicLink()) {
+    return false;
+  }
+  unlinkSync(targetPath);
+  return true;
 }
 
 function writeText(filePath: string, content: string): void {
