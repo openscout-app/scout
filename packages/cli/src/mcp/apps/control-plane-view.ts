@@ -25,7 +25,7 @@ export function surfaceOf(view: {
   cardHeight?: number;
 }): Surface {
   const pane = view.displayMode === "fullscreen"
-    || (!view.maxHeight && view.height >= PANE_MIN_HEIGHT && view.height > (view.cardHeight ?? 0) + 8);
+    || (!view.maxHeight && view.height >= PANE_MIN_HEIGHT && Math.abs(view.height - (view.cardHeight ?? 0)) > 8);
   if (!pane) return "inline";
   return view.width >= WIDE_MIN_WIDTH ? "wide" : "pane";
 }

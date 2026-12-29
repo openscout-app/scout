@@ -313,37 +313,21 @@ export class App {
   }
 
   private receive(event: MessageEvent): void {
-    // Only the host frame may talk to the page.
     if (event.source !== window.parent) return;
-    const message = event.data;
-    if (!isObject(message) || message.jsonrpc !== "2.0") return;
-    const id = message.id;
-    const hasId = typeof id === "string" || typeof id === "number";
-    if (hasId && ("result" in message || "error" in message)) {
-      this.receiveResponse(message);
-    } else if (typeof message.method === "string" && hasId) {
-      this.receiveRequest(id, message.method, message.params);
-    } else if (typeof message.method === "string" && !("id" in message)) {
-      this.receiveNotification(message.method, message.params);
-    }
+    const msg = event.data;
+    if (!isObject(msg) || msg.jsonrpc !== "2.0") return;
+    const id = msg.id, hasId = typeof id === "string" || typeof id === "number";
+    if (hasId && ("result" in msg || "error" in msg)) this.receiveResponse(msg);
+    else if (typeof msg.method === "string" && hasId) this.receiveRequest(id, msg.method, msg.params);
+    else if (typeof msg.method === "string" && !("id" in msg)) this.receiveNotification(msg.method, msg.params);
   }
 
   private receiveResponse(message: JsonObject): void {
-    const id = Number(message.id);
-    const request = this.pending.get(id);
-    if (!request) return;
-    if ("result" in message) {
-      request.resolve(normalizeResult(request.method, message.result));
-      return;
-    }
-    const error = isObject(message.error) ? message.error : {};
-    request.reject(
-      new ProtocolError(
-        typeof error.code === "number" ? error.code : 0,
-        typeof error.message === "string" ? error.message : "Unknown error",
-        error.data,
-      ),
-    );
+    const req = this.pending.get(Number(message.id));
+    if (!req) return;
+    if ("result" in message) { req.resolve(normalizeResult(req.method, message.result)); return; }
+    const err = isObject(message.error) ? message.error : {};
+    req.reject(new ProtocolError(typeof err.code === "number" ? err.code : 0, typeof err.message === "string" ? err.message : "Unknown error", err.data));
   }
 
   private receiveRequest(id: string | number, method: string, _params: unknown): void {

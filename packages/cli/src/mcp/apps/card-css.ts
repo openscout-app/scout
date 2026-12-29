@@ -13,18 +13,18 @@ type Mode = "dark" | "light";
 function tokens(mode: Mode): string {
   const t = theme.modes[mode];
   const dark = mode === "dark";
-  const mix = (color: string, pct: number, over = "transparent") => `color-mix(in srgb, ${color} ${pct}%, ${over})`;
+  const mix = (color: string, pct: number, over = "transparent") => `color-mix(in srgb,${color} ${pct}%,${over})`;
   const values: Record<string, string> = {
-    "--c-bg": `var(--color-background-primary, ${t.card})`,
-    "--c-ink": `var(--color-text-primary, ${t.ink})`,
-    "--c-muted": `var(--color-text-secondary, ${t.muted})`,
-    "--c-faint": `var(--color-text-tertiary, ${mix(t.muted, dark ? 55 : 62, t.canvas)})`,
-    "--c-line": `var(--color-border-tertiary, ${mix(t.border, dark ? 55 : 48)})`,
-    "--c-line2": `var(--color-border-secondary, ${mix(t.border, dark ? 90 : 85)})`,
-    "--c-inset": `var(--color-background-secondary, ${mix(t.ink, dark ? 5 : 3.5, t.card)})`,
-    "--c-ok": `var(--color-text-success, ${t.ok})`,
-    "--c-warn": `var(--color-text-warning, ${t.warn})`,
-    "--c-bad": `var(--color-text-danger, ${t.error})`,
+    "--c-bg": `var(--color-background-primary,${t.card})`,
+    "--c-ink": `var(--color-text-primary,${t.ink})`,
+    "--c-muted": `var(--color-text-secondary,${t.muted})`,
+    "--c-faint": `var(--color-text-tertiary,${mix(t.muted, dark ? 55 : 62, t.canvas)})`,
+    "--c-line": `var(--color-border-tertiary,${mix(t.border, dark ? 55 : 48)})`,
+    "--c-line2": `var(--color-border-secondary,${mix(t.border, dark ? 90 : 85)})`,
+    "--c-inset": `var(--color-background-secondary,${mix(t.ink, dark ? 5 : 3.5, t.card)})`,
+    "--c-ok": `var(--color-text-success,${t.ok})`,
+    "--c-warn": `var(--color-text-warning,${t.warn})`,
+    "--c-bad": `var(--color-text-danger,${t.error})`,
   };
   return Object.entries(values).map(([name, value]) => `${name}:${value};`).join("");
 }

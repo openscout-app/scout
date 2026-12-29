@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { agentLabel, firstText, plainText, surfaceOf, unmarked } from "./control-plane-view.ts";
 
 describe("surfaceOf", () => {
@@ -10,6 +11,8 @@ describe("surfaceOf", () => {
   test("a tall frame that does not follow the content is a pane even when the host does not say so", () => {
     expect(surfaceOf({ width: 400, height: 760 })).toBe("pane");
     expect(surfaceOf({ displayMode: "inline", width: 400, height: 760, cardHeight: 430 })).toBe("pane");
+    // A wide side pane stays in wide mode even when the expanded content exceeds viewport height.
+    expect(surfaceOf({ displayMode: "inline", width: 1360, height: 680, cardHeight: 940 })).toBe("wide");
   });
 
   test("a chat card stays a chat card", () => {
@@ -18,6 +21,13 @@ describe("surfaceOf", () => {
     expect(surfaceOf({ displayMode: "inline", maxHeight: 800, width: 620, height: 640 })).toBe("inline");
     // The host sized the frame to a card that grew when a row was opened.
     expect(surfaceOf({ width: 620, height: 640, cardHeight: 640 })).toBe("inline");
+  });
+
+  test("side-pane control plane resets card max-width and computes edge gutter from container percentage", () => {
+    const html = readFileSync(new URL("./html/artifacts.html", import.meta.url), "utf8");
+    expect(html).toContain("[data-pane] .card{padding:0;max-width:none;width:100%}");
+    expect(html).toContain("--edge:max(20px,(100% - 1280px)/2)");
+    expect(html).not.toContain("(100vw - 1000px)/2");
   });
 });
 

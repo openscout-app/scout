@@ -372,7 +372,7 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
     {
       title: "Read Live Session Radar",
       description:
-        "Non-interrupting live radar of observed harness sessions on this host, another mesh host (`on`), or all hosts (`allHosts: true`): answers \"what is going on with X?\" / \"catch me up on project Y\". Default window: active + last 2h. Pass any returned session id to `session_peek`; continue one via ask with targetSessionId. For older conversation content, run `scout search query \"<topic>\"`.",
+        "Non-interrupting live radar of observed harness sessions on this host, another mesh host (`on`), or all hosts (`allHosts: true`): answers \"what is going on with X?\" / \"catch me up on project Y\" and renders the interactive Scout Radar card inline on MCP Apps hosts (keep text beside the card to one short sentence instead of repeating the table). Default window: active + last 2h. Pass any returned session id to `session_peek`; continue one via ask with targetSessionId. For older conversation content, run `scout search query \"<topic>\"`.",
       inputSchema: z.object({
         on: z.string().trim().min(1).max(256).optional().describe("Mesh host name/node id (mutually exclusive with allHosts)."),
         allHosts: z.boolean().optional().describe("Scan all visible mesh hosts live (mutually exclusive with on)."),

@@ -115,7 +115,7 @@ const cap = () => (surface === "inline" ? ROW_CAP : PANE_CAP);
 function item(row: Item): string {
   const meta = (row.meta ?? []).filter(Boolean).map((part, i) => (row.lead && !i ? `<b>${esc(part)}</b>` : esc(part)));
   const useCoin = row.coinMark !== undefined;
-  const tall = Boolean(row.detail || row.open || row.kind === "msg" || row.kind === "ask");
+  const tall = Boolean(row.detail || (row.open && surface !== "wide") || row.kind === "msg" || row.kind === "ask");
   const leadMark = useCoin
     ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark! })
     : `<span class="c-dot ${row.tone ?? ""}"></span>`;
