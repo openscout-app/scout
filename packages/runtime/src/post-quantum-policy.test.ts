@@ -23,7 +23,7 @@ describe("post-quantum policy", () => {
     expect(meshTlsEcdhCurve({})).toBe("X25519MLKEM768");
     expect(meshTlsMinVersion({ OPENSCOUT_MESH_TLS_ALLOW_TLS12: "1" })).toBe("TLSv1.3");
     expect(allowClassical("pairing", {})).toBe(false);
-    expect(postQuantumStatus({})).toMatchObject({ strict: true, minimumPeerVersion: "0.7.2", meshTlsGroups: "X25519MLKEM768" });
+    expect(postQuantumStatus({})).toMatchObject({ strict: true, meshTlsGroups: "X25519MLKEM768" });
     expect(postQuantumStatus({}).classicalAllowedBy).toBeUndefined();
   });
 
@@ -44,13 +44,17 @@ describe("post-quantum policy", () => {
 
   test("the refusal names the peer, its version and the upgrade command", () => {
     const error = new PeerNotPostQuantumError({ channel: "mesh-signature", peer: "build-host", peerVersion: "0.7.1", reason: "no ML-DSA-65 signature" });
-    expect(error.message).toBe("peer_not_post_quantum: Scout 0.7.1 on build-host is not post-quantum (no ML-DSA-65 signature); it must upgrade to Scout 0.7.2 or newer: run `scout update` on that machine.");
+    expect(error.message).toBe("peer_not_post_quantum: Scout 0.7.1 on build-host is not post-quantum (no ML-DSA-65 signature); it must upgrade to a post-quantum Scout release: run `scout update` on that machine.");
     expect(error.code).toBe("peer_not_post_quantum");
     expect(isPeerNotPostQuantum(error)).toBe(true);
     expect(isPeerNotPostQuantum(`401: ${error.message}`)).toBe(true);
     expect(isPeerNotPostQuantum(new Error("timeout"))).toBe(false);
     expect(peerNotPostQuantumMessage({ channel: "pairing", peer: "phone", reason: "classical Noise", requirement: "a hybrid app", upgrade: "update the app" }))
       .toBe("peer_not_post_quantum: phone is not post-quantum (classical Noise); it must upgrade to a hybrid app: update the app.");
+    expect(peerNotPostQuantumMessage({ channel: "node-card", peer: "build-host", peerVersion: "0.12.2", reason: "its node card has no ML-DSA-65 key" }))
+      .toBe("peer_not_post_quantum: Scout 0.12.2 on build-host has not published a post-quantum key yet (its node card has no ML-DSA-65 key); run `scout restart` on that machine so its runtime attaches one, then retry.");
+    expect(peerNotPostQuantumMessage({ channel: "node-card", peer: "build-host", postQuantumCapable: true, reason: "its node card has no ML-DSA-65 key" }))
+      .toBe("peer_not_post_quantum: build-host has not published a post-quantum key yet (its node card has no ML-DSA-65 key); run `scout restart` on that machine so its runtime attaches one, then retry.");
   });
 
   test("refusals are kept per channel and peer, newest first, and counted", () => {

@@ -32,7 +32,7 @@ const targets = [
   },
   {
     name: "scout", entry: "packages/cli/src/main.ts", workers: [mobile, sandbox],
-    assets: [...shared, "packages/runtime/drizzle", "packages/runtime/src/extension-channel-native.c",
+    assets: [...shared, "packages/cli/package.json", "packages/runtime/drizzle", "packages/runtime/src/extension-channel-native.c",
       "packages/cli/src/mcp/apps/html", ".agents/skills/scout-computer/SKILL.md",
       "docs/skills/scout-computer/SKILL.md", "packages/cli/skills/scout-skills/SKILL.md"],
     probe: "--version", expected: /^\d+\.\d+\.\d+/,

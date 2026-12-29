@@ -6,6 +6,8 @@
  * and per-instance AES-256-GCM encryption at rest.
  */
 
+import switchboardPackageJson from "../package.json";
+
 export const SWITCHBOARD_STORAGE_KEY = "cloud_switchboard:v1";
 export const DEFAULT_ROOM = "general";
 
@@ -839,7 +841,7 @@ export async function handleSwitchboardMcpRequest(
       payload: jsonRpcResult(id, {
         protocolVersion,
         capabilities: { tools: {}, resources: { subscribe: true }, events: {}, extensions: { "io.modelcontextprotocol/events": {} } },
-        serverInfo: { name: "scout", version: "0.7.5" },
+        serverInfo: { name: "scout", version: switchboardPackageJson.version },
         instructions: [
           `You are talking to Scout as @${agent} (self-hosted switchboard at ${ctx.gatewayHost}).`,
           "Use whoami to see active peers and rooms, identity_rename to choose a clearer handle, rooms_read for compact room reads, messages_inbox for inbound asks, ask to hand work to a peer, reply to answer an ask by ref, and notifications_subscribe (or MCP events/subscribe) to receive signed webhooks.",

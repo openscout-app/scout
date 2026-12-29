@@ -69,7 +69,7 @@ export function diagnosePostQuantumRefusal(text: string): ScoutMeshFix | null {
   if (/peer_not_post_quantum/.test(text)) {
     const version = /Scout (\S+) on /.exec(text)?.[1];
     return {
-      cause: `it is not post-quantum${version ? ` (Scout ${version})` : ""}; Scout 0.7.2 or newer is required`,
+      cause: `it is not post-quantum${version ? ` (Scout ${version})` : ""}; a post-quantum Scout release is required`,
       next: "scout update",
       fixOn: "that machine",
     };

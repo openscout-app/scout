@@ -9321,9 +9321,9 @@ console.log(`[openscout-runtime] secret redaction armed (${secretRedaction.regis
 {
   const pq = postQuantumStatus();
   if (pq.strict) {
-    console.log(`[openscout-runtime] post-quantum: strict (mesh TLS ${pq.meshTlsGroups}, hybrid ML-DSA-65 signatures, Noise *hfs pairing, sealed push and hub v2); peers older than Scout ${pq.minimumPeerVersion} are refused`);
+    console.log(`[openscout-runtime] post-quantum: strict (mesh TLS ${pq.meshTlsGroups}, hybrid ML-DSA-65 signatures, Noise *hfs pairing, sealed push and hub v2); classical-only peers are refused`);
   } else {
-    console.warn(`[openscout-runtime] WARNING: post-quantum enforcement is OFF (${pq.classicalAllowedBy}). Classical-only peers, phones and hub reporters are accepted. Unset it once every peer runs Scout ${pq.minimumPeerVersion} or newer.`);
+    console.warn(`[openscout-runtime] WARNING: post-quantum enforcement is OFF (${pq.classicalAllowedBy}). Classical-only peers, phones and hub reporters are accepted. Unset it once every peer runs a post-quantum Scout release.`);
   }
 }
 
