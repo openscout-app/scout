@@ -78,30 +78,30 @@ A plan's lead gets a Scout notice when the plan's tasks end or wait on the
 operator. Scout stores the lead you give it. It does not check that the address
 is yours, so check first.
 
-Run this inside the session that will lead. In a chat, ask the agent to run it:
+Run the check inside the session that will lead. In a chat, ask the agent to run it.
 
 ```bash
 scout session address --json |
   jq -er 'select(.status == "resolved") | .addresses[0].address'
 ```
 
-- **One `sess.<token>@<host>` and exit code 0:** this is the session's own
-  address. You can use it as the lead.
-- **No output and a nonzero exit code:** do not name a lead yet. Run
-  `scout session address` to see the reason, then use the table below.
+- If it prints one `sess.<token>@<host>` and exits with code 0, use that address.
+- If it prints nothing and exits with a nonzero code, run
+  `scout session address` to see the reason. Check the table below before assigning a lead.
 
 An older Scout reports no `status`, so the check gives no address there. Update
 Scout first.
 
-Set the lead with the address from the check:
+Use the `planId` from the posting receipt and the address from the check.
 
 ```bash
 scout integration lead vercel-board --connection <id> --plan <plan-id> --lead <address>
 ```
 
-Do not write `--lead "$(scout session address)"`. Without an address, that
-command prints the reason and still exits 0. Scout can then store the reason as
-the lead.
+Avoid `--lead "$(scout session address)"`. The plain output includes status
+and harness details. When Scout has no address, the command prints an
+explanation and still exits 0. Passing that text can store the explanation
+as the lead.
 
 | `status` | What it means | What to do |
 | --- | --- | --- |
@@ -117,12 +117,12 @@ that the session is yours.
 
 #### Attach a session you opened yourself
 
-Ask the agent in that session to call one of these Scout MCP tools, then run the
-check again:
+Ask the agent in that session to attach with a Scout MCP tool, then repeat the check.
 
 - `session_attach_current` makes the session reachable in place. Codex needs
-  the pairing bridge running on the same machine. Claude and other terminal
-  harnesses must run in tmux, Ghostty, or Rex.
+  the pairing bridge running on the same machine. If an app already has the
+  thread open and attachment is refused, use a mailbox. Claude and other
+  terminal harnesses must run in tmux, Ghostty, or Rex.
 - `session_attach` gives the session a mailbox when it cannot be reached in
   place. Pass the `identity.sessionId` from `scout session address --json` as
   `nativeSessionId`. The tool is in the `mailbox` group
@@ -133,9 +133,14 @@ ask, and the ask waits in the mailbox until the session calls `session_poll`.
 Scout does not wake the session, so a lead that stops polling misses its
 notices.
 
-After you set the lead, run
-`scout integration status vercel-board --connection <id>`. It shows the lead of
-each plan, and the error if the last notice failed.
+Check the assignment with the dispatcher. This reads the current lead, task
+counts and last delivery error for the selected plan, even if more recent
+plans have pushed it out of the short list.
+
+```bash
+scout board dispatcher --connection <id> --json |
+  jq -e --arg plan '<plan-id>' '.leads[] | select(.planId == $plan) | {planId, lead, tasks, done, lastError}'
+```
 
 ---
 
