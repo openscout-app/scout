@@ -44,11 +44,19 @@ function legacyTerminalReportBody(flight: FlightRecord): string {
     || `Flight ${flight.id} ${flight.state}.`);
 }
 
+function hasRedundantSummaryPrefix(summary: string | undefined, detail: string | undefined): boolean {
+  const summaryPrefix = summary?.replace(/[.!]+$/u, "").trim().toLowerCase();
+  if (!summaryPrefix || !detail) return false;
+  const normalizedDetail = detail.toLowerCase();
+  if (!normalizedDetail.startsWith(summaryPrefix)) return false;
+  const remainder = detail.slice(summaryPrefix.length);
+  return remainder.length === 0 || /^(?:[:.!;,](?:\s|$)|\s+[—–-](?:\s|$))/u.test(remainder);
+}
+
 export function terminalReportBody(flight: FlightRecord): string {
   const summary = flight.summary?.trim();
   const detail = (terminalReportOutcome(flight) === "proceeded_with_default" ? flight.output : flight.error)?.trim();
-  const summaryPrefix = summary?.replace(/[.!]+$/u, "").trim().toLowerCase();
-  const redundantSummary = Boolean(summaryPrefix && detail && detail.toLowerCase().startsWith(summaryPrefix));
+  const redundantSummary = hasRedundantSummaryPrefix(summary, detail);
   return redactSecrets([redundantSummary ? undefined : summary, detail].filter(Boolean).join("\n")
     || `Flight ${flight.id} ${flight.state}.`);
 }

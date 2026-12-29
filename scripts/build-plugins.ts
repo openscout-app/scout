@@ -16,7 +16,7 @@
  *
  * Run via: `bun run build:plugins`
  */
-import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -62,6 +62,13 @@ export interface PluginTargetDescriptor {
 }
 
 function writeText(filePath: string, content: string): void {
+  if (existsSync(filePath)) {
+    try {
+      if (readFileSync(filePath, "utf8") === content) return;
+    } catch {
+      // Rewrite when unreadable.
+    }
+  }
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, content, "utf8");
 }
@@ -98,7 +105,39 @@ export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   ),
 ];
 
+function pruneUnlistedEntries(dirPath: string, keepNames: ReadonlySet<string>): void {
+  if (!existsSync(dirPath)) return;
+  for (const entry of readdirSync(dirPath)) {
+    if (!keepNames.has(entry)) {
+      rmSync(join(dirPath, entry), { recursive: true, force: true });
+    }
+  }
+}
+
 function copyTree(src: string, dest: string): void {
+  const srcStat = statSync(src);
+  if (srcStat.isFile()) {
+    const srcBytes = readFileSync(src);
+    if (existsSync(dest)) {
+      try {
+        if (statSync(dest).isFile() && readFileSync(dest).equals(srcBytes)) return;
+      } catch {
+        // Rewrite when unreadable.
+      }
+    }
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, srcBytes);
+    return;
+  }
+  if (srcStat.isDirectory()) {
+    mkdirSync(dest, { recursive: true });
+    const entries = readdirSync(src);
+    pruneUnlistedEntries(dest, new Set(entries));
+    for (const entry of entries) {
+      copyTree(join(src, entry), join(dest, entry));
+    }
+    return;
+  }
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(src, dest, { recursive: true, force: true });
 }
@@ -225,18 +264,19 @@ export function generateAllPlugins(repoRoot: string): {
     },
   });
   copyTree(lifecycleHookSrc, join(agyDir, "hooks", "scout-lifecycle.mjs"));
-  rmSync(join(agyDir, "agents"), { recursive: true, force: true });
+  pruneUnlistedEntries(join(agyDir, "agents"), new Set(["scout-listener.md", "scout-liaison.md"]));
   copyTree(listenerAgentSrc, join(agyDir, "agents", "scout-listener.md"));
   copyTree(liaisonAgentSrc, join(agyDir, "agents", "scout-liaison.md"));
   const agyLauncherDest = join(agyDir, "scripts", "run-scout-mcp.sh");
   copyTree(launcherScriptSrc, agyLauncherDest);
   chmodSync(agyLauncherDest, 0o755);
   const agySidecarDir = join(agyDir, "sidecars", "scout-events");
-  rmSync(agySidecarDir, { recursive: true, force: true });
-  for (const file of ["sidecar.json", "main.mjs", "bridge.mjs"]) {
+  const sidecarFiles = ["sidecar.json", "main.mjs", "bridge.mjs"];
+  pruneUnlistedEntries(agySidecarDir, new Set(sidecarFiles));
+  for (const file of sidecarFiles) {
     copyTree(join(eventsSidecarSrc, file), join(agySidecarDir, file));
   }
-  rmSync(join(agyDir, "skills"), { recursive: true, force: true });
+  pruneUnlistedEntries(join(agyDir, "skills"), new Set(ANTIGRAVITY_PLUGIN_SKILLS.map((s) => s.id)));
   copyBundledSkills(repoRoot, join(agyDir, "skills"), ANTIGRAVITY_PLUGIN_SKILLS);
   copyTree(logoSrc, join(agyDir, "assets", "logo.svg"));
   writeText(join(agyDir, "rules", "AGENTS.md"), antigravityRules);

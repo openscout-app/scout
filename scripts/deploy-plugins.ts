@@ -12,7 +12,18 @@
  *   bun run deploy:plugins [--dry-run] [--force] [--no-build] [--profile <sel>] [--host <name>...]
  */
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, rmSync, unlinkSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +41,52 @@ export interface DeployAction {
   kind: "plugin-dir" | "skill-dir" | "mcp-config";
   status: "installed" | "already_installed" | "skipped" | "failed";
   detail: string;
+}
+
+function directoriesEqual(srcPath: string, destPath: string): boolean {
+  let srcStat;
+  let destStat;
+  try {
+    srcStat = lstatSync(srcPath);
+    destStat = lstatSync(destPath);
+  } catch {
+    return false;
+  }
+  if (srcStat.isSymbolicLink() || destStat.isSymbolicLink()) {
+    if (!srcStat.isSymbolicLink() || !destStat.isSymbolicLink()) return false;
+    try {
+      return readlinkSync(srcPath) === readlinkSync(destPath);
+    } catch {
+      return false;
+    }
+  }
+  if (srcStat.isDirectory() !== destStat.isDirectory()) return false;
+  if (srcStat.isFile() !== destStat.isFile()) return false;
+  if (srcStat.isFile()) {
+    if (srcStat.size !== destStat.size) return false;
+    try {
+      return readFileSync(srcPath).equals(readFileSync(destPath));
+    } catch {
+      return false;
+    }
+  }
+  if (!srcStat.isDirectory()) return false;
+  let srcEntries: string[];
+  let destEntries: string[];
+  try {
+    srcEntries = readdirSync(srcPath).sort();
+    destEntries = readdirSync(destPath).sort();
+  } catch {
+    return false;
+  }
+  if (srcEntries.length !== destEntries.length) return false;
+  for (let i = 0; i < srcEntries.length; i += 1) {
+    if (srcEntries[i] !== destEntries[i]) return false;
+    if (!directoriesEqual(join(srcPath, srcEntries[i]!), join(destPath, destEntries[i]!))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function syncDirectoryIfParentExists(input: {
@@ -64,6 +121,14 @@ export function syncDirectoryIfParentExists(input: {
       detail: `Preserved existing symlinked ${input.kind} at ${input.dest}`,
     };
   }
+  if (!destIsSymlink && existsSync(input.dest) && directoriesEqual(input.src, input.dest)) {
+    return {
+      target: input.target,
+      kind: input.kind,
+      status: "already_installed",
+      detail: `Already current at ${input.dest}`,
+    };
+  }
   if (input.dryRun) {
     return {
       target: input.target,
@@ -74,14 +139,37 @@ export function syncDirectoryIfParentExists(input: {
         : `Would sync ${input.src} -> ${input.dest}`,
     };
   }
+  const stagingDir = `${input.dest}.staging-${process.pid}-${Date.now()}`;
+  const backupDir = `${input.dest}.backup-${process.pid}-${Date.now()}`;
   mkdirSync(dirname(input.dest), { recursive: true });
-  if (destIsSymlink) {
-    unlinkSync(input.dest);
-  } else if (input.kind === "plugin-dir" && existsSync(input.dest)) {
-    // Remove stale files (e.g. retired duplicate skills) before copying fresh plugin contents.
-    rmSync(input.dest, { recursive: true, force: true });
+  rmSync(stagingDir, { recursive: true, force: true });
+  try {
+    cpSync(input.src, stagingDir, { recursive: true, force: true });
+    if (destIsSymlink) {
+      unlinkSync(input.dest);
+      renameSync(stagingDir, input.dest);
+    } else if (input.kind === "plugin-dir" && existsSync(input.dest)) {
+      renameSync(input.dest, backupDir);
+      try {
+        renameSync(stagingDir, input.dest);
+      } catch (swapError) {
+        try {
+          renameSync(backupDir, input.dest);
+        } catch {
+          // Best-effort rollback.
+        }
+        throw swapError;
+      }
+      rmSync(backupDir, { recursive: true, force: true });
+    } else if (existsSync(input.dest)) {
+      cpSync(stagingDir, input.dest, { recursive: true, force: true });
+      rmSync(stagingDir, { recursive: true, force: true });
+    } else {
+      renameSync(stagingDir, input.dest);
+    }
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
   }
-  cpSync(input.src, input.dest, { recursive: true, force: true });
   return {
     target: input.target,
     kind: input.kind,

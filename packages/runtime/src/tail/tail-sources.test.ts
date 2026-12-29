@@ -2116,4 +2116,26 @@ test("CodexSource unwraps automation <heartbeat> XML before 200-character clippi
   expect(responseEvent?.summary).toStartWith("Checked all twelve mesh workers");
   expect(responseEvent?.summary).not.toContain("<heartbeat>");
   expect(responseEvent?.summary.length).toBeLessThanOrEqual(200);
+  expect(responseEvent?.heartbeat).toEqual({
+    automationId: "repo-health-hourly",
+    quiet: true,
+  });
+
+  // User turns carrying <heartbeat> examples stay verbatim and never set assistant heartbeat metadata.
+  const userExampleXml = "<heartbeat><automation_id>example</automation_id><decision>DONT_NOTIFY</decision><message>Example prompt</message></heartbeat>";
+  const userEvent = CodexSource.parseLine(
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-10-15T12:01:00Z",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: userExampleXml }],
+      },
+    }),
+    ctx,
+  );
+  expect(userEvent?.kind).toBe("user");
+  expect(userEvent?.summary).toContain("<heartbeat>");
+  expect(userEvent?.heartbeat).toBeUndefined();
 });

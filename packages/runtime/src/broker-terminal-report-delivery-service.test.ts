@@ -211,4 +211,12 @@ test("operator defaults have a durable requester notification, distinct from har
   expect(pendingTerminalReport({ ...prepared, metadata: { ...prepared.metadata, terminalReport: legacyIntent } })?.message.body)
     .toBe("Proceeded with default.\nProceeded with default: staging");
   expect(pendingTerminalReport({ ...prepared, metadata: { ...prepared.metadata, operatorOutcome: "answered" } })).toBeNull();
+
+  // Distinct summaries sharing a textual prefix without a delimiter boundary (e.g. "node 1" vs "node 10") must keep both lines.
+  const nonRedundant = prepareTerminalReport(
+    { ...terminal("f-node1", "failed"), summary: "Failed on node 1.", error: "Failed on node 10: timeout" },
+    invocation,
+    context,
+  );
+  expect(pendingTerminalReport(nonRedundant)?.message.body).toBe("Failed on node 1.\nFailed on node 10: timeout");
 });
