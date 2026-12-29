@@ -297,6 +297,10 @@ export function isAntigravityHarness(value: string | null | undefined): value is
   return typeof value === "string" && value.trim().toLowerCase() === "antigravity";
 }
 
+export function isCodexHarness(value: string | null | undefined): value is "codex" {
+  return typeof value === "string" && value.trim().toLowerCase() === "codex";
+}
+
 export function isAntigravityAcpTransport(value: string | null | undefined): value is "antigravity_acp" {
   return value === "antigravity_acp";
 }

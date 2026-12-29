@@ -78,6 +78,7 @@ import { parseContinuationDialog } from "../continuation/dialog.js";
 import { SCOUT_LAUNCHED_TMUX_OPTION, buildTmuxDispatchStrategy, listScoutLaunchedTmuxSessions, sendTmuxPrompt, tmuxPaneTailBlockingHarnessDialog, tmuxPaneTailComposerState } from "../local-agents.js";
 
 import { openLineTail, type LineTail } from "./line-tail.js";
+import type { CodexQueueResult } from "../harness-adapter/codex-queue.js";
 import { readOrcaAgents, sendOrcaPrompt, type OrcaAgent } from "./orca.js";
 import {
   innermostProcessHost,
@@ -88,7 +89,7 @@ import {
 } from "./process-host.js";
 import { resolveRexBlockSurface, sendRexPrompt, type RexSurface } from "../rex-terminal.js";
 import { askClaudeChannel, claudeChannelState, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
-import { ANTIGRAVITY_HARNESS, isAntigravityHarness } from "../harness-adapter/runtime-descriptors.js";
+import { ANTIGRAVITY_HARNESS, isAntigravityHarness, isCodexHarness } from "../harness-adapter/runtime-descriptors.js";
 import type {
   AntigravityAppReply,
   AntigravityAppRequest,
@@ -102,7 +103,7 @@ async function loadAntigravitySocketModule() {
 }
 
 export type InPlaceHost = "herdr" | "orca" | "rex" | "tmux" | "t3" | "channel" | "terminal";
-export type InPlaceVia = "codex-daemon" | "antigravity-app" | "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "scout-app";
+export type InPlaceVia = "codex-daemon" | "codex-queue" | "antigravity-app" | "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "scout-app";
 
 /**
  * The preferred order when more than one host holds a session. A T3 Code
@@ -181,6 +182,8 @@ export type DeliverInPlaceDeps = {
   sendToLoadedCodexThreadDetailed?: (threadId: string, expected: Exclude<LoadedCodexThread, { state: "blocked" }>, text: string) => Promise<LoadedCodexSendDetail>;
   /** Opens only the exact thread link; never submits. */
   draftCodexApp?: (sessionId: string, body: string) => Promise<void>;
+  /** Protocol-tier `codex queue --thread <id> --message <text>` for app-held threads. */
+  queueCodexThread?: (sessionId: string, body: string) => Promise<CodexQueueResult>;
   /** Brings the exact thread to the front without touching its composer. */
   openCodexThread?: (sessionId: string) => Promise<void>;
   codexThreadTitle?: (sessionId: string) => string | undefined;
@@ -896,7 +899,7 @@ export async function deliverInPlace(
     harness?: string | null;
     body: string;
     requireExactHarness?: boolean;
-    mode?: "submit" | "steer" | "draft";
+    mode?: "submit" | "steer" | "draft" | "queue";
     /** An explicit Codex submit may open a stopped thread in the desktop app. */
     openAppIfNeeded?: boolean;
     /** When false (e.g. protocol-only mesh peers), refuse desktop GUI and Scout Computer fallback. */
@@ -921,6 +924,39 @@ export async function deliverInPlace(
     } catch (error) {
       return { ok: false, code: "in_place_failed", via: "scout-app", location: "the ChatGPT app’s Codex composer", detail: errorText(error) };
     }
+  }
+
+  // `codex queue` appends directly to `$CODEX_HOME/queue_1.sqlite` without GUI keystrokes
+  // or Accessibility permission; the Codex / ChatGPT desktop app drains it when the thread idles.
+  if (input.mode === "queue") {
+    if (!isCodexHarness(harness)) {
+      return {
+        ok: false,
+        code: "in_place_failed",
+        via: "codex-queue",
+        location: "Codex thread queue",
+        nothingSent: true,
+        detail: "Queue mode requires --harness codex; nothing was sent.",
+      };
+    }
+    const place = { via: "codex-queue" as const, location: "Codex thread queue" };
+    try {
+      await before?.(place);
+    } catch (error) {
+      return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
+    }
+    const queueFn = deps.queueCodexThread ?? (await loadAntigravitySocketModule()).queueCodexThreadMessage;
+    const queued = await queueFn(sessionId, body);
+    if (queued.ok) {
+      return { ok: true, ...place };
+    }
+    return {
+      ok: false,
+      code: "in_place_failed",
+      ...place,
+      nothingSent: queued.code !== "queue_failed",
+      detail: queued.message,
+    };
   }
 
   const openCodex = input.openAppIfNeeded === true && harness === "codex";

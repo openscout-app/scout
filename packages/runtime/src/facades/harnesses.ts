@@ -12,6 +12,8 @@ export * from "../live-terminal-session.js";
 export * from "../terminal-environment.js";
 export { detectRexBlockHarness } from "../rex-terminal.js";
 export * from "../in-place/index.js";
+export type * from "../harness-adapter/antigravity-hub.js";
+export type * from "../harness-adapter/harness-links.js";
 export * from "../tail/index.js";
 export * from "../pi-rpc.js";
 export * from "../claude-stream-json.js";

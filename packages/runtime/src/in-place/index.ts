@@ -13,6 +13,7 @@ export {
   type HostAgentFailure, type HostAgentFocusResult, type HostAgentFocusedTerminal, type HostAgentTerminal, type HostAgentTerminalsResult,
 } from "./computer-agent-composer.js";
 export * from "./orca.js";
+export type * from "../harness-adapter/codex-queue.js";
 export * from "./process-host.js";
 export * from "./scout-app-socket.js";
 export * from "./claude-channel-socket.js";
