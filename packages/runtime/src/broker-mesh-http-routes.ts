@@ -792,6 +792,7 @@ export async function handleMeshReceiverRoute(ctx: BrokerRouteContext): Promise<
         nativeSessionId?: string;
         harness?: string;
         projectPath?: string;
+        forkIfLive?: boolean;
       }>(request);
       const nativeSessionId = input?.nativeSessionId?.trim();
       if (!nativeSessionId) {
@@ -812,6 +813,7 @@ export async function handleMeshReceiverRoute(ctx: BrokerRouteContext): Promise<
         nativeSessionId,
         ...(input?.harness?.trim() ? { harness: input.harness.trim() } : {}),
         ...(input?.projectPath?.trim() ? { projectPath: input.projectPath.trim() } : {}),
+        ...(input?.forkIfLive === true ? { forkIfLive: true } : {}),
         ...(request.transportContext?.peer ? { peerKeyId: request.transportContext.peer.keyId } : {}),
       }));
     } catch (error) {

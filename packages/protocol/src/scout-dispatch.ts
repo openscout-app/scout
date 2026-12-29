@@ -68,10 +68,16 @@ export type ScoutRouteTarget =
        */
       forkKey?: string;
       /**
-       * Host part of a `sess.<token>@<host>` address: the broker authority that
-       * owns the session. Scopes resolution to that host; it never widens it.
+       * Host part of a `sess.<token>@<host>` or `<nodeId>/<harness>/<id>`
+       * address: the broker authority that owns the session. Scopes resolution
+       * to that host; it never widens it.
        */
       host?: string;
+      /**
+       * Optional working-directory hint on the owning host used when waking or
+       * resuming a native harness session (`ask` with `targetSessionId` + `projectPath`).
+       */
+      projectPath?: string;
       value?: string;
     }
   | { kind: "binding_ref"; ref: string; value?: string }

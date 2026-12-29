@@ -1,5 +1,6 @@
 import type { NodeDefinition } from "@openscout/protocol";
 
+import { canonicalizeMeshHttpUrl } from "./mesh-dial-order.js";
 import { meshPeerFetch, type MeshPeerFetch } from "./mesh-peer-client.js";
 import { readTailscalePeers } from "./tailscale.js";
 
@@ -24,12 +25,14 @@ function unique(values: string[]): string[] {
 }
 
 function normalizeSeedUrl(seed: string, defaultPort: number, scheme = "http"): string {
+  const cleanedSeed = seed.trim();
+  if (!cleanedSeed) return "";
   try {
-    const url = new URL(seed.includes("://") ? seed : `${scheme}://${seed}`);
+    const url = new URL(cleanedSeed.includes("://") ? cleanedSeed : `${scheme}://${cleanedSeed}`);
     if (!url.port) {
       url.port = String(defaultPort);
     }
-    return url.toString().replace(/\/$/, "");
+    return canonicalizeMeshHttpUrl(url.toString());
   } catch {
     return "";
   }
@@ -46,7 +49,7 @@ export function resolveDiscoveredBrokerUrl(
   _advertisedBrokerUrl: string | undefined,
   observedBrokerUrl: string,
 ): string {
-  return observedBrokerUrl.replace(/\/$/, "");
+  return canonicalizeMeshHttpUrl(observedBrokerUrl);
 }
 
 export function buildPeerSeeds(

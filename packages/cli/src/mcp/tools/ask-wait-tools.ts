@@ -49,6 +49,7 @@ import { isRemoteA2AUrl } from "../../lib/core/a2a/url.ts";
 import { randomUUID } from "node:crypto";
 import {
   flightSettlesAsk,
+  parseScoutComposerRouteTarget,
   resolveRuntimeProfileFromTo,
   validateTaskAsk,
   WORK_PLAN_MODES,
@@ -193,14 +194,14 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           .string()
           .min(1)
           .optional()
-          .describe("Agent id, label, profile (fable/opus/kimi/grok/deepseek), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly."),
+          .describe("Agent id, label, profile (fable/opus/kimi/grok/deepseek), canonical session ref (<nodeId>/<harness>/<sessionId> from search/session_radar/session_peek), session address (sess.<token>@<host>), bare session UUID, target:<name>, or ⌖name. Pass session='fork' to branch a live terminal session without interrupting it."),
         targetSessionId: targetSessionIdInputSchema,
         projectPath: projectPathInputSchema,
         on: z
           .string()
           .min(1)
           .optional()
-          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `search({ scope: \"hosts\" })`)."),
+          .describe("Mesh machine name, e.g. build-host (requires `projectPath` when starting fresh work on that host, or scopes an exact session target to that host; list via `search({ scope: \"hosts\" })`)."),
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
         body: z.string().min(1).optional().describe("Inline prompt text (omit when passing promptFile)."),
@@ -289,7 +290,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           .optional()
           .describe("Sandbox profile name or `{ profile, require }` policy."),
         workspace: z.enum(["same", "new_worktree"]).optional(),
-        session: z.enum(["reuse", "new"]).optional().describe("Session reuse hint (use targetSessionId for exact continuation)."),
+        session: z.enum(["reuse", "new", "fork"]).optional().describe("Session reuse hint: 'reuse' (default), 'new' (fresh session), or 'fork' (branch a live observed session non-destructively without interrupting its terminal)."),
         wait: z.boolean().optional().describe("Alias for replyMode='inline'."),
       }).strict(),
       outputSchema: askReceiptSchema,
@@ -397,15 +398,20 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         replyMode,
       });
       if (to && targetSessionId) throw new Error("use exactly one of to or targetSessionId");
-      const targetSession = targetSessionId?.trim() || nativeSessionUuid(to);
-      const rawTargetTo = targetSession ? `session:${targetSession}` : to?.trim();
+      const rawSessionInput = targetSessionId?.trim().replace(/^session:/i, "") || nativeSessionUuid(to);
+      const rawTargetTo = rawSessionInput ? `session:${rawSessionInput}` : to?.trim();
+      const parsedRouteTarget = rawTargetTo ? parseScoutComposerRouteTarget(rawTargetTo) : null;
+      const isSessionTarget = parsedRouteTarget?.kind === "session_id";
+      const embeddedSessionHost = parsedRouteTarget?.kind === "session_id" ? parsedRouteTarget.host : undefined;
       const promotedProfile =
         !profile
-        && !targetSession
+        && !rawSessionInput
+        && !isSessionTarget
         && !completion
         && !relation
           ? resolveRuntimeProfileFromTo(rawTargetTo)
           : null;
+      const targetSession = rawSessionInput;
       const effectiveProfile = profile ?? promotedProfile ?? undefined;
       const targetTo = promotedProfile ? undefined : rawTargetTo;
       const harness = normalizeScoutLaunchableHarness(inputHarness) ?? undefined;
@@ -453,7 +459,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ?? (crewResolution?.ok ? crewResolution.selectedSpec.reasoningEffort : undefined);
       // A path on another machine is that machine's to resolve.
       const isCloudTargetHost = effectiveOnHost?.toLowerCase() === "cloud";
-      const targetProjectPath = projectPath?.trim() && effectiveOnHost
+      const targetProjectPath = projectPath?.trim() && (effectiveOnHost || embeddedSessionHost)
         ? projectPath.trim()
         : isCloudTargetHost
         ? "cloud"
@@ -502,8 +508,10 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       const resolvedSandbox = typeof inputSandbox === "string"
         ? { profile: inputSandbox }
         : inputSandbox;
-      validateTaskAsk(task, { to: targetTo, channel, capability: !predecessor && Boolean(targetProjectPath || effectiveProfile),
-        execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
+      validateTaskAsk(task, { to: targetTo, channel, capability: !isSessionTarget && !predecessor && Boolean(targetProjectPath || effectiveProfile),
+        execution: isSessionTarget
+          ? Boolean(effectiveRuntime || model || reasoningEffort || placement || resolvedSandbox || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new" || session === "fork")
+          : Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
       const splice = hasContextSplice ? await loadAskContextSplice() : null;
@@ -558,6 +566,16 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
                 message: `runtime_conflict: conflicting runtime ${runtimeConflict[0]}: explicit ${runtimeConflict[1]} and literal ${runtimeConflict[2]}`,
               },
             }
+        : session === "fork" && !isSessionTarget
+          ? {
+              ok: false,
+              state: "failed" as const,
+              ids: {},
+              error: {
+                code: "invalid_request" as const,
+                message: "session=fork requires an exact session target (targetSessionId, session:<id>, or <nodeId>/<harness>/<id>)",
+              },
+            }
         : effectiveProfile && targetTo
           ? {
               ok: false,
@@ -568,7 +586,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
                 message: "runtime_conflict: profile is a launch target; do not combine it with to",
               },
             }
-        : targetTo && targetProjectPath
+        : targetTo && targetProjectPath && !isSessionTarget
         ? {
             ok: false,
             state: "failed" as const,
@@ -622,9 +640,12 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
                 runtimeProfile: effectiveProfile,
                 ...(targetProjectPath ? { projectPath: targetProjectPath } : {}),
               }
-            : targetProjectPath
+            : targetProjectPath && !isSessionTarget
             ? { projectPath: targetProjectPath }
-            : { to: targetTo ?? "" }),
+            : {
+                to: targetTo ?? "",
+                ...(isSessionTarget && targetProjectPath ? { sessionProjectPath: targetProjectPath } : {}),
+              }),
           body,
           ...(resolvedHarness ? { harness: resolvedHarness } : {}),
           ...(resolvedModel ? { model: resolvedModel } : {}),

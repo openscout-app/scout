@@ -4457,6 +4457,63 @@ describe("MCP crew role resolution and whoami summary", () => {
     });
   });
 
+  test("ask accepts canonical <nodeId>/<harness>/<sessionId> refs, on + projectPath session qualifiers, fyi=true, and session=fork", async () => {
+    const captured: ScoutAskCommand[] = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      scoutAskHandler: async (cmd) => {
+        captured.push(cmd);
+        return {
+          ok: true,
+          state: cmd.task?.fyi ? "completed" : "queued",
+          ids: {
+            targetAgentId: "flat-claude-5d3b8e14",
+            sessionId: "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+            conversationId: "dm.remote",
+            messageId: "msg-1",
+            ...(cmd.task?.fyi ? {} : { flightId: "flt-remote-2", invocationId: "inv-remote-2" }),
+          },
+        };
+      },
+    });
+
+    // 1. Canonical ref from search/radar + fyi=true + remote projectPath qualifier
+    const fyiRes = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "peer-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+        projectPath: "~/dev/site",
+        fyi: true,
+        body: "Sharing the updated inline Radar view.",
+      },
+    });
+    expect(fyiRes.isError).not.toBe(true);
+    expect(captured[0]).toMatchObject({
+      to: "peer-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      sessionProjectPath: "~/dev/site",
+      task: { fyi: true },
+    });
+
+    // 2. targetSessionId + on + projectPath + session="fork"
+    const forkRes = await client.callTool({
+      name: "ask",
+      arguments: {
+        on: "peer-box",
+        projectPath: "/Users/dev/site",
+        targetSessionId: "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+        session: "fork",
+        body: "Review how this component fits the site palette.",
+      },
+    });
+    expect(forkRes.isError).not.toBe(true);
+    expect(captured[1]).toMatchObject({
+      to: "session:5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      host: "peer-box",
+      sessionProjectPath: "/Users/dev/site",
+      session: "fork",
+    });
+  });
+
   test("providers supports on and allHosts fleet queries and rejects combining remote flags with watch", async () => {
     const { client } = await connectTestServer({
       readProviderUsageAllHosts: async () => ({

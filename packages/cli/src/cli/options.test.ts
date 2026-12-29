@@ -358,3 +358,29 @@ test("ask --steer pairs with --ref and rejects invalid combinations", () => {
   expect(() => parseAskCommandOptions(["--ref", "flt-123", "--steer", "--cancel", "Stop"], "/tmp/workspace"))
     .toThrow("--steer cannot be combined with --cancel");
 });
+
+test("ask allows --on, --project, --fyi, and --session fork on exact session targets", () => {
+  const fyi = parseAskCommandOptions(
+    ["--to", "peer-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38", "--on", "peer-box", "--project", "~/dev/site", "--fyi", "Share design"],
+    "/tmp/workspace",
+  );
+  expect(fyi).toMatchObject({
+    targetLabel: "peer-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+    onHost: "peer-box",
+    projectPath: "~/dev/site",
+    task: { fyi: true },
+  });
+
+  const forked = parseAskCommandOptions(
+    ["--to", "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38", "--on", "peer-box", "--session", "fork", "Review palette"],
+    "/tmp/workspace",
+  );
+  expect(forked).toMatchObject({
+    targetLabel: "session:5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+    onHost: "peer-box",
+    session: "fork",
+  });
+
+  expect(() => parseAskCommandOptions(["--to", "worker", "--session", "fork", "Review"], "/tmp/workspace"))
+    .toThrow("--session fork requires an exact session target");
+});

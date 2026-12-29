@@ -167,8 +167,21 @@ function sessionKey(origin: string, peer: PinnedPeer): string {
   return `${origin}\u0000${peer.expectedKeyId ?? ""}\u0000${peer.spkiFingerprint}`;
 }
 
+function dialHostname(url: URL): string {
+  return url.hostname.startsWith("[") ? url.hostname : url.hostname.replace(/\.+$/, "");
+}
+
+function dialUrl(url: URL): URL {
+  const cleanHost = dialHostname(url);
+  if (!cleanHost || cleanHost === url.hostname) return url;
+  const copy = new URL(url.toString());
+  copy.hostname = cleanHost;
+  return copy;
+}
+
 function originOf(url: URL): string {
-  return `${url.protocol}//${url.host}`;
+  const normalized = dialUrl(url);
+  return `${normalized.protocol}//${normalized.host}`;
 }
 
 function defaultPort(url: URL): number {
@@ -334,7 +347,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
 
     let der: Buffer;
     try {
-      der = await bunPeerCertificateDer(url.hostname, defaultPort(url), origin, peer, signal);
+      der = await bunPeerCertificateDer(dialHostname(url), defaultPort(url), origin, peer, signal);
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
       if (error instanceof PeerTlsPinError || error instanceof PeerTimeoutError || error instanceof PeerNotPostQuantumError) throw error;
@@ -385,7 +398,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(new PeerTimeoutError("response")), effectiveResponseTimeoutMs(init));
     try {
-      return await fetch(url, {
+      return await fetch(dialUrl(url), {
         ...fetchInit,
         signal: AbortSignal.any([timeout.signal, ...(fetchInit.signal ? [fetchInit.signal] : [])]),
         redirect: fetchInit.redirect ?? "error",
@@ -499,7 +512,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
     return await new Promise<Response>((resolve, reject) => {
       const request = httpsRequest(
         {
-          host: url.hostname,
+          host: dialHostname(url),
           port: defaultPort(url),
           path: `${url.pathname}${url.search}`,
           method: (init.method ?? "GET").toUpperCase(),
@@ -584,7 +597,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
 
   return {
     async fetch(url, peer, init = {}) {
-      const parsed = new URL(url);
+      const parsed = dialUrl(new URL(url));
       if (parsed.protocol !== "https:") {
         throw new PeerTlsPinError(
           `refusing to use the pinned client for non-https URL ${url}`,
@@ -604,7 +617,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
         : nodeFetch(parsed, init, { agent: nodePinnedAgent(originOf(parsed), peer) });
     },
     async probeFetch(url, init = {}) {
-      const parsed = new URL(url);
+      const parsed = dialUrl(new URL(url));
       if (parsed.protocol !== "https:") {
         throw new TypeError(`probeFetch is for https URLs only; got ${url}`);
       }
@@ -614,7 +627,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
         return nodeFetch(parsed, { ...init, redirect: init.redirect ?? "error" }, { rejectUnauthorized: false });
       }
       try {
-        await bunPeerCertificateDer(parsed.hostname, defaultPort(parsed), originOf(parsed), undefined, restInit.signal);
+        await bunPeerCertificateDer(dialHostname(parsed), defaultPort(parsed), originOf(parsed), undefined, restInit.signal);
       } catch (error) {
         if (restInit.signal?.aborted) throw restInit.signal.reason;
         if (error instanceof PeerTlsPinError || error instanceof PeerTimeoutError) throw error;
@@ -635,7 +648,13 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
       } finally { clearTimeout(timer); }
     },
     invalidate(origin) {
-      dropSessions(origin);
+      let normalized = origin;
+      try {
+        normalized = originOf(new URL(origin));
+      } catch {
+        // Keep literal key when caller supplies a non-URL string.
+      }
+      dropSessions(normalized);
     },
     close() {
       bunSessions.clear();
