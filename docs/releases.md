@@ -192,7 +192,7 @@ Install with `bun add -g @openscout/scout`.
 * Stream observed session file changes locally and over trusted mesh connections
 * Harden Claude Desktop composer preflight, rich-text readback, code-block submission, and Accessibility lease checks
 * Deliver in-place Antigravity sidecar wakes without `--title` on `--as-user` messages
-* Default Claude Code local sessions to `stream-json` and sweep stale plugins, broken or shadow shims, dead sidecar sockets, and idle cardless `tmux` panes via `scout deliver --sweep`
+* Default Claude Code local sessions to `stream-json` and preview or apply host hygiene for stale plugins, broken shims, dead sidecar sockets, and idle cardless `tmux` panes via `scout deliver --sweep` (`--apply`, plus `--force` for unreferenced shadow shims and live stdio MCP pipes)
 * Derive CLI, runtime, and release script versions directly from package manifests without hardcoded version literals
 * Hydrate large blob-backed activity feed messages, deduplicate overlapping terminal status prefixes, unwrap Codex `<heartbeat>` summaries and Antigravity Radar file paths, and detect unified Antigravity plugin configs in `scout computer doctor`
 * Add multi-harness wakes, Show feedback contracts, cardless session registration exports, and MCP App local-network link fallbacks
