@@ -184,6 +184,17 @@ describe("BrokerLocalEndpointResolver", () => {
     expect(harness.persistedEndpoints).toEqual([]);
   });
 
+  test("an endpoint arriving during launch admission wins over starting a replacement", async () => {
+    const harness = createResolver();
+    const endpoint = testEndpoint({ transport: "pairing_bridge" });
+    const resolved = await harness.resolver.resolveLocalEndpointForInvocation(testInvocation({ ensureAwake: true }), async () => {
+      await harness.runtime.upsertEndpoint(endpoint);
+      return true;
+    });
+    expect(resolved?.id).toBe(endpoint.id);
+    expect(harness.ensuredBindings).toEqual([]);
+  });
+
   test("returns existing pairing endpoints and honors existing-session requests", async () => {
     const harness = createResolver();
     await harness.runtime.upsertEndpoint(testEndpoint({

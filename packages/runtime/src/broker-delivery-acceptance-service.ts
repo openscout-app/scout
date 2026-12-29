@@ -75,7 +75,7 @@ import {
 } from "./scout-dispatcher.js";
 import { sessionActorAlias } from "./session-alias.js";
 import { endpointMatchesTargetSessionAddress, runtimeSessionAddressForSessionId } from "./runtime-session-address.js";
-import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
+import { RetryablePreEffectFailure, type BrokerRequestReceipts, type RequestReceipt } from "./broker-request-receipts.js";
 import { isWatchPassRequest } from "./watch-pass.js";
 
 /**
@@ -513,6 +513,22 @@ export class BrokerDeliveryAcceptanceService {
       return { kind: "delivery", accepted: true, routeKind: stored.routeKind, receipt: stored.receipt, conversation, message };
     }
     return recoverSessionInputDelivery(message, requesterId, requestId) ?? recoverAcceptedDelivery(message, requesterId, requestId);
+  }
+
+  /**
+   * What became of a delivery, without running it: its receipt, or null when
+   * none was reserved. An unsettled one is first checked against what was
+   * accepted. `close` also fences a delivery that never ran, so no late
+   * attempt can run it.
+   */
+  async deliveryReceipt(requesterId: string, requestId: string, close?: NonNullable<RequestReceipt["failure"]>): Promise<RequestReceipt | null> {
+    const receipts = this.options.requestReceipts;
+    if (!receipts) throw new Error("this runtime keeps no delivery receipts");
+    const reconcile = () => this.recoverReceipt(requesterId, requestId);
+    if (close) return receipts.closeIfAbsent(requesterId, requestId, "deliver", close, reconcile);
+    const receipt = await receipts.get(requesterId, requestId, "deliver");
+    const recovered = receipt?.state === "unknown" ? await reconcile() : null;
+    return recovered ? receipts.recover(requesterId, requestId, "deliver", recovered) : receipt;
   }
 
   private async acceptCommand(

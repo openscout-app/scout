@@ -828,7 +828,7 @@ export function createBrokerDaemonTestHarness() {
       model?: string;
       providerMeta?: Record<string, unknown>;
     }>;
-  }): { port: number } {
+  }): { port: number; turnCount(id: string): number } {
     const sessions = new Map(input.sessions.map((session) => [
       session.id,
       {
@@ -976,7 +976,7 @@ export function createBrokerDaemonTestHarness() {
       },
     });
     hangingServers.add(server);
-    return { port: server.port! };
+    return { port: server.port!, turnCount: (id: string) => sessions.get(id)?.turns.length ?? 0 };
   }
 
   function configurePairingHome(port: number): string {

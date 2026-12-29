@@ -32,6 +32,7 @@ import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd } from "./codex-threads.ts";
 import { findLoopbackPeerPid, isProcessAlive, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
+import { loadAskModules } from "../default-dependencies.ts";
 import { deferred, scheduleDeferredModules } from "../lazy.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "../local-tool-profile.ts";
 import { localEventReader } from "../server-core.ts";
@@ -242,7 +243,10 @@ async function isInitializeRequest(request: Request): Promise<boolean> {
   }
 }
 
-export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}): SharedMcpServerHandle {
+export async function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}): Promise<SharedMcpServerHandle> {
+  // A bundle replacement can precede the background preload. Once
+  // an Ask is accepted, the client must still be able to get its reply.
+  await loadAskModules();
   const baseEnv = options.env ?? process.env;
   const log = options.log ?? ((message: string) => console.error(`[scout-mcp-shared] ${message}`));
   const maxInFlight = options.maxInFlightPerConnection ?? 32;
@@ -569,7 +573,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
 }
 
 export async function runSharedScoutMcpServer(options: SharedMcpServerOptions): Promise<void> {
-  const handle = startSharedScoutMcpServer(options);
+  const handle = await startSharedScoutMcpServer(options);
   console.error(`[scout-mcp-shared] listening on ${handle.url}`);
   // Under scout-base: stop with it, or the port stays held and every
   // restart of the service fails.

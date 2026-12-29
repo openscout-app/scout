@@ -57,7 +57,7 @@ for (const mode of ["stdio", "shared"]) test(`Claude Code event negotiation reac
   const env = { HOME: directory, OPENSCOUT_STATE_DIR: directory, OPENSCOUT_BROKER_URL: broker.url,
     OPENSCOUT_AGENT: agentId, CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS: "1", CLAUDE_CODE_SESSION_ID: "session-a" };
   const stdio = new StdioClientTransport({ command: process.execPath, args: [join(import.meta.dir, "../../main.ts"), "mcp"], env });
-  const shared = mode === "shared" ? startSharedScoutMcpServer({ env,
+  const shared = mode === "shared" ? await startSharedScoutMcpServer({ env,
     resolveIdentity: async pid => ({ pid, harnessPid: pid, harness: "claude", processName: "claude", sessionId: "session-a", cwd: directory, env }),
   }) : null;
   let id = 0;

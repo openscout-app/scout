@@ -41,10 +41,10 @@ import {
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
 import { buildExactTargetIdsDiagnostic } from "../target-text.ts";
-import { defaultScoutAskHandler } from "../default-dependencies.ts";
+import { defaultScoutAskHandler, loadAskContextSplice, waitInlineForAskReceipt } from "../default-dependencies.ts";
 import { lazyCall } from "../lazy.ts";
 import type { McpServerContext } from "../context.ts";
-import { appendContextSpliceToBody, buildCallerContextSplice, ContextSpliceError } from "../../lib/core/broker/context-splice.ts";
+import type { BuiltContextSplice } from "../../lib/core/broker/context-splice.ts";
 import { isRemoteA2AUrl } from "../../lib/core/a2a/url.ts";
 import { randomUUID } from "node:crypto";
 import {
@@ -99,7 +99,6 @@ const diagnosePreciseTargetLabel = lazyCall(() => import("../agent-directory.ts"
 const formatWatch = lazyCall(() => import("../../lib/watch-flags.ts"), "formatWatch");
 const reportFallbackRun = lazyCall(() => import("../../lib/core/broker/transport.ts"), "reportFallbackRun");
 const resolveCliCrewRoleForAsk = lazyCall(() => import("../../lib/core/crew.ts"), "resolveCliCrewRoleForAsk");
-const waitInlineForAskReceipt = lazyCall(() => import("../../lib/core/broker/ask-inline.ts"), "waitInlineForAskReceipt");
 
 const PROFILE_HARNESS_HINTS: Record<string, string> = {
   opus: "claude",
@@ -507,26 +506,25 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
-      let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
+      const splice = hasContextSplice ? await loadAskContextSplice() : null;
+      let contextSplice: BuiltContextSplice | null = null;
       let contextSpliceError: string | null = null;
-      if (hasContextSplice) {
+      if (splice) {
         // Pin caller-side context splicing strictly to the trusted session workspace
         // (`options.defaultCurrentDirectory`), never letting the tool argument
         // `currentDirectory` override the containment root.
         try {
-          contextSplice = await buildCallerContextSplice({
+          contextSplice = await splice.buildCallerContextSplice({
             currentDirectory: ctx.call().defaultCurrentDirectory,
             attachDiff,
             attachFiles,
           });
         } catch (error) {
-          contextSpliceError = error instanceof ContextSpliceError
-            ? error.message
-            : (error instanceof Error ? error.message : String(error));
+          contextSpliceError = error instanceof Error ? error.message : String(error);
         }
       }
       const resolvedPromptBody = await resolveMcpPromptBody({ body: rawBody, promptFile }, "prompt");
-      const body = appendContextSpliceToBody(resolvedPromptBody, contextSplice);
+      const body = splice ? splice.appendContextSpliceToBody(resolvedPromptBody, contextSplice) : resolvedPromptBody;
       const effectiveRequestId = requestId ?? `ask-${randomUUID()}`;
       let askDispatchError: unknown = null;
       let structuredContent: ScoutAskReceipt | null = contextSpliceError
@@ -604,6 +602,9 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         outcomeUncertain,
         explicitRequestId: Boolean(requestId?.trim()),
       });
+      // A shared server may be bound to a different runtime from the
+      // parent process. Keep submission, retry and lookup on one listener.
+      const brokerUrl = ctx.deps.resolveBrokerUrl();
       let transientFallbackTrigger: unknown = null;
       let outcomeUncertain = false;
       if (!structuredContent) {
@@ -666,18 +667,18 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             ...(aliasHost ? { nodeId: aliasHost } : {}),
           } : undefined,
         };
-        const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(ctx.deps.resolveBrokerUrl(), askCommand);
+        const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(brokerUrl, askCommand);
         const reconcileReceipt = ctx.deps.reconcileRequestReceipt
           ? () => ctx.deps.reconcileRequestReceipt!(effectiveRequestId, resolveReconcileRequesterId())
           : ctx.deps.scoutAskHandler === defaultScoutAskHandler
-            ? () => recoverScoutAskRequestReceipt(ctx.deps.resolveBrokerUrl(), {
+            ? () => recoverScoutAskRequestReceipt(brokerUrl, {
                 requestId: effectiveRequestId,
                 requesterId: resolveReconcileRequesterId(),
               })
             : undefined;
         const outcome = await askRuntimeWithRetry({
-          ask: () => ctx.deps.scoutAskHandler(askCommand),
-          baseUrl: () => ctx.deps.resolveBrokerUrl(),
+          ask: () => ctx.deps.scoutAskHandler(askCommand, brokerUrl),
+          baseUrl: () => brokerUrl,
           canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
           reconcileReceipt,
           retry: ctx.deps.runtimeRetry,
@@ -700,7 +701,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             runner: ctx.deps.directFallbackRunner,
             // An ask that never went to the real runtime must not be recorded there.
             report: ctx.deps.reportFallbackRun ?? (ctx.deps.scoutAskHandler === defaultScoutAskHandler
-              ? (run) => reportFallbackRun(ctx.deps.resolveBrokerUrl(), run) : undefined),
+              ? (run) => reportFallbackRun(brokerUrl, run) : undefined),
           });
           structuredContent = {
             ok: fallback.ok,
@@ -742,14 +743,14 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
             throw new BrokerTransientError(
               `Ask outcome is uncertain for requestId ${effectiveRequestId} after transport disconnect; reuse requestId "${effectiveRequestId}" on retry or call wait with "${effectiveRequestId}" once the runtime is back. (${detail})`,
-              { baseUrl: ctx.deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+              { baseUrl: brokerUrl, reason: "unreachable", cause: askDispatchError },
             );
           }
           if (isBrokerTransientFailure(askDispatchError) && !(askDispatchError instanceof BrokerTransientError)) {
             const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
             throw new BrokerTransientError(
-              `Broker temporarily unavailable at ${ctx.deps.resolveBrokerUrl()} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
-              { baseUrl: ctx.deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+              `Broker temporarily unavailable at ${brokerUrl} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
+              { baseUrl: brokerUrl, reason: "unreachable", cause: askDispatchError },
             );
           }
           throw askDispatchError;
@@ -766,6 +767,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       }
 
       return presentAskReceipt(structuredContent, {
+        brokerUrl,
         resolvedReplyMode,
         timeoutSeconds,
         resolvedCurrentDirectory,
@@ -811,14 +813,15 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
   async function presentAskReceipt(structuredContent: ScoutAskReceipt, context: {
     resolvedReplyMode: "notify" | "inline" | "none"; timeoutSeconds?: number; resolvedCurrentDirectory: string;
     resolvedSenderId: string; resolvedReplyToSessionId?: string; targetLabel?: string; targetSession?: string;
-    followUrl?: string; swarmId?: string | null; cardHint?: AskCardHint;
+    brokerUrl?: string; followUrl?: string; swarmId?: string | null; cardHint?: AskCardHint;
   }) {
     const { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId, targetSession } = context;
+    const brokerUrl = context.brokerUrl ?? ctx.deps.resolveBrokerUrl();
     let observedFlight: ScoutFlightRecord | null = null;
     if (structuredContent.ok && resolvedReplyMode === "inline" && structuredContent.ids.flightId) {
       const inlineResult = await waitInlineForAskReceipt({
         receipt: structuredContent,
-        brokerUrl: ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         timeoutSeconds,
         waitForFlight: ctx.deps.waitForFlight,
         getFlight: ctx.deps.getFlight,
@@ -834,7 +837,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       // returns, so schedule by flight id and let the scheduler's wait
       // absorb materialization instead of gating on an immediate fetch.
       const flight = await ctx.deps.getFlight(
-        ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         structuredContent.ids.flightId,
       ).catch(() => null);
       const followArtifacts = buildScoutFollowArtifacts(
@@ -854,7 +857,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       scheduleScoutReplyNotification({
         server: ctx.server,
         deps: ctx.deps,
-        brokerUrl: ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         flight: flight ?? { id: structuredContent.ids.flightId },
         context: {
           currentDirectory: resolvedCurrentDirectory,

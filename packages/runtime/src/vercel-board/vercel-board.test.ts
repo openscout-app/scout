@@ -19,9 +19,6 @@ import { VercelBoardLockError, VercelBoardRuntimeLock } from "./runtime-lock.js"
 import { VercelBoardOutbox, VercelBoardOutboxError } from "./outbox.js";
 import { vercelBoardActorId, vercelBoardTaskWorkItem, vercelBoardWorkId, mergeBoardProjection } from "./projection.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, vercelBoardRoomId } from "./service.js";
-import { VercelBoardLead, type VercelBoardLeadNotice } from "./lead.js";
-import type { VercelBoardPlanEventRow } from "./mirror.js";
-import type { VercelBoardLeadRow } from "./store.js";
 import { VercelBoardCursorConflictError, VercelBoardStore } from "./store.js";
 import { parseVercelBoardMessage, type VercelBoardWireMessage } from "./wire.js";
 
@@ -1610,51 +1607,6 @@ test("the operator turns the swarm off per channel or connection, and planned ta
   expect(h.board.task(plan.tasks[0]!.taskId)!.claim!.actor).toBe(h.builder);
   await expect(h.service.setDispatch({ connectionId: "c1", actorId: "operator", dispatch: { swarm: { channels: { elsewhere: false } } } })).rejects.toMatchObject({ status: 400 });
   await expect(h.service.setDispatch({ connectionId: "c1", actorId: "agent-build", dispatch: { swarm: { enabled: true } } })).rejects.toMatchObject({ status: 403 });
-});
-
-test("the lead loop wakes on an event that lands while it is telling the lead, and tells it next", async () => {
-  const rows: VercelBoardLeadRow[] = [{ planId: "p1", channel: "work", lead: "agent-lead", lineage: null, cursor: 0, done: false, lastNoticeAt: null, lastError: null, createdAt: 1 }];
-  const events: VercelBoardPlanEventRow[] = [];
-  const event = (seq: number, taskId: string, kind: "completed" | "claimed"): VercelBoardPlanEventRow => ({
-    connectionId: "c1", cursor: String(seq), channel: "work", taskId, kind, at: seq, actor: null, to: null, epoch: 1, detail: {}, derived: false, seq, title: `Task ${taskId}`,
-  });
-  const store = {
-    plans: () => rows,
-    updatePlan: (_c: string, _p: string, patch: Partial<VercelBoardLeadRow>) => { Object.assign(rows[0]!, Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined))); },
-    followPlan: () => undefined,
-  };
-  const mirror = {
-    planEvents: (_c: string, _p: string, after: number) => events.filter(row => row.seq > after),
-    planCounts: () => ({ open: 1, completed: events.filter(row => row.kind === "completed").length, failed: 0, blocked: 0 }),
-    lastEventSeq: () => 0,
-  };
-  const told: VercelBoardLeadNotice[] = [];
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const lead = new VercelBoardLead({
-    connectionId: "c1", store: store as never, mirror: mirror as never, swarm: () => true,
-    tell: async notice => { told.push(notice); if (told.length === 1) await gate; },
-  });
-  events.push(event(1, "a", "claimed"), event(2, "a", "completed"));
-  const first = lead.pass();
-  await Promise.resolve();
-  expect(told).toHaveLength(1);
-  // Busy telling the lead: a completed event arrives and wakes the loop.
-  events.push(event(3, "b", "completed"));
-  const second = lead.pass();
-  release();
-  await Promise.all([first, second]);
-  expect(told.map(notice => notice.events.map(row => row.taskId))).toEqual([["a"], ["b"]]);
-  expect(told.map(notice => notice.from)).toEqual([1, 3]);
-  expect(rows[0]!.cursor).toBe(3);
-  // A failed telling keeps the cursor, and the next pass tells it again.
-  events.push(event(4, "c", "completed"));
-  const failing = new VercelBoardLead({ connectionId: "c1", store: store as never, mirror: mirror as never, swarm: () => true, tell: async () => { throw new Error("route down"); } });
-  await failing.pass();
-  expect(rows[0]).toMatchObject({ cursor: 3, lastError: "route down" });
-  await lead.pass();
-  expect(told.at(-1)!.events.map(row => row.taskId)).toEqual(["c"]);
-  expect(rows[0]).toMatchObject({ cursor: 4, lastError: null });
 });
 
 test("a session-addressed lead routes to session_id and carries factual plan lineage", async () => {

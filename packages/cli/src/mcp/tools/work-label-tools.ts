@@ -203,7 +203,8 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
     async ({ currentDirectory, senderId, label, because }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(currentDirectory, ctx.call().defaultCurrentDirectory);
       const resolvedSenderId = await resolveMcpSenderId(ctx.deps, senderId, resolvedCurrentDirectory, ctx.call().env);
-      const targets = await (ctx.deps.readLabelCancelTargets ?? readScoutLabelCancelTargets)(label, resolvedSenderId, ctx.deps.resolveBrokerUrl());
+      const brokerUrl = ctx.deps.resolveBrokerUrl();
+      const targets = await (ctx.deps.readLabelCancelTargets ?? readScoutLabelCancelTargets)(label, resolvedSenderId, brokerUrl);
       if (!targets) {
         return {
           content: createPlainTextContent("Scout broker is not reachable; nothing was cancelled."),
@@ -222,7 +223,7 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
           senderId: resolvedSenderId,
           to: "",
           body,
-        }).catch((error: unknown): ScoutAskReceipt => ({ ok: false, state: "failed", ids: {},
+        }, brokerUrl).catch((error: unknown): ScoutAskReceipt => ({ ok: false, state: "failed", ids: {},
           error: { code: "task_followup_not_sent", message: error instanceof Error ? error.message : String(error) } }));
         results.push({
           invocationId: target.invocationId, flightId: target.flightId, targetAgentId: target.targetAgentId, ok: receipt.ok,
