@@ -106,6 +106,26 @@ function extractTextFromContent(content: unknown): string {
   return parts.join("\n").trim();
 }
 
+function extractSafeToolSummary(input: unknown): { filePath?: string; command?: string } {
+  if (!isRecord(input)) return {};
+  const rawPath =
+    typeof input.file_path === "string" ? input.file_path
+    : typeof input.filePath === "string" ? input.filePath
+    : typeof input.path === "string" ? input.path
+    : typeof input.notebook_path === "string" ? input.notebook_path
+    : undefined;
+  const rawCmd =
+    typeof input.command === "string" ? input.command
+    : typeof input.cmd === "string" ? input.cmd
+    : typeof input.pattern === "string" ? input.pattern
+    : typeof input.query === "string" ? input.query
+    : undefined;
+  const out: { filePath?: string; command?: string } = {};
+  if (rawPath && rawPath.trim()) out.filePath = truncateText(rawPath.trim(), 200);
+  if (rawCmd && rawCmd.trim()) out.command = truncateText(rawCmd.trim().split("\n")[0]!.trim(), 160);
+  return out;
+}
+
 function parseClaudeLine(
   record: Record<string, unknown>,
   lineKey: string,
@@ -119,6 +139,7 @@ function parseClaudeLine(
   const baseKey = typeof record.uuid === "string" && record.uuid.trim() ? record.uuid.trim() : lineKey;
   const message = isRecord(record.message) ? record.message : null;
   const turnId = typeof record.parentUuid === "string" ? record.parentUuid : null;
+  const gitBranch = typeof record.gitBranch === "string" && record.gitBranch.trim() ? record.gitBranch.trim() : undefined;
 
   if (type === "assistant" && message) {
     const content = message.content;
@@ -132,6 +153,7 @@ function parseClaudeLine(
           text: truncateText(text, MAX_TEXT_CHARS),
           ...(typeof message.id === "string" ? { messageId: message.id } : {}),
           ...(typeof message.model === "string" ? { model: message.model } : {}),
+          ...(gitBranch ? { gitBranch } : {}),
         },
         at,
       });
@@ -146,6 +168,7 @@ function parseClaudeLine(
         const toolName = typeof block.name === "string" ? block.name : "unknown";
         const toolUseId = typeof block.id === "string" ? block.id : `${baseKey}:tool:${toolIndex}`;
         const touched = extractCandidatePathsFromToolData(block.input, options.projectRoot);
+        const toolSummary = extractSafeToolSummary(block.input);
         candidatePaths.push(...touched);
         events.push({
           eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "tool.start", toolUseId]),
@@ -154,6 +177,7 @@ function parseClaudeLine(
           payload: {
             toolName,
             toolUseId,
+            ...toolSummary,
             ...(touched.length > 0 ? { candidatePaths: touched } : {}),
           },
           at,
@@ -227,7 +251,10 @@ function parseClaudeLine(
         eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
         kind: "turn.user",
         turnId,
-        payload: { text: truncateText(text, MAX_TEXT_CHARS) },
+        payload: {
+          text: truncateText(text, MAX_TEXT_CHARS),
+          ...(gitBranch ? { gitBranch } : {}),
+        },
         at,
       });
     }
@@ -341,6 +368,7 @@ function parseCodexLine(
       const toolUseId = typeof payload.call_id === "string" ? payload.call_id : lineKey;
       const parsedArgs = parseMaybeJson(payload.arguments ?? payload.input);
       const touched = extractCandidatePathsFromToolData(parsedArgs, options.projectRoot);
+      const toolSummary = extractSafeToolSummary(parsedArgs);
       candidatePaths.push(...touched);
       events.push({
         eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "tool.start", toolUseId]),
@@ -349,6 +377,7 @@ function parseCodexLine(
         payload: {
           toolName,
           toolUseId,
+          ...toolSummary,
           ...(touched.length > 0 ? { candidatePaths: touched } : {}),
         },
         at,
