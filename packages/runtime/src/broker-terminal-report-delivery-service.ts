@@ -39,8 +39,17 @@ export function terminalReportMessageId(flightId: string, outcome: "failed" | "c
   return `flight-report-${createHash("sha256").update(`${flightId}:${outcome}`).digest("hex").slice(0, 32)}`;
 }
 
-export function terminalReportBody(flight: FlightRecord): string {
+function legacyTerminalReportBody(flight: FlightRecord): string {
   return redactSecrets([flight.summary, terminalReportOutcome(flight) === "proceeded_with_default" ? flight.output : flight.error].filter((value) => value?.trim()).join("\n")
+    || `Flight ${flight.id} ${flight.state}.`);
+}
+
+export function terminalReportBody(flight: FlightRecord): string {
+  const summary = flight.summary?.trim();
+  const detail = (terminalReportOutcome(flight) === "proceeded_with_default" ? flight.output : flight.error)?.trim();
+  const summaryPrefix = summary?.replace(/[.!]+$/u, "").trim().toLowerCase();
+  const redundantSummary = Boolean(summaryPrefix && detail && detail.toLowerCase().startsWith(summaryPrefix));
+  return redactSecrets([redundantSummary ? undefined : summary, detail].filter(Boolean).join("\n")
     || `Flight ${flight.id} ${flight.state}.`);
 }
 
@@ -66,7 +75,7 @@ export function pendingTerminalReport(flight: FlightRecord | undefined): Termina
     || message.metadata?.clientMessageId !== message.id
     || message.metadata?.invocationId !== flight.invocationId
     || message.metadata?.flightId !== flight.id || message.metadata?.outcome !== outcome
-    || message.body !== terminalReportBody(flight)
+    || (message.body !== terminalReportBody(flight) && message.body !== legacyTerminalReportBody(flight))
     || typeof message.actorId !== "string" || !message.actorId
     || typeof message.conversationId !== "string" || !message.conversationId
     || typeof message.originNodeId !== "string" || !message.originNodeId

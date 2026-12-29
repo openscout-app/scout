@@ -74,7 +74,10 @@ describe("build-plugins multi-ADE generator", () => {
     expect(agyMcp.mcpServers.scout).toEqual({
       command: "scout",
       args: ["mcp"],
-      env: { OPENSCOUT_MCP_PROFILE: shared.profiles.ui },
+      env: {
+        OPENSCOUT_HARNESS: "antigravity",
+        OPENSCOUT_MCP_PROFILE: shared.profiles.ui,
+      },
     });
     expect(agyMcp.mcpServers["scout-local"]).toBeUndefined();
     expect(agyMcp.mcpServers["scout-chat-hosted"].url).toBe(shared.hostedChatUrl);

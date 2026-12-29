@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { codexTaskCompleteError } from "@openscout/agent-sessions";
+import { codexTaskCompleteError, unwrapAntigravityToolArgs } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import {
@@ -805,10 +805,36 @@ function extractHeadGoalAndTouches(
         }
       }
     } else if (harness === "antigravity") {
+      const stepIndex = typeof record.step_index === "number" && Number.isSafeInteger(record.step_index)
+        ? record.step_index
+        : null;
       if (!goal && record.type === "USER_INPUT" && record.source === "USER_EXPLICIT" && typeof record.content === "string") {
         const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|<ADDITIONAL_METADATA>|$)/u.exec(record.content);
         const text = (request?.[1] ?? record.content.split("<ADDITIONAL_METADATA>", 1)[0] ?? "").trim();
         if (text) goal = text;
+      } else if (includeTouches && record.type === "PLANNER_RESPONSE" && stepIndex !== null) {
+        const calls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
+        for (const [offset, call] of calls.entries()) {
+          if (!isRecord(call) || typeof call.name !== "string") continue;
+          const id = `ag:${stepIndex + offset + 1}`;
+          openHeadTools.set(id, {
+            ...classifyToolAction(call.name, unwrapAntigravityToolArgs(call.args), cwd),
+            id,
+            status: "running",
+            at: ts,
+          });
+        }
+      } else if (includeTouches && record.type === "GENERIC" && record.source === "MODEL" && stepIndex !== null) {
+        const id = `ag:${stepIndex}`;
+        const tracked = openHeadTools.get(id);
+        const exitCode = extractHeaderExitCode(record.content);
+        const failed = record.status === "ERROR" || (exitCode !== null && exitCode !== 0);
+        if (tracked && !failed) {
+          for (const touch of tracked.touchedPaths) {
+            recordTouchMapAdd(touchedMap, touch.path, touch.state, ts ?? tracked.at);
+          }
+        }
+        openHeadTools.delete(id);
       }
     }
 
@@ -1214,7 +1240,7 @@ export function projectTranscriptBrief(input: {
           for (const [offset, call] of calls.entries()) {
             if (!isRecord(call) || typeof call.name !== "string") continue;
             const callKey = `ag:${stepIndex + offset + 1}`;
-            pushAction(callKey, call.name, call.args, ts);
+            pushAction(callKey, call.name, unwrapAntigravityToolArgs(call.args), ts);
           }
         } else {
           turnOpen = false;

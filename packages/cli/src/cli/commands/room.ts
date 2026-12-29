@@ -170,7 +170,7 @@ export async function runRoomCommand(context: ScoutCommandContext, args: string[
         const who = msg.actorName ?? msg.actorId;
         const replyTag = msg.replyToMessageId ? ` ↳ ${msg.replyToMessageId}` : "";
         lines.push(`${new Date(msg.createdAt).toISOString().slice(0, 16).replace("T", " ")}Z  ${who}  [${msg.id}]${replyTag}`);
-        lines.push(`  ${msg.body.replace(/\n/g, "\n  ")}`, "");
+        lines.push(`  ${(msg.body ?? "").replace(/\n/g, "\n  ")}`, "");
       }
       return lines.join("\n").trimEnd();
     });

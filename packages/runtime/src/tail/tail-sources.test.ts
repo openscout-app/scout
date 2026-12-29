@@ -2082,3 +2082,38 @@ test("a growing Claude transcript is discovered from what it gained", async () =
     reads.mockRestore();
   }
 });
+
+test("CodexSource unwraps automation <heartbeat> XML before 200-character clipping so long heartbeats never leak raw tags", () => {
+  const transcript: DiscoveredTranscript = {
+    source: "codex",
+    sessionId: "codex-hb-1",
+    transcriptPath: "/tmp/codex-hb-1.jsonl",
+    cwd: "/tmp/project",
+    project: "project",
+    harness: "scout-managed",
+    mtimeMs: Date.now(),
+    size: 512,
+  };
+  const ctx = makeContext("codex", transcript);
+  const longMessage =
+    "Checked all twelve mesh workers and confirmed zero dropped deliveries, zero orphaned cardless sessions, and healthy SQLite write-ahead log checkpoints across the entire rolling window today.";
+  const rawXml = `<heartbeat><automation_id>repo-health-hourly</automation_id><decision>DONT_NOTIFY</decision><message>${longMessage} &amp; clean.</message></heartbeat>`;
+  expect(rawXml.length).toBeGreaterThan(220);
+
+  const responseEvent = CodexSource.parseLine(
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-10-15T12:00:00Z",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: rawXml }],
+      },
+    }),
+    ctx,
+  );
+  expect(responseEvent?.kind).toBe("assistant");
+  expect(responseEvent?.summary).toStartWith("Checked all twelve mesh workers");
+  expect(responseEvent?.summary).not.toContain("<heartbeat>");
+  expect(responseEvent?.summary.length).toBeLessThanOrEqual(200);
+});

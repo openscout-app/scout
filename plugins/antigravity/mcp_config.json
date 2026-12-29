@@ -6,6 +6,7 @@
         "mcp"
       ],
       "env": {
+        "OPENSCOUT_HARNESS": "antigravity",
         "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator,apps,tasks"
       }
     },

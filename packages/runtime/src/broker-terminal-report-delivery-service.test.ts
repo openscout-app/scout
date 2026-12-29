@@ -198,12 +198,17 @@ test("report acknowledgement preserves other durable effects when runtime apply 
 });
 
 test("operator defaults have a durable requester notification, distinct from harness final replies", () => {
-  const flight = { ...terminal(), state: "completed" as const, output: "Proceeded with default: staging",
+  const flight = { ...terminal(), state: "completed" as const, summary: "Proceeded with default.",
+    output: "Proceeded with default: staging",
     error: undefined, metadata: { operatorOutcome: "proceeded_with_default" } };
   const prepared = prepareTerminalReport(flight, { ...invocation, metadata: { humanOwned: true } }, context);
   const intent = pendingTerminalReport(prepared);
   expect(intent?.message).toMatchObject({ class: "status", replyToMessageId: "request",
     metadata: { outcome: "proceeded_with_default" } });
-  expect(intent?.message.body).toContain("Proceeded with default: staging");
+  expect(intent?.message.body).toBe("Proceeded with default: staging");
+  // Pre-upgrade pending intents carrying the two-line body remain valid for delivery.
+  const legacyIntent = { ...intent!, message: { ...intent!.message, body: "Proceeded with default.\nProceeded with default: staging" } };
+  expect(pendingTerminalReport({ ...prepared, metadata: { ...prepared.metadata, terminalReport: legacyIntent } })?.message.body)
+    .toBe("Proceeded with default.\nProceeded with default: staging");
   expect(pendingTerminalReport({ ...prepared, metadata: { ...prepared.metadata, operatorOutcome: "answered" } })).toBeNull();
 });

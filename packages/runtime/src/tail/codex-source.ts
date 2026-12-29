@@ -486,8 +486,23 @@ function messageText(content: unknown): string {
   return parts.join("\n\n");
 }
 
+const CODEX_HEARTBEAT_XML =
+  /^\s*<heartbeat>\s*<automation_id>\s*[\w.-]+\s*<\/automation_id>\s*<decision>\s*(?:DONT_NOTIFY|NOTIFY)\s*<\/decision>\s*<message>([\s\S]*?)<\/message>\s*<\/heartbeat>\s*$/u;
+
+export function unwrapCodexHeartbeatMessage(raw: string): string {
+  const match = CODEX_HEARTBEAT_XML.exec(raw);
+  const inner = match?.[1]?.trim();
+  if (!inner) return raw;
+  return inner
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&amp;", "&");
+}
+
 function textFromContent(content: unknown): string {
-  return clip(messageText(content));
+  return clip(unwrapCodexHeartbeatMessage(messageText(content)));
 }
 
 function reasoningText(payload: Record<string, unknown>): string {
@@ -560,7 +575,11 @@ function summarizeCodex(entryType: string, payloadType: string, payload: Record<
   if ((entryType === "event_msg" && payloadType === "item_completed") || entryType === "item_completed") {
     const item = completedItem(payload);
     const type = completedItemType(item);
-    if (type === "agentmessage") return textFromContent(item.content) || stringifyValue(item.text) || "[assistant]";
+    if (type === "agentmessage") {
+      return textFromContent(item.content)
+        || (typeof item.text === "string" ? clip(unwrapCodexHeartbeatMessage(item.text)) : stringifyValue(item.text))
+        || "[assistant]";
+    }
     if (type === "commandexecution") {
       const cmd = item.command ?? item.cmd ?? item.argv;
       return clip(formatToolResult(item.aggregated_output ?? item.output, Array.isArray(cmd) ? cmd.join(" ") : stringifyValue(cmd)));

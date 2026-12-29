@@ -126,6 +126,7 @@ function buildAntigravityMcpServers(manifest: SharedPluginManifest) {
         command: "scout",
         args: ["mcp"],
         env: {
+          OPENSCOUT_HARNESS: "antigravity",
           OPENSCOUT_MCP_PROFILE: manifest.profiles.ui,
         },
       },
