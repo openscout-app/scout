@@ -15,7 +15,7 @@ import {
   registerCardlessSession,
   resolveCardlessSessionSpawnTarget,
   resolveSessionPlacement,
-} from "./broker-cardless-session.js";
+} from "@openscout/runtime/broker-cardless-session";
 import { resolveBrokerRouteTarget } from "./scout-dispatcher.js";
 
 const helpers = { isStale: () => false };
