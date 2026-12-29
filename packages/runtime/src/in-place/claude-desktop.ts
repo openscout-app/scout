@@ -43,6 +43,9 @@ const DESKTOP_SESSION_ID = /^local_[A-Za-z0-9-]{1,64}$/u;
 const TEXT_PIECE = 4_000;
 const LEASE_WAIT_MS = 30_000;
 const WINDOW_WAIT_MS = 8_000;
+const COMPOSER_READY_WAIT_MS = 3_000;
+const COMPOSER_SETTLE_MS = 1_500;
+const SUBMIT_CHECK_MS = 600;
 const POLL_MS = 250;
 const TRANSCRIPT_CONFIRM_MS = 10_000;
 /**
@@ -159,21 +162,76 @@ export function composerKeystrokes(body: string): Array<{ text: string } | { lin
   return steps;
 }
 
+const INLINE_ITALIC = /(?<=^|[\s([{"'])(\*|_)(?=\S)([^\n]*?\S)\1(?=$|[\s)\]}.,;:!?"'])/gmu;
+const INLINE_BOLD_UNDERSCORE = /(?<=^|[\s([{"'])__(?=\S)([^\n]*?\S)__(?=$|[\s)\]}.,;:!?"'])/gmu;
+
+function stripInlineMarkdown(input: string, codeFenceMode: "keep" | "keepLang" | "stripAll"): string {
+  let text = input;
+  if (codeFenceMode === "keepLang") {
+    text = text.replace(/^[ \t]*```([A-Za-z0-9_+-]*)[ \t]*$/gmu, "$1");
+  } else if (codeFenceMode === "stripAll") {
+    text = text.replace(/^[ \t]*```[^\n]*$/gmu, "");
+  }
+  // Mask inline code spans first so globs/underscores inside backticks (e.g.
+  // `ls *.ts` or `route_path`) are never parsed as emphasis delimiters.
+  const codeSpans: string[] = [];
+  text = text.replace(/`([^`\n]+)`/gu, (_, code: string) => {
+    const id = codeSpans.push(code) - 1;
+    return `\u0000CODE${id}\u0000`;
+  });
+  text = text
+    .replace(/\*\*([^*\n]+)\*\*/gu, "$1")
+    .replace(INLINE_BOLD_UNDERSCORE, "$1")
+    .replace(/~~([^~\n]+)~~/gu, "$1")
+    .replace(INLINE_ITALIC, "$2");
+  return text.replace(/\u0000CODE(\d+)\u0000/gu, (_, idx: string) => codeSpans[Number(idx)] ?? "");
+}
+
 // composer.focus is an exact-match oracle, not a composer read. Only try
 // complete renderings; never search for a substring or remove arbitrary punctuation.
-function composerRenderings(body: string): string[] {
+export function composerRenderings(body: string): string[] {
   const lines = body.replace(/\r\n?/gu, "\n").replace(/\t/gu, "  ");
-  const plain = lines.replace(/\*\*([^*\n]+)\*\*/gu, "$1").replace(/`([^`\n]+)`/gu, "$1");
-  const variants = new Set([body]);
-  for (const text of [lines, plain]) {
-    for (const marker of ["$&", "• ", ""]) {
-      const rendered = text.replace(/^[ \t]*[-*+][ \t]+(?=\S)/gmu, marker);
-      variants.add(rendered);
-      variants.add(rendered.split("\n").map(line => line.trim()).filter(Boolean).join("\n"));
-      variants.add(rendered.trim().replace(/\s+/gu, " "));
+  const hasFences = /^[ \t]*```/mu.test(lines);
+  const inlineBases = [
+    lines,
+    stripInlineMarkdown(lines, hasFences ? "keepLang" : "keep"),
+    ...(hasFences ? [stripInlineMarkdown(lines, "stripAll")] : []),
+  ];
+  const bases = new Set<string>(inlineBases);
+  for (const candidate of inlineBases) {
+    if (candidate.includes("--") || candidate.includes("...")) {
+      bases.add(candidate.replace(/---/gu, "—").replace(/--/gu, "—").replace(/\.\.\./gu, "…"));
     }
   }
-  return [...variants].filter(text => text.trim());
+
+  const variants = new Set<string>([body]);
+  const addForms = (rendered: string) => {
+    variants.add(rendered);
+    variants.add(rendered.split("\n").map((line) => line.trim()).filter(Boolean).join("\n"));
+    variants.add(rendered.trim().replace(/\s+/gu, " "));
+  };
+
+  for (const text of bases) {
+    addForms(text);
+    // Unordered & task lists (- item, * item, + item, - [ ] item)
+    for (const marker of ["• ", ""]) {
+      addForms(text.replace(/^[ \t]*[-*+][ \t]+(?:\[[ xX]\][ \t]+)?(?=\S)/gmu, marker));
+    }
+    // Ordered lists (1. item, 1) item)
+    for (const marker of ["", "$1. ", "$1."]) {
+      addForms(text.replace(/^[ \t]*(\d+)[.)][ \t]+(?=\S)/gmu, marker));
+    }
+    // Headings (# .. ######) and blockquotes (>)
+    addForms(text.replace(/^[ \t]*(?:(?:#{1,6}|>)[ \t]+)+(?=\S)/gmu, ""));
+    // Mixed rich documents combining headings, blockquotes, numbered lists, and bullets
+    addForms(text.replace(/^[ \t]*(?:(?:#{1,6}|>|[-*+](?:[ \t]+\[[ xX]\])?|\d+[.)])[ \t]+)+(?=\S)/gmu, ""));
+    addForms(
+      text
+        .replace(/^[ \t]*(?:(?:#{1,6}|>|\d+[.)])[ \t]+)+(?=\S)/gmu, "")
+        .replace(/^[ \t]*[-*+][ \t]+(?:\[[ xX]\][ \t]+)?(?=\S)/gmu, "• "),
+    );
+  }
+  return [...variants].filter((text) => text.trim());
 }
 
 async function openClaudeLink(url: string): Promise<void> {
@@ -265,6 +323,52 @@ export async function deliverToClaudeDesktop(
       if (titles.length > 1) throw refuse("The Claude app has more than one main window, so Scout can't tell which one takes the keys; close the extra window. Nothing was sent.");
       if (titles[0] !== expected) throw refuse(`The Claude app isn't showing "${title}"; nothing was sent.`);
     };
+    const tokenCall = deps.computerAgentCall ?? callComputerAgent;
+    const renderings = composerRenderings(body);
+    const matchRenderedComposer = async (): Promise<{ matched?: string; failure?: string }> => {
+      let failure: string | undefined;
+      for (const text of renderings) {
+        const anchored = await tokenCall(
+          "composer.focus", { bundleId: CLAUDE_APP_BUNDLE_ID, text }, { timeoutMs: 15_000 },
+        );
+        if (anchored.ok || anchored.error === FOCUS_UNREADABLE) {
+          return { matched: text };
+        }
+        failure = anchored.error;
+        if (failure !== "No text element holds that text.") break;
+      }
+      return { failure };
+    };
+    const inspectComposer = async (): Promise<
+      | { supported: true; empty: boolean; draftLength: number; composerCount: number; hasStopButton: boolean; modalBlocked: boolean }
+      | { supported: false }
+    > => {
+      const reply = await connection.call(
+        "composer.inspect",
+        { ...lease!, bundleId: CLAUDE_APP_BUNDLE_ID },
+        { timeoutMs: 8_000 },
+      ).catch(() => null);
+      if (!reply) return { supported: false };
+      if (!reply.ok) {
+        const err = reply.error ?? "";
+        if (/unsupported method|unknown method|unexpected composer\.inspect/iu.test(err)) {
+          return { supported: false };
+        }
+        const code = /^\[([a-z_]+)\]/u.exec(err)?.[1];
+        if (code === "target_not_found") return { supported: false };
+        throw new ClaudeDesktopDeliveryError(`Scout Computer could not inspect the Claude composer: ${err || "no reason given"}`, !sent);
+      }
+      const res = reply.result ?? {};
+      const parsedCount = Number.parseInt(res.composerCount ?? "1", 10);
+      return {
+        supported: true,
+        empty: res.empty !== "false",
+        draftLength: Number.parseInt(res.draftLength ?? "0", 10) || 0,
+        composerCount: Number.isFinite(parsedCount) ? parsedCount : 1,
+        hasStopButton: res.hasStopButton === "true",
+        modalBlocked: res.modalBlocked === "true",
+      };
+    };
 
     // 1. The session forward, by the app's own link.
     const titles = await shownTitles();
@@ -285,38 +389,92 @@ export async function deliverToClaudeDesktop(
       await sleep(500);
     }
 
-    // 2. The words, posted to the app's process; nothing comes to the front.
-    for (const step of composerKeystrokes(body)) {
-      if ("text" in step) await leased("input.text", { text: step.text }, "Scout Computer could not type into the Claude app");
-      else await leased("input.key", { key: "return", modifiers: "shift" }, "Scout Computer could not type into the Claude app");
-    }
-    await sleep(300);
-
-    // 3. Exactly one element holds exactly the words: no draft beside them, no key lost.
-    let failure: string | undefined;
-    for (const text of composerRenderings(body)) {
-      const anchored = await (deps.computerAgentCall ?? callComputerAgent)(
-        "composer.focus", { bundleId: CLAUDE_APP_BUNDLE_ID, text }, { timeoutMs: 15_000 },
-      );
-      if (anchored.ok || anchored.error === FOCUS_UNREADABLE) {
-        verified = text;
-        break;
+    // 1b. Preflight the composer before typing so we never overwrite a person's
+    // draft or drop keys before Electron mounts the input. If an earlier
+    // delivery left this exact prompt unsubmitted in this session's composer,
+    // adopt and submit it without typing a duplicate copy.
+    let inspected = await inspectComposer();
+    if (inspected.supported && inspected.composerCount === 0 && !inspected.modalBlocked) {
+      const readyDeadline = now() + COMPOSER_READY_WAIT_MS;
+      while (inspected.supported && inspected.composerCount === 0 && !inspected.modalBlocked && now() < readyDeadline) {
+        await sleep(POLL_MS);
+        inspected = await inspectComposer();
       }
-      failure = anchored.error;
-      if (failure !== "No text element holds that text.") break;
     }
-    if (!verified) {
-      throw new ClaudeDesktopDeliveryError(
-        `The Claude composer doesn't hold exactly the message (${failure ?? "no reason given"}). It may have held unsent text, or a key was lost. The words may be in the composer; nothing was sent.`,
-        true,
-      );
+    if (inspected.supported) {
+      if (inspected.modalBlocked) {
+        throw refuse("The Claude app is blocked on a dialog or permission prompt; answer it first. Nothing was typed.");
+      }
+      if (!allowBusy && inspected.hasStopButton) {
+        throw refuse("The session started a turn; nothing was sent.");
+      }
+      if (inspected.composerCount === 0) {
+        throw refuse("No composer input was found in the Claude app; nothing was typed.");
+      }
+      if (inspected.composerCount > 1) {
+        throw refuse("The Claude app shows more than one text composer, so Scout won't guess where to type. Nothing was typed.");
+      }
+      if (!inspected.empty) {
+        const existing = await matchRenderedComposer();
+        if (existing.matched) {
+          verified = existing.matched;
+        } else {
+          throw refuse(
+            `The Claude composer already contains unsent text (${inspected.draftLength} characters); send or clear that draft first. Nothing was typed.`,
+          );
+        }
+      }
     }
 
-    // 4. Return, once the window and the session are read again.
+    // 2. The words, posted to the app's process; nothing comes to the front.
+    if (!verified) {
+      for (const step of composerKeystrokes(body)) {
+        if ("text" in step) await leased("input.text", { text: step.text }, "Scout Computer could not type into the Claude app");
+        else await leased("input.key", { key: "return", modifiers: "shift" }, "Scout Computer could not type into the Claude app");
+      }
+      await sleep(300);
+
+      // 3. Exactly one element holds exactly the words: no draft beside them,
+      // no key lost. Retry briefly while Electron's AX tree flushes async keys.
+      const settleDeadline = now() + COMPOSER_SETTLE_MS;
+      let failure: string | undefined;
+      for (;;) {
+        const check = await matchRenderedComposer();
+        if (check.matched) {
+          verified = check.matched;
+          break;
+        }
+        failure = check.failure;
+        if (failure !== "No text element holds that text." || now() >= settleDeadline) break;
+        await sleep(POLL_MS);
+      }
+      if (!verified) {
+        throw new ClaudeDesktopDeliveryError(
+          `The Claude composer doesn't hold exactly the message (${failure ?? "no reason given"}). It may have held unsent text, or a key was lost. The words may be in the composer; nothing was sent.`,
+          true,
+        );
+      }
+    }
+
+    // 4. Return, once the window and the session are read again. If plain
+    // Return stays inside a fenced code block (composer still non-empty and
+    // transcript unchanged), follow up once with Cmd-Return.
     await requireShown();
     await requireIdle();
     sent = true;
     await leased("input.key", { key: "return" }, "Scout Computer could not press Return in the Claude app");
+    if (inspected.supported) {
+      await sleep(SUBMIT_CHECK_MS);
+      const currentSize = await stat(transcriptPath).then((info) => info.size, () => offset + 1);
+      if (currentSize === offset) {
+        const afterReturn = await inspectComposer();
+        if (afterReturn.supported && !afterReturn.empty && !afterReturn.hasStopButton && !afterReturn.modalBlocked) {
+          await requireShown();
+          await requireIdle();
+          await leased("input.key", { key: "return", modifiers: "command" }, "Scout Computer could not submit the Claude composer");
+        }
+      }
+    }
     outcome = "done";
   } catch (error) {
     outcome = sent ? "failed" : "cancelled";
