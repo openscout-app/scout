@@ -614,7 +614,7 @@ import {
 import { postQuantumStatus } from "./post-quantum-policy.js";
 import { MemoryRadarService } from "./memory/radar-service.js";
 import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
-import { createMeshPeerFetch, holdStaleMeshPeers, meshKeyHeldNotice, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
+import { createMeshPeerFetch, holdStaleMeshPeers, isMeshPeerTrustError, meshKeyHeldNotice, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
   TrustEnrollmentService,
@@ -1710,6 +1710,109 @@ const deliveryRouter = new BrokerDeliveryRouter({
   routeAliasService,
   rosterService: agentRosterService,
   wakeExactHarnessSession: async (input) => {
+    const requestedHost = input.host?.trim();
+    if (requestedHost) {
+      if (input.forkKey) {
+        const snapshot = runtime.peek();
+        const trustedNodeIds = new Set(
+          trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
+        );
+        const hostResolution = resolveMeshHost({
+          host: requestedHost,
+          localNode: runtime.node(nodeId) ?? { id: nodeId, meshId, name: nodeName } as NodeDefinition,
+          nodes: Object.values(snapshot.nodes),
+          trustedNodeIds,
+          isReachable: isReachableMeshNode,
+        });
+        if (hostResolution.kind !== "local") {
+          return {
+            ok: false,
+            reason: "session_fork_unavailable",
+            detail: `session ${input.nativeSessionId} runs on host "${requestedHost}" and cannot be forked for thread ${input.forkKey} from this node`,
+          };
+        }
+      }
+      const snapshot = runtime.peek();
+      const trustedNodeIds = new Set(
+        trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
+      );
+      const hostResolution = resolveMeshHost({
+        host: requestedHost,
+        localNode: runtime.node(nodeId) ?? { id: nodeId, meshId, name: nodeName } as NodeDefinition,
+        nodes: Object.values(snapshot.nodes),
+        trustedNodeIds,
+        isReachable: isReachableMeshNode,
+      });
+      if (hostResolution.kind === "local") {
+        const localWake = await wakeLocalSessionForBroker(input);
+        return localWake.ok
+          ? (localWake.forkedSession ? { ok: true, forkedSession: localWake.forkedSession } : { ok: true })
+          : localWake;
+      }
+      if (hostResolution.kind === "unknown") {
+        return {
+          ok: false,
+          reason: "session_host_unknown",
+          detail: `no mesh node is known as host "${requestedHost}"${hostResolution.knownHosts.length ? ` (known: ${hostResolution.knownHosts.join(", ")})` : ""}`,
+        };
+      }
+      if (hostResolution.kind === "ambiguous") {
+        return {
+          ok: false,
+          reason: "session_ambiguous",
+          detail: `host "${requestedHost}" matches multiple mesh nodes (${hostResolution.nodes.map((node) => node.id).join(", ")}); use an exact node id`,
+        };
+      }
+      if (hostResolution.kind === "not_trusted") {
+        return {
+          ok: false,
+          reason: "session_host_not_trusted",
+          detail: `host "${requestedHost}" (${hostResolution.node.id}) is not a trusted mesh peer`,
+        };
+      }
+      // Try the specific peer even if cached `lastSeenAt` marked it unreachable,
+      // so a stale heartbeat timestamp never blocks a live peer that answers now.
+      const targetPeer = hostResolution.node;
+      const scopedWake = await wakeSessionOnPeers({
+        localNodeId: nodeId,
+        peers: [targetPeer],
+        postJson: (brokerBaseUrl, path, payload) => postMeshPeerJson(
+          brokerBaseUrl,
+          path,
+          payload,
+          daemonMeshPeerFetch,
+          { timeoutMs: 15_000 },
+        ),
+        registry: { upsertActor: upsertActorDurably, upsertEndpoint: persistEndpoint },
+        log: (message) => console.log(message),
+      }, input);
+      if (scopedWake.ok) {
+        return scopedWake.forkedSession ? { ok: true, forkedSession: scopedWake.forkedSession } : { ok: true };
+      }
+      const peerFailure = scopedWake.failures?.[0];
+      if (peerFailure && peerFailure.reason !== "peer_unreachable") {
+        const remediationSuffix = peerFailure.remediation ? ` (${peerFailure.remediation})` : "";
+        return {
+          ok: false,
+          reason: peerFailure.reason,
+          detail: `[${peerFailure.host}] ${peerFailure.detail ?? peerFailure.reason}${remediationSuffix}`,
+          ...(peerFailure.remediation ? { remediation: peerFailure.remediation } : {}),
+        };
+      }
+      if (peerFailure?.reason === "peer_unreachable") {
+        return {
+          ok: false,
+          reason: "session_host_unreachable",
+          detail: `host "${requestedHost}" (${targetPeer.id}) could not be reached: ${peerFailure.detail ?? "unreachable"}`,
+        };
+      }
+      return {
+        ok: false,
+        reason: "session_unknown",
+        detail: `no harness session store entry for ${input.nativeSessionId} on host "${requestedHost}" (${targetPeer.id})`,
+      };
+    }
+
     const wake = await wakeLocalSessionForBroker(input);
     if (wake.ok) {
       return wake.forkedSession ? { ok: true, forkedSession: wake.forkedSession } : { ok: true };
@@ -1796,7 +1899,17 @@ const deliveryRouter = new BrokerDeliveryRouter({
       log: (message) => console.log(message),
     }, input);
     if (peerWake.ok) {
-      return { ok: true };
+      return peerWake.forkedSession ? { ok: true, forkedSession: peerWake.forkedSession } : { ok: true };
+    }
+    const domainFailure = peerWake.failures?.find((failure) => failure.reason !== "peer_unreachable");
+    if (domainFailure) {
+      const remediationSuffix = domainFailure.remediation ? ` (${domainFailure.remediation})` : "";
+      return {
+        ok: false,
+        reason: domainFailure.reason,
+        detail: `[${domainFailure.host}] ${domainFailure.detail ?? domainFailure.reason}${remediationSuffix}`,
+        ...(domainFailure.remediation ? { remediation: domainFailure.remediation } : {}),
+      };
     }
     return {
       ...wake,
@@ -6262,26 +6375,37 @@ async function forwardAttachmentHostRead(input: import("./host-web-request.js").
   if (authority.id === nodeId) return input.path === "/v1/attachments/read"
     ? { status: 503, body: { error: "attachments_unavailable" } }
     : webControl.requestForHost(input);
-  if (!authority.brokerUrl) return { status: 503, body: { error: "Destination broker is unavailable" } };
+  const authorityUrls = httpMeshUrlsForNode(authority);
+  if (authorityUrls.length === 0) return { status: 503, body: { error: "Destination broker is unavailable" } };
   if (input.path === "/v1/attachments/read") {
-    if (!brokerUrlTrustedOnlyFor(input.nodeId, authority.brokerUrl)) return { status: 503, body: { error: "attachments_unavailable" } };
-  }
-  try {
-    const forwarded = await daemonMeshPeerFetch(authority.brokerUrl, "/v1/mesh/web-request", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: input.path, method: input.method, body: input.body }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!forwarded.ok) return { status: forwarded.status, body: { error: input.path === "/v1/attachments/read" ? "attachments_unavailable" : "Destination broker rejected host routing; check its version and mesh trust" } };
-    if (input.path === "/v1/attachments/read") return await readAttachmentHostResponse(forwarded, input.body as import("@openscout/protocol").ReadAttachment);
-    const result = await forwarded.json() as { status: number; body: unknown };
-    if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599) {
-      return { status: 502, body: { error: "Destination broker returned an invalid host response" } };
+    if (!authorityUrls.some((candidateUrl) => brokerUrlTrustedOnlyFor(input.nodeId, candidateUrl))) {
+      return { status: 503, body: { error: "attachments_unavailable" } };
     }
-    return result;
-  } catch {
-    return { status: 502, body: { error: "Destination broker could not be reached" } };
   }
+  for (const candidateUrl of authorityUrls) {
+    if (input.path === "/v1/attachments/read" && !brokerUrlTrustedOnlyFor(input.nodeId, candidateUrl)) {
+      continue;
+    }
+    try {
+      const forwarded = await daemonMeshPeerFetch(candidateUrl, "/v1/mesh/web-request", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: input.path, method: input.method, body: input.body }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!forwarded.ok) return { status: forwarded.status, body: { error: input.path === "/v1/attachments/read" ? "attachments_unavailable" : "Destination broker rejected host routing; check its version and mesh trust" } };
+      if (input.path === "/v1/attachments/read") return await readAttachmentHostResponse(forwarded, input.body as import("@openscout/protocol").ReadAttachment);
+      const result = await forwarded.json() as { status: number; body: unknown };
+      if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599) {
+        return { status: 502, body: { error: "Destination broker returned an invalid host response" } };
+      }
+      return result;
+    } catch (error) {
+      if (isMeshPeerTrustError(error)) {
+        return { status: 502, body: { error: "Destination broker could not be reached" } };
+      }
+    }
+  }
+  return { status: 502, body: { error: "Destination broker could not be reached" } };
 }
 
 const showStore = new BrokerShowStore(join(supportDirectory, "shows"), nodeId);
@@ -8915,6 +9039,7 @@ const routeRequest = createBrokerHttpRouter({
       ? { harness: input.harness as AgentHarness }
       : {}),
     ...(input.projectPath ? { projectPath: input.projectPath } : {}),
+    ...(input.forkIfLive === true ? { forkIfLive: true } : {}),
   }), input.peerKeyId),
   startMeshProjectSession: startMeshProjectSessionForPeer,
   threadEvents,

@@ -750,4 +750,85 @@ describe("broker delivery routing", () => {
     expect(wakeInputs[2]?.projectPath).toBeUndefined();
     expect(wakeInputs[2]?.fallbackCwd).toBeUndefined();
   });
+
+  test("host-scoped native session targets forward host, projectPath, and forkIfLive to wakeExactHarnessSession", async () => {
+    const runtime = createInMemoryControlRuntime({}, { localNodeId: "local-box-openscout" });
+    await runtime.upsertNode({
+      id: "remote-box-openscout",
+      meshId: "openscout",
+      name: "remote-box",
+      advertiseScope: "mesh",
+      brokerUrl: "https://remote-box.tailnet.example:43110",
+      capabilities: ["broker", "mesh"],
+      registeredAt: 1,
+      lastSeenAt: 1,
+    });
+    const sourceId = "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38";
+    const forkId = "9b1c2d3e-0000-4000-8000-000000000099";
+    const scoutSessionId = `flat-claude-${forkId}`;
+    const wakeInputs: unknown[] = [];
+    const router = new BrokerDeliveryRouter({
+      runtimeSnapshot: () => runtime.snapshot(),
+      nodeId: "local-box-openscout",
+      isInactiveLocalAgent: () => false,
+      wakeExactHarnessSession: async (input) => {
+        wakeInputs.push(input);
+        await runtime.upsertActor({
+          id: scoutSessionId,
+          kind: "session",
+          displayName: "site:9b1c2d3e",
+          handle: scoutSessionId,
+          labels: ["cardless-session", "session"],
+          metadata: { cardless: true, flatDispatch: true },
+        });
+        await runtime.upsertEndpoint({
+          id: `endpoint.${scoutSessionId}.remote-box-openscout.claude_stream_json`,
+          agentId: scoutSessionId,
+          nodeId: "remote-box-openscout",
+          harness: "claude",
+          transport: "claude_stream_json",
+          state: "idle",
+          cwd: "/Users/dev/site",
+          projectRoot: "/Users/dev/site",
+          sessionId: scoutSessionId,
+          metadata: {
+            cardless: true,
+            flatDispatch: true,
+            externalSessionId: forkId,
+            nativeSessionId: forkId,
+            forkedFromSessionId: sourceId,
+          },
+        });
+        return { ok: true, forkedSession: { sourceSessionId: sourceId, sessionId: forkId } };
+      },
+    });
+
+    const result = await router.resolveWithImplicitProjectAgent({
+      target: {
+        kind: "session_id",
+        sessionId: sourceId,
+        harness: "claude",
+        host: "remote-box-openscout",
+        projectPath: "/Users/dev/site",
+        forkIfLive: true,
+      },
+    }, { requesterId: "operator", currentDirectory: "/work/local", reason: "share screenshot" });
+
+    expect(wakeInputs).toEqual([
+      {
+        nativeSessionId: sourceId,
+        harness: "claude",
+        host: "remote-box-openscout",
+        projectPath: "/Users/dev/site",
+        fallbackCwd: "/work/local",
+        requesterId: "operator",
+        forkIfLive: true,
+      },
+    ]);
+    expect(result.kind).toBe("resolved_session");
+    if (result.kind === "resolved_session") {
+      expect(result.session.nodeId).toBe("remote-box-openscout");
+      expect(result.sessionFork).toEqual({ sourceSessionId: sourceId, sessionId: forkId });
+    }
+  });
 });

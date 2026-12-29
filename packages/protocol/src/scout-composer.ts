@@ -1,7 +1,7 @@
 import { parseAgentIdentity } from "./agent-identity.js";
 import { AGENT_HARNESSES, type AgentHarness } from "./actors.js";
 import type { ScoutRouteTarget } from "./scout-dispatch.js";
-import { parseScoutSessionHostAddress } from "./session-handle.js";
+import { normalizeScoutSessionHost, parseScoutSessionHostAddress } from "./session-handle.js";
 
 export const SCOUT_COMPOSER_ROUTE_OPERATOR = ">>" as const;
 export const SCOUT_TARGET_HANDLE_SHORTHAND = "⌖" as const;
@@ -101,6 +101,8 @@ function parseRouteAliasTarget(rawValue: string): ScoutRouteTarget | null {
   return { kind: "route_alias", alias, value: `alias:${alias}` };
 }
 
+const SESSION_HOST_QUALIFIER_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+
 function parseSessionHostAddressTarget(value: string): ScoutRouteTarget | null {
   const address = parseScoutSessionHostAddress(value);
   if (!address) {
@@ -111,6 +113,40 @@ function parseSessionHostAddressTarget(value: string): ScoutRouteTarget | null {
     sessionId: address.handle,
     host: address.host,
     value: `session:${address.handle}@${address.host}`,
+  };
+}
+
+/**
+ * Canonical observed session ref emitted by `session_radar`, `session_peek`,
+ * and `search`: `<nodeId>/<harness>/<nativeSessionId>`. Never matches
+ * filesystem paths (`/…`, `./…`, `~/…`) or 2-segment repository names.
+ */
+function parseObservedSessionRefTarget(rawValue: string): ScoutRouteTarget | null {
+  if (!isRouteValue(rawValue) || rawValue.startsWith("/") || rawValue.startsWith(".") || rawValue.startsWith("~")) {
+    return null;
+  }
+  const parts = rawValue.split("/");
+  if (parts.length !== 3) {
+    return null;
+  }
+  const [rawNode, rawHarness, sessionId] = parts;
+  if (!rawNode || !rawHarness || !sessionId || rawNode.includes(":")) {
+    return null;
+  }
+  const harness = rawHarness.toLowerCase() as AgentHarness;
+  if (!SESSION_ROUTE_HARNESSES.has(harness)) {
+    return null;
+  }
+  const host = normalizeScoutSessionHost(rawNode);
+  if (!host || !SESSION_HOST_QUALIFIER_PATTERN.test(host) || !isRouteValue(sessionId)) {
+    return null;
+  }
+  return {
+    kind: "session_id",
+    sessionId,
+    harness,
+    host,
+    value: `session:${harness}:${sessionId}@${host}`,
   };
 }
 
@@ -125,21 +161,46 @@ function parseSessionRouteTarget(rawValue: string): ScoutRouteTarget | null {
     return hostAddress;
   }
 
-  const harnessSeparator = value.indexOf(":");
+  const observedRef = parseObservedSessionRefTarget(value);
+  if (observedRef) {
+    return observedRef;
+  }
+
+  let localValue = value;
+  let host: string | undefined;
+  const atIndex = value.indexOf("@");
+  if (atIndex > 0 && atIndex === value.lastIndexOf("@")) {
+    const candidateHost = normalizeScoutSessionHost(value.slice(atIndex + 1));
+    const candidateLocal = value.slice(0, atIndex);
+    if (candidateLocal && SESSION_HOST_QUALIFIER_PATTERN.test(candidateHost)) {
+      localValue = candidateLocal;
+      host = candidateHost;
+    }
+  }
+
+  const harnessSeparator = localValue.indexOf(":");
   if (harnessSeparator > 0) {
-    const maybeHarness = value.slice(0, harnessSeparator) as AgentHarness;
-    const sessionId = value.slice(harnessSeparator + 1);
+    const maybeHarness = localValue.slice(0, harnessSeparator) as AgentHarness;
+    const sessionId = localValue.slice(harnessSeparator + 1);
     if (SESSION_ROUTE_HARNESSES.has(maybeHarness) && isRouteValue(sessionId)) {
+      const base = `session:${maybeHarness}:${sessionId}`;
       return {
         kind: "session_id",
         sessionId,
         harness: maybeHarness,
-        value: `session:${maybeHarness}:${sessionId}`,
+        ...(host ? { host } : {}),
+        value: host ? `${base}@${host}` : base,
       };
     }
   }
 
-  return { kind: "session_id", sessionId: value, value: `session:${value}` };
+  const base = `session:${localValue}`;
+  return {
+    kind: "session_id",
+    sessionId: localValue,
+    ...(host ? { host } : {}),
+    value: host ? `${base}@${host}` : base,
+  };
 }
 
 function parsePrefixedRouteTarget(prefix: string, rawValue: string): ScoutRouteTarget | null {
@@ -205,6 +266,13 @@ export function parseScoutComposerRouteTarget(value: string): ScoutRouteTarget |
   const hostAddress = parseSessionHostAddressTarget(token);
   if (hostAddress) {
     return hostAddress;
+  }
+
+  // Canonical `<nodeId>/<harness>/<nativeSessionId>` ref returned by Radar,
+  // Peek, and Search (`hit.address`).
+  const observedRef = parseObservedSessionRefTarget(token);
+  if (observedRef) {
+    return observedRef;
   }
 
   return parseAgentLabelTarget(token);

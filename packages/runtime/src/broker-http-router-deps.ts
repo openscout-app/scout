@@ -495,10 +495,11 @@ export type BrokerHttpRouterDeps = {
     nativeSessionId: string;
     harness?: string;
     projectPath?: string;
+    forkIfLive?: boolean;
     /** Verified at ingress; never read from the request body. */
     peerKeyId?: string;
   }) => Promise<
-    | { ok: true; endpoint: AgentEndpoint; actor?: ActorIdentity }
+    | { ok: true; endpoint: AgentEndpoint; actor?: ActorIdentity; forkedSession?: { sourceSessionId: string; sessionId: string } }
     | { ok: false; reason: string; detail: string; remediation?: string }
   >;
   /**

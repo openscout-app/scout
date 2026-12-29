@@ -8,6 +8,8 @@ import type { ActorIdentity, AgentEndpoint, InvocationExecutionPreference, NodeD
 import { scoutNodeMatchesSessionHost, scoutSessionHostForNode } from "@openscout/protocol";
 
 import type { ExactSessionWakeInput } from "./broker-delivery-routing.js";
+import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
+import { isMeshPeerTrustError } from "./mesh-peer-client.js";
 import type { MeshProjectHint } from "./mesh-project-resolution.js";
 import {
   buildCardlessSessionActor,
@@ -596,6 +598,15 @@ export type PeerSessionWakeResponse = {
   remediation?: string;
   endpoint?: AgentEndpoint;
   actor?: ActorIdentity;
+  forkedSession?: ForkedSessionWake;
+};
+
+export type PeerSessionWakeFailure = {
+  peerNodeId: string;
+  host: string;
+  reason: string;
+  detail?: string;
+  remediation?: string;
 };
 
 export type PeerSessionWakeDeps = {
@@ -608,10 +619,34 @@ export type PeerSessionWakeDeps = {
 };
 
 export type PeerSessionWakeResult =
-  | { ok: true; peerNodeId: string; endpoint: AgentEndpoint }
-  | { ok: false; peersTried: number };
+  | { ok: true; peerNodeId: string; endpoint: AgentEndpoint; forkedSession?: ForkedSessionWake }
+  | { ok: false; peersTried: number; failures?: PeerSessionWakeFailure[] };
 
 export const MESH_SESSION_WAKE_PATH = "/v1/mesh/sessions/wake";
+
+async function postToPeerNode<TResponse>(
+  peer: NodeDefinition,
+  path: string,
+  payload: unknown,
+  postJson: PeerSessionWakeDeps["postJson"],
+): Promise<TResponse> {
+  const urls = httpMeshUrlsForNode(peer);
+  if (urls.length === 0) {
+    throw new Error("no mesh broker URL advertised");
+  }
+  let lastError: unknown;
+  for (const url of urls) {
+    try {
+      return await postJson<TResponse>(url, path, payload);
+    } catch (error) {
+      if (isMeshPeerTrustError(error)) {
+        throw error;
+      }
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
 
 /**
  * T4: ask each candidate peer to locate + wake the session in its own harness
@@ -624,23 +659,45 @@ export async function wakeSessionOnPeers(
   input: ExactSessionWakeInput,
 ): Promise<PeerSessionWakeResult> {
   let tried = 0;
+  const failures: PeerSessionWakeFailure[] = [];
   for (const peer of deps.peers) {
-    if (!peer.brokerUrl || peer.id === deps.localNodeId) continue;
+    if (peer.id === deps.localNodeId || httpMeshUrlsForNode(peer).length === 0) continue;
     tried += 1;
     let response: PeerSessionWakeResponse;
     try {
-      response = await deps.postJson<PeerSessionWakeResponse>(peer.brokerUrl, MESH_SESSION_WAKE_PATH, {
+      response = await postToPeerNode<PeerSessionWakeResponse>(peer, MESH_SESSION_WAKE_PATH, {
         nativeSessionId: input.nativeSessionId,
         ...(input.harness ? { harness: input.harness } : {}),
         ...(input.projectPath ? { projectPath: input.projectPath } : {}),
-      });
+        ...(input.forkIfLive ? { forkIfLive: true } : {}),
+      }, deps.postJson);
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       deps.log?.(
-        `[openscout-runtime] mesh session wake failed on ${peer.id}: ${error instanceof Error ? error.message : String(error)}`,
+        `[openscout-runtime] mesh session wake failed on ${peer.id}: ${message}`,
       );
+      if (input.host) {
+        failures.push({
+          peerNodeId: peer.id,
+          host: scoutSessionHostForNode(peer),
+          reason: "peer_unreachable",
+          detail: message,
+        });
+      }
       continue;
     }
-    if (!response?.ok || !response.endpoint) continue;
+    if (!response?.ok || !response.endpoint) {
+      if (response?.reason && response.reason !== "session_unknown") {
+        failures.push({
+          peerNodeId: peer.id,
+          host: scoutSessionHostForNode(peer),
+          reason: response.reason,
+          ...(response.detail ? { detail: response.detail } : {}),
+          ...(response.remediation ? { remediation: response.remediation } : {}),
+        });
+      }
+      continue;
+    }
     // Endpoint authority stays with the peer: adopt it verbatim, node id and all.
     if (response.endpoint.nodeId !== peer.id) {
       deps.log?.(
@@ -655,9 +712,18 @@ export async function wakeSessionOnPeers(
     deps.log?.(
       `[openscout-runtime] mesh session wake: ${input.nativeSessionId} lives on ${peer.id}; adopted endpoint ${response.endpoint.id}`,
     );
-    return { ok: true, peerNodeId: peer.id, endpoint: response.endpoint };
+    return {
+      ok: true,
+      peerNodeId: peer.id,
+      endpoint: response.endpoint,
+      ...(response.forkedSession ? { forkedSession: response.forkedSession } : {}),
+    };
   }
-  return { ok: false, peersTried: tried };
+  return {
+    ok: false,
+    peersTried: tried,
+    ...(failures.length > 0 ? { failures } : {}),
+  };
 }
 
 export const MESH_SESSION_START_PATH = "/v1/mesh/sessions/start";
@@ -832,7 +898,7 @@ export async function startSessionOnPeers(
     failures.push({ peerNodeId: peer.id, host: scoutSessionHostForNode(peer), reason, ...(detail ? { detail } : {}) });
   };
   const peers = rankPeersForProjectPath(
-    deps.peers.filter((peer) => peer.brokerUrl && peer.id !== deps.localNodeId),
+    deps.peers.filter((peer) => peer.id !== deps.localNodeId && httpMeshUrlsForNode(peer).length > 0),
     input.projectPath,
     deps.peerProjectRoots,
   );
@@ -840,7 +906,7 @@ export async function startSessionOnPeers(
     tried += 1;
     let response: PeerSessionStartResponse;
     try {
-      response = await deps.postJson<PeerSessionStartResponse>(peer.brokerUrl!, MESH_SESSION_START_PATH, input);
+      response = await postToPeerNode<PeerSessionStartResponse>(peer, MESH_SESSION_START_PATH, input, deps.postJson);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       deps.log?.(`[openscout-runtime] mesh session start failed on ${peer.id}: ${message}`);

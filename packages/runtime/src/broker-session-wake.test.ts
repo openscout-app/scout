@@ -508,6 +508,86 @@ describe("wakeSessionOnPeers", () => {
     expect(result).toEqual({ ok: false, peersTried: 0 });
     expect(posts).toEqual([]);
   });
+
+  test("falls back across peer meshEntrypoints, forwards forkIfLive, and preserves authoritative peer refusals", async () => {
+    const peerEndpoint = endpoint({
+      id: "ep-fork",
+      nodeId: "node-b",
+      sessionId: "flat-claude-fork-1",
+    });
+    const { deps, posts } = createPeerDeps({
+      responses: {
+        "https://b.tailnet.ts.net:43110": new Error("connect ETIMEDOUT"),
+        "https://100.64.0.20:43110": {
+          ok: true,
+          endpoint: peerEndpoint,
+          forkedSession: { sourceSessionId: NATIVE_SESSION_ID, sessionId: "fork-1" },
+        },
+      },
+    });
+
+    const woken = await wakeSessionOnPeers(
+      {
+        ...deps,
+        peers: [
+          node({
+            id: "node-b",
+            name: "build-host",
+            brokerUrl: "https://b.tailnet.ts.net.:43110",
+            meshEntrypoints: [{ kind: "http", url: "https://100.64.0.20:43110" }],
+          }),
+        ],
+      },
+      { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkIfLive: true },
+    );
+
+    expect(woken).toEqual({
+      ok: true,
+      peerNodeId: "node-b",
+      endpoint: peerEndpoint,
+      forkedSession: { sourceSessionId: NATIVE_SESSION_ID, sessionId: "fork-1" },
+    });
+    expect(posts.map((post) => post.brokerBaseUrl)).toEqual([
+      "https://b.tailnet.ts.net:43110",
+      "https://100.64.0.20:43110",
+    ]);
+    expect(posts[1]?.payload).toEqual({
+      nativeSessionId: NATIVE_SESSION_ID,
+      harness: "claude",
+      forkIfLive: true,
+    });
+
+    const refusalDeps = createPeerDeps({
+      responses: {
+        "http://b.example:43110": {
+          ok: false,
+          reason: "session_live_unbound",
+          detail: "session is running in a standalone terminal",
+          remediation: "pass session=fork or close the terminal",
+        },
+      },
+    });
+    const refused = await wakeSessionOnPeers(
+      {
+        ...refusalDeps.deps,
+        peers: [node({ id: "node-b", name: "build-host", brokerUrl: "http://b.example:43110" })],
+      },
+      { nativeSessionId: NATIVE_SESSION_ID, harness: "claude" },
+    );
+    expect(refused).toEqual({
+      ok: false,
+      peersTried: 1,
+      failures: [
+        {
+          peerNodeId: "node-b",
+          host: "build-host",
+          reason: "session_live_unbound",
+          detail: "session is running in a standalone terminal",
+          remediation: "pass session=fork or close the terminal",
+        },
+      ],
+    });
+  });
 });
 
 describe("startSessionOnPeers", () => {

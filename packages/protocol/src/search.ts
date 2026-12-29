@@ -721,6 +721,8 @@ function stateScoreBoost(state: ScoutSearchItemState | undefined): number {
       return 10;
     case "idle":
       return 4;
+    case "offline":
+      return -15;
     default:
       return 0;
   }

@@ -289,4 +289,22 @@ describe("buildScoutAskReceipt", () => {
       host: "cloud",
     });
   });
+
+  test("buildScoutAskRoute resolves canonical <nodeId>/<harness>/<sessionId> refs with host, sessionProjectPath, and forkIfLive", () => {
+    expect(buildScoutAskRoute({
+      to: "peer-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      sessionProjectPath: "/Users/dev/site",
+      forkIfLive: true,
+      host: "peer-box",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "session_id",
+      sessionId: "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      harness: "claude",
+      host: "peer-box-openscout",
+      projectPath: "/Users/dev/site",
+      forkIfLive: true,
+      value: "session:claude:5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38@peer-box-openscout",
+    });
+  });
 });
