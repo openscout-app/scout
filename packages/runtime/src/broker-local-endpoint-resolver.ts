@@ -414,7 +414,15 @@ export class BrokerLocalEndpointResolver {
       );
     }
 
-    if (admitLaunch && !await admitLaunch()) return undefined;
+    if (admitLaunch) {
+      if (!await admitLaunch()) return undefined;
+      // A returning endpoint cannot wake this invocation while it is active.
+      // Resolve an ordinary wake once more with admission already granted,
+      // before starting a replacement. Never repeat an isolated launch.
+      if (!hasExplicitRuntime && !remoteA2AIsolationRequired) {
+        return this.resolveLocalEndpointForInvocation(invocation);
+      }
+    }
     const binding = await this.options.ensureLocalAgentBindingOnline(invocation.targetAgentId, this.options.nodeId, {
       includeDiscovered: true,
       harness: requestedHarness,

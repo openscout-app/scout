@@ -62,7 +62,7 @@ describe("broker daemon invocation dispatch", () => {
     expect(Object.keys(snapshot.flights)).toHaveLength(0);
   }, 15_000);
 
-  test("drains queued local invocations when the endpoint comes online", async () => {
+  test.each(["online", "after restart"])("drains queued local invocations when the endpoint returns (%s)", async mode => {
     const pairing = broker.startPairingBridgeServer({
       sessions: [
         {
@@ -75,11 +75,8 @@ describe("broker daemon invocation dispatch", () => {
       ],
     });
     const home = broker.configurePairingHome(pairing.port);
-    const harness = await broker.startBroker({
-      env: {
-        HOME: home,
-      },
-    });
+    const env = { HOME: home };
+    let harness = await broker.startBroker({ env });
     await broker.seedBasicConversation(harness);
 
     await broker.postJson(harness.baseUrl, "/v1/agents", {
@@ -115,12 +112,23 @@ describe("broker daemon invocation dispatch", () => {
     });
 
     expect(response.accepted).toBe(true);
-    await broker.waitFor(
+    const parked = await broker.waitFor(
       () => broker.readSnapshot<{
-        flights: Record<string, { state: string }>;
+        flights: Record<string, { metadata?: { dispatchOutcome?: { reason?: string } } }>;
       }>(harness.baseUrl),
-      (snapshot) => snapshot.flights[response.flightId]?.state === "queued",
+      (snapshot) => snapshot.flights[response.flightId]?.metadata?.dispatchOutcome?.reason === "no_runnable_endpoint",
     );
+
+    expect(parked.flights[response.flightId]?.metadata?.dispatchOutcome?.reason).toBe("no_runnable_endpoint");
+    // The sender does nothing after admission. Even a hard stop while
+    // parked must leave enough evidence to finish the original flight.
+    if (mode === "after restart") {
+      harness.child.kill("SIGKILL");
+      await harness.child.exited;
+      await Promise.all(harness.outputDrain);
+      broker.harnesses.delete(harness);
+      harness = await broker.startBroker({ controlHome: harness.controlHome, env });
+    }
 
     await broker.postJson(harness.baseUrl, "/v1/endpoints", {
       id: "endpoint-sleepy-pairing",
@@ -155,6 +163,7 @@ describe("broker daemon invocation dispatch", () => {
       endpointId: "endpoint-sleepy-pairing",
       transport: "pairing_bridge",
     }));
+    expect(pairing.turnCount("session-sleepy-1")).toBe(1);
   }, 15_000);
 
   test("dispatches to an active broker-only tmux endpoint instead of queueing until online", async () => {
