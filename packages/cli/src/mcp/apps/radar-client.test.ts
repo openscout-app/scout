@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
-const script = readFileSync(new URL("./html/radar.html", import.meta.url), "utf8").match(/<script type="module">([\s\S]+?)<\/script>/u)![1]!;
+const page = readFileSync(new URL("./html/radar.html", import.meta.url), "utf8");
+const script = page.match(/<script type="module">([\s\S]+?)<\/script>/u)![1]!;
 
 async function radarCard(toolHandler?: (params: any) => object) {
   const calls: any[] = [];
@@ -82,6 +83,33 @@ async function radarCard(toolHandler?: (params: any) => object) {
     },
   };
 }
+
+test("inline Session Peek wraps long scope values inside the expanded card", async () => {
+  const card = await radarCard();
+  const goal = "Keep the same task and conversation when a worker is interrupted. ".repeat(4).trim();
+  const file = `${"component".repeat(24)}.ts`;
+  const html = await card.result({
+    content: [],
+    structuredContent: {
+      schema: "scout.session-brief/v1",
+      identity: { nodeId: "local", harness: "claude", nativeSessionId: "s-long" },
+      title: "Check handoff",
+      goal, latestIntent: "Checking the receipt.",
+      workspace: { changedCount: 1, dirtyFiles: [file] },
+      recentActions: [],
+    },
+  });
+  expect(html).toContain('class="l-detail r-well"');
+  expect(html).toContain(`<span>${goal}</span><span>Goal</span>`);
+  expect(html).toContain(`<span>1 file changed (${file})</span><span>Files</span>`);
+  // Check the shipped stylesheet too. The bundle prunes selectors per card.
+  const css = page.match(/<style>([\s\S]+?)<\/style>/u)![1]!;
+  const value = css.match(/\.r-well \.l-lists li>:first-child\{([^}]*)\}/u)?.[1] ?? "";
+  expect(value).toContain("white-space:normal");
+  expect(value).toContain("overflow-wrap:anywhere");
+  expect(css).toMatch(/\.r-well\{[^}]*grid-template-columns:minmax\(0,1fr\)/u);
+  expect(css).toMatch(/\.r-title\{[^}]*white-space:nowrap/u);
+});
 
 test("Radar renders 30px harness coin rows without green dots or live version bricks, and peeks in place on row click", async () => {
   const now = Date.now();
