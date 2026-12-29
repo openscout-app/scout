@@ -144,25 +144,25 @@ export function classifyParentHarness(commandLine: string | null | undefined): s
 }
 
 function hasPositiveScoutCliPackageOwnership(entryToken: string): boolean {
-  if (/(@openscout\/(?:scout|cli)\/|(?:^|\/)(?:open)?scout[^/]*\/(?:scout\/)?packages\/cli\/)/i.test(entryToken)) {
-    return true;
-  }
-  if (!entryToken.startsWith("/")) return false;
-  let cursor = dirname(entryToken);
-  for (let depth = 0; depth < 4; depth += 1) {
-    try {
-      const pkg = JSON.parse(readFileSync(join(cursor, "package.json"), "utf8")) as { name?: unknown };
-      if (pkg.name === "@openscout/scout" || pkg.name === "@openscout/cli" || pkg.name === "openscout") {
-        return true;
+  if (entryToken.startsWith("/")) {
+    let cursor = dirname(entryToken);
+    for (let depth = 0; depth < 4; depth += 1) {
+      const pkgPath = join(cursor, "package.json");
+      if (existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
+          return pkg.name === "@openscout/scout" || pkg.name === "@openscout/cli";
+        } catch {
+          return false;
+        }
       }
-    } catch {
-      // Continue walking upward.
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
     }
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
   }
-  return false;
+  return /(?:^|\/)node_modules\/@openscout\/(?:scout|cli)\/(?:dist\/(?:node\/)?main\.mjs|src\/main\.ts)$/.test(entryToken)
+    || /(?:^|\/)(?:openscout|scout)\/packages\/cli\/(?:dist\/(?:node\/)?main\.mjs|src\/main\.ts)$/.test(entryToken);
 }
 
 /** True when a process command line represents a stdio `scout mcp` child (not a shell wrapper or `serve`/`install`/`describe`). */

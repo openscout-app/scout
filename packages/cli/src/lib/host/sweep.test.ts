@@ -251,6 +251,7 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
 
   test("isStdioMcpProcessArgs requires positive Scout ownership for main.mjs/main.ts and parseDeliverArgs accepts --skip-tmux", () => {
     expect(isStdioMcpProcessArgs("node /opt/unrelated/main.mjs mcp")).toBe(false);
+    expect(isStdioMcpProcessArgs("node /opt/scoutbook/packages/cli/dist/main.mjs mcp")).toBe(false);
     expect(isStdioMcpProcessArgs("bun /opt/other-tool/src/main.ts mcp")).toBe(false);
     expect(isStdioMcpProcessArgs("node /opt/lib/node_modules/@openscout/scout/dist/node/main.mjs mcp")).toBe(true);
     expect(isStdioMcpProcessArgs("bun /work/scout/packages/cli/src/main.ts mcp")).toBe(true);
