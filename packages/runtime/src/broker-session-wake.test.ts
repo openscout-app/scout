@@ -658,7 +658,7 @@ describe("wakeLocalHarnessSession fork-if-live", () => {
     expect(upsertedEndpoints).toHaveLength(1);
     const fork = upsertedEndpoints[0]!;
     expect(fork.agentId).toBe(flatDispatchSessionId("claude", FORK_SESSION_ID));
-    expect(fork.transport).toBe("tmux");
+    expect(fork.transport).toBe("claude_stream_json");
     expect(fork.metadata).toMatchObject({
       flatDispatch: true,
       nativeSessionId: FORK_SESSION_ID,

@@ -155,4 +155,89 @@ describe("scout deliver", () => {
     expect(steps.some((s) => s.surface === "web")).toBe(false);
     expect(steps.some((s) => s.surface === "desktop")).toBe(false);
   });
+
+  test("--apply --sweep syncs plugins while keeping live MCP stdio clients as requires-operator unless --force recycles them", async () => {
+    const { context, getValue } = makeContext("json");
+    let sweptDryRun: boolean | undefined;
+
+    await runDeliverCommand(context, ["--apply", "--sweep", "--skip-web"], {
+      collectDrift: async () =>
+        sampleDrift({
+          plugins: [{ id: "scout", harness: "antigravity", version: "0.2.0", path: "/h/.gemini/config/plugins/scout", stale: true }],
+        }),
+      readContinuity: async () => ({ nodeId: "node-1", keyId: "key-1", storePath: "/state", messageCount: 10 }),
+      restartRuntime: async () => ({ ok: true, detail: "restarted" }),
+      sweepHost: async (opts) => {
+        sweptDryRun = opts.dryRun;
+        return {
+          ok: true,
+          schema: "scout.host.sweep/v1",
+          dryRun: Boolean(opts.dryRun),
+          observedAt: "2026-12-28T00:00:00.000Z",
+          cliVersion: "0.11.2",
+          cliSource: "checkout",
+          pluginsRoot: "/opt/scout/dist/plugins",
+          items: [],
+          counts: { pluginsSynced: 1, binariesCleaned: 1, processesRecycled: 0, socketsPruned: 0, tmuxReaped: 1, failed: 0 },
+        };
+      },
+      writeReceipt: () => "/state/delivery-receipts/sweep.json",
+    });
+
+    const result = getValue();
+    expect(sweptDryRun).toBe(false);
+    expect(result.ok).toBe(true);
+    expect(result.steps.find((s) => s.id === "mcp-stdio-36253")?.status).toBe("requires-operator");
+    expect(result.steps.find((s) => s.id === "plugin-antigravity-scout")?.status).toBe("applied");
+
+    const forced = makeContext("json");
+    await runDeliverCommand(forced.context, ["--apply", "--sweep", "--force", "--skip-web"], {
+      collectDrift: async () => sampleDrift(),
+      readContinuity: async () => ({ nodeId: "node-1", keyId: "key-1", storePath: "/state", messageCount: 10 }),
+      restartRuntime: async () => ({ ok: true, detail: "restarted" }),
+      sweepHost: async (opts) => ({
+        ok: true,
+        schema: "scout.host.sweep/v1",
+        dryRun: Boolean(opts.dryRun),
+        observedAt: "2026-12-28T00:00:00.000Z",
+        cliVersion: "0.11.2",
+        cliSource: "checkout",
+        pluginsRoot: "/opt/scout/dist/plugins",
+        items: [
+          {
+            category: "process",
+            target: "mcp-stdio:36253",
+            action: "recycle-mcp-stdio",
+            status: "applied",
+            pid: 36253,
+            detail: "Recycled superseded antigravity scout mcp server (pid 36253).",
+          },
+        ],
+        counts: { pluginsSynced: 0, binariesCleaned: 0, processesRecycled: 1, socketsPruned: 0, tmuxReaped: 0, failed: 0 },
+      }),
+      writeReceipt: () => null,
+    });
+    expect(forced.getValue().steps.find((s) => s.id === "mcp-stdio-36253")?.status).toBe("applied");
+
+    // Even with --force, protected ancestors or --skip-processes must remain requires-operator rather than claiming applied.
+    const protectedUnderForce = makeContext("json");
+    await runDeliverCommand(protectedUnderForce.context, ["--apply", "--sweep", "--force", "--skip-processes", "--skip-web"], {
+      collectDrift: async () => sampleDrift(),
+      readContinuity: async () => ({ nodeId: "node-1", keyId: "key-1", storePath: "/state", messageCount: 10 }),
+      restartRuntime: async () => ({ ok: true, detail: "restarted" }),
+      sweepHost: async () => ({
+        ok: true,
+        schema: "scout.host.sweep/v1",
+        dryRun: false,
+        observedAt: new Date(1_700_005_000_000).toISOString(),
+        cliVersion: "0.12.2",
+        cliSource: "checkout",
+        pluginsRoot: "/repo/plugins",
+        items: [],
+        counts: { pluginsSynced: 0, binariesCleaned: 0, processesRecycled: 0, socketsPruned: 0, tmuxReaped: 0, failed: 0 },
+      }),
+      writeReceipt: () => null,
+    });
+    expect(protectedUnderForce.getValue().steps.find((s) => s.id === "mcp-stdio-36253")?.status).toBe("requires-operator");
+  });
 });
