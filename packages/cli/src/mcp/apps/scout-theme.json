@@ -37,11 +37,11 @@
       "border": "oklch(0.82 0.008 286)",
       "accent": "oklch(0.54 0.04 244)",
       "accentInk": "oklch(0.998 0.001 286)",
-      "ok": "oklch(0.54 0.13 155)",
-      "warn": "oklch(0.72 0.15 85)",
-      "error": "oklch(0.62 0.19 25)",
-      "info": "oklch(0.56 0.14 240)",
-      "ask": "oklch(0.58 0.15 52)"
+      "ok": "oklch(0.48 0.13 150)",
+      "warn": "oklch(0.50 0.10 85)",
+      "error": "oklch(0.52 0.20 27)",
+      "info": "oklch(0.49 0.135 253)",
+      "ask": "oklch(0.50 0.13 50)"
     }
   }
 }

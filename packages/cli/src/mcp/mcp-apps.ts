@@ -1207,182 +1207,47 @@ export function registerScoutMcpApps(
     },
   };
 
+  const registerAppResource = (
+    name: string,
+    uri: string,
+    file: ScoutMcpAppHtmlFile,
+    title: string,
+    description: string,
+    meta: Record<string, unknown> = resourceMeta,
+  ) => {
+    server.registerResource(
+      name,
+      uri,
+      { title, description, mimeType: SCOUT_MCP_APP_MIME_TYPE, _meta: meta },
+      async () => ({
+        contents: [{ uri, mimeType: SCOUT_MCP_APP_MIME_TYPE, text: await readScoutMcpAppHtml(file), _meta: meta }],
+      }),
+    );
+  };
+
   // 1. Register ui:// resources (SEP-1865 MCP Apps)
-  if (!deps.codex) server.registerResource(
-    "scout-flight-tail-app",
-    SCOUT_FLIGHT_TAIL_APP_URI,
-    {
-      title: "Scout Flight Tail",
-      description: "Live inline Scout task lifecycle and harness tail card.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SCOUT_FLIGHT_TAIL_APP_URI,
-          mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: await readScoutMcpAppHtml("flight-tail.html"),
-          _meta: resourceMeta,
-        },
-      ],
-    }),
-  );
-
-  if (!deps.codex) server.registerResource(
-    "scout-artifacts-app",
-    SCOUT_ARTIFACTS_APP_URI,
-    {
-      title: "Scout Artifacts & Flights",
-      description: "Persistent Scout artifacts, live previews, and task lifecycle panel.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SCOUT_ARTIFACTS_APP_URI,
-          mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: await readScoutMcpAppHtml("artifacts.html"),
-          _meta: resourceMeta,
-        },
-      ],
-    }),
-  );
-
-  server.registerResource(
-    "scout-show-preview-app",
-    SCOUT_SHOW_PREVIEW_APP_URI,
-    {
-      title: "Scout Show Preview",
-      description: "Inline preview card for `scout show` packets, Atlas diagrams, before/after captures, code, and review questions.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SCOUT_SHOW_PREVIEW_APP_URI,
-          mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: await readScoutMcpAppHtml("show-preview.html"),
-          _meta: resourceMeta,
-        },
-      ],
-    }),
-  );
-
-  server.registerResource(
-    "scout-radar-app",
-    SCOUT_RADAR_APP_URI,
-    {
-      title: "Scout Radar & Mesh",
-      description: "Live inline Scout session radar, session peek brief, and mesh host health card.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SCOUT_RADAR_APP_URI,
-          mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: await readScoutMcpAppHtml("radar.html"),
-          _meta: resourceMeta,
-        },
-      ],
-    }),
-  );
-
-  if (!deps.codex) server.registerResource(
-    "scout-rooms-app",
-    SCOUT_ROOMS_APP_URI,
-    {
-      title: "Scout Rooms & Inbox",
-      description: "Live inline Scout rooms, channels, broker feed, and enrolled chat console card.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SCOUT_ROOMS_APP_URI,
-          mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: await readScoutMcpAppHtml("rooms.html"),
-          _meta: resourceMeta,
-        },
-      ],
-    }),
-  );
-
-  if (!deps.codex) server.registerResource(
-    "scout-viewport-app",
-    SCOUT_VIEWPORT_APP_URI,
-    {
-      title: "Scout Computer Viewport",
-      description: "Inline Scout Computer capture viewer, click-to-target crosshair, drive lease HUD, and window stage map.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SCOUT_VIEWPORT_APP_URI,
-          mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: await readScoutMcpAppHtml("viewport.html"),
-          _meta: resourceMeta,
-        },
-      ],
-    }),
-  );
-
-  if (!deps.codex) server.registerResource(
-    "scout-decision-app",
-    SCOUT_DECISION_APP_URI,
-    {
-      title: "Scout Operator Decisions",
-      description: "Inline operator decision cards and permission triage queue.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SCOUT_DECISION_APP_URI,
-          mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: await readScoutMcpAppHtml("decision.html"),
-          _meta: resourceMeta,
-        },
-      ],
-    }),
-  );
-
-  server.registerResource(
-    "scout-board-app",
-    SCOUT_BOARD_APP_URI,
-    {
-      title: "Scout Board",
-      description: "Inline Scout board: a work lifecycle as columns, with each card's owner, lease and active flight.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SCOUT_BOARD_APP_URI,
-          mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: await readScoutMcpAppHtml("board.html"),
-          _meta: resourceMeta,
-        },
-      ],
-    }),
-  );
+  if (!deps.codex) {
+    registerAppResource("scout-flight-tail-app", SCOUT_FLIGHT_TAIL_APP_URI, "flight-tail.html", "Scout Flight Tail", "Live inline Scout task lifecycle and harness tail card.");
+    registerAppResource("scout-artifacts-app", SCOUT_ARTIFACTS_APP_URI, "artifacts.html", "Scout Artifacts & Flights", "Persistent Scout artifacts, live previews, and task lifecycle panel.");
+  }
+  registerAppResource("scout-show-preview-app", SCOUT_SHOW_PREVIEW_APP_URI, "show-preview.html", "Scout Show Preview", "Inline preview card for `scout show` packets, Atlas diagrams, before/after captures, code, and review questions.");
+  registerAppResource("scout-radar-app", SCOUT_RADAR_APP_URI, "radar.html", "Scout Radar & Mesh", "Live inline Scout session radar, session peek brief, and mesh host health card.");
+  if (!deps.codex) {
+    registerAppResource("scout-rooms-app", SCOUT_ROOMS_APP_URI, "rooms.html", "Scout Rooms & Inbox", "Live inline Scout rooms, channels, broker feed, and enrolled chat console card.");
+    registerAppResource("scout-viewport-app", SCOUT_VIEWPORT_APP_URI, "viewport.html", "Scout Computer Viewport", "Inline Scout Computer capture viewer, click-to-target crosshair, drive lease HUD, and window stage map.");
+    registerAppResource("scout-decision-app", SCOUT_DECISION_APP_URI, "decision.html", "Scout Operator Decisions", "Inline operator decision cards and permission triage queue.");
+  }
+  registerAppResource("scout-board-app", SCOUT_BOARD_APP_URI, "board.html", "Scout Board", "Inline Scout board: a work lifecycle as columns, with each card's owner, lease and active flight.");
 
   if (!deps.codex) {
-    const meta = { ui: { prefersBorder: false, csp: { frameDomains: [], connectDomains: [], resourceDomains: [] } } };
-    server.registerResource("scout-work-app", SCOUT_WORK_APP_URI, {
-      title: "Scout Work", description: "Read work, dependencies and flights.",
-      mimeType: SCOUT_MCP_APP_MIME_TYPE, _meta: meta,
-    }, async () => ({ contents: [{ uri: SCOUT_WORK_APP_URI, mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      text: await readScoutMcpAppHtml("work.html"), _meta: meta }] }));
+    const workMeta = {
+      ui: {
+        prefersBorder: false,
+        availableDisplayModes: SCOUT_MCP_APP_DISPLAY_MODES,
+        csp: { frameDomains: [], connectDomains: [], resourceDomains: [] },
+      },
+    };
+    registerAppResource("scout-work-app", SCOUT_WORK_APP_URI, "work.html", "Scout Work", "Read work, dependencies and flights.", workMeta);
     if (deps.readCoordinationWork) server.registerTool("work_read", {
       title: "Read Scout Work", description: "Read a work list, dependency map or flights with filtered counts.",
       inputSchema: workQuery,

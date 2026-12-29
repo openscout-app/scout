@@ -945,7 +945,7 @@ export async function deliverInPlace(
     } catch (error) {
       return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
     }
-    const queueFn = deps.queueCodexThread ?? (await import("../harness-adapter/codex-queue.js")).queueCodexThreadMessage;
+    const queueFn = deps.queueCodexThread ?? (await loadAntigravitySocketModule()).queueCodexThreadMessage;
     const queued = await queueFn(sessionId, body);
     if (queued.ok) {
       return { ok: true, ...place };
