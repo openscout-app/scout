@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { lstatSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { buildAncestorPidSet, runHostSweep, SCOUT_HOST_SWEEP_SCHEMA } from "./sweep.ts";
+import { buildAncestorPidSet, parseUnattachedTmuxSessions, runHostSweep, SCOUT_HOST_SWEEP_SCHEMA } from "./sweep.ts";
 import type { ProcessRecord } from "./app-lifecycle.ts";
 
 function proc(pid: number, ppid: number, elapsedSeconds: number, args: string): ProcessRecord {
@@ -96,14 +96,18 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
       cliDistMtimeMs: nowMs - 60_000,
       processes: () => [
         // Ancestor MCP server of selfPid (must be protected!)
-        proc(9998, 1, 7200, "/Users/me/.bun/bin/bun /repo/scout.mjs mcp"),
+        proc(9998, 1, 7200, "/opt/bun/bin/bun /repo/scout.mjs mcp"),
         proc(9999, 9998, 2, "bun scout.mjs deliver --apply --sweep"),
         // Unrelated superseded unbridged MCP server (must be recycled)
-        proc(50001, 1, 7200, "/Users/me/.bun/bin/bun /repo/scout.mjs mcp --direct-stdio"),
+        proc(50001, 1, 7200, "/opt/bun/bin/bun /repo/scout.mjs mcp --direct-stdio"),
         // Fresh MCP server started 5s ago (must NOT be touched)
-        proc(50002, 1, 5, "/Users/me/.bun/bin/bun /repo/scout.mjs mcp"),
+        proc(50002, 1, 5, "/opt/bun/bin/bun /repo/scout.mjs mcp"),
         // Retired standalone Studio MCP server (must be retired)
-        proc(50003, 1, 99999, "node /Users/me/dev/openscout/studio/bin/scout-studio.mjs mcp --host claude"),
+        proc(50003, 1, 99999, "node /opt/studio/bin/scout-studio.mjs mcp --host claude"),
+        // Unrelated grep mentioning scout-studio.mjs (must NOT be signaled)
+        proc(50004, 1, 99, "rg scout-studio.mjs mcp"),
+        // Verified stale Antigravity scout-events sidecar owning 71002.sock
+        proc(71002, 1, 7200, "node /opt/plugins/scout/sidecars/scout-events/main.mjs"),
       ],
       isPidAlive: (pid) => pid === 71002,
       signalProcess: (pid, signal) => {
@@ -171,5 +175,73 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     expect(result.ok).toBe(true);
     expect(existsSync(join(home, ".local", "bin", "scout"))).toBe(true);
     expect(existsSync(join(home, ".bun", "bin", "scout"))).toBe(false);
+  });
+
+  test("preserves live plugin symlinks under --force, avoids signaling PID-reused sockets, and skips tmux reaping when runtime is stopped", async () => {
+    const root = makeTempDir("scout-sweep-guards-");
+    const home = join(root, "home");
+    const pluginsRoot = join(root, "bundled-plugins");
+    const livePluginTarget = join(root, "dev-antigravity-plugin");
+
+    mkdirSync(join(pluginsRoot, "antigravity"), { recursive: true });
+    writeFileSync(join(pluginsRoot, "antigravity", "plugin.json"), JSON.stringify({ name: "scout" }), "utf8");
+    mkdirSync(livePluginTarget, { recursive: true });
+    writeFileSync(join(livePluginTarget, "plugin.json"), JSON.stringify({ name: "scout", dev: true }), "utf8");
+
+    mkdirSync(join(home, ".gemini", "config", "plugins"), { recursive: true });
+    const installedPluginLink = join(home, ".gemini", "config", "plugins", "scout");
+    symlinkSync(livePluginTarget, installedPluginLink);
+
+    const sockDir = join(home, ".openscout", "run", "agy-app");
+    mkdirSync(sockDir, { recursive: true });
+    const reusedSockPath = join(sockDir, "71003.sock");
+    writeFileSync(reusedSockPath, "", "utf8");
+
+    const signaled: number[] = [];
+    const killedTmux: string[] = [];
+
+    const result = await runHostSweep({
+      home,
+      env: { HOME: home, PATH: "" },
+      force: true,
+      brokerStopped: true,
+      skipBinaries: true,
+      pluginsRoot,
+      processes: () => [
+        // PID 71003 is alive, but was reused by an unrelated process — must NOT be signaled
+        proc(71003, 1, 500, "/Applications/Safari.app/Contents/MacOS/Safari"),
+      ],
+      isPidAlive: (pid) => pid === 71003,
+      signalProcess: (pid) => {
+        signaled.push(pid);
+      },
+      listTmuxSessions: () => ["session-my80busy-active1"],
+      killTmuxSession: (name) => {
+        killedTmux.push(name);
+        return true;
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(lstatSync(installedPluginLink).isSymbolicLink()).toBe(true);
+    expect(signaled).toEqual([]);
+    expect(existsSync(reusedSockPath)).toBe(false);
+    expect(killedTmux).toEqual([]);
+    expect(result.items.find((item) => item.category === "tmux")).toMatchObject({
+      status: "skipped",
+    });
+  });
+
+  test("parseUnattachedTmuxSessions excludes sessions with attached clients", () => {
+    const raw = [
+      "session-my63rhn0-php38x\t0",
+      "session-my80live-human1\t1",
+      "canvas-work\t2",
+      "session-my63idle-detach\t0",
+    ].join("\n");
+    expect(parseUnattachedTmuxSessions(raw)).toEqual([
+      "session-my63rhn0-php38x",
+      "session-my63idle-detach",
+    ]);
   });
 });

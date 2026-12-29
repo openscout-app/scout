@@ -187,10 +187,58 @@ function safeRealpath(targetPath: string): string | null {
   }
 }
 
-function isRetiredStudioMcpArgs(args: string): boolean {
-  const normalized = args.replace(/\\/g, "/");
-  return normalized.includes("/studio/bin/scout-studio.mjs")
-    || /\bscout-studio\.mjs\s+mcp\b/.test(normalized);
+function splitCommandTokens(args: string): string[] {
+  return args
+    .trim()
+    .split(/\s+/)
+    .map((token) => token.replace(/^['"]+|['"]+$/g, "").replace(/\\/g, "/"))
+    .filter(Boolean);
+}
+
+function isJsRuntimeExecutableToken(token: string): boolean {
+  const base = basename(token);
+  return base === "node" || base === "bun" || /^node(?:\d+(?:\.\d+)*)?$/.test(base);
+}
+
+function isStudioMcpScriptToken(token: string): boolean {
+  return token === "scout-studio.mjs" || token.endsWith("/scout-studio.mjs");
+}
+
+export function isRetiredStudioMcpProcess(proc: Pick<ProcessRecord, "args" | "executable">): boolean {
+  const tokens = splitCommandTokens(proc.args);
+  if (tokens.length < 2) return false;
+  if (isStudioMcpScriptToken(tokens[0]!)) {
+    return tokens.slice(1).includes("mcp");
+  }
+  if (!isJsRuntimeExecutableToken(tokens[0]!)) {
+    return false;
+  }
+  const scriptIdx = tokens.findIndex((token, idx) => idx > 0 && isStudioMcpScriptToken(token));
+  return scriptIdx > 0 && tokens.slice(scriptIdx + 1).includes("mcp");
+}
+
+export function isAntigravitySidecarProcess(proc: Pick<ProcessRecord, "args" | "executable"> | undefined): boolean {
+  if (!proc) return false;
+  const tokens = splitCommandTokens(proc.args);
+  if (tokens.length === 0) return false;
+  const isSidecarScript = (token: string) =>
+    token.includes("/sidecars/scout-events/") && token.endsWith(".mjs");
+  if (isSidecarScript(tokens[0]!)) return true;
+  if (!isJsRuntimeExecutableToken(tokens[0]!)) return false;
+  return tokens.slice(1).some(isSidecarScript);
+}
+
+function findNearestPackageRoot(targetPath: string): string | null {
+  let cursor = dirname(targetPath);
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (existsSync(join(cursor, "package.json"))) {
+      return cursor;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return null;
 }
 
 function syncDirectoryTree(input: {
@@ -219,7 +267,7 @@ function syncDirectoryTree(input: {
   } catch {
     isSymlink = false;
   }
-  if (isSymlink && !brokenSymlink && !input.force) {
+  if (isSymlink && !brokenSymlink) {
     return {
       category: input.category,
       target: input.target,
@@ -398,6 +446,7 @@ function reconcileShadowBinaries(input: {
   }
 
   const activeReal = input.activeCliPath ? (safeRealpath(input.activeCliPath) ?? resolve(input.activeCliPath)) : null;
+  const activePackageRoot = activeReal ? findNearestPackageRoot(activeReal) : null;
 
   for (const binPath of candidateBins) {
     let st;
@@ -443,13 +492,16 @@ function reconcileShadowBinaries(input: {
     if (!activeReal) continue;
     const candidateReal = safeRealpath(binPath) ?? resolve(binPath);
     if (candidateReal === activeReal) continue;
+    const candidatePackageRoot = findNearestPackageRoot(candidateReal);
+    if (activePackageRoot && candidatePackageRoot === activePackageRoot) continue;
 
     // Never treat a canonical checkout launcher (`~/.local/bin/scout -> <repo>/packages/cli/bin/scout`)
-    // as a shadow shim when `deliver --sweep` is invoked from a linked topic worktree.
-    const isCheckoutLauncher =
-      existsSync(resolve(dirname(candidateReal), "..", "package.json"))
-      && existsSync(resolve(dirname(candidateReal), "..", "..", "..", ".git"));
-    if (input.cliSource === "checkout" && isCheckoutLauncher) {
+    // as a shadow shim, even when `--force` runs or `deliver --sweep` runs from a linked worktree.
+    const isCheckoutLauncher = Boolean(
+      candidatePackageRoot
+      && (existsSync(resolve(candidatePackageRoot, "..", "..", ".git")) || existsSync(resolve(candidatePackageRoot, ".git"))),
+    );
+    if (isCheckoutLauncher) {
       items.push({
         category: "binary",
         target: binPath,
@@ -512,16 +564,32 @@ function reconcileShadowBinaries(input: {
   return items;
 }
 
+export function parseUnattachedTmuxSessions(stdout: string): string[] {
+  const result: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const [namePart, attachedPart] = trimmed.split("\t");
+    const name = namePart?.trim() ?? "";
+    if (!name) continue;
+    if (attachedPart !== undefined) {
+      const attachedCount = Number.parseInt(attachedPart.trim(), 10);
+      if (Number.isFinite(attachedCount) && attachedCount > 0) {
+        continue;
+      }
+    }
+    result.push(name);
+  }
+  return result;
+}
+
 async function defaultListTmuxSessions(): Promise<string[] | null> {
   try {
-    const { stdout } = await execFileAsync("tmux", ["list-sessions", "-F", "#{session_name}"], {
+    const { stdout } = await execFileAsync("tmux", ["list-sessions", "-F", "#{session_name}\t#{session_attached}"], {
       encoding: "utf8",
       timeout: 3_000,
     });
-    return stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
+    return parseUnattachedTmuxSessions(stdout);
   } catch (error) {
     const stderr = typeof (error as { stderr?: unknown })?.stderr === "string"
       ? ((error as { stderr: string }).stderr).toLowerCase()
@@ -691,7 +759,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
     if (processes) {
       // 3a. Retired standalone Studio MCP servers
       for (const proc of processes) {
-        if (isRetiredStudioMcpArgs(proc.args)) {
+        if (isRetiredStudioMcpProcess(proc)) {
           terminatePid(
             proc.pid,
             `studio-mcp:${proc.pid}`,
@@ -724,6 +792,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
     } catch {
       sidecarMtimeMs = null;
     }
+    const processByPid = processes ? new Map(processes.map((proc) => [proc.pid, proc])) : null;
     if (existsSync(agySockDir)) {
       let sockNames: string[] = [];
       try {
@@ -736,7 +805,12 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
         if (!match) continue;
         const sockPid = Number.parseInt(match[1]!, 10);
         const sockPath = join(agySockDir, name);
-        if (!isPidAlive(sockPid)) {
+        const pidAlive = isPidAlive(sockPid);
+        const verifiedSidecarOwner = pidAlive
+          && processByPid !== null
+          && isAntigravitySidecarProcess(processByPid.get(sockPid));
+        if (!pidAlive || (processByPid !== null && !verifiedSidecarOwner)) {
+          const reasonLabel = pidAlive ? "orphaned (PID reused)" : "dead";
           if (dryRun) {
             items.push({
               category: "socket",
@@ -744,7 +818,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
               action: "prune-dead-socket",
               status: "planned",
               pid: sockPid,
-              detail: `Would prune dead Antigravity sidecar socket ${sockPath}.`,
+              detail: `Would prune ${reasonLabel} Antigravity sidecar socket ${sockPath}.`,
             });
           } else {
             try {
@@ -755,7 +829,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
                 action: "prune-dead-socket",
                 status: "applied",
                 pid: sockPid,
-                detail: `Pruned dead Antigravity sidecar socket ${sockPath}.`,
+                detail: `Pruned ${reasonLabel} Antigravity sidecar socket ${sockPath}.`,
               });
             } catch (error) {
               items.push({
@@ -779,6 +853,17 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
         const sidecarStale = antigravityUpdated
           || Boolean(sidecarMtimeMs !== null && sockMtimeMs !== null && sidecarMtimeMs > sockMtimeMs + 1_000);
         if (sidecarStale) {
+          if (!verifiedSidecarOwner) {
+            items.push({
+              category: "process",
+              target: `sidecar:scout-events:${sockPid}`,
+              action: "recycle-sidecar",
+              status: "skipped",
+              pid: sockPid,
+              detail: `Skipped signaling pid ${sockPid} for ${sockPath}: process table unavailable to verify sidecar ownership.`,
+            });
+            continue;
+          }
           terminatePid(
             sockPid,
             `sidecar:scout-events:${sockPid}`,
@@ -796,7 +881,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
     const cardlessTmux = (tmuxSessions ?? []).filter((name) => CARDLESS_TMUX_SESSION_RE.test(name));
     if (cardlessTmux.length > 0) {
       const activeIds = options.brokerStopped
-        ? new Set<string>()
+        ? (options.listActiveFlightIdentifiers ? await options.listActiveFlightIdentifiers() : null)
         : await (options.listActiveFlightIdentifiers ?? (() => defaultListActiveFlightIdentifiers(env)))();
       if (activeIds === null) {
         items.push({
@@ -804,7 +889,9 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
           target: "tmux:cardless",
           action: "reap-idle-tmux",
           status: "skipped",
-          detail: `Skipped reaping ${cardlessTmux.length} cardless tmux session(s): active flight state unavailable.`,
+          detail: options.brokerStopped
+            ? `Skipped reaping ${cardlessTmux.length} cardless tmux session(s): runtime is stopped so active flight state is unavailable.`
+            : `Skipped reaping ${cardlessTmux.length} cardless tmux session(s): active flight state unavailable.`,
         });
       } else {
         const killTmux = options.killTmuxSession ?? defaultKillTmuxSession;
