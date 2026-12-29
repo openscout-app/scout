@@ -9,8 +9,15 @@ export const VERCEL_BOARD_LEAD_KINDS = new Set(["completed", "failed", "canceled
 const BATCH = 50;
 /** The last line of the notice that closes a plan. */
 export const VERCEL_BOARD_PLAN_ENDED = "Every task in the plan has ended.";
-/** A notice's text has one such line for each event it tells. */
-const NOTICE_TASK = /^- Task (\S+) "/;
+
+export function formatVercelBoardLeadEvent(event: VercelBoardPlanEventRow): string {
+  const name = `Task ${event.taskId} "${event.title.replace(/"/g, "'")}"`;
+  if (event.kind === "completed") return `- ${name} completed${event.detail.result ? `. Result: ${event.detail.result.slice(0, 500)}` : "."}`;
+  if (event.kind === "failed") return `- ${name} failed${event.detail.reason ? `: ${event.detail.reason.slice(0, 500)}` : "."} Tasks that need it stay waiting.`;
+  if (event.kind === "canceled") return `- ${name} was canceled.`;
+  if (event.kind === "blocked") return `- ${name} waits on the operator${event.detail.reason ? `: ${event.detail.reason.slice(0, 500)}` : "."} The operator answers it; do not answer it yourself.`;
+  return `- ${name}: the operator answered, and it is moving again.`;
+}
 
 export interface VercelBoardLeadNotice {
   requestId: string;
@@ -209,12 +216,20 @@ const unknownOutcome = (lead: string): Error =>
 
 /** How many of these events, oldest first, an accepted notice told, and whether it closed the plan. */
 function toldBy(message: MessageRecord, heard: VercelBoardPlanEventRow[]): { events: number; ended: boolean } {
-  const named = message.body.split("\n").flatMap(line => NOTICE_TASK.exec(line)?.[1] ?? []);
-  // A task can have several events, so its name alone does not say which were told. Notices from before the count was
-  // kept have one line for each event.
-  const kept = message.metadata?.vercelBoardEventCount;
-  const count = typeof kept === "number" ? kept : named.length;
+  const lines = message.body.trimEnd().split("\n");
+  const count = message.metadata?.vercelBoardEventCount;
+  const ended = lines.at(-1) === VERCEL_BOARD_PLAN_ENDED;
+  let row = lines.findIndex(line => line.startsWith("- Task "));
+  if (row < 0) return { events: 0, ended };
+  // Older notices have no count. A result or reason may itself quote a task.
+  // Step past the entire rendered event, including its embedded newlines.
+  // Only the task ID is stable if the title was edited after delivery.
   let events = 0;
-  while (events < Math.min(count, heard.length) && named.includes(heard[events]!.taskId)) events++;
-  return { events, ended: message.body.trimEnd().endsWith(`\n${VERCEL_BOARD_PLAN_ENDED}`) };
+  while (row < lines.length - 2 && (typeof count !== "number" || events < count)) {
+    const event = heard[events];
+    if (!event || !lines[row]!.startsWith(`- Task ${event.taskId} "`)) break;
+    row += formatVercelBoardLeadEvent(event).split("\n").length;
+    events++;
+  }
+  return { events, ended };
 }

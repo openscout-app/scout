@@ -311,7 +311,7 @@ test.each([
   ["never settled, though the runtime committed the notice", undefined, "before the receipt settles"],
 ] as const)("after an upgrade, a result is not told again when the older build's receipt %s", async (_name, sent, crash) => {
   const h = await runtime();
-  h.finish(0);
+  h.board.completeAs(h.tasks[0]!, h.board.principal, `Result 1\n- Task ${h.tasks[1]} "related work" is due next.`);
   await olderBuild(h, sent, crash);
   h.finish(1);
   await expectSettled(h, [["agent-new", 1], ["agent-new", 2, "end"]]);
