@@ -240,7 +240,17 @@ async function isInitializeRequest(request: Request): Promise<boolean> {
   }
 }
 
-export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}): SharedMcpServerHandle {
+export async function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}): Promise<SharedMcpServerHandle> {
+  // An update can replace the split bundle while this listener still has
+  // clients. Keep submission and receipt recovery resident before listening.
+  // Losing the inline waiter after acceptance is ambiguous to the sender.
+  await Promise.all([
+    import("../../lib/core/broker/ask.ts"),
+    import("../../lib/core/broker/ask-inline.ts"),
+    import("../../lib/core/broker/flights.ts"),
+    import("../../lib/core/runtime-read.ts"),
+    import("../../lib/core/crew.ts"),
+  ]);
   const baseEnv = options.env ?? process.env;
   const log = options.log ?? ((message: string) => console.error(`[scout-mcp-shared] ${message}`));
   const maxInFlight = options.maxInFlightPerConnection ?? 32;
@@ -543,8 +553,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
   catch (error) { lag.stop(); httpServer.stop(true); throw error; }
   const reaper = setInterval(reap, options.reapIntervalMs ?? 15_000);
   reaper.unref?.();
-  // Base replaces supervised servers on upgrade. Standalone installs that
-  // replace files under a running server can still opt into pinning all tools.
+  // Loading the remaining tools is optional and stays off the startup path.
   if (baseEnv.OPENSCOUT_MCP_PRELOAD === "1") scheduleDeferredModules();
 
   let stopping = false;
@@ -566,7 +575,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
 }
 
 export async function runSharedScoutMcpServer(options: SharedMcpServerOptions): Promise<void> {
-  const handle = startSharedScoutMcpServer(options);
+  const handle = await startSharedScoutMcpServer(options);
   console.error(`[scout-mcp-shared] listening on ${handle.url}`);
   // Under scout-base: stop with it, or the port stays held and every
   // restart of the service fails.

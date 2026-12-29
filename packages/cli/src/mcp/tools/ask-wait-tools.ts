@@ -604,6 +604,9 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         outcomeUncertain,
         explicitRequestId: Boolean(requestId?.trim()),
       });
+      // A shared server may be bound to a different runtime from the
+      // parent process. Keep submission, retry and lookup on one listener.
+      const brokerUrl = ctx.deps.resolveBrokerUrl();
       let transientFallbackTrigger: unknown = null;
       let outcomeUncertain = false;
       if (!structuredContent) {
@@ -666,18 +669,18 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             ...(aliasHost ? { nodeId: aliasHost } : {}),
           } : undefined,
         };
-        const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(ctx.deps.resolveBrokerUrl(), askCommand);
+        const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(brokerUrl, askCommand);
         const reconcileReceipt = ctx.deps.reconcileRequestReceipt
           ? () => ctx.deps.reconcileRequestReceipt!(effectiveRequestId, resolveReconcileRequesterId())
           : ctx.deps.scoutAskHandler === defaultScoutAskHandler
-            ? () => recoverScoutAskRequestReceipt(ctx.deps.resolveBrokerUrl(), {
+            ? () => recoverScoutAskRequestReceipt(brokerUrl, {
                 requestId: effectiveRequestId,
                 requesterId: resolveReconcileRequesterId(),
               })
             : undefined;
         const outcome = await askRuntimeWithRetry({
-          ask: () => ctx.deps.scoutAskHandler(askCommand),
-          baseUrl: () => ctx.deps.resolveBrokerUrl(),
+          ask: () => ctx.deps.scoutAskHandler(askCommand, brokerUrl),
+          baseUrl: () => brokerUrl,
           canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
           reconcileReceipt,
           retry: ctx.deps.runtimeRetry,
@@ -700,7 +703,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             runner: ctx.deps.directFallbackRunner,
             // An ask that never went to the real runtime must not be recorded there.
             report: ctx.deps.reportFallbackRun ?? (ctx.deps.scoutAskHandler === defaultScoutAskHandler
-              ? (run) => reportFallbackRun(ctx.deps.resolveBrokerUrl(), run) : undefined),
+              ? (run) => reportFallbackRun(brokerUrl, run) : undefined),
           });
           structuredContent = {
             ok: fallback.ok,
@@ -742,14 +745,14 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
             throw new BrokerTransientError(
               `Ask outcome is uncertain for requestId ${effectiveRequestId} after transport disconnect; reuse requestId "${effectiveRequestId}" on retry or call wait with "${effectiveRequestId}" once the runtime is back. (${detail})`,
-              { baseUrl: ctx.deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+              { baseUrl: brokerUrl, reason: "unreachable", cause: askDispatchError },
             );
           }
           if (isBrokerTransientFailure(askDispatchError) && !(askDispatchError instanceof BrokerTransientError)) {
             const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
             throw new BrokerTransientError(
-              `Broker temporarily unavailable at ${ctx.deps.resolveBrokerUrl()} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
-              { baseUrl: ctx.deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+              `Broker temporarily unavailable at ${brokerUrl} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
+              { baseUrl: brokerUrl, reason: "unreachable", cause: askDispatchError },
             );
           }
           throw askDispatchError;
@@ -766,6 +769,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       }
 
       return presentAskReceipt(structuredContent, {
+        brokerUrl,
         resolvedReplyMode,
         timeoutSeconds,
         resolvedCurrentDirectory,
@@ -811,14 +815,15 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
   async function presentAskReceipt(structuredContent: ScoutAskReceipt, context: {
     resolvedReplyMode: "notify" | "inline" | "none"; timeoutSeconds?: number; resolvedCurrentDirectory: string;
     resolvedSenderId: string; resolvedReplyToSessionId?: string; targetLabel?: string; targetSession?: string;
-    followUrl?: string; swarmId?: string | null; cardHint?: AskCardHint;
+    brokerUrl?: string; followUrl?: string; swarmId?: string | null; cardHint?: AskCardHint;
   }) {
     const { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId, targetSession } = context;
+    const brokerUrl = context.brokerUrl ?? ctx.deps.resolveBrokerUrl();
     let observedFlight: ScoutFlightRecord | null = null;
     if (structuredContent.ok && resolvedReplyMode === "inline" && structuredContent.ids.flightId) {
       const inlineResult = await waitInlineForAskReceipt({
         receipt: structuredContent,
-        brokerUrl: ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         timeoutSeconds,
         waitForFlight: ctx.deps.waitForFlight,
         getFlight: ctx.deps.getFlight,
@@ -834,7 +839,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       // returns, so schedule by flight id and let the scheduler's wait
       // absorb materialization instead of gating on an immediate fetch.
       const flight = await ctx.deps.getFlight(
-        ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         structuredContent.ids.flightId,
       ).catch(() => null);
       const followArtifacts = buildScoutFollowArtifacts(
@@ -854,7 +859,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       scheduleScoutReplyNotification({
         server: ctx.server,
         deps: ctx.deps,
-        brokerUrl: ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         flight: flight ?? { id: structuredContent.ids.flightId },
         context: {
           currentDirectory: resolvedCurrentDirectory,

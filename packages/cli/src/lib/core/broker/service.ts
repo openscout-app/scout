@@ -2702,9 +2702,8 @@ export async function deliverScoutAsk(input: {
   replyMode?: ScoutAskReplyMode;
   currentDirectory?: string;
   source?: string;
-}): Promise<ScoutAskResult> {
+}, brokerBaseUrl = resolveScoutBrokerUrl()): Promise<ScoutAskResult> {
   const renderedTarget = input.targetLabel?.trim() || renderedScoutAskTarget(input.target);
-  const brokerBaseUrl = resolveScoutBrokerUrl();
   if (input.runContract) await requireRunContracts(brokerBaseUrl);
   if (input.task) {
     await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({

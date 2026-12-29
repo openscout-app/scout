@@ -70,6 +70,8 @@ function buildAmbiguousReceiptCandidates(
 
 export type ScoutAskHandler = (
   command: ScoutAskCommand,
+  /** Set by the serving transport, never by tool input. */
+  brokerUrl?: string,
 ) => Promise<ScoutAskReceipt>;
 
 function compactSenderContext(
@@ -467,9 +469,9 @@ export function buildScoutAskRoute(input: {
   return target;
 }
 
-export const scoutAskHandler: ScoutAskHandler = async (command) => {
+export const scoutAskHandler: ScoutAskHandler = async (command, brokerUrl) => {
   try {
-    return await submitAsk(command);
+    return await submitAsk(command, brokerUrl);
   } catch (error) {
     if (!(error instanceof ScoutBrokerHttpError) || (!command.task?.ref && !command.task?.continue)) throw error;
     const code = error.status === 409 && (error.code === "task_followup_not_sent" || error.code === "task_followup_unauthorized")
@@ -482,7 +484,7 @@ export const scoutAskHandler: ScoutAskHandler = async (command) => {
   }
 };
 
-const submitAsk: ScoutAskHandler = async (command) => {
+const submitAsk: ScoutAskHandler = async (command, brokerUrl) => {
   const currentDirectory = command.currentDirectory ?? process.cwd();
   if (command.task) validateTaskAsk(command.task, { to: command.to, channel: command.channel,
     capability: !command.task?.continue && Boolean(command.projectPath || command.runtimeProfile || command.existingHandle),
@@ -669,7 +671,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     projectAgent,
     currentDirectory,
     source: command.source ?? "scout-ask",
-  });
+  }, brokerUrl);
 
   return buildScoutAskReceipt({
     target: resolvedTarget,
