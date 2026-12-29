@@ -156,8 +156,11 @@ Scout 0.12.2 adds change-gated crew watcher setups for projects and missions,
 sends work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`
 while returning early from Codex Cloud starts and attaching existing cloud
 sessions, keeps Ask and Board deliveries recoverable across updates and
-restarts, upgrades the inline Radar MCP App with zero-token scope switching,
-wide side-panel layout, and shared MCP module prewarming, streams observed
+restarts, unifies cross-machine observed session discovery across mesh hosts
+with canonical `<nodeId>/<harness>/<sessionId>` routing, `session="fork"`, and
+trailing-dot MagicDNS peer URL normalization, upgrades the inline Radar MCP App
+with zero-token scope switching, wide side-panel layout, and shared MCP module
+prewarming, streams observed
 session file changes locally and over trusted mesh connections, projects paired
 mobile agent rosters in bounded pages with opt-in relay timing traces and Live
 Activities scoped to tracked work, replays Codex realtime voice transcripts and
@@ -188,6 +191,7 @@ Install with `bun add -g @openscout/scout`.
 * Add crew watchers, mobile roster projection, and Codex voice history
 * Send work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`, return early from Codex Cloud starts, and attach existing cloud sessions
 * Keep Ask and Board deliveries recoverable across updates and restarts
+* Unify cross-machine session discovery in `search`, accept `<nodeId>/<harness>/<sessionId>` refs and `session="fork"` in `ask`, and strip trailing root dots from MagicDNS peer URLs
 * Upgrade the inline Radar MCP App with scope switching and Peek, fix wide side-panel layout, and prewarm shared MCP modules
 * Stream observed session file changes locally and over trusted mesh connections
 * Harden Claude Desktop composer preflight, rich-text readback, code-block submission, and Accessibility lease checks
