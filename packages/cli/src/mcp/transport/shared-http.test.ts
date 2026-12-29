@@ -410,6 +410,10 @@ describe.if(process.platform === "darwin")("shared server", () => {
   afterEach(async () => { await handle?.stop(); handle = undefined; rmSync(directory, { recursive: true, force: true }); });
 
   test("a cold Ask with an inline reply survives replacement of the installed bundle", async () => {
+    // Installed code resolves its version from the CLI manifest beside dist.
+    // Only dist moves when the running server's bundle is replaced.
+    const manifest = Bun.file(join(import.meta.dir, "../../../package.json"));
+    await Bun.write(join(directory, "package.json"), manifest);
     const dist = join(directory, "dist");
     const build = await Bun.build({
       entrypoints: [join(import.meta.dir, "shared-http.ts")], outdir: dist,
@@ -459,6 +463,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
       handle = await shared.startSharedScoutMcpServer({ port: 0, env, resolveIdentity: stubIdentity({ env }), log: () => {} });
       const { client } = await connectClient(handle.url);
       try {
+        expect(client.getServerVersion()?.version).toBe((await manifest.json()).version);
         await client.listTools();
         renameSync(dist, join(directory, "previous"));
         writeFileSync(join(directory, "context.txt"), "Include the last edit.");
