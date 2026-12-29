@@ -109,8 +109,9 @@ export function renderDeliverCommandHelp(): string {
     "  --check, --dry-run  Show the delivery plan without changing anything (default).",
     "  --apply             Execute safe automated steps with pre/post continuity checks.",
     "  --sweep             Sync IDE plugins/sidecars, remove shadow binaries, recycle stale",
-    "                      MCP/sidecar/studio processes, and reap idle cardless tmux panes.",
-    "  --force             Also remove non-owner shadow scout shims during --sweep.",
+    "                      sidecars, and reap idle cardless tmux panes.",
+    "  --force             Also remove non-owner shadow scout shims and recycle superseded",
+    "                      stdio MCP servers during --sweep.",
     "  --broker-stopped    Indicate the broker is intentionally stopped during --sweep.",
     "  --skip-web          Do not plan or apply web refresh steps.",
     "  --skip-desktop      Do not plan or apply Scout app update steps.",
@@ -509,10 +510,19 @@ export async function runDeliverCommand(
       skipProcesses: options.skipProcesses,
       skipTmux: options.skipTmux,
     });
+    const recycledMcpPids = new Set(
+      sweepResult.items
+        .filter((item) => item.action === "recycle-mcp-stdio" && item.status === "applied" && typeof item.pid === "number")
+        .map((item) => item.pid!),
+    );
     for (const step of steps) {
       if (step.surface === "mcp-stdio" && step.status === "requires-operator") {
-        step.status = sweepResult.ok ? "applied" : "failed";
-        step.requiresOperator = false;
+        const pidMatch = /^mcp-stdio-(\d+)$/.exec(step.id);
+        const stepPid = pidMatch ? Number.parseInt(pidMatch[1]!, 10) : null;
+        if (options.force || (stepPid !== null && recycledMcpPids.has(stepPid))) {
+          step.status = sweepResult.ok ? "applied" : "failed";
+          step.requiresOperator = false;
+        }
       }
       if (step.surface === "plugins" && step.status === "requires-operator" && !options.skipPlugins) {
         step.status = sweepResult.ok ? "applied" : "failed";

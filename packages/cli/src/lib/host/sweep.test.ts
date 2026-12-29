@@ -3,7 +3,14 @@ import { lstatSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { buildAncestorPidSet, parseUnattachedTmuxSessions, runHostSweep, SCOUT_HOST_SWEEP_SCHEMA } from "./sweep.ts";
+import {
+  buildAncestorPidSet,
+  isAntigravitySidecarProcess,
+  parseActiveFlightIdentifiers,
+  parseUnattachedTmuxSessions,
+  runHostSweep,
+  SCOUT_HOST_SWEEP_SCHEMA,
+} from "./sweep.ts";
 import { isStdioMcpProcessArgs } from "./version-drift.ts";
 import { parseDeliverArgs } from "../../cli/commands/deliver.ts";
 import type { ProcessRecord } from "./app-lifecycle.ts";
@@ -47,7 +54,7 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     expect(protectedPids.has(500)).toBe(false);
   });
 
-  test("syncs Antigravity plugin, removes shadow bun scout binary, recycles stale MCP/studio/sidecar processes, prunes dead sockets, and reaps only idle cardless tmux sessions", async () => {
+  test("syncs Antigravity plugin idempotently, removes shadow bun scout binary, protects live stdio MCP & studio MCP by default, prunes dead sockets without touching live Antigravity Helper sockets, and reaps only idle cardless tmux sessions", async () => {
     const root = makeTempDir("scout-sweep-");
     const home = join(root, "home");
     const pluginsRoot = join(root, "bundled-plugins");
@@ -70,7 +77,7 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     writeFileSync(join(pluginsRoot, "antigravity", "sidecars", "scout-events", "bridge.mjs"), "// updated bridge\n", "utf8");
     mkdirSync(join(home, ".gemini", "config", "plugins", "scout-antigravity"), { recursive: true });
 
-    // Sidecar sockets: 71001 dead, 71002 live (needs recycle after plugin update)
+    // Sidecar sockets: 71001 dead, 71002 live Antigravity Helper sidecar (recycled after plugin update, socket kept)
     const sockDir = join(home, ".openscout", "run", "agy-app");
     mkdirSync(sockDir, { recursive: true });
     writeFileSync(join(sockDir, "71001.sock"), "", "utf8");
@@ -86,6 +93,27 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
       return p.slice(0, p.lastIndexOf("/"));
     }
 
+    const baseProcesses = () => [
+      // Ancestor MCP server of selfPid (must be protected!)
+      proc(9998, 1, 7200, "/opt/bun/bin/bun /repo/scout.mjs mcp"),
+      proc(9999, 9998, 2, "bun scout.mjs deliver --apply --sweep"),
+      // Unrelated superseded unbridged MCP server (protected unless --force / recycleMcpStdio)
+      proc(50001, 1, 7200, "/opt/bun/bin/bun /repo/scout.mjs mcp --direct-stdio"),
+      // Fresh MCP server started 5s ago (must NOT be touched)
+      proc(50002, 1, 5, "/opt/bun/bin/bun /repo/scout.mjs mcp"),
+      // Active standalone Studio MCP server (NOT retired — must never be signaled)
+      proc(50003, 1, 99999, "node /opt/studio/bin/scout-studio.mjs mcp --host claude"),
+      // Unrelated third-party main.mjs mcp server (must NOT be signaled)
+      proc(50005, 1, 7200, "node /opt/unrelated/main.mjs mcp"),
+      // Real macOS Antigravity Helper sidecar command line owning live 71002.sock
+      proc(
+        71002,
+        1,
+        7200,
+        "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Plugin).app/Contents/MacOS/Antigravity Helper (Plugin) --import=/Applications/Antigravity.app/Contents/Resources/app/out/sidecar_sdk/register_loader.js main",
+      ),
+    ];
+
     const result = await runHostSweep({
       home,
       env: { HOME: home, PATH: `${join(home, ".local", "bin")}:${join(home, ".bun", "bin")}` },
@@ -96,24 +124,9 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
       activeCliPath: join(home, ".local", "bin", "scout"),
       pluginsRoot,
       cliDistMtimeMs: nowMs - 60_000,
-      processes: () => [
-        // Ancestor MCP server of selfPid (must be protected!)
-        proc(9998, 1, 7200, "/opt/bun/bin/bun /repo/scout.mjs mcp"),
-        proc(9999, 9998, 2, "bun scout.mjs deliver --apply --sweep"),
-        // Unrelated superseded unbridged MCP server (must be recycled)
-        proc(50001, 1, 7200, "/opt/bun/bin/bun /repo/scout.mjs mcp --direct-stdio"),
-        // Fresh MCP server started 5s ago (must NOT be touched)
-        proc(50002, 1, 5, "/opt/bun/bin/bun /repo/scout.mjs mcp"),
-        // Retired standalone Studio MCP server (must be retired)
-        proc(50003, 1, 99999, "node /opt/studio/bin/scout-studio.mjs mcp --host claude"),
-        // Unrelated grep mentioning scout-studio.mjs (must NOT be signaled)
-        proc(50004, 1, 99, "rg scout-studio.mjs mcp"),
-        // Unrelated third-party main.mjs mcp server (must NOT be signaled)
-        proc(50005, 1, 7200, "node /opt/unrelated/main.mjs mcp"),
-        // Verified stale Antigravity scout-events sidecar owning 71002.sock
-        proc(71002, 1, 7200, "node /opt/plugins/scout/sidecars/scout-events/main.mjs"),
-      ],
+      processes: baseProcesses,
       isPidAlive: (pid) => pid === 71002,
+      probeUnixSocket: (sockPath) => (sockPath.endsWith("71002.sock") ? "open" : "dead"),
       signalProcess: (pid, signal) => {
         signaled.push({ pid, signal });
       },
@@ -139,12 +152,52 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     expect(existsSync(join(home, ".local", "bin", "scout"))).toBe(true);
     expect(existsSync(join(home, ".bun", "bin", "scout"))).toBe(false);
     expect(existsSync(join(home, ".local", "lib", "node_modules", ".bin", "scout"))).toBe(false);
-    // Dead socket pruned
+    // Dead socket pruned; live open socket 71002.sock NEVER deleted!
     expect(existsSync(join(sockDir, "71001.sock"))).toBe(false);
-    // Exact stale processes signaled; ancestor 9998 & fresh 50002 untouched
-    expect(signaled.map((s) => s.pid).sort((a, b) => a - b)).toEqual([50001, 50003, 71002]);
+    expect(existsSync(join(sockDir, "71002.sock"))).toBe(true);
+    // Only stale Antigravity sidecar 71002 recycled on non-forced sweep; live stdio MCP 50001 protected & studio MCP 50003 untouched
+    expect(signaled.map((s) => s.pid)).toEqual([71002]);
+    expect(result.items.find((item) => item.target === "mcp-stdio:50001")?.status).toBe("protected");
+    expect(result.items.some((item) => item.pid === 50003)).toBe(false);
     // Only idle cardless tmux session reaped
     expect(killedTmux).toEqual(["session-my63rhn0-php38x"]);
+
+    // Second run with identical plugin tree returns status "current" (idempotent) and does not re-recycle refreshed sidecar;
+    // passing `force: true` recycles superseded stdio MCP 50001 and treats ESRCH as applied (ok: true).
+    const freshTime = new Date(Date.now() + 5_000);
+    utimesSync(join(sockDir, "71002.sock"), freshTime, freshTime);
+    signaled.length = 0;
+
+    const secondRun = await runHostSweep({
+      home,
+      env: { HOME: home, PATH: `${join(home, ".local", "bin")}:${join(home, ".bun", "bin")}` },
+      selfPid: 9999,
+      now: () => nowMs,
+      force: true,
+      cliVersion: "0.12.2",
+      cliSource: "checkout",
+      activeCliPath: join(home, ".local", "bin", "scout"),
+      pluginsRoot,
+      cliDistMtimeMs: nowMs - 60_000,
+      processes: baseProcesses,
+      isPidAlive: (pid) => pid === 71002,
+      probeUnixSocket: (sockPath) => (sockPath.endsWith("71002.sock") ? "open" : "dead"),
+      signalProcess: (pid, signal) => {
+        signaled.push({ pid, signal });
+        if (pid === 50001) {
+          const err = new Error("No such process") as NodeJS.ErrnoException;
+          err.code = "ESRCH";
+          throw err;
+        }
+      },
+      skipTmux: true,
+    });
+
+    expect(secondRun.ok).toBe(true);
+    expect(secondRun.items.find((item) => item.target === "antigravity:scout")?.status).toBe("current");
+    expect(existsSync(join(sockDir, "71002.sock"))).toBe(true);
+    expect(signaled.map((s) => s.pid)).toEqual([50001]);
+    expect(secondRun.items.find((item) => item.target === "mcp-stdio:50001")?.status).toBe("applied");
   });
 
   test("preserves canonical checkout launcher symlink even when --force runs from a linked worktree", async () => {
@@ -216,6 +269,7 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
         proc(71003, 1, 500, "/Applications/Safari.app/Contents/MacOS/Safari"),
       ],
       isPidAlive: (pid) => pid === 71003,
+      probeUnixSocket: () => "dead",
       signalProcess: (pid) => {
         signaled.push(pid);
       },
@@ -247,6 +301,56 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
       "session-my63rhn0-php38x",
       "session-my63idle-detach",
     ]);
+  });
+
+  test("never deletes an open socket even when PID ownership does not match, and fails closed on unrecognized /v1/flights payloads", async () => {
+    const root = makeTempDir("scout-sweep-open-sock-");
+    const home = join(root, "home");
+    const sockDir = join(home, ".openscout", "run", "agy-app");
+    mkdirSync(sockDir, { recursive: true });
+    const liveUnknownOwnerSock = join(sockDir, "81001.sock");
+    writeFileSync(liveUnknownOwnerSock, "", "utf8");
+
+    expect(parseActiveFlightIdentifiers({})).toBeNull();
+    expect(parseActiveFlightIdentifiers({ unexpected: [] })).toBeNull();
+    expect(parseActiveFlightIdentifiers("not-json-array")).toBeNull();
+    expect(
+      [...(parseActiveFlightIdentifiers({ flights: [{ state: "running", sessionId: "session-abc123-def4" }] }) ?? [])],
+    ).toEqual(["session-abc123-def4"]);
+
+    expect(
+      isAntigravitySidecarProcess(
+        proc(
+          96497,
+          1,
+          100,
+          "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper --import=/Applications/Antigravity.app/Contents/Resources/app/out/sidecar_sdk/register_loader.js main",
+        ),
+      ),
+    ).toBe(true);
+    expect(isAntigravitySidecarProcess(proc(96498, 1, 100, "/Applications/Safari.app/Contents/MacOS/Safari"))).toBe(false);
+
+    const killedTmux: string[] = [];
+    const result = await runHostSweep({
+      home,
+      env: { HOME: home, PATH: "" },
+      skipPlugins: true,
+      skipBinaries: true,
+      processes: () => [proc(81001, 1, 100, "/usr/local/bin/custom-daemon")],
+      isPidAlive: (pid) => pid === 81001,
+      probeUnixSocket: () => "open",
+      listTmuxSessions: () => ["session-my63rhn0-php38x"],
+      listActiveFlightIdentifiers: async () => parseActiveFlightIdentifiers({ unexpected: true }),
+      killTmuxSession: (name) => {
+        killedTmux.push(name);
+        return true;
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(existsSync(liveUnknownOwnerSock)).toBe(true);
+    expect(killedTmux).toEqual([]);
+    expect(result.items.find((item) => item.category === "tmux")?.status).toBe("skipped");
   });
 
   test("isStdioMcpProcessArgs requires positive Scout ownership for main.mjs/main.ts and parseDeliverArgs accepts --skip-tmux", () => {

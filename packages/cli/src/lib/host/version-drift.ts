@@ -252,7 +252,7 @@ export function findMcpStdioClients(
     }
     const elapsedSeconds = Number.isFinite(record.elapsedSeconds) ? record.elapsedSeconds : null;
     const startedMs = elapsedSeconds !== null ? nowMs - elapsedSeconds * 1_000 : null;
-    const effectiveDistMtimeMs = cliDistMtimeMs ?? resolveDistMtimeForLaunchArgs(record.args);
+    const effectiveDistMtimeMs = resolveDistMtimeForLaunchArgs(record.args) ?? cliDistMtimeMs;
     const superseded = Boolean(
       effectiveDistMtimeMs !== null
       && startedMs !== null

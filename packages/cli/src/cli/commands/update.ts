@@ -99,6 +99,7 @@ type ScoutUpdateOptions = {
   cliOnly: boolean;
   check: boolean;
   force: boolean;
+  sweep: boolean;
   version: string | null;
   help: boolean;
 };
@@ -192,6 +193,8 @@ export function renderUpdateCommandHelp(): string {
     "  --check, --dry-run  Show what would change; install nothing.",
     "  --force             Reinstall when current, and move parts that run from a",
     "                      checkout onto the npm package.",
+    "  --sweep             Also sync IDE plugins/skills, clean shadow binaries, and",
+    "                      reap idle cardless tmux sessions after updating.",
     "  --version <ver>     Install this published version instead of the latest",
     "                      (0.7.1 or v0.7.1).",
     "  --json              Print the result as JSON.",
@@ -222,6 +225,7 @@ export function parseUpdateArgs(args: string[]): ScoutUpdateOptions {
     cliOnly: false,
     check: false,
     force: false,
+    sweep: false,
     version: null,
     help: false,
   };
@@ -237,6 +241,8 @@ export function parseUpdateArgs(args: string[]): ScoutUpdateOptions {
       options.check = true;
     } else if (arg === "--force" || arg === "-f") {
       options.force = true;
+    } else if (arg === "--sweep") {
+      options.sweep = true;
     } else if (arg === "--json") {
       // The global argv parser owns output mode; accept it here too.
     } else if (arg === "--version" || arg === "--tag") {
@@ -489,7 +495,8 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
   const extensionFailed = extensions.some((entry) => entry.status === "error");
   let sweep: HostSweepResult | null = null;
   if (
-    cliPart?.status !== "failed"
+    (options.sweep || Boolean(deps.sweepHost))
+    && cliPart?.status !== "failed"
     && (!linux || (cliPart?.status !== "held" && runtimePart?.status !== "failed"))
     && (deps.sweepHost || !deps.inspect)
   ) {

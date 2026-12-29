@@ -12,11 +12,15 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
+  readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,6 +82,8 @@ export type HostSweepResult = {
 export type HostSweepOptions = {
   dryRun?: boolean;
   force?: boolean;
+  /** Recycle superseded unbridged stdio `scout mcp` processes (enabled by `force`). */
+  recycleMcpStdio?: boolean;
   /** True when the caller already stopped the broker (e.g. `suite:up` stop window). */
   brokerStopped?: boolean;
   skipPlugins?: boolean;
@@ -95,6 +101,9 @@ export type HostSweepOptions = {
   cliDistMtimeMs?: number | null;
   processes?: () => ProcessRecord[] | null;
   isPidAlive?: (pid: number) => boolean;
+  probeUnixSocket?: (
+    sockPath: string,
+  ) => ("open" | "dead" | "unknown") | Promise<"open" | "dead" | "unknown">;
   signalProcess?: (pid: number, signal: NodeJS.Signals) => void;
   listTmuxSessions?: () => (string[] | null) | Promise<string[] | null>;
   killTmuxSession?: (sessionName: string) => boolean | Promise<boolean>;
@@ -200,32 +209,49 @@ function isJsRuntimeExecutableToken(token: string): boolean {
   return base === "node" || base === "bun" || /^node(?:\d+(?:\.\d+)*)?$/.test(base);
 }
 
-function isStudioMcpScriptToken(token: string): boolean {
-  return token === "scout-studio.mjs" || token.endsWith("/scout-studio.mjs");
-}
-
-export function isRetiredStudioMcpProcess(proc: Pick<ProcessRecord, "args" | "executable">): boolean {
-  const tokens = splitCommandTokens(proc.args);
-  if (tokens.length < 2) return false;
-  if (isStudioMcpScriptToken(tokens[0]!)) {
-    return tokens.slice(1).includes("mcp");
-  }
-  if (!isJsRuntimeExecutableToken(tokens[0]!)) {
-    return false;
-  }
-  const scriptIdx = tokens.findIndex((token, idx) => idx > 0 && isStudioMcpScriptToken(token));
-  return scriptIdx > 0 && tokens.slice(scriptIdx + 1).includes("mcp");
-}
-
 export function isAntigravitySidecarProcess(proc: Pick<ProcessRecord, "args" | "executable"> | undefined): boolean {
   if (!proc) return false;
+  const normalizedArgs = proc.args.replace(/\\/g, "/");
   const tokens = splitCommandTokens(proc.args);
   if (tokens.length === 0) return false;
   const isSidecarScript = (token: string) =>
     token.includes("/sidecars/scout-events/") && token.endsWith(".mjs");
   if (isSidecarScript(tokens[0]!)) return true;
-  if (!isJsRuntimeExecutableToken(tokens[0]!)) return false;
-  return tokens.slice(1).some(isSidecarScript);
+  if (isJsRuntimeExecutableToken(tokens[0]!) && tokens.slice(1).some(isSidecarScript)) {
+    return true;
+  }
+  const lowerArgs = normalizedArgs.toLowerCase();
+  const lowerExe = (proc.executable || "").replace(/\\/g, "/").toLowerCase();
+  if (
+    normalizedArgs.includes("sidecar_sdk/register_loader")
+    && (lowerArgs.includes("antigravity") || lowerExe.includes("antigravity"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function defaultProbeUnixSocket(sockPath: string, timeoutMs = 400): Promise<"open" | "dead" | "unknown"> {
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    const socket = createConnection({ path: sockPath });
+    const finish = (state: "open" | "dead" | "unknown") => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolveProbe(state);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish("open"));
+    socket.once("timeout", () => finish("unknown"));
+    socket.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ECONNREFUSED" || err.code === "ENOENT" || err.code === "ENOTSOCK") {
+        finish("dead");
+      } else {
+        finish("unknown");
+      }
+    });
+  });
 }
 
 function findNearestPackageRoot(targetPath: string): string | null {
@@ -239,6 +265,52 @@ function findNearestPackageRoot(targetPath: string): string | null {
     cursor = parent;
   }
   return null;
+}
+
+function directoriesEqual(srcPath: string, destPath: string): boolean {
+  let srcStat;
+  let destStat;
+  try {
+    srcStat = lstatSync(srcPath);
+    destStat = lstatSync(destPath);
+  } catch {
+    return false;
+  }
+  if (srcStat.isSymbolicLink() || destStat.isSymbolicLink()) {
+    if (!srcStat.isSymbolicLink() || !destStat.isSymbolicLink()) return false;
+    try {
+      return readlinkSync(srcPath) === readlinkSync(destPath);
+    } catch {
+      return false;
+    }
+  }
+  if (srcStat.isDirectory() !== destStat.isDirectory()) return false;
+  if (srcStat.isFile() !== destStat.isFile()) return false;
+  if (srcStat.isFile()) {
+    if (srcStat.size !== destStat.size) return false;
+    try {
+      return readFileSync(srcPath).equals(readFileSync(destPath));
+    } catch {
+      return false;
+    }
+  }
+  if (!srcStat.isDirectory()) return false;
+  let srcEntries: string[];
+  let destEntries: string[];
+  try {
+    srcEntries = readdirSync(srcPath).sort();
+    destEntries = readdirSync(destPath).sort();
+  } catch {
+    return false;
+  }
+  if (srcEntries.length !== destEntries.length) return false;
+  for (let i = 0; i < srcEntries.length; i += 1) {
+    if (srcEntries[i] !== destEntries[i]) return false;
+    if (!directoriesEqual(join(srcPath, srcEntries[i]!), join(destPath, destEntries[i]!))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function syncDirectoryTree(input: {
@@ -276,6 +348,15 @@ function syncDirectoryTree(input: {
       detail: `Preserved live symlink ${input.dest}.`,
     };
   }
+  if (!isSymlink && existsSync(input.dest) && directoriesEqual(input.src, input.dest)) {
+    return {
+      category: input.category,
+      target: input.target,
+      action: "sync-plugin",
+      status: "current",
+      detail: `Already current at ${input.dest}.`,
+    };
+  }
   if (input.dryRun) {
     return {
       category: input.category,
@@ -287,14 +368,34 @@ function syncDirectoryTree(input: {
         : `Would sync ${input.dest} from ${input.src}.`,
     };
   }
+  const stagingDir = `${input.dest}.staging-${process.pid}-${Date.now()}`;
+  const backupDir = `${input.dest}.backup-${process.pid}-${Date.now()}`;
   try {
     mkdirSync(dirname(input.dest), { recursive: true });
+    rmSync(stagingDir, { recursive: true, force: true });
+    cpSync(input.src, stagingDir, { recursive: true, force: true });
     if (isSymlink) {
       unlinkSync(input.dest);
+      renameSync(stagingDir, input.dest);
     } else if (input.replaceDirectory && existsSync(input.dest)) {
-      rmSync(input.dest, { recursive: true, force: true });
+      renameSync(input.dest, backupDir);
+      try {
+        renameSync(stagingDir, input.dest);
+      } catch (swapError) {
+        try {
+          renameSync(backupDir, input.dest);
+        } catch {
+          // Best-effort rollback.
+        }
+        throw swapError;
+      }
+      rmSync(backupDir, { recursive: true, force: true });
+    } else if (existsSync(input.dest)) {
+      cpSync(stagingDir, input.dest, { recursive: true, force: true });
+      rmSync(stagingDir, { recursive: true, force: true });
+    } else {
+      renameSync(stagingDir, input.dest);
     }
-    cpSync(input.src, input.dest, { recursive: true, force: true });
     return {
       category: input.category,
       target: input.target,
@@ -310,6 +411,8 @@ function syncDirectoryTree(input: {
       status: "failed",
       detail: `Failed syncing ${input.dest}: ${error instanceof Error ? error.message : String(error)}`,
     };
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
   }
 }
 
@@ -604,7 +707,7 @@ async function defaultListTmuxSessions(): Promise<string[] | null> {
 
 async function defaultKillTmuxSession(sessionName: string): Promise<boolean> {
   try {
-    await execFileAsync("tmux", ["kill-session", "-t", sessionName], {
+    await execFileAsync("tmux", ["kill-session", "-t", `=${sessionName}`], {
       encoding: "utf8",
       timeout: 5_000,
     });
@@ -612,6 +715,40 @@ async function defaultKillTmuxSession(sessionName: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export function parseActiveFlightIdentifiers(payload: unknown): Set<string> | null {
+  let flights: unknown[] | null = null;
+  if (Array.isArray(payload)) {
+    flights = payload;
+  } else if (payload && typeof payload === "object") {
+    const record = payload as { flights?: unknown; items?: unknown };
+    if (Array.isArray(record.flights)) {
+      flights = record.flights;
+    } else if (Array.isArray(record.items)) {
+      flights = record.items;
+    }
+  }
+  if (flights === null) {
+    return null;
+  }
+  const activeIds = new Set<string>();
+  for (const raw of flights) {
+    if (!raw || typeof raw !== "object") continue;
+    const flight = raw as Record<string, unknown>;
+    const state = typeof flight.state === "string" ? flight.state : "";
+    if (!ACTIVE_FLIGHT_STATES.has(state)) continue;
+    for (const field of [
+      flight.targetAgentId,
+      flight.sessionId,
+      (flight.metadata as Record<string, unknown> | undefined)?.targetSessionId,
+    ]) {
+      if (typeof field === "string" && field.trim()) {
+        activeIds.add(field.trim());
+      }
+    }
+  }
+  return activeIds;
 }
 
 async function defaultListActiveFlightIdentifiers(env: NodeJS.ProcessEnv): Promise<Set<string> | null> {
@@ -622,26 +759,7 @@ async function defaultListActiveFlightIdentifiers(env: NodeJS.ProcessEnv): Promi
     });
     if (!response.ok) return null;
     const payload = (await response.json()) as unknown;
-    const flights = Array.isArray(payload)
-      ? payload
-      : Array.isArray((payload as { flights?: unknown })?.flights)
-        ? ((payload as { flights: unknown[] }).flights)
-        : Array.isArray((payload as { items?: unknown })?.items)
-          ? ((payload as { items: unknown[] }).items)
-          : [];
-    const activeIds = new Set<string>();
-    for (const raw of flights) {
-      if (!raw || typeof raw !== "object") continue;
-      const flight = raw as Record<string, unknown>;
-      const state = typeof flight.state === "string" ? flight.state : "";
-      if (!ACTIVE_FLIGHT_STATES.has(state)) continue;
-      for (const field of [flight.targetAgentId, flight.sessionId, (flight.metadata as Record<string, unknown> | undefined)?.targetSessionId]) {
-        if (typeof field === "string" && field.trim()) {
-          activeIds.add(field.trim());
-        }
-      }
-    }
-    return activeIds;
+    return parseActiveFlightIdentifiers(payload);
   } catch {
     return null;
   }
@@ -661,6 +779,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
   const pluginsRoot = options.pluginsRoot !== undefined ? options.pluginsRoot : resolveBundledPluginsRoot();
   const cliDistMtimeMs = options.cliDistMtimeMs !== undefined ? options.cliDistMtimeMs : resolveCliDistMtimeMs();
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const probeUnixSocket = options.probeUnixSocket ?? ((sockPath: string) => defaultProbeUnixSocket(sockPath));
   const signalProcess = options.signalProcess ?? ((pid: number, sig: NodeJS.Signals) => {
     process.kill(pid, sig);
   });
@@ -745,6 +864,17 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
           detail: `Recycled ${label} (pid ${pid}).`,
         });
       } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ESRCH") {
+          items.push({
+            category: "process",
+            target,
+            action,
+            status: "applied",
+            pid,
+            detail: `Process ${label} (pid ${pid}) already exited.`,
+          });
+          return;
+        }
         items.push({
           category: "process",
           target,
@@ -757,22 +887,22 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
     };
 
     if (processes) {
-      // 3a. Retired standalone Studio MCP servers
-      for (const proc of processes) {
-        if (isRetiredStudioMcpProcess(proc)) {
-          terminatePid(
-            proc.pid,
-            `studio-mcp:${proc.pid}`,
-            "retire-studio-mcp",
-            "retired scout-studio.mjs MCP server",
-          );
-        }
-      }
-
-      // 3b. Superseded unbridged `scout mcp` stdio servers
+      // 3a. Superseded unbridged `scout mcp` stdio servers (opt-in via `force` or `recycleMcpStdio` so active sessions aren't severed mid-turn)
+      const shouldRecycleMcpStdio = Boolean(options.recycleMcpStdio || force);
       const stdioClients = findMcpStdioClients(processes, nowMs, cliDistMtimeMs);
       for (const client of stdioClients) {
         if (!client.superseded || client.bridged) continue;
+        if (!shouldRecycleMcpStdio) {
+          items.push({
+            category: "process",
+            target: `mcp-stdio:${client.pid}`,
+            action: "flag-mcp-stdio",
+            status: "protected",
+            pid: client.pid,
+            detail: `Protected live ${client.parentHarness} scout mcp server (pid ${client.pid}); pass --force to recycle active session pipes.`,
+          });
+          continue;
+        }
         terminatePid(
           client.pid,
           `mcp-stdio:${client.pid}`,
@@ -782,7 +912,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
       }
     }
 
-    // 3c. Antigravity App sidecar sockets (`~/.openscout/run/agy-app/<pid>.sock`)
+    // 3b. Antigravity App sidecar sockets (`~/.openscout/run/agy-app/<pid>.sock`)
     const openscoutHome = env.OPENSCOUT_HOME?.trim() || join(home, ".openscout");
     const agySockDir = env.OPENSCOUT_ANTIGRAVITY_APP_SOCKET_DIR?.trim() || join(openscoutHome, "run", "agy-app");
     const sidecarBridgePath = join(home, ".gemini", "config", "plugins", "scout", "sidecars", "scout-events", "bridge.mjs");
@@ -806,11 +936,9 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
         const sockPid = Number.parseInt(match[1]!, 10);
         const sockPath = join(agySockDir, name);
         const pidAlive = isPidAlive(sockPid);
-        const verifiedSidecarOwner = pidAlive
-          && processByPid !== null
-          && isAntigravitySidecarProcess(processByPid.get(sockPid));
-        if (!pidAlive || (processByPid !== null && !verifiedSidecarOwner)) {
-          const reasonLabel = pidAlive ? "orphaned (PID reused)" : "dead";
+        const sockState = pidAlive ? await probeUnixSocket(sockPath) : "dead";
+        if (!pidAlive || sockState === "dead") {
+          const reasonLabel = pidAlive ? "orphaned (socket dead / PID reused)" : "dead";
           if (dryRun) {
             items.push({
               category: "socket",
@@ -844,6 +972,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
           }
           continue;
         }
+        // Socket is actively open (or unknown while PID is alive): never unlink it!
         let sockMtimeMs: number | null = null;
         try {
           sockMtimeMs = statSync(sockPath).mtimeMs;
@@ -852,7 +981,9 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
         }
         const sidecarStale = antigravityUpdated
           || Boolean(sidecarMtimeMs !== null && sockMtimeMs !== null && sidecarMtimeMs > sockMtimeMs + 1_000);
-        if (sidecarStale) {
+        if (sidecarStale && sockState === "open") {
+          const verifiedSidecarOwner =
+            processByPid !== null && isAntigravitySidecarProcess(processByPid.get(sockPid));
           if (!verifiedSidecarOwner) {
             items.push({
               category: "process",
@@ -860,7 +991,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
               action: "recycle-sidecar",
               status: "skipped",
               pid: sockPid,
-              detail: `Skipped signaling pid ${sockPid} for ${sockPath}: process table unavailable to verify sidecar ownership.`,
+              detail: `Skipped signaling pid ${sockPid} for live socket ${sockPath}: could not verify Antigravity sidecar ownership.`,
             });
             continue;
           }
