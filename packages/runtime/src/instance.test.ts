@@ -19,6 +19,7 @@ import {
   findOpenScoutInstanceIsolationViolations,
   normalizeOpenScoutInstanceName,
   OPENSCOUT_PROD_PORTS,
+  openScoutInstanceLiveness,
   openScoutInstanceMeshRefusal,
   openScoutInstancePortBase,
   selectStatuslineOpenScoutInstance,
@@ -973,20 +974,34 @@ console.log(JSON.stringify(entry));
 
   test("a checkout gone while its instance still runs is not pruned; once nothing runs it is", async () => {
     const { env, home } = registry();
-    const listener = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("x") });
+    const listen = () => Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("x") });
+    let listener = listen();
     try {
+      // Port 0 reserves only the base. A neighbour answering on any other
+      // instance port would legitimately prevent pruning after we stop.
+      const lastOffset = Math.max(...Object.values(OPENSCOUT_PROD_PORTS)) - OPENSCOUT_PROD_PORTS.broker;
+      for (let attempt = 0; ; attempt++) {
+        const portBase = listener.port!;
+        if (portBase + lastOffset <= 65535) {
+          const live = await openScoutInstanceLiveness("dev-moved", { portBase, claimedAt: Date.now() }, home);
+          if (live.every((probe) => probe === `port ${portBase}`)) break;
+        }
+        if (attempt >= 9) throw new Error("Could not isolate a loopback instance block");
+        await listener.stop(true);
+        listener = listen();
+      }
       const checkout = join(home, "moved-checkout");
       mkdirSync(checkout);
       // Pin the block on the live listener so a "running" port is in it.
       claimOpenScoutInstance("dev-moved", { ...env, OPENSCOUT_INSTANCE_PORT_BASE: String(listener.port) }, home, checkout);
       rmSync(checkout, { recursive: true, force: true });
       expect((await listOpenScoutInstances(env, home)).instances["dev-moved"]).toBeDefined();
-      listener.stop(true);
+      await listener.stop(true);
       const after = await listOpenScoutInstances(env, home);
       expect(after.instances["dev-moved"]).toBeUndefined();
       expect(after.pruned).toEqual(["dev-moved"]);
     } finally {
-      listener.stop(true);
+      await listener.stop(true);
       rmSync(home, { recursive: true, force: true });
     }
   });
