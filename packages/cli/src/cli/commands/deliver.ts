@@ -515,12 +515,20 @@ export async function runDeliverCommand(
         .filter((item) => item.action === "recycle-mcp-stdio" && item.status === "applied" && typeof item.pid === "number")
         .map((item) => item.pid!),
     );
+    const failedMcpPids = new Set(
+      sweepResult.items
+        .filter((item) => item.action === "recycle-mcp-stdio" && item.status === "failed" && typeof item.pid === "number")
+        .map((item) => item.pid!),
+    );
     for (const step of steps) {
       if (step.surface === "mcp-stdio" && step.status === "requires-operator") {
         const pidMatch = /^mcp-stdio-(\d+)$/.exec(step.id);
         const stepPid = pidMatch ? Number.parseInt(pidMatch[1]!, 10) : null;
-        if (options.force || (stepPid !== null && recycledMcpPids.has(stepPid))) {
-          step.status = sweepResult.ok ? "applied" : "failed";
+        if (stepPid !== null && recycledMcpPids.has(stepPid)) {
+          step.status = "applied";
+          step.requiresOperator = false;
+        } else if (stepPid !== null && failedMcpPids.has(stepPid)) {
+          step.status = "failed";
           step.requiresOperator = false;
         }
       }

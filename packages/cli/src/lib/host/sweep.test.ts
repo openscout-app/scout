@@ -148,9 +148,10 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     expect(readFileSync(join(home, ".gemini", "config", "plugins", "scout", "sidecars", "scout-events", "bridge.mjs"), "utf8"))
       .toContain("updated bridge");
     expect(existsSync(join(home, ".gemini", "config", "plugins", "scout-antigravity"))).toBe(false);
-    // Shadow bun binary + broken symlink removed, active checkout symlink preserved
+    // Broken symlink removed; active checkout symlink and non-forced shadow bun binary preserved until --force
     expect(existsSync(join(home, ".local", "bin", "scout"))).toBe(true);
-    expect(existsSync(join(home, ".bun", "bin", "scout"))).toBe(false);
+    expect(existsSync(join(home, ".bun", "bin", "scout"))).toBe(true);
+    expect(result.items.find((item) => item.target === join(home, ".bun", "bin", "scout"))?.status).toBe("protected");
     expect(existsSync(join(home, ".local", "lib", "node_modules", ".bin", "scout"))).toBe(false);
     // Dead socket pruned; live open socket 71002.sock NEVER deleted!
     expect(existsSync(join(sockDir, "71001.sock"))).toBe(false);
@@ -163,7 +164,7 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     expect(killedTmux).toEqual(["session-my63rhn0-php38x"]);
 
     // Second run with identical plugin tree returns status "current" (idempotent) and does not re-recycle refreshed sidecar;
-    // passing `force: true` recycles superseded stdio MCP 50001 and treats ESRCH as applied (ok: true).
+    // passing `force: true` removes unreferenced shadow binary, recycles superseded stdio MCP 50001, and treats ESRCH as applied.
     const freshTime = new Date(Date.now() + 5_000);
     utimesSync(join(sockDir, "71002.sock"), freshTime, freshTime);
     signaled.length = 0;
@@ -195,6 +196,7 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
 
     expect(secondRun.ok).toBe(true);
     expect(secondRun.items.find((item) => item.target === "antigravity:scout")?.status).toBe("current");
+    expect(existsSync(join(home, ".bun", "bin", "scout"))).toBe(false);
     expect(existsSync(join(sockDir, "71002.sock"))).toBe(true);
     expect(signaled.map((s) => s.pid)).toEqual([50001]);
     expect(secondRun.items.find((item) => item.target === "mcp-stdio:50001")?.status).toBe("applied");
@@ -216,7 +218,32 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     mkdirSync(join(home, ".local", "bin"), { recursive: true });
     mkdirSync(join(home, ".bun", "bin"), { recursive: true });
     symlinkSync(join(primaryRepo, "packages", "cli", "bin", "scout"), join(home, ".local", "bin", "scout"));
-    writeFileSync(join(home, ".bun", "bin", "scout"), "#!/usr/bin/env bun\n", "utf8");
+    const shadowBin = join(home, ".bun", "bin", "scout");
+    writeFileSync(shadowBin, "#!/usr/bin/env bun\n", "utf8");
+
+    // Protect shadow binary even under --force when referenced by Cursor MCP config
+    mkdirSync(join(home, ".cursor"), { recursive: true });
+    writeFileSync(
+      join(home, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { scout: { command: shadowBin, args: ["mcp"] } } }),
+      "utf8",
+    );
+
+    const protectedResult = await runHostSweep({
+      home,
+      env: { HOME: home, PATH: `${join(home, ".local", "bin")}:${join(home, ".bun", "bin")}` },
+      force: true,
+      cliSource: "checkout",
+      activeCliPath: join(worktreeRepo, "packages", "cli", "bin", "scout"),
+      skipPlugins: true,
+      skipProcesses: true,
+      skipTmux: true,
+    });
+    expect(protectedResult.ok).toBe(true);
+    expect(existsSync(shadowBin)).toBe(true);
+    expect(protectedResult.items.find((item) => item.target === shadowBin)?.action).toBe("keep-referenced-binary");
+
+    rmSync(join(home, ".cursor", "mcp.json"), { force: true });
 
     const result = await runHostSweep({
       home,
@@ -314,6 +341,9 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
     expect(parseActiveFlightIdentifiers({})).toBeNull();
     expect(parseActiveFlightIdentifiers({ unexpected: [] })).toBeNull();
     expect(parseActiveFlightIdentifiers("not-json-array")).toBeNull();
+    expect(parseActiveFlightIdentifiers([null])).toBeNull();
+    expect(parseActiveFlightIdentifiers([{ id: "flt-no-state" }])).toBeNull();
+    expect(parseActiveFlightIdentifiers([{ state: "running" }])).toBeNull();
     expect(
       [...(parseActiveFlightIdentifiers({ flights: [{ state: "running", sessionId: "session-abc123-def4" }] }) ?? [])],
     ).toEqual(["session-abc123-def4"]);

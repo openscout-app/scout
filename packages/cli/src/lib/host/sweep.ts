@@ -530,6 +530,39 @@ function syncInstalledHostPlugins(input: {
   return { items, antigravityUpdated };
 }
 
+function findReferencingMcpConfig(
+  home: string,
+  env: NodeJS.ProcessEnv,
+  binPath: string,
+  candidateReal: string,
+): string | null {
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
+  const configPaths = [
+    join(home, ".cursor", "mcp.json"),
+    join(home, ".claude.json"),
+    join(home, ".codex", "config.toml"),
+    join(home, ".gemini", "config", "mcp_config.json"),
+    join(home, ".gemini", "config", "plugins", "scout", "mcp_config.json"),
+    join(home, ".gemini", "antigravity", "mcp_config.json"),
+    join(home, ".gemini", "antigravity-cli", "mcp_config.json"),
+    join(xdgConfig, "opencode", "opencode.json"),
+    join(home, ".hermes", "config.yaml"),
+    join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
+  ];
+  for (const cfgPath of configPaths) {
+    if (!existsSync(cfgPath)) continue;
+    try {
+      const content = readFileSync(cfgPath, "utf8");
+      if (content.includes(binPath) || content.includes(candidateReal)) {
+        return cfgPath;
+      }
+    } catch {
+      // Ignore unreadable config file.
+    }
+  }
+  return null;
+}
+
 function reconcileShadowBinaries(input: {
   home: string;
   env: NodeJS.ProcessEnv;
@@ -615,15 +648,20 @@ function reconcileShadowBinaries(input: {
       continue;
     }
 
-    // Shadow binary pointing to a different installation than the active owner.
-    const isBunGlobalShadow = binPath === join(input.home, ".bun", "bin", "scout")
-      || candidateReal.includes("/.bun/install/global/");
-    const isNpmLocalShadow = binPath === join(input.home, ".local", "lib", "node_modules", ".bin", "scout");
-    const canRemoveShadow =
-      (input.cliSource === "checkout" && (isBunGlobalShadow || isNpmLocalShadow))
-      || input.force;
+    const referencingConfig = findReferencingMcpConfig(input.home, input.env, binPath, candidateReal);
+    if (referencingConfig) {
+      items.push({
+        category: "binary",
+        target: binPath,
+        action: "keep-referenced-binary",
+        status: "protected",
+        detail: `Protected ${binPath}: referenced by MCP config ${referencingConfig}; repoint that config before removing.`,
+      });
+      continue;
+    }
 
-    if (!canRemoveShadow) {
+    // Never remove a non-broken shadow binary unless `--force` is explicitly passed.
+    if (!input.force) {
       items.push({
         category: "binary",
         target: binPath,
@@ -734,10 +772,16 @@ export function parseActiveFlightIdentifiers(payload: unknown): Set<string> | nu
   }
   const activeIds = new Set<string>();
   for (const raw of flights) {
-    if (!raw || typeof raw !== "object") continue;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return null;
+    }
     const flight = raw as Record<string, unknown>;
-    const state = typeof flight.state === "string" ? flight.state : "";
+    if (typeof flight.state !== "string" || !flight.state.trim()) {
+      return null;
+    }
+    const state = flight.state.trim();
     if (!ACTIVE_FLIGHT_STATES.has(state)) continue;
+    let recordedForFlight = 0;
     for (const field of [
       flight.targetAgentId,
       flight.sessionId,
@@ -745,7 +789,11 @@ export function parseActiveFlightIdentifiers(payload: unknown): Set<string> | nu
     ]) {
       if (typeof field === "string" && field.trim()) {
         activeIds.add(field.trim());
+        recordedForFlight += 1;
       }
+    }
+    if (recordedForFlight === 0) {
+      return null;
     }
   }
   return activeIds;

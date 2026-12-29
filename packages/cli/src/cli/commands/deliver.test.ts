@@ -218,5 +218,26 @@ describe("scout deliver", () => {
       writeReceipt: () => null,
     });
     expect(forced.getValue().steps.find((s) => s.id === "mcp-stdio-36253")?.status).toBe("applied");
+
+    // Even with --force, protected ancestors or --skip-processes must remain requires-operator rather than claiming applied.
+    const protectedUnderForce = makeContext("json");
+    await runDeliverCommand(protectedUnderForce.context, ["--apply", "--sweep", "--force", "--skip-processes", "--skip-web"], {
+      collectDrift: async () => sampleDrift(),
+      readContinuity: async () => ({ nodeId: "node-1", keyId: "key-1", storePath: "/state", messageCount: 10 }),
+      restartRuntime: async () => ({ ok: true, detail: "restarted" }),
+      sweepHost: async () => ({
+        ok: true,
+        schema: "scout.host.sweep/v1",
+        dryRun: false,
+        observedAt: new Date(1_700_005_000_000).toISOString(),
+        cliVersion: "0.12.2",
+        cliSource: "checkout",
+        pluginsRoot: "/repo/plugins",
+        items: [],
+        counts: { pluginsSynced: 0, binariesCleaned: 0, processesRecycled: 0, socketsPruned: 0, tmuxReaped: 0, failed: 0 },
+      }),
+      writeReceipt: () => null,
+    });
+    expect(protectedUnderForce.getValue().steps.find((s) => s.id === "mcp-stdio-36253")?.status).toBe("requires-operator");
   });
 });
