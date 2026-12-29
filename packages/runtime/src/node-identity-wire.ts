@@ -310,13 +310,15 @@ export function nodeCardPostQuantumGap(card: Pick<SignedNodeCard, "pqSigning" | 
 export function nodeCardPostQuantumRefusal(
   card: Pick<SignedNodeCard, "pqSigning" | "pqSignature" | "version" | "label" | "nodeId" | "capabilities">,
 ): PeerNotPostQuantumError | null {
+  const declaresPqRequests = Boolean(card.capabilities?.includes(MESH_PQ_REQUESTS_CAPABILITY));
   const gap = nodeCardPostQuantumGap(card)
-    ?? (card.capabilities?.includes(MESH_PQ_REQUESTS_CAPABILITY) ? null : "it signs mesh requests with Ed25519 only");
+    ?? (declaresPqRequests ? null : "it signs mesh requests with Ed25519 only");
   if (!gap || allowClassical("node-card")) return null;
   return new PeerNotPostQuantumError({
     channel: "node-card",
     peer: card.label ? `${card.label} (${card.nodeId})` : card.nodeId,
     peerVersion: card.version,
+    ...(declaresPqRequests ? { postQuantumCapable: true } : {}),
     reason: gap,
   });
 }

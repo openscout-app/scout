@@ -51,6 +51,10 @@ describe("post-quantum policy", () => {
     expect(isPeerNotPostQuantum(new Error("timeout"))).toBe(false);
     expect(peerNotPostQuantumMessage({ channel: "pairing", peer: "phone", reason: "classical Noise", requirement: "a hybrid app", upgrade: "update the app" }))
       .toBe("peer_not_post_quantum: phone is not post-quantum (classical Noise); it must upgrade to a hybrid app: update the app.");
+    expect(peerNotPostQuantumMessage({ channel: "node-card", peer: "build-host", peerVersion: "0.12.2", reason: "its node card has no ML-DSA-65 key" }))
+      .toBe("peer_not_post_quantum: Scout 0.12.2 on build-host has not published a post-quantum key yet (its node card has no ML-DSA-65 key); run `scout restart` on that machine so its runtime attaches one, then retry.");
+    expect(peerNotPostQuantumMessage({ channel: "node-card", peer: "build-host", postQuantumCapable: true, reason: "its node card has no ML-DSA-65 key" }))
+      .toBe("peer_not_post_quantum: build-host has not published a post-quantum key yet (its node card has no ML-DSA-65 key); run `scout restart` on that machine so its runtime attaches one, then retry.");
   });
 
   test("refusals are kept per channel and peer, newest first, and counted", () => {

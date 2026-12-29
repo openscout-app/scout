@@ -104,6 +104,8 @@ export type PeerNotPostQuantumDetail = {
   peer: string;
   /** The peer's Scout (or app) version, when it said. */
   peerVersion?: string | null;
+  /** True when the peer already advertises post-quantum capability (e.g. mesh-pq-requests) and only lacks a published key. */
+  postQuantumCapable?: boolean;
   /** What exactly was missing, in a few words. */
   reason: string;
   /** The command that fixes it, and where it is run. */
@@ -112,9 +114,23 @@ export type PeerNotPostQuantumDetail = {
   requirement?: string;
 };
 
+function isPostQuantumScoutRelease(version: string): boolean {
+  const [major = 0, minor = 0, patch = 0] = version
+    .replace(/^v/, "")
+    .split(/[.-]/)
+    .slice(0, 3)
+    .map((part) => Number.parseInt(part, 10) || 0);
+  return major > 0 || minor > 7 || (minor === 7 && patch >= 2);
+}
+
 /** One sentence the operator can act on. Always starts with the code. */
 export function peerNotPostQuantumMessage(detail: PeerNotPostQuantumDetail): string {
   const who = detail.peerVersion ? `Scout ${detail.peerVersion} on ${detail.peer}` : detail.peer;
+  const pqCapable = detail.postQuantumCapable ?? (detail.peerVersion ? isPostQuantumScoutRelease(detail.peerVersion) : false);
+  if (!detail.upgrade && pqCapable) {
+    return `${PEER_NOT_POST_QUANTUM}: ${who} has not published a post-quantum key yet (${detail.reason}); `
+      + "run `scout restart` on that machine so its runtime attaches one, then retry.";
+  }
   const upgrade = detail.upgrade
     ?? `run \`${POST_QUANTUM_UPGRADE_COMMAND}\` on that machine`;
   const requirement = detail.requirement ?? "a post-quantum Scout release";
@@ -128,6 +144,7 @@ export class PeerNotPostQuantumError extends Error {
   readonly channel: PostQuantumChannel;
   readonly peer: string;
   readonly peerVersion: string | null;
+  readonly postQuantumCapable: boolean;
   readonly reason: string;
 
   constructor(detail: PeerNotPostQuantumDetail) {
@@ -135,6 +152,7 @@ export class PeerNotPostQuantumError extends Error {
     this.channel = detail.channel;
     this.peer = detail.peer;
     this.peerVersion = detail.peerVersion ?? null;
+    this.postQuantumCapable = detail.postQuantumCapable ?? (detail.peerVersion ? isPostQuantumScoutRelease(detail.peerVersion) : false);
     this.reason = detail.reason;
   }
 }
