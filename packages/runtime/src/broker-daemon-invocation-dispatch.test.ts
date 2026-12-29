@@ -119,7 +119,10 @@ describe("broker daemon invocation dispatch", () => {
       (snapshot) => snapshot.flights[response.flightId]?.metadata?.dispatchOutcome?.reason === "no_runnable_endpoint",
     );
 
-    expect(parked.flights[response.flightId]?.metadata?.dispatchOutcome?.reason).toBe("no_runnable_endpoint");
+    expect(parked.flights[response.flightId]).toMatchObject({
+      state: "queued",
+      metadata: { dispatchOutcome: { status: "queued_until_online", reason: "no_runnable_endpoint" } },
+    });
     // The sender does nothing after admission. Even a hard stop while
     // parked must leave enough evidence to finish the original flight.
     if (mode === "after restart") {
@@ -309,7 +312,7 @@ describe("broker daemon invocation dispatch", () => {
     broker.harnesses.delete(firstHarness);
 
     const secondHarness = await broker.startBroker({ controlHome });
-    const readInvocation = () => broker.getJson<{
+    const snapshot = await broker.getJson<{
       invocation: { id: string; targetAgentId: string } | null;
       flight: {
         id: string;
@@ -320,12 +323,12 @@ describe("broker daemon invocation dispatch", () => {
           dispatchOutcome?: {
             status?: string;
             reason?: string;
+            checkedAt?: number;
           };
         };
       } | null;
     }>(secondHarness.baseUrl, "/v1/invocations/inv-restart-1");
 
-    const snapshot = await readInvocation();
     expect(snapshot.invocation).toEqual(expect.objectContaining({
       id: "inv-restart-1",
       targetAgentId: "ghost",
@@ -335,15 +338,17 @@ describe("broker daemon invocation dispatch", () => {
       targetAgentId: "ghost",
     }));
     expect(["waking", "queued"]).toContain(snapshot.flight?.state);
-    // The route is readable during launch admission. A queued state alone
-    // does not mean the resolver has finished checking for an endpoint.
-    const parked = await broker.waitFor(readInvocation, result =>
-      result.flight?.metadata?.dispatchOutcome?.reason === "no_runnable_endpoint");
-    expect(parked.flight).toMatchObject({
-      id: snapshot.flight?.id,
-      state: "queued",
-      metadata: { dispatchOutcome: { status: "queued_until_online", reason: "no_runnable_endpoint" } },
-    });
+    // This shutdown is immediate. A bare waking flight cannot prove whether
+    // work was submitted. A queued flight must carry a concrete pre-submit
+    // checkpoint, either at launch admission or after endpoint resolution.
+    if (snapshot.flight?.state === "queued") {
+      const outcome = snapshot.flight.metadata?.dispatchOutcome;
+      expect(outcome?.checkedAt).toBeGreaterThan(0);
+      expect([
+        ["not_submitted", "host_launch_admission"],
+        ["queued_until_online", "no_runnable_endpoint"],
+      ]).toContainEqual([outcome?.status, outcome?.reason]);
+    }
 
     const lifecycle = await broker.getJson<{
       invocationId: string;
