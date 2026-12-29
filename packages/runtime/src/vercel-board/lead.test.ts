@@ -327,7 +327,11 @@ async function olderBuild(h: Awaited<ReturnType<typeof runtime>>, sent: (request
   Object.assign(h.hooks, { crash, crashed: crashed.open });
   await Promise.race([h.live.acceptance.accept(sent(h.requests[0]!)), crashed.opened]);
   h.resolved.splice(0);
-  await h.restart(db => db.exec("ALTER TABLE vercel_board_leads DROP COLUMN pending_json"));
+  await h.restart(db => db.exec(`
+    ALTER TABLE vercel_board_leads DROP COLUMN pending_json;
+    ALTER TABLE vercel_board_leads DROP COLUMN lead_revision;
+    ALTER TABLE vercel_board_leads DROP COLUMN lineage_revision;
+  `));
 }
 const withoutCount = (request: Request): Request => {
   const { vercelBoardEventCount: _, vercelBoardEvents: __, ...messageMetadata } = request.messageMetadata!;

@@ -593,13 +593,18 @@ export interface VercelBoardPlanRequest {
 
 export interface VercelBoardPlanResponse {
   connectionId: string;
+  /** The stored plan ID for lead changes. Older runtimes omit it. */
+  planId?: string;
   channel: string;
   /** The channel's Scout room. */
   conversationId: string;
+  /** Original task IDs and keys, with the latest state observed locally or the batch's initial state. */
   tasks: { taskId: string; key?: string; state: VercelBoardTaskState }[];
   /** Whether the swarm claims these tasks: on unless the operator turned it off, and the channel sets no policy of its own. */
   swarm: boolean;
+  /** The current lead, omitted when unassigned or cleared, even on replay. */
   lead?: string;
+  /** Current provenance including fields added during a handoff. */
   lineage?: VercelBoardPlanLineage;
   /** Set when the channel was not followed and posting the plan followed it. */
   followedChannel?: boolean;

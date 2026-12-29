@@ -365,7 +365,7 @@ for await (const line of rl) {
     await adapter.shutdown();
   });
 
-  test("stops a turn over the control protocol and keeps the session for the next prompt", async () => {
+  test.each(["pipe", "after send"])("stops a turn over the control protocol and keeps the session for the next prompt (duplicate %s)", async (duplicate) => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-interrupt-"));
     tempPaths.add(tempRoot);
 
@@ -388,8 +388,7 @@ for await (const line of rl) {
     interrupts += 1;
     out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
     out({ type: "result", subtype: "error_during_execution", is_error: true });
-    // Emit a stray duplicate result right after the stopped turn to verify it never poisons the next turn.
-    out({ type: "result", subtype: "error_during_execution", is_error: true });
+    if (${duplicate === "pipe"}) out({ type: "result", subtype: "error_during_execution", is_error: true });
     continue;
   }
   prompts += 1;
@@ -442,6 +441,12 @@ for await (const line of rl) {
 
     // Turn 2 completes cleanly and confirms only one control_request reached the child.
     adapter.send({ sessionId: adapter.session.id, text: "are you there" });
+    if (duplicate === "after send") {
+      // A turn:end waiter can resume between stdout chunks. Force that order
+      // without depending on how the OS splits the pipe.
+      const stream = adapter as unknown as { handleStdoutLine(line: string): void };
+      stream.handleStdoutLine(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true }));
+    }
     await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 2);
     const secondDelta = collector.events.find((event) => event.event === "block:delta" && event.text.includes("still here:"));
     expect(secondDelta).toEqual(expect.objectContaining({ text: "still here:1" }));

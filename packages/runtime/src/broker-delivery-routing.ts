@@ -579,7 +579,7 @@ export class BrokerDeliveryRouter {
           };
         }
         // Native session id scoped to a known remote peer (`<nodeId>/<harness>/<id>`
-        // or `session:<id>@<host>`): fall through to `wakeExactHarnessSession`
+        // or `session:<harness>:<id>@<host>`): fall through to `wakeExactHarnessSession`
         // with `host` set so only that peer's harness store is asked.
         if (!this.options.wakeExactHarnessSession) {
           return native;

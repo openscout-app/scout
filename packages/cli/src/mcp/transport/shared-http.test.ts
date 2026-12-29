@@ -416,6 +416,8 @@ describe.if(process.platform === "darwin")("shared server", () => {
       target: "bun", format: "esm", splitting: true, minify: true, external: ["varlock"],
     });
     expect(build.success).toBe(true);
+    // An update can replace the manifest before the running bundle loads its server code.
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "@openscout/scout", version: "0.0.0-replacement" }));
     const flight = { id: "flt-update", invocationId: "inv-update", requesterId: "test", state: "completed", output: "Still here", targetAgentId: "session-probe" };
     const receipts = new BrokerRequestReceipts(join(directory, "receipts"));
     let attempts = 0;
@@ -459,6 +461,9 @@ describe.if(process.platform === "darwin")("shared server", () => {
       handle = await shared.startSharedScoutMcpServer({ port: 0, env, resolveIdentity: stubIdentity({ env }), log: () => {} });
       const { client } = await connectClient(handle.url);
       try {
+        // The handshake must identify the loaded bundle, even beside a newer manifest.
+        const manifest = await Bun.file(join(import.meta.dir, "../../../package.json")).json();
+        expect(client.getServerVersion()?.version).toBe(manifest.version);
         await client.listTools();
         renameSync(dist, join(directory, "previous"));
         writeFileSync(join(directory, "context.txt"), "Include the last edit.");

@@ -588,7 +588,7 @@ describe("onboarding harness choices", () => {
   // Settings writes take seconds on a cold disk; a timed-out write would leak into the next test.
   const SETTINGS_WRITE_TIMEOUT_MS = 30_000;
   const EXPECTED_TRANSPORTS = {
-    claude: "tmux",
+    claude: "claude_stream_json",
     codex: "codex_app_server",
     "grok-acp": "grok_acp",
     kimi: "kimi_acp",
@@ -653,19 +653,19 @@ describe("onboarding harness choices", () => {
     expect(settings.onboarding.harnessChosenAt).toBe(41);
   }, SETTINGS_WRITE_TIMEOUT_MS);
 
-  test("existing configurations keep their harness and stored transport", async () => {
+  test("onboarding preserves a saved Claude tmux choice when no new harness is selected", async () => {
     const home = prepareHome("legacy-transport");
     const repo = join(home, "dev", "alpha");
     mkdirSync(repo, { recursive: true });
     await writeOpenScoutSettings({
-      agents: { defaultHarness: "claude", defaultTransport: "claude_stream_json" },
+      agents: { defaultHarness: "claude", defaultTransport: "tmux" },
     }, { currentDirectory: repo });
 
     await saveOpenScoutOnboardingProject({ currentDirectory: repo, contextRoot: repo, sourceRoots: [repo], now: 51 });
 
     const settings = await readOpenScoutSettings({ currentDirectory: repo });
     expect(settings.agents.defaultHarness).toBe("claude");
-    expect(settings.agents.defaultTransport).toBe("claude_stream_json");
+    expect(settings.agents.defaultTransport).toBe("tmux");
   }, SETTINGS_WRITE_TIMEOUT_MS);
 
   test("a saved grok-acp or kimi default is no longer read back as Claude", async () => {

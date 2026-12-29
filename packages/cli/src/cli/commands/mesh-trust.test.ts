@@ -617,7 +617,7 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
     }) as MeshTrustFetch;
 
     expect(await resolveMeshEnrollPeerUrls("https://broker.test", "studio-box", nodesFetch, "self-node")).toEqual([
-      "https://studio-box.tail.ts.net.:43110",
+      "https://studio-box.tail.ts.net:43110",
       "https://192.168.1.50:43110",
     ]);
 
