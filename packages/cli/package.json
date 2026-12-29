@@ -67,6 +67,7 @@
   "files": [
     "bin",
     "!bin/scoutd",
+    "!bin/*.d.mts",
     "skills",
     "dist",
     "README.md",
