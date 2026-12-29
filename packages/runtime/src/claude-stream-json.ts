@@ -179,6 +179,16 @@ function isMissingClaudeConversationError(error: unknown): boolean {
   return errorMessage(error).toLowerCase().includes("no conversation found with session id");
 }
 
+function interruptedConversationError(agentName: string, nativeId: string | null): Error {
+  return new Error(
+    `Claude cannot go on with this session. Its last turn was stopped, and ${nativeId
+      ? `conversation ${nativeId} cannot be resumed`
+      : "Claude had not named the conversation yet, so it cannot be resumed"}. `
+    + "No new prompt ran, because it would have run without that context. Start a new session, or for an "
+    + `agent card run \`scout down ${agentName}\` and ask again, with the context the prompt needs.`,
+  );
+}
+
 function sessionKey(options: SessionRequestOptions): string {
   return `${options.agentName}:${options.sessionId}`;
 }
@@ -229,7 +239,25 @@ export type SessionCatalogEntry = {
 export type SessionCatalog = {
   activeSessionId: string | null;
   sessions: SessionCatalogEntry[];
+  /** By Scout session ID: sessions of one agent name share a catalog. */
+  interrupted?: Record<string, InterruptedConversation>;
 };
+
+/**
+ * A conversation cut off mid-turn. Its Scout session may only go on with that
+ * same conversation, so a new process resumes it or refuses the prompt. Kept on
+ * disk because the next prompt can come through a new session object, and a
+ * reset can come from another process. A reset or a completed resume clears it.
+ */
+type InterruptedConversation = {
+  /** Claude's ID for it, or null when Claude had not named it yet. */
+  nativeId: string | null;
+  /** False when it was never saved, or a resume found it gone. */
+  resumable: boolean;
+};
+
+/** Interruptions the catalog could not record, by session key. */
+const unrecordedInterruptions = new Map<string, InterruptedConversation>();
 
 const SESSION_CATALOG_FILENAME = "session-catalog.json";
 const SESSION_CATALOG_MAX_ENTRIES = 64;
@@ -256,6 +284,7 @@ export function readSessionCatalogSync(runtimeDirectory: string): SessionCatalog
     return {
       activeSessionId: parsed.activeSessionId ?? null,
       sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      ...(parsed.interrupted ? { interrupted: parsed.interrupted } : {}),
     };
   } catch {
     return { activeSessionId: null, sessions: [] };
@@ -316,8 +345,21 @@ function updateSessionCatalog(
   return operation;
 }
 
-function clearActiveSession(catalog: SessionCatalog): SessionCatalog {
-  return { ...catalog, activeSessionId: null };
+function withInterrupted(
+  { interrupted, ...catalog }: SessionCatalog,
+  scoutSessionId: string,
+  conversation: InterruptedConversation | null,
+): SessionCatalog {
+  const { [scoutSessionId]: _replaced, ...others } = interrupted ?? {};
+  const next = conversation ? { ...others, [scoutSessionId]: conversation } : others;
+  return Object.keys(next).length > 0 ? { ...catalog, interrupted: next } : catalog;
+}
+
+function resetCatalogSession(runtimeDirectory: string, options: SessionRequestOptions): Promise<void> {
+  return updateSessionCatalog(runtimeDirectory, (catalog) => {
+    unrecordedInterruptions.delete(sessionKey(options));
+    return { ...withInterrupted(catalog, options.sessionId, null), activeSessionId: null };
+  });
 }
 
 function catalogRecordSession(
@@ -341,7 +383,7 @@ function catalogRecordSession(
     sessions.shift();
   }
 
-  return { activeSessionId: sessionId, sessions };
+  return { ...catalog, activeSessionId: sessionId, sessions };
 }
 
 function appendActionOutput(blockState: BlockState | undefined, output: string): void {
@@ -892,7 +934,11 @@ class ClaudeStreamJsonSession {
   private apiKeySource?: string;
 
   private initialContext = "";
+  /** The ID a cold start resumed. A stale one is reset and the prompt retried once. */
   private resumedSessionId: string | null = null;
+  /** The interrupted conversation the current child must prove it resumed. */
+  private resumingInterrupted: string | null = null;
+  private savesConversation = true;
 
   private lastConfigSignature: string;
 
@@ -948,7 +994,6 @@ class ClaudeStreamJsonSession {
     if (!this.isAlive()) {
       const catalog = await readSessionCatalog(this.catalogDirectory);
       this.claudeSessionId = catalog.activeSessionId;
-      this.resumedSessionId = this.claudeSessionId;
     }
     return {
       sessionId: this.claudeSessionId,
@@ -1048,8 +1093,68 @@ class ClaudeStreamJsonSession {
 
   async interrupt(): Promise<void> {
     if (this.process && !this.process.killed) {
+      this.recordInterruption();
       this.process.kill("SIGINT");
     }
+  }
+
+  /** Bind this session to the conversation whose turn is being cut off. */
+  private recordInterruption(): void {
+    // A child already told to stop was recorded then.
+    if (!this.activeTurn || this.process?.killed) return;
+    // The stopped prompt must not run again in a fresh conversation either.
+    this.resumedSessionId = null;
+    this.resumingInterrupted = null;
+    const key = sessionKey(this.options);
+    const { sessionId } = this.options;
+    const interrupted: InterruptedConversation = {
+      nativeId: this.claudeSessionId ?? this.options.nativeSession?.id ?? null,
+      resumable: this.savesConversation,
+    };
+    this.updateCatalog("record the interrupted conversation", (catalog) => {
+      unrecordedInterruptions.delete(key);
+      return withInterrupted(catalog, sessionId, interrupted);
+    }, () => { unrecordedInterruptions.set(key, interrupted); });
+  }
+
+  /**
+   * The first result after an interruption shows whether Claude still had the
+   * conversation. If not, this child has no context and gets no more prompts.
+   */
+  private settleResume(nativeId: string, error: string | null): boolean {
+    const key = sessionKey(this.options);
+    const { cwd, sessionId } = this.options;
+    this.resumingInterrupted = null;
+    if (!isMissingClaudeConversationError(error)) {
+      const active = this.claudeSessionId ?? nativeId;
+      this.updateCatalog("clear the interrupted conversation", (catalog) => {
+        unrecordedInterruptions.delete(key);
+        const settled = withInterrupted(catalog, sessionId, null);
+        return settled.activeSessionId === active ? settled : catalogRecordSession(settled, active, cwd);
+      });
+      return true;
+    }
+    // Without a record there was a reset, which wins.
+    this.updateCatalog("record the lost conversation", (catalog) => catalog.interrupted?.[sessionId]
+      ? withInterrupted(catalog, sessionId, { nativeId, resumable: false })
+      : catalog);
+    const turn = this.activeTurn;
+    this.activeTurn = null;
+    this.process = null;
+    void this.stopProcess?.().catch(() => undefined);
+    this.stopProcess = undefined;
+    turn?.reject(interruptedConversationError(this.options.agentName, nativeId));
+    return false;
+  }
+
+  private updateCatalog(change: string, mutate: (catalog: SessionCatalog) => SessionCatalog, onFailure?: () => void): void {
+    const { agentName } = this.options;
+    void updateSessionCatalog(this.catalogDirectory, mutate, async (error) => {
+      onFailure?.();
+      const message = `[openscout] failed to ${change} in catalog for ${agentName}: ${errorMessage(error)}`;
+      console.error(`[openscout-runtime] ${message}`);
+      await appendBoundedLog(this.stderrLogPath, `${message}\n`).catch(() => undefined);
+    });
   }
 
   async answerQuestion(blockId: string, answer: string[]): Promise<void> {
@@ -1069,6 +1174,7 @@ class ClaudeStreamJsonSession {
   private stopProcess: (() => Promise<void>) | undefined;
 
   async shutdown(options: { resetSession?: boolean } = {}): Promise<void> {
+    if (!options.resetSession) this.recordInterruption();
     const turn = this.activeTurn;
     this.activeTurn = null;
     if (turn) {
@@ -1082,14 +1188,17 @@ class ClaudeStreamJsonSession {
     this.startGeneration += 1;
     this.resumedSessionId = null;
 
-    await stop?.();
-
-    if (options.resetSession) {
-      this.claudeSessionId = null;
-      await updateSessionCatalog(this.catalogDirectory, clearActiveSession);
-      return;
+    try {
+      await stop?.();
+    } finally {
+      // Stopping a child that just exited can fail. The reset still has to land.
+      if (options.resetSession) {
+        this.claudeSessionId = null;
+        await resetCatalogSession(this.catalogDirectory, this.options);
+      } else {
+        await drainSessionCatalogWrites(this.catalogDirectory);
+      }
     }
-    await drainSessionCatalogWrites(this.catalogDirectory);
   }
 
   private async ensureReadyForTurn(): Promise<void> {
@@ -1130,8 +1239,13 @@ class ClaudeStreamJsonSession {
     await mkdir(this.options.logsDirectory, { recursive: true });
     await writeFile(join(this.options.runtimeDirectory, "prompt.txt"), this.options.systemPrompt);
     const catalog = await readSessionCatalog(this.catalogDirectory);
-    this.claudeSessionId = catalog.activeSessionId;
-    this.resumedSessionId = this.claudeSessionId;
+    const interrupted = unrecordedInterruptions.get(sessionKey(this.options)) ?? catalog.interrupted?.[this.options.sessionId];
+    if (interrupted && !(interrupted.resumable && interrupted.nativeId)) {
+      throw interruptedConversationError(this.options.agentName, interrupted.nativeId);
+    }
+    this.claudeSessionId = interrupted ? interrupted.nativeId : catalog.activeSessionId;
+    this.resumedSessionId = interrupted ? null : this.claudeSessionId;
+    this.resumingInterrupted = interrupted?.nativeId ?? null;
 
     const args = [
       "--verbose",
@@ -1140,10 +1254,11 @@ class ClaudeStreamJsonSession {
       "--output-format", "stream-json",
       "--include-partial-messages",
       "--append-system-prompt", this.options.systemPrompt,
-      ...(this.options.nativeSession ? stripResumeArgs(this.options.launchArgs ?? []) : this.options.launchArgs ?? []),
+      ...(this.options.nativeSession || interrupted ? stripResumeArgs(this.options.launchArgs ?? []) : this.options.launchArgs ?? []),
       ...claudeStreamJsonResumeArgs(this.claudeSessionId, this.options.nativeSession, claudeNativeSessionExists),
     ];
 
+    this.savesConversation = !args.includes("--no-session-persistence");
     const resuming = args.some(arg => /^(--resume|--continue|-r|-c)(=|$)/.test(arg));
     this.initialContext = resuming ? "" : await this.options.captureInitialContext?.() ?? "";
 
@@ -1233,7 +1348,9 @@ class ClaudeStreamJsonSession {
             turn.reject(emptyClaudeOutputError());
           }
         } else {
-          turn.reject(new Error(`Claude exited with code ${code}`));
+          turn.reject(new Error(`Claude exited with code ${code}${this.resumingInterrupted
+            ? ` before it finished a turn in conversation ${this.resumingInterrupted}, which was stopped earlier. Ask again to retry, or start a new session.`
+            : ""}`));
         }
       }
     });
@@ -1249,21 +1366,24 @@ class ClaudeStreamJsonSession {
         }
         if (nextSessionId !== this.claudeSessionId) {
           this.claudeSessionId = nextSessionId;
-          const cwd = this.options.cwd;
-          const agentName = this.options.agentName;
-          const stderrLogPath = this.stderrLogPath;
-          void updateSessionCatalog(
-            this.catalogDirectory,
-            (catalog) => catalogRecordSession(catalog, nextSessionId, cwd),
-            async (error) => {
-              const message = `[openscout] failed to record Claude session ${nextSessionId} in catalog for ${agentName}: ${errorMessage(error)}`;
-              console.error(`[openscout-runtime] ${message}`);
-              await appendBoundedLog(stderrLogPath, `${message}\n`).catch(() => undefined);
-            },
-          );
+          const { cwd, sessionId } = this.options;
+          // A stopped child can still name its conversation before it exits.
+          const namesStopped = Boolean(this.process?.killed);
+          this.updateCatalog(`record Claude session ${nextSessionId}`, (catalog) => {
+            const interrupted = catalog.interrupted?.[sessionId];
+            const recorded = catalogRecordSession(catalog, nextSessionId, cwd);
+            return namesStopped && interrupted
+              ? withInterrupted(recorded, sessionId, { ...interrupted, nativeId: nextSessionId })
+              : recorded;
+          });
         }
       }
       return;
+    }
+
+    if (this.resumingInterrupted && (event.type === "result" || event.type === "error")) {
+      const error = event.type === "result" ? claudeResultErrorMessage(event) : event.error?.message ?? event.message ?? null;
+      if (!this.settleResume(this.resumingInterrupted, error)) return;
     }
 
     const turn = this.activeTurn;
@@ -1401,7 +1521,7 @@ export async function shutdownClaudeStreamJsonAgent(
   const session = sessions.get(key);
   if (!session) {
     if (shutdownOptions.resetSession) {
-      await updateSessionCatalog(options.runtimeDirectory, clearActiveSession);
+      await resetCatalogSession(options.runtimeDirectory, options);
     } else {
       await drainSessionCatalogWrites(options.runtimeDirectory);
     }

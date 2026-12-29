@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -551,6 +551,219 @@ for await (const input of readline.createInterface({ input: process.stdin })) {
     } finally {
       await shutdownClaudeStreamJsonAgent(options);
     }
+  });
+
+  // Keeps each conversation on disk by ID, as Claude does. When asked to resume
+  // one that is gone it says so but keeps running, and would answer the prompt
+  // after that with no context: the worst case for a prompt still in the queue.
+  function interruptibleClaude(overrides: { launchArgs?: string[]; nativeSession?: { id: string; forkFrom?: string } } = {}, named: boolean | "as it stops" = true) {
+    const root = mkdtempSync(join(tmpdir(), "openscout-claude-interrupted-"));
+    tempPaths.add(root);
+    writeFileSync(join(root, "claude"), `#!/usr/bin/env bun
+import readline from "node:readline";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : null;
+const out = (record) => console.log(JSON.stringify(record));
+const log = (entry) => appendFileSync("wire.jsonl", JSON.stringify(entry) + "\\n");
+const failure = (...errors) => ({ type: "result", subtype: "error_during_execution", is_error: true, errors });
+const resume = flag("--resume");
+const id = resume && !args.includes("--fork-session") ? resume : flag("--session-id") ?? crypto.randomUUID();
+const gone = resume !== null && !existsSync(resume + ".saved");
+const missing = failure("No conversation found with session ID: " + resume);
+const conversation = resume && !gone ? JSON.parse(readFileSync(resume + ".saved", "utf8")) : [];
+const init = (session_id) => out({ type: "system", subtype: "init", session_id });
+let reported = false;
+log({ launch: args });
+process.on("SIGINT", () => {
+  if (existsSync("slow-to-stop")) return;
+  if (${named === "as it stops"}) init(id);
+  out(gone && !reported ? missing : failure());
+  process.exit(130);
+});
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const text = JSON.parse(line).message.content;
+  log({ prompt: text });
+  if (gone && !reported) {
+    if (text === "hold") continue;
+    reported = true;
+    out(missing);
+    continue;
+  }
+  conversation.push(text);
+  if (!args.includes("--no-session-persistence")) writeFileSync(id + ".saved", JSON.stringify(conversation));
+  if (text === "crash") { init("another-id"); process.exit(1); }
+  if (${named === true}) init(id);
+  if (text === "hold") continue;
+  out(text === "fail" ? failure("the real reason") : { type: "result", result: conversation.join(" > ") });
+}
+`);
+    chmodSync(join(root, "claude"), 0o755);
+    process.env.OPENSCOUT_CLAUDE_BIN = join(root, "claude");
+    const options = {
+      agentName: "interrupted-agent",
+      sessionId: `interrupted-${crypto.randomUUID()}`,
+      cwd: root,
+      systemPrompt: "test",
+      runtimeDirectory: join(root, "runtime"),
+      logsDirectory: join(root, "logs"),
+      ...overrides,
+    };
+    // Only whole lines: this can read the file while the child is writing it.
+    const wire = () => existsSync(join(root, "wire.jsonl"))
+      ? readFileSync(join(root, "wire.jsonl"), "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line) as { launch?: string[]; prompt?: string })
+      : [];
+    const prompts = () => wire().flatMap((entry) => entry.prompt ? [entry.prompt] : []);
+    const ask = (prompt: string, changes: { systemPrompt?: string; sessionId?: string } = {}) =>
+      invokeClaudeStreamJsonAgent({ ...options, ...changes, prompt, timeoutMs: 5_000 }).then((result) => result.output, (error: Error) => `refused: ${error.message}`);
+    return {
+      root, options, ask, prompts,
+      launches: () => wire().flatMap((entry) => entry.launch ? [entry.launch] : []),
+      // macOS refuses to signal a child that has exited but is not yet reaped, and
+      // that failure is still reported. What the shutdown records has to land anyway.
+      shutdown: (how: { resetSession: boolean }, session = options) => shutdownClaudeStreamJsonAgent(session, how)
+        .catch((error) => expect(String(error)).toContain("EPERM")),
+      savedIds: () => readdirSync(root).filter((name) => name.endsWith(".saved")).map((name) => name.slice(0, -".saved".length)),
+      /** Runs "hold" until Claude has read it (and named it, if it does), then stops it. */
+      async holdThenStop(stop: () => Promise<void> = () => interruptClaudeStreamJsonAgent(options), session = options) {
+        const reads = prompts().length;
+        const init = Promise.withResolvers<string>();
+        const held = invokeClaudeStreamJsonAgent({ ...session, prompt: "hold", timeoutMs: 5_000, onNativeSession: init.resolve })
+          .then((result) => result.output, (error: Error) => error.message);
+        while (prompts().length === reads) await Bun.sleep(2);
+        if (named === true) await Promise.race([init.promise, held]);
+        await stop();
+        return { held };
+      },
+    };
+  }
+
+  const startOver = /last turn was stopped.*cannot be resumed.*No new prompt ran.*Start a new session.*scout down interrupted-agent/;
+
+  test.each([
+    { why: "it is not saved", launchArgs: ["--no-session-persistence"], named: true, by: "an interrupt" },
+    { why: "it is not saved", launchArgs: ["--no-session-persistence"], named: true, by: "a shutdown that keeps the session" },
+    { why: "Claude never named it", launchArgs: [], named: false, by: "an interrupt" },
+    { why: "its saved copy is gone", launchArgs: [], named: true, by: "an interrupt" },
+  ])("a conversation stopped mid-turn by $by is never replaced by an empty one when $why", async ({ why, launchArgs, named, by }) => {
+    const claude = interruptibleClaude({ launchArgs }, named);
+    const { options, ask } = claude;
+    expect(await ask("before")).toBe("before");
+    const { held } = await claude.holdThenStop(by === "an interrupt" ? undefined : () => shutdownClaudeStreamJsonAgent(options));
+    if (why === "its saved copy is gone") for (const id of claude.savedIds()) rmSync(join(claude.root, `${id}.saved`));
+
+    // Both queued prompts learn why, and so does one sent through a new session
+    // object, which the runtime creates when the configuration differs.
+    for (const reply of await Promise.all([ask("next"), ask("last")])) expect(reply).toMatch(startOver);
+    expect(await ask("later", { systemPrompt: "changed" })).toMatch(startOver);
+    await held;
+    // Only a resume can show that a saved copy is gone, so that one was tried, once.
+    const tried = why === "its saved copy is gone";
+    expect(claude.prompts()).toEqual(["before", "hold", ...(tried ? ["next"] : [])]);
+    expect(claude.launches()).toHaveLength(tried ? 2 : 1);
+
+    // The way out the message names: a reset lets the agent start over.
+    await claude.shutdown({ resetSession: true });
+    expect(await ask("fresh")).toBe("fresh");
+    await shutdownClaudeStreamJsonAgent(options);
+  });
+
+  test.each([
+    { why: "Claude named it", nativeSession: undefined, named: true },
+    { why: "Claude named it only as it stopped", nativeSession: undefined, named: "as it stops" },
+    { why: "Scout named the fork", nativeSession: { id: "fork", forkFrom: "source" }, named: false },
+  ] as const)("a saved conversation stopped mid-turn goes on under its own ID when $why", async ({ nativeSession, named }) => {
+    const claude = interruptibleClaude({ nativeSession }, named);
+    const { options, ask } = claude;
+    writeFileSync(join(claude.root, "source.saved"), JSON.stringify(["source"]));
+    const { held } = await claude.holdThenStop();
+    await held;
+    const past = nativeSession ? "source > hold" : "hold";
+    const [id] = claude.savedIds().filter((name) => name !== "source");
+    // A child that dies before it finishes a turn settles nothing, whatever ID it
+    // reported. A failure Claude reports for the next prompt is that prompt's own.
+    expect(await ask("crash")).toContain(`before it finished a turn in conversation ${id}, which was stopped earlier`);
+    expect(await ask("fail")).toBe("refused: the real reason");
+    expect(await ask("next")).toBe(`${past} > crash > fail > next`);
+    const resumes = claude.launches().slice(1).map((args) => args.slice(args.indexOf("--resume")));
+    expect(resumes).toEqual([["--resume", id!], ["--resume", id!]]);
+    await shutdownClaudeStreamJsonAgent(options);
+    const catalog = readCatalogFile(options.runtimeDirectory);
+    expect(catalog.activeSessionId).toBe(id!);
+    expect(catalog).not.toHaveProperty("interrupted");
+
+    // The stop is settled: a later cold start treats a stale ID as it always has.
+    if (!nativeSession) {
+      rmSync(join(claude.root, `${id}.saved`));
+      expect(await ask("cold")).toBe("cold");
+    }
+    expect(claude.prompts().filter((prompt) => prompt !== "cold")).toEqual(["hold", "crash", "fail", "next"]);
+    await shutdownClaudeStreamJsonAgent(options);
+  });
+
+  test("a prompt stopped while its stale session is failing to resume does not run again", async () => {
+    const claude = interruptibleClaude({}, false);
+    mkdirSync(claude.options.runtimeDirectory, { recursive: true });
+    writeFileSync(join(claude.options.runtimeDirectory, "session-catalog.json"), JSON.stringify({
+      activeSessionId: "stale", sessions: [{ id: "stale", startedAt: 1, cwd: claude.root }],
+    }));
+    const { held } = await claude.holdThenStop();
+    expect(await held).toContain("No conversation found");
+    expect(claude.prompts()).toEqual(["hold"]);
+    expect(await claude.ask("next")).toMatch(startOver);
+    await shutdownClaudeStreamJsonAgent(claude.options);
+  });
+
+  test("sessions that share a catalog each keep their own stopped conversation", async () => {
+    const claude = interruptibleClaude({ launchArgs: ["--no-session-persistence"] }, false);
+    const other = { ...claude.options, sessionId: `other-${crypto.randomUUID()}` };
+    await (await claude.holdThenStop()).held;
+    await (await claude.holdThenStop(() => interruptClaudeStreamJsonAgent(other), other)).held;
+    // Starting one over leaves the other bound to the conversation it lost.
+    await claude.shutdown({ resetSession: true }, other);
+    expect(await claude.ask("fresh", other)).toBe("fresh");
+    expect(await claude.ask("next")).toMatch(startOver);
+    await shutdownClaudeStreamJsonAgent(other);
+  });
+
+  test("a stop the catalog cannot record still holds the session to its conversation", async () => {
+    const claude = interruptibleClaude();
+    // A directory where the catalog file belongs makes every write fail.
+    const catalogPath = join(claude.options.runtimeDirectory, "session-catalog.json");
+    mkdirSync(catalogPath, { recursive: true });
+    // The runtime can stop a turn a second time, after an online check, while the
+    // child is still on its way out. The first stop knew the conversation.
+    writeFileSync(join(claude.root, "slow-to-stop"), "");
+    const stopTwice = async () => {
+      await interruptClaudeStreamJsonAgent(claude.options);
+      await ensureClaudeStreamJsonAgentOnline(claude.options);
+      await claude.shutdown({ resetSession: false });
+    };
+    const errors = spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await (await claude.holdThenStop(stopTwice)).held;
+      expect(await claude.ask("next", { systemPrompt: "changed" })).toBe("hold > next");
+      await (await claude.holdThenStop(stopTwice)).held;
+      rmSync(catalogPath, { recursive: true });
+      await claude.shutdown({ resetSession: true });
+      expect(await claude.ask("fresh")).toBe("fresh");
+    } finally {
+      errors.mockRestore();
+      await shutdownClaudeStreamJsonAgent(claude.options);
+    }
+  });
+
+  test("a reset lands even when the stopped child has only just exited", async () => {
+    const claude = interruptibleClaude({ launchArgs: ["--no-session-persistence"] });
+    const { held } = await claude.holdThenStop(async () => {
+      await interruptClaudeStreamJsonAgent(claude.options);
+      // The child exits while this process is busy, so nothing has reaped it yet.
+      Bun.sleepSync(300);
+      await claude.shutdown({ resetSession: true });
+    });
+    await held;
+    expect(await claude.ask("fresh")).toBe("fresh");
+    await shutdownClaudeStreamJsonAgent(claude.options);
   });
 
   test("reports init catalog write failures instead of leaving them unhandled", async () => {
