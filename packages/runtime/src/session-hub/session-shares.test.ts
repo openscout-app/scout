@@ -233,3 +233,38 @@ test("revocation cuts off remaining chunks immediately", async () => {
   expect(frames).toHaveLength(2);
   expect(shares.status("chosen")).toMatchObject({ stoppedReason: "revoked" });
 });
+
+test("Claude end_turn and stop_hook_summary project a single turn.done closing the shared turn", async () => {
+  const { path, frames } = fixture();
+  shares.start(input);
+  const splitThinking = JSON.stringify({
+    sessionId: "chosen",
+    type: "assistant",
+    uuid: "think-1",
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "thinking", thinking: "secret thought" }] },
+  }) + "\n";
+  const finalText = JSON.stringify({
+    sessionId: "chosen",
+    type: "assistant",
+    uuid: "text-1",
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Full markdown answer" }] },
+  }) + "\n";
+  const stopHook = JSON.stringify({
+    sessionId: "chosen",
+    type: "system",
+    uuid: "stop-1",
+    subtype: "stop_hook_summary",
+  }) + "\n";
+  appendFileSync(path, user("Explain the table") + splitThinking + finalText + stopHook);
+  await until(() => frames.length === 2);
+  const projected = events(frames[1]);
+  expect(projected.map((event: { kind: string }) => event.kind)).toEqual([
+    "turn.user",
+    "turn.assistant",
+    "turn.done",
+  ]);
+  expect(projected[1].payload.text).toBe("Full markdown answer");
+  expect(projected[1].turnId).toBe(projected[0].turnId);
+  expect(projected[2]).toMatchObject({ kind: "turn.done", turnId: projected[0].turnId, payload: {} });
+  expect(frames.join()).not.toContain("secret thought");
+});

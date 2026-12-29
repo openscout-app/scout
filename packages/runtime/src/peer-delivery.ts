@@ -42,6 +42,7 @@ import {
   PeerRejectedError,
   PeerUnreachableError,
 } from "./mesh-forwarding.js";
+import { canonicalizeMeshHttpUrl } from "./mesh-dial-order.js";
 import { meshPeerFetch, type MeshPeerFetch } from "./mesh-peer-client.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import type { SpineDeliverySearch } from "./spine-broker-store.js";
@@ -152,6 +153,32 @@ function pickFailureReason(error: unknown): DeliveryFailureReason {
     return error.retryable ? "peer_unreachable" : "peer_rejected";
   }
   return "peer_unreachable";
+}
+
+function extractPeerRejectionReason(body: string | undefined): string | undefined {
+  const trimmed = body?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; detail?: unknown };
+    const code = typeof parsed?.error === "string" ? parsed.error.trim() : "";
+    const extra = typeof parsed?.detail === "string" ? parsed.detail.trim() : "";
+    const combined = code && extra && extra !== code ? `${code}: ${extra}` : (code || extra);
+    if (combined) return combined.replace(/\s+/g, " ").slice(0, 160);
+  } catch {
+    // Omit non-JSON peer error payloads so raw HTML or proxy text never enters flight summaries.
+  }
+  return undefined;
+}
+
+function describePeerDeliveryError(error: unknown): string {
+  const base = error instanceof Error ? error.message : String(error);
+  if (error instanceof PeerRejectedError) {
+    const reason = extractPeerRejectionReason(error.body);
+    if (reason && !base.includes(reason)) {
+      return `${base} (${reason})`;
+    }
+  }
+  return base;
 }
 
 function nextBackoffMs(attempt: number, config: PeerDeliveryConfig): number {
@@ -659,7 +686,8 @@ export function createPeerDeliveryWorker(
       }
 
       const peer = deps.nodeFor(delivery.targetNodeId);
-      const peerUrl = peer?.brokerUrl ?? readString(delivery.metadata, "peerBrokerUrl");
+      const rawPeerUrl = peer?.brokerUrl ?? readString(delivery.metadata, "peerBrokerUrl");
+      const peerUrl = rawPeerUrl ? canonicalizeMeshHttpUrl(rawPeerUrl) : undefined;
       const peerTarget: MeshForwardTarget | undefined = peerUrl || hasMeshEntrypoint(peer)
         ? (peer ?? peerUrl)
         : undefined;
@@ -718,7 +746,7 @@ export function createPeerDeliveryWorker(
         result = await forward(peerTarget, bundle);
       } catch (error) {
         const reason = pickFailureReason(error);
-        const detail = error instanceof Error ? error.message : String(error);
+        const detail = describePeerDeliveryError(error);
 
         await deps.recordDeliveryAttempt({
           id: createId("dlv-att"),
