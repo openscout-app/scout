@@ -32,8 +32,10 @@ export async function loadDeferredModules(): Promise<void> {
 }
 
 /** Load them shortly after a server starts, once its client has listed the tools. */
-export function scheduleDeferredModules(delayMs = 500): void {
-  setTimeout(() => void loadDeferredModules(), delayMs).unref();
+export function scheduleDeferredModules(delayMs = 500): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(() => void loadDeferredModules(), delayMs);
+  timer.unref?.();
+  return timer;
 }
 
 type Lazy<F> = F extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;

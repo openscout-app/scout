@@ -275,18 +275,10 @@ export class Card {
         ? `${this.build.version} → ${this.build.diskVersion}`
         : `dev · ${this.build.version}`
       : "";
-    const buildTitle = this.build?.stale && this.build.diskVersion
-      ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk`
-      : "Scout build";
     const label = buildLabelText
-      ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>`
+      ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>`
       : "";
-    const buttons = shown
-      .map((action) => {
-        const off = action.disabled || (action.needsSelection && !this.selected);
-        return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
-      })
-      .join("");
+    const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || (a.needsSelection && !this.selected) ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
     const fallback = this.linkFallback
       ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>`
       : "";

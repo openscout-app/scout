@@ -21,7 +21,7 @@ import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
 import type { LedgerRequest } from "./apps/ledger-read.ts";
 import type { WorkLedger } from "./apps/ledger-row.ts";
 import { compactTarget, isUsageEvent, ledgerTitle, toLedgerRow } from "./apps/ledger.ts";
-import { lazyCall } from "./lazy.ts";
+import { deferred, lazyCall } from "./lazy.ts";
 import type { DownscaledImage } from "./image-downscale.ts";
 import {
   checkpointReviewToolResult,
@@ -41,6 +41,12 @@ const downscaleImageToJpeg = lazyCall(() => import("./image-downscale.ts"), "dow
 const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
 const SCOUT_MCP_APP_HTML_CACHE = new Map<string, Promise<string>>();
 const SCOUT_MCP_APP_BUNDLE_CACHE = new Map<string, Promise<Record<string, unknown>>>();
+
+// Pin all verified MCP App HTML assets in memory alongside deferred JS chunks so
+// a subsequent CLI rebuild on disk never mismatches SHA-256 digests in a live server.
+deferred(async () => {
+  await Promise.all(SCOUT_MCP_APP_HTML_FILES.map((file) => readScoutMcpAppHtml(file).catch(() => {})));
+});
 
 function readScoutMcpAppBundle(bundleUrl: URL): Promise<Record<string, unknown>> {
   const key = bundleUrl.href;
