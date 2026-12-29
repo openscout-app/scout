@@ -83,6 +83,11 @@ test("mesh follow binds a live session to its peer, streams edits while pinned a
     expect(await next()).toMatchObject({ type: "snapshot", text: "before" });
     await writeFile(join(cwd,"b.ts"), "after");
     expect(await next()).toMatchObject({ type: "snapshot", text: "after" });
+    const uuid = crypto.randomUUID();
+    const resumed = { ...event, ts: 3, raw: { tool: "Edit", path: "b.ts", uuid } };
+    publish(resumed);
+    expect(await next()).toMatchObject({ type: "event", id: "session:" + uuid, at: 3 });
+    publish({ ...resumed, id: "different-offset" });
     allowed = false;
     expect(await next()).toBeNull();
     expect(stopped).toBe(true);

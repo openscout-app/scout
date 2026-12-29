@@ -23,6 +23,14 @@ export class SessionFiles {
     if (!isAbsolute(root) || resolve(root) === "/" || resolve(root) === homedir()) throw Error("No project directory");
   }
 
+  // Claude offsets restart on resume. Prefer a stable transcript UUID
+  // for replay and live deduplication without changing other tail consumers.
+  identify(event: TailEvent): TailEvent {
+    if (event.source !== "claude") return event;
+    const uuid = str(obj(event.raw).uuid);
+    return /^[a-f0-9-]{36}$/i.test(uuid) ? { ...event, id: event.sessionId + ":" + uuid } : event;
+  }
+
   observe(touch: Touch, cwd = this.root) {
     const name = str(touch.path).replace(/^"(.*)"$/, "$1").replace(/^~\//, homedir() + "/");
     if (!name || name.length > 1024 || name.split("/").includes("..") || !isAbsolute(cwd)) return;

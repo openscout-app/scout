@@ -153,7 +153,9 @@ export function createFileStreamHandler(deps: Deps) {
     });
     const seen = new Set<string>();
     function project(event: TailEvent, live: boolean) {
-      if (signal.aborted || event.sessionId !== session || event.source !== harness || seen.has(event.id)) return;
+      if (signal.aborted || event.sessionId !== session || event.source !== harness) return;
+      event = files.identify(event);
+      if (seen.has(event.id)) return;
       seen.add(event.id);
       if (seen.size > 512) seen.delete(seen.values().next().value!);
       for (const frame of files.projectBatch(event)) {
