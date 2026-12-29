@@ -215,6 +215,17 @@ export async function deliverToClaudeDesktop(
   };
   await requireIdle();
 
+  const permissions = await (deps.computerAgentCall ?? callComputerAgent)(
+    "permissions.snapshot", {}, { timeoutMs: 5_000 },
+  ).catch(() => null);
+  if (permissions?.ok && permissions.result?.accessibility === "denied") {
+    const bundleNote = permissions.result.bundlePath ? ` (${permissions.result.bundlePath})` : "";
+    throw refuse(
+      `Scout Computer does not have macOS Accessibility permission${bundleNote}, so it cannot drive the Claude app `
+      + `(scout-computer://setup?need=accessibility). Grant Accessibility to Scout Computer in System Settings and retry; nothing was typed.`,
+    );
+  }
+
   const offset = (await stat(transcriptPath)).size;
   const connection = deps.openAgentConnection?.() ?? new HeldComputerAgentConnection();
   let lease: { leaseId: string; leaseSecret: string } | null = null;

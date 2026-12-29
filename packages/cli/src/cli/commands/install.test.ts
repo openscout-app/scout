@@ -1522,7 +1522,7 @@ function downloaded(world: World): string[] {
 
 describe("Desktop helper handoff during CLI installation", () => {
   const desk = "ScoutDesk.app/Contents/MacOS/scout-desk";
-  const computer = "ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent";
+  const computer = "ScoutComputer.app/Contents/MacOS/ScoutComputerAgent";
 
   for (const [name, relative, previous] of [
     ["Desk", desk, false],
