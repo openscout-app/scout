@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS vercel_board_leads (
   lead TEXT,
   lineage_json TEXT,
   pending_json TEXT,
+  lead_revision INTEGER NOT NULL DEFAULT 0,
+  lineage_revision INTEGER NOT NULL DEFAULT 0,
   cursor INTEGER NOT NULL DEFAULT 0,
   done INTEGER NOT NULL DEFAULT 0,
   last_notice_at INTEGER,

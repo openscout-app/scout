@@ -1565,6 +1565,54 @@ test("a fresh extension can name a lead but a delayed extension cannot undo a la
   });
   expect(await post("third", "agent-third")).toMatchObject({ lead: "agent-next", lineage: { originHost: "updated" } });
   expect(h.board.count("POST", "/tasks/batch")).toBe(3);
+  // A new extension sees the operator edit and can still choose its own lead.
+  expect(await post("fourth", "agent-fourth")).toMatchObject({ lead: "agent-fourth", lineage: { originHost: "fourth" } });
+});
+
+test("a lead that changed away and back invalidates an in-flight notice read", () => {
+  const { store } = harness();
+  const plan = { connectionId: "c1", channel: "work", planId: "p", lead: "agent-first" };
+  const before = store.setPlanLead(plan);
+  store.setPlanLead({ ...plan, lead: "agent-next" });
+  const restored = store.setPlanLead(plan);
+  expect(store.updatePlanAsRead("c1", before, { cursor: 1 })).toBe(false);
+  expect(store.plan("c1", "p")?.cursor).toBe(0);
+  expect(store.updatePlanAsRead("c1", restored, { cursor: 1 })).toBe(true);
+});
+
+test.each(["agent-first", null])("a return to the same lead still supersedes an unsettled extension (%s)", async lead => {
+  const h = await swarmHarness();
+  const planId = "round-trip";
+  const post = (requestId: string, proposed?: string) => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: planId, requestId, actorId: "operator",
+    ...(proposed ? { lead: proposed } : {}), lineage: { originHost: requestId }, tasks: [{ text: requestId, for: "builder" }],
+  });
+  await post("first", lead ?? undefined);
+  h.board.fault({ route: "POST /tasks/batch", mode: "drop_answer" });
+  await expect(post("second", "agent-proposed")).rejects.toMatchObject({ code: "outcome_unknown" });
+  const choose = (next: string | null, originHost: string) => h.service.setLead({
+    connectionId: "c1", planId, lead: next, lineage: { originHost }, actorId: "operator",
+  });
+  await choose("agent-interim", "interim");
+  await choose(lead, "first");
+  const receipt = await post("second", "agent-proposed");
+  expect(receipt.lead ?? null).toBe(lead);
+  expect(receipt.lineage).toEqual({ originHost: "first" });
+  expect(h.board.count("POST", "/tasks/batch")).toBe(2);
+});
+
+test("a lineage-only edit leaves a delayed assignment intact and fills in the original facts", async () => {
+  const h = await swarmHarness();
+  const post = () => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: "facts", requestId: "facts", actorId: "operator",
+    lead: "agent-proposed", lineage: { originHost: "before", parentPlanId: "parent" }, tasks: [{ text: "Build" }],
+  });
+  h.board.fault({ route: "POST /tasks/batch", mode: "drop_answer" });
+  await expect(post()).rejects.toMatchObject({ code: "outcome_unknown" });
+  await h.service.setLead({
+    connectionId: "c1", channel: "work", planId: "facts", actorId: "operator", lineage: { originHost: "after" },
+  });
+  expect(await post()).toMatchObject({ lead: "agent-proposed", lineage: { originHost: "after", parentPlanId: "parent" } });
 });
 
 test.each(["adopt first", "settle first"])("registers a legacy lead during remote read-back: %s", (order) => {

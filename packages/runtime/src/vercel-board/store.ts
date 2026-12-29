@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { VERCEL_BOARD_LABELS, type ScoutDeliverRequest, type VercelBoardPlanLineage } from "@openscout/protocol";
 import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
 import { VERCEL_BOARD_ROOM_ROUTER_SQL } from "./schema.js";
@@ -101,6 +100,9 @@ export interface VercelBoardLeadRow {
   channel: string;
   lead: string | null;
   lineage: VercelBoardPlanLineage | null;
+  /** Direct edits only. Notices, task progress and confirmations leave these alone. */
+  leadRevision: number;
+  lineageRevision: number;
   cursor: number;
   done: boolean;
   lastNoticeAt: number | null;
@@ -110,14 +112,16 @@ export interface VercelBoardLeadRow {
 }
 type LeadSql = {
   plan_id: string; channel: string; lead: string | null; lineage_json: string | null; pending_json: string | null; cursor: number; done: number;
+  lead_revision: number; lineage_revision: number;
   last_notice_at: number | null; last_error: string | null; created_at: number;
 };
 type LeadPatch = { cursor?: number; done?: boolean; lastNoticeAt?: number; lastError?: string | null; pending?: VercelBoardPendingNotice | null };
-const LEAD_COLUMNS = "plan_id, channel, lead, lineage_json, pending_json, cursor, done, last_notice_at, last_error, created_at";
+const LEAD_COLUMNS = "plan_id, channel, lead, lineage_json, pending_json, lead_revision, lineage_revision, cursor, done, last_notice_at, last_error, created_at";
 
 export type PlanFollow = Pick<VercelBoardLeadRow, "planId" | "channel" | "lead" | "cursor"> & {
-  /** An extension may change the assignment it saw, never one made while confirmation was pending. */
-  previous?: Pick<VercelBoardLeadRow, "lead" | "lineage">;
+  /** Saved with the original post. Older outbox rows have neither revision. */
+  leadRevision?: number;
+  lineageRevision?: number;
   lineage?: VercelBoardPlanLineage | null;
 };
 
@@ -135,6 +139,7 @@ function leadRow(row: LeadSql): VercelBoardLeadRow {
   const pending = row.pending_json ? JSON.parse(row.pending_json) as VercelBoardPendingNotice : null;
   return {
     planId: row.plan_id, channel: row.channel, lead: row.lead, lineage: parseLineageJson(row.lineage_json), cursor: row.cursor, done: row.done === 1,
+    leadRevision: row.lead_revision, lineageRevision: row.lineage_revision,
     lastNoticeAt: row.last_notice_at, lastError: row.last_error, createdAt: row.created_at,
     // An older build moves the cursor and leaves this column alone: a notice behind the cursor is over.
     pending: pending && pending.through > row.cursor ? pending : null,
@@ -259,10 +264,11 @@ export class VercelBoardStore {
   /** Called inside the outbox transaction. Confirmation can arrive after a handoff or a clear. */
   private followPlan(row: PlanFollow & { connectionId: string }): void {
     const current = this.plan(row.connectionId, row.planId);
-    // Older outbox rows have no snapshot. Preserve any assignment already on file.
-    const lead = current && current.lead !== row.previous?.lead ? current.lead : row.lead;
+    // Values alone miss a handoff away and back. Older rows without a
+    // revision conservatively defer to the assignment already on file.
+    const lead = current && current.leadRevision !== row.leadRevision ? current.lead : row.lead;
     const lineage = current?.lineage && row.lineage
-      ? isDeepStrictEqual(current.lineage, row.previous?.lineage)
+      ? current.lineageRevision === row.lineageRevision
         ? { ...current.lineage, ...row.lineage }
         : { ...row.lineage, ...current.lineage }
       : row.lineage;
@@ -293,14 +299,16 @@ export class VercelBoardStore {
   }): VercelBoardLeadRow {
     const existing = this.plan(input.connectionId, input.planId);
     const at = this.now();
+    const named = input.lead !== undefined;
+    const annotated = input.lineage !== undefined;
     if (!existing) {
       const channel = input.channel!;
       const lead = input.lead ?? null;
       const lineageJson = input.lineage ? JSON.stringify(input.lineage) : null;
       const cursor = input.initialCursor ?? 0;
-      this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)`)
-        .run(input.connectionId, input.planId, channel, lead, lineageJson, cursor, at);
+      this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at, lead_revision, lineage_revision)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7, ?8, ?9)`)
+        .run(input.connectionId, input.planId, channel, lead, lineageJson, cursor, at, Number(named), Number(annotated));
       return this.plan(input.connectionId, input.planId)!;
     }
     const nextLead = input.lead !== undefined ? input.lead : existing.lead;
@@ -309,12 +317,13 @@ export class VercelBoardStore {
       : existing.lineage;
     const lineageJson = mergedLineage ? JSON.stringify(mergedLineage) : null;
     // Naming a lead answers a refusal, even with the same lead: the notice it left may be written again.
-    const named = input.lead !== undefined;
     const pending = existing.pending && named ? { ...existing.pending, reassigned: true } : existing.pending;
     this.database.query(`UPDATE vercel_board_leads
-      SET lead = ?3, lineage_json = ?4, last_error = ?5, pending_json = ?6, updated_at = ?7
+      SET lead = ?3, lineage_json = ?4, last_error = ?5, pending_json = ?6, updated_at = ?7,
+          lead_revision = lead_revision + ?8, lineage_revision = lineage_revision + ?9
       WHERE connection_id = ?1 AND plan_id = ?2`)
-      .run(input.connectionId, input.planId, nextLead, lineageJson, named ? null : existing.lastError, pending && JSON.stringify(pending), at);
+      .run(input.connectionId, input.planId, nextLead, lineageJson, named ? null : existing.lastError,
+        pending && JSON.stringify(pending), at, Number(named), Number(annotated));
     return this.plan(input.connectionId, input.planId)!;
   }
 
@@ -351,7 +360,8 @@ export class VercelBoardStore {
   updatePlanAsRead(connectionId: string, read: VercelBoardLeadRow, patch: LeadPatch): boolean {
     return this.database.transaction(() => {
       const row = this.plan(connectionId, read.planId);
-      if (!row || row.lead !== read.lead || row.cursor !== read.cursor || row.pending?.request.requestId !== read.pending?.request.requestId) return false;
+      if (!row || row.lead !== read.lead || row.leadRevision !== read.leadRevision
+        || row.cursor !== read.cursor || row.pending?.request.requestId !== read.pending?.request.requestId) return false;
       this.updatePlan(connectionId, read.planId, patch);
       return true;
     })();

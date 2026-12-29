@@ -633,6 +633,19 @@ WHERE latest.invocation_id = inv.id
     },
   },
   {
+    id: "vercel-board-lead-revisions",
+    description: "Keep direct lead and lineage edits ahead of delayed Board confirmations, including a change back to the original value.",
+    apply(database) {
+      if (!hasTable(database, "vercel_board_leads")) return;
+      if (!hasColumn(database, "vercel_board_leads", "lead_revision")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lead_revision INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!hasColumn(database, "vercel_board_leads", "lineage_revision")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lineage_revision INTEGER NOT NULL DEFAULT 0");
+      }
+    },
+  },
+  {
     // Additive tables, so no CONTROL_PLANE_SCHEMA_VERSION bump: older builds
     // simply ignore them and downgrade safety stays intact.
     id: "work-runs-evidence-leases",

@@ -47,7 +47,7 @@ export class VercelBoardOutbox {
     if (this.deps.connection.readOnly === true) throw new VercelBoardReadOnlyError(this.deps.connection.id, "createBatch");
     const clientId = vercelBoardClientId(this.deps.connection.id, input.scoutId);
     const prior = this.deps.store.plan(this.deps.connection.id, input.follow.planId);
-    const follow = prior ? { ...input.follow, previous: { lead: prior.lead, lineage: prior.lineage } } : input.follow;
+    const follow = { ...input.follow, leadRevision: prior?.leadRevision ?? 0, lineageRevision: prior?.lineageRevision ?? 0 };
     const row = this.deps.store.enqueue({ connectionId: this.deps.connection.id, clientId, lane: input.lane,
       kind: "plan", request: { ...input.request, follow } });
     this.deps.store.adoptLegacyPlan(row, input.follow);
