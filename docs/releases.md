@@ -150,9 +150,9 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
-## 0.12.2 crew watchers, mobile roster projection, and Codex voice history
+## 0.12.3 crew watchers, mobile roster projection, and Codex voice history
 
-Scout 0.12.2 adds change-gated crew watcher setups for projects and missions,
+Scout 0.12.3 (`v0.12.2` stopped at the pre-upload packed file-count ceiling before any npm upload) adds change-gated crew watcher setups for projects and missions,
 sends work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`
 while returning early from Codex Cloud starts and attaching existing cloud
 sessions, keeps Ask and Board deliveries and handoffs recoverable across
