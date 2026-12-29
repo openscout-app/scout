@@ -1,4 +1,11 @@
 import { currentSessionReturnAddress, stampSessionReturnAddress } from "../../lib/session-return-address.ts";
+import {
+  explainSelfSessionAddress,
+  matchSelfSessionAddress,
+  resolveSelfSessionIdentity,
+  type SelfSessionAddressStatus,
+  type SelfSessionIdentity,
+} from "../../lib/session-self-address.ts";
 import { deliverDirectSessionInput, renderInPlaceDelivery } from "../../lib/core/session-delivery.ts";
 export { deliverDirectSessionInput, renderInPlaceDelivery };
 import { spawn, spawnSync } from "node:child_process";
@@ -13,6 +20,7 @@ import {
   findGhosttyTerminalForTty,
   findHarnessAncestor,
   findHarnessOnTty,
+  LIVE_TERMINAL_HARNESSES,
   normalizeTty,
   parseProcessRows,
   resolveLiveHarnessProcess,
@@ -48,9 +56,9 @@ import type { ObservedSessionMaterials } from "@openscout/protocol";
 import { scoutBrokerPaths } from "@openscout/protocol";
 import { attachScoutManagedLocalSession, ensureScoutCodexChatWork } from "../../lib/core/broker/service.ts";
 import { interruptScoutSession, steerScoutSession } from "../../lib/core/broker/flights.ts";
-import { loadScoutLiveSessionContext, readScoutBrokerSnapshotResult } from "../../lib/core/broker/transport.ts";
+import { loadScoutBrokerContextResult, loadScoutLiveSessionContext } from "../../lib/core/broker/transport.ts";
 import { isConfirmedBrokerAbsentError, requestBrokerJson } from "../../lib/core/broker/request.ts";
-import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveHerdrAgentName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { askScoutApp } from "../scout-app-socket.ts";
 import { runSessionNamesAction, runSessionRenameAction } from "./session-rename.ts";
@@ -105,8 +113,10 @@ Options (fork):
   --prompt-file <path>  Read the kickoff prompt from a file
   --all                 With no id, widen the picker beyond the current directory
 
-Address prints your own session's address with no selector, or the addresses
-a selector names (session handle, native session id, actor id, or an address).
+Address with no selector prints the one address that reaches this session. If
+that cannot be proven it prints none and says why (--json: status, note); it
+never offers another session from the same folder as yours. A selector prints
+what it names (session handle, native session id, actor id, or an address).
 Anyone can then reach that exact conversation with no agent card:
   scout ask --to sess.<token>@<host> "..."
 Each row reports reachability: live, resumable (Scout will try the exact
@@ -235,17 +245,15 @@ type SessionAddressPayload = {
   selector: string | null;
   scope: "self" | "selector" | "all";
   count: number;
+  /** For `self`, only the one proven, usable address. */
   addresses: RuntimeSessionAddressEntry[];
+  /** `self` only: whether this session's own address is proven, and if not, why. */
+  status?: SelfSessionAddressStatus;
+  identity?: SelfSessionIdentity;
+  /** `self` only: registrations considered and not chosen. */
+  candidates?: RuntimeSessionAddressEntry[];
   note?: string;
 };
-
-const SESSION_ENV_KEYS = [
-  "CODEX_THREAD_ID",
-  "OPENSCOUT_CODEX_THREAD_ID",
-  "CLAUDE_CODE_SESSION_ID",
-  "CLAUDE_SESSION_ID",
-  "ANTIGRAVITY_CONVERSATION_ID",
-] as const;
 
 async function runSessionAddressAction(context: ScoutCommandContext, args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
@@ -272,31 +280,25 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
   }
   if (positional.length > 1) throw new ScoutCliError("session address takes at most one selector");
 
-  const snapshotResult = await readScoutBrokerSnapshotResult();
-  if (!snapshotResult.ok) throw new ScoutCliError(`could not read the Scout broker: ${snapshotResult.detail}`);
-  const snapshot = snapshotResult.snapshot;
+  const broker = await loadScoutBrokerContextResult();
+  if (!broker.ok) throw new ScoutCliError(`could not read the Scout broker: ${broker.detail}`);
+  const { node, snapshot } = broker.context;
   const endpoints = Object.values(snapshot.endpoints);
 
   const selector = positional[0]?.trim() || null;
+  if (!all && !selector) {
+    context.output.writeValue(await resolveSelfSessionAddress(context, snapshot, node.id, limit), renderSessionAddresses);
+    return;
+  }
   let scope: SessionAddressPayload["scope"];
   let selected: typeof endpoints;
   if (all) {
     scope = "all";
     selected = endpoints;
-  } else if (selector) {
+  } else {
     scope = "selector";
     selected = endpoints.filter((endpoint) =>
-      endpoint.agentId === selector || endpointMatchesTargetSessionAddress(snapshot, endpoint, selector)
-    );
-  } else {
-    scope = "self";
-    const senderId = await resolveScoutSenderId(null, defaultScoutContextDirectory(context), context.env);
-    const sessionIds = SESSION_ENV_KEYS
-      .map((key) => context.env[key]?.trim())
-      .filter((value): value is string => Boolean(value));
-    selected = endpoints.filter((endpoint) =>
-      endpoint.agentId === senderId
-      || sessionIds.some((sessionId) => endpointMatchesTargetSessionAddress(snapshot, endpoint, sessionId))
+      endpoint.agentId === selector || endpointMatchesTargetSessionAddress(snapshot, endpoint, selector!)
     );
   }
 
@@ -313,19 +315,71 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
     addresses,
     ...(addresses.length === 0
       ? {
-          note: scope === "self"
-            ? "This sender has no broker-registered session yet. It gets an address once its harness session attaches to Scout."
-            : "No broker-attached session matches. Only sessions registered with this runtime have addresses; read-only sessions from `scout radar` need `scout session intake` or `scout session send`. Another host's sessions appear only once that host shares them.",
+          note: "No broker-attached session matches. Only sessions registered with this runtime have addresses; read-only sessions from `scout radar` need `scout session intake` or `scout session send`. Another host's sessions appear only once that host shares them.",
         }
       : {}),
   };
   context.output.writeValue(payload, renderSessionAddresses);
 }
 
+/** The session that runs this command, matched to its own registration or to nothing. */
+async function resolveSelfSessionAddress(
+  context: ScoutCommandContext,
+  snapshot: Parameters<typeof runtimeSessionAddressEntries>[0],
+  localNodeId: string,
+  candidateLimit: number,
+): Promise<SessionAddressPayload> {
+  // A Herdr pane name is as explicit as OPENSCOUT_AGENT. Without either,
+  // resolveScoutSenderId would name the folder's agent, which proves nothing.
+  const agentId = context.env.OPENSCOUT_AGENT?.trim()
+    || (resolveHerdrAgentName(context.env)
+      ? await resolveScoutSenderId(null, defaultScoutContextDirectory(context), context.env)
+      : undefined);
+  const caller = resolveSelfSessionIdentity(context.env, agentId, {
+    recognized: LIVE_TERMINAL_HARNESSES,
+    nearest: () => {
+      const rows = readProcessTable();
+      return rows.has(process.pid) ? findHarnessAncestor(rows, process.pid)?.harness ?? null : undefined;
+    },
+  });
+  const base = { ok: true, action: "session_address", selector: null, scope: "self" } as const;
+  if (caller.kind !== "identified") {
+    const note = explainSelfSessionAddress(caller.kind, caller.kind === "ambiguous" ? { claims: caller.claims } : {});
+    return { ...base, count: 0, addresses: [], status: caller.kind, note };
+  }
+
+  const { identity } = caller;
+  const match = matchSelfSessionAddress({
+    identity,
+    endpoints: Object.values(snapshot.endpoints).filter((endpoint) => endpoint.nodeId === localNodeId),
+    matchesSession: (endpoint, sessionId) => endpointMatchesTargetSessionAddress(snapshot, endpoint, sessionId),
+    addressEntries: (endpoints) => runtimeSessionAddressEntries(snapshot, endpoints),
+  });
+  const addresses = match.entry ? [match.entry] : [];
+  return {
+    ...base,
+    count: addresses.length,
+    addresses,
+    status: match.status,
+    identity,
+    ...(match.candidates.length > 0 ? { candidates: match.candidates.slice(0, candidateLimit) } : {}),
+    ...(match.status === "resolved" ? {} : { note: explainSelfSessionAddress(match.status, { identity }) }),
+  };
+}
+
 function renderSessionAddresses(payload: SessionAddressPayload): string {
-  if (payload.addresses.length === 0) return payload.note ?? "No session addresses.";
-  const width = Math.max(...payload.addresses.map((entry) => entry.address.length));
-  return payload.addresses.map((entry) => [
+  if (payload.addresses.length === 0) {
+    const note = payload.note ?? "No session addresses.";
+    return payload.candidates?.length
+      ? `${note}\n\nCandidates, not proven to be this session:\n${renderAddressEntries(payload.candidates)}`
+      : note;
+  }
+  return renderAddressEntries(payload.addresses);
+}
+
+function renderAddressEntries(entries: RuntimeSessionAddressEntry[]): string {
+  const width = Math.max(...entries.map((entry) => entry.address.length));
+  return entries.map((entry) => [
     entry.address.padEnd(width),
     entry.reachability.padEnd(11),
     entry.harness.padEnd(8),
