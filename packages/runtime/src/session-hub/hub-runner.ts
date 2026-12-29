@@ -835,7 +835,11 @@ export class SessionHubRunner {
           projectRoot: normalized.projectRoot,
           now: this.now,
         });
-        allEvents.push(...tailed.events);
+        const normalizedHasTurnDone = normalized.events.some((ev) => ev.kind === "turn.done");
+        for (const ev of tailed.events) {
+          if (normalizedHasTurnDone && ev.kind === "turn.done") continue;
+          allEvents.push(ev);
+        }
         for (const p of tailed.candidatePaths) candidatePaths.add(p);
       } catch (error) {
         this.reportError(

@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { briefCss } from "./brief-css.ts";
 import { cardCss } from "./card-css.ts";
 import { controlPlaneCss } from "./control-plane-css.ts";
 import { coinCss, ledgerCss } from "./ledger-css.ts";
@@ -91,7 +92,7 @@ for (const [fileName, title, entry] of pages) {
   const customCss = fileName === "flight-tail.html"
     ? cardCss() + ledgerCss() + planCss()
     : fileName === "radar.html"
-      ? cardCss() + ledgerCss()
+      ? cardCss() + ledgerCss() + briefCss()
       : fileName === "artifacts.html"
         ? cardCss() + coinCss() + controlPlaneCss()
         : undefined;

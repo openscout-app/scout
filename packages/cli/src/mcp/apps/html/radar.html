@@ -66,9 +66,9 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .ledger :is(ul,p,h4){margin:0;padding:0;list-style:none;font:inherit}
 .ledger [data-key]{cursor:pointer}
 .ledger [data-key]:focus-visible{outline:2px solid var(--c-muted);outline-offset:-1px;border-radius:6px}
-.l-sum,.l-t>span,.l-t small,.l-quiet,.l-pill>span,.l-lists li>:first-child,.l-who{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.l-link,.l-t small,.l-quiet,.l-row time,.l-dim,.l-more,.l-note{font-size:12px;color:var(--c-muted)}
-.l-hd,.l-lists li,.l-detail footer{display:flex;align-items:center}
+.l-sum,.l-t>span,.l-t small,.l-quiet,.l-pill>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.l-link,.l-t small,.l-quiet,.l-row time,.l-more,.l-note{font-size:12px;color:var(--c-muted)}
+.l-hd{display:flex;align-items:center}
 .l-hd{height:30px;padding:0 var(--l-pad);border-bottom:1px solid var(--c-line)}
 .l-hd .scout-mark{width:16px;height:16px;margin-right:10px;opacity:.9}
 .l-sum{flex:1;margin-right:12px;font-size:13px;font-weight:500}
@@ -92,7 +92,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .m-cancelled .l-t{color:var(--c-muted)}
 .l-now{justify-content:flex-end;text-align:right;font-size:12px}
 :is(.m-failed,.m-blocked) .l-quiet{color:var(--c-bad)}
-.l-pill,.l-lists li>b,.l-more{display:inline-flex;align-items:center;gap:6px}
+.l-pill,.l-more{display:inline-flex;align-items:center;gap:6px}
 .l-pill{min-width:0}
 .l-pill{height:18px;padding:0 8px 0 7px;border-radius:9px;background:color-mix(in srgb,var(--c-warn) 18%,transparent);font-weight:500}
 .l-wait{flex:none;width:6px;height:6px;border-radius:50%;background:var(--c-warn)}
@@ -102,17 +102,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .l-jump .l-go{width:8px;height:8px}
 .l-row:hover+.l-jump,.l-jump:is(:hover,:focus-visible){opacity:1}
 .l-item:has(.l-row:hover,.l-jump:is(:hover,:focus-visible))>.l-row:has(+.l-jump) time{opacity:0}
-.l-detail{display:grid;gap:8px;padding:6px var(--l-pad) 12px 32px;font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .l-q{font-size:13px;max-width:68ch}
-.l-said{max-width:68ch;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
-.l-lists{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px 28px}
-.l-lists h4{font-size:11px;color:var(--c-muted)}
-.l-lists li,.l-detail footer{gap:12px}
-.l-lists li{justify-content:space-between;min-height:20px}
-.l-lists li>:last-child,.l-detail footer{color:var(--c-muted)}
-.l-lists li>:last-child{flex:none}
-.l-lists li>b{max-width:60%;color:var(--c-ink);font-weight:500}
-.l-who{flex:1}
 .l-more{height:26px;margin:2px 0 0 24px;padding:0 8px;border-radius:6px}
 .l-note{display:flex;align-items:center;gap:10px;margin:0;padding:0 var(--l-pad);line-height:18px}
 @container ledger (min-width:420px){.l-t small{display:block}}
@@ -143,17 +133,65 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .r-sub{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;line-height:15px;color:var(--c-muted)}
 .r-sub code{font:11px/15px var(--mono)}
 .r-frame .l-jump{top:50%;right:26px;translate:0 -50%;height:28px}
-.r-well{grid-template-columns:minmax(0,1fr);margin:2px 8px 8px 34px;padding:10px 12px;border:1px solid var(--c-line);border-radius:7px;background:var(--c-inset)}
-.r-well .l-lists>section{min-width:0}
-.r-well .l-lists li{align-items:baseline}
-.r-well .l-lists li>:first-child{white-space:normal;overflow-wrap:anywhere;overflow:visible;text-overflow:clip}
 .r-frame .l-more{margin:4px 4px 2px 32px}
 .r-frame .c-empty{padding:14px 12px 10px}
 .r-note{padding:6px 12px 4px;margin:0;border-top:1px solid var(--c-line);font-size:11.5px;color:var(--c-muted)}
 @container ledger (max-width:520px){.r-frame .l-hd{flex-wrap:wrap;height:auto;min-height:36px;padding-block:6px}}
 @media (prefers-reduced-motion:no-preference){.r-icon[aria-busy="true"] svg{animation:r-spin .85s linear infinite}@keyframes r-spin{to{transform:rotate(1turn)}}}
 @media (hover:none){.l-jump{display:none}.l-row{min-height:42px}}
-@media (prefers-reduced-motion:reduce){.l-row,.l-chev{transition:none}}</style>
+@media (prefers-reduced-motion:reduce){.l-row,.l-chev{transition:none}}
+.ledger :where(h3,dl,dd,ol){margin:0;padding:0;list-style:none;font:inherit}
+.r-frame .l-open{border-radius:8px;background:var(--c-hover)}
+.r-frame .l-open>.l-row,.r-frame .l-open>.l-row:hover{background:none}
+.sb-peek{padding:12px 6px 6px}
+.sb-hd{display:grid;grid-template-columns:16px minmax(0,1fr) fit-content(46%);column-gap:10px;padding:0 8px}
+.sb-hd .l-coin{margin-top:2px}
+.sb-hd .sb-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:13px;line-height:19px;font-weight:600;overflow-wrap:anywhere}
+.sb-hd .r-sub{display:block;white-space:normal;overflow-wrap:anywhere;line-height:17px}
+.sb-state{display:flex;flex-direction:column;align-items:flex-end;min-width:0;font-size:12px;line-height:19px;font-weight:500}
+.sb-state>span{max-width:100%}
+.sb-state time{font-size:11.5px;line-height:17px;font-weight:400;color:var(--c-muted);white-space:nowrap}
+.m-working .sb-state .l-quiet{color:var(--c-ink)}
+.sb-body{padding:4px 8px 6px 34px;overflow-wrap:anywhere}
+.sb-peek .sb-body{padding-top:12px}
+.sb-body .sb-now{margin-top:8px;max-width:62ch;font-size:14px;line-height:21px;text-wrap:pretty}
+.sb-peek .sb-now{font-size:15px;line-height:23px}
+.sb-body .sb-rest{margin-top:4px;max-width:72ch;font-size:13px;line-height:20px;color:var(--c-muted);text-wrap:pretty}
+.sb-body .sb-dim{margin-top:6px;font-size:12px;line-height:18px;color:var(--c-muted)}
+.sb-body :is(.sb-now,.sb-rest,.sb-ask) code{padding:1px 4px;border-radius:4px;background:color-mix(in srgb,var(--c-ink) 7%,transparent);font:.9em/1.4 var(--mono)}
+.sb-ask{--tone:var(--c-warn);margin:0 -10px;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--tone) 11%,transparent)}
+.sb-bad{--tone:var(--c-bad)}
+.sb-ask b{display:block;font-size:12px;line-height:18px;font-weight:600;color:var(--tone)}
+.sb-ask p{font-size:14px;line-height:21px;max-width:68ch}
+.sb-exact{white-space:pre-wrap}
+.sb-bad p{font-size:13px;line-height:19px}
+.sb-ask+.sb-rest{margin-top:8px}
+.sb-facts{display:grid;gap:4px;margin-top:12px;font-size:12.5px;line-height:19px}
+.sb-facts>:is(div,li){display:grid;grid-template-columns:64px minmax(0,1fr) auto;column-gap:10px}
+.sb-facts :is(dt,.sb-verb,.sb-when){font-size:12px;color:var(--c-muted)}
+.sb-facts dd{max-width:72ch;color:color-mix(in srgb,var(--c-ink) 88%,var(--c-muted))}
+.sb-facts code{font:11.5px/19px var(--mono)}
+.sb-facts .sb-prose{grid-column:span 2}
+.sb-facts .sb-prose+.sb-when{grid-column:3}
+.sb-quiet{color:var(--c-muted)}
+.sb-when{white-space:nowrap}
+.sb-when b{font-weight:500;color:var(--c-bad)}
+.sb-body>:first-child{margin-top:0}
+.sb-body .sb-clamp{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.sb-ft{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;margin-top:8px;font-size:12px;color:var(--c-muted)}
+.sb-toggle,.sb-act{display:inline-flex;align-items:center;gap:6px;height:var(--bh);padding:0 8px;border-radius:6px;white-space:nowrap;user-select:none}
+.sb-toggle{min-width:0;max-width:calc(100% + 8px);margin-left:-8px}
+.sb-toggle>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.sb-toggle[aria-expanded="true"] .l-chev{rotate:225deg;margin-bottom:-2px}
+:is(.sb-toggle,.sb-act):hover{background:var(--c-hover);color:var(--c-ink)}
+.sb-toggle:hover .l-chev{opacity:.95}
+.sb-acts{display:flex;align-items:center;gap:2px;margin:0 -8px 0 auto}
+.sb-acts .r-icon{width:var(--bh);height:var(--bh)}
+.sb-go{color:var(--c-ink);font-weight:500}
+.sb-more{margin-top:6px;padding:8px 0 4px;border-top:1px solid var(--c-line)}
+.sb-more .sb-facts{margin-top:0}
+.sb-more .sb-facts+.sb-facts{margin-top:8px}
+@container ledger (max-width:420px){.sb-body{padding-left:8px}.sb-facts>:is(div,li){grid-template-columns:58px minmax(0,1fr) auto;column-gap:8px}}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -186,6 +224,133 @@ function briefActionRows(actions) {
 		}
 	}
 	return rows;
+}
+var REDACTED = "[redacted]";
+function isRedacted(raw) {
+	return typeof raw === "string" && raw.includes(REDACTED) && !/[\p{L}\p{N}]/u.test(raw.replaceAll(REDACTED, ""));
+}
+var DELIVERY = ["routed", "waking", "queued"].map((state) => `delivery: ${state} · `);
+function beforeDelivery(text) {
+	const whole = text.search(/ delivery: (?:routed|waking|queued) · /);
+	if (whole >= 0) return text.slice(0, whole);
+	const at = text.lastIndexOf(" d"), tail = text.slice(at + 1), start = tail.replace(/(?:…|\.{3})$/, "");
+	if (at < 0 || !DELIVERY.some((line) => line.startsWith(start))) return text;
+	const words = text.slice(0, at).trimEnd();
+	return /[.!?…]$/.test(words) ? words : start === tail ? text : `${words}…`;
+}
+function humanText(raw) {
+	if (typeof raw !== "string" || isRedacted(raw)) return null;
+	let text = raw.replace(/\s+/g, " ").trim();
+	if (text.startsWith("⌖ ")) {
+		const words = text.indexOf("› ");
+		text = words < 0 ? "" : beforeDelivery(text.slice(words + 2));
+	}
+	text = text.replace(/ ?<!-- SCOUT .*$/, "").replace(/ ?\((?:From|For your information, from) \S+ through Scout\..*$/, "").replace(/^#{1,6} /, "").trim();
+	return /[\p{L}\p{N}]/u.test(text) && !isRedacted(text) ? text : null;
+}
+var folded = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+function repeats(text, shown) {
+	const a = folded(text), b = folded(shown);
+	return a === b || a.length >= 16 && b.startsWith(a);
+}
+function sameText(a, b) {
+	return Boolean(a && b) && (repeats(a, b) || repeats(b, a));
+}
+function newWords(text, shown) {
+	if (!text || !shown) return text;
+	if (repeats(text, shown)) return null;
+	const opening = shown.replace(/[\s.!?]+$/, "");
+	if (!text.toLowerCase().startsWith(opening.toLowerCase())) return text;
+	return /^[.!?]+\s+(.*[\p{L}\p{N}].*)$/su.exec(text.slice(opening.length))?.[1] ?? text;
+}
+function splitLead(text) {
+	if (text.length <= 140) return [text, null];
+	for (const stop of text.matchAll(/[.!?](?= +[\p{Lu}`"“(])/gu)) {
+		const end = stop.index + 1;
+		if (end > 200) break;
+		if (end >= 24 && !/\s\d+$/.test(text.slice(0, end - 1))) return [text.slice(0, end), text.slice(end).trim()];
+	}
+	return [text, null];
+}
+function placeOf(repo, branch) {
+	if (!repo || !branch)
+		return { repo, branch };
+	const r = folded(repo), b = folded(branch);
+	if (r === b || r.includes(" ") && b.endsWith(` ${r}`))
+		return { repo: null, branch };
+	if (b.includes(" ") && r.endsWith(` ${b}`))
+		return { repo, branch: null };
+	return { repo, branch };
+}
+var PATH = /(^|[\s"'=(])((?:~|\/(?:Users|home|private|tmp|var|Volumes|opt|usr|mnt|root|srv|workspaces?))\/[^\s"'`;|&<>()]*)/g;
+function shortPaths(text, folders = []) {
+	const roots = folders.map((folder) => folder?.replace(/\/+$/, "")).filter((root) => Boolean(root)).flatMap((root) => [root, root.replace(/^\/(?:Users|home)\/[^/]+(?=\/)/, "~")]);
+	let out = text;
+	for (const path of roots) {
+		const at = `(^|[\\s"'=(:])${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
+		out = out.replace(new RegExp(`${at}/(?=[^\\s"'])`, "g"), "$1").replace(new RegExp(`${at}/?(?=$|[\\s"';&|)])`, "g"), "$1.");
+	}
+	return out.replace(PATH, (all, before, path) => {
+		const parts = path.split("/").filter(Boolean);
+		return path.includes(REDACTED) || parts.length <= 3 && path.length <= 32 ? all : `${before}…/${parts.at(-1)}`;
+	}).replace(/\bgit -C (["']?)\.\1 /g, "git ").replace(/^cd (["']?)\.\1 ?(?:&&|;) ?/, "");
+}
+function verbOf(kind, tool) {
+	if (kind === "command" || /^(?:bash|exec_command|(?:local_)?shell|shell_command|run(?:_command)?)$/i.test(tool)) return ["Ran", "Running", "Run", "command"];
+	if (kind === "file_change" || /^(?:(?:multi|notebook)?edit|write)(?:_file)?$|^apply_patch$/i.test(tool)) return ["Edited", "Editing", "Edit", "file"];
+	if (kind === "subagent") return ["Delegated", "Delegating", "Delegate", "task"];
+	if (/^(?:read|view)(?:_file)?$/i.test(tool)) return ["Read", "Reading", "Read", "file"];
+	if (/grep|glob|search/i.test(tool)) return ["Searched", "Searching", "Search", "query"];
+	return ["Used", "Using", "Use", "tool"];
+}
+function briefSteps(actions, folders) {
+	return briefActionRows(actions).map((row) => {
+		const status = row.status === "failed" || row.status === "running" ? row.status : "done";
+		const base = { full: row.text, status, count: row.count, at: row.at };
+		if (!row.tool || row.target && row.target !== row.text)
+			return { ...base, verb: "", text: row.text, prose: true };
+		const verb = verbOf(row.kind, row.tool), word = verb[status === "running" ? 1 : status === "failed" ? 2 : 0];
+		if (isRedacted(row.text))
+			return { ...base, verb: word, text: `redacted ${verb[3]}`, prose: true, vague: true };
+		const tool = row.tool.split("__").at(-1), named = verb[0] === "Used";
+		if (!row.detailed)
+			return named || verb[3] === "query" ? { ...base, verb: word, text: tool, prose: false } : { ...base, verb: word, text: `a ${verb[3]}`, prose: true, vague: true };
+		const target = shortPaths(row.text, folders);
+		return { ...base, verb: word, text: named ? `${tool} ${target}` : target, prose: row.kind === "subagent" };
+	});
+}
+var WORD = `(?:"[^"]*"|'[^']*'|\\S+)`;
+var CHANGE_FOLDER = new RegExp(`^cd ${WORD} ?(?:&&|;) ?`);
+var GIT_OPTIONS = new RegExp(`^git(?: (?:-[Cc] ${WORD}|--(?:no-pager|git-dir=\\S+|work-tree=\\S+)))+ `);
+function commandName(command) {
+	const run = command.replace(CHANGE_FOLDER, "").replace(GIT_OPTIONS, "git ");
+	if (/^(?:set|for|while|until|if|case|export|function)\s|^[({[]/.test(run))
+		return "a script";
+	const words = [];
+	for (const word of run.split(/\s(?:&&|\|\|?|<<)|;/)[0].split(" ")) {
+		if (!words.length && /^\w+=/.test(word)) continue;
+		if (words.length === 3 || /^[-"'$<>(]/.test(word)) break;
+		words.push(word.startsWith("@") ? word : word.replace(/^.*\/(?=.)/, ""));
+	}
+	return words.join(" ") || "a command";
+}
+function briefNotice(raw, errored, folders) {
+	const line = raw?.trim();
+	if (!line) return null;
+	const read = (pattern) => pattern.exec(line);
+	let hit = read(/^Failed (\S+?)(?: \(exit (-?\d+)\))?(?:: ([^]+))?$/);
+	if (hit)
+		return { label: `${hit[1]} failed${hit[2] ? `, exit ${hit[2]}` : ""}`, text: hit[3] ? shortPaths(hit[3], folders) : "", tone: "bad" };
+	hit = read(/^Awaiting approval for ([^:]+)(?:: ([^]+))?$/);
+	if (hit)
+		return { label: `Approve ${hit[1]}?`, text: hit[2] ?? "", tone: "ask" };
+	hit = read(/^Awaiting (?:answer|choice)(?: \([^)]*\))?: ([^]+)$/);
+	if (hit)
+		return { label: "Question for you", text: hit[1], tone: "ask" };
+	hit = read(/^Blocker: ([^]+)$/);
+	if (hit)
+		return { label: "Blocked", text: hit[1], tone: "ask" };
+	return { label: null, text: line, tone: errored ? "bad" : "ask" };
 }
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
@@ -788,6 +953,68 @@ function coin(r) {
 	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
 	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
 }
+var inline = (text) => text.split(/(`[^`]+`)/).map((part) => /^`[^`]+`$/.test(part) ? `<code>${esc(part.slice(1, -1))}</code>` : esc(part.replace(/!?\[([^\]]*)\]\([^)\s]*\)/g, "$1").replace(/\*\*|`/g, ""))).join("");
+var fact = (label, value, clamp = false) => `<div><dt>${esc(label)}</dt><dd${clamp ? ' class="sb-clamp"' : ""}>${value}</dd></div>`;
+var also = (n) => fact("Also", `<span class="sb-exact">${n.label ? `<span class="sb-quiet">${esc(n.label)}</span> ` : ""}${esc(n.text)}</span>`);
+function filesHtml(files, total) {
+	if (!files.length) return esc(plural(total, "file"));
+	const base = (path) => path.split("/").at(-1);
+	const shown = files.slice(0, 8).map((path) => {
+		const name = files.some((other) => other !== path && base(other) === base(path)) ? path.split("/").slice(-2).join("/") : base(path);
+		return `<code title="${esc(path)}">${esc(name)}</code>`;
+	});
+	return shown.join(", ") + (total > shown.length ? ` <span class="sb-quiet">and ${total - shown.length} more</span>` : "");
+}
+function stepsHtml(steps) {
+	let last = "";
+	return `<ol class="sb-facts" aria-label="Recent steps, newest first">${steps.map((step) => {
+		const when = typeof step.at === "number" ? age(step.at) : "", time = when && when !== last ? `<time>${esc(when)}</time>` : "";
+		last = when || last;
+		const note = [step.status === "failed" ? "<b>failed</b>" : step.status === "running" && !step.verb ? "running" : "", time].filter(Boolean).join(" · ");
+		const text = esc(step.text), times = step.count > 1 ? ` <span class="sb-quiet">×${step.count}</span>` : "";
+		const body = `${step.prose ? `<span${step.vague ? ' class="sb-quiet"' : ""}>${text}</span>` : `<code>${text}</code>`}${times}`;
+		return `<li${step.full === step.text ? "" : ` title="${esc(step.full)}"`}>${step.verb ? `<span class="sb-verb">${step.verb}</span><span>${body}</span>` : `<span class="sb-prose">${body}</span>`}<span class="sb-when">${note}</span></li>`;
+	}).join("")}</ol>`;
+}
+function digest(steps, changed, others, state) {
+	const now = steps[0], count = steps.reduce((sum, step) => sum + step.count, 0);
+	const activity = now?.status === "running" && state === "working" && now.verb ? `${now.verb} ${now.verb === "Running" && !now.prose ? commandName(now.text) : now.text}` : now?.status === "failed" && state !== "errored" ? "Last step failed" : count ? plural(count, "recent step") : null;
+	return [others ? plural(others, "more request") : null, activity, changed ? `${plural(changed, "file")} changed` : null].filter(Boolean).join(" · ") || "First ask";
+}
+function briefBody(d) {
+	const b = d.brief, state = b?.activity?.state ?? d.state, rawIntent = b ? b.latestIntent : d.headline;
+	const folders = [b?.cwd, b?.workspace?.repoRoot];
+	const blockers = b?.blockers?.length ? b.blockers : d.blockers ?? [];
+	const stopped = state === "waiting_for_approval" || state === "errored";
+	const notices = blockers.map((line) => briefNotice(line, state === "errored", folders)).filter((n) => n !== null).filter((n) => stopped || n.tone === "ask");
+	const [notice, ...others] = notices;
+	const goal = humanText(b?.goal ?? d.goal), said = humanText(rawIntent);
+	const told = said && notice?.text && said.endsWith(notice.text) ? humanText(said.slice(0, -notice.text.length)) : said;
+	const intent = newWords(newWords(told, d.title), notice?.text);
+	const goalIsNew = !sameText(goal, d.title) && !sameText(goal, said);
+	const now = intent ?? (goalIsNew && !said ? goal : null);
+	const [lead, rest] = now ? splitLead(now) : [null, null];
+	const ask = goalIsNew && goal !== now ? goal : null;
+	const fullAsk = !ask && goal && sameText(goal, d.title) && !sameText(goal, said) && goal.length > d.title.length + 8 ? goal : null;
+	const steps = briefSteps(b?.recentActions ?? [], folders).reverse();
+	const changed = b?.workspace?.changedCount ?? 0;
+	const more = steps.length > 0 || changed > 0 || others.length > 0 || Boolean(fullAsk);
+	const open = more && (d.open ?? (!now && !notice));
+	const clamp = more && !open;
+	const p = (cls, html, clamped = false) => `<p class="${cls}${clamped ? " sb-clamp" : ""}">${html}</p>`;
+	const words = lead ? notice?.tone === "ask" ? p("sb-rest", inline(now), clamp) : p("sb-now", inline(lead)) + (rest ? p("sb-rest", inline(rest), clamp) : "") : b && !notice && !said ? p("sb-dim", isRedacted(rawIntent) ? "The latest update is redacted." : "No recent update to show.") : "";
+	const facts = (list) => list.length ? `<dl class="sb-facts">${list.join("")}</dl>` : "";
+	const alert = notice ? `<div class="sb-ask${notice.tone === "bad" ? " sb-bad" : ""}">${notice.label ? `<b>${esc(notice.label)}</b>` : ""}${notice.text ? `<p class="sb-exact">${esc(notice.text)}</p>` : ""}</div>` : "";
+	const label = more ? digest(steps, changed, others.length, state) : "";
+	const toggle = more ? ctrl("detail", `${open ? "Hide" : "Show"} details: ${label}`, "sb-toggle", `<span>${esc(label)}</span>${CHEV}`, ` aria-expanded="${open}"`) : "";
+	const build = d.build ? `<span>${esc(d.build)}</span>` : "";
+	const html = `<div class="sb-body">${alert}${words}${ask ? facts([fact("First ask", inline(ask), clamp)]) : ""}` + (d.loading && !b ? p("sb-dim", "Reading session…") : "") + (d.error ? `<p class="sb-dim" role="status">${esc(d.error)}</p>` : "") + (toggle || build || d.actions ? `<footer class="sb-ft">${toggle}${build}${d.actions ? `<span class="sb-acts">${d.actions}</span>` : ""}</footer>` : "") + (open ? `<div class="sb-more">${facts([
+		...fullAsk ? [fact("First ask", inline(fullAsk))] : [],
+		...others.map(also),
+		...changed ? [fact("Changed", filesHtml(b?.workspace?.dirtyFiles ?? [], changed))] : []
+	])}${steps.length ? stepsHtml(steps) : ""}</div>` : "") + "</div>";
+	return { html, open };
+}
 var CAP = Math.max(ROW_CAP, 6);
 var SPIN = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.6-3.7L13 5.8M13 2.6v3.2H9.8"/></svg>`;
 var view = { kind: "loading", what: "radar" };
@@ -796,6 +1023,8 @@ var mode = "local";
 var busy = false;
 var openKey = null;
 var expanded = false;
+var detail = null;
+var detailShown = false;
 var briefs = new Map;
 var card = new Card("Radar", draw);
 card.onSelect = (k) => {
@@ -816,7 +1045,14 @@ var isWait = (s) => s.activity?.state === "waiting_for_approval" || Boolean(s.ap
 var markOf = (st, wait = false) => wait || st === "waiting_for_approval" ? "waiting" : st === "working" ? "working" : st === "errored" ? "failed" : "idle";
 var ageOf = (a) => typeof a?.lastActivityAt === "number" ? age(a.lastActivityAt) : typeof a?.ageSeconds === "number" ? age(Date.now() - a.ageSeconds * 1000) : "";
 var repoOf = (repo, cwd) => str(repo) ?? (str(cwd)?.replace(/\/+$/u, "").split("/").pop() ?? null);
-var repoAt = (repo, br, cwd) => [repoOf(repo, cwd), str(br)].filter(Boolean).join(" @ ") || null;
+var placeName = (repo, br, cwd) => {
+	const p = placeOf(repoOf(repo, cwd), str(br));
+	return [p.repo, p.branch].filter(Boolean).join(" @ ") || null;
+};
+var titleOf = (title, goal) => {
+	const t = humanText(title), g = cut(humanText(goal), 120), start = t?.replace(/(?:…|\.{3})$/, "");
+	return !t || g && start !== t && g.length > t.length && g.startsWith(start) ? g : t;
+};
 var refOf = (id, nodeId = null) => {
 	const n = str(id?.nodeId) ?? nodeId;
 	return n && str(id?.harness) && str(id?.nativeSessionId) ? `${n}/${id.harness}/${id.nativeSessionId}` : null;
@@ -838,8 +1074,10 @@ var bucketsOf = (v) => {
 	return { need, run, err, rest, all: [...need, ...run, ...err, ...rest] };
 };
 var footMore = (more, count, cap = CAP) => more > 0 ? ctrl("more", `Show ${more} more`, "l-more", `Show ${more} more ${CHEV}`) : expanded && count > cap ? ctrl("less", "Show fewer", "l-more l-less", `Show fewer ${CHEV}`) : "";
-var subHtml = (h, repo, br, host, title) => {
-	const p = [h && esc(h), repo && (repo !== title || br) ? br ? `${esc(repo)} <code>@${esc(br)}</code>` : esc(repo) : br ? `<code>@${esc(br)}</code>` : null, host && esc(host)].filter(Boolean);
+var subHtml = (h, rawRepo, rawBranch, host, title) => {
+	const { repo, branch } = placeOf(rawRepo ?? null, rawBranch ?? null);
+	const place = title === placeName(repo, branch) ? null : [repo && (repo !== title || branch) ? esc(repo) : null, branch ? `<code>@${esc(branch)}</code>` : null].filter(Boolean).join(" ");
+	const p = [h && esc(h), place, host && esc(host)].filter(Boolean);
 	return p.length ? `<span class="r-sub">${p.join(" · ")}</span>` : "";
 };
 var barHtml = (sweep, link) => !card.can("tools") || sweep ? link ? `<span class="r-ctrl">${link}</span>` : "" : `<span class="r-ctrl"><div class="r-seg" role="group" aria-label="Radar scope">${[["local", "Local"], ["fleet", "Fleet"], ["hosts", "Hosts"]].map(([m, l]) => ctrl(`mode:${m}`, `${l} radar`, "r-seg-b", l, ` aria-pressed="${mode === m}"`)).join("")}</div>${ctrl("mode:refresh", "Refresh radar", "r-icon", SPIN, ` aria-busy="${busy}"`)}${link}</span>`;
@@ -884,12 +1122,16 @@ function act(key) {
 		snap(arg === "fleet" || arg === "hosts" || arg === "local" ? arg : mode);
 	else if (verb === "row" || verb === "host") {
 		openKey = openKey === arg ? null : arg;
+		detail = null;
 		card.render();
 		if (verb === "row" && openKey && view.kind === "radar" && !view.sweep && card.can("tools")) {
 			const hit = bucketsOf(view).all.find((s) => keyOf(s) === openKey), ref = refOf(hit?.identity, view.nodeId);
 			if (ref)
 				peek(ref, hit?.host && !hit.local ? hit.host : str(input.on), false);
 		}
+	} else if (verb === "detail") {
+		detail = !detailShown;
+		card.render();
 	} else if (verb === "more" || verb === "less") {
 		expanded = verb === "more";
 		card.render();
@@ -935,6 +1177,7 @@ function hydrate(res, asked) {
 	const sc = res.structuredContent ?? {};
 	openKey = null;
 	expanded = false;
+	detail = null;
 	if (sc.mode === "hosts" || Array.isArray(sc.machines) && !Array.isArray(sc.sessions) && !Array.isArray(sc.workingNow)) {
 		mode = "hosts";
 		view = { kind: "hosts", machines: sc.machines ?? [] };
@@ -967,25 +1210,21 @@ function hydrate(res, asked) {
 	}
 	card.render();
 }
-function briefDrawer(d) {
-	const b = d.brief, wait = d.wait ?? (b?.activity?.state === "waiting_for_approval" ? str(b.blockers?.[0]) : null);
-	const goal = str(b?.goal) ?? str(d.goal), doing = str(b?.latestIntent) ?? (d.doing !== goal ? str(d.doing) : null);
-	const chg = b?.workspace?.changedCount ? `${plural(b.workspace.changedCount, "file")} changed${b.workspace.dirtyFiles?.length ? ` (${b.workspace.dirtyFiles.slice(0, 3).map((f) => f.split("/").pop()).join(", ")}${b.workspace.changedCount > 3 ? "…" : ""})` : ""}` : null;
-	const steps = briefActionRows(b?.recentActions ?? []).slice(-3).reverse();
-	const scope = [...goal && doing && goal !== doing ? [["Goal", goal]] : [], ...chg ? [["Files", chg]] : []];
-	const sec = (h, li) => li.length ? `<section><h4>${h}</h4><ul>${li.join("")}</ul></section>` : "";
-	const lists = sec("Scope", scope.map(([k, val]) => `<li><span>${esc(val)}</span><span>${esc(k)}</span></li>`)) + sec("Last steps", steps.map((st) => `<li><span>${esc(st.text + (st.count > 1 ? ` ×${st.count}` : ""))}</span><time>${esc(typeof st.at === "number" ? age(st.at) : "")}</time></li>`));
-	const who = [d.harness, d.where, d.host, buildTag()].filter(Boolean).join(" · ");
-	return `<div class="l-detail r-well">${wait ? `<p class="l-q">${esc(wait)}</p>` : ""}${doing || goal ? `<p class="l-said">${esc(doing ?? goal)}</p>` : ""}` + (lists ? `<div class="l-lists">${lists}</div>` : "") + (d.loading && !b ? `<p class="l-dim">Reading session…</p>` : "") + (d.error ? `<p class="l-dim" role="status">${esc(d.error)}</p>` : "") + `<footer><span class="l-who">${esc(who)}</span>` + (d.reload && card.can("tools") ? ctrl(d.reload, "Refresh session", "l-link", d.loading ? "Refreshing…" : "Refresh") : d.askPeek && card.can("message") ? ctrl(d.askPeek, "Peek in chat", "l-link", "Peek in chat") : "") + (card.web && d.path ? ctrl(`open:${d.path}`, "Open session", "l-link l-main", `Open session ${ARROW}`) : "") + `</footer></div>`;
+function drawBrief(d) {
+	const refresh = d.reload && card.can("tools") ? ctrl(d.reload, d.loading ? "Refreshing session" : "Refresh session", "r-icon", SPIN, ` title="Refresh" aria-busy="${Boolean(d.loading)}"`) : d.askPeek && card.can("message") ? ctrl(d.askPeek, "Peek in chat", "sb-act", "Peek in chat") : "";
+	const open = card.web && d.path ? ctrl(`open:${d.path}`, "Open session", "sb-act sb-go", `Open session ${ARROW}`) : "";
+	const body = briefBody({ ...d, open: detail, build: buildTag(), actions: refresh + open });
+	detailShown = body.open;
+	return body.html;
 }
 function drawRow(s, v) {
 	const key = keyOf(s), isOpen = openKey === key, wait = isWait(s), mark = markOf(s.activity?.state, wait);
-	const title = str(s.title) ?? str(s.goal) ?? str(s.headline) ?? str(s.agentNickname) ?? repoAt(s.repoName, s.branch, s.cwd) ?? "Session";
-	const repo = repoOf(s.repoName, s.cwd), waitFor = str(s.approval) ?? (wait ? str(s.blockers?.[0]) : null), hl = str(s.headline) !== title ? str(s.headline) : null;
-	const word = wait ? cut(waitFor) ?? "Waiting on you" : mark === "failed" ? "Errored" : mark === "working" ? cut(hl, 46) ?? radarDeliveryLabel(s.delivery) ?? "Working" : radarDeliveryLabel(s.delivery) ?? "";
+	const title = titleOf(s.title, s.goal) ?? humanText(s.headline) ?? str(s.agentNickname) ?? placeName(s.repoName, s.branch, s.cwd) ?? "Session";
+	const repo = repoOf(s.repoName, s.cwd), waitFor = str(s.approval) ?? (wait ? str(s.blockers?.[0]) : null), hl = newWords(humanText(s.headline), title);
+	const word = isOpen && wait ? "Waiting on you" : isOpen && mark === "working" ? "Working" : wait ? cut(waitFor) ?? "Waiting on you" : mark === "failed" ? "Errored" : mark === "working" ? cut(hl, 46) ?? radarDeliveryLabel(s.delivery) ?? "Working" : radarDeliveryLabel(s.delivery) ?? "";
 	const now = wait ? `<span class="l-pill" title="${esc(waitFor ?? word)}"><i class="l-wait"></i><span>${esc(word)}</span></span>` : word ? `<span class="l-quiet" title="${esc(hl ?? word)}">${esc(word)}</span>` : "";
 	const host = s.host && !s.local ? s.host : str(input.on), path = pathOf(s.identity, host), ref = refOf(s.identity, v.nodeId), entry = ref ? briefs.get(ref) : undefined, peekKey = !v.sweep && ref ? `peek:${ref}|${host ?? ""}` : null;
-	return `<li class="l-item m-${mark}${isOpen ? " l-open" : ""}">${ctrl(`row:${key}`, [title, hName(s.identity?.harness), word || "Idle"].filter(Boolean).join(", "), "l-row", `${coin({ harness: s.identity?.harness ?? null, name: repo ?? title, mark })}<span class="r-main"><span class="r-title" title="${esc(title)}">${esc(title)}</span>${subHtml(hName(s.identity?.harness), repo, str(s.branch), v.fleet && s.host && !s.local ? s.host : null, title)}</span><span class="l-now">${now}</span><time>${esc(ageOf(s.activity))}</time>${CHEV}`, ` aria-expanded="${isOpen}"`)}${card.web && path ? ctrl(`open:${path}`, `Open session: ${title}`, "l-jump", ARROW) : ""}${isOpen ? briefDrawer({ brief: entry?.data, loading: entry?.loading, error: entry?.error, goal: s.goal, doing: s.headline, wait: waitFor, where: repoAt(entry?.data?.workspace?.repoName ?? s.repoName, entry?.data?.workspace?.branch ?? s.branch, entry?.data?.cwd ?? s.cwd), harness: hName(s.identity?.harness), host, path, reload: peekKey, askPeek: !card.can("tools") ? peekKey : null }) : ""}</li>`;
+	return `<li class="l-item m-${mark}${isOpen ? " l-open" : ""}">${ctrl(`row:${key}`, [title, hName(s.identity?.harness), word || "Idle"].filter(Boolean).join(", "), "l-row", `${coin({ harness: s.identity?.harness ?? null, name: repo ?? title, mark })}<span class="r-main"><span class="r-title" title="${esc(title)}">${esc(title)}</span>${subHtml(hName(s.identity?.harness), repo, str(s.branch), v.fleet && s.host && !s.local ? s.host : null, title)}</span><span class="l-now">${now}</span><time>${esc(ageOf(s.activity))}</time>${CHEV}`, ` aria-expanded="${isOpen}"`)}${card.web && path && !isOpen ? ctrl(`open:${path}`, `Open session: ${title}`, "l-jump", ARROW) : ""}${isOpen ? drawBrief({ brief: entry?.data, title, state: wait ? "waiting_for_approval" : s.activity?.state, goal: s.goal, headline: s.headline, blockers: waitFor ? [waitFor] : s.blockers, loading: entry?.loading, error: entry?.error, path, reload: peekKey, askPeek: !card.can("tools") ? peekKey : null }) : ""}</li>`;
 }
 function drawRadar(v) {
 	const { need, run, err, rest, all } = bucketsOf(v), live = need.length + run.length + err.length;
@@ -1021,9 +1260,12 @@ function draw() {
 	if (view.kind === "radar") return drawRadar(view) + fb;
 	if (view.kind === "session") {
 		const b = view.brief, wait = b.activity?.state === "waiting_for_approval", mark = markOf(b.activity?.state, wait);
-		const title = str(b.title) ?? cut(b.goal, 90) ?? "Session", repo = repoOf(b.workspace?.repoName, b.cwd), word = wait ? cut(b.blockers?.[0]) ?? "Waiting on you" : mark === "working" ? "Working" : str(b.activity?.state) ?? "Idle";
-		const now = wait ? `<span class="l-pill"><i class="l-wait"></i><span>${esc(word)}</span></span>` : `<span class="l-quiet">${esc(word)}</span>`;
-		return `<section class="ledger r-frame" aria-label="Scout session"><ul class="l-rows"><li class="l-item m-${mark} l-open"><div class="l-row">${coin({ harness: b.identity?.harness ?? null, name: repo ?? title, mark })}<span class="r-main"><span class="r-title" title="${esc(title)}">${esc(title)}</span>${subHtml(hName(b.identity?.harness), repo, str(b.workspace?.branch), view.host, title)}</span><span class="l-now">${now}</span><time>${esc(ageOf(b.activity))}</time><span></span></div>${briefDrawer({ brief: b, loading: view.loading, error: view.stale ? "Refresh failed. Showing the previous brief." : null, where: repoAt(b.workspace?.repoName, b.workspace?.branch, b.cwd), harness: hName(b.identity?.harness), host: view.host, path: pathOf(b.identity, view.host), reload: view.ref ? "reload" : null })}</li></ul></section>${fb}`;
+		const repo = repoOf(b.workspace?.repoName, b.cwd), branch = str(b.workspace?.branch), harness = hName(b.identity?.harness), seen = ageOf(b.activity);
+		const title = titleOf(b.title, b.goal) ?? placeName(repo, branch) ?? "Session";
+		const word = mark === "working" ? "Working" : mark === "failed" ? "Errored" : b.activity?.state === "unknown" ? "Unknown" : "Idle";
+		const now = wait ? `<span class="l-pill"><i class="l-wait"></i><span>Waiting on you</span></span>` : `<span class="l-quiet">${word}</span>`;
+		const body = drawBrief({ brief: b, title, loading: view.loading, error: view.stale ? "Refresh failed. Showing the previous brief." : null, path: pathOf(b.identity, view.host), reload: view.ref ? "reload" : null });
+		return `<section class="ledger r-frame sb-peek" aria-label="Scout session"><article class="m-${mark}"><header class="sb-hd">${coin({ harness: b.identity?.harness ?? null, name: repo ?? title, mark })}<div><h3 class="sb-title" title="${esc(title)}">${esc(title)}</h3>${subHtml(harness, repo, branch, view.host, title)}</div><div class="sb-state">${now}${seen ? `<time title="Last activity">${seen === "now" ? "just now" : `${esc(seen)} ago`}</time>` : ""}</div></header>${body}</article></section>${fb}`;
 	}
 	const upCount = view.machines.filter((m) => m.reach === "answering").length, right = card.web ? ctrl("open:/hosts", "Open Hosts", "l-link", `Hosts ${ARROW}`) : "";
 	const head = `<header class="l-hd">${scoutMark()}<span class="l-sum">${esc(view.machines.length ? `${upCount} of ${plural(view.machines.length, "machine")} answering` : "Hosts")}</span>${barHtml(false, right)}</header>`;
@@ -1035,7 +1277,7 @@ function draw() {
 		const mark = !up ? "cancelled" : (a.working ?? 0) > 0 ? "working" : "idle";
 		const sum = up ? [(a.working ?? 0) > 0 ? `${a.working} working` : "Idle", a.liveSessions ? plural(a.liveSessions, "session") : null].filter(Boolean).join(" · ") : "Not answering";
 		const sub = [m.local ? "this machine" : "mesh host", typeof m.projects?.total === "number" ? plural(m.projects.total, "project") : null].filter(Boolean).join(" · ");
-		const drawer = isOpen ? `<div class="l-detail r-well">${!up && (str(m.error) || str(m.next)) ? `<p class="l-said">${esc([str(m.error), str(m.next)].filter(Boolean).join(" — "))}</p>` : ""}<footer><span class="l-who">${esc([sub, buildTag()].filter(Boolean).join(" · "))}</span>${card.web ? ctrl("open:/hosts", "Open Hosts", "l-link l-main", `Open Hosts ${ARROW}`) : ""}</footer></div>` : "";
+		const drawer = isOpen ? `<div class="sb-body">${!up && (str(m.error) || str(m.next)) ? `<p class="sb-now">${esc([str(m.error), str(m.next)].filter(Boolean).join(" — "))}</p>` : ""}<footer class="sb-ft"><span>${esc([sub, buildTag()].filter(Boolean).join(" · "))}</span>${card.web ? `<span class="sb-acts">${ctrl("open:/hosts", "Open Hosts", "sb-act sb-go", `Open Hosts ${ARROW}`)}</span>` : ""}</footer></div>` : "";
 		return `<li class="l-item m-${mark}${isOpen ? " l-open" : ""}">${ctrl(`host:${key}`, `${name}, ${sum}`, "l-row", `${coin({ harness: null, name, mark })}<span class="r-main"><span class="r-title">${esc(name)}</span>${sub ? `<span class="r-sub">${esc(sub)}</span>` : ""}</span><span class="l-now"><span class="l-quiet">${esc(sum)}</span></span><time></time>${CHEV}`, ` aria-expanded="${isOpen}"`)}${drawer}</li>`;
 	}).join("");
 	return `<section class="ledger r-frame" aria-label="Scout hosts">${head}<ul class="l-rows">${rows}</ul>${footMore(view.machines.length - shown.length, view.machines.length)}</section>${fb}`;
