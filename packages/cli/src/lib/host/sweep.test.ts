@@ -1,0 +1,141 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { buildAncestorPidSet, runHostSweep, SCOUT_HOST_SWEEP_SCHEMA } from "./sweep.ts";
+import type { ProcessRecord } from "./app-lifecycle.ts";
+
+function proc(pid: number, ppid: number, elapsedSeconds: number, args: string): ProcessRecord {
+  const first = args.split(/\s+/)[0] ?? "";
+  return {
+    pid,
+    ppid,
+    elapsedSeconds,
+    command: first,
+    executable: first,
+    args,
+  };
+}
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("runHostSweep (scout.host.sweep/v1)", () => {
+  test("buildAncestorPidSet protects current pid and its ancestor chain", () => {
+    const protectedPids = buildAncestorPidSet(400, [
+      proc(100, 1, 500, "/Applications/Antigravity.app"),
+      proc(200, 100, 400, "/opt/scout/bin/scout mcp"),
+      proc(300, 200, 10, "/bin/zsh -c scout deliver"),
+      proc(400, 300, 1, "bun scout.mjs deliver --apply --sweep"),
+      proc(500, 100, 900, "/opt/scout/bin/scout mcp"),
+    ]);
+    expect([...protectedPids].sort((a, b) => a - b)).toEqual([1, 100, 200, 300, 400]);
+    expect(protectedPids.has(500)).toBe(false);
+  });
+
+  test("syncs Antigravity plugin, removes shadow bun scout binary, recycles stale MCP/studio/sidecar processes, prunes dead sockets, and reaps only idle cardless tmux sessions", async () => {
+    const root = makeTempDir("scout-sweep-");
+    const home = join(root, "home");
+    const pluginsRoot = join(root, "bundled-plugins");
+    const checkoutBin = join(root, "checkout", "packages", "cli", "bin", "scout");
+
+    mkdirSync(dirname(checkoutBin), { recursive: true });
+    writeFileSync(checkoutBin, "#!/usr/bin/env bash\n", "utf8");
+
+    // Active checkout symlink in ~/.local/bin/scout + stale shadow in ~/.bun/bin/scout + broken symlink
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    mkdirSync(join(home, ".bun", "bin"), { recursive: true });
+    mkdirSync(join(home, ".local", "lib", "node_modules", ".bin"), { recursive: true });
+    symlinkSync(checkoutBin, join(home, ".local", "bin", "scout"));
+    writeFileSync(join(home, ".bun", "bin", "scout"), "#!/usr/bin/env bun\n// old 0.12.0\n", "utf8");
+    symlinkSync(join(root, "missing-scout"), join(home, ".local", "lib", "node_modules", ".bin", "scout"));
+
+    // Bundled Antigravity plugin + legacy duplicate on disk
+    mkdirSync(join(pluginsRoot, "antigravity", "sidecars", "scout-events"), { recursive: true });
+    writeFileSync(join(pluginsRoot, "antigravity", "plugin.json"), JSON.stringify({ name: "scout", version: "0.3.0" }), "utf8");
+    writeFileSync(join(pluginsRoot, "antigravity", "sidecars", "scout-events", "bridge.mjs"), "// updated bridge\n", "utf8");
+    mkdirSync(join(home, ".gemini", "config", "plugins", "scout-antigravity"), { recursive: true });
+
+    // Sidecar sockets: 71001 dead, 71002 live (needs recycle after plugin update)
+    const sockDir = join(home, ".openscout", "run", "agy-app");
+    mkdirSync(sockDir, { recursive: true });
+    writeFileSync(join(sockDir, "71001.sock"), "", "utf8");
+    writeFileSync(join(sockDir, "71002.sock"), "", "utf8");
+    const oldTime = new Date(1_700_000_000_000);
+    utimesSync(join(sockDir, "71002.sock"), oldTime, oldTime);
+
+    const signaled: Array<{ pid: number; signal: string }> = [];
+    const killedTmux: string[] = [];
+    const nowMs = 1_700_010_000_000;
+
+    function dirname(p: string): string {
+      return p.slice(0, p.lastIndexOf("/"));
+    }
+
+    const result = await runHostSweep({
+      home,
+      env: { HOME: home, PATH: `${join(home, ".local", "bin")}:${join(home, ".bun", "bin")}` },
+      selfPid: 9999,
+      now: () => nowMs,
+      cliVersion: "0.12.2",
+      cliSource: "checkout",
+      activeCliPath: join(home, ".local", "bin", "scout"),
+      pluginsRoot,
+      cliDistMtimeMs: nowMs - 60_000,
+      processes: () => [
+        // Ancestor MCP server of selfPid (must be protected!)
+        proc(9998, 1, 7200, "/Users/me/.bun/bin/bun /repo/scout.mjs mcp"),
+        proc(9999, 9998, 2, "bun scout.mjs deliver --apply --sweep"),
+        // Unrelated superseded unbridged MCP server (must be recycled)
+        proc(50001, 1, 7200, "/Users/me/.bun/bin/bun /repo/scout.mjs mcp --direct-stdio"),
+        // Fresh MCP server started 5s ago (must NOT be touched)
+        proc(50002, 1, 5, "/Users/me/.bun/bin/bun /repo/scout.mjs mcp"),
+        // Retired standalone Studio MCP server (must be retired)
+        proc(50003, 1, 99999, "node /Users/me/dev/openscout/studio/bin/scout-studio.mjs mcp --host claude"),
+      ],
+      isPidAlive: (pid) => pid === 71002,
+      signalProcess: (pid, signal) => {
+        signaled.push({ pid, signal });
+      },
+      listTmuxSessions: () => [
+        "canvas-replay-preview", // user session -> untouched
+        "session-my63rhn0-php38x", // idle cardless session -> reaped
+        "session-my80busy-active1", // active flight -> protected
+      ],
+      listActiveFlightIdentifiers: async () => new Set(["session-my80busy-active1"]),
+      killTmuxSession: (name) => {
+        killedTmux.push(name);
+        return true;
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.schema).toBe(SCOUT_HOST_SWEEP_SCHEMA);
+    // Plugin synced + legacy retired
+    expect(readFileSync(join(home, ".gemini", "config", "plugins", "scout", "sidecars", "scout-events", "bridge.mjs"), "utf8"))
+      .toContain("updated bridge");
+    expect(existsSync(join(home, ".gemini", "config", "plugins", "scout-antigravity"))).toBe(false);
+    // Shadow bun binary + broken symlink removed, active checkout symlink preserved
+    expect(existsSync(join(home, ".local", "bin", "scout"))).toBe(true);
+    expect(existsSync(join(home, ".bun", "bin", "scout"))).toBe(false);
+    expect(existsSync(join(home, ".local", "lib", "node_modules", ".bin", "scout"))).toBe(false);
+    // Dead socket pruned
+    expect(existsSync(join(sockDir, "71001.sock"))).toBe(false);
+    // Exact stale processes signaled; ancestor 9998 & fresh 50002 untouched
+    expect(signaled.map((s) => s.pid).sort((a, b) => a - b)).toEqual([50001, 50003, 71002]);
+    // Only idle cardless tmux session reaped
+    expect(killedTmux).toEqual(["session-my63rhn0-php38x"]);
+  });
+});

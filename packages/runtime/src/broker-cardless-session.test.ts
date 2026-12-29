@@ -27,8 +27,12 @@ function newRuntime() {
 
 describe("SCO-070 cardless sessions", () => {
   test("maps cardless harnesses to their default and backup transports", () => {
-    expect(resolveCardlessSessionSpawnTarget(undefined)).toEqual({ harness: "claude", transport: "tmux" });
-    expect(resolveCardlessSessionSpawnTarget("claude")).toEqual({ harness: "claude", transport: "tmux" });
+    expect(resolveCardlessSessionSpawnTarget(undefined)).toEqual({ harness: "claude", transport: "claude_stream_json" });
+    expect(resolveCardlessSessionSpawnTarget("claude")).toEqual({ harness: "claude", transport: "claude_stream_json" });
+    expect(resolveCardlessSessionSpawnTarget("claude", { claudeTransport: "tmux" })).toEqual({
+      harness: "claude",
+      transport: "tmux",
+    });
     expect(resolveCardlessSessionSpawnTarget("claude", { claudeTransport: "claude_stream_json" })).toEqual({
       harness: "claude",
       transport: "claude_stream_json",
@@ -52,9 +56,9 @@ describe("SCO-070 cardless sessions", () => {
       .toEqual({ harness: "claude", transport: "claude_stream_json" });
     expect(resolveCardlessSessionSpawnTarget(undefined, { cwd: folder, isClaudeFolderTrusted: untrusted }))
       .toEqual({ harness: "claude", transport: "claude_stream_json" });
-    // A folder Claude already trusts keeps the interactive tmux default.
+    // Both trusted and untrusted folders now use headless `claude_stream_json` by default.
     expect(resolveCardlessSessionSpawnTarget("claude", { cwd: PROJECT, isClaudeFolderTrusted: () => true }))
-      .toEqual({ harness: "claude", transport: "tmux" });
+      .toEqual({ harness: "claude", transport: "claude_stream_json" });
     // An explicit transport override still wins.
     expect(resolveCardlessSessionSpawnTarget("claude", {
       cwd: folder,

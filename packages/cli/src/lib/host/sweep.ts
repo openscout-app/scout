@@ -1,0 +1,868 @@
+/**
+ * Zero-lingering host sweep (`scout.host.sweep/v1`).
+ *
+ * Ensures dev and production Scout upgrades move the entire local machine
+ * forward together with zero lingering processes, shadow binaries, stale IDE
+ * plugins/sidecars, dead sockets, or orphaned cardless tmux sessions.
+ */
+import { execFile } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+import { resolveBrokerControlUrl } from "@openscout/runtime/config";
+
+import { readProcessTable, type ProcessRecord } from "./app-lifecycle.ts";
+import { resolveCliPackageRoot, resolveCliVersionInfo } from "../shared/version.ts";
+import { findMcpStdioClients } from "./version-drift.ts";
+
+export const SCOUT_HOST_SWEEP_SCHEMA = "scout.host.sweep/v1" as const;
+
+export type HostSweepCategory =
+  | "plugin"
+  | "binary"
+  | "process"
+  | "socket"
+  | "tmux";
+
+export type HostSweepItemStatus =
+  | "applied"
+  | "planned"
+  | "current"
+  | "protected"
+  | "skipped"
+  | "failed";
+
+export type HostSweepActionItem = {
+  category: HostSweepCategory;
+  target: string;
+  action: string;
+  status: HostSweepItemStatus;
+  detail: string;
+  pid?: number;
+};
+
+export type HostSweepResult = {
+  ok: boolean;
+  schema: typeof SCOUT_HOST_SWEEP_SCHEMA;
+  dryRun: boolean;
+  observedAt: string;
+  cliVersion: string;
+  cliSource: string | null;
+  pluginsRoot: string | null;
+  items: HostSweepActionItem[];
+  counts: {
+    pluginsSynced: number;
+    binariesCleaned: number;
+    processesRecycled: number;
+    socketsPruned: number;
+    tmuxReaped: number;
+    failed: number;
+  };
+};
+
+export type HostSweepOptions = {
+  dryRun?: boolean;
+  force?: boolean;
+  /** True when the caller already stopped the broker (e.g. `suite:up` stop window). */
+  brokerStopped?: boolean;
+  skipPlugins?: boolean;
+  skipBinaries?: boolean;
+  skipProcesses?: boolean;
+  skipTmux?: boolean;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  selfPid?: number;
+  now?: () => number;
+  pluginsRoot?: string | null;
+  cliSource?: string | null;
+  activeCliPath?: string | null;
+  cliVersion?: string;
+  cliDistMtimeMs?: number | null;
+  processes?: () => ProcessRecord[] | null;
+  isPidAlive?: (pid: number) => boolean;
+  signalProcess?: (pid: number, signal: NodeJS.Signals) => void;
+  listTmuxSessions?: () => (string[] | null) | Promise<string[] | null>;
+  killTmuxSession?: (sessionName: string) => boolean | Promise<boolean>;
+  listActiveFlightIdentifiers?: () => Promise<Set<string> | null>;
+};
+
+const CARDLESS_TMUX_SESSION_RE = /^session-[a-z0-9]{6,}-[a-z0-9]{4,}$/;
+const ACTIVE_FLIGHT_STATES = new Set(["queued", "waking", "running", "waiting"]);
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function buildAncestorPidSet(
+  selfPid: number,
+  processes: readonly ProcessRecord[],
+): Set<number> {
+  const protectedPids = new Set<number>([1]);
+  if (Number.isInteger(selfPid) && selfPid > 1) {
+    protectedPids.add(selfPid);
+  }
+  const byPid = new Map<number, ProcessRecord>();
+  for (const proc of processes) {
+    byPid.set(proc.pid, proc);
+  }
+  let cursor = selfPid;
+  for (let depth = 0; depth < 32; depth += 1) {
+    const record = byPid.get(cursor);
+    if (!record || record.ppid <= 1 || protectedPids.has(record.ppid)) break;
+    protectedPids.add(record.ppid);
+    cursor = record.ppid;
+  }
+  return protectedPids;
+}
+
+export function resolveBundledPluginsRoot(cliPackageRoot = resolveCliPackageRoot()): string | null {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "plugins"),
+    resolve(here, "..", "plugins"),
+    ...(cliPackageRoot
+      ? [
+          resolve(cliPackageRoot, "dist", "plugins"),
+          resolve(cliPackageRoot, "..", "..", "plugins"),
+        ]
+      : []),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(join(candidate, "antigravity", "plugin.json"))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function resolveCliDistMtimeMs(cliPackageRoot = resolveCliPackageRoot()): number | null {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "build-manifest.json"),
+    resolve(here, "main.mjs"),
+    resolve(here, "..", "build-manifest.json"),
+    ...(cliPackageRoot
+      ? [
+          resolve(cliPackageRoot, "dist", "build-manifest.json"),
+          resolve(cliPackageRoot, "dist", "main.mjs"),
+        ]
+      : []),
+  ];
+  for (const candidate of candidates) {
+    try {
+      return statSync(candidate).mtimeMs;
+    } catch {
+      // Continue.
+    }
+  }
+  return null;
+}
+
+function safeRealpath(targetPath: string): string | null {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function isRetiredStudioMcpArgs(args: string): boolean {
+  const normalized = args.replace(/\\/g, "/");
+  return normalized.includes("/studio/bin/scout-studio.mjs")
+    || /\bscout-studio\.mjs\s+mcp\b/.test(normalized);
+}
+
+function syncDirectoryTree(input: {
+  category: "plugin";
+  target: string;
+  src: string;
+  dest: string;
+  dryRun: boolean;
+  force: boolean;
+  replaceDirectory?: boolean;
+}): HostSweepActionItem {
+  if (!existsSync(input.src)) {
+    return {
+      category: input.category,
+      target: input.target,
+      action: "sync-plugin",
+      status: "skipped",
+      detail: `Bundled source ${input.src} not present.`,
+    };
+  }
+  let isSymlink = false;
+  let brokenSymlink = false;
+  try {
+    isSymlink = lstatSync(input.dest).isSymbolicLink();
+    brokenSymlink = isSymlink && !existsSync(input.dest);
+  } catch {
+    isSymlink = false;
+  }
+  if (isSymlink && !brokenSymlink && !input.force) {
+    return {
+      category: input.category,
+      target: input.target,
+      action: "sync-plugin",
+      status: "current",
+      detail: `Preserved live symlink ${input.dest}.`,
+    };
+  }
+  if (input.dryRun) {
+    return {
+      category: input.category,
+      target: input.target,
+      action: "sync-plugin",
+      status: "planned",
+      detail: brokenSymlink
+        ? `Would replace broken symlink ${input.dest} from ${input.src}.`
+        : `Would sync ${input.dest} from ${input.src}.`,
+    };
+  }
+  try {
+    mkdirSync(dirname(input.dest), { recursive: true });
+    if (isSymlink) {
+      unlinkSync(input.dest);
+    } else if (input.replaceDirectory && existsSync(input.dest)) {
+      rmSync(input.dest, { recursive: true, force: true });
+    }
+    cpSync(input.src, input.dest, { recursive: true, force: true });
+    return {
+      category: input.category,
+      target: input.target,
+      action: "sync-plugin",
+      status: "applied",
+      detail: `Synced ${input.dest}.`,
+    };
+  } catch (error) {
+    return {
+      category: input.category,
+      target: input.target,
+      action: "sync-plugin",
+      status: "failed",
+      detail: `Failed syncing ${input.dest}: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+function syncInstalledHostPlugins(input: {
+  home: string;
+  env: NodeJS.ProcessEnv;
+  pluginsRoot: string | null;
+  dryRun: boolean;
+  force: boolean;
+}): { items: HostSweepActionItem[]; antigravityUpdated: boolean } {
+  const items: HostSweepActionItem[] = [];
+  let antigravityUpdated = false;
+  if (!input.pluginsRoot) {
+    return { items, antigravityUpdated };
+  }
+  const xdgConfig = input.env.XDG_CONFIG_HOME?.trim() || join(input.home, ".config");
+
+  // 1. Antigravity canonical plugin + retire duplicate `scout-antigravity`
+  const agyConfigDir = join(input.home, ".gemini", "config");
+  if (existsSync(agyConfigDir)) {
+    const agyPluginsDir = join(agyConfigDir, "plugins");
+    const agyItem = syncDirectoryTree({
+      category: "plugin",
+      target: "antigravity:scout",
+      src: join(input.pluginsRoot, "antigravity"),
+      dest: join(agyPluginsDir, "scout"),
+      dryRun: input.dryRun,
+      force: input.force,
+      replaceDirectory: true,
+    });
+    items.push(agyItem);
+    if (agyItem.status === "applied") {
+      antigravityUpdated = true;
+    }
+
+    const legacyAgy = join(agyPluginsDir, "scout-antigravity");
+    if (existsSync(legacyAgy)) {
+      if (input.dryRun) {
+        items.push({
+          category: "plugin",
+          target: "antigravity:scout-antigravity",
+          action: "remove-retired-plugin",
+          status: "planned",
+          detail: `Would remove retired duplicate plugin ${legacyAgy}.`,
+        });
+      } else {
+        rmSync(legacyAgy, { recursive: true, force: true });
+        items.push({
+          category: "plugin",
+          target: "antigravity:scout-antigravity",
+          action: "remove-retired-plugin",
+          status: "applied",
+          detail: `Removed retired duplicate plugin ${legacyAgy}.`,
+        });
+      }
+    }
+  }
+
+  // 2. Claude Code installed plugin directory (if installed locally)
+  for (const name of ["openscout", "scout"]) {
+    const claudePluginDest = join(input.home, ".claude", "plugins", name);
+    if (existsSync(claudePluginDest)) {
+      items.push(
+        syncDirectoryTree({
+          category: "plugin",
+          target: `claude:${name}`,
+          src: join(input.pluginsRoot, "claude-code"),
+          dest: claudePluginDest,
+          dryRun: input.dryRun,
+          force: input.force,
+          replaceDirectory: true,
+        }),
+      );
+    }
+  }
+
+  // 3. Skill-directory ADEs (`t3-code`, `cursor`, `opencode`, `hermes`)
+  const skillTargets: Array<{ label: string; pluginDir: string; detectDir: string; skillsDest: string }> = [
+    { label: "t3", pluginDir: "t3-code", detectDir: join(input.home, ".t3"), skillsDest: join(input.home, ".t3", "skills") },
+    { label: "cursor", pluginDir: "cursor", detectDir: join(input.home, ".cursor"), skillsDest: join(input.home, ".cursor", "skills") },
+    { label: "opencode", pluginDir: "opencode", detectDir: join(xdgConfig, "opencode"), skillsDest: join(xdgConfig, "opencode", "skills") },
+    { label: "hermes", pluginDir: "hermes", detectDir: join(input.home, ".hermes"), skillsDest: join(input.home, ".hermes", "skills") },
+  ];
+  for (const target of skillTargets) {
+    if (!existsSync(target.detectDir)) continue;
+    const bundledSkillsDir = join(input.pluginsRoot, target.pluginDir, "skills");
+    if (!existsSync(bundledSkillsDir)) continue;
+    let skillNames: string[] = [];
+    try {
+      skillNames = readdirSync(bundledSkillsDir);
+    } catch {
+      continue;
+    }
+    for (const skillName of skillNames) {
+      const srcSkill = join(bundledSkillsDir, skillName);
+      try {
+        if (!statSync(srcSkill).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      items.push(
+        syncDirectoryTree({
+          category: "plugin",
+          target: `${target.label}:skill:${skillName}`,
+          src: srcSkill,
+          dest: join(target.skillsDest, skillName),
+          dryRun: input.dryRun,
+          force: input.force,
+          replaceDirectory: true,
+        }),
+      );
+    }
+  }
+
+  return { items, antigravityUpdated };
+}
+
+function reconcileShadowBinaries(input: {
+  home: string;
+  env: NodeJS.ProcessEnv;
+  cliSource: string | null;
+  activeCliPath: string | null;
+  dryRun: boolean;
+  force: boolean;
+}): HostSweepActionItem[] {
+  const items: HostSweepActionItem[] = [];
+  const candidateBins = new Set<string>([
+    join(input.home, ".local", "bin", "scout"),
+    join(input.home, ".bun", "bin", "scout"),
+    join(input.home, ".local", "lib", "node_modules", ".bin", "scout"),
+  ]);
+  for (const dir of (input.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    candidateBins.add(join(dir, "scout"));
+  }
+
+  const activeReal = input.activeCliPath ? (safeRealpath(input.activeCliPath) ?? resolve(input.activeCliPath)) : null;
+
+  for (const binPath of candidateBins) {
+    let st;
+    try {
+      st = lstatSync(binPath);
+    } catch {
+      continue;
+    }
+    const isLink = st.isSymbolicLink();
+    const targetExists = existsSync(binPath);
+    if (isLink && !targetExists) {
+      if (input.dryRun) {
+        items.push({
+          category: "binary",
+          target: binPath,
+          action: "remove-broken-shim",
+          status: "planned",
+          detail: `Would remove broken scout symlink ${binPath}.`,
+        });
+      } else {
+        try {
+          unlinkSync(binPath);
+          items.push({
+            category: "binary",
+            target: binPath,
+            action: "remove-broken-shim",
+            status: "applied",
+            detail: `Removed broken scout symlink ${binPath}.`,
+          });
+        } catch (error) {
+          items.push({
+            category: "binary",
+            target: binPath,
+            action: "remove-broken-shim",
+            status: "failed",
+            detail: `Failed removing ${binPath}: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (!activeReal) continue;
+    const candidateReal = safeRealpath(binPath) ?? resolve(binPath);
+    if (candidateReal === activeReal) continue;
+
+    // Shadow binary pointing to a different installation than the active owner.
+    const isBunGlobalShadow = binPath === join(input.home, ".bun", "bin", "scout")
+      || candidateReal.includes("/.bun/install/global/");
+    const isNpmLocalShadow = binPath === join(input.home, ".local", "lib", "node_modules", ".bin", "scout");
+    const canRemoveShadow =
+      (input.cliSource === "checkout" && (isBunGlobalShadow || isNpmLocalShadow))
+      || input.force;
+
+    if (!canRemoveShadow) {
+      items.push({
+        category: "binary",
+        target: binPath,
+        action: "flag-shadow-binary",
+        status: "protected",
+        detail: `Shadow scout binary ${binPath} (-> ${candidateReal}) differs from active ${activeReal}; pass --force to remove.`,
+      });
+      continue;
+    }
+
+    if (input.dryRun) {
+      items.push({
+        category: "binary",
+        target: binPath,
+        action: "remove-shadow-binary",
+        status: "planned",
+        detail: `Would remove shadow scout binary ${binPath} (-> ${candidateReal}).`,
+      });
+    } else {
+      try {
+        unlinkSync(binPath);
+        items.push({
+          category: "binary",
+          target: binPath,
+          action: "remove-shadow-binary",
+          status: "applied",
+          detail: `Removed shadow scout binary ${binPath} (-> ${candidateReal}).`,
+        });
+      } catch (error) {
+        items.push({
+          category: "binary",
+          target: binPath,
+          action: "remove-shadow-binary",
+          status: "failed",
+          detail: `Failed removing ${binPath}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    }
+  }
+
+  return items;
+}
+
+async function defaultListTmuxSessions(): Promise<string[] | null> {
+  try {
+    const { stdout } = await execFileAsync("tmux", ["list-sessions", "-F", "#{session_name}"], {
+      encoding: "utf8",
+      timeout: 3_000,
+    });
+    return stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch (error) {
+    const stderr = typeof (error as { stderr?: unknown })?.stderr === "string"
+      ? ((error as { stderr: string }).stderr).toLowerCase()
+      : "";
+    const code = (error as { code?: unknown })?.code;
+    if (code === "ENOENT" || stderr.includes("no server running") || stderr.includes("error connecting")) {
+      return [];
+    }
+    return null;
+  }
+}
+
+async function defaultKillTmuxSession(sessionName: string): Promise<boolean> {
+  try {
+    await execFileAsync("tmux", ["kill-session", "-t", sessionName], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function defaultListActiveFlightIdentifiers(env: NodeJS.ProcessEnv): Promise<Set<string> | null> {
+  try {
+    const brokerUrl = (env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl()).replace(/\/+$/, "");
+    const response = await fetch(`${brokerUrl}/v1/flights`, {
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as unknown;
+    const flights = Array.isArray(payload)
+      ? payload
+      : Array.isArray((payload as { flights?: unknown })?.flights)
+        ? ((payload as { flights: unknown[] }).flights)
+        : Array.isArray((payload as { items?: unknown })?.items)
+          ? ((payload as { items: unknown[] }).items)
+          : [];
+    const activeIds = new Set<string>();
+    for (const raw of flights) {
+      if (!raw || typeof raw !== "object") continue;
+      const flight = raw as Record<string, unknown>;
+      const state = typeof flight.state === "string" ? flight.state : "";
+      if (!ACTIVE_FLIGHT_STATES.has(state)) continue;
+      for (const field of [flight.targetAgentId, flight.sessionId, (flight.metadata as Record<string, unknown> | undefined)?.targetSessionId]) {
+        if (typeof field === "string" && field.trim()) {
+          activeIds.add(field.trim());
+        }
+      }
+    }
+    return activeIds;
+  } catch {
+    return null;
+  }
+}
+
+export async function runHostSweep(options: HostSweepOptions = {}): Promise<HostSweepResult> {
+  const env = options.env ?? process.env;
+  const home = options.home ?? (env.HOME?.trim() || homedir());
+  const dryRun = Boolean(options.dryRun);
+  const force = Boolean(options.force);
+  const nowMs = (options.now ?? Date.now)();
+  const selfPid = options.selfPid ?? process.pid;
+  const cliInfo = resolveCliVersionInfo();
+  const cliVersion = options.cliVersion ?? cliInfo.version;
+  const cliSource = options.cliSource !== undefined ? options.cliSource : cliInfo.source;
+  const activeCliPath = options.activeCliPath !== undefined ? options.activeCliPath : cliInfo.executable;
+  const pluginsRoot = options.pluginsRoot !== undefined ? options.pluginsRoot : resolveBundledPluginsRoot();
+  const cliDistMtimeMs = options.cliDistMtimeMs !== undefined ? options.cliDistMtimeMs : resolveCliDistMtimeMs();
+  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const signalProcess = options.signalProcess ?? ((pid: number, sig: NodeJS.Signals) => {
+    process.kill(pid, sig);
+  });
+
+  const items: HostSweepActionItem[] = [];
+
+  // 1. Sync IDE/ADE plugins & skills
+  let antigravityUpdated = false;
+  if (!options.skipPlugins) {
+    const pluginSync = syncInstalledHostPlugins({
+      home,
+      env,
+      pluginsRoot,
+      dryRun,
+      force,
+    });
+    items.push(...pluginSync.items);
+    antigravityUpdated = pluginSync.antigravityUpdated;
+  }
+
+  // 2. Shadow / broken `scout` binary hygiene
+  if (!options.skipBinaries) {
+    items.push(
+      ...reconcileShadowBinaries({
+        home,
+        env,
+        cliSource,
+        activeCliPath,
+        dryRun,
+        force,
+      }),
+    );
+  }
+
+  // 3. Process table sweep + Antigravity sidecar sockets
+  if (!options.skipProcesses) {
+    const processes = options.processes
+      ? options.processes()
+      : (() => {
+          try {
+            return readProcessTable();
+          } catch {
+            return null;
+          }
+        })();
+    const protectedPids = processes ? buildAncestorPidSet(selfPid, processes) : new Set<number>([1, selfPid]);
+    const signaledPids = new Set<number>();
+
+    const terminatePid = (pid: number, target: string, action: string, label: string) => {
+      if (signaledPids.has(pid)) return;
+      if (protectedPids.has(pid)) {
+        items.push({
+          category: "process",
+          target,
+          action,
+          status: "protected",
+          pid,
+          detail: `Skipped ancestor/current process ${label} (pid ${pid}).`,
+        });
+        return;
+      }
+      signaledPids.add(pid);
+      if (dryRun) {
+        items.push({
+          category: "process",
+          target,
+          action,
+          status: "planned",
+          pid,
+          detail: `Would recycle ${label} (pid ${pid}).`,
+        });
+        return;
+      }
+      try {
+        signalProcess(pid, "SIGTERM");
+        items.push({
+          category: "process",
+          target,
+          action,
+          status: "applied",
+          pid,
+          detail: `Recycled ${label} (pid ${pid}).`,
+        });
+      } catch (error) {
+        items.push({
+          category: "process",
+          target,
+          action,
+          status: "failed",
+          pid,
+          detail: `Failed recycling ${label} (pid ${pid}): ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    };
+
+    if (processes) {
+      // 3a. Retired standalone Studio MCP servers
+      for (const proc of processes) {
+        if (isRetiredStudioMcpArgs(proc.args)) {
+          terminatePid(
+            proc.pid,
+            `studio-mcp:${proc.pid}`,
+            "retire-studio-mcp",
+            "retired scout-studio.mjs MCP server",
+          );
+        }
+      }
+
+      // 3b. Superseded unbridged `scout mcp` stdio servers
+      const stdioClients = findMcpStdioClients(processes, nowMs, cliDistMtimeMs);
+      for (const client of stdioClients) {
+        if (!client.superseded || client.bridged) continue;
+        terminatePid(
+          client.pid,
+          `mcp-stdio:${client.pid}`,
+          "recycle-mcp-stdio",
+          `superseded ${client.parentHarness} scout mcp server`,
+        );
+      }
+    }
+
+    // 3c. Antigravity App sidecar sockets (`~/.openscout/run/agy-app/<pid>.sock`)
+    const openscoutHome = env.OPENSCOUT_HOME?.trim() || join(home, ".openscout");
+    const agySockDir = env.OPENSCOUT_ANTIGRAVITY_APP_SOCKET_DIR?.trim() || join(openscoutHome, "run", "agy-app");
+    const sidecarBridgePath = join(home, ".gemini", "config", "plugins", "scout", "sidecars", "scout-events", "bridge.mjs");
+    let sidecarMtimeMs: number | null = null;
+    try {
+      sidecarMtimeMs = statSync(sidecarBridgePath).mtimeMs;
+    } catch {
+      sidecarMtimeMs = null;
+    }
+    if (existsSync(agySockDir)) {
+      let sockNames: string[] = [];
+      try {
+        sockNames = readdirSync(agySockDir);
+      } catch {
+        sockNames = [];
+      }
+      for (const name of sockNames) {
+        const match = /^(\d+)\.sock$/.exec(name);
+        if (!match) continue;
+        const sockPid = Number.parseInt(match[1]!, 10);
+        const sockPath = join(agySockDir, name);
+        if (!isPidAlive(sockPid)) {
+          if (dryRun) {
+            items.push({
+              category: "socket",
+              target: sockPath,
+              action: "prune-dead-socket",
+              status: "planned",
+              pid: sockPid,
+              detail: `Would prune dead Antigravity sidecar socket ${sockPath}.`,
+            });
+          } else {
+            try {
+              unlinkSync(sockPath);
+              items.push({
+                category: "socket",
+                target: sockPath,
+                action: "prune-dead-socket",
+                status: "applied",
+                pid: sockPid,
+                detail: `Pruned dead Antigravity sidecar socket ${sockPath}.`,
+              });
+            } catch (error) {
+              items.push({
+                category: "socket",
+                target: sockPath,
+                action: "prune-dead-socket",
+                status: "failed",
+                pid: sockPid,
+                detail: `Failed pruning ${sockPath}: ${error instanceof Error ? error.message : String(error)}`,
+              });
+            }
+          }
+          continue;
+        }
+        let sockMtimeMs: number | null = null;
+        try {
+          sockMtimeMs = statSync(sockPath).mtimeMs;
+        } catch {
+          sockMtimeMs = null;
+        }
+        const sidecarStale = antigravityUpdated
+          || Boolean(sidecarMtimeMs !== null && sockMtimeMs !== null && sidecarMtimeMs > sockMtimeMs + 1_000);
+        if (sidecarStale) {
+          terminatePid(
+            sockPid,
+            `sidecar:scout-events:${sockPid}`,
+            "recycle-sidecar",
+            "stale Antigravity scout-events sidecar",
+          );
+        }
+      }
+    }
+  }
+
+  // 4. Reap idle Scout cardless `tmux` sessions (`session-<ts>-<rand>`)
+  if (!options.skipTmux) {
+    const tmuxSessions = await (options.listTmuxSessions ?? defaultListTmuxSessions)();
+    const cardlessTmux = (tmuxSessions ?? []).filter((name) => CARDLESS_TMUX_SESSION_RE.test(name));
+    if (cardlessTmux.length > 0) {
+      const activeIds = options.brokerStopped
+        ? new Set<string>()
+        : await (options.listActiveFlightIdentifiers ?? (() => defaultListActiveFlightIdentifiers(env)))();
+      if (activeIds === null) {
+        items.push({
+          category: "tmux",
+          target: "tmux:cardless",
+          action: "reap-idle-tmux",
+          status: "skipped",
+          detail: `Skipped reaping ${cardlessTmux.length} cardless tmux session(s): active flight state unavailable.`,
+        });
+      } else {
+        const killTmux = options.killTmuxSession ?? defaultKillTmuxSession;
+        for (const sessionName of cardlessTmux) {
+          if (activeIds.has(sessionName)) {
+            items.push({
+              category: "tmux",
+              target: sessionName,
+              action: "reap-idle-tmux",
+              status: "protected",
+              detail: `Kept active cardless tmux session ${sessionName} (flight in progress).`,
+            });
+            continue;
+          }
+          if (dryRun) {
+            items.push({
+              category: "tmux",
+              target: sessionName,
+              action: "reap-idle-tmux",
+              status: "planned",
+              detail: `Would reap idle cardless tmux session ${sessionName}.`,
+            });
+          } else {
+            const killed = await killTmux(sessionName);
+            items.push({
+              category: "tmux",
+              target: sessionName,
+              action: "reap-idle-tmux",
+              status: killed ? "applied" : "failed",
+              detail: killed
+                ? `Reaped idle cardless tmux session ${sessionName}.`
+                : `Failed reaping cardless tmux session ${sessionName}.`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const countWhere = (category: HostSweepCategory) =>
+    items.filter((item) => item.category === category && (item.status === "applied" || (dryRun && item.status === "planned"))).length;
+  const failed = items.filter((item) => item.status === "failed").length;
+
+  return {
+    ok: failed === 0,
+    schema: SCOUT_HOST_SWEEP_SCHEMA,
+    dryRun,
+    observedAt: new Date(nowMs).toISOString(),
+    cliVersion,
+    cliSource,
+    pluginsRoot,
+    items,
+    counts: {
+      pluginsSynced: countWhere("plugin"),
+      binariesCleaned: countWhere("binary"),
+      processesRecycled: countWhere("process"),
+      socketsPruned: countWhere("socket"),
+      tmuxReaped: countWhere("tmux"),
+      failed,
+    },
+  };
+}
+
+export function renderHostSweepSummary(result: HostSweepResult): string {
+  const mode = result.dryRun ? "dry-run" : "applied";
+  const actionable = result.items.filter((item) => item.status !== "current");
+  if (actionable.length === 0) {
+    return `Host sweep (${mode}): clean — zero lingering processes, shadow binaries, or stale plugins.`;
+  }
+  const lines = [
+    `Host sweep (${mode}) — plugins:${result.counts.pluginsSynced} binaries:${result.counts.binariesCleaned} processes:${result.counts.processesRecycled} sockets:${result.counts.socketsPruned} tmux:${result.counts.tmuxReaped}`,
+  ];
+  for (const item of actionable) {
+    lines.push(`  [${item.status.padEnd(9, " ")}] ${item.category.padEnd(7, " ")} ${item.detail}`);
+  }
+  return lines.join("\n");
+}

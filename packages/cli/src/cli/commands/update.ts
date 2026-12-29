@@ -25,6 +25,12 @@ import {
   reconcileBundledExtensions,
   type BundledExtensionReconcileEntry,
 } from "../../lib/host/reconcile.ts";
+import {
+  renderHostSweepSummary,
+  runHostSweep,
+  type HostSweepOptions,
+  type HostSweepResult,
+} from "../../lib/host/sweep.ts";
 import { planLinuxUpdate } from "../linux-update.ts";
 import { updateInstalledDesktop } from "./install.ts";
 import type { ScoutCommandContext } from "../context.ts";
@@ -60,6 +66,7 @@ export type ScoutUpdateReceipt = {
   parts: InstallAllPartResult[];
   extensions: BundledExtensionReconcileEntry[];
   continuity: RuntimeContinuityCheck | null;
+  sweep?: HostSweepResult | null;
   backup: string | null;
 };
 
@@ -77,6 +84,8 @@ export type ScoutUpdateDependencies = {
     dryRun: boolean;
     cliVersion?: string;
   }) => BundledExtensionReconcileEntry[];
+  /** Optional zero-lingering host sweep override for tests. */
+  sweepHost?: (options: HostSweepOptions) => Promise<HostSweepResult>;
   /** Optional runtime continuity probe override for tests. */
   readContinuity?: (host: HostInventory) => Promise<RuntimeContinuitySnapshot>;
   /** Optional durable receipt writer override for tests; returns saved path or null. */
@@ -478,7 +487,25 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
   }
 
   const extensionFailed = extensions.some((entry) => entry.status === "error");
-  const failed = parts.some((p) => p.status === "failed") || extensionFailed;
+  let sweep: HostSweepResult | null = null;
+  if (
+    cliPart?.status !== "failed"
+    && (!linux || (cliPart?.status !== "held" && runtimePart?.status !== "failed"))
+    && (deps.sweepHost || !deps.inspect)
+  ) {
+    const sweepFn = deps.sweepHost ?? ((opts: HostSweepOptions) => runHostSweep(opts));
+    try {
+      sweep = await sweepFn({
+        env,
+        dryRun: options.check,
+        force: options.force,
+        cliVersion: target ?? undefined,
+      });
+    } catch {
+      sweep = null;
+    }
+  }
+  const failed = parts.some((p) => p.status === "failed") || extensionFailed || Boolean(sweep && !sweep.ok);
   let receiptPath: string | null = null;
   if (!options.check) {
     const receipt: ScoutUpdateReceipt = {
@@ -490,6 +517,7 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
       parts,
       extensions,
       continuity,
+      ...(sweep ? { sweep } : {}),
       backup,
     };
     if (deps.writeReceipt) {
@@ -507,6 +535,7 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
     parts,
     extensions,
     continuity,
+    ...(sweep ? { sweep } : {}),
     backup,
     receiptPath,
     facets: host.facets,
@@ -520,6 +549,7 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
         lines.push(`extension:${ext.name}: ${ext.status}${ext.error ? ` — ${ext.error}` : ""}`);
       }
     }
+    if (sweep) lines.push(renderHostSweepSummary(sweep));
     if (receiptPath) lines.push(`receipt: ${receiptPath}`);
     context.output.writeText(lines.join("\n"));
   }

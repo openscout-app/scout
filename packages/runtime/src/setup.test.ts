@@ -564,7 +564,8 @@ describe("setup inventory", () => {
   });
 
   test.each([
-    { settings: {}, expected: "tmux" },
+    { settings: {}, expected: "claude_stream_json" },
+    { settings: { defaultTransport: "tmux" as const }, expected: "tmux" },
     { settings: { defaultTransport: "claude_stream_json" as const }, expected: "claude_stream_json" },
   ])("new Claude project profiles use $expected with agent settings $settings", async ({ settings, expected }) => {
     delete process.env.OPENSCOUT_CLAUDE_TRANSPORT;
@@ -710,7 +711,7 @@ describe("setup inventory", () => {
     };
     expect(alphaManifest.project.name).toBe("Alpha Workspace");
     expect(alphaManifest.agent?.runtime?.defaultHarness).toBe("claude");
-    expect(alphaManifest.agent?.runtime?.profiles?.claude?.transport).toBe("tmux");
+    expect(alphaManifest.agent?.runtime?.profiles?.claude?.transport).toBe("claude_stream_json");
     expect(alphaManifest.environment?.setup?.default).toBe("npm install\nnpm run build");
     expect(alphaManifest.environment?.actions?.map((action) => action.name)).toEqual(["Run"]);
     expect(alphaManifest.environment?.actions?.[0]?.scripts?.default).toBe("npm start");
@@ -776,7 +777,7 @@ describe("setup inventory", () => {
       };
     };
     expect(manifest.agent?.runtime?.defaultHarness).toBe("claude");
-    expect(manifest.agent?.runtime?.profiles?.claude?.transport).toBe("tmux");
+    expect(manifest.agent?.runtime?.profiles?.claude?.transport).toBe("claude_stream_json");
     const rootGitignore = readFileSync(join(sourceRoot, ".gitignore"), "utf8");
     expect(rootGitignore).toContain(".openscout/*.local.*");
     expect(rootGitignore).toContain(".openscout/view.json");
