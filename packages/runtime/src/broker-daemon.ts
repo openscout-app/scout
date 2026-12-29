@@ -3685,6 +3685,8 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   persistActor: upsertActorDurably,
   placeWorkChange: (before, after, context) => placeRuntimeChange(workLifecycleRegistry.forRecord(before), before, after, context) as never,
   deliver: request => deliveryAcceptanceService.accept(request),
+  deliveryReceipt: (requestId, { close }) => deliveryAcceptanceService.deliveryReceipt(operatorActorId, requestId, close
+    ? { code: "superseded", message: "The operator named a lead again before this ran.", evidence: "closed_before_acceptance" } : undefined),
   flight: id => journal.getFlight(id),
   cancelFlight: cancelBoardFlight,
   // One room per followed channel: merge the roster, never drop anyone already in it.

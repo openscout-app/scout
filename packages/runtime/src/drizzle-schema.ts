@@ -1258,6 +1258,7 @@ export const vercelBoardLeadsTable = sqliteTable("vercel_board_leads", {
   channel: text("channel").notNull(),
   lead: text("lead"),
   lineageJson: text("lineage_json"),
+  pendingJson: text("pending_json"),
   cursor: integer("cursor").notNull().default(0),
   done: integer("done").notNull().default(0),
   lastNoticeAt: integer("last_notice_at"),

@@ -1,22 +1,33 @@
-import type { VercelBoardLeadStatus, VercelBoardPlanLineage } from "@openscout/protocol";
+import type { MessageRecord, VercelBoardLeadStatus, VercelBoardPlanLineage } from "@openscout/protocol";
+import { VercelBoardDeliveryRefusedError } from "./delivery-refusal.js";
 import type { VercelBoardMirror, VercelBoardPlanEventRow } from "./mirror.js";
-import type { VercelBoardLeadRow, VercelBoardStore } from "./store.js";
+import { vercelBoardScopedId } from "./projection.js";
+import type { VercelBoardLeadRow, VercelBoardPendingNotice, VercelBoardStore } from "./store.js";
 
 /** The task events a lead hears about: an end, a wait on the operator, and the operator's answer. */
 export const VERCEL_BOARD_LEAD_KINDS = new Set(["completed", "failed", "canceled", "blocked", "unblocked"]);
 const BATCH = 50;
+/** The last line of the notice that closes a plan. */
+export const VERCEL_BOARD_PLAN_ENDED = "Every task in the plan has ended.";
+/** A notice's text has one such line for each event it tells. */
+const NOTICE_TASK = /^- Task (\S+) "/;
 
 export interface VercelBoardLeadNotice {
+  requestId: string;
   lead: string;
   planId: string;
   channel: string;
   lineage?: VercelBoardPlanLineage;
-  /** The first event this notice covers, for an idempotent delivery. */
-  from: number;
+  /** Empty when an earlier notice told every event but not that the plan ended. */
   events: VercelBoardPlanEventRow[];
   counts: VercelBoardLeadStatus["tasks"];
   done: boolean;
 }
+
+/** What the runtime's receipts say became of a notice. Unknown: it may have reached the lead. */
+export type VercelBoardNoticeOutcome =
+  | { state: "absent" | "refused" | "unknown" }
+  | { state: "accepted"; message: MessageRecord };
 
 export interface VercelBoardLeadDeps {
   connectionId: string;
@@ -24,9 +35,14 @@ export interface VercelBoardLeadDeps {
   mirror: VercelBoardMirror;
   /** Whether the swarm is on for a channel. Off, the lead is not told. */
   swarm(channel: string): boolean;
-  /** Tell the lead. A throw keeps the cursor, so the next pass tells it again. */
-  tell(notice: VercelBoardLeadNotice): Promise<void>;
-  now?: () => number;
+  /** Whether a lead is told by delivery. The operator reads the board. */
+  reaches(lead: string): boolean;
+  /** Write the request that tells the lead. Sends nothing. */
+  compose(notice: VercelBoardLeadNotice): Promise<VercelBoardPendingNotice["request"]>;
+  /** Send a saved notice. Throws VercelBoardDeliveryRefusedError when the runtime answered no; any other throw leaves the outcome open. */
+  send(notice: VercelBoardPendingNotice): Promise<void>;
+  /** What became of a request. `close` first stops one that never ran from ever running. */
+  outcome(requestId: string, options: { close: boolean }): Promise<VercelBoardNoticeOutcome>;
 }
 
 /**
@@ -36,15 +52,18 @@ export interface VercelBoardLeadDeps {
  * on feed events and on the custody sweep. One pass runs at a time; a wake
  * during a pass runs one more after it, so an event that lands while the lead
  * is being told is told next.
+ *
+ * Each notice is saved with its lead and its exact request before it is sent,
+ * and the cursor moves only when the runtime takes it. Until then a retry, or
+ * a restart, repeats that request, whose receipt makes it one delivery; newer
+ * events wait for the next notice. A new lead gets those events under a new
+ * request, and only once the old one is known not to have arrived.
  */
 export class VercelBoardLead {
   private running: Promise<void> | null = null;
   private again = false;
-  private readonly now: () => number;
 
-  constructor(private readonly deps: VercelBoardLeadDeps) {
-    this.now = deps.now ?? Date.now;
-  }
+  constructor(private readonly deps: VercelBoardLeadDeps) {}
 
   pass(): Promise<void> {
     if (this.running) { this.again = true; return this.running; }
@@ -77,41 +96,125 @@ export class VercelBoardLead {
   }
 
   private async passOnce(): Promise<void> {
-    const { connectionId, store, mirror } = this.deps;
-    for (const row of store.plans(connectionId)) {
-      if (row.done || !this.deps.swarm(row.channel)) continue;
-      const events = mirror.planEvents(connectionId, row.planId, row.cursor, BATCH);
-      const counts = mirror.planCounts(connectionId, row.planId);
-      const done = counts.open === 0 && counts.blocked === 0 && counts.completed + counts.failed > 0;
-      if (!events.length) {
-        if (done) store.updatePlan(connectionId, row.planId, { done: true });
-        continue;
-      }
-      const cursor = events.at(-1)!.seq;
-      const heard = events.filter(event => VERCEL_BOARD_LEAD_KINDS.has(event.kind));
-      // The last batch of a finished plan closes it; an earlier batch leaves more to read.
-      const finished = done && events.length < BATCH;
-      if (heard.length && row.lead) {
-        try {
-          await this.deps.tell({
-            lead: row.lead,
-            planId: row.planId,
-            channel: row.channel,
-            ...(row.lineage ? { lineage: row.lineage } : {}),
-            from: events[0]!.seq,
-            events: heard,
-            counts,
-            done: finished,
-          });
-        } catch (error) {
-          store.updatePlan(connectionId, row.planId, { lastError: (error instanceof Error ? error.message : String(error)).slice(0, 500) });
-          continue;
-        }
-        store.updatePlan(connectionId, row.planId, { cursor, lastNoticeAt: this.now(), lastError: null, ...(finished ? { done: true } : {}) });
-      } else {
-        store.updatePlan(connectionId, row.planId, { cursor, ...(finished ? { done: true } : {}) });
-      }
-      if (events.length === BATCH) this.again = true;
+    const { connectionId, store } = this.deps;
+    for (const { planId, done } of store.plans(connectionId)) {
+      if (done) continue;
+      // Telling one lead takes time, and the operator may name another meanwhile: read each plan when its turn comes.
+      const row = store.plan(connectionId, planId);
+      if (!row || row.done || !this.deps.swarm(row.channel)) continue;
+      try { await this.follow(row); }
+      catch (error) { store.updatePlan(connectionId, planId, { lastError: reasonOf(error) }); }
     }
   }
+
+  /** Send a plan's next notice, or finish the one it has. */
+  private async follow(row: VercelBoardLeadRow): Promise<void> {
+    const { connectionId, store, mirror } = this.deps;
+    const { planId, pending } = row;
+    const lead = row.lead && this.deps.reaches(row.lead) ? row.lead : null;
+    if (pending && lead && !await this.replaceable(planId, pending, lead)) return;
+
+    // One event past the batch says whether this is the last batch.
+    const page = mirror.planEvents(connectionId, planId, row.cursor, BATCH + 1);
+    const events = page.slice(0, BATCH);
+    const more = page.length > BATCH;
+    const counts = mirror.planCounts(connectionId, planId);
+    const done = counts.open === 0 && counts.blocked === 0 && counts.completed + counts.failed > 0;
+    if (!events.length) {
+      if (done || pending) store.updatePlanAsRead(connectionId, row, { pending: null, ...(done ? { done: true } : {}) });
+      return;
+    }
+    const through = events.at(-1)!.seq;
+    // The last batch of a finished plan closes it; an earlier batch leaves more to read.
+    const finished = done && !more;
+    let heard = events.filter(event => VERCEL_BOARD_LEAD_KINDS.has(event.kind));
+    if (!heard.length || !lead) {
+      if (!store.updatePlanAsRead(connectionId, row, { cursor: through, pending: null, ...(finished ? { done: true } : {}) }) || more) this.again = true;
+      return;
+    }
+
+    // The first request for these events is named by where they start. Take the first name the receipts have not
+    // seen, and leave out what an accepted one already told: an older build, or a lost write, kept no notice here.
+    let requestId = pending ? nextRequestId(pending.request.requestId)
+      : vercelBoardScopedId("vercel-board-lead", connectionId, planId, String(events[0]!.seq));
+    let ended = false;
+    for (;;) {
+      const earlier = await this.deps.outcome(requestId, { close: false });
+      if (earlier.state === "absent") break;
+      if (earlier.state === "unknown") throw unknownOutcome(lead);
+      if (earlier.state === "accepted") {
+        const told = toldBy(earlier.message, heard);
+        heard = heard.slice(told.events);
+        ended = told.ended;
+      }
+      requestId = nextRequestId(requestId);
+    }
+    if (!heard.length && (ended || !finished)) {
+      store.updatePlanAsRead(connectionId, row, { cursor: through, pending: null, lastError: null });
+      this.again = true;
+      return;
+    }
+
+    const request = await this.deps.compose({
+      requestId, lead, planId, channel: row.channel, ...(row.lineage ? { lineage: row.lineage } : {}), events: heard, counts, done: finished,
+    });
+    const notice: VercelBoardPendingNotice = { lead, through, request };
+    // The lead may have changed while this was written. Then nothing is sent, and the next pass writes it for the new one.
+    if (!store.updatePlanAsRead(connectionId, row, { pending: notice })) { this.again = true; return; }
+    await this.send(planId, notice);
+  }
+
+  /**
+   * Deal with a notice already saved. True when it did not arrive and never
+   * will, so its events may go out under a new request.
+   */
+  private async replaceable(planId: string, pending: VercelBoardPendingNotice, lead: string): Promise<boolean> {
+    const same = pending.lead === lead;
+    if (same && !pending.reassigned) {
+      // Its receipt holds the refusal, so asking again changes nothing. The operator names a lead to go on.
+      if (!pending.refused) await this.send(planId, pending);
+      return false;
+    }
+    if (pending.refused) return true;
+    // The notice belongs to a lead the operator replaced: read its receipt, never send it.
+    const { state } = await this.deps.outcome(pending.request.requestId, { close: true });
+    if (state === "refused" || state === "absent") return true;
+    if (state === "accepted") this.settled(planId, pending);
+    else if (same) await this.send(planId, pending);
+    else throw unknownOutcome(pending.lead);
+    return false;
+  }
+
+  private async send(planId: string, notice: VercelBoardPendingNotice): Promise<void> {
+    try { await this.deps.send(notice); }
+    catch (error) {
+      if (!(error instanceof VercelBoardDeliveryRefusedError)) throw error;
+      this.settled(planId, notice, reasonOf(error));
+      return;
+    }
+    this.settled(planId, notice);
+  }
+
+  /** Record the answer, then look at the plan again: for what came after, for its end, or for a lead named meanwhile. */
+  private settled(planId: string, notice: VercelBoardPendingNotice, refusal?: string): void {
+    this.deps.store.settleNotice(this.deps.connectionId, planId, notice.request.requestId, refusal);
+    this.again = true;
+  }
+}
+
+const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
+const nextRequestId = (requestId: string): string => vercelBoardScopedId("vercel-board-lead", requestId, "next");
+const unknownOutcome = (lead: string): Error =>
+  new Error(`request_outcome_unknown: an earlier notice to lead ${lead} may have arrived, so it is not sent again and later ones wait for its receipt`);
+
+/** How many of these events, oldest first, an accepted notice told, and whether it closed the plan. */
+function toldBy(message: MessageRecord, heard: VercelBoardPlanEventRow[]): { events: number; ended: boolean } {
+  const named = message.body.split("\n").flatMap(line => NOTICE_TASK.exec(line)?.[1] ?? []);
+  // A task can have several events, so its name alone does not say which were told. Notices from before the count was
+  // kept have one line for each event.
+  const kept = message.metadata?.vercelBoardEventCount;
+  const count = typeof kept === "number" ? kept : named.length;
+  let events = 0;
+  while (events < Math.min(count, heard.length) && named.includes(heard[events]!.taskId)) events++;
+  return { events, ended: message.body.trimEnd().endsWith(`\n${VERCEL_BOARD_PLAN_ENDED}`) };
 }

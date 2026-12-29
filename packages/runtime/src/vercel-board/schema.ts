@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS vercel_board_roles (
 );
 `;
 
-/** The plans the lead loop follows: one row per plan, with the last task event its lead was told about. */
+/** The plans the lead loop follows: one row per plan, with the last task event its lead was told about and the notice being sent. */
 export const VERCEL_BOARD_LEADS_SQL = `
 CREATE TABLE IF NOT EXISTS vercel_board_leads (
   connection_id TEXT NOT NULL,
@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS vercel_board_leads (
   channel TEXT NOT NULL,
   lead TEXT,
   lineage_json TEXT,
+  pending_json TEXT,
   cursor INTEGER NOT NULL DEFAULT 0,
   done INTEGER NOT NULL DEFAULT 0,
   last_notice_at INTEGER,
