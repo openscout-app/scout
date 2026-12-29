@@ -247,6 +247,12 @@
       "import": "./dist/broker-api.js",
       "default": "./dist/broker-api.js"
     },
+    "./broker-cardless-session": {
+      "bun": "./src/broker-cardless-session.ts",
+      "types": "./dist/broker-cardless-session.d.ts",
+      "import": "./dist/broker-cardless-session.js",
+      "default": "./dist/broker-cardless-session.js"
+    },
     "./broker-core-service": {
       "bun": "./src/broker-core-service.ts",
       "types": "./dist/broker-core-service.d.ts",
