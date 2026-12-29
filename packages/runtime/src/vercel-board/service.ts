@@ -26,7 +26,7 @@ import { VercelBoardClaimError, VercelBoardCustody, type VercelBoardCustodyNotic
 import { VERCEL_BOARD_BOARD_CURSOR_CHANNEL, VercelBoardBoardChangedError, VercelBoardFollower } from "./follower.js";
 import { VercelBoardLockError, VercelBoardRuntimeLock, type VercelBoardLockGrant } from "./runtime-lock.js";
 import { VercelBoardMirror, vercelBoardHandoffRecord, vercelBoardOriginOf, type VercelBoardTaskEventRow } from "./mirror.js";
-import { VercelBoardOutbox, VercelBoardOutboxError } from "./outbox.js";
+import { VercelBoardOutbox, VercelBoardOutboxError, type VercelBoardPlanBatchRequest } from "./outbox.js";
 import { vercelBoardActorId, vercelBoardPrincipalOf, vercelBoardScopedId, vercelBoardTaskWorkItem, vercelBoardWorkId, mergeBoardProjection } from "./projection.js";
 import { VercelBoardRoomRouter, selectVercelBoardPresenceAgents, type VercelBoardLocalAgent } from "./room-router.js";
 import { VercelBoardCursorConflictError, VercelBoardStore, type VercelBoardCustodyRow } from "./store.js";
@@ -1558,9 +1558,10 @@ export class BrokerVercelBoardService {
         ...(task.for ? { for: this.forActor(live, task.for, index) } : {}),
       };
     });
+    const scoutId = `plan:${request.requestId}`;
     const planId = request.planningTaskId.slice(0, 256);
     let followedChannel = false;
-    if (!live.config.channels.includes(request.channel)) {
+    if (!live.config.channels.includes(request.channel) && !live.outbox.hasPlan(scoutId)) {
       try {
         const followed = await this.followChannel({ connectionId: live.config.id, channel: request.channel, actorId: request.actorId });
         followedChannel = followed.changed;
@@ -1572,9 +1573,9 @@ export class BrokerVercelBoardService {
       // A team board's connection reopens to widen its worker's narrowing.
       live = this.requireLive(request.connectionId);
     }
-    let roots: VercelBoardWireMessage[];
+    let receipt: { batch: VercelBoardPlanBatchRequest; roots: VercelBoardWireMessage[] };
     try {
-      roots = await live.outbox.plan({ scoutId: `plan:${request.requestId}`, lane: `plan:${request.channel}`,
+      receipt = await live.outbox.plan({ scoutId, lane: `plan:${request.channel}`,
         request: { channel: request.channel, tasks, noSync: !live.config.syncChannels?.includes(request.channel) },
         follow: { planId, channel: request.channel, lead: request.lead?.trim() ?? null, lineage: lineage ?? null, cursor: live.mirror.lastEventSeq(live.config.id) } });
     } catch (error) {
@@ -1583,14 +1584,25 @@ export class BrokerVercelBoardService {
       }
       throw error;
     }
-    const swarm = live.config.dispatch?.enabled !== false && vercelBoardChannelSwarm(live.config, request.channel);
+    // A retry identifies the original batch. Its lead, lineage and tasks can have moved on.
+    const { batch, roots } = receipt;
+    const { channel } = batch;
+    const postedPlanId = batch.tasks[0]?.labels?.[VERCEL_BOARD_LABELS.plan] ?? planId;
+    const swarm = live.config.dispatch?.enabled !== false && vercelBoardChannelSwarm(live.config, channel);
     if (swarm) this.wake(live);
+    const conversationId = await this.room(live, channel);
+    const current = live.store.plan(live.config.id, postedPlanId);
+    const states = live.mirror.taskStates(live.config.id, roots.map(root => root.id));
     return {
-      connectionId: live.config.id, channel: request.channel, conversationId: await this.room(live, request.channel),
-      tasks: roots.map((root, index) => ({ taskId: root.id, ...(tasks[index]?.key ? { key: tasks[index]!.key } : {}), state: root.task?.state ?? "ready" })),
+      connectionId: live.config.id, channel, conversationId, planId: postedPlanId,
+      tasks: roots.map((root, index) => {
+        const key = batch.tasks[index]?.key;
+        const state = states.get(root.id) ?? root.task?.state ?? "ready";
+        return { taskId: root.id, ...(key ? { key } : {}), state };
+      }),
       swarm,
-      ...(request.lead?.trim() ? { lead: request.lead.trim() } : {}),
-      ...(lineage ? { lineage } : {}),
+      ...(current?.lead ? { lead: current.lead } : {}),
+      ...(current?.lineage ? { lineage: current.lineage } : {}),
       ...(followedChannel ? { followedChannel } : {}),
     };
   }

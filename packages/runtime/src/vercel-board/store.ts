@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { VERCEL_BOARD_LABELS, type ScoutDeliverRequest, type VercelBoardPlanLineage } from "@openscout/protocol";
 import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
 import { VERCEL_BOARD_ROOM_ROUTER_SQL } from "./schema.js";
@@ -115,6 +116,8 @@ type LeadPatch = { cursor?: number; done?: boolean; lastNoticeAt?: number; lastE
 const LEAD_COLUMNS = "plan_id, channel, lead, lineage_json, pending_json, cursor, done, last_notice_at, last_error, created_at";
 
 export type PlanFollow = Pick<VercelBoardLeadRow, "planId" | "channel" | "lead" | "cursor"> & {
+  /** An extension may change the assignment it saw, never one made while confirmation was pending. */
+  previous?: Pick<VercelBoardLeadRow, "lead" | "lineage">;
   lineage?: VercelBoardPlanLineage | null;
 };
 
@@ -253,18 +256,24 @@ export class VercelBoardStore {
     return rows;
   }
 
-  /** Record that an agent takes a role on a connection. Declaring twice keeps the first time. */
-  /** Follow a plan. A plan followed already keeps its cursor; a named lead or lineage fills in. */
-  followPlan(row: { connectionId: string; planId: string; channel: string; lead: string | null; lineage?: VercelBoardPlanLineage | null; cursor: number }): void {
-    const at = this.now();
-    const lineageJson = row.lineage ? JSON.stringify(row.lineage) : null;
+  /** Called inside the outbox transaction. Confirmation can arrive after a handoff or a clear. */
+  private followPlan(row: PlanFollow & { connectionId: string }): void {
+    const current = this.plan(row.connectionId, row.planId);
+    // Older outbox rows have no snapshot. Preserve any assignment already on file.
+    const lead = current && current.lead !== row.previous?.lead ? current.lead : row.lead;
+    const lineage = current?.lineage && row.lineage
+      ? isDeepStrictEqual(current.lineage, row.previous?.lineage)
+        ? { ...current.lineage, ...row.lineage }
+        : { ...row.lineage, ...current.lineage }
+      : row.lineage;
+    const lineageJson = lineage ? JSON.stringify(lineage) : null;
     this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)
       ON CONFLICT (connection_id, plan_id) DO UPDATE SET
         lead = COALESCE(excluded.lead, vercel_board_leads.lead),
         lineage_json = COALESCE(excluded.lineage_json, vercel_board_leads.lineage_json),
         done = 0,
         updated_at = excluded.updated_at`)
-      .run(row.connectionId, row.planId, row.channel, row.lead, lineageJson, row.cursor, at);
+      .run(row.connectionId, row.planId, row.channel, lead, lineageJson, row.cursor, this.now());
   }
 
   /** One plan this connection follows, or null if not yet tracked. */

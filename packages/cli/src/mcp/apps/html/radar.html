@@ -143,7 +143,10 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .r-sub{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;line-height:15px;color:var(--c-muted)}
 .r-sub code{font:11px/15px var(--mono)}
 .r-frame .l-jump{top:50%;right:26px;translate:0 -50%;height:28px}
-.r-well{margin:2px 8px 8px 34px;padding:10px 12px;border:1px solid var(--c-line);border-radius:7px;background:var(--c-inset)}
+.r-well{grid-template-columns:minmax(0,1fr);margin:2px 8px 8px 34px;padding:10px 12px;border:1px solid var(--c-line);border-radius:7px;background:var(--c-inset)}
+.r-well .l-lists>section{min-width:0}
+.r-well .l-lists li{align-items:baseline}
+.r-well .l-lists li>:first-child{white-space:normal;overflow-wrap:anywhere;overflow:visible;text-overflow:clip}
 .r-frame .l-more{margin:4px 4px 2px 32px}
 .r-frame .c-empty{padding:14px 12px 10px}
 .r-note{padding:6px 12px 4px;margin:0;border-top:1px solid var(--c-line);font-size:11.5px;color:var(--c-muted)}
