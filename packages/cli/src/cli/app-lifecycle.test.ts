@@ -608,7 +608,7 @@ describe("verifyTree", () => {
       line(510, 1, desk),
       line(511, 510, `${desk} --fab-hyper-guard`),
       line(512, 510, `${desk} --fab-mic-worker --fab-mic-warm`),
-      line(520, 1, `${app}/Contents/Library/LoginItems/ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent agent --launchd --idle-exit-seconds 900`),
+      line(520, 1, `${app}/Contents/Library/LoginItems/ScoutComputer.app/Contents/MacOS/ScoutComputerAgent agent --launchd --idle-exit-seconds 900`),
       line(530, 1, "/Applications/ScoutMenu.app/Contents/MacOS/ScoutMenu"),
       line(540, 1, "/Users/dev/apps/desk/dist/Scout Desk.app/Contents/MacOS/scout-desk"),
     ].join("\n");

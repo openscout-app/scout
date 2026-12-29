@@ -43,8 +43,8 @@ export const SCOUT_COMPUTER_BUNDLE_ID = "app.openscout.scout.computer";
 export const SCOUT_COMPUTER_LAUNCHD_LABEL = "app.openscout.scout.computer";
 export const SCOUT_COMPUTER_HELPER_NAME = "ScoutComputer.app";
 export const SCOUT_COMPUTER_EXECUTABLE_NAME = "ScoutComputer";
-/** Scout Computer's nested agent, relative to ScoutComputer.app. */
-export const SCOUT_COMPUTER_AGENT_RELATIVE = join("Contents", "Helpers", "ScoutComputerAgent.app");
+/** Scout Computer's agent executable, relative to ScoutComputer.app. */
+export const SCOUT_COMPUTER_AGENT_RELATIVE = join("Contents", "MacOS", "ScoutComputerAgent");
 export const SCOUT_COMPUTER_AGENT_EXECUTABLE_NAME = "ScoutComputerAgent";
 
 export type ScoutDesktopHelperPaths = {
@@ -65,7 +65,6 @@ export function scoutDesktopHelperPaths(appPath: string): ScoutDesktopHelperPath
   const loginItems = join(appPath, SCOUT_LOGIN_ITEMS_RELATIVE);
   const deskCandidates = SCOUT_DESK_HELPER_NAMES.map((name) => join(loginItems, name));
   const computer = join(loginItems, SCOUT_COMPUTER_HELPER_NAME);
-  const computerAgent = join(computer, SCOUT_COMPUTER_AGENT_RELATIVE);
   return {
     loginItems,
     desk: deskCandidates[0]!,
@@ -73,8 +72,8 @@ export function scoutDesktopHelperPaths(appPath: string): ScoutDesktopHelperPath
     deskExecutables: deskCandidates.map((path) => join(path, "Contents", "MacOS", SCOUT_DESK_EXECUTABLE_NAME)),
     computer,
     computerExecutable: join(computer, "Contents", "MacOS", SCOUT_COMPUTER_EXECUTABLE_NAME),
-    computerAgent,
-    computerAgentExecutable: join(computerAgent, "Contents", "MacOS", SCOUT_COMPUTER_AGENT_EXECUTABLE_NAME),
+    computerAgent: computer,
+    computerAgentExecutable: join(computer, SCOUT_COMPUTER_AGENT_RELATIVE),
   };
 }
 
@@ -228,6 +227,7 @@ export type ScoutProcessKind =
   | "retired-menu";
 
 const HELPER_COMMANDS: Array<[RegExp, ScoutProcessKind]> = [
+  [/\/ScoutComputer\.app\/Contents\/MacOS\/ScoutComputerAgent(?:\s|$)/, "computer-agent"],
   [/\/ScoutComputerAgent\.app\/Contents\/MacOS\/ScoutComputerAgent(?:\s|$)/, "computer-agent"],
   [/\/ScoutComputer\.app\/Contents\/MacOS\/ScoutComputer(?:\s|$)/, "computer"],
   [/\/(?:ScoutDesk|Scout Desk|ScoutCompanion)\.app\/Contents\/MacOS\/scout-desk(?:\s|$)/, "desk"],
