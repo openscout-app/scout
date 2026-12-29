@@ -16,7 +16,7 @@
  *
  * Run via: `bun run build:plugins`
  */
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -61,7 +61,20 @@ export interface PluginTargetDescriptor {
   docUrl: string;
 }
 
+function unlinkIfSymlink(targetPath: string): boolean {
+  try {
+    if (lstatSync(targetPath).isSymbolicLink()) {
+      unlinkSync(targetPath);
+      return true;
+    }
+  } catch {
+    // Path does not exist.
+  }
+  return false;
+}
+
 function writeText(filePath: string, content: string): void {
+  unlinkIfSymlink(filePath);
   if (existsSync(filePath)) {
     try {
       if (readFileSync(filePath, "utf8") === content) return;
@@ -105,22 +118,32 @@ export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   ),
 ];
 
-function pruneUnlistedEntries(dirPath: string, keepNames: ReadonlySet<string>): void {
+export function pruneUnlistedEntries(dirPath: string, keepNames: ReadonlySet<string>): void {
+  if (unlinkIfSymlink(dirPath)) return;
   if (!existsSync(dirPath)) return;
   for (const entry of readdirSync(dirPath)) {
     if (!keepNames.has(entry)) {
-      rmSync(join(dirPath, entry), { recursive: true, force: true });
+      const entryPath = join(dirPath, entry);
+      if (!unlinkIfSymlink(entryPath)) {
+        rmSync(entryPath, { recursive: true, force: true });
+      }
     }
   }
 }
 
-function copyTree(src: string, dest: string): void {
+export function copyTree(src: string, dest: string): void {
+  unlinkIfSymlink(dest);
   const srcStat = statSync(src);
   if (srcStat.isFile()) {
     const srcBytes = readFileSync(src);
     if (existsSync(dest)) {
       try {
-        if (statSync(dest).isFile() && readFileSync(dest).equals(srcBytes)) return;
+        const destStat = lstatSync(dest);
+        if (destStat.isDirectory()) {
+          rmSync(dest, { recursive: true, force: true });
+        } else if (destStat.isFile() && readFileSync(dest).equals(srcBytes)) {
+          return;
+        }
       } catch {
         // Rewrite when unreadable.
       }
@@ -130,6 +153,15 @@ function copyTree(src: string, dest: string): void {
     return;
   }
   if (srcStat.isDirectory()) {
+    if (existsSync(dest)) {
+      try {
+        if (!lstatSync(dest).isDirectory()) {
+          unlinkSync(dest);
+        }
+      } catch {
+        // Recreate below.
+      }
+    }
     mkdirSync(dest, { recursive: true });
     const entries = readdirSync(src);
     pruneUnlistedEntries(dest, new Set(entries));

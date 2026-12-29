@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ANTIGRAVITY_PLUGIN_SKILLS, BUNDLED_PLUGIN_SKILLS, generateAllPlugins } from "./build-plugins.ts";
+import { ANTIGRAVITY_PLUGIN_SKILLS, BUNDLED_PLUGIN_SKILLS, copyTree, generateAllPlugins, pruneUnlistedEntries } from "./build-plugins.ts";
 import { deployPlugins, syncDirectoryIfParentExists } from "./deploy-plugins.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -321,6 +321,17 @@ describe("build-plugins multi-ADE generator", () => {
       expect(replaced.status).toBe("installed");
       expect(lstatSync(destLink).isSymbolicLink()).toBe(false);
       expect(readFileSync(join(destLink, "SKILL.md"), "utf8")).toBe("# fresh\n");
+
+      // build-plugins copyTree/pruneUnlistedEntries unlink destination symlinks without deleting files inside symlink targets.
+      writeFileSync(join(targetDir, "EXTRA.md"), "keep me\n", "utf8");
+      const buildLink = join(tempRoot, "generated-skill");
+      symlinkSync(targetDir, buildLink);
+      pruneUnlistedEntries(buildLink, new Set(["SKILL.md"]));
+      expect(existsSync(join(targetDir, "EXTRA.md"))).toBe(true);
+      symlinkSync(targetDir, buildLink);
+      copyTree(srcDir, buildLink);
+      expect(lstatSync(buildLink).isSymbolicLink()).toBe(false);
+      expect(existsSync(join(targetDir, "EXTRA.md"))).toBe(true);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
