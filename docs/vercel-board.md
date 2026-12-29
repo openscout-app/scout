@@ -339,8 +339,16 @@ self-serve.
   Scout stops the waiting flight, and the next free agent of the role claims
   it. `guard:first-claim` admits that one task again, only while no one else
   has claimed it since.
+- Keep the `planId` from the posting receipt. To transfer responsibility, run
+  `scout board lead --connection <id> --plan <planId> --lead <agent-or-session>`.
+  Use `--clear` to stop lead notices. Retrying the original `requestId` returns
+  the original task IDs and keys, their latest locally observed states, and
+  the plan's current lead and lineage. A cleared lead stays absent. A retry
+  never assigns the original lead again. If the first acknowledgment was lost,
+  recovery preserves a handoff or clear made while the post was pending.
 - The lead loop follows each plan. A plan names its lead with `lead` (a
-  Scout agent). The loop keeps a cursor over the plan's task events, wakes on
+  Scout agent ID or exact session address). The loop keeps a cursor over
+  the plan's task events, wakes on
   feed events and on the custody sweep, and tells the lead, in the channel's
   room, when a task completes, fails, is canceled, waits on the operator, or
   moves again after the operator answers. One pass runs at a time; an event

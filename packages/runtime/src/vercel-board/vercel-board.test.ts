@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
+import { assertAction } from "../sql-gate.js";
 import { migrateControlPlaneDatabaseSchema } from "../control-plane-migrations.js";
 import { FakeVercelBoard } from "../test-support/fake-vercel-board.js";
 import { LEAST_BUSY_POLICY, installPolicyExtension } from "../test-support/vercel-board-policy-extension.js";
@@ -1525,6 +1526,47 @@ test("a lost plan response registers its lead on recovery and replay delivers th
   expect((await h.service.dispatcherStatus("c1")).leads[0]).toMatchObject({ done: true, lead: "agent-lead" });
 });
 
+test.each(["agent-next", null])("a delayed Board acknowledgment respects the lead chosen while it was missing (%s)", async lead => {
+  const h = await swarmHarness();
+  const planId = "delayed-plan";
+  const post = () => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: planId, requestId: "lost", actorId: "operator",
+    lead: "agent-first", lineage: { originHost: "origin-host" },
+    tasks: [{ text: "Build once", for: "builder" }],
+  });
+  h.board.fault({ route: "POST /tasks/batch", mode: "drop_answer" });
+  await expect(post()).rejects.toMatchObject({ code: "outcome_unknown" });
+  await h.service.setLead({
+    connectionId: "c1", channel: "work", planId, actorId: "operator", lead, lineage: { parentPlanId: "parent" },
+  });
+  const receipt = await post();
+  expect(receipt.lead ?? null).toBe(lead);
+  expect(receipt.lineage).toEqual({ originHost: "origin-host", parentPlanId: "parent" });
+  await h.service.pump("c1");
+  h.flights.set(h.flightOf("agent-build"), done("Ready."));
+  await h.service.pump("c1");
+  await h.service.pump("c1");
+  expect(h.board.count("POST", "/tasks/batch")).toBe(1);
+  expect(h.leadUpdates().map(update => update.target)).toEqual(lead ? [{ kind: "agent_id", agentId: lead }] : []);
+});
+
+test("a fresh extension can name a lead but a delayed extension cannot undo a later handoff", async () => {
+  const h = await swarmHarness();
+  const post = (requestId: string, lead: string) => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: "extend", requestId, actorId: "operator",
+    lead, lineage: { originHost: requestId }, tasks: [{ text: requestId, for: "builder" }],
+  });
+  await post("first", "agent-first");
+  expect(await post("second", "agent-second")).toMatchObject({ lead: "agent-second", lineage: { originHost: "second" } });
+  h.board.fault({ route: "POST /tasks/batch", mode: "drop_answer" });
+  await expect(post("third", "agent-third")).rejects.toMatchObject({ code: "outcome_unknown" });
+  await h.service.setLead({
+    connectionId: "c1", planId: "extend", actorId: "operator", lead: "agent-next", lineage: { originHost: "updated" },
+  });
+  expect(await post("third", "agent-third")).toMatchObject({ lead: "agent-next", lineage: { originHost: "updated" } });
+  expect(h.board.count("POST", "/tasks/batch")).toBe(3);
+});
+
 test.each(["adopt first", "settle first"])("registers a legacy lead during remote read-back: %s", (order) => {
   const { store } = harness();
   const request = { channel: "work", tasks: [{ text: "Retry", labels: { "scout.plan": "plan-1" } }] };
@@ -1716,6 +1758,64 @@ test("a declared worker can act as a player-coach lead while executing its own b
   expect(h.board.task(review)!.state).toBe("completed");
   expect(h.leadUpdates()).toHaveLength(2);
   expect(h.leadUpdates()[1]!.body).toContain("Every task in the plan has ended.");
+});
+
+test("a full plan receipt reads only its task states in one keyed query", () => {
+  const h = harness();
+  const ids = Array.from({ length: 60 }, (_, index) => {
+    const id = h.board.createTask({ channel: "work", text: `Task ${index}` });
+    h.mirror.upsert("c1", h.board.message(id)!, "scout");
+    return id;
+  });
+  const states = assertAction(h.db as never, () => h.mirror.taskStates("c1", ids.slice(0, 50)),
+    { statements: 1, rows: 50, bytes: 4_000 });
+  expect(states.size).toBe(50);
+  expect(states.get(ids[0]!)).toBe("ready");
+  expect(states.has(ids[50]!)).toBe(false);
+});
+
+test("plan replay reports the current lead, lineage and task state without reassigning or resending", async () => {
+  const h = await swarmHarness();
+  const planId = "work-handoff";
+  const post = () => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: planId, requestId: "handoff", actorId: "operator",
+    lead: "agent-first", lineage: { originHost: "origin-host" },
+    tasks: [{ key: "build", text: "Build once", for: "builder" }],
+  });
+  const original = await post();
+  const taskId = original.tasks[0]!.taskId;
+  const target = { connectionId: "c1", planId, actorId: "operator" };
+  await h.service.setLead({ ...target, lead: "agent-next", lineage: { parentPlanId: "parent" } });
+  expect(await post()).toMatchObject({
+    planId, lead: "agent-next", lineage: { originHost: "origin-host", parentPlanId: "parent" },
+    tasks: [{ key: "build", taskId }],
+  });
+
+  await h.service.pump("c1");
+  h.flights.set(h.flightOf("agent-build"), done("Shipped."));
+  await h.service.pump("c1");
+  await h.service.pump("c1");
+  await h.service.setLead({ ...target, lead: null });
+  const replay = await post();
+  expect(replay.lead).toBeUndefined();
+  expect(replay.tasks).toEqual([{ key: "build", taskId, state: "completed" }]);
+  await h.service.pump("c1");
+  expect(h.board.count("POST", "/tasks/batch")).toBe(1);
+  expect(h.leadUpdates().map(update => update.target)).toEqual([{ kind: "agent_id", agentId: "agent-next" }]);
+  expect((await h.service.dispatcherStatus("c1")).leads[0]).toMatchObject({ planId, lead: null, done: true });
+});
+
+test("reusing a plan request ID cannot relabel the original tasks or follow a different channel", async () => {
+  const h = await swarmHarness();
+  const first = await h.plan([{ key: "original", text: "Build once", for: "builder" }]);
+  const again = await h.service.plan({
+    connectionId: "c1", channel: "elsewhere", planningTaskId: "other", requestId: "req-1", actorId: "operator",
+    lead: "agent-other", tasks: [{ key: "replacement", text: "Unrelated work", for: "builder" }],
+  });
+  expect(again).toEqual(first);
+  expect(again.followedChannel).toBeUndefined();
+  expect(h.board.count("POST", "/tasks/batch")).toBe(1);
+  expect((await h.service.dispatcherStatus("c1")).leads).toHaveLength(1);
 });
 
 test("setLead attaches, migrates, or clears a plan's lead and merges factual lineage mid-flight", async () => {

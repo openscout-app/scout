@@ -200,6 +200,15 @@ export class VercelBoardMirror {
       .all(connectionId, channel).map(row => row.message_id);
   }
 
+  /** State for one confirmed batch. An unobserved task keeps the state from Board's receipt. */
+  taskStates(connectionId: string, taskIds: string[]): Map<string, VercelBoardTaskState> {
+    const rows = this.database.query<{ message_id: string; task_state: VercelBoardTaskState }>(`SELECT message_id, task_state FROM json_each(?2) AS ids
+      CROSS JOIN vercel_board_messages ON connection_id = ?1 AND message_id = ids.value
+      WHERE task_state IS NOT NULL AND deleted = 0 LIMIT ?3`)
+      .all(connectionId, JSON.stringify(taskIds), taskIds.length);
+    return new Map(rows.map(row => [row.message_id, row.task_state]));
+  }
+
   message(connectionId: string, messageId: string): VercelBoardMirroredMessage | null {
     const row = this.database.query<MessageSql>("SELECT * FROM vercel_board_messages WHERE connection_id = ?1 AND message_id = ?2").get(connectionId, messageId);
     return row ? mirrored(row) : null;

@@ -723,6 +723,7 @@ export async function runVercelBoardCommand(context: ScoutCommandContext, args: 
     context.output.writeValue(payload, () => [
       ...(planned.followedChannel ? [`Followed ${planned.channel} on ${planned.connectionId}, so Scout keeps a copy of the plan and dispatches from it.`] : []),
       `Posted ${planned.tasks.length} task${planned.tasks.length === 1 ? "" : "s"} to ${planned.channel} on ${planned.connectionId}. Room: ${planned.conversationId}`,
+      ...(planned.planId ? [`Plan ${planned.planId} · Lead ${planned.lead ?? "none"}`] : []),
       ...planned.tasks.map(task => `  ${task.taskId}${task.key ? ` (${task.key})` : ""}: ${task.state}`),
     ].join("\n"));
     return;
