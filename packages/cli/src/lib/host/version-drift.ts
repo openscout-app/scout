@@ -143,19 +143,46 @@ export function classifyParentHarness(commandLine: string | null | undefined): s
   return basename(lower.split(/\s+/)[0] || "unknown") || "unknown";
 }
 
+function hasPositiveScoutCliPackageOwnership(entryToken: string): boolean {
+  if (/(@openscout\/(?:scout|cli)\/|(?:^|\/)(?:open)?scout[^/]*\/(?:scout\/)?packages\/cli\/)/i.test(entryToken)) {
+    return true;
+  }
+  if (!entryToken.startsWith("/")) return false;
+  let cursor = dirname(entryToken);
+  for (let depth = 0; depth < 4; depth += 1) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(cursor, "package.json"), "utf8")) as { name?: unknown };
+      if (pkg.name === "@openscout/scout" || pkg.name === "@openscout/cli" || pkg.name === "openscout") {
+        return true;
+      }
+    } catch {
+      // Continue walking upward.
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return false;
+}
+
 /** True when a process command line represents a stdio `scout mcp` child (not a shell wrapper or `serve`/`install`/`describe`). */
 export function isStdioMcpProcessArgs(args: string): boolean {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
   if (tokens.length < 2) return false;
   const isScoutEntry = (token: string | undefined): boolean => {
     if (!token) return false;
-    const base = basename(token);
-    return base === "scout" || base === "scout.mjs" || base === "main.mjs" || base === "main.ts";
+    const normalized = token.replace(/^['"]+|['"]+$/g, "").replace(/\\/g, "/");
+    const base = basename(normalized);
+    if (base === "scout" || base === "scout.mjs") return true;
+    if (base === "main.mjs" || base === "main.ts") {
+      return hasPositiveScoutCliPackageOwnership(normalized);
+    }
+    return false;
   };
   const isRuntimeWrapper = (token: string | undefined): boolean => {
     if (!token) return false;
-    const base = basename(token);
-    return base === "bun" || base === "node" || base === "env";
+    const base = basename(token.replace(/^['"]+|['"]+$/g, "").replace(/\\/g, "/"));
+    return base === "bun" || base === "node" || base === "env" || /^node(?:\d+(?:\.\d+)*)?$/.test(base);
   };
   let mcpIdx = -1;
   if (isScoutEntry(tokens[0]) && tokens[1] === "mcp") {

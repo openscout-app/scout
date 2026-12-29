@@ -74,6 +74,9 @@ export type DeliverOptions = {
   skipWeb: boolean;
   skipDesktop: boolean;
   skipPlugins: boolean;
+  skipBinaries: boolean;
+  skipProcesses: boolean;
+  skipTmux: boolean;
   help: boolean;
 };
 
@@ -112,6 +115,9 @@ export function renderDeliverCommandHelp(): string {
     "  --skip-web          Do not plan or apply web refresh steps.",
     "  --skip-desktop      Do not plan or apply Scout app update steps.",
     "  --skip-plugins      Do not include plugin drift checks.",
+    "  --skip-binaries     Skip shadow binary hygiene during --sweep.",
+    "  --skip-processes    Skip process and sidecar socket sweep during --sweep.",
+    "  --skip-tmux         Skip idle cardless tmux session reaping during --sweep.",
     "  --json              Print structured JSON output (scout.deliver/v1).",
     "  -h, --help          Show this help text.",
     "",
@@ -131,6 +137,9 @@ export function parseDeliverArgs(args: string[]): DeliverOptions {
     skipWeb: false,
     skipDesktop: false,
     skipPlugins: false,
+    skipBinaries: false,
+    skipProcesses: false,
+    skipTmux: false,
     help: false,
   };
   if (hasHelpFlagBeforeSeparator(args)) {
@@ -154,6 +163,12 @@ export function parseDeliverArgs(args: string[]): DeliverOptions {
       options.skipDesktop = true;
     } else if (arg === "--skip-plugins") {
       options.skipPlugins = true;
+    } else if (arg === "--skip-binaries") {
+      options.skipBinaries = true;
+    } else if (arg === "--skip-processes") {
+      options.skipProcesses = true;
+    } else if (arg === "--skip-tmux") {
+      options.skipTmux = true;
     } else if (arg === "--json") {
       // Global argv parser handles output mode.
     } else {
@@ -395,6 +410,9 @@ export async function runDeliverCommand(
           force: options.force,
           brokerStopped: options.brokerStopped,
           skipPlugins: options.skipPlugins,
+          skipBinaries: options.skipBinaries,
+          skipProcesses: options.skipProcesses,
+          skipTmux: options.skipTmux,
         })
       : null;
     const dryRunResult: DeliverResult = {
@@ -487,6 +505,9 @@ export async function runDeliverCommand(
       force: options.force,
       brokerStopped: options.brokerStopped,
       skipPlugins: options.skipPlugins,
+      skipBinaries: options.skipBinaries,
+      skipProcesses: options.skipProcesses,
+      skipTmux: options.skipTmux,
     });
     for (const step of steps) {
       if (step.surface === "mcp-stdio" && step.status === "requires-operator") {

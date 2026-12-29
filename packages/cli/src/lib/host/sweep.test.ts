@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { buildAncestorPidSet, parseUnattachedTmuxSessions, runHostSweep, SCOUT_HOST_SWEEP_SCHEMA } from "./sweep.ts";
+import { isStdioMcpProcessArgs } from "./version-drift.ts";
+import { parseDeliverArgs } from "../../cli/commands/deliver.ts";
 import type { ProcessRecord } from "./app-lifecycle.ts";
 
 function proc(pid: number, ppid: number, elapsedSeconds: number, args: string): ProcessRecord {
@@ -106,6 +108,8 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
         proc(50003, 1, 99999, "node /opt/studio/bin/scout-studio.mjs mcp --host claude"),
         // Unrelated grep mentioning scout-studio.mjs (must NOT be signaled)
         proc(50004, 1, 99, "rg scout-studio.mjs mcp"),
+        // Unrelated third-party main.mjs mcp server (must NOT be signaled)
+        proc(50005, 1, 7200, "node /opt/unrelated/main.mjs mcp"),
         // Verified stale Antigravity scout-events sidecar owning 71002.sock
         proc(71002, 1, 7200, "node /opt/plugins/scout/sidecars/scout-events/main.mjs"),
       ],
@@ -243,5 +247,29 @@ describe("runHostSweep (scout.host.sweep/v1)", () => {
       "session-my63rhn0-php38x",
       "session-my63idle-detach",
     ]);
+  });
+
+  test("isStdioMcpProcessArgs requires positive Scout ownership for main.mjs/main.ts and parseDeliverArgs accepts --skip-tmux", () => {
+    expect(isStdioMcpProcessArgs("node /opt/unrelated/main.mjs mcp")).toBe(false);
+    expect(isStdioMcpProcessArgs("bun /opt/other-tool/src/main.ts mcp")).toBe(false);
+    expect(isStdioMcpProcessArgs("node /opt/lib/node_modules/@openscout/scout/dist/node/main.mjs mcp")).toBe(true);
+    expect(isStdioMcpProcessArgs("bun /work/scout/packages/cli/src/main.ts mcp")).toBe(true);
+    expect(
+      parseDeliverArgs([
+        "--apply",
+        "--sweep",
+        "--broker-stopped",
+        "--skip-tmux",
+        "--skip-web",
+        "--skip-desktop",
+      ]),
+    ).toMatchObject({
+      apply: true,
+      sweep: true,
+      brokerStopped: true,
+      skipTmux: true,
+      skipWeb: true,
+      skipDesktop: true,
+    });
   });
 });
