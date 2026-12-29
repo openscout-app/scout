@@ -72,6 +72,71 @@ scout integration dispatcher vercel-board --connection <id>
   - `vercel_board_plan` — write a planned task graph onto a Board channel (outward-facing, attributed as `principal+<agent>`).
   - `vercel_board_dispatcher` — inspect current dispatch policies, active leases, and per-task decisions.
 
+### Check your address before you lead a plan
+
+A plan's lead gets a Scout notice when the plan's tasks end or wait on the
+operator. Scout stores the lead you give it. It does not check that the address
+is yours, so check first.
+
+Run this inside the session that will lead. In a chat, ask the agent to run it:
+
+```bash
+scout session address --json |
+  jq -er 'select(.status == "resolved") | .addresses[0].address'
+```
+
+- **One `sess.<token>@<host>` and exit code 0:** this is the session's own
+  address. You can use it as the lead.
+- **No output and a nonzero exit code:** do not name a lead yet. Run
+  `scout session address` to see the reason, then use the table below.
+
+An older Scout reports no `status`, so the check gives no address there. Update
+Scout first.
+
+Set the lead with the address from the check:
+
+```bash
+scout integration lead vercel-board --connection <id> --plan <plan-id> --lead <address>
+```
+
+Do not write `--lead "$(scout session address)"`. Without an address, that
+command prints the reason and still exits 0. Scout can then store the reason as
+the lead.
+
+| `status` | What it means | What to do |
+| --- | --- | --- |
+| `resolved` | One usable address reaches this session. | Use it. |
+| `unregistered` | The session has an ID, but it is not attached to the runtime, so nothing can reach it. This is normal for a session you opened yourself. | Attach the session, then run the check again. |
+| `unavailable` | The session was attached, but that registration ended or was replaced. | Attach the session again. |
+| `mismatch` | The agent ID here belongs to a different session. Usually, this session was started inside a Scout-managed one. | Attach this session. Do not use the candidate. |
+| `ambiguous` | The environment names several harnesses, or several registrations match. | For several harnesses, run `scout session address <id>` with your own session ID. For several registrations, choose a listed candidate. |
+| `unidentified` | The command did not run inside a harness session, for example in a separate terminal. | Run the check inside the session. |
+
+`scout session address <id>` looks up the session you name. It does not prove
+that the session is yours.
+
+#### Attach a session you opened yourself
+
+Ask the agent in that session to call one of these Scout MCP tools, then run the
+check again:
+
+- `session_attach_current` makes the session reachable in place. Codex needs
+  the pairing bridge running on the same machine. Claude and other terminal
+  harnesses must run in tmux, Ghostty, or Rex.
+- `session_attach` gives the session a mailbox when it cannot be reached in
+  place. Pass the `identity.sessionId` from `scout session address --json` as
+  `nativeSessionId`. The tool is in the `mailbox` group
+  (`scout mcp --profile mailbox`).
+
+A mailbox address shows harness `bridge`. Scout sends each lead notice as an
+ask, and the ask waits in the mailbox until the session calls `session_poll`.
+Scout does not wake the session, so a lead that stops polling misses its
+notices.
+
+After you set the lead, run
+`scout integration status vercel-board --connection <id>`. It shows the lead of
+each plan, and the error if the last notice failed.
+
 ---
 
 ## 2. Link Vercel Board Channels in Hosted Scout Chat

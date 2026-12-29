@@ -367,11 +367,17 @@ sess.<token>@<host>
 Discover and use one:
 
 ```bash
-scout session address                  # this session's own address
+scout session address                  # this session's own address, or why it has none
 scout session address <selector>       # a handle, native id, actor id, or address
 scout session address --all            # known live/resumable sessions
 scout ask --to sess.<token>@<host> "..."
 ```
+
+With no selector, the command returns an address only when it can prove that the
+address is this session's own. JSON output gives the result in `status`. To use
+the address as a return address or a Board lead, run the
+[address check](./vercel-board-guide.md#check-your-address-before-you-lead-a-plan)
+first.
 
 `session:sess.<token>@<host>` is the typed form. A bare `sess.<token>@<host>`
 works anywhere a route target does: CLI `--to`, the composer `>>` operator, and
