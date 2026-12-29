@@ -1,19 +1,6 @@
 /**
- * The view side of the MCP Apps protocol for the Scout pages.
- *
- * A Scout page runs in a sandboxed iframe and talks to its host (Claude,
- * Codex, and other MCP Apps hosts) with JSON-RPC 2.0 messages over
- * `postMessage`. This module implements the part of
- * `@modelcontextprotocol/ext-apps` `App` that the pages use, with the same
- * messages on the wire: the `ui/initialize` handshake, tool input and tool
- * result notifications, host context changes, size changes, and requests to the
- * host (`tools/call`, `ui/message`, `ui/update-model-context`,
- * `ui/open-link`).
- *
- * The SDK's `App` validates every message with zod schemas from the MCP SDK.
- * That runtime is about 500 KB in every page. The host validates what it sends
- * and what it receives, so this bridge checks only the JSON-RPC envelope and
- * passes the payloads through, as the SDK's result schemas do.
+ * Lightweight SEP-1865 MCP Apps JSON-RPC 2.0 `postMessage` view bridge
+ * (`ui/initialize`, `tools/call`, `ui/message`, `ui/open-link`, resize).
  */
 
 /** The MCP Apps protocol version that this bridge speaks (same as ext-apps 2.0.4). */
@@ -137,22 +124,19 @@ function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/**
- * Normalizes a result the way the MCP SDK result schemas do: the protocol
- * `resultType` field is removed, and a tool result without `content` gets an
- * empty list.
- */
+const timeoutError = (reason: unknown = "Request timed out") =>
+  new BridgeError("REQUEST_TIMEOUT", String(reason));
+
 function normalizeResult(method: string, result: unknown): unknown {
   if (!isObject(result)) return result;
-  const next: JsonObject = { ...result };
-  delete next.resultType;
+  const { resultType: _omit, ...next } = result;
   if (method === "tools/call" && next.content === undefined) next.content = [];
   return next;
 }
 
 function normalizeToolResult(params: unknown): CallToolResult {
   const result = isObject(params) ? { ...params } : {};
-  if (result.content === undefined) result.content = [];
+  result.content ??= [];
   return result as CallToolResult;
 }
 
@@ -172,12 +156,8 @@ export class App {
 
   /** Called with the complete tool arguments once the host has them. */
   ontoolinput: ((params: ToolInput) => void) | undefined;
-  /** Called with partial tool arguments while the model is still writing them. */
-  ontoolinputpartial: ((params: ToolInput) => void) | undefined;
   /** Called with the tool result that this page was opened for. */
   ontoolresult: ((result: CallToolResult) => void) | undefined;
-  /** Called when the host cancels the tool call. */
-  ontoolcancelled: ((params: ToolCancelled) => void) | undefined;
   /** Called with only the fields of the host context that changed. */
   onhostcontextchanged: ((context: HostContext) => void) | undefined;
 
@@ -241,7 +221,6 @@ export class App {
 
   /** Calls a tool on this page's MCP server through the host. */
   callServerTool(params: CallToolParams, options?: RequestOptions): Promise<CallToolResult> {
-    if (typeof params === "string") throw new Error("callServerTool expects { name, arguments }");
     return this.request(
       { method: "tools/call", params },
       undefined,
@@ -252,14 +231,6 @@ export class App {
   /** Sends a user message to the conversation. */
   sendMessage(params: { role: "user"; content: ContentBlock[] }, options?: RequestOptions): Promise<HostResult> {
     return this.request({ method: "ui/message", params }, undefined, options) as Promise<HostResult>;
-  }
-
-  /** Adds content to the model's context for the next turns. */
-  updateModelContext(
-    params: { content?: ContentBlock[]; structuredContent?: JsonObject },
-    options?: RequestOptions,
-  ): Promise<JsonObject> {
-    return this.request({ method: "ui/update-model-context", params }, undefined, options) as Promise<JsonObject>;
   }
 
   /** Asks the host to open a URL in its browser. */
@@ -290,7 +261,7 @@ export class App {
       }
       const { signal } = options;
       if (signal?.aborted) {
-        reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
+        reject(timeoutError(signal.reason));
         return;
       }
       const id = this.nextRequestId++;
@@ -299,7 +270,7 @@ export class App {
         params = { ...params, _meta: { ...(params?._meta as JsonObject | undefined), progressToken: id } };
       }
       const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
-      const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
+      const onAbort = () => entry.cancel(timeoutError(signal?.reason));
       const settle = () => {
         this.pending.delete(id);
         clearTimeout(entry.timer);
@@ -322,7 +293,7 @@ export class App {
           reject(error);
         },
         timeout,
-        timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
+        timer: setTimeout(() => entry.cancel(timeoutError()), timeout),
         resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
         onprogress: options.onprogress,
       };
@@ -401,42 +372,25 @@ export class App {
   }
 
   private dispatch(method: string, params: unknown): void {
-    switch (method) {
-      case "ui/notifications/tool-input":
-        this.ontoolinput?.((params ?? {}) as ToolInput);
-        return;
-      case "ui/notifications/tool-input-partial":
-        this.ontoolinputpartial?.((params ?? {}) as ToolInput);
-        return;
-      case "ui/notifications/tool-result":
-        this.ontoolresult?.(normalizeToolResult(params));
-        return;
-      case "ui/notifications/tool-cancelled":
-        this.ontoolcancelled?.((params ?? {}) as ToolCancelled);
-        return;
-      case "ui/notifications/host-context-changed": {
-        const changed = (isObject(params) ? params : {}) as HostContext;
-        this.hostContext = { ...this.hostContext, ...changed };
-        this.onhostcontextchanged?.(changed);
-        return;
-      }
-      default:
-        return;
+    if (method === "ui/notifications/tool-input") {
+      this.ontoolinput?.((params ?? {}) as ToolInput);
+    } else if (method === "ui/notifications/tool-result") {
+      this.ontoolresult?.(normalizeToolResult(params));
+    } else if (method === "ui/notifications/host-context-changed") {
+      const changed = (isObject(params) ? params : {}) as HostContext;
+      this.hostContext = { ...this.hostContext, ...changed };
+      this.onhostcontextchanged?.(changed);
     }
   }
 
   private receiveProgress(params: unknown): void {
     if (!isObject(params)) return;
     const { progressToken, ...progress } = params;
-    const id = Number(progressToken);
-    const request = this.pending.get(id);
+    const request = this.pending.get(Number(progressToken));
     if (!request?.onprogress) return;
     if (request.resetTimeoutOnProgress) {
       clearTimeout(request.timer);
-      request.timer = setTimeout(
-        () => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")),
-        request.timeout,
-      );
+      request.timer = setTimeout(() => request.cancel(timeoutError()), request.timeout);
     }
     request.onprogress(progress);
   }

@@ -20,7 +20,7 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"regular\"` drives the Scout profile in normal Chrome; set up once with `scout browser setup`) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
   "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
-  "- Visual progress, before/after captures, or diagrams: publish with `show`.",
+  "- Visual progress, before/after captures, or diagrams: publish with `show` after writing and checking the files first (never reveal an empty page), and include the clickable URL in your reply.",
   EXTENSION_HINT,
   MCP_FEEDBACK_GUIDE,
   "- Deeper guides (when your host hides SKILL.md descriptions): read `scout/SKILL.md` (routing, profiles, replies, waits), `scout-swarm/SKILL.md` (multi-agent swarms & boards), `scout-computer/SKILL.md` (real browser & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (skill catalog).",
@@ -187,7 +187,7 @@ export function buildScoutMcpInstructions(
     lines.push("- Release every lease with `scua_drive_release` when you are done, with a one-line summary of what you did.");
   }
   if (hasShow) {
-    lines.push("- Visual progress, before/after captures, or diagrams: publish with `show`.");
+    lines.push("- Visual progress, before/after captures, or diagrams: publish with `show` after writing and checking the files first (never reveal an empty page), and include the clickable URL in your reply.");
   }
   if (hasQuery) {
     lines.push(

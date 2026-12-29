@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Scout Radar</title>
 <style>
-:root{--c-bg:var(--color-background-primary, oklch(0.998 0.001 286));--c-ink:var(--color-text-primary, oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary, oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.475 0.0138 285.9) 62%, oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.82 0.008 286) 48%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.82 0.008 286) 85%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.22 0.004 286) 3.5%, oklch(0.998 0.001 286)));--c-ok:var(--color-text-success, oklch(0.54 0.13 155));--c-warn:var(--color-text-warning, oklch(0.72 0.15 85));--c-bad:var(--color-text-danger, oklch(0.62 0.19 25));color-scheme:light;
+:root{--c-bg:var(--color-background-primary, oklch(0.998 0.001 286));--c-ink:var(--color-text-primary, oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary, oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.475 0.0138 285.9) 62%, oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.82 0.008 286) 48%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.82 0.008 286) 85%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.22 0.004 286) 3.5%, oklch(0.998 0.001 286)));--c-ok:var(--color-text-success, oklch(0.48 0.13 150));--c-warn:var(--color-text-warning, oklch(0.50 0.10 85));--c-bad:var(--color-text-danger, oklch(0.52 0.20 27));color-scheme:light;
 --sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
@@ -192,19 +192,18 @@ class BridgeError extends Error {
 function isObject(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+var timeoutError = (reason = "Request timed out") => new BridgeError("REQUEST_TIMEOUT", String(reason));
 function normalizeResult(method, result) {
 	if (!isObject(result))
 		return result;
-	const next = { ...result };
-	delete next.resultType;
+	const { resultType: _omit, ...next } = result;
 	if (method === "tools/call" && next.content === undefined)
 		next.content = [];
 	return next;
 }
 function normalizeToolResult(params) {
 	const result = isObject(params) ? { ...params } : {};
-	if (result.content === undefined)
-		result.content = [];
+	result.content ??= [];
 	return result;
 }
 
@@ -220,9 +219,7 @@ class App {
 	pending = new Map;
 	listener = (event) => this.receive(event);
 	ontoolinput;
-	ontoolinputpartial;
 	ontoolresult;
-	ontoolcancelled;
 	onhostcontextchanged;
 	constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
 		this.appInfo = appInfo;
@@ -275,15 +272,10 @@ class App {
 		}
 	}
 	callServerTool(params, options) {
-		if (typeof params === "string")
-			throw new Error("callServerTool expects { name, arguments }");
 		return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
 	}
 	sendMessage(params, options) {
 		return this.request({ method: "ui/message", params }, undefined, options);
-	}
-	updateModelContext(params, options) {
-		return this.request({ method: "ui/update-model-context", params }, undefined, options);
 	}
 	openLink(params, options) {
 		return this.request({ method: "ui/open-link", params }, undefined, options);
@@ -300,7 +292,7 @@ class App {
 			}
 			const { signal } = options;
 			if (signal?.aborted) {
-				reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
+				reject(timeoutError(signal.reason));
 				return;
 			}
 			const id = this.nextRequestId++;
@@ -309,7 +301,7 @@ class App {
 				params = { ...params, _meta: { ...params?._meta, progressToken: id } };
 			}
 			const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
-			const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
+			const onAbort = () => entry.cancel(timeoutError(signal?.reason));
 			const settle = () => {
 				this.pending.delete(id);
 				clearTimeout(entry.timer);
@@ -333,7 +325,7 @@ class App {
 					reject(error);
 				},
 				timeout,
-				timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
+				timer: setTimeout(() => entry.cancel(timeoutError()), timeout),
 				resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
 				onprogress: options.onprogress
 			};
@@ -399,40 +391,26 @@ class App {
 		});
 	}
 	dispatch(method, params) {
-		switch (method) {
-			case "ui/notifications/tool-input":
-				this.ontoolinput?.(params ?? {});
-				return;
-			case "ui/notifications/tool-input-partial":
-				this.ontoolinputpartial?.(params ?? {});
-				return;
-			case "ui/notifications/tool-result":
-				this.ontoolresult?.(normalizeToolResult(params));
-				return;
-			case "ui/notifications/tool-cancelled":
-				this.ontoolcancelled?.(params ?? {});
-				return;
-			case "ui/notifications/host-context-changed": {
-				const changed = isObject(params) ? params : {};
-				this.hostContext = { ...this.hostContext, ...changed };
-				this.onhostcontextchanged?.(changed);
-				return;
-			}
-			default:
-				return;
+		if (method === "ui/notifications/tool-input") {
+			this.ontoolinput?.(params ?? {});
+		} else if (method === "ui/notifications/tool-result") {
+			this.ontoolresult?.(normalizeToolResult(params));
+		} else if (method === "ui/notifications/host-context-changed") {
+			const changed = isObject(params) ? params : {};
+			this.hostContext = { ...this.hostContext, ...changed };
+			this.onhostcontextchanged?.(changed);
 		}
 	}
 	receiveProgress(params) {
 		if (!isObject(params))
 			return;
 		const { progressToken, ...progress } = params;
-		const id = Number(progressToken);
-		const request = this.pending.get(id);
+		const request = this.pending.get(Number(progressToken));
 		if (!request?.onprogress)
 			return;
 		if (request.resetTimeoutOnProgress) {
 			clearTimeout(request.timer);
-			request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
+			request.timer = setTimeout(() => request.cancel(timeoutError()), request.timeout);
 		}
 		request.onprogress(progress);
 	}
@@ -587,6 +565,26 @@ function age(ms, now = Date.now()) {
 function plural(count, one, many = `${one}s`) {
 	return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
+function recoverStrippedStructuredContent(result) {
+	if (!result || result.structuredContent && Object.keys(result.structuredContent).length)
+		return null;
+	const text = resultText(result, 2000);
+	const flightId = /\b(flt[_-][\w.-]+)\b/.exec(text)?.[1];
+	const workId = /\b(wrk[_-][\w.-]+)\b/.exec(text)?.[1];
+	const show = /\b(https?:\/\/[^\s<>)"']+\/show\/([\da-f-]{36}))\b/i.exec(text);
+	if (!flightId && !workId && !show)
+		return null;
+	const out = { recoveredFromText: true };
+	if (flightId)
+		out.flightId = flightId;
+	if (workId)
+		out.workId = workId;
+	if (show) {
+		out.url = show[1];
+		out.id = show[2];
+	}
+	return out;
+}
 function resultText(result, max = 400) {
 	const text = result?.content?.find((block) => block?.type === "text")?.text;
 	return typeof text === "string" ? text.trim().slice(0, max) : "";
@@ -645,9 +643,17 @@ class Card {
 		this.app.ontoolresult = (result) => {
 			this.build = readBuild(result) ?? this.build;
 			this.web = readWeb(result) ?? this.web;
-			handlers.result?.(result);
+			const sc = recoverStrippedStructuredContent(result);
+			handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
 		};
 		this.app.onhostcontextchanged = (context) => this.applyContext(context);
+		document.addEventListener?.("securitypolicyviolation", (e) => {
+			const uri = e?.blockedURI?.trim() ?? "";
+			if (/^https?:\/\//.test(uri) && !this.linkFallback) {
+				this.linkFallback = uri;
+				this.render();
+			}
+		});
 		const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
 		const follow = () => {
 			if (!this.hostTheme)

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "node ./hooks/scout-lifecycle.mjs --harness cursor",
+        "timeout": 4
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "node ./hooks/scout-lifecycle.mjs --harness cursor",
+        "timeout": 4
+      }
+    ],
+    "stop": [
+      {
+        "command": "node ./hooks/scout-lifecycle.mjs --harness cursor",
+        "timeout": 4
+      }
+    ]
+  }
+}
