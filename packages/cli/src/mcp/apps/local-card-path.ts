@@ -1,6 +1,6 @@
 // Rebuild only the read-only destinations that inline cards link to. The
 // server owns the origin. A card cannot choose a new destination or append arbitrary parameters.
-const indexes = new Set(["/", "/work", "/work/board", "/sessions", "/hosts", "/inbox", "/chats", "/ops/tail"]);
+const indexes = new Set(["/", "/work", "/work/board", "/sessions", "/hosts", "/inbox", "/messages", "/chats", "/ops/tail"]);
 
 const validId = /^[\p{L}\p{N}_~-][\p{L}\p{N}\p{M}_.:@+~ -]{0,255}$/u;
 
@@ -52,6 +52,10 @@ export function localCardPath({ workId, page }: { workId?: string; page?: string
     if (area === "show") return `/show/${id}`;
     if (area === "c") return `/c/${id}`;
     if (area === "sessions" && id !== "hosts") return `/sessions/${id}`;
+  }
+  if (parts.length === 4 && area === "messages" && first === "agent") {
+    const agent = segment(second);
+    return agent ? `/messages/agent/${agent}` : null;
   }
   if (parts.length === 5) {
     const session = segment(third);

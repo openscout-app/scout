@@ -29,7 +29,8 @@ test("Messages opens the exact conversation and clears it when the result change
       [channel, "Open chats", "/chats"],
       [{ room: { conversationId: "channel.release" } }, "Open conversation", "/c/channel.release"],
       [{ items: [] }, "Open activity", "/ops/tail"],
-      [{ messages: [] }, "Open inbox", "/inbox"],
+      [{ messages: [], senderId: "builder" }, "Open messages", "/messages/agent/builder"],
+      [{ messages: [] }, "Open messages", "/messages"],
     ] as const) {
       await card.result({ _meta: { "openscout/web": origin }, structuredContent: data });
       expect(card.text()).toContain(label);

@@ -46,11 +46,12 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
     },
   };
   const document = {
-    documentElement: { style: { setProperty() {} }, setAttribute() {}, getBoundingClientRect: () => ({ height: 120 }) },
+    documentElement: { dataset: {} as Record<string, string>, toggleAttribute() {}, style: { setProperty() {} }, setAttribute() {}, getBoundingClientRect: () => ({ height: 120 }) },
     hidden: false, activeElement: null, getElementById: () => root, querySelector: () => null,
     addEventListener: (type: string, listener: Listener) => { (onDocument[type] ??= []).push(listener); },
   };
   runInNewContext(script, {
+    addEventListener() {}, innerWidth: 700, innerHeight: 200,
     window: { parent, innerWidth: 700, innerHeight: 200, matchMedia: () => ({ matches: true, addEventListener() {} }),
       addEventListener: (type: string, listener: Listener) => { if (type === "message") receive = listener; }, removeEventListener() {} },
     navigator: { clipboard: { async writeText(value: string) { clipboard.push(value); } } },

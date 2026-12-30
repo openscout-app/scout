@@ -443,7 +443,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         expect(opened).toEqual([origin + "/work/work-1", origin + sessionPath]);
       } finally { card.close(); }
 
-      const paths = ["/", "/work", "/work/board", "/inbox", "/hosts", "/sessions", "/chats", "/ops/tail",
+      const paths = ["/", "/work", "/work/board", "/inbox", "/messages", "/messages/agent/builder", "/hosts", "/sessions", "/chats", "/ops/tail",
         "/sessions/session%3Acodex%3Anative-1", "/show/show-1", "/c/conversation-1", "/agents/agent-1/sessions/s-1",
         "/agents/agent-1?tab=observe", "/follow?view=tail&flightId=flight-1&invocationId=inv-1",
         "/follow?view=session&conversationId=ch-1&flightId=flight-1"];
@@ -459,7 +459,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         { origin }, { origin, workId: "work-1", page: "/inbox" },
         { origin: "http://localhost:24410", page: "/sessions" },
         { origin: "http://127.0.0.1:9999", page: "/inbox" },
-        ...["https://example.org", "//example.org", "/api/session", "/settings", "/ops/admin", "/show/..",
+        ...["https://example.org", "//example.org", "/api/session", "/settings", "/messages/agent/..", "/messages/agent/a%2Fb", "/ops/admin", "/show/..",
           "/sessions/hosts/host/..", "/sessions/%2e%2e", "/sessions/a%2Fb", "/sessions/a%252Fb",
           "/agents/a?tab=observe&to=elsewhere", "/follow?view=tail", "/follow?view=session&flightId=..",
           "/follow?view=tail&flightId=a&flightId=b", "/follow?view=tail&redirect=elsewhere",
@@ -552,16 +552,19 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       getHostVersion: () => ({ name: "Scout Desktop", version: "1" }),
       getHostCapabilities: () => ({ serverTools: {}, openLinks: {} }),
       callServerTool: async () => { calls.push("unavailable"); throw new Error("Unknown tool"); },
-      openLink: async ({ url }: { url: string }) => { calls.push(url); return {}; },
+      openLink: async ({ url }: { url: string }) => { calls.push(url); return { opened: true }; },
     };
     expect(await openScoutLink(host, url)).toBe("opened");
     expect(calls).toEqual([url.href]);
-    const codex = { ...host, getHostVersion: () => ({ name: "Codex", version: "1" }) };
+    const legacy = { ...host, openLink: async ({ url }: { url: string }) => { calls.push(url); return {}; } };
+    expect(await openScoutLink(legacy, url)).toBe("unconfirmed");
+    const codex = { ...legacy, getHostVersion: () => ({ name: "Codex", version: "1" }) };
     const remote = new URL("https://example.org/work/work-1");
     expect(await openScoutLink(codex, remote)).toBe("unconfirmed");
     expect(await openScoutLink(codex, url)).toBe("unconfirmed");
-    expect(calls).toEqual([url.href, remote.href, "unavailable", url.href]);
+    expect(calls).toEqual([url.href, url.href, remote.href, "unavailable", url.href]);
     expect(await openScoutLink({ ...codex, openLink: async () => ({ opened: true }) }, remote)).toBe("opened");
+    expect(await openScoutLink({ ...host, openLink: async () => ({ opened: false }) }, remote)).toBe("failed");
     expect(await openScoutLink({ ...codex, openLink: async () => ({ isError: true }) }, url)).toBe("failed");
     expect(await openScoutLink({ ...host, openLink: async () => { throw new Error("Denied"); } }, url)).toBe("failed");
     expect(await openScoutLink({ ...host, getHostCapabilities: () => ({}) }, url)).toBe("failed");

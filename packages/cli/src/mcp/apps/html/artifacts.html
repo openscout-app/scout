@@ -1040,6 +1040,10 @@ function coin(r) {
 	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
 	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
 }
+function messagesPath(senderId) {
+	const id = typeof senderId === "string" ? senderId.trim() : "";
+	return id && id !== "." && id !== ".." ? `/messages/agent/${encodeURIComponent(id)}` : "/messages";
+}
 function workLink(data) {
 	for (const value of [data.workUrl, data.followUrl]) {
 		if (!value) continue;
@@ -1070,8 +1074,8 @@ async function openScoutLink(app, url) {
 	if (!caps?.openLinks) return "failed";
 	try {
 		const result = await app.openLink({ url: url.href }, { timeout: 3000 });
-		if (result?.isError) return "failed";
-		return result?.opened === true || name === "Scout Desktop" ? "opened" : "unconfirmed";
+		if (result?.isError || result?.opened === false) return "failed";
+		return result?.opened === true ? "opened" : "unconfirmed";
 	} catch {
 		return "failed";
 	}
@@ -1454,7 +1458,7 @@ var PAGES = {
 	radar: ["Sessions", "/sessions"],
 	hosts: ["Hosts", "/hosts"],
 	decisions: ["Inbox", "/inbox"],
-	rooms: ["Inbox", "/inbox"],
+	rooms: ["Messages", "/messages"],
 	feed: ["Activity", "/ops/tail"],
 	chat: ["Chats", "/chats"]
 };
@@ -1470,7 +1474,7 @@ function draw() {
 	const refresh = `<button type="button" class="cp-icon" data-go="refresh:" title="Refresh (r)" aria-label="Refresh" aria-busy="${slice.loading}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.6-3.7L13 5.8M13 2.6v3.2H9.8"/></svg></button>`;
 	const { radar: r, rooms: m } = store.state;
 	const [open, path] = PAGES[tab === "radar" ? r.mode : tab === "rooms" ? m.view : tab] ?? PAGES[tab];
-	const url = card.page(path);
+	const url = card.page(tab === "rooms" && m.view === "inbox" ? messagesPath(m.data?.senderId) : path);
 	const openLink = url ? `<button type="button" class="cp-open" data-go="open:${esc(url)}" aria-label="Open ${esc(open)}">${esc(open)} ${ARROW}</button>` : "";
 	return `<div class="cp"><header class="cp-top"><span class="cp-brand">${scoutMark()}Scout</span>${card.can("tools") ? `<nav class="cp-nav" aria-label="Scout views">${nav}</nav>` : ""}<span class="cp-status">${surface !== "inline" && slice.updatedAt ? clock(slice.updatedAt) : ""}${card.can("tools") ? refresh : ""}${openLink}</span></header><main class="cp-body">${bodyOf(tab)}</main>${card.footer(said, [])}</div>`;
 }

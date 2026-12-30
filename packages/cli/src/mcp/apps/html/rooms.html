@@ -74,7 +74,11 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">function channelRead(result, previous) {
+<script type="module">function messagesPath(senderId) {
+	const id = typeof senderId === "string" ? senderId.trim() : "";
+	return id && id !== "." && id !== ".." ? `/messages/agent/${encodeURIComponent(id)}` : "/messages";
+}
+function channelRead(result, previous) {
 	const sc = result.structuredContent;
 	const channel = previous?.channel ?? sc?.channel;
 	if (typeof channel !== "string" || !channel) return null;
@@ -121,8 +125,8 @@ async function openScoutLink(app, url) {
 	if (!caps?.openLinks) return "failed";
 	try {
 		const result = await app.openLink({ url: url.href }, { timeout: 3000 });
-		if (result?.isError) return "failed";
-		return result?.opened === true || name === "Scout Desktop" ? "opened" : "unconfirmed";
+		if (result?.isError || result?.opened === false) return "failed";
+		return result?.opened === true ? "opened" : "unconfirmed";
 	} catch {
 		return "failed";
 	}
@@ -661,6 +665,7 @@ function noRuntime(card, what) {
 }
 var kind = "inbox";
 var conversationId = null;
+var messages = "/messages";
 var scope = null;
 var items = [];
 var total = 0;
@@ -718,6 +723,7 @@ function hydrate(result, query) {
 	const sc = result.structuredContent ?? {};
 	kind = query ? "channel" : pick(sc);
 	conversationId = null;
+	messages = messagesPath(sc.senderId);
 	channel = kind === "channel" ? channelRead(result, query) : null;
 	if (channel?.error) {
 		failure = { text: channel.error, down: false };
@@ -754,7 +760,7 @@ function hydrate(result, query) {
 	card.render();
 }
 function openPath() {
-	if (kind === "inbox") return "/inbox";
+	if (kind === "inbox") return messages;
 	if (kind === "feed") return "/ops/tail";
 	return conversationId ? `/c/${encodeURIComponent(conversationId)}` : "/chats";
 }
@@ -776,7 +782,7 @@ function draw() {
 }
 function openAction() {
 	const url = card.page(openPath());
-	const label = kind === "inbox" ? "Open inbox" : kind === "feed" ? "Open activity" : conversationId ? "Open conversation" : "Open chats";
+	const label = kind === "inbox" ? "Open messages" : kind === "feed" ? "Open activity" : conversationId ? "Open conversation" : "Open chats";
 	return card.linkable(url) ? { id: "open", label, run: () => openCardLink(card, url) } : null;
 }
 card.start({ result: hydrate });</script>

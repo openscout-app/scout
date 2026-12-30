@@ -40,10 +40,10 @@ export async function openScoutLink(app: LinkHost, url: URL): Promise<OpenLinkRe
   if (!caps?.openLinks) return "failed";
   try {
     const result = await app.openLink({ url: url.href }, { timeout: 3000 });
-    if (result?.isError) return "failed";
+    if (result?.isError || result?.opened === false) return "failed";
     // A bare acknowledgement from an embedding client need not mean the
     // browser accepted it. Keep the address available without opening twice.
-    return result?.opened === true || name === "Scout Desktop" ? "opened" : "unconfirmed";
+    return result?.opened === true ? "opened" : "unconfirmed";
   } catch {
     return "failed";
   }

@@ -781,8 +781,8 @@ async function openScoutLink(app, url) {
 	if (!caps?.openLinks) return "failed";
 	try {
 		const result = await app.openLink({ url: url.href }, { timeout: 3000 });
-		if (result?.isError) return "failed";
-		return result?.opened === true || name === "Scout Desktop" ? "opened" : "unconfirmed";
+		if (result?.isError || result?.opened === false) return "failed";
+		return result?.opened === true ? "opened" : "unconfirmed";
 	} catch {
 		return "failed";
 	}
