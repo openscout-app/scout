@@ -39,7 +39,7 @@ async function chat(baseUrl: string, agent: string) {
 }
 
 test("a user hands work on from the card, and the lead moves when the other agent accepts", async () => {
-  const h = await broker.startBroker();
+  const h = await broker.startBroker({ startupTimeoutMs: 20_000 });
   await broker.seedBasicConversation(h);
   const base = (await broker.readSnapshot(h.baseUrl)).agents.fabric;
   for (const id of ["harper", "quill"]) {

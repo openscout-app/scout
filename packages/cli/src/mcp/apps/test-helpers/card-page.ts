@@ -19,7 +19,7 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
   const onRoot: Record<string, Listener> = {}, onDocument: Record<string, Listener[]> = {};
   let receive!: Listener;
   const timers = new Set<ReturnType<typeof setTimeout>>();
-  let html = "", redraws = 0;
+  let html = "", redraws = 0, answered = 0;
   const root = { get innerHTML() { return html; }, set innerHTML(value: string) { html = value; redraws += 1; }, addEventListener: (type: string, listener: Listener) => { onRoot[type] = listener; }, querySelector: () => null };
   const send = (message: object) => receive({ source: parent, data: { jsonrpc: "2.0", ...message } });
   const parent = {
@@ -30,7 +30,7 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
       if (message.method === "tools/call") {
         calls.push({ name: message.params.name, arguments: message.params.arguments });
         void (async () => host.callTool?.(message.params) ?? { content: [] })().then(answer, (error: Error) =>
-          send({ id: message.id, error: { code: -32000, message: error.message } }));
+          send({ id: message.id, error: { code: -32000, message: error.message } })).finally(() => { answered += 1; });
       }
     },
   };
@@ -46,7 +46,10 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
     setTimeout: (run: () => void, ms: number) => { const timer = setTimeout(run, ms); timers.add(timer); return timer; },
     requestAnimationFrame: () => 0, ResizeObserver: class { observe() {} },
   });
-  const settle = (ms = 15) => Bun.sleep(ms);
+  /** Waits a moment, then for every tool call the page has made. A slow machine takes longer, not a different path. */
+  const settle = async (ms = 15) => {
+    do await Bun.sleep(ms); while (answered < calls.length);
+  };
   await settle();
   const fire = async (type: string, target: Record<string, unknown>, extra: object = {}) => {
     const event = { target: { closest: () => null, ...target }, ...extra };
