@@ -76,7 +76,7 @@ export function createHandoffExecuteOperations(handoffs: Pick<BrokerWorkHandoffS
   return [
     operation("offer", "Offer work you lead to one agent. You keep the lead until it accepts. The dry run shows what would be sent.", z.object({
       workId,
-      to: z.string().trim().min(1).max(512).describe("An agent ID, or a name that matches one live agent."),
+      to: z.string().trim().min(1).max(512).describe("A local agent or session actor ID, exact live session address, or unambiguous name."),
       note: z.string().trim().max(WORK_HANDOFF_LIMITS.noteCharacters).optional().describe("A note to that agent."),
       leaveOut: z.array(z.string().min(1).max(256)).max(20).optional().describe("Optional item IDs to leave out, from the dry run or task_handoff."),
       contextHash: z.string().min(1).max(128).optional().describe("Refuse the offer if the work changed since you read this hash."),

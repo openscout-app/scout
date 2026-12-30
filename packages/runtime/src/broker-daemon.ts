@@ -1617,7 +1617,7 @@ const workHandoffs = new BrokerWorkHandoffService({
   deliveryReceipt: (actorId, requestId) => deliveryAcceptanceService.deliveryReceipt(actorId, requestId),
   directory: () => runtime.peek(),
   flight: flightId => runtime.flight(flightId) ?? journal.getFlight(flightId) ?? undefined,
-  deliver: request => deliveryAcceptanceService.accept(request),
+  deliver: (request, handoffActorId) => deliveryAcceptanceService.accept(request, { handoffActorId }),
   createId: createRuntimeId,
   nodeId,
   operatorActorId,

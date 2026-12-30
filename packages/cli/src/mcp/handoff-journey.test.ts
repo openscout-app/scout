@@ -42,10 +42,17 @@ test("a user hands work on from the card, and the lead moves when the other agen
   const h = await broker.startBroker({ startupTimeoutMs: 20_000 });
   await broker.seedBasicConversation(h);
   const base = (await broker.readSnapshot(h.baseUrl)).agents.fabric;
-  for (const id of ["harper", "quill"]) {
-    await broker.postJson(h.baseUrl, "/v1/agents", { ...base, id, definitionId: id, displayName: id[0]!.toUpperCase() + id.slice(1), handle: id });
-  }
-  for (const id of ["fabric", "harper", "quill"]) await broker.seedHangingReceiver(h, id);
+  await broker.postJson(h.baseUrl, "/v1/agents", { ...base, id: "quill", definitionId: "quill", displayName: "Quill", handle: "quill" });
+  for (const id of ["fabric", "quill"]) await broker.seedHangingReceiver(h, id);
+  // A Scout-launched recipient has a session actor and no AgentDefinition.
+  // Replace only its transport with the fixture's local receiver.
+  const marker = "session-harper";
+  await broker.postJson(h.baseUrl, "/v1/actors", { id: marker, kind: "session", displayName: "Harper", handle: "harper" });
+  await broker.postJson(h.baseUrl, "/v1/endpoints", {
+    id: "endpoint-harper", agentId: marker, sessionId: marker, nodeId: h.nodeId, harness: "codex", state: "active",
+    transport: "http", address: broker.startHangingPeerServer() + "/a2a",
+    metadata: { source: "scout-cardless-session", cardless: true, handle: "harper", externalSessionId: "native-thread" },
+  });
   await broker.postJson(h.baseUrl, "/v1/collaboration/records", {
     id: "work-journey", kind: "work_item", title: "Ship the parser", createdById: "fabric", ownerId: "fabric", nextMoveOwnerId: "fabric",
     state: "open", acceptanceState: "none", createdAt: 1, updatedAt: 1,
@@ -53,7 +60,7 @@ test("a user hands work on from the card, and the lead moves when the other agen
   const asks = async () => (Object.values((await broker.readSnapshot(h.baseUrl)).invocations ?? {}) as Array<{ targetAgentId: string; task: string }>)
     .filter((invocation) => invocation.targetAgentId !== "fabric");
 
-  const fabric = await chat(h.baseUrl, "fabric"), harper = await chat(h.baseUrl, "harper"), quill = await chat(h.baseUrl, "quill");
+  const fabric = await chat(h.baseUrl, "fabric"), harper = await chat(h.baseUrl, marker), quill = await chat(h.baseUrl, "quill");
   const pages: Array<{ close(): void }> = [];
   try {
     const claimed = await fabric.call("task_claim", { workId: "work-journey" });
@@ -74,7 +81,7 @@ test("a user hands work on from the card, and the lead moves when the other agen
     expect(card.text()).toContain("1 of 1 checks passed at aaaaaaa.");
     expect(await asks()).toEqual([]);
 
-    await card.set("to:harper", {});
+    await card.set("to:" + marker, {});
     await card.set("note", { value: "Mind the lexer" }, "input");
     await card.press("hand");
     await card.settle(400);
@@ -84,6 +91,10 @@ test("a user hands work on from the card, and the lead moves when the other agen
     // Exactly one ask, holding what the card showed. It names the call that accepts.
     const [ask, ...rest] = await asks();
     expect(rest).toEqual([]);
+    expect(ask).toMatchObject({
+      targetAgentId: marker, targetNodeId: h.nodeId, ensureAwake: false,
+      execution: { session: "existing", targetSessionId: expect.stringMatching(/^sess\./), harness: "codex" },
+    });
     for (const line of ["Where it stands: Lexer done", "Checks: 1 of 1 checks passed", "Files to read: src/lexer.ts", "Note: Mind the lexer"]) expect(ask!.task).toContain(line);
     const accept = JSON.parse(ask!.task.match(/execute\((\{"op":"handoff\.accept".*?\}\})\)/u)![1]!);
 
@@ -111,9 +122,11 @@ test("a user hands work on from the card, and the lead moves when the other agen
     expect(seen.messages).toEqual([]);
     expect(await asks()).toHaveLength(1);
     expect(await quill.call("execute", accept)).toMatchObject({ isError: true });
-    expect((await harper.call("execute", accept)).structuredContent).toMatchObject({ result: { status: "accepted", lead: { id: "harper" } } });
+    expect((await harper.call("execute", { ...accept, dryRun: true })).structuredContent).toMatchObject({ preview: { allowed: true } });
+    expect((await harper.call("execute", accept)).structuredContent).toMatchObject({ result: { status: "accepted", lead: { id: marker } } });
     expect((await harper.call("execute", accept)).structuredContent).toMatchObject({ result: { replayed: true } });
 
+    expect((await broker.readSnapshot(h.baseUrl)).agents[marker]).toBeUndefined();
     await card.wake();
     await card.settle(300);
     expect(card.text()).toContain("Harper has the lead Took over from Fabric just now");
@@ -139,7 +152,7 @@ test("a user hands work on from the card, and the lead moves when the other agen
     await next.settle(200);
     expect(next.text()).toContain("The offer to Quill was taken back just now.");
     expect((await quill.call("execute", late)).content[0].text).toContain("already withdrawn");
-    expect((await quill.call("task_handoff", { workId: "work-journey" })).structuredContent.handoff).toMatchObject({ lead: { id: "harper" }, passes: 1 });
+    expect((await quill.call("task_handoff", { workId: "work-journey" })).structuredContent.handoff).toMatchObject({ lead: { id: marker }, passes: 1 });
   } finally {
     for (const page of pages) page.close();
     await Promise.all([fabric.close(), harper.close(), quill.close()]);

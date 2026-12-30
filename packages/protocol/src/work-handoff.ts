@@ -14,6 +14,7 @@
  * This is not `scout.handoff/v1`. That record carries one session's state to
  * the next session. This one changes who leads a work item.
  */
+import type { AgentHarness } from "./actors.js";
 import { workTaskCheckpointsOf, type WorkTaskCheckpoint } from "./board-swarm.js";
 import { projectCheckpointReview } from "./checkpoint-review.js";
 import type { CollaborationRecord, WorkItemRecord, WorkItemState } from "./collaboration.js";
@@ -39,6 +40,8 @@ export interface WorkHandoffParty {
   id: ScoutId;
   name: string;
   harness?: string;
+  /** Frozen exact route for a cardless recipient. The actor ID still owns the decision. */
+  session?: { handle: string; harness: AgentHarness };
 }
 
 export type WorkHandoffItemKind = "task" | "progress" | "verification" | "waiting" | "files" | "note";

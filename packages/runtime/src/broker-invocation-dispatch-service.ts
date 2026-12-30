@@ -12,6 +12,7 @@ import {
   type ScoutDispatchUnavailableTarget,
 } from "@openscout/protocol";
 
+import { resolveHandoffTarget } from "./broker-handoff-target.js";
 import type { BrokerJournalEntry } from "./broker-mutations.js";
 import {
   createInvocationDispatchJob,
@@ -392,6 +393,24 @@ export class BrokerInvocationDispatchService {
     const targetActor = this.deps.runtime.actor(invocation.targetAgentId) ?? targetAgent;
     if (!targetActor) {
       await this.failAcceptedInvocation(invocation, `unknown target actor ${invocation.targetAgentId}`);
+      return;
+    }
+
+    // Revalidate after the durable queue boundary. Neither a moved card nor
+    // another projection of a session may turn a local handoff into a peer ask.
+    if (invocation.metadata?.source === "work-handoff" && invocation.targetNodeId) {
+      const snapshot = this.deps.runtime.routingSnapshot?.() ?? this.deps.runtime.snapshot();
+      const sessionId = invocation.execution?.targetSessionId;
+      const local = invocation.targetNodeId === this.deps.nodeId && resolveHandoffTarget(
+        snapshot, this.deps.nodeId, invocation.targetAgentId, sessionId
+          ? { kind: "session_id", sessionId, harness: invocation.execution?.harness, host: this.deps.nodeId }
+          : { kind: "agent_id", agentId: invocation.targetAgentId },
+      );
+      if (!local) {
+        await this.failAcceptedInvocation(invocation, "The handoff recipient is no longer available on this runtime.");
+        return;
+      }
+      this.deps.launchLocalInvocation(invocation);
       return;
     }
 

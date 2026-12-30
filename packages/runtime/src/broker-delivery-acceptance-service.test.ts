@@ -331,6 +331,27 @@ function createHarness(input: {
   };
 }
 
+test("a lost handoff route fails before any implicit resolution, actor creation or delivery", async () => {
+  const snapshot = testSnapshot();
+  let resolutions = 0;
+  const h = createHarness({ snapshot, resolveDeliveryTarget: async () => {
+    resolutions++;
+    return { kind: "resolved", agent: testAgent() };
+  } });
+  await expect(h.service.accept({
+    caller: { actorId: "lead", nodeId: "node-1" }, intent: "consult", body: "Offer",
+    target: { kind: "session_id", sessionId: "sess.12345678901234567890", host: "node-1", harness: "codex" },
+    ensureAwake: false,
+  }, { handoffActorId: "session-gone" })).rejects.toThrow("handoff recipient");
+  expect(resolutions).toBe(0);
+  expect(h.localAgentSyncReasons).toEqual([]);
+  expect(h.ensuredActors).toEqual([]);
+  expect(h.cardlessProjectSessionCalls).toEqual([]);
+  expect(h.acceptedInvocations).toEqual([]);
+  expect(snapshot.agents).toEqual({});
+  expect(snapshot.actors).toEqual({});
+});
+
 describe("broker session input receipts", () => {
   const payload: ScoutDeliverRequest = { requestId: "mobile-reply-1", requesterId: "operator", requesterNodeId: "node-1",
     intent: "consult", body: "continue with this", sessionDelivery: "in_place_or_resume",

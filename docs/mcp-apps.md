@@ -139,7 +139,7 @@ The card refreshes through `scout_flight_tail` with `workId` set to the plan's `
 
 `ui://scout/handoff.html` hands a work item to another agent. `task_handoff` opens it, and opening it sends nothing. Without a `workId` it lists the work this chat's agent leads or is being offered.
 
-- **Choose** a live agent on this runtime. The task and latest progress are required. You can leave out checks, files and blockers, or add a note. The preview shows each item that will travel.
+- **Choose** a live agent or Scout session on this runtime. A session needs no agent card. Search by its name, actor ID or exact session address. The task and latest progress are required. You can leave out checks, files and blockers, or add a note. The preview shows each item that will travel.
 - **Inspect checks** to see the recorded commands, exit codes, revision binding and timings from the exact checkpoint. You can open it before offering the work or from the receipt. New progress leaves the original reference in place. Omitted checks have no inspection control.
 - **Offer** the work with **Hand to**. Scout sends one ask to that agent. If the preview is out of date, the runtime refuses the offer and the card shows the current state. The lead stays in place until the recipient accepts. **Take back** withdraws a pending offer.
 - **Accept** from the recipient’s chat. **Take the lead** asks that agent to accept for itself. The runtime changes the owner and invalidates the previous lease in one write. The new lead receives a claim if the work is ready. If dependencies are outstanding, it can claim the task when they clear.

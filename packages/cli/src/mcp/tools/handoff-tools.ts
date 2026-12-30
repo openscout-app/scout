@@ -33,7 +33,7 @@ const handoffText = deferred(() => import("../handoff-text.ts"));
 
 const readInputSchema = z.object({
   workId: z.string().trim().min(1).max(256).optional().describe("The work item. Omit it to list the work you lead or are being offered."),
-  query: z.string().trim().max(200).optional().describe("Find an agent by name, project or harness."),
+  query: z.string().trim().max(200).optional().describe("Find a local agent or live session by name, ID, session address, project or harness."),
   currentDirectory: z.string().optional(),
 });
 
@@ -104,7 +104,7 @@ export function registerHandoffTools(server: McpServer, deps: HandoffToolDeps): 
         action: z.enum(["offer", "withdraw"]),
         workId: z.string().min(1).max(256),
         handoffId: z.string().min(1).max(256).optional().describe("withdraw: the offer to take back."),
-        to: z.string().min(1).max(512).optional().describe("offer: the agent's ID."),
+        to: z.string().min(1).max(512).optional().describe("offer: the recipient’s agent or session actor ID."),
         leaveOut: z.array(z.string().min(1).max(256)).max(20).optional(),
         note: z.string().max(WORK_HANDOFF_LIMITS.noteCharacters).optional(),
         contextHash: z.string().min(1).max(128).optional().describe("offer: what the user saw. Work that changed since refuses the offer."),

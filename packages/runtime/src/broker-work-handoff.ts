@@ -29,8 +29,6 @@ import {
   workNotOpenReason,
   workRevisionOf,
   workTaskCheckpointsOf,
-  type AgentDefinition,
-  type AgentEndpoint,
   type CollaborationEvent,
   type CollaborationRecord,
   type FlightRecord,
@@ -56,6 +54,12 @@ import {
 } from "@openscout/protocol";
 
 import { searchBrokerAgents, type BrokerAgentSearchCandidate } from "./broker-agent-search.js";
+import { hasRetiredEndpointRegistration } from "./broker-endpoint-selection.js";
+import { liveHandoffSession, resolveHandoffTarget } from "./broker-handoff-target.js";
+import { actorDirectory, agentDirectory, endpointDirectory, registryValues, routingRegistryView } from "./registry.js";
+import { runtimeSessionAddressForEndpoint } from "./runtime-session-address.js";
+import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
+import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RequestReceipt } from "./broker-request-receipts.js";
 import { applyWorkClaim, holdsWorkClaim, releaseHeldClaim, workClaimConflict } from "./broker-work-claims.js";
 import { WorkLifecycleError } from "./broker-work-lifecycles.js";
@@ -90,14 +94,23 @@ type WorkService = {
 
 export interface BrokerWorkHandoffServiceOptions {
   work: WorkService;
-  directory(): { agents: Record<string, AgentDefinition>; endpoints: Record<string, AgentEndpoint> };
+  directory(): RuntimeSnapshot;
   flight(flightId: string): FlightRecord | undefined;
-  deliver(request: ScoutDeliverRequest): Promise<ScoutDeliverResponse>;
+  deliver(request: ScoutDeliverRequest, recipientId: string): Promise<ScoutDeliverResponse>;
   deliveryReceipt(actorId: string, requestId: string): Promise<Pick<RequestReceipt, "state" | "result"> | null>;
   createId(prefix: string): string;
   nodeId: string;
   operatorActorId: string;
   now?: () => number;
+}
+
+type Recipient = Pick<BrokerAgentSearchCandidate, "agentId" | "label" | "displayName" | "harness" | "model" | "projectRoot" | "workspace">
+  & { state: string; handle?: string | null; selector?: string | null; defaultSelector?: string | null; session?: WorkHandoffParty["session"] };
+
+function targetFor(to: WorkHandoffParty, nodeId: string): ScoutDeliverRequest["target"] {
+  return to.session
+    ? { kind: "session_id", sessionId: to.session.handle, harness: to.session.harness, host: nodeId }
+    : { kind: "agent_id", agentId: to.id };
 }
 
 type Command = WorkHandoffRequest & { actorId: string; attribution?: ScoutAttribution };
@@ -140,28 +153,75 @@ export class BrokerWorkHandoffService {
 
   private party(id: string): WorkHandoffParty {
     if (id === this.options.operatorActorId) return { id, name: "The operator" };
-    const { agents, endpoints } = this.options.directory();
-    const agent = agents[id];
-    const harness = Object.values(endpoints).find((endpoint) => endpoint.agentId === id)?.harness;
+    const { agents, actors, endpoints } = this.options.directory();
+    const agent = agents[id] ?? actors[id];
+    const harness = Object.values(endpointDirectory(endpoints)).find((endpoint) => endpoint.agentId === id)?.harness;
     return { id, name: agent?.displayName || agent?.handle || id, ...(harness ? { harness } : {}) };
   }
 
-  private localRecipient(id: string): boolean {
-    return this.options.directory().agents[id]?.authorityNodeId === this.options.nodeId;
+  private localRecipient(to: WorkHandoffParty): boolean {
+    const { nodeId } = this.options;
+    return !!resolveHandoffTarget(this.options.directory(), nodeId, to.id, targetFor(to, nodeId));
   }
 
-  /** Agents this runtime can reach now. An agent on another machine cannot accept work this runtime holds. */
-  private search(leadId: string, query: string): { found: BrokerAgentSearchCandidate[]; more: boolean } {
-    const { agents, endpoints } = this.options.directory();
-    const leadRoot = Object.values(endpoints).find((endpoint) => endpoint.agentId === leadId)?.projectRoot;
-    const limit = 50;
-    const result = searchBrokerAgents({ agents, endpoints, query, currentDirectory: leadRoot, limit });
-    return {
-      found: result.candidates.filter((candidate) => candidate.routable && candidate.agentId !== leadId
-        && candidate.agentId !== this.options.operatorActorId
-        && agents[candidate.agentId]?.authorityNodeId === this.options.nodeId),
-      more: result.totalMatched > limit,
-    };
+  /** Search live sessions independently: the first page of cards may contain no live agents at all. */
+  private search(leadId: string, query: string): { found: Recipient[]; more: boolean } {
+    const snapshot = routingRegistryView(this.options.directory());
+    const { agents, endpoints } = snapshot;
+    const { nodeId, operatorActorId } = this.options;
+    const identities = actorDirectory(snapshot.actors);
+    const cardsById = agentDirectory(agents);
+    const local = [...registryValues(endpoints)].filter(ep => ep.nodeId === nodeId && !hasRetiredEndpointRegistration(ep));
+    const leadRoot = local.find(endpoint => endpoint.agentId === leadId)?.projectRoot;
+    const eligible = (id: string) => id !== leadId && id !== operatorActorId;
+    const result = searchBrokerAgents({
+      agents, endpoints: Object.fromEntries(local.map(ep => [ep.id, ep])), query, currentDirectory: leadRoot, limit: 50,
+      eligible: candidate => candidate.routable && eligible(candidate.agentId) && cardsById[candidate.agentId]?.authorityNodeId === nodeId,
+    });
+
+    const wanted = query.replace(/^@/, "").toLowerCase();
+    // The picker posts an actor ID. Never let iteration order pick one of
+    // several different live sessions for the same actor.
+    const sessions = new Map<string, Recipient | null>();
+    for (const ep of local) {
+      const id = ep.agentId;
+      if (!eligible(id) || !liveHandoffSession(snapshot, ep, nodeId)) continue;
+      const actor = identities[id]!;
+      const handle = runtimeSessionHandleForEndpoint(ep);
+      if (!handle) continue;
+      const label = runtimeSessionAddressForEndpoint(snapshot, ep) ?? handle;
+      const root = ep.projectRoot ?? ep.cwd ?? null;
+      const session = { handle, harness: ep.harness };
+      if (sessions.has(id)) {
+        if (sessions.get(id)?.session?.handle !== handle) sessions.set(id, null);
+        continue;
+      }
+      sessions.set(id, {
+        agentId: id, displayName: actor.displayName || actor.handle || id, handle: actor.handle, label, session,
+        harness: ep.harness, state: ep.state, projectRoot: root, workspace: null,
+        model: typeof ep.metadata?.model === "string" ? ep.metadata.model : null,
+      });
+    }
+    // Put exact matches first and leave room in the picker for both kinds.
+    const rank = (c: Recipient) => c.agentId === query || c.label === query || c.session?.handle === query ? 0
+      : leadRoot && c.projectRoot === leadRoot ? 1 : 2;
+    const cards = result.candidates;
+    const live: Recipient[] = [];
+    for (const c of sessions.values()) {
+      if (!c) continue;
+      if (wanted && ![c.agentId, c.label, c.handle, c.displayName, c.harness, c.projectRoot?.split("/").at(-1)]
+        .some(value => value?.toLowerCase().includes(wanted))) continue;
+      const target = targetFor({ id: c.agentId, name: c.displayName, session: c.session }, nodeId);
+      if (resolveHandoffTarget(snapshot, nodeId, c.agentId, target)) live.push(c);
+    }
+    const active = (c: Recipient) => Number(c.state === "active" || c.state === "working");
+    live.sort((a, b) => rank(a) - rank(b) || active(b) - active(a));
+    const found: Recipient[] = [];
+    for (let i = 0; i < Math.max(live.length, cards.length); i++) {
+      if (live[i]) found.push(live[i]!);
+      if (cards[i]) found.push(cards[i]!);
+    }
+    return { found: found.sort((a, b) => rank(a) - rank(b)), more: result.totalMatched > cards.length };
   }
 
   /** Use the same directory and unambiguous match rules for a dry run and the actual ask. */
@@ -175,17 +235,24 @@ export class BrokerWorkHandoffService {
     }
   };
 
-  private recipient(record: WorkItemRecord, to: string): BrokerAgentSearchCandidate {
+  private recipient(record: WorkItemRecord, to: string): Recipient {
     const wanted = to.replace(/^@/, "").toLowerCase();
     if (to === record.ownerId) {
       throw conflict("handoff_recipient_unavailable", record, "That agent already has the lead.", "Name another agent.");
     }
     const { found } = this.search(record.ownerId!, to);
-    const exact = found.find((candidate) => candidate.agentId === to);
+    const directory = this.options.directory();
+    const selector = to.replace(/^@/, "");
+    const address = wanted.startsWith("sess.");
+    const exact = !address && found.find(candidate => candidate.agentId === selector);
     if (exact) return exact;
-    // Never reinterpret a now-unavailable ID from the picker as someone else's name.
-    const named = this.options.directory().agents[to] ? [] : found.filter((candidate) => [candidate.agentId, candidate.label, candidate.displayName, candidate.handle,
-      candidate.selector, candidate.defaultSelector].some((name) => name?.replace(/^@/, "").toLowerCase() === wanted));
+    // Never reinterpret a stale picker ID or a session address as a display name.
+    const knownId = directory.agents[selector] || directory.actors[selector] || /^session-/i.test(selector);
+    const named = found.filter(candidate => {
+      if (address) return candidate.session && [candidate.label, candidate.session.handle].includes(wanted);
+      return !knownId && [candidate.agentId, candidate.label, candidate.displayName, candidate.handle,
+        candidate.selector, candidate.defaultSelector].some(name => name?.replace(/^@/, "").toLowerCase() === wanted);
+    });
     if (named.length === 1) return named[0]!;
     throw conflict("handoff_recipient_unavailable", record,
       named.length ? `"${to}" matches ${named.length} agents.` : `No live agent on this runtime matches "${to}".`,
@@ -226,7 +293,7 @@ export class BrokerWorkHandoffService {
       ?? (!leadId || isLead || isOperator ? undefined : `Only ${this.party(leadId).name}, who has the lead, can hand this on.`);
     const may: WorkHandoffAction[] = [
       ...(!blocked && (!pending || lapsedReason) ? ["offer" as const] : []),
-      ...(pending && !lapsedReason && isRecipient && this.localRecipient(stored.to.id) ? ["accept" as const] : []),
+      ...(pending && !lapsedReason && isRecipient && this.localRecipient(stored.to) ? ["accept" as const] : []),
       ...(pending && isRecipient ? ["decline" as const] : []),
       ...(pending && !isRecipient && (isLead || isOperator || actorId === stored.offeredById) ? ["withdraw" as const] : []),
     ];
@@ -326,7 +393,8 @@ export class BrokerWorkHandoffService {
       const left = context.filter((item) => leaveOut.includes(item.id));
       const offer: WorkHandoffOffer = {
         id: this.options.createId("handoff"), status: "pending", from: this.party(record.ownerId!),
-        to: { id: recipient.agentId, name: recipient.displayName, ...(recipient.harness ? { harness: recipient.harness } : {}) },
+        to: { id: recipient.agentId, name: recipient.displayName, ...(recipient.harness ? { harness: recipient.harness } : {}),
+          ...(recipient.session ? { session: recipient.session } : {}) },
         offeredById: command.actorId, offeredAt: now, ...(requestId ? { requestId } : {}), requestSha256,
         items: selectedHandoffItems(context, leaveOut, note),
         left: left.map(({ id, kind, label }) => ({ id, kind, label })),
@@ -380,7 +448,7 @@ export class BrokerWorkHandoffService {
     // A decision can land before the ask's receipt is saved. Reconcile it without
     // reopening a closed offer, redirecting it off-host or resending an uncertain ask.
     const canSend = standing.status === "pending" && standing.delivery.state !== "unknown"
-      && !workHandoffLapse(record, standing) && !notOfferable(record) && this.localRecipient(standing.to.id);
+      && !workHandoffLapse(record, standing) && !notOfferable(record) && this.localRecipient(standing.to);
     const delivery = await this.deliverOffer(record, standing, canSend);
     if (delivery.state === "unknown" && standing.delivery.state === "unknown") return;
     await this.options.work.change(workId, (current, { now }) => {
@@ -402,12 +470,13 @@ export class BrokerWorkHandoffService {
       try {
         return result(await this.options.deliver({
           requestId, caller: { actorId: offer.offeredById, nodeId },
-          target: { kind: "agent_id", agentId: offer.to.id },
+          target: targetFor(offer.to, nodeId),
+          ensureAwake: false,
           intent: "consult",
           body: formatWorkHandoffOffer(record, offer),
           messageMetadata: metadata,
           invocationMetadata: metadata,
-        }));
+        }, offer.to.id));
       } catch {
         // A lost response or failed receipt flush does not prove non-delivery.
       }
@@ -456,7 +525,7 @@ export class BrokerWorkHandoffService {
 
       const blocked = notOfferable(record);
       if (blocked) throw conflict("handoff_work_not_open", record, blocked, "Read the work again.");
-      if (!this.localRecipient(offer.to.id)) {
+      if (!this.localRecipient(offer.to)) {
         throw conflict("handoff_recipient_unavailable", record, "The recipient is no longer on this runtime.", "Ask the lead to offer the work to a local agent.");
       }
       const held = workClaimOf(record);

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { buildCardlessSessionActor, buildCardlessSessionEndpoint } from "./broker-cardless-session.js";
+import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,6 +56,7 @@ async function setup(input: Partial<WorkItemRecord> = {}, options: Partial<Pick<
   });
   const asks: ScoutDeliverRequest[] = [];
   const directory = {
+    ...runtime.peek(), actors: { ...runtime.peek().actors },
     agents: Object.fromEntries([agent("lead"), agent("next"), agent("other"), agent("asleep"), agent("far", "node-2")].map((a) => [a.id, a])),
     endpoints: Object.fromEntries([endpoint("lead", "active"), endpoint("next"), endpoint("other", "active"), endpoint("asleep", "offline"), endpoint("far")].map((e) => [e.id, e])),
   };
@@ -87,6 +90,87 @@ async function refused(promise: Promise<unknown>): Promise<WorkHandoffConflictEr
 const rejectDelivery = async () => ({
   kind: "rejected", accepted: false, rejection: { detail: "route unavailable" },
 } as ScoutDeliverResponse);
+
+describe("live cardless recipients", () => {
+  const input = {
+    sessionId: "session-verify", handle: "verifier", nodeId: "node-1", cwd: "/work/repo",
+    harness: "codex", transport: "codex_app_server", externalSessionId: "native-thread",
+  } as const;
+  const actor = buildCardlessSessionActor(input);
+  const ep = { ...buildCardlessSessionEndpoint(input), state: "active" as const };
+  const handle = runtimeSessionHandleForEndpoint(ep)!;
+
+  test("the picker, dry run and offer reach an exact local session without a card", async () => {
+    const { directory, handoffs, asks, answer, item, offer } = await setup();
+    directory.actors[actor.id] = actor;
+    directory.endpoints[ep.id] = ep;
+    for (let i = 0; i < 60; i++) directory.agents["card-" + i] = agent("card-" + i);
+    const view = (query = "") => handoffs.view({ workId: "work-1", actorId: "lead", query });
+    expect(view().candidates.map(c => c.id)).toContain(actor.id);
+    for (const query of [actor.id, "@verifier", handle, handle + "@node-1"]) {
+      expect(view(query).candidates).toMatchObject([{ id: actor.id, harness: "codex", state: "active" }]);
+    }
+    const registry = new ExecuteRegistry(createHandoffExecuteOperations(handoffs));
+    const preview = (to: string) => registry.run({ op: "handoff.offer", args: { workId: "work-1", to }, dryRun: true }, { actorId: "lead", operator: false });
+    expect(await preview(handle + "@node-1")).toMatchObject({ preview: { allowed: true, recipient: { id: actor.id } } });
+    expect(await preview(handle + "@elsewhere")).toMatchObject({ preview: { allowed: false } });
+    expect(asks).toEqual([]);
+    const made = await offer({ to: actor.id });
+    expect(asks).toMatchObject([{ target: { kind: "session_id", sessionId: handle, harness: "codex", host: "node-1" }, ensureAwake: false }]);
+    expect(JSON.stringify(asks)).not.toContain(input.externalSessionId);
+    expect(item().ownerId).toBe("lead");
+    expect((await refused(answer("accept", "next", made.handoffId))).code).toBe("handoff_not_recipient");
+    expect(await answer("accept", actor.id, made.handoffId)).toMatchObject({
+      claim: { claimantId: actor.id }, view: { lead: { id: actor.id, name: actor.displayName } },
+    });
+    expect(directory.agents[actor.id]).toBeUndefined();
+  });
+
+  test("a moved, offline, retired or flat session cannot receive or accept, even through an alias", async () => {
+    const { directory, offer, asks, answer, handoffs } = await setup();
+    directory.actors[actor.id] = actor;
+    directory.agents.next!.displayName = actor.id;
+    for (const patch of [
+      { nodeId: "node-2" }, { state: "offline" as const },
+      { metadata: { ...ep.metadata, staleLocalRegistration: true } }, { metadata: { ...ep.metadata, flatDispatch: true } },
+    ]) {
+      directory.endpoints[ep.id] = { ...ep, ...patch };
+      expect((await refused(offer({ to: actor.id }))).code).toBe("handoff_recipient_unavailable");
+    }
+    expect(asks).toEqual([]);
+    directory.endpoints[ep.id] = ep;
+    const sibling = { ...ep, id: "sibling", metadata: { ...ep.metadata, handle: "another-session" } };
+    directory.endpoints[sibling.id] = sibling;
+    expect((await refused(offer({ to: actor.id }))).code).toBe("handoff_recipient_unavailable");
+    delete directory.endpoints[sibling.id];
+    const made = await offer({ to: handle });
+    directory.endpoints[ep.id] = { ...ep, nodeId: "node-2" };
+    expect(handoffs.view({ workId: "work-1", actorId: actor.id }).viewer.may).not.toContain("accept");
+    expect((await refused(answer("accept", actor.id, made.handoffId))).code).toBe("handoff_recipient_unavailable");
+  });
+
+  test("restart can replay only the same exact route, or recover its receipt without sending to a replacement", async () => {
+    const first = await setup();
+    first.directory.actors[actor.id] = actor;
+    first.directory.endpoints[ep.id] = ep;
+    await first.offer({ to: actor.id });
+    const { offer } = first.events[0]!.metadata!.workHandoff as { offer: WorkHandoffOffer };
+    const record = { metadata: { [WORK_HANDOFF_METADATA_KEY]: { version: 1, passes: 0, offer } } };
+    const same = await setup(record);
+    same.directory.actors[actor.id] = actor;
+    same.directory.endpoints[ep.id] = ep;
+    await same.handoffs.recoverSending();
+    expect(same.asks).toEqual(first.asks);
+    const replaced = await setup(record, { deliveryReceipt: async () => ({
+      state: "done", result: { accepted: true, message: { id: "already-sent" }, conversation: { id: "dm" } },
+    }) });
+    replaced.directory.agents[actor.id] = agent(actor.id);
+    replaced.directory.endpoints[ep.id] = ep;
+    await replaced.handoffs.recoverSending();
+    expect(replaced.asks).toEqual([]);
+    expect(workHandoffOf(replaced.item())?.offer.delivery.messageId).toBe("already-sent");
+  });
+});
 
 describe("offering work", () => {
   test("reading sends nothing and changes nothing", async () => {

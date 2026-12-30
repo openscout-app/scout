@@ -146,6 +146,11 @@ scout execute handoff.offer workId=work-1 to=builder-2 note="Mind the lexer"
 scout execute handoff.accept workId=work-1 handoffId=handoff-1
 ```
 
+For a live local Scout session without an agent card, set `to` to the session
+actor ID from the picker or its `sess.<token>@<host>` address. Only that actor
+can accept. If the route disappears, Scout does not start a replacement or
+forward the offer to another machine.
+
 The dry run of an offer returns what would be sent, a `contextHash` for exactly
 that context, and the agents that can take it. Pass the `contextHash` with the
 offer to refuse it when the work has changed since. Included checks link to the

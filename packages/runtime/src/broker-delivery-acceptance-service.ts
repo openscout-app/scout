@@ -64,6 +64,7 @@ import {
   type InvocationResolution,
   dispatchRequest,
 } from "./broker-delivery-routing.js";
+import { resolveHandoffTarget } from "./broker-handoff-target.js";
 import { executionForBrokerRuntimeProfile } from "./broker-runtime-profiles.js";
 import type { DeliveryWorkItemResolution } from "./broker-work-item-store.js";
 import {
@@ -118,6 +119,15 @@ type ChannelAttentionPointerInput = {
   createdAt: number;
   replyToSessionId?: string;
   collaborationRecordId?: string;
+};
+
+type AcceptanceOptions = {
+  signal?: AbortSignal;
+  /** Internal only: a handoff must never provision, fork or change the nominated actor. */
+  handoffActorId?: string;
+  receiptReserved?: boolean;
+  admissionReserved?: boolean;
+  executionPayload?: ScoutDeliverRequest;
 };
 
 export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions & {
@@ -398,7 +408,7 @@ export class BrokerDeliveryAcceptanceService {
 
   async accept(
     payload: ScoutDeliverRequest,
-    options: { signal?: AbortSignal; receiptReserved?: boolean; admissionReserved?: boolean; executionPayload?: ScoutDeliverRequest } = {},
+    options: AcceptanceOptions = {},
   ): Promise<ScoutDeliverResponse> {
     const command = options.executionPayload ?? payload;
     if (command.runContract !== undefined) {
@@ -449,7 +459,7 @@ export class BrokerDeliveryAcceptanceService {
 
   private async acceptDelivery(
     payload: ScoutDeliverRequest,
-    options: { signal?: AbortSignal; receiptReserved?: boolean; admissionReserved?: boolean; executionPayload?: ScoutDeliverRequest } = {},
+    options: AcceptanceOptions = {},
   ): Promise<ScoutDeliverResponse> {
     throwIfAborted(options.signal);
     const execution = options.executionPayload ?? payload;
@@ -461,7 +471,7 @@ export class BrokerDeliveryAcceptanceService {
     }
     if (options.receiptReserved) {
       const release = options.admissionReserved ? undefined : this.reserveCommand(execution);
-      try { return await this.acceptCommand(execution); } finally { release?.(); }
+      try { return await this.acceptCommand(execution, { handoffActorId: options.handoffActorId }); } finally { release?.(); }
     }
     if (execution.requestId && this.options.requestReceipts) {
       const { requesterId } = callerContextForDelivery(execution, {
@@ -470,7 +480,7 @@ export class BrokerDeliveryAcceptanceService {
       // Both transport paths enter this boundary. Once reserved, caller abort
       // stops waiting; it cannot interrupt the broker-owned durable command.
       return this.options.requestReceipts.run(requesterId, execution.requestId, "deliver", payload,
-        () => this.acceptCommand(execution),
+        () => this.acceptCommand(execution, { handoffActorId: options.handoffActorId }),
         async () => this.recoverReceipt(requesterId, execution.requestId!), () => this.reserveCommand(execution));
     }
     const release = this.reserveCommand(execution);
@@ -533,7 +543,7 @@ export class BrokerDeliveryAcceptanceService {
 
   private async acceptCommand(
     payload: ScoutDeliverRequest,
-    options: { signal?: AbortSignal } = {},
+    options: Pick<AcceptanceOptions, "signal" | "handoffActorId"> = {},
   ): Promise<ScoutDeliverResponse> {
     // A message into an agent thread holds that thread's lock from planning
     // through routing, so an archive lands wholly before or after it.
@@ -548,7 +558,7 @@ export class BrokerDeliveryAcceptanceService {
 
   private async acceptCommandUnlocked(
     payload: ScoutDeliverRequest,
-    options: { signal?: AbortSignal } = {},
+    options: Pick<AcceptanceOptions, "signal" | "handoffActorId"> = {},
   ): Promise<ScoutDeliverResponse> {
     const reviewGuard = (payload as ScoutDeliverRequest & { [manualReviewDeliveryGuard]?: () => void })[manualReviewDeliveryGuard];
     const allowFreshCardlessCompletion = (payload as ScoutDeliverRequest & { [workRetryFreshCardlessCompletion]?: boolean })[workRetryFreshCardlessCompletion] === true;
@@ -621,7 +631,7 @@ export class BrokerDeliveryAcceptanceService {
     const skipThreading = (payload as ScoutDeliverRequest & { [skipAgentThreadPlanning]?: string })[skipAgentThreadPlanning];
     if (skipThreading) {
       agentThreadSkipped = skipThreading;
-    } else if (this.options.agentThreads) {
+    } else if (!options.handoffActorId && this.options.agentThreads) {
       const plan = await planAgentThreadDelivery(payload, requesterId, this.options.agentThreads);
       if (plan.kind === "opening") unthreadedPayload = payload;
       if (plan.kind !== "unchanged") payload = plan.payload;
@@ -784,7 +794,7 @@ export class BrokerDeliveryAcceptanceService {
       }
     }
     const isLocalScoutProductTarget = this.options.isLocalScoutProductTarget(payload);
-    if (!isLocalScoutProductTarget) {
+    if (!isLocalScoutProductTarget && !options.handoffActorId) {
       await this.options.syncRegisteredLocalAgentsIfChanged("delivery");
     }
     throwIfAborted(options.signal);
@@ -1287,7 +1297,11 @@ export class BrokerDeliveryAcceptanceService {
     reviewGuard?.();
     let authorizedSandboxProjectRoot: string | undefined;
     let resolved: Awaited<ReturnType<BrokerDeliveryAcceptanceServiceOptions["resolveBrokerDeliveryTargetWithImplicitProjectAgent"]>>;
-    if (isFreshSandboxProjectAsk) {
+    if (options.handoffActorId) {
+      const pinned = resolveHandoffTarget(this.options.runtimeSnapshot(), this.options.nodeId, options.handoffActorId, payload.target);
+      if (!pinned) throw new RetryablePreEffectFailure("The handoff recipient is no longer available on this runtime.");
+      resolved = pinned;
+    } else if (isFreshSandboxProjectAsk) {
       if (!this.options.upsertSessionInputActor) {
         throw new Error("sandbox_project_target_unsupported: broker cannot persist a fresh sandbox project target.");
       }
@@ -1736,7 +1750,7 @@ export class BrokerDeliveryAcceptanceService {
       requesterId,
       requesterNodeId,
       targetAgentId: target.actorId,
-      ...((completion || payload.relation) ? { targetNodeId: this.options.nodeId } : skillNodeId ? { targetNodeId: skillNodeId } : {}),
+      ...((completion || payload.relation || options.handoffActorId) ? { targetNodeId: this.options.nodeId } : skillNodeId ? { targetNodeId: skillNodeId } : {}),
       action: payload.intent === "tell" ? "wake" : "consult",
       task: (selectedSkill ? skillBrief(selectedSkill, payload.body) : payload.body.trim())
         + (workRecord?.kind === "work_item" && workRecord.runContract ? "\n\n" + contractBrief(workRecord) : ""),
