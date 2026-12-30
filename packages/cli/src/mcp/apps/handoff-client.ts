@@ -12,7 +12,7 @@
 import { verificationTitle } from "../verification.ts";
 import { bindCheckGrid, checkGrid } from "./verification-view.ts";
 import type { WorkVerification, WorkHandoffCandidate, WorkHandoffItem, WorkHandoffListItem, WorkHandoffOfferView, WorkHandoffView } from "@openscout/protocol";
-import type { HandoffRead } from "../tools/handoff-tools.ts";
+import type { HandoffRead } from "../handoff-text.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { Card, ROW_CAP, age, clock, empty, esc, group, header, more, noRuntime, plural, resultText, rows, runtimeUnavailable, skeleton, type Action } from "./card.ts";
 import { coin } from "./coin.ts";

@@ -1,4 +1,3 @@
-import { verificationText } from "./verification.ts";
 import { snapshotQuery, workQuery, workResult } from "./work-read.ts";
 import type { CoordinationWorkPage, WorkQuery, WorkSwarmStatusResponse } from "@openscout/protocol";
 import { createHash } from "node:crypto";
@@ -25,12 +24,7 @@ import type { WorkLedger } from "./apps/ledger-row.ts";
 import { compactTarget, isUsageEvent, ledgerTitle, toLedgerRow } from "./apps/ledger.ts";
 import { deferred, lazyCall } from "./lazy.ts";
 import type { DownscaledImage } from "./image-downscale.ts";
-import {
-  checkpointReviewToolResult,
-  checkpointReviewUnavailableToolResult,
-  readClientA2UIOffer,
-  type ScoutCheckpointReviewRecord,
-} from "./checkpoint-review.ts";
+import type { ScoutCheckpointReviewRecord } from "./checkpoint-review.ts";
 
 export type ScoutMcpAppHtmlFile = keyof typeof SCOUT_MCP_APP_HTML_SHA256;
 
@@ -38,6 +32,8 @@ export const SCOUT_MCP_APP_HTML_FILES = Object.keys(
   SCOUT_MCP_APP_HTML_SHA256,
 ) as readonly ScoutMcpAppHtmlFile[];
 
+const checkpointReview = deferred(() => import("./checkpoint-review.ts"));
+const verificationText = lazyCall(() => import("./verification.ts"), "verificationText");
 const downscaleImageToJpeg = lazyCall(() => import("./image-downscale.ts"), "downscaleImageToJpeg");
 
 const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
@@ -1925,7 +1921,6 @@ export function registerScoutMcpApps(
     const id = z.string().trim().max(200).regex(/^[a-zA-Z0-9][\w.:-]*$/);
     registerAppResource("scout-verification-app", SCOUT_VERIFICATION_APP_URI, "verification.html", "Scout Checks",
       "Inspect recorded checks, compare published revisions and request a fresh check.", isolatedCard);
-    const readOffer = deps.readA2UIClientOffer ?? readClientA2UIOffer;
     server.registerTool(
       "checkpoint_review",
       {
@@ -1954,13 +1949,14 @@ export function registerScoutMcpApps(
             const view = await readWorkVerification({ workId, checkpointId });
             if (view?.schema === "scout.work-verification/v1" && view.workId === workId
               && (!checkpointId || checkpointId === view.selected?.checkpointId)) {
-              return { content: [{ type: "text" as const, text: verificationText(view) }], structuredContent: { ...view } };
+              return { content: [{ type: "text" as const, text: await verificationText(view) }], structuredContent: { ...view } };
             }
           } catch {
             // Do not echo transport diagnostics or treat a missing runtime as a successful check.
           }
-          return checkpointReviewUnavailableToolResult();
+          return (await checkpointReview()).checkpointReviewUnavailableToolResult();
         }
+        const { checkpointReviewToolResult, checkpointReviewUnavailableToolResult, readClientA2UIOffer } = await checkpointReview();
         if (workId || checkpointId || typeof showId !== "string" || !readCheckpointReview) return checkpointReviewUnavailableToolResult();
         // The SDK otherwise sends a thrown error's message to the caller.
         let record: ScoutCheckpointReviewRecord | null;
@@ -1973,6 +1969,7 @@ export function registerScoutMcpApps(
 
         let rendererOffer: unknown;
         try {
+          const readOffer = deps.readA2UIClientOffer ?? readClientA2UIOffer;
           rendererOffer = await readOffer(server.server.getClientCapabilities(), extra._meta);
         } catch {
           // Rendering is optional; never lose the authorized text or expose host diagnostics.

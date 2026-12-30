@@ -7,7 +7,7 @@ import { ScoutHandoffConflictError } from "../../lib/core/broker/handoff.ts";
 import { codexProfile } from "../local-tool-profile.ts";
 import { SCOUT_HANDOFF_APP_URI } from "../mcp-apps.ts";
 import { createScoutMcpServer } from "../scout-mcp.ts";
-import { formatHandoffRead, handoffNextSteps } from "./handoff-tools.ts";
+import { formatHandoffRead, handoffNextSteps } from "../handoff-text.ts";
 
 const view: WorkHandoffView = {
   workId: "work-1", title: "Ship the parser", state: "working", lead: { id: "fabric", name: "Fabric" }, claim: null, passes: 0,
@@ -78,6 +78,10 @@ test("the text names each state plainly, and only the calls the caller may make"
   expect(text).toContain('Take the lead: execute({"op":"handoff.accept","args":{"workId":"work-1","handoffId":"handoff-1"}})');
   expect(text).not.toContain("handoff.offer");
   expect(text).not.toContain("handoff.withdraw");
+  expect(text).not.toContain("checkpoint_review");
+  const proof = { id: "verification:old", kind: "verification" as const, label: "Checks", detail: "1 failed", ref: { checkpointId: "old" } };
+  expect(handoffNextSteps({ ...mine, offer: { ...offer, items: [...offer.items, proof] } })[0])
+    .toContain('checkpoint_review({"workId":"work-1","checkpointId":"old"})');
 });
 
 test("the card's buttons act as this session, never accept, and return what stands after a refusal", async () => {

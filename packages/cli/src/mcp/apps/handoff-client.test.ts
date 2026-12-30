@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { WorkHandoffOfferView, WorkHandoffView } from "@openscout/protocol";
 
-import type { HandoffRead } from "../tools/handoff-tools.ts";
+import type { HandoffRead } from "../handoff-text.ts";
 import { openCardPage, type CardPageHost } from "./test-helpers/card-page.ts";
 
 const candidate = (id: string, over: object = {}) => ({ id, name: id[0]!.toUpperCase() + id.slice(1), label: `@${id}`, harness: "codex", model: null, project: "parser", state: "idle", ...over });
