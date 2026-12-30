@@ -6,6 +6,7 @@ import {
 } from "../schemas.ts";
 import {
   resolveMcpSenderId,
+  resolveMcpWorkSenderId,
   createTextContent,
   createPlainTextContent,
   workUrlFor,
@@ -16,6 +17,7 @@ import {
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
+import type { WorkLeaseHint } from "../../lib/core/broker/work-sender.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.js";
 import { createHash } from "node:crypto";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "../vercel-board-plan.ts";
@@ -383,12 +385,19 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
   });
   registerVercelBoardDispatcherTool(ctx.server, { status: readScoutBoardDispatcher, explain: explainScoutBoardDispatch });
 
+  const resolveWorkSender = (senderId?: string, currentDirectory?: string, lease?: WorkLeaseHint) => {
+    const call = ctx.call();
+    const cwd = call.currentDirectory(currentDirectory);
+    return ctx.remotePrincipal
+      ? resolveMcpSenderId(ctx.deps, senderId, cwd, call.env)
+      : resolveMcpWorkSenderId(ctx.deps, senderId, cwd, call.env, lease);
+  };
   registerBoardTools(ctx.server, {
     ...ctx.boardReadDeps,
     claim: request => (ctx.deps.claimWorkItem ?? claimScoutWorkItem)(request, ctx.deps.resolveBrokerUrl()),
     planWorkSwarm: request => (ctx.deps.planWorkSwarm ?? planScoutWorkSwarm)(ctx.deps.resolveBrokerUrl(), request),
     checkpointWorkItem: request => (ctx.deps.checkpointWorkItem ?? checkpointScoutWorkItem)(ctx.deps.resolveBrokerUrl(), request),
-    resolveSender: async (senderId, currentDirectory) => resolveMcpSenderId(ctx.deps, senderId, resolveToolCurrentDirectory(currentDirectory, ctx.call().defaultCurrentDirectory), ctx.call().env),
+    resolveSender: resolveWorkSender,
     sessionAddress: () => claimedSessionId(ctx.call().env),
     codex: ctx.codex,
     // A guest learns nothing about the owner's other hosts.
@@ -406,7 +415,7 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
     read: input => (ctx.deps.readWorkHandoff ?? readScoutWorkHandoff)(input, ctx.deps.resolveBrokerUrl()),
     list: actorId => (ctx.deps.listWorkHandoffs ?? listScoutWorkHandoffs)(actorId, ctx.deps.resolveBrokerUrl()),
     apply: request => (ctx.deps.applyWorkHandoff ?? applyScoutWorkHandoff)(request, ctx.deps.resolveBrokerUrl()),
-    resolveSender: currentDirectory => resolveMcpSenderId(ctx.deps, undefined, resolveToolCurrentDirectory(currentDirectory, ctx.call().defaultCurrentDirectory), ctx.call().env),
+    resolveSender: currentDirectory => resolveWorkSender(undefined, currentDirectory),
   });
 
   ctx.registerTool(

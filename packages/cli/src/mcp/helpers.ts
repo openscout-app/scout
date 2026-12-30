@@ -14,6 +14,7 @@ import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStri
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { classifyAskReceiptErrorOrigin, classifyFailedFlightOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
 import { setTimeout as delay } from "node:timers/promises";
+import { workSenderHint, type WorkLeaseHint } from "../lib/core/broker/work-sender.ts";
 import { parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 export { isScoutReplyContext, parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 import { resolve } from "node:path";
@@ -55,6 +56,16 @@ export async function resolveMcpSenderId(
     currentDirectory,
     env,
   );
+}
+
+export async function resolveMcpWorkSenderId(
+  deps: Pick<ScoutMcpDependencies, "resolveSenderId" | "resolveBrokerUrl">,
+  senderId: string | undefined,
+  currentDirectory: string,
+  env: NodeJS.ProcessEnv,
+  lease?: WorkLeaseHint,
+): Promise<string> {
+  return deps.resolveSenderId(await workSenderHint(deps.resolveBrokerUrl(), env, senderId, lease), currentDirectory, env);
 }
 
 export function createTextContent(value: unknown): [{ type: "text"; text: string }] {

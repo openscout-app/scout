@@ -578,15 +578,15 @@ function workTarget(options: CreateCheckpointOptions): WorkTarget | undefined {
 
 /** Publish through the same fenced task writer as MCP. Never claim, force, or complete work here. */
 async function publishToWork(context: ScoutCommandContext, target: WorkTarget, verification: ScoutCheckpoint, digest: string) {
-  const [{ checkpointScoutWorkItem }, { resolveScoutBrokerUrl }, { claimedSessionId, resolveScoutSenderId }, { parseScoutReplyContextFromEnv }] =
+  const [{ checkpointScoutWorkItem }, { resolveScoutBrokerUrl }, { claimedSessionId, resolveScoutSenderId }, { workSenderHint }] =
     await Promise.all([
       import("../../lib/core/broker/board.ts"),
       import("../../lib/core/broker/url.ts"),
       import("../../lib/core/broker/sender.ts"),
-      import("../../lib/core/reply-context.ts"),
+      import("../../lib/core/broker/work-sender.ts"),
     ]);
-  const actorId = await resolveScoutSenderId(parseScoutReplyContextFromEnv(context.env)?.toAgentId, context.cwd, context.env);
   const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl();
+  const actorId = await resolveScoutSenderId(await workSenderHint(baseUrl, context.env, undefined, target), context.cwd, context.env);
   const result = await checkpointScoutWorkItem(baseUrl, {
     ...target, actorId, sessionAddress: claimedSessionId(context.env), requestId: "verify-" + digest, status: "progress",
     // The score belongs to the optional Checks item. Progress always travels in a handoff.

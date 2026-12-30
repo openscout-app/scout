@@ -182,7 +182,12 @@ export async function runExecuteCommand(
   const executeArgs = options.readArgsFromStdin
     ? parseJsonArgs(await (deps.readStdin ?? readStdinText)())
     : options.args ?? {};
-  const requesterId = await resolveScoutSenderId(options.as ?? null, defaultScoutContextDirectory(context), context.env);
+  let sender = options.as;
+  if (options.op.startsWith("handoff.")) {
+    const { workSenderHint } = await import("../../lib/core/broker/work-sender.ts");
+    sender = await workSenderHint(brokerUrl, context.env, sender);
+  }
+  const requesterId = await resolveScoutSenderId(sender, defaultScoutContextDirectory(context), context.env);
   const result = await request<ExecuteResult | ExecuteErrorBody>(brokerUrl, "/v1/execute", {
     method: "POST",
     body: {

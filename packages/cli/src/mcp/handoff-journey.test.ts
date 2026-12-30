@@ -1,26 +1,31 @@
 /**
- * The whole handoff on real parts: the built card page, two agents' MCP
- * servers, and an isolated runtime process with its own state and port. Only
+ * The whole handoff on real parts: the built card page, shared MCP tools
+ * across chats, and a runtime process with its own state and port. Only
  * the MCP Apps host is a stand-in. The recipients are test agents that take a
  * delivery and never answer it, so nothing here reaches a real session.
  */
 import { CHECKPOINT_SCHEMA } from "@openscout/protocol";
+import { setBrokerRequestEnvResolver, setUnsignedOperatorClaimPolicy } from "@openscout/runtime/client";
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
+import { runExecuteCommand } from "../cli/commands/execute.ts";
+import { createScoutCommandContext } from "../cli/context.ts";
 import { openCardPage } from "./apps/test-helpers/card-page.ts";
-import { createScoutMcpServer } from "./scout-mcp.ts";
+import { createSharedScoutTools, type SharedScoutTools } from "./transport/shared-tools.ts";
 
 // Runtime tests have their own TypeScript boundary, so this fixture is imported dynamically.
 const { createBrokerDaemonTestHarness } = await import(resolve(import.meta.dir, "../../../runtime/src/test-helpers/broker-daemon-harness.test.ts"));
 const broker = createBrokerDaemonTestHarness();
 
-/** One agent's chat: its MCP server, and the card that `task_handoff` opens in it. */
-async function chat(baseUrl: string, agent: string) {
-  const server = createScoutMcpServer({
-    defaultCurrentDirectory: "/tmp", env: { OPENSCOUT_AGENT: agent, OPENSCOUT_MCP_PROFILE: "lean,tasks" }, dependencies: { resolveBrokerUrl: () => baseUrl },
+/** Each connection has its own identity but uses the very same MCP handlers. */
+async function chat(tools: SharedScoutTools, agent: string, env: NodeJS.ProcessEnv) {
+  const lifetime = new AbortController();
+  const server = tools.connect({
+    currentDirectory: "/tmp", env,
+    scope: { lifetime: lifetime.signal, flights: new Set(), notify: async () => {} },
   });
   const client = new Client({ name: agent, version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -34,7 +39,7 @@ async function chat(baseUrl: string, agent: string) {
       await page.settle(100);
       return page;
     },
-    close: async () => { await client.close(); await server.close(); },
+    close: async () => { lifetime.abort(); await client.close(); await server.close(); },
   };
 }
 
@@ -60,12 +65,20 @@ test("a user hands work on from the card, and the lead moves when the other agen
   const asks = async () => (Object.values((await broker.readSnapshot(h.baseUrl)).invocations ?? {}) as Array<{ targetAgentId: string; task: string }>)
     .filter((invocation) => invocation.targetAgentId !== "fabric");
 
-  const fabric = await chat(h.baseUrl, "fabric"), harper = await chat(h.baseUrl, marker), quill = await chat(h.baseUrl, "quill");
+  const env = { OPENSCOUT_BROKER_URL: h.baseUrl, OPENSCOUT_BROKER_SOCKET_PATH: resolve(h.controlHome, "broker.sock"), OPENSCOUT_MCP_PROFILE: "lean,tasks" };
+  const tools = createSharedScoutTools(env);
+  const fabric = await chat(tools, "fabric", { ...env, OPENSCOUT_AGENT: "fabric", CODEX_THREAD_ID: "author-thread" });
+  const author = await chat(tools, "author", { ...env, CODEX_THREAD_ID: "author-thread" });
+  // The recipient's connection knows only the native thread, never the Scout actor id.
+  const harper = await chat(tools, "harper", { ...env, CODEX_THREAD_ID: "native-thread" });
+  const quill = await chat(tools, "quill", { ...env, OPENSCOUT_AGENT: "quill", CODEX_THREAD_ID: "native-thread" });
   const pages: Array<{ close(): void }> = [];
   try {
     const claimed = await fabric.call("task_claim", { workId: "work-journey" });
     const head = "a".repeat(40);
-    const published = await fabric.call("task_checkpoint", {
+    // The same author publishes from a different folder without a pinned agent.
+    const published = await author.call("task_checkpoint", {
+      currentDirectory: "/tmp/other",
       workId: "work-journey", leaseGeneration: claimed.structuredContent.claim.leaseGeneration, summary: "Lexer done", headCommit: head, contextPaths: ["src/lexer.ts"],
       verification: {
         schema: CHECKPOINT_SCHEMA, createdAt: 100, assets: [], source: null, note: null, missing: ["base_unknown"],
@@ -74,6 +87,7 @@ test("a user hands work on from the card, and the lead moves when the other agen
       },
     });
     expect(published.isError ? published.content : null).toBeNull();
+    expect(published.structuredContent.senderId).toBe("fabric");
 
     const card = await fabric.openCard();
     pages.push(card);
@@ -123,10 +137,21 @@ test("a user hands work on from the card, and the lead moves when the other agen
     expect(await asks()).toHaveLength(1);
     expect(await quill.call("execute", accept)).toMatchObject({ isError: true });
     expect((await harper.call("execute", { ...accept, dryRun: true })).structuredContent).toMatchObject({ preview: { allowed: true } });
-    expect((await harper.call("execute", accept)).structuredContent).toMatchObject({ result: { status: "accepted", lead: { id: marker } } });
+    const output: string[] = [];
+    const command = createScoutCommandContext({
+      cwd: "/tmp", env: { ...env, CODEX_THREAD_ID: "native-thread" }, stdout: line => output.push(line), outputMode: "json",
+    });
+    await runExecuteCommand(command, [accept.op, JSON.stringify(accept.args), "--dry-run"], { resolveBrokerUrl: () => h.baseUrl });
+    expect(JSON.parse(output.join(""))).toMatchObject({ preview: { allowed: true } });
+    const accepted = await harper.call("execute", accept);
+    expect(accepted.structuredContent).toMatchObject({ result: { status: "accepted", lead: { id: marker }, leaseGeneration: 2 } });
     expect((await harper.call("execute", accept)).structuredContent).toMatchObject({ result: { replayed: true } });
 
     expect((await broker.readSnapshot(h.baseUrl)).agents[marker]).toBeUndefined();
+    const progress = await harper.call("task_checkpoint", {
+      workId: "work-journey", leaseGeneration: accepted.structuredContent.result.leaseGeneration, summary: "Parser ready",
+    });
+    expect(progress.structuredContent).toMatchObject({ senderId: marker, checkpoint: { summary: "Parser ready" } });
     await card.wake();
     await card.settle(300);
     expect(card.text()).toContain("Harper has the lead Took over from Fabric just now");
@@ -155,6 +180,8 @@ test("a user hands work on from the card, and the lead moves when the other agen
     expect((await quill.call("task_handoff", { workId: "work-journey" })).structuredContent.handoff).toMatchObject({ lead: { id: marker }, passes: 1 });
   } finally {
     for (const page of pages) page.close();
-    await Promise.all([fabric.close(), harper.close(), quill.close()]);
+    await Promise.all([fabric.close(), author.close(), harper.close(), quill.close()]);
+    setBrokerRequestEnvResolver(null);
+    setUnsignedOperatorClaimPolicy(undefined);
   }
 }, 30_000);

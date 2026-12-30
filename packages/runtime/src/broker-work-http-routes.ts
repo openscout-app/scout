@@ -43,6 +43,7 @@ import { json, parseLimit, readRequestBody, senderUnverified } from "./broker-ht
 import { WorkLifecycleError } from "./broker-work-lifecycles.js";
 import type { RecordBrokerSweepEvidenceRequest, StartBrokerSweepRequest } from "./broker-work-sweeps.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
+import { workSessionActors } from "./broker-handoff-target.js";
 import { WorkHandoffConflictError } from "./broker-work-handoff.js";
 import { WorkSwarmError } from "./broker-board-swarm.js";
 import { WorkUpdateConflictError } from "./broker-work-update.js";
@@ -403,6 +404,21 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         const attribution = brokerAttributionFor({ claimedActorId: body.actorId, context: request.transportContext,
           personActorIds: brokerPersonActorIds(currentAttributionSnapshot()), unverifiedPeer: url.pathname.startsWith("/v1/mesh/") });
         json(response, 200, await work.claim({ ...body, actorId: attribution.actorId }));
+        return true;
+      }
+      if (method === "GET" && url.pathname === "/v1/work/session-actor") {
+        if (ctx.localCallerRefused()) { json(response, 403, { error: "forbidden" }); return true; }
+        const harness = url.searchParams.get("harness")?.trim(), sessionId = url.searchParams.get("sessionId")?.trim();
+        if (!harness || !sessionId || harness.length > 64 || sessionId.length > 512) {
+          json(response, 400, { error: "Supply the calling harness and its native session id." });
+          return true;
+        }
+        const workId = url.searchParams.get("workId")?.trim(), leaseGeneration = Number(url.searchParams.get("leaseGeneration"));
+        const lease = workId && workId.length <= 256 && Number.isSafeInteger(leaseGeneration) && leaseGeneration > 0
+          ? { workId, leaseGeneration } : undefined;
+        const actors = workSessionActors(currentAttributionSnapshot(), ctx.services.nodeId, harness, sessionId, lease);
+        if (actors.size > 1) json(response, 409, { error: "Several agents match this session. Specify the work sender explicitly." });
+        else json(response, 200, { actorId: actors.values().next().value ?? null });
         return true;
       }
       if (deps.workHandoffs && method === "GET" && url.pathname === "/v1/work/handoff") {

@@ -43,6 +43,42 @@ const work = async (h: BrokerHarness) =>
 const view = (h: BrokerHarness, actorId: string) =>
   broker.getJson<WorkHandoffView>(h.baseUrl, `/v1/work/handoff?workId=handoff-work&actorId=${actorId}`);
 
+test("work identifies one live local session, or the thread's own active lease, without guessing", async () => {
+  const h = await start();
+  const lookup = (sessionId: string, extra = "") =>
+    broker.getJson(h.baseUrl, "/v1/work/session-actor?harness=codex&sessionId=" + sessionId + extra);
+  const endpoint = (id: string, state = "active") => broker.postJson(h.baseUrl, "/v1/endpoints", {
+    id: "endpoint-" + id, agentId: id, sessionId: id, nodeId: h.nodeId, harness: "codex", state, transport: "codex_app_server",
+    metadata: { cardless: true, threadId: "native", tmuxSession: "pane" },
+  });
+  for (const id of ["one", "two"]) {
+    await broker.postJson(h.baseUrl, "/v1/actors", { id, kind: "session", displayName: id, handle: id });
+    await endpoint(id);
+  }
+  const ambiguous = await fetch(h.baseUrl + "/v1/work/session-actor?harness=codex&sessionId=native");
+  expect(ambiguous.status).toBe(409);
+  await ambiguous.body?.cancel();
+  await endpoint("two", "offline");
+  expect(await lookup("native")).toEqual({ actorId: "one" });
+  expect(await lookup("one")).toEqual({ actorId: null });
+  expect(await lookup("pane")).toEqual({ actorId: null });
+  expect(await broker.getJson(h.baseUrl, "/v1/work/session-actor?harness=claude&sessionId=native")).toEqual({ actorId: null });
+
+  await broker.postJson(h.baseUrl, "/v1/external-sessions/attach", { ownerId: "author", nativeSessionId: "author-thread" });
+  expect(await lookup("author-thread")).toEqual({ actorId: null });
+  await broker.postJson(h.baseUrl, "/v1/collaboration/records", {
+    id: "proof", kind: "work_item", title: "Check the parser", createdById: "author", ownerId: "author", nextMoveOwnerId: "author",
+    state: "open", acceptanceState: "none", createdAt: 1, updatedAt: 1,
+  });
+  await broker.postJson(h.baseUrl, "/v1/work/claim", { workId: "proof", actorId: "author", sessionAddress: "author-thread" });
+  const lease = "&workId=proof&leaseGeneration=1";
+  expect(await lookup("author-thread", lease)).toEqual({ actorId: "author" });
+  expect(await lookup("other-thread", lease)).toEqual({ actorId: null });
+  expect(await lookup("author-thread", "&workId=proof&leaseGeneration=2")).toEqual({ actorId: null });
+  await broker.postJson(h.baseUrl, "/v1/work/claim", { workId: "proof", action: "release", actorId: "author", leaseGeneration: 1 });
+  expect(await lookup("author-thread", lease)).toEqual({ actorId: null });
+});
+
 test("work asked of one agent is offered, reaches the other, and changes lead only when that agent accepts", async () => {
   const h = await start();
   // Real work: an ask that Fabric is working on.
@@ -63,7 +99,7 @@ test("work asked of one agent is offered, reaches the other, and changes lead on
   expect(await invocations(h)).toHaveLength(asksBefore);
 
   // A forwarded request must not acquire local privileges at the loopback boundary.
-  for (const [method, path] of [["GET", "handoff"], ["POST", "handoff"], ["GET", "checkpoint"]] as const) {
+  for (const [method, path] of [["GET", "handoff"], ["POST", "handoff"], ["GET", "checkpoint"], ["GET", "session-actor"]] as const) {
     const response = await fetch(`${h.baseUrl}/v1/work/${path}?workId=handoff-work`, {
       method, headers: { "x-forwarded-for": "192.0.2.1" },
     });

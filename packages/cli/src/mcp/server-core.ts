@@ -28,6 +28,7 @@ import {
   notificationLifetimes,
   parseScoutReplyContextFromEnv,
   resolveMcpSenderId,
+  resolveMcpWorkSenderId,
   resolveScoutWebOrigin,
   resolveToolCurrentDirectory,
   sessionScopeResolvers,
@@ -179,12 +180,10 @@ export function createServerCore(options: {
   // A bridge would otherwise turn a guest call into a local runtime mutation.
   if (!options.remotePrincipal) registerExecuteTool(server, {
     resolveBrokerUrl: () => deps.resolveBrokerUrl(),
-    resolveRequesterId: (currentDirectory) => resolveMcpSenderId(
-      deps,
-      undefined,
-      resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory),
-      env,
-    ),
+    resolveRequesterId: (currentDirectory, op) => {
+      const resolveSender = op.startsWith("handoff.") ? resolveMcpWorkSenderId : resolveMcpSenderId;
+      return resolveSender(deps, undefined, resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory), env);
+    },
   });
   registerFlightCancelTool(server, (id, cancelOptions) => cancelScoutFlight(deps.resolveBrokerUrl(), id, cancelOptions));
   registerAttachmentReaderTool(server, {

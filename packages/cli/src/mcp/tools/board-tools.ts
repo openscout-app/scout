@@ -1,6 +1,7 @@
 /** Scout's native board, swarm plans, task leases and checkpoints. Only the runtime writes work items. */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
+import type { WorkLeaseHint } from "../../lib/core/broker/work-sender.ts";
 import type { WorkCheckpointOutcome } from "../../lib/core/broker/board.ts";
 import { boardReadInputSchema, SCOUT_BOARD_TOOL_META, SCOUT_FLIGHT_TAIL_TOOL_META } from "../mcp-apps.ts";
 import {
@@ -32,7 +33,7 @@ export type BoardToolDeps = {
   planWorkSwarm: (request: WorkSwarmPlanRequest) => Promise<WorkSwarmPlanResponse>;
   checkpointWorkItem: (request: WorkTaskCheckpointRequest) => Promise<WorkCheckpointOutcome>;
   claim: (request: WorkClaimRequest) => Promise<WorkClaimResponse>;
-  resolveSender: (senderId: string | undefined, currentDirectory: string | undefined) => Promise<string>;
+  resolveSender: (senderId: string | undefined, currentDirectory: string | undefined, lease?: WorkLeaseHint) => Promise<string>;
   /** The caller's session, recorded on a claim so work can route back to it. */
   sessionAddress?: () => string | undefined;
   /** The web view of one work item. Absent or null when no web origin is known. */
@@ -307,8 +308,8 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   const conflictNote = "When someone else holds an active lease, or the generation is old, the call fails and returns a `code`, the holder, `retryAfterMs` and a hint.";
   const writeAnnotations = { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false } as const;
 
-  const resolveCaller = async (senderId?: string, currentDirectory?: string, includeSession = true) => {
-    const actorId = await deps.resolveSender(senderId, currentDirectory);
+  const resolveCaller = async (senderId?: string, currentDirectory?: string, lease?: WorkLeaseHint, includeSession = true) => {
+    const actorId = await deps.resolveSender(senderId, currentDirectory, lease);
     const sessionAddress = includeSession ? deps.sessionAddress?.() : undefined;
     return { actorId, ...(sessionAddress ? { sessionAddress } : {}) };
   };
@@ -435,7 +436,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
     async ({ currentDirectory, senderId, verification, ...request }) => {
       const checked = verification === undefined ? undefined : validateCheckpoint(verification);
       if (checked && !checked.ok) throw new Error(checked.errors.join("; "));
-      const caller = await resolveCaller(senderId, currentDirectory);
+      const caller = await resolveCaller(senderId, currentDirectory, request);
       const outcome = await deps.checkpointWorkItem({ ...request, ...caller, ...(checked ? { verification: checked.checkpoint } : {}) });
       if (!outcome.ok) {
         return {
@@ -455,7 +456,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
     input: Omit<WorkClaimRequest, "action" | "actorId" | "sessionAddress"> & { currentDirectory?: string; senderId?: string },
   ) => {
     const { currentDirectory, senderId, ...request } = input;
-    const caller = await resolveCaller(senderId, currentDirectory, action !== "release");
+    const caller = await resolveCaller(senderId, currentDirectory, request, action !== "release");
     try {
       const result = await deps.claim({ ...request, ...caller, action });
       const structuredContent = {
