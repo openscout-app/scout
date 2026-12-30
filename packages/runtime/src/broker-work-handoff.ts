@@ -44,6 +44,8 @@ import {
   type WorkHandoffConflictCode,
   type WorkHandoffDelivery,
   type WorkHandoffItem,
+  type WorkHandoffList,
+  type WorkHandoffListItem,
   type WorkHandoffOffer,
   type WorkHandoffParty,
   type WorkHandoffRequest,
@@ -75,6 +77,7 @@ function conflict(code: WorkHandoffConflictCode, record: WorkItemRecord, error: 
 }
 
 type WorkService = {
+  list(): Iterable<WorkItemRecord>;
   read(workId: string): WorkItemRecord;
   eventsOf(workId: string, limit?: number): CollaborationEvent[];
   change<T>(
@@ -161,6 +164,23 @@ export class BrokerWorkHandoffService {
       named.length ? `Name one by ID: ${named.slice(0, 5).map((candidate) => candidate.agentId).join(", ")}.`
         : "Read the handoff to see who can take it. To start a new agent on this, use ask.");
   }
+
+  /** Work the caller can hand on, or is being offered, newest first. */
+  readonly list = (actorId: string | undefined): WorkHandoffList => {
+    const mine: WorkHandoffListItem[] = [];
+    for (const record of actorId ? this.options.work.list() : []) {
+      if (workNotOpenReason(record)) continue;
+      const offer = workHandoffOf(record)?.offer;
+      const open = offer?.status === "pending" && !workHandoffLapse(record, offer) ? offer : undefined;
+      const role = record.ownerId === actorId ? "lead" as const : open?.to.id === actorId ? "recipient" as const : undefined;
+      if (!role) continue;
+      mine.push({ workId: record.id, title: record.title, state: record.state, role, updatedAt: record.updatedAt,
+        ...(open ? { offered: role === "lead" ? open.to : open.from } : {}) });
+    }
+    // An offer that waits for the caller's answer comes first.
+    mine.sort((a, b) => Number(b.role === "recipient") - Number(a.role === "recipient") || b.updatedAt - a.updatedAt || (a.workId < b.workId ? -1 : 1));
+    return { work: mine.slice(0, WORK_HANDOFF_LIMITS.list), more: mine.length > WORK_HANDOFF_LIMITS.list };
+  };
 
   /** The work, its lead, the offer that stands, and what an offer could carry. Reading sends nothing. */
   readonly view = (query: { workId: string; actorId?: string; query?: string }): WorkHandoffView => {

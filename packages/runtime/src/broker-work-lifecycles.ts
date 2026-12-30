@@ -548,6 +548,8 @@ export class BrokerWorkLifecycleService {
   /** One work item as the runtime holds it now. */
   readonly read = (workId: string): WorkItemRecord => this.workItem(workId);
 
+  readonly list = (): WorkItemRecord[] => this.options.listWorkItems();
+
   /** An item's newest ledger events. */
   readonly eventsOf = (workId: string, limit = 200): CollaborationEvent[] =>
     this.options.listEvents({ recordId: workId, limit });

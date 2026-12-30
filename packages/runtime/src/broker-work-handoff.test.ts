@@ -11,6 +11,8 @@ import { reconcileWorkClaimOnWrite } from "./broker-work-claims.js";
 import { BrokerWorkHandoffService, WorkHandoffConflictError } from "./broker-work-handoff.js";
 import { BrokerWorkItemStore } from "./broker-work-item-store.js";
 import { BrokerWorkLifecycleService, WorkLifecycleError, WorkLifecycleRegistry } from "./broker-work-lifecycles.js";
+import { createHandoffExecuteOperations } from "./execute-handoff-operations.js";
+import { ExecuteRegistry } from "./execute-operations.js";
 import { TestWriter, type BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
 
 const agent = (id: string, authorityNodeId = "node-1"): AgentDefinition => ({
@@ -254,6 +256,42 @@ describe("answering an offer", () => {
     expect(made.view.offer?.items.find((entry) => entry.kind === "waiting")?.detail).toBe("Which region?");
     await answer("accept", "next", made.handoffId);
     expect(item()).toMatchObject({ ownerId: "next", state: "waiting", nextMoveOwnerId: "operator" });
+  });
+});
+
+describe("work a caller can hand on", () => {
+  test("lists what it leads and what waits for its answer, and nothing closed", async () => {
+    const { runtime, offer, handoffs, answer } = await setup();
+    const base = { kind: "work_item" as const, createdById: "operator", nextMoveOwnerId: "next", ownerId: "next", acceptanceState: "none" as const, createdAt: 1 };
+    await runtime.upsertCollaboration({ ...base, id: "work-2", title: "Own work", state: "working", updatedAt: 5_000_000 });
+    await runtime.upsertCollaboration({ ...base, id: "work-3", title: "Closed", state: "done", updatedAt: 6_000_000 });
+    expect(handoffs.list(undefined)).toEqual({ work: [], more: false });
+    expect(handoffs.list("next").work.map((entry) => entry.workId)).toEqual(["work-2"]);
+    const made = await offer();
+    expect(handoffs.list("next").work).toMatchObject([
+      { workId: "work-1", role: "recipient", offered: { id: "lead" } }, { workId: "work-2", role: "lead" },
+    ]);
+    expect(handoffs.list("lead").work).toMatchObject([{ workId: "work-1", role: "lead", offered: { id: "next" } }]);
+    await answer("accept", "next", made.handoffId);
+    expect(handoffs.list("lead").work).toEqual([]);
+  });
+});
+
+describe("through execute", () => {
+  test("a dry run shows what would be sent and sends nothing; the calls carry the caller's identity", async () => {
+    const { handoffs, asks, item } = await setup();
+    const registry = new ExecuteRegistry(createHandoffExecuteOperations(handoffs));
+    const run = (op: string, args: object, actorId: string, dryRun = false) => registry.run({ op, args, dryRun }, { actorId, operator: false });
+    expect(registry.ids()).toEqual(["handoff.accept", "handoff.decline", "handoff.offer", "handoff.withdraw"]);
+    expect(await run("handoff.offer", { workId: "work-1", to: "next" }, "lead", true)).toMatchObject({ preview: { allowed: true, offer: null, wouldSend: [{ id: "task" }] } });
+    expect(asks).toEqual([]);
+    const made = await run("handoff.offer", { workId: "work-1", to: "next" }, "lead") as { result: { handoffId: string } };
+    const args = { workId: "work-1", handoffId: made.result.handoffId };
+    await expect(run("handoff.accept", args, "other")).rejects.toMatchObject({ code: "conflict", status: 409 });
+    await expect(run("handoff.accept", { ...args, actorId: "next" }, "other")).rejects.toMatchObject({ code: "invalid_args" });
+    await expect(run("handoff.accept", { ...args, workId: "nope" }, "next")).rejects.toMatchObject({ code: "not_found" });
+    expect(await run("handoff.accept", args, "next")).toMatchObject({ result: { status: "accepted", lead: { id: "next" }, leaseGeneration: 1 } });
+    expect(item().ownerId).toBe("next");
   });
 });
 

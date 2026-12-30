@@ -94,10 +94,15 @@ test("work asked of one agent is offered, reaches the other, and changes lead on
   for (const actorId of ["fabric", "quill"]) {
     expect((await handoff<WorkHandoffConflict>(h, { action: "accept", actorId, handoffId })).body.code).toBe("handoff_not_recipient");
   }
+  // A dry run of the call the message names says it may, and changes nothing.
+  const accept = { op: "handoff.accept", args: { workId: "handoff-work", handoffId }, requesterId: "harper" };
+  expect(message.body).toContain(JSON.stringify({ op: accept.op, args: accept.args }));
+  expect((await post(h, "/v1/execute", { ...accept, dryRun: true })).body).toMatchObject({ dryRun: true, preview: { allowed: true, lead: { id: "fabric" } } });
+  expect(await work(h)).toMatchObject({ ownerId: "fabric" });
   const accepted = await handoff(h, { action: "accept", actorId: "harper", sessionAddress: "sess.harper", handoffId });
   expect(accepted.body).toMatchObject({ claim: { claimantId: "harper", leaseGeneration: claimed.body.claim.leaseGeneration + 1 },
     view: { lead: { id: "harper" }, passes: 1, offer: { status: "accepted" } } });
-  expect((await handoff(h, { action: "accept", actorId: "harper", handoffId })).body.replayed).toBe(true);
+  expect((await post(h, "/v1/execute", accept)).body).toMatchObject({ result: { status: "accepted", replayed: true, lead: { id: "harper" } } });
   expect(await work(h)).toMatchObject({ ownerId: "harper", nextMoveOwnerId: "harper", state: "working" });
 
   // Fabric is fenced out, and Harper's answer to the ask does not finish the work either.

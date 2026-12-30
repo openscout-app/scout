@@ -29,6 +29,7 @@ export const WORK_HANDOFF_LIMITS = {
   detailCharacters: 600,
   paths: 12,
   candidates: 24,
+  list: 10,
 } as const;
 
 export type WorkHandoffAction = "offer" | "accept" | "decline" | "withdraw";
@@ -151,6 +152,22 @@ export interface WorkHandoffView {
   candidates: WorkHandoffCandidate[];
   /** More agents match than `candidates` holds. Search by name to find them. */
   moreCandidates: boolean;
+}
+
+/** Work the caller leads, or that is on offer to it. */
+export interface WorkHandoffListItem {
+  workId: ScoutId;
+  title: string;
+  state: WorkItemState;
+  role: "lead" | "recipient";
+  updatedAt: number;
+  /** The agent it is on offer to, or from. */
+  offered?: WorkHandoffParty;
+}
+
+export interface WorkHandoffList {
+  work: WorkHandoffListItem[];
+  more: boolean;
 }
 
 export interface WorkHandoffRequest {
@@ -350,8 +367,9 @@ export function workHandoffContextOf(record: WorkItemRecord): WorkHandoffItem[] 
 
 /** The message that carries an offer: the same items the sender chose, and how to answer. */
 export function formatWorkHandoffOffer(record: Pick<WorkItemRecord, "id" | "title">, offer: WorkHandoffOffer): string {
-  const answer = (action: WorkHandoffAction, extra = "") =>
-    `task_handoff with action "${action}", workId "${record.id}", handoffId "${offer.id}"${extra}`;
+  // `execute` is in every Scout MCP profile, and `scout execute` in every shell.
+  const call = (action: WorkHandoffAction, args: Record<string, string> = {}) =>
+    `execute(${JSON.stringify({ op: `handoff.${action}`, args: { workId: record.id, handoffId: offer.id, ...args } })})`;
   return [
     `${offer.from.name} offers you the lead on "${record.title}" (Scout work item ${record.id}).`,
     "",
@@ -359,8 +377,9 @@ export function formatWorkHandoffOffer(record: Pick<WorkItemRecord, "id" | "titl
     ...(offer.left.length ? ["", `Not included: ${offer.left.map((item) => item.label.toLowerCase()).join(", ")}.`] : []),
     "",
     `${offer.from.name} keeps the lead until you accept. Do not start the work before then.`,
-    `To take it, call the Scout MCP tool ${answer("accept")}. You then own the work and hold its claim: carry on with it, and record progress with task_checkpoint.`,
-    `To turn it down, call ${answer("decline", " and a one-line reason")}.`,
+    `To take it, call Scout's MCP tool ${call("accept")}. You then own the work and hold its claim, so carry on with it.`,
+    `To turn it down, call ${call("decline", { reason: "<one line>" })}.`,
+    `Without the MCP tools, run: scout execute handoff.accept workId=${record.id} handoffId=${offer.id}`,
     "Then reply in one line with what you decided. A reply alone does not accept.",
   ].join("\n");
 }

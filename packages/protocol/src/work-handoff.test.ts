@@ -123,7 +123,8 @@ describe("an open offer", () => {
     }));
     expect(body).toContain("- The task: Ship the parser\n- Note: Mind the lexer");
     expect(body).toContain("Not included: waiting on.");
-    expect(body).toContain('action "accept", workId "work-1", handoffId "handoff-1"');
+    expect(body).toContain('execute({"op":"handoff.accept","args":{"workId":"work-1","handoffId":"handoff-1"}})');
+    expect(body).toContain("scout execute handoff.accept workId=work-1 handoffId=handoff-1");
     expect(body).toContain("A reply alone does not accept.");
   });
 });

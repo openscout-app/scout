@@ -406,11 +406,11 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         return true;
       }
       if (deps.workHandoffs && method === "GET" && url.pathname === "/v1/work/handoff") {
-        json(response, 200, deps.workHandoffs.view({
-          workId: url.searchParams.get("workId")?.trim() ?? "",
-          actorId: url.searchParams.get("actorId")?.trim() || undefined,
-          query: url.searchParams.get("q")?.trim() || undefined,
-        }));
+        const workId = url.searchParams.get("workId")?.trim();
+        const actorId = url.searchParams.get("actorId")?.trim() || undefined;
+        json(response, 200, workId
+          ? deps.workHandoffs.view({ workId, actorId, query: url.searchParams.get("q")?.trim() || undefined })
+          : deps.workHandoffs.list(actorId));
         return true;
       }
       if (deps.workHandoffs && method === "POST" && url.pathname === "/v1/work/handoff") {
