@@ -164,6 +164,7 @@ export const SCOUT_VIEWPORT_APP_URI = "ui://scout/viewport.html";
 export const SCOUT_DECISION_APP_URI = "ui://scout/decision.html";
 export const SCOUT_WORK_APP_URI = "ui://scout/work.html";
 export const SCOUT_BOARD_APP_URI = "ui://scout/board.html";
+export const SCOUT_HANDOFF_APP_URI = "ui://scout/handoff.html";
 
 export const DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS = [
   "http://127.0.0.1:43120",
@@ -326,6 +327,11 @@ export const boardReadInputSchema = z.object({
 /** Standard SEP-1865 MCP Apps metadata for the inline Scout board. */
 export const SCOUT_BOARD_TOOL_META: Record<string, unknown> = {
   ui: { resourceUri: SCOUT_BOARD_APP_URI },
+};
+
+/** Standard SEP-1865 MCP Apps metadata for the inline Scout handoff card. */
+export const SCOUT_HANDOFF_TOOL_META: Record<string, unknown> = {
+  ui: { resourceUri: SCOUT_HANDOFF_APP_URI },
 };
 
 /**
@@ -532,6 +538,8 @@ export interface ScoutMcpAppsDependencies {
   /** Optional host override for resolving this call's renderer offer. */
   readA2UIClientOffer?: (capabilities: unknown, requestMeta?: unknown) => unknown;
   codex?: boolean;
+  /** Whether this server lists `task_handoff`, whose card needs its page. */
+  handoffs?: boolean;
   frameDomains?: readonly string[];
   /** Directories authorized for `scout_artifact_preview` reads after symlink resolution. */
   allowedPreviewRoots?: readonly string[] | (() => readonly string[]);
@@ -1244,6 +1252,9 @@ export function registerScoutMcpApps(
     registerAppResource("scout-decision-app", SCOUT_DECISION_APP_URI, "decision.html", "Scout Operator Decisions", "Inline operator decision cards and permission triage queue.");
   }
   registerAppResource("scout-board-app", SCOUT_BOARD_APP_URI, "board.html", "Scout Board", "Inline Scout board: a work lifecycle as columns, with each card's owner, lease and active flight.");
+  if (deps.handoffs) {
+    registerAppResource("scout-handoff-app", SCOUT_HANDOFF_APP_URI, "handoff.html", "Scout Handoff", "Who leads a work item, what an offer would send, and whether the other agent accepted.");
+  }
 
   if (!deps.codex) {
     const workMeta = {

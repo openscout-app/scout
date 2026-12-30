@@ -134,7 +134,8 @@ Scout's native board uses the MCP `tasks` profile group (`scout mcp --profile de
 2. **`board_read`** — read boards, columns, transitions, cards, lease status, attempts, checkpoints, and `laneHeadCommit`. Filter by `blocked`, `ready`, or `claimed`.
 3. **`task_claim`** — claim one `workId` (default 15m lease, bounds 10s–24h; `force` bypasses unmet prerequisites, never another holder). Keep the returned `leaseGeneration`.
 4. **`task_renew` / `task_release`** — pass `workId` and current `leaseGeneration`. Renewal extends without changing generation; release clears the lease, not ownership.
-5. **`task_checkpoint`** — publish `progress` (default), `handoff`, `review` (retains lease), `done`, or `failed` (releases lease) with `leaseGeneration` and optional `expectedHeadCommit` (mismatches return `work_claim_head_conflict` and `currentHeadCommit`).
+5. **`task_checkpoint`** — publish `progress` (default), `handoff`, `review` (retains lease), `done`, or `failed` (releases lease) with `leaseGeneration` and optional `expectedHeadCommit` (mismatches return `work_claim_head_conflict` and `currentHeadCommit`). A `handoff` checkpoint does not change the lead.
+6. **`task_handoff`** — read who leads a work item and who can take it. Offer it with `execute` `handoff.offer` only when asked; the lead moves when that agent runs `handoff.accept`.
 
 ## Feedback on Scout issues
 

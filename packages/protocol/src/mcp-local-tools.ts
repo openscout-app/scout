@@ -16,6 +16,8 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
   "scout_viewport_control",
   "scout_decisions_snapshot",
   "scout_board_snapshot",
+  "scout_handoff_snapshot",
+  "scout_handoff_act",
 ] as const;
 
 // Coordination, messaging, rooms, sessions, providers, and hub tools for local
@@ -83,7 +85,7 @@ export const SCOUT_MCP_LOCAL_OPTIONAL_TOOLS = [
   "skill_list", "skill_run", "flight_cancel", "work_read", "label_brief", "label_feed", "label_cancel",
   "work_update", "work_retry", "work_move", "work_review", "work_lifecycle",
   "derived_read", "derived_write", "derived_pending",
-  "board_read", "board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release",
+  "board_read", "board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release", "task_handoff",
   "integration_setup", "integration_get", "integration_verify", "integration_manifest",
   "integration_start", "integration_pause", "integration_disconnect", "integration_resume",
   "vercel_board_plan", "vercel_board_dispatcher",

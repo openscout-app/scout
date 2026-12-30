@@ -101,7 +101,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   work: ["skill_list", "skill_run", "flight_cancel", "work_read", "label_brief", "label_feed", "label_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
   // Scout's own board: what `/board` opens in the generated plugins.
-  tasks: ["board_read", "board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release"],
+  tasks: ["board_read", "board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release", "task_handoff"],
   integrations: ["integration_setup", "integration_get", "integration_verify", "integration_manifest",
     "integration_start", "integration_pause", "integration_disconnect", "integration_resume",
     "vercel_board_plan", "vercel_board_dispatcher"],
@@ -129,7 +129,7 @@ const LOCAL_MCP_GROUP_APP_BACKING_TOOLS: Partial<
   Record<keyof typeof LOCAL_MCP_TOOL_GROUPS, readonly string[]>
 > = {
   work: ["scout_work_snapshot"],
-  tasks: ["scout_board_snapshot", "scout_flight_tail"],
+  tasks: ["scout_board_snapshot", "scout_flight_tail", "scout_handoff_snapshot", "scout_handoff_act"],
 };
 
 export type LocalMcpProfile = {
@@ -163,13 +163,17 @@ export const COORDINATION_PROFILE_TOOLS: readonly string[] = [
  */
 export const COMPUTER_PROFILE_TOOLS: readonly string[] = [...SCOUT_MCP_LOCAL_COMPUTER_TOOLS];
 
+/** An offer sends another agent a message, which the directory package never does. */
+const HANDOFF_TOOLS: readonly string[] = ["task_handoff", "scout_handoff_snapshot", "scout_handoff_act"];
+
 /** Directory reviewers get the same views and lease tools without routing or a JS sandbox. */
 export function codexProfile(directory = false): LocalMcpProfile {
   const names = new Set<string>([
     ...(directory ? [] : LEAN_PROFILE_TOOLS),
     "session_radar", "session_peek", "show", "scout_radar_snapshot", "scout_session_peek",
-    ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot",
+    ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot", ...HANDOFF_TOOLS,
   ]);
+  if (directory) for (const tool of HANDOFF_TOOLS) names.delete(tool);
   const includes = (tool: string) => names.has(tool);
   return {
     name: "codex",
@@ -281,7 +285,7 @@ export const LOCAL_MCP_TOOL_GROUP_DESCRIPTIONS: Record<keyof typeof LOCAL_MCP_TO
   git: "Read worktree changes and diffs",
   memory: "Catch up on, search, store, supersede, and forget scoped memory",
   work: "Skills, work runs, labels, retries, reviews, and derived views",
-  tasks: "Plan swarms, claim, checkpoint, renew and release Scout board tasks",
+  tasks: "Plan swarms, and claim, checkpoint, renew, release and hand over Scout board tasks",
   integrations: "Connect and manage Slack, Vercel Board, and external bridges",
   operator: "Read decision cards and post feed updates",
   board: "Vercel Board interactive MCP App viewer tools",

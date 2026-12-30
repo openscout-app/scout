@@ -295,6 +295,7 @@ test("default, additive groups and full partition the actual local registrations
     "host_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "message_channel", "message_inbox", "notify", "providers", "reply",
     "room_convene", "room_convene_status", "room_read", "room_say",
     "scout_artifact_preview", "scout_board_snapshot", "scout_decisions_snapshot", "scout_flight_cancel", "scout_flight_tail",
+    "scout_handoff_act", "scout_handoff_snapshot",
     "scout_radar_snapshot", "scout_rooms_reply", "scout_rooms_snapshot", "scout_session_peek",
     "scout_viewport_control", "scout_viewport_snapshot", "scout_work_open", "scout_work_snapshot",
     "scua_act",

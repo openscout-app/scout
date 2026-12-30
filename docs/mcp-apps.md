@@ -1,6 +1,6 @@
 # Scout MCP Apps and ADE plugins
 
-`scout mcp` ships eight interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `session_radar`, `message_inbox`, `scua_screenshot`, `decision_read`, `board_read`, `show`, `artifact_view`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
+`scout mcp` ships nine interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `session_radar`, `message_inbox`, `scua_screenshot`, `decision_read`, `board_read`, `task_handoff`, `show`, `artifact_view`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
 
 The canonical Antigravity plugin (`plugins/antigravity`, deployed to
 `~/.gemini/config/plugins/scout`) bundles the `scout` MCP server with the full
@@ -11,7 +11,7 @@ Deploy it with `bun run deploy:plugins --host antigravity` or `scout setup antig
 
 ## Available MCP Apps
 
-All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps) and bundle into single-file HTML under `apps/html/` with no external dependencies. Each page is a small card on one shared frame (`card.ts`, `card-css.ts`): it takes colour, type and corners from the host's theme variables, falls back to Scout's graphite palette in light and dark, draws on a transparent background, sizes itself to its content, and shows at most two actions. Each card links into Scout's web app for the full view.
+All nine pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps) and bundle into single-file HTML under `apps/html/` with no external dependencies. Each page is a small card on one shared frame (`card.ts`, `card-css.ts`): it takes colour, type and corners from the host's theme variables, falls back to Scout's graphite palette in light and dark, draws on a transparent background, sizes itself to its content, and shows at most two actions. Each card links into Scout's web app for the full view.
 
 | Resource URI | Attached tools | What the card shows |
 | --- | --- | --- |
@@ -21,6 +21,7 @@ All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/a
 | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | One capture with its caption, one status line, the drive leases, or the windows. No actions. |
 | `ui://scout/decision.html` | `decision_read` | The first open operator decision: the question, why it is asked, and each option with what it does. A settled decision shows its answer. Discuss takes it to the chat; Open inbox goes to where Scout records the answer. |
 | `ui://scout/board.html` | `board_read` | Scout's own board filtered to Ready, Blocked or Claimed, with counts and five cards. Pick a ready card and Claim asks Claude to claim it for 15 minutes. `board_read` is in the `tasks` tool group, which every generated plugin loads. |
+| `ui://scout/handoff.html` | `task_handoff` | Who leads a work item. Pick another agent, choose what goes with the work, and offer it. The card then says how far the offer got and who has the lead. See [The Handoff card](#the-handoff-card). |
 | `ui://scout/show-preview.html` | `show` | Publications show the title, Show ID, first block and one question. Looks good replies in chat; Open page appears when there’s a URL. In Codex Canvas, only Send to chat sends feedback. Remove and restore show the ID, item count and outcome (dry run, applied or unchanged) without review actions. |
 | `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | The Scout Control Plane: Overview, Board, Radar, Decisions and Rooms in one panel. See [The Control Plane](#the-control-plane). |
 
@@ -76,6 +77,20 @@ A `work_start` with `dryRun: true` sends nothing, and `board_plan` creates tasks
 
 The card refreshes through `scout_flight_tail` with `workId` set to the plan's `rootWorkId`. The result carries `plan`, which is the runtime's `GET /v1/work/plan?workId=<rootWorkId>`: the readiness, unmet needs and latest checkpoint summary of every task, in plan order. Guest connections cannot read it, so their card keeps what the tool result said.
 
+## The Handoff card
+
+`ui://scout/handoff.html` hands a work item to another agent. `task_handoff` opens it, and opening it sends nothing. Without a `workId` it lists the work this chat's agent leads or is being offered.
+
+- **Choose.** The card shows the lead and other live agents on this runtime. It picks nobody for the user. The task and its latest progress always go. Checks, files and what the work waits on can be left out, and the user can add a note. Checks come from the latest checkpoint that has a verification record. The card says when that record is for an earlier commit.
+- **Offer.** The Hand to button sends one ordinary ask to that agent. The lead stays where it is. If the work changed since the card read it, the runtime refuses the offer and the card shows the new state.
+- **Wait.** The card says whether the ask was delivered, and whether that agent's turn is running or has ended. Take back withdraws the offer. The card keeps reading until the offer is settled.
+- **Accept.** Only the agent that was offered the work can accept. The runtime then moves the owner and the claim in one write, so the former lead's lease stops working. In the recipient's chat, Take the lead asks that chat's agent to accept for itself.
+- **Afterwards.** The card shows what was sent and what was left out, as recorded when the offer was made.
+
+A reply to the ask does not accept, and neither does finishing the turn. An offer lapses when the owner changes another way, or when the work closes. Withdrawing does not cancel the ask, but a late accept is refused. Leaving an item out keeps it out of the offer; the other agent can still read the work item in Scout. Guests do not have this tool, and an agent on another machine cannot take the work.
+
+Agents and hosts without cards use the same steps through [`execute`](./mcp-api-posture.md#handing-work-to-another-agent).
+
 ## Zero-token app-only tools
 
 Interactive refresh, peek, preview, reply, and operator controls run through app-only tools (`_meta.ui.visibility = ["app"]`), listed in `SCOUT_MCP_APP_BACKING_TOOLS` (`@openscout/protocol`) and registered in the default profile. Models never see these tools in their tool list, and UI updates consume zero LLM tokens. They keep these wire names because built app bundles call them:
@@ -87,8 +102,9 @@ Interactive refresh, peek, preview, reply, and operator controls run through app
 - `scout_viewport_snapshot`, `scout_viewport_control`
 - `scout_decisions_snapshot`
 - `scout_board_snapshot`
+- `scout_handoff_snapshot`, `scout_handoff_act`
 
-The cards call `scout_flight_tail`, `scout_flight_cancel`, `scout_work_open`, `scout_radar_snapshot`, `scout_session_peek`, `scout_rooms_snapshot` and `scout_board_snapshot`. The other app-only tools stay for clients that use them.
+The cards call `scout_flight_tail`, `scout_flight_cancel`, `scout_work_open`, `scout_radar_snapshot`, `scout_session_peek`, `scout_rooms_snapshot`, `scout_board_snapshot`, `scout_handoff_snapshot` and `scout_handoff_act`. The other app-only tools stay for clients that use them.
 
 ## Profiles: UI hosts vs. CLI hosts
 
@@ -97,10 +113,10 @@ Configure `OPENSCOUT_MCP_PROFILE` based on whether the host renders SEP-1865 UI 
 | Host class | Profile | Behavior |
 | --- | --- | --- |
 | UI hosts (Antigravity, Claude Desktop, Claude Code, T3 Code, Cursor, Scout Desktop) | `default,chat,routing,operator,apps,tasks` | Exposes `artifact_view` side-pane/sidebar entrypoints alongside inline `_meta.ui` cards, and Scout's board. |
-| Codex | `default,chat,routing,operator,tasks` | The CLI profile's tools. Codex renders the inline cards, including the board page. |
+| Codex | `default,chat,routing,operator,tasks` | The CLI profile's tools. Codex renders the inline cards, including the board and handoff pages. |
 | CLI and TUI hosts (OpenCode, Hermes, headless agents) | `default,chat,routing,operator,tasks` | Keeps context lean; tools still return full plain-text and `structuredContent` receipts. |
 
-The `tasks` group is Scout's board: `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew` and `task_release`. It powers `/board` on hosts that load this group. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads.
+The `tasks` group is Scout's board: `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` and `task_handoff`. It powers `/board` on hosts that load this group. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads.
 
 ## Single-source ADE plugins and deployment wrapper
 
@@ -125,7 +141,7 @@ Scout Desktop and Scout Web use this exact pattern through their native `<McpApp
 ## Developing and testing
 
 ```bash
-# Re-bundle the 8 ui://scout/* single-file HTML apps
+# Re-bundle the ui://scout/* single-file HTML apps
 bun packages/cli/src/mcp/apps/build-apps.ts
 
 # Regenerate all 8 ADE plugin folders from plugins/shared/

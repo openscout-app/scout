@@ -1052,20 +1052,21 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     // pages, and rejects scrambled code. Plugin review holds files over
     // 256 KiB and minified code. Single-view cards stay under 48 KiB;
     // multi-view coin pages — the five-view Control Plane (`artifacts.html`),
-    // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
-    // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
-    // nine pages combined stay under 400 KiB.
+    // the Work and Swarm Plan page (`flight-tail.html`), the three-view
+    // Radar/Session/Hosts page (`radar.html`), and the choose, pending and
+    // receipt views of `handoff.html` — stay under 76 KiB, and all ten pages
+    // combined stay under 460 KiB.
     let total = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
       total += bytes;
-      const limit = ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 * 1024 : 48 * 1024;
+      const limit = ["artifacts.html", "flight-tail.html", "handoff.html", "radar.html"].includes(fileName) ? 76 * 1024 : 48 * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(total).toBeLessThan(400 * 1024);
+    expect(total).toBeLessThan(460 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {

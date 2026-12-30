@@ -1,0 +1,122 @@
+/**
+ * The whole handoff on real parts: the built card page, two agents' MCP
+ * servers, and an isolated runtime process with its own state and port. Only
+ * the MCP Apps host is a stand-in. The recipients are test agents that take a
+ * delivery and never answer it, so nothing here reaches a real session.
+ */
+import { CHECKPOINT_SCHEMA } from "@openscout/protocol";
+import { expect, test } from "bun:test";
+import { resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+
+import { openCardPage } from "./apps/test-helpers/card-page.ts";
+import { createScoutMcpServer } from "./scout-mcp.ts";
+
+// Runtime tests have their own TypeScript boundary, so this fixture is imported dynamically.
+const { createBrokerDaemonTestHarness } = await import(resolve(import.meta.dir, "../../../runtime/src/test-helpers/broker-daemon-harness.test.ts"));
+const broker = createBrokerDaemonTestHarness();
+
+/** One agent's chat: its MCP server, and the card that `task_handoff` opens in it. */
+async function chat(baseUrl: string, agent: string) {
+  const server = createScoutMcpServer({
+    defaultCurrentDirectory: "/tmp", env: { OPENSCOUT_AGENT: agent, OPENSCOUT_MCP_PROFILE: "lean,tasks" }, dependencies: { resolveBrokerUrl: () => baseUrl },
+  });
+  const client = new Client({ name: agent, version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as Promise<any>;
+  return {
+    call,
+    openCard: async (workId?: string) => {
+      const page = await openCardPage("handoff.html", { callTool: ({ name, arguments: args }) => call(name, args) });
+      await page.result(await call("task_handoff", workId ? { workId } : {}));
+      await page.settle(100);
+      return page;
+    },
+    close: async () => { await client.close(); await server.close(); },
+  };
+}
+
+test("a user hands work on from the card, and the lead moves when the other agent accepts", async () => {
+  const h = await broker.startBroker();
+  await broker.seedBasicConversation(h);
+  const base = (await broker.readSnapshot(h.baseUrl)).agents.fabric;
+  for (const id of ["harper", "quill"]) {
+    await broker.postJson(h.baseUrl, "/v1/agents", { ...base, id, definitionId: id, displayName: id[0]!.toUpperCase() + id.slice(1), handle: id });
+  }
+  for (const id of ["fabric", "harper", "quill"]) await broker.seedHangingReceiver(h, id);
+  await broker.postJson(h.baseUrl, "/v1/collaboration/records", {
+    id: "work-journey", kind: "work_item", title: "Ship the parser", createdById: "fabric", ownerId: "fabric", nextMoveOwnerId: "fabric",
+    state: "open", acceptanceState: "none", createdAt: 1, updatedAt: 1,
+  });
+  const asks = async () => (Object.values((await broker.readSnapshot(h.baseUrl)).invocations ?? {}) as Array<{ targetAgentId: string; task: string }>)
+    .filter((invocation) => invocation.targetAgentId !== "fabric");
+
+  const fabric = await chat(h.baseUrl, "fabric"), harper = await chat(h.baseUrl, "harper"), quill = await chat(h.baseUrl, "quill");
+  const pages: Array<{ close(): void }> = [];
+  try {
+    const claimed = await fabric.call("task_claim", { workId: "work-journey" });
+    const head = "a".repeat(40);
+    const published = await fabric.call("task_checkpoint", {
+      workId: "work-journey", leaseGeneration: claimed.structuredContent.claim.leaseGeneration, summary: "Lexer done", headCommit: head, contextPaths: ["src/lexer.ts"],
+      verification: {
+        schema: CHECKPOINT_SCHEMA, createdAt: 100, assets: [], source: null, note: null, missing: ["base_unknown"],
+        subject: { vcs: "git", objectFormat: "sha1", head, base: null, remotes: [], branch: "topic", dirty: false },
+        checks: [{ command: "bun test", cwd: ".", exitCode: 0, revision: head, evidence: "observed", durationMs: 10 }],
+      },
+    });
+    expect(published.isError ? published.content : null).toBeNull();
+
+    const card = await fabric.openCard();
+    pages.push(card);
+    expect(card.text()).toContain("Fabric has the lead");
+    expect(card.text()).toContain("1 of 1 checks passed at aaaaaaa.");
+    expect(await asks()).toEqual([]);
+
+    await card.set("to:harper", {});
+    await card.set("note", { value: "Mind the lexer" }, "input");
+    await card.press("hand");
+    await card.settle(400);
+    expect(card.text()).toContain("Fabric has the lead Offered to Harper just now");
+    expect(card.text()).toContain("What Harper got");
+
+    // Exactly one ask, holding what the card showed. It names the call that accepts.
+    const [ask, ...rest] = await asks();
+    expect(rest).toEqual([]);
+    for (const line of ["Where it stands: Lexer done", "Checks: 1 of 1 checks passed", "Files to read: src/lexer.ts", "Note: Mind the lexer"]) expect(ask!.task).toContain(line);
+    const accept = JSON.parse(ask!.task.match(/execute\((\{"op":"handoff\.accept".*?\}\})\)/u)![1]!);
+
+    const seen = await harper.openCard();
+    pages.push(seen);
+    expect(seen.text()).toContain("Offered to this chat just now");
+    expect(await quill.call("execute", accept)).toMatchObject({ isError: true });
+    expect((await harper.call("execute", accept)).structuredContent).toMatchObject({ result: { status: "accepted", lead: { id: "harper" } } });
+    expect((await harper.call("execute", accept)).structuredContent).toMatchObject({ result: { replayed: true } });
+
+    await card.wake();
+    await card.settle(300);
+    expect(card.text()).toContain("Harper has the lead Took over from Fabric just now");
+    expect(card.html()).not.toContain('data-act="hand"');
+    // The former lead is out, by the card and by its old claim.
+    expect((await fabric.call("task_checkpoint", { workId: "work-journey", leaseGeneration: claimed.structuredContent.claim.leaseGeneration, summary: "Late" })).isError).toBe(true);
+
+    // Harper offers it on and takes it back. A late accept is refused.
+    const next = await harper.openCard("work-journey");
+    pages.push(next);
+    expect(next.text()).toContain("What Harper got");
+    await next.press("again");
+    await next.set("to:quill", {});
+    await next.press("hand");
+    await next.settle(400);
+    const late = JSON.parse((await asks()).find((entry) => entry.targetAgentId === "quill")!.task.match(/execute\((\{"op":"handoff\.accept".*?\}\})\)/u)![1]!);
+    await next.press("back");
+    await next.settle(200);
+    expect(next.text()).toContain("The offer to Quill was taken back just now.");
+    expect((await quill.call("execute", late)).content[0].text).toContain("already withdrawn");
+    expect((await quill.call("task_handoff", { workId: "work-journey" })).structuredContent.handoff).toMatchObject({ lead: { id: "harper" }, passes: 1 });
+  } finally {
+    for (const page of pages) page.close();
+    await Promise.all([fabric.close(), harper.close(), quill.close()]);
+  }
+}, 30_000);

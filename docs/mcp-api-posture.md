@@ -6,7 +6,7 @@ noun is **task**. Internal records remain invocations, flights and work items.
 ## Choose a local tool profile
 
 Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **64
-model-facing tools by default**, plus 13 app-only tools that back the MCP App
+model-facing tools by default**, plus 15 app-only tools that back the MCP App
 cards. Unregistered tools are absent from `tools/list` and cannot be called. A profile selects tools; it does not grant runtime permissions.
 Opting into a group does not add it to Claude's default tool allowlist.
 
@@ -41,7 +41,7 @@ group adds to the default; selecting two groups gives you their union.
 | `routing` | `where`, `check`, `route_context` (also enables the Scout routing prompt) |
 | `sessions` | `agent_start`, `card_create`, `session_inventory`, `session_search`, `session_names`, `session_rename`, `tail_events` |
 | `terminals` | `herdr_workspaces`, `rex_start_agent`, `rex_status`, `session_send` |
-| `tasks` | `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` (native Scout Board; every generated plugin loads it; see [Scout Swarms & Scout Boards](./swarms.md)) |
+| `tasks` | `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release`, `task_handoff` (native Scout Board; every generated plugin loads it; see [Scout Swarms & Scout Boards](./swarms.md)) |
 | `work` | `skill_list`, `skill_run`, `flight_cancel`, `label_brief`, `label_feed`, `label_cancel`, `work_update`, `work_retry`, `work_move`, `work_review`, `work_lifecycle`, `derived_read`, `derived_write`, `derived_pending` |
 
 `memory_history` returns local audit metadata, never recovery snapshots or note
@@ -130,6 +130,25 @@ scout execute profiles.add id=review-bot runtime=claude/opus/high --dry-run
 scout execute profiles.add id=review-bot runtime=claude/opus/high
 scout ask --profile review-bot "review the open diff"
 ```
+
+### Handing work to another agent
+
+`handoff.offer`, `handoff.accept`, `handoff.decline` and `handoff.withdraw`
+change who leads a work item. An offer sends the other agent one ask with the
+context the lead chose. The lead keeps the work until that agent accepts, and
+only that agent can. `task_handoff` in the `tasks` group reads the same state
+and, on MCP Apps hosts, opens [the Handoff card](./mcp-apps.md#the-handoff-card).
+
+```sh
+scout execute handoff.offer workId=work-1 to=builder-2 --dry-run
+scout execute handoff.offer workId=work-1 to=builder-2 note="Mind the lexer"
+scout execute handoff.accept workId=work-1 handoffId=handoff-1
+```
+
+The dry run of an offer returns what would be sent, a `contextHash` for exactly
+that context, and the agents that can take it. Pass the `contextHash` with the
+offer to refuse it when the work has changed since. Over HTTP, `GET` and `POST`
+`/v1/work/handoff` serve the same view and actions to local callers.
 
 ## Hosted endpoint
 
