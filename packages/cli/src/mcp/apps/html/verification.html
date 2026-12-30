@@ -639,7 +639,27 @@ function trail(view, disabled) {
 	}).join("");
 	return '<label class="v-trail">History<select data-history aria-label="View a published checkpoint"' + (disabled ? " disabled" : "") + ">" + choices + "</select></label>";
 }
-function evidence(checks, index, old) {
+function bindCheckGrid(root, count, select) {
+	root.addEventListener("click", (event) => {
+		const target = event.target;
+		const jump = target.closest("[data-next]")?.dataset.next;
+		const key = jump ?? target.closest("[data-check]")?.dataset.check;
+		if (key != null)
+			select(Number(key), jump != null);
+	});
+	root.addEventListener("keydown", (event) => {
+		const key = event.target.dataset.check;
+		const length = count();
+		if (!length || key == null) return;
+		const index = Number(key);
+		const next = event.key === "Home" ? 0 : event.key === "End" ? length - 1 : event.key === "ArrowRight" || event.key === "ArrowDown" ? (index + 1) % length : event.key === "ArrowLeft" || event.key === "ArrowUp" ? (index + length - 1) % length : null;
+		if (next != null) {
+			event.preventDefault();
+			select(next, true);
+		}
+	});
+}
+function checkGrid(checks, index, old) {
 	if (!checks.length) return "";
 	const selected = checks[index];
 	const cells = checks.map((check, i) => {
@@ -680,7 +700,7 @@ function renderReview(view, index, busy, offline) {
 		work.laneHeadCommit ? work.laneHeadCommit === head ? "Matches published head" : "Published " + short(work.laneHeadCommit) : "No confirmed head",
 		first && selected && first.checkpointId !== selected.checkpointId ? "Latest · " + passLabel(first) : ""
 	].filter(Boolean).join(" · ");
-	return header("Checks", caption, work ? offline ? "Offline" : clock(work.asOf) : "Snapshot") + '<section class="v-body"><div class="v-lead" role="status"><strong>' + esc(offline ? "Last known results" : title) + '</strong><div class="v-meta">' + esc(notes.join(" · ")) + "</div></div>" + (detail ? '<div class="v-meta v-head" title="' + esc(work?.laneHeadCommit) + '">' + esc(detail) + "</div>" : "") + evidence(checks, index, old) + (work ? trail(work, busy) : "") + "</section>";
+	return header("Checks", caption, work ? offline ? "Offline" : clock(work.asOf) : "Snapshot") + '<section class="v-body"><div class="v-lead" role="status"><strong>' + esc(offline ? "Last known results" : title) + '</strong><div class="v-meta">' + esc(notes.join(" · ")) + "</div></div>" + (detail ? '<div class="v-meta v-head" title="' + esc(work?.laneHeadCommit) + '">' + esc(detail) + "</div>" : "") + checkGrid(checks, index, old) + (work ? trail(work, busy) : "") + "</section>";
 }
 var root = document.getElementById("app");
 var card = new Card("Checks", draw);
@@ -833,24 +853,10 @@ function draw(c) {
 		}
 	]);
 }
-root.addEventListener("click", (event) => {
-	const target = event.target;
-	const jump = target.closest("[data-next]")?.dataset.next;
-	const key = jump ?? target.closest("[data-check]")?.dataset.check;
-	if (key != null && !busy) {
-		selectCell(Number(key), jump != null);
-		schedule();
-	}
-});
-root.addEventListener("keydown", (event) => {
-	if (!view || busy || event.target.dataset.check == null) return;
-	const length = rowsFor(view).length;
-	const next = event.key === "Home" ? 0 : event.key === "End" ? length - 1 : event.key === "ArrowRight" || event.key === "ArrowDown" ? (index + 1) % length : event.key === "ArrowLeft" || event.key === "ArrowUp" ? (index + length - 1) % length : null;
-	if (next != null) {
-		event.preventDefault();
-		selectCell(next, true);
-		schedule();
-	}
+bindCheckGrid(root, () => view ? rowsFor(view).length : 0, (i, focus) => {
+	if (busy) return;
+	selectCell(i, focus);
+	schedule();
 });
 root.addEventListener("change", (event) => {
 	const select = event.target;

@@ -1,6 +1,6 @@
 import type { WorkVerification } from "@openscout/protocol";
 import { Card, empty, esc, header, skeleton } from "./card.ts";
-import { type Review, renderReview, rowsFor } from "./verification-view.ts";
+import { type Review, bindCheckGrid, renderReview, rowsFor } from "./verification-view.ts";
 
 const root = document.getElementById("app")!;
 const card = new Card("Checks", draw);
@@ -163,19 +163,10 @@ function draw(c: Card): string {
   ]);
 }
 
-root.addEventListener("click", event => {
-  const target = event.target as HTMLElement;
-  const jump = target.closest<HTMLElement>("[data-next]")?.dataset.next;
-  const key = jump ?? target.closest<HTMLElement>("[data-check]")?.dataset.check;
-  if (key != null && !busy) { selectCell(Number(key), jump != null); schedule(); }
-});
-root.addEventListener("keydown", event => {
-  if (!view || busy || (event.target as HTMLElement).dataset.check == null) return;
-  const length = rowsFor(view).length;
-  const next = event.key === "Home" ? 0 : event.key === "End" ? length - 1
-    : event.key === "ArrowRight" || event.key === "ArrowDown" ? (index + 1) % length
-    : event.key === "ArrowLeft" || event.key === "ArrowUp" ? (index + length - 1) % length : null;
-  if (next != null) { event.preventDefault(); selectCell(next, true); schedule(); }
+bindCheckGrid(root, () => view ? rowsFor(view).length : 0, (i, focus) => {
+  if (busy) return;
+  selectCell(i, focus);
+  schedule();
 });
 root.addEventListener("change", event => {
   const select = event.target as HTMLSelectElement;

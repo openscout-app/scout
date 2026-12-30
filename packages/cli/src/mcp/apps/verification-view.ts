@@ -31,7 +31,27 @@ function trail(view: WorkVerification, disabled: boolean): string {
     + (disabled ? " disabled" : "") + ">" + choices + "</select></label>";
 }
 
-function evidence(checks: Check[], index: number, old: boolean): string {
+/** Navigation for the same evidence strip in Checks and in a handoff receipt. */
+export function bindCheckGrid(root: HTMLElement, count: () => number, select: (index: number, focus: boolean) => void): void {
+  root.addEventListener("click", event => {
+    const target = event.target as HTMLElement;
+    const jump = target.closest<HTMLElement>("[data-next]")?.dataset.next;
+    const key = jump ?? target.closest<HTMLElement>("[data-check]")?.dataset.check;
+    if (key != null) select(Number(key), jump != null);
+  });
+  root.addEventListener("keydown", event => {
+    const key = (event.target as HTMLElement).dataset.check;
+    const length = count();
+    if (!length || key == null) return;
+    const index = Number(key);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? length - 1
+      : event.key === "ArrowRight" || event.key === "ArrowDown" ? (index + 1) % length
+      : event.key === "ArrowLeft" || event.key === "ArrowUp" ? (index + length - 1) % length : null;
+    if (next != null) { event.preventDefault(); select(next, true); }
+  });
+}
+
+export function checkGrid(checks: Check[], index: number, old: boolean): string {
   if (!checks.length) return "";
   const selected = checks[index];
   const cells = checks.map((check, i) => {
@@ -85,6 +105,6 @@ export function renderReview(view: Review, index: number, busy: boolean, offline
     + '<section class="v-body"><div class="v-lead" role="status"><strong>'
     + esc(offline ? "Last known results" : title) + '</strong><div class="v-meta">' + esc(notes.join(" · ")) + "</div></div>"
     + (detail ? '<div class="v-meta v-head" title="' + esc(work?.laneHeadCommit) + '">' + esc(detail) + "</div>" : "")
-    + evidence(checks, index, old)
+    + checkGrid(checks, index, old)
     + (work ? trail(work, busy) : "") + "</section>";
 }
