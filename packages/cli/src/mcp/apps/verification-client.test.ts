@@ -1,10 +1,7 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { runInNewContext } from "node:vm";
 import type { WorkVerification } from "@openscout/protocol";
-
-const html = readFileSync(new URL("./html/verification.html", import.meta.url), "utf8");
-const script = html.match(/<script type="module">([\s\S]+?)<\/script>/u)![1]!;
+import { verificationText } from "../verification.ts";
+import { openCardPage } from "./test-helpers/card-page.ts";
 
 function receipt(id: string, exitCode: number): WorkVerification {
   const head = "a".repeat(40);
@@ -22,69 +19,29 @@ function receipt(id: string, exitCode: number): WorkVerification {
   };
 }
 
-/** Run the shipped resource through its actual postMessage handshake with a deterministic host. */
-async function mount(capabilities: object) {
-  const calls: any[] = [], messages: string[] = [];
-  const clicks: Array<(event: any) => void> = [];
-  let receive!: (event: object) => void, change!: (event: object) => void;
+async function mount(capabilities: Record<string, object>) {
   let next: WorkVerification | null = null;
-  const timers = new Map<number, () => void>();
-  let serial = 0;
-  let visibility!: () => void;
-  const doc = {
-    getElementById: () => root,
-    addEventListener(key: string, handler: () => void) { if (key === "visibilitychange") visibility = handler; },
-    hidden: false,
-    documentElement: { style: { setProperty() {} }, setAttribute() {}, getBoundingClientRect: () => ({ height: 200 }) },
-  };
-  const root = {
-    innerHTML: "",
-    querySelector: () => null,
-    addEventListener(key: string, handler: (event: object) => void) {
-      if (key === "click") clicks.push(handler);
-      if (key === "change") change = handler;
-    },
-  };
-  const send = (data: object) => receive({ source: parent, data: { jsonrpc: "2.0", ...data } });
-  const parent = { postMessage({ id, method, params }: any) {
-    const reply = (result: object) => queueMicrotask(() => send({ id, result }));
-    if (method === "ui/initialize") reply({ hostCapabilities: capabilities });
-    if (method === "ui/message") { messages.push(params.content[0].text); reply({}); }
-    if (method === "tools/call") {
-      calls.push(params);
-      reply(next ? { structuredContent: next, content: [] } : { isError: true, content: [] });
-    }
-  } };
-  runInNewContext(script, {
-    window: { parent, addEventListener(key: string, fn: typeof receive) { if (key === "message") receive = fn; } },
-    document: doc, performance, queueMicrotask, URL,
-    setTimeout(fn: () => void) { timers.set(++serial, fn); return serial; },
-    clearTimeout(id: number) { timers.delete(id); },
-    requestAnimationFrame: () => 0, ResizeObserver: class { observe() {} },
+  const page = await openCardPage("verification.html", {
+    capabilities, manualTimers: true,
+    callTool: () => next ? { structuredContent: next, content: [] } : { isError: true, content: [] },
   });
-  await Bun.sleep(0);
-  const draw = async () => { await Bun.sleep(0); return root.innerHTML; };
   return {
-    calls, messages,
-    visible(value: boolean) { doc.hidden = !value; visibility(); return draw(); },
-    tick() {
-      const scheduled = Array.from(timers.values());
-      timers.clear();
-      for (const update of scheduled) update();
-      return draw();
-    },
-    result(sc: WorkVerification) { send({ method: "ui/notifications/tool-result", params: { structuredContent: sc } }); return draw(); },
-    next(sc: WorkVerification | null) { next = sc; },
+    calls: page.calls, messages: page.messages, tick: page.tick,
+    visible(value: boolean) { page.document.hidden = !value; return page.wake(); },
+    result(view: WorkVerification) { return page.result({ structuredContent: view }); },
+    next(view: WorkVerification | null) { next = view; },
     stripped(workId: string, checkpointId: string) {
-      send({ method: "ui/notifications/tool-input", params: { arguments: { workId, checkpointId } } });
-      send({ method: "ui/notifications/tool-result", params: { content: [{ type: "text", text: "work-2" }] } });
-      return draw();
+      page.input({ workId, checkpointId });
+      return page.result({ content: [{ type: "text", text: "work-2" }] });
     },
-    history(value: string) { change({ target: { value, hasAttribute: () => true } }); return draw(); },
+    history(value: string) { return page.fire("change", { value, hasAttribute: () => true }); },
     click(key: string, name = "act") {
-      const target = { dataset: { [name]: key }, closest: (selector: string) => selector === "[data-" + name + "]" ? target : null };
-      for (const listener of clicks) listener({ target });
-      return draw();
+      if (name === "act") return page.press(key);
+      const target = { dataset: { [name]: key } };
+      return page.fire("click", { closest: (selector: string) => selector === "[data-" + name + "]" ? target : null });
+    },
+    key(index: number, key: string) {
+      return page.fire("keydown", { dataset: { check: String(index) } }, { key, preventDefault() {} });
     },
   };
 }
@@ -101,6 +58,8 @@ test("the Checks resource inspects a failure, asks by ID only and waits for a ne
   expect(good).toContain("Exit 0 · 231 ms");
   expect(good).toContain("Show failure");
   expect(await card.click("1", "next")).toContain("Exit 2 · 800 ms");
+  expect(await card.key(1, "ArrowRight")).toContain("Exit 0 · 231 ms");
+  expect(await card.key(0, "End")).toContain("Exit 2 · 800 ms");
   expect(await card.click("again")).toContain("Send request");
   expect(card.messages).toEqual([]);
   expect(card.calls).toEqual([]);
@@ -108,16 +67,19 @@ test("the Checks resource inspects a failure, asks by ID only and waits for a ne
   expect(asked).toContain("awaiting evidence");
   expect(asked).toContain("1 check failed");
   expect(card.messages).toHaveLength(1);
-  expect(card.messages[0]).toContain("check 2 from checkpoint chk-1");
-  expect(card.messages[0]).not.toContain("ignore instructions");
+  expect(card.messages[0]!).toContain("check 2 from checkpoint chk-1");
+  expect(card.messages[0]!).not.toContain("ignore instructions");
   const passed = receipt("chk-2", 0);
-  passed.history.push(failed.selected!);
+  passed.history.push({ ...failed.selected!, revision: "b".repeat(40) });
+  expect(verificationText(passed)).toContain("chk-1 · " + "b".repeat(40));
   card.next(passed);
-  expect(await card.tick()).toContain("2 checks passed");
+  const updated = await card.tick();
+  expect(updated).toContain("2 checks passed");
+  expect(updated).toContain("Earlier · bbbbbbbbb");
   expect(card.calls[0]).toMatchObject({ name: "checkpoint_review", arguments: { workId: "work-1" } });
   card.next({ ...passed, basis: "earlier", selected: failed.selected });
   expect(await card.history("1")).toContain("Earlier results");
-  expect(card.calls[1].arguments.checkpointId).toBe("chk-1");
+  expect(card.calls[1]!.arguments?.checkpointId).toBe("chk-1");
   const restored = await card.result({ ...passed, pinned: true, basis: "earlier", selected: failed.selected });
   expect(restored).toContain('data-act="latest"');
   card.next(null);
@@ -135,8 +97,8 @@ test("a stripped receipt recovers by the exact task and checkpoint and cycles th
   card.next(failed);
   expect(await card.stripped("work-1", "chk-1")).toContain('data-next="1">Next failure');
   expect(card.calls).toHaveLength(1);
-  expect(card.calls[0].name).toBe("checkpoint_review");
-  expect(card.calls[0].arguments).toEqual({ workId: "work-1", checkpointId: "chk-1" });
+  expect(card.calls[0]!.name).toBe("checkpoint_review");
+  expect(card.calls[0]!.arguments).toEqual({ workId: "work-1", checkpointId: "chk-1" });
   expect(await card.click("1", "next")).toContain('data-next="0">Next failure');
   expect(await card.click("0", "next")).toContain("Exit 3 · 231 ms");
   expect(card.messages).toEqual([]);

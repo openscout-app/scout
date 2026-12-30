@@ -28,6 +28,6 @@ export function verificationText(view: WorkVerification): string {
         + " · " + check.durationMs + "ms" + (check.bound ? "" : " · unbound") + " · " + check.label),
     ] : []),
     ...(history.length > 1 ? ["History, newest first", ...history.map(p =>
-      p.checkpointId + " · " + (p.headCommit ?? "no head") + " · " + p.status)] : []),
+      p.checkpointId + " · " + (p.revision ?? p.headCommit ?? "no revision") + " · " + p.status)] : []),
   ].join("\n");
 }

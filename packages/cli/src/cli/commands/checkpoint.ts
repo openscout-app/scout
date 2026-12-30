@@ -586,12 +586,11 @@ async function publishToWork(context: ScoutCommandContext, target: WorkTarget, v
       import("../../lib/core/reply-context.ts"),
     ]);
   const actorId = await resolveScoutSenderId(parseScoutReplyContextFromEnv(context.env)?.toAgentId, context.cwd, context.env);
-  const passed = verification.checks.filter(c => c.exitCode === 0).length;
-  const unbound = verification.subject.dirty || verification.checks.some(c => !c.revision);
   const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl();
   const result = await checkpointScoutWorkItem(baseUrl, {
     ...target, actorId, sessionAddress: claimedSessionId(context.env), requestId: "verify-" + digest, status: "progress",
-    summary: passed + " of " + verification.checks.length + " checks passed" + (unbound ? " (unbound)" : ""),
+    // The score belongs to the optional Checks item. Progress always travels in a handoff.
+    summary: "Recorded checks for " + verification.subject.head.slice(0, 9),
     branch: verification.subject.branch, headCommit: verification.subject.head, verification,
   });
   if (!result.ok) throw new ScoutCliError(result.conflict.error + " " + result.conflict.hint);

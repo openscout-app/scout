@@ -1,0 +1,464 @@
+/**
+ * Handing work over in the runtime.
+ *
+ * The runtime is the one writer of an offer. Every step reads the item under
+ * the durable writer and commits the item and its ledger event together, so an
+ * accept and a withdrawal cannot both win, and a repeated accept returns the
+ * first result. Only the agent the offer names can accept it. Accepting ends
+ * the lead's claim and gives the recipient a new one, whose lease generation
+ * fences anything the former lead publishes late.
+ *
+ * Making an offer sends one ordinary ask to the recipient. Its request ID comes
+ * from the offer ID, so a retry cannot ask twice. The ask is not linked to the
+ * work item: answering it neither moves nor finishes the work. Reading the view
+ * sends nothing.
+ */
+import { createHash } from "node:crypto";
+
+import {
+  WORK_HANDOFF_LIMITS,
+  WORK_HANDOFF_METADATA_KEY,
+  WORK_REVISION_METADATA_KEY,
+  computeUnmetWorkNeeds,
+  formatWorkHandoffOffer,
+  workClaimOf,
+  workClaimStatus,
+  workHandoffContextOf,
+  workHandoffLapse,
+  workHandoffOf,
+  workNotOpenReason,
+  workRevisionOf,
+  workTaskCheckpointsOf,
+  type AgentDefinition,
+  type AgentEndpoint,
+  type CollaborationEvent,
+  type CollaborationRecord,
+  type FlightRecord,
+  type ScoutAttribution,
+  type ScoutDeliverRequest,
+  type ScoutDeliverResponse,
+  type WorkClaim,
+  type WorkHandoffAction,
+  type WorkHandoffCandidate,
+  type WorkHandoffConflict,
+  type WorkHandoffConflictCode,
+  type WorkHandoffDelivery,
+  type WorkHandoffItem,
+  type WorkHandoffList,
+  type WorkHandoffListItem,
+  type WorkHandoffOffer,
+  type WorkHandoffParty,
+  type WorkHandoffRequest,
+  type WorkHandoffResponse,
+  type WorkHandoffState,
+  type WorkHandoffView,
+  type WorkItemRecord,
+} from "@openscout/protocol";
+
+import { searchBrokerAgents, type BrokerAgentSearchCandidate } from "./broker-agent-search.js";
+import { applyWorkClaim, holdsWorkClaim, releaseHeldClaim, workClaimConflict } from "./broker-work-claims.js";
+import { WorkLifecycleError } from "./broker-work-lifecycles.js";
+
+export class WorkHandoffConflictError extends Error {
+  readonly status = 409;
+  constructor(readonly conflict: WorkHandoffConflict) {
+    super(conflict.error);
+  }
+}
+
+function conflict(code: WorkHandoffConflictCode, record: WorkItemRecord, error: string, hint: string): WorkHandoffConflictError {
+  const offer = workHandoffOf(record)?.offer;
+  return new WorkHandoffConflictError({
+    error: `${error} ${hint}`, code, workId: record.id,
+    ...(record.ownerId ? { ownerId: record.ownerId } : {}),
+    ...(offer ? { offerId: offer.id, offerStatus: workHandoffLapse(record, offer) ? "lapsed" : offer.status } : {}),
+    hint,
+  });
+}
+
+type WorkService = {
+  list(): Iterable<WorkItemRecord>;
+  read(workId: string): WorkItemRecord;
+  eventsOf(workId: string, limit?: number): CollaborationEvent[];
+  change<T>(
+    workId: string,
+    plan: (record: WorkItemRecord, context: { now: number; allRecords: Record<string, CollaborationRecord> }) =>
+      { result: T; record?: WorkItemRecord; event?: CollaborationEvent },
+  ): Promise<T>;
+};
+
+export interface BrokerWorkHandoffServiceOptions {
+  work: WorkService;
+  directory(): { agents: Record<string, AgentDefinition>; endpoints: Record<string, AgentEndpoint> };
+  flight(flightId: string): FlightRecord | undefined;
+  deliver(request: ScoutDeliverRequest): Promise<ScoutDeliverResponse>;
+  createId(prefix: string): string;
+  nodeId: string;
+  operatorActorId: string;
+  now?: () => number;
+}
+
+type Command = WorkHandoffRequest & { actorId: string; attribution?: ScoutAttribution };
+
+const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+function text(value: unknown, field: string, limit: number): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new WorkLifecycleError(400, `${field} must be text.`);
+  const trimmed = value.trim();
+  if (trimmed.length > limit) throw new WorkLifecycleError(400, `${field} is ${trimmed.length} characters; the limit is ${limit}.`);
+  return trimmed || undefined;
+}
+
+/** Why this work cannot be offered at all, whoever asks. */
+function notOfferable(record: WorkItemRecord): string | undefined {
+  const closed = workNotOpenReason(record);
+  if (closed) return closed;
+  if (!record.ownerId) return "This work has no lead. Claim it before offering it.";
+  if (record.runContract) return "A run contract names the one agent that may write this work.";
+  if (record.externalContext?.source.adapterId === "vercel-board") return "The external board that owns this task decides who has it.";
+  return undefined;
+}
+
+export function workHandoffContextHash(record: WorkItemRecord, items: WorkHandoffItem[] = workHandoffContextOf(record)): string {
+  return sha256([record.ownerId, workClaimOf(record)?.leaseGeneration, workHandoffOf(record)?.lastPass?.offerId, record.title, items]).slice(0, 32);
+}
+
+/** Use the same selection for an offered message and for its dry run. */
+export function selectedHandoffItems(items: WorkHandoffItem[], leaveOut: string[] = [], note?: string): WorkHandoffItem[] {
+  const selected = items.filter(item => !leaveOut.includes(item.id));
+  if (note?.trim()) selected.push({ id: "note", kind: "note", label: "Note", detail: note.trim() });
+  return selected;
+}
+
+export class BrokerWorkHandoffService {
+  constructor(private readonly options: BrokerWorkHandoffServiceOptions) {}
+
+  private party(id: string): WorkHandoffParty {
+    if (id === this.options.operatorActorId) return { id, name: "The operator" };
+    const { agents, endpoints } = this.options.directory();
+    const agent = agents[id];
+    const harness = Object.values(endpoints).find((endpoint) => endpoint.agentId === id)?.harness;
+    return { id, name: agent?.displayName || agent?.handle || id, ...(harness ? { harness } : {}) };
+  }
+
+  /** Agents this runtime can reach now. An agent on another machine cannot accept work this runtime holds. */
+  private search(leadId: string, query: string): { found: BrokerAgentSearchCandidate[]; more: boolean } {
+    const { agents, endpoints } = this.options.directory();
+    const leadRoot = Object.values(endpoints).find((endpoint) => endpoint.agentId === leadId)?.projectRoot;
+    const limit = 50;
+    const result = searchBrokerAgents({ agents, endpoints, query, currentDirectory: leadRoot, limit });
+    return {
+      found: result.candidates.filter((candidate) => candidate.routable && candidate.agentId !== leadId
+        && candidate.agentId !== this.options.operatorActorId
+        && agents[candidate.agentId]?.authorityNodeId === this.options.nodeId),
+      more: result.totalMatched > limit,
+    };
+  }
+
+  private recipient(record: WorkItemRecord, to: string): BrokerAgentSearchCandidate {
+    const wanted = to.replace(/^@/, "").toLowerCase();
+    if (to === record.ownerId) {
+      throw conflict("handoff_recipient_unavailable", record, "That agent already has the lead.", "Name another agent.");
+    }
+    const { found } = this.search(record.ownerId!, to);
+    const exact = found.find((candidate) => candidate.agentId === to);
+    if (exact) return exact;
+    const named = found.filter((candidate) => [candidate.agentId, candidate.label, candidate.displayName, candidate.handle,
+      candidate.selector, candidate.defaultSelector].some((name) => name?.replace(/^@/, "").toLowerCase() === wanted));
+    if (named.length === 1) return named[0]!;
+    throw conflict("handoff_recipient_unavailable", record,
+      named.length ? `"${to}" matches ${named.length} agents.` : `No live agent on this runtime matches "${to}".`,
+      named.length ? `Name one by ID: ${named.slice(0, 5).map((candidate) => candidate.agentId).join(", ")}.`
+        : "Read the handoff to see who can take it. To start a new agent on this, use ask.");
+  }
+
+  /** Work the caller can hand on, or is being offered, newest first. */
+  readonly list = (actorId: string | undefined): WorkHandoffList => {
+    const mine: WorkHandoffListItem[] = [];
+    for (const record of actorId ? this.options.work.list() : []) {
+      if (workNotOpenReason(record)) continue;
+      const offer = workHandoffOf(record)?.offer;
+      const open = offer?.status === "pending" && !workHandoffLapse(record, offer) ? offer : undefined;
+      const role = record.ownerId === actorId ? "lead" as const : open?.to.id === actorId ? "recipient" as const : undefined;
+      if (!role) continue;
+      mine.push({ workId: record.id, title: record.title, state: record.state, role, updatedAt: record.updatedAt,
+        ...(open ? { offered: role === "lead" ? open.to : open.from } : {}) });
+    }
+    // An offer that waits for the caller's answer comes first.
+    mine.sort((a, b) => Number(b.role === "recipient") - Number(a.role === "recipient") || b.updatedAt - a.updatedAt || (a.workId < b.workId ? -1 : 1));
+    return { work: mine.slice(0, WORK_HANDOFF_LIMITS.list), more: mine.length > WORK_HANDOFF_LIMITS.list };
+  };
+
+  /** The work, its lead, the offer that stands, and what an offer could carry. Reading sends nothing. */
+  readonly view = (query: { workId: string; actorId?: string; query?: string }): WorkHandoffView => {
+    const record = this.options.work.read(query.workId);
+    const actorId = query.actorId?.trim() || null;
+    const handoff = workHandoffOf(record);
+    const stored = handoff?.offer;
+    const lapsedReason = stored && workHandoffLapse(record, stored);
+    const pending = stored?.status === "pending";
+    const leadId = record.ownerId;
+    const isOperator = actorId === this.options.operatorActorId;
+    const isLead = !!leadId && actorId === leadId;
+    const isRecipient = Boolean(actorId) && actorId === stored?.to.id;
+    const blocked = notOfferable(record)
+      ?? (!leadId || isLead || isOperator ? undefined : `Only ${this.party(leadId).name}, who has the lead, can hand this on.`);
+    const may: WorkHandoffAction[] = [
+      ...(!blocked && (!pending || lapsedReason) ? ["offer" as const] : []),
+      ...(pending && !lapsedReason && isRecipient ? ["accept" as const] : []),
+      ...(pending && isRecipient ? ["decline" as const] : []),
+      ...(pending && !isRecipient && (isLead || isOperator || actorId === stored.offeredById) ? ["withdraw" as const] : []),
+    ];
+    // A recipient gets the frozen offer. Returning the lead's draft here would reattach omitted items.
+    const context = may.includes("offer") ? workHandoffContextOf(record) : [];
+    const since = stored ? workTaskCheckpointsOf(record).filter((checkpoint) => checkpoint.createdAt > stored.offeredAt).length : 0;
+    const flightState = stored?.delivery.flightId ? this.options.flight(stored.delivery.flightId)?.state : undefined;
+    const { found, more } = leadId && may.includes("offer")
+      ? this.search(leadId, query.query?.trim() ?? "") : { found: [], more: false };
+    const claim = workClaimOf(record);
+    return {
+      workId: record.id, title: record.title, state: record.state, lead: leadId ? this.party(leadId) : null,
+      claim: claim && workClaimStatus(claim, this.now()) === "active" ? claim : null,
+      passes: handoff?.passes ?? 0,
+      viewer: { id: actorId, role: isLead ? "lead" : isOperator ? "operator" : isRecipient ? "recipient" : "other", may,
+        ...(blocked ? { cannotOffer: blocked } : {}) },
+      context, contextHash: workHandoffContextHash(record, context),
+      offer: stored ? {
+        ...stored, status: lapsedReason ? "lapsed" : stored.status, ...(lapsedReason ? { lapsedReason } : {}),
+        ...(flightState ? { flightState } : {}), ...(since ? { checkpointsSince: since } : {}),
+      } : null,
+      candidates: found.slice(0, WORK_HANDOFF_LIMITS.candidates).map((candidate): WorkHandoffCandidate => ({
+        id: candidate.agentId, name: candidate.displayName, label: candidate.label, harness: candidate.harness,
+        model: candidate.model, project: candidate.projectRoot?.split("/").filter(Boolean).at(-1) ?? candidate.workspace, state: candidate.state,
+      })),
+      moreCandidates: more || found.length > WORK_HANDOFF_LIMITS.candidates,
+    };
+  };
+
+  readonly apply = async (request: Command): Promise<WorkHandoffResponse> => {
+    if (typeof request.workId !== "string" || !request.workId.trim()) throw new WorkLifecycleError(400, "workId is required.");
+    const command = { ...request, workId: request.workId.trim() };
+    switch (command.action) {
+      case "offer": return this.offer(command);
+      case "accept": return this.accept(command);
+      case "decline":
+      case "withdraw": return this.close(command, command.action);
+      default: throw new WorkLifecycleError(400, "action is offer, accept, decline or withdraw.");
+    }
+  };
+
+  private now(): number { return this.options.now?.() ?? Date.now(); }
+
+  private respond(command: Command, handoffId: string, extra: Partial<WorkHandoffResponse> = {}): WorkHandoffResponse {
+    return { ok: true, action: command.action, handoffId, ...extra, view: this.view({ workId: command.workId, actorId: command.actorId }) };
+  }
+
+  private event(command: Command, now: number, kind: CollaborationEvent["kind"], summary: string, offer: WorkHandoffOffer, extra = {}): CollaborationEvent {
+    return {
+      id: this.options.createId("handoff-event"), recordId: command.workId, recordKind: "work_item", kind, actorId: command.actorId, at: now, summary,
+      metadata: { workHandoff: { action: command.action, offer }, ...extra, ...(command.attribution ? { attribution: command.attribution } : {}) },
+    };
+  }
+
+  private async offer(command: Command): Promise<WorkHandoffResponse> {
+    const to = text(command.to, "to", 512);
+    if (!to) throw new WorkLifecycleError(400, "to is required: the agent to offer this work to.");
+    const note = text(command.note, "note", WORK_HANDOFF_LIMITS.noteCharacters);
+    const requestId = text(command.requestId, "requestId", 200);
+    if (command.leaveOut !== undefined && (!Array.isArray(command.leaveOut) || command.leaveOut.some((id) => typeof id !== "string"))) {
+      throw new WorkLifecycleError(400, "leaveOut is a list of item IDs.");
+    }
+    const leaveOut = [...new Set(command.leaveOut ?? [])].sort();
+    const requestSha256 = sha256([to, note ?? null, leaveOut]);
+
+    const { offer, replayed } = await this.options.work.change(command.workId, (record, { now }) => {
+      const handoff = workHandoffOf(record);
+      const earlier = requestId ? this.offerForRequest(record, command.actorId, requestId) : undefined;
+      if (earlier) {
+        if (earlier.requestSha256 !== requestSha256) {
+          throw conflict("handoff_request_reused", record, `Request ${requestId} already made a different offer.`, "Use a new request ID.");
+        }
+        const current = handoff?.offer.id === earlier.id ? handoff.offer : undefined;
+        if (current?.status !== "pending" || workHandoffLapse(record, current)) {
+          throw conflict("handoff_settled", record, `Request ${requestId} already made offer ${earlier.id}, which is closed.`, "Use a new request ID to offer the work again.");
+        }
+        return { result: { offer: current, replayed: true } };
+      }
+      const blocked = notOfferable(record);
+      if (blocked) throw conflict("handoff_work_not_open", record, `Offer refused: ${blocked}`, "Pick work that is still open.");
+      if (command.actorId !== record.ownerId && command.actorId !== this.options.operatorActorId) {
+        throw conflict("handoff_not_lead", record, `Offer refused: ${record.ownerId ?? "nobody"} has the lead on ${record.id}.`, "Only the lead or the operator can hand it on.");
+      }
+      if (handoff?.offer.status === "pending" && !workHandoffLapse(record, handoff.offer)) {
+        throw conflict("handoff_pending", record, `${record.id} is already offered to ${handoff.offer.to.name}.`, "Wait for the answer, or withdraw that offer first.");
+      }
+      const context = workHandoffContextOf(record);
+      if (command.contextHash !== undefined && command.contextHash !== workHandoffContextHash(record, context)) {
+        throw conflict("handoff_context_changed", record, "The work changed since you looked, so nothing was sent.", "Read the handoff again and offer what it shows now.");
+      }
+      for (const id of leaveOut) {
+        const item = context.find((entry) => entry.id === id);
+        if (!item) throw conflict("handoff_context_changed", record, `There is no item ${id} to leave out.`, "Read the handoff again for its current items.");
+        if (item.required) throw new WorkLifecycleError(400, `${item.label} is always sent.`);
+      }
+      const recipient = this.recipient(record, to);
+      const left = context.filter((item) => leaveOut.includes(item.id));
+      const offer: WorkHandoffOffer = {
+        id: this.options.createId("handoff"), status: "pending", from: this.party(record.ownerId!),
+        to: { id: recipient.agentId, name: recipient.displayName, ...(recipient.harness ? { harness: recipient.harness } : {}) },
+        offeredById: command.actorId, offeredAt: now, ...(requestId ? { requestId } : {}), requestSha256,
+        items: selectedHandoffItems(context, leaveOut, note),
+        left: left.map(({ id, kind, label }) => ({ id, kind, label })),
+        delivery: { state: "sending" },
+      };
+      return {
+        result: { offer, replayed: false },
+        record: withHandoff(record, { version: 1, passes: handoff?.passes ?? 0, ...(handoff?.lastPass ? { lastPass: handoff.lastPass } : {}), offer }, now),
+        event: this.event(command, now, "progressed", `${offer.from.name} offered the lead to ${offer.to.name}.`, offer),
+      };
+    });
+    if (offer.delivery.state !== "sent") await this.send(command, offer);
+    return this.respond(command, offer.id, replayed ? { replayed: true } : {});
+  }
+
+  /** The offer a request made before, open or settled. The ledger keeps the ones the item no longer holds. */
+  private offerForRequest(record: WorkItemRecord, actorId: string, requestId: string): WorkHandoffOffer | undefined {
+    const matches = (offer: WorkHandoffOffer | undefined) => offer?.requestId === requestId && offer.offeredById === actorId;
+    const current = workHandoffOf(record)?.offer;
+    if (matches(current)) return current;
+    for (const event of this.options.work.eventsOf(record.id)) {
+      const logged = event.metadata?.workHandoff as { offer?: WorkHandoffOffer } | undefined;
+      if (matches(logged?.offer)) return logged!.offer;
+    }
+    return undefined;
+  }
+
+  /** Ask the recipient, then record what the delivery path said. Runs outside the writer: delivery takes it too. */
+  private async send(command: Command, offer: WorkHandoffOffer): Promise<void> {
+    const record = this.options.work.read(command.workId);
+    const standing = workHandoffOf(record)?.offer;
+    if (standing?.id !== offer.id || standing.status !== "pending" || standing.delivery.state === "sent" || workHandoffLapse(record, standing)) return;
+    // Not `workId`: a linked ask would move the work when its flight ends.
+    const metadata = { source: "work-handoff", handoffId: offer.id, handoffWorkId: record.id };
+    let delivery: WorkHandoffDelivery;
+    try {
+      const sent = await this.options.deliver({
+        requestId: `work-handoff.${offer.id}`,
+        caller: { actorId: offer.offeredById, nodeId: this.options.nodeId },
+        target: { kind: "agent_id", agentId: offer.to.id },
+        intent: "consult",
+        body: formatWorkHandoffOffer(record, offer),
+        messageMetadata: metadata,
+        invocationMetadata: metadata,
+      });
+      delivery = sent.accepted
+        ? { state: "sent", messageId: sent.message.id, conversationId: sent.conversation.id, ...(sent.flight ? { flightId: sent.flight.id } : {}), at: this.now() }
+        : { state: "failed", reason: (sent.kind === "question" ? sent.question : sent.rejection).detail.slice(0, 300), at: this.now() };
+    } catch (error) {
+      delivery = { state: "failed", reason: (error instanceof Error ? error.message : String(error)).slice(0, 300), at: this.now() };
+    }
+    await this.options.work.change(command.workId, (current, { now }) => {
+      const handoff = workHandoffOf(current);
+      if (handoff?.offer.id !== offer.id || handoff.offer.delivery.state === "sent") return { result: undefined };
+      return { result: undefined, record: withHandoff(current, { ...handoff, offer: { ...handoff.offer, delivery } }, now) };
+    });
+  }
+
+  /** The offer a command names, when it is the one that stands. */
+  private standing(record: WorkItemRecord, handoffId: string | undefined): WorkHandoffState {
+    const id = text(handoffId, "handoffId", 200);
+    if (!id) throw new WorkLifecycleError(400, "handoffId is required: it names the offer you are answering.");
+    const handoff = workHandoffOf(record);
+    if (handoff?.offer.id === id) return handoff;
+    throw conflict("handoff_not_found", record, `${id} is not the offer that stands on ${record.id}.`,
+      handoff ? `The latest offer is ${handoff.offer.id}, to ${handoff.offer.to.name}.` : "Nobody has offered this work.");
+  }
+
+  private async accept(command: Command): Promise<WorkHandoffResponse> {
+    const { handoffId, claim, replayed } = await this.options.work.change(command.workId, (record, { now, allRecords }) => {
+      const lastPass = workHandoffOf(record)?.lastPass;
+      // Still the lead through this offer: the first accept stands, whatever has happened to it since.
+      if (lastPass && lastPass.offerId === command.handoffId && lastPass.toId === command.actorId && record.ownerId === command.actorId) {
+        return { result: { handoffId: lastPass.offerId, claim: workClaimOf(record) ?? null, replayed: true } };
+      }
+      const handoff = this.standing(record, command.handoffId);
+      const { offer } = handoff;
+      if (command.actorId !== offer.to.id) {
+        throw conflict("handoff_not_recipient", record, `This offer is for ${offer.to.name}, not ${command.actorId}.`, `Only ${offer.to.id} can accept it.`);
+      }
+      if (offer.status !== "pending") {
+        throw conflict("handoff_settled", record, `This offer is already ${offer.status}.`, `${record.ownerId} has the lead. Ask for a new offer to take the work.`);
+      }
+      const lapsed = workHandoffLapse(record, offer);
+      if (lapsed) throw conflict("handoff_lapsed", record, `This offer lapsed. ${lapsed}`, "Ask the lead for a new offer.");
+
+      const blocked = notOfferable(record);
+      if (blocked) throw conflict("handoff_work_not_open", record, blocked, "Read the work again.");
+      const held = workClaimOf(record);
+      if (held && workClaimStatus(held, now) === "active" && !holdsWorkClaim(held, offer.from.id, undefined)) {
+        throw workClaimConflict("work_claim_held", record, `Accept refused: ${held.claimantId} holds the claim.`, "Read the item again.", now, held);
+      }
+      const released = held ? releaseHeldClaim(record, held, now) : record;
+      let taken: WorkItemRecord = { ...released, ownerId: offer.to.id, nextMoveOwnerId: offer.to.id };
+      let claim: WorkClaim | null = null;
+      // Work that waits on other work changes lead now and is claimed when it is ready.
+      if (computeUnmetWorkNeeds(taken, allRecords).unmetNeeds.length === 0) {
+        ({ record: taken, claim } = applyWorkClaim(taken, { actorId: offer.to.id, sessionAddress: command.sessionAddress, leaseMs: command.leaseMs }, now, allRecords));
+      }
+      // A blocker that belongs to someone else, such as the operator, is still theirs.
+      if (taken.state === "waiting" && record.nextMoveOwnerId && record.nextMoveOwnerId !== offer.from.id) {
+        taken = { ...taken, nextMoveOwnerId: record.nextMoveOwnerId };
+      }
+      const accepted: WorkHandoffOffer = {
+        ...offer, status: "accepted", settledAt: now, settledById: command.actorId,
+        ...(claim?.sessionAddress ? { sessionAddress: claim.sessionAddress } : {}),
+      };
+      const next = withHandoff(taken, {
+        version: 1, passes: handoff.passes + 1, offer: accepted,
+        lastPass: {
+          offerId: offer.id, fromId: offer.from.id, toId: offer.to.id, at: now,
+          ...(lastPass && { previousAt: lastPass.at }),
+        },
+      }, now);
+      next.metadata = { ...next.metadata, [WORK_REVISION_METADATA_KEY]: workRevisionOf(record) + 1 };
+      return {
+        result: { handoffId: offer.id, claim, replayed: false }, record: next,
+        event: this.event(command, now, "handoff", `${offer.to.name} took the lead from ${offer.from.name}.`, accepted, claim ? { workClaim: { action: "claim", claim } } : {}),
+      };
+    });
+    return this.respond(command, handoffId, { claim, ...(replayed ? { replayed: true } : {}) });
+  }
+
+  private async close(command: Command, action: "decline" | "withdraw"): Promise<WorkHandoffResponse> {
+    const reason = text(command.reason, "reason", WORK_HANDOFF_LIMITS.reasonCharacters);
+    const status = action === "decline" ? "declined" : "withdrawn";
+    const { handoffId, replayed } = await this.options.work.change(command.workId, (record, { now }) => {
+      const handoff = this.standing(record, command.handoffId);
+      const { offer } = handoff;
+      if (action === "decline" && command.actorId !== offer.to.id) {
+        throw conflict("handoff_not_recipient", record, `This offer is for ${offer.to.name}, not ${command.actorId}.`, "The lead can withdraw it.");
+      }
+      if (action === "withdraw" && ![offer.from.id, offer.offeredById, record.ownerId, this.options.operatorActorId].includes(command.actorId)) {
+        throw conflict("handoff_not_lead", record, `Only ${offer.from.name} or the operator can withdraw this offer.`, "The recipient can decline it.");
+      }
+      if (offer.status === status) return { result: { handoffId: offer.id, replayed: true } };
+      if (offer.status !== "pending") {
+        throw conflict("handoff_settled", record, `This offer is already ${offer.status}.`, `${record.ownerId} has the lead.`);
+      }
+      const closed: WorkHandoffOffer = { ...offer, status, settledAt: now, settledById: command.actorId, ...(reason ? { reason } : {}) };
+      return {
+        result: { handoffId: offer.id, replayed: false },
+        record: withHandoff(record, { ...handoff, offer: closed }, now),
+        event: this.event(command, now, "progressed", action === "decline"
+          ? `${offer.to.name} declined the lead.${reason ? ` ${reason}` : ""}`
+          : `The offer to ${offer.to.name} was withdrawn.${reason ? ` ${reason}` : ""}`, closed),
+      };
+    });
+    return this.respond(command, handoffId, replayed ? { replayed: true } : {});
+  }
+}
+
+function withHandoff(record: WorkItemRecord, handoff: WorkHandoffState, now: number): WorkItemRecord {
+  return { ...record, updatedAt: Math.max(now, record.updatedAt), metadata: { ...(record.metadata ?? {}), [WORK_HANDOFF_METADATA_KEY]: handoff } };
+}

@@ -14,6 +14,7 @@ Opting into a group does not add it to Claude's default tool allowlist.
 | `whoami`, `feedback_send`, `host_list`, `agent_search`, `agent_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
 | `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts coordinated multi-agent work (panel, relay, bakeoff, pool or sweep; see [Scout Swarms](./swarms.md)). |
 | `checkpoint_review` | Read the [Checks card](./mcp-apps.md#living-verification) for a local work ID and optional checkpoint ID. |
+| `task_handoff` | Inspect a local task’s lead, offer, receipt and eligible recipients. Omit the work ID to see your tasks and incoming offers. |
 | `execute` | Run one Scout action by name: `execute({ op, args })`. `execute({})` lists the operations and their argument schemas. See [One action verb](#one-action-verb-execute). |
 | `message_inbox`, `message_channel`, `broker_feed`, `attachment_read`, `show`, `announce` | Read recent runtime context, inspect inbound attachments, publish visuals on the project canvas, and speak a short milestone to the operator. |
 | `room_convene`, `room_convene_status`, `room_read`, `room_say` | Convene and participate in multi-agent rooms. |
@@ -130,6 +131,26 @@ scout execute profiles.add id=review-bot runtime=claude/opus/high --dry-run
 scout execute profiles.add id=review-bot runtime=claude/opus/high
 scout ask --profile review-bot "review the open diff"
 ```
+
+### Handing work to another agent
+
+`handoff.offer`, `handoff.accept`, `handoff.decline` and `handoff.withdraw`
+change who leads a work item. An offer sends the other agent one ask with the
+context the lead chose. The lead keeps the work until that agent accepts, and
+only that agent can. `task_handoff` reads the same state
+and, on MCP Apps hosts, opens [the Handoff card](./mcp-apps.md#the-handoff-card).
+
+```sh
+scout execute handoff.offer workId=work-1 to=builder-2 --dry-run
+scout execute handoff.offer workId=work-1 to=builder-2 note="Mind the lexer"
+scout execute handoff.accept workId=work-1 handoffId=handoff-1
+```
+
+The dry run of an offer returns what would be sent, a `contextHash` for exactly
+that context, and the agents that can take it. Pass the `contextHash` with the
+offer to refuse it when the work has changed since. Included checks link to the
+exact `checkpoint_review({ workId, checkpointId })` receipt. Over HTTP, `GET` and `POST`
+`/v1/work/handoff` serve the same view and actions to local callers.
 
 ## Hosted endpoint
 

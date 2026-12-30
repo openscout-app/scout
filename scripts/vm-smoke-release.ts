@@ -245,6 +245,9 @@ export const EXPECTED_MCP_APP_RESOURCES = [
   "ui://scout/viewport.html",
   "ui://scout/decision.html",
   "ui://scout/board.html",
+  "ui://scout/work.html",
+  "ui://scout/handoff.html",
+  "ui://scout/verification.html",
 ] as const;
 
 const JSON_MARKER_BEGIN = "__SCOUT_VM_SMOKE_JSON_BEGIN__";

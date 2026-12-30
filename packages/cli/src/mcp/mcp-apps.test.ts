@@ -25,6 +25,7 @@ import {
   SCOUT_ARTIFACTS_APP_URI,
   SCOUT_BOARD_APP_URI,
   SCOUT_VERIFICATION_APP_URI,
+  SCOUT_HANDOFF_APP_URI,
   SCOUT_WORK_APP_URI,
   SCOUT_DECISION_APP_URI,
   SCOUT_FLIGHT_TAIL_APP_URI,
@@ -509,6 +510,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_BOARD_APP_URI,
         SCOUT_DECISION_APP_URI,
         SCOUT_FLIGHT_TAIL_APP_URI,
+        SCOUT_HANDOFF_APP_URI,
         SCOUT_RADAR_APP_URI,
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
@@ -519,7 +521,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       for (const r of resources.resources) {
         expect(r.mimeType).toBe(SCOUT_MCP_APP_MIME_TYPE);
         const csp = (r._meta as any)?.ui?.csp;
-        if (r.uri === SCOUT_WORK_APP_URI || r.uri === SCOUT_VERIFICATION_APP_URI) {
+        if (r.uri === SCOUT_WORK_APP_URI || r.uri === SCOUT_VERIFICATION_APP_URI || r.uri === SCOUT_HANDOFF_APP_URI) {
           expect(csp).toEqual({ frameDomains: [], connectDomains: [], resourceDomains: [] });
           continue;
         }
@@ -536,6 +538,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_BOARD_APP_URI,
         SCOUT_DECISION_APP_URI,
         SCOUT_FLIGHT_TAIL_APP_URI,
+        SCOUT_HANDOFF_APP_URI,
         SCOUT_RADAR_APP_URI,
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
@@ -1058,14 +1061,14 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
     // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
     // nine original pages combined stay under 400 KiB. Keep separate,
-    // tighter allowances for additional single-view pages.
+    // tighter allowances for the two new cards.
     let original = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
-      if (fileName === "verification.html") expect(bytes).toBeLessThan(40 * 1024);
-      else original += bytes;
-      const limit = ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 * 1024 : 48 * 1024;
+      if (fileName !== "verification.html" && fileName !== "handoff.html") original += bytes;
+      const limit = (fileName === "verification.html" ? 40 : fileName === "handoff.html" ? 64
+        : ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 : 48) * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });

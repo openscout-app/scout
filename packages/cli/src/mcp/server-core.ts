@@ -33,7 +33,7 @@ import {
   sessionScopeResolvers,
 } from "./helpers.ts";
 import { herdrWorkspacesDependencies, registerHerdrWorkspaceTools } from "./tools/herdr-workspaces.ts";
-import { buildScoutMcpInstructions, SCOUT_BOARD_MCP_INSTRUCTIONS } from "./instructions.ts";
+import { buildScoutMcpInstructions, SCOUT_BOARD_MCP_INSTRUCTIONS, SCOUT_CHECKS_MCP_INSTRUCTIONS, SCOUT_HANDOFF_MCP_INSTRUCTIONS } from "./instructions.ts";
 import { registerIntegrationTools } from "./tools/integrations.ts";
 import {
   COMPUTER_PROFILE_TOOLS,
@@ -130,6 +130,8 @@ export function createServerCore(options: {
     instructions: codex ? [
       "Scout works on one machine. Start with session_radar locally. Only query connected machines when requested. Pass a returned ref to session_peek for a read-only brief.",
       SCOUT_BOARD_MCP_INSTRUCTIONS,
+      ...(!options.remotePrincipal && toolFilter("task_handoff") ? [SCOUT_HANDOFF_MCP_INSTRUCTIONS] : []),
+      ...(!options.remotePrincipal && toolFilter("checkpoint_review") ? [SCOUT_CHECKS_MCP_INSTRUCTIONS] : []),
       ...(toolFilter("ask") ? [
         "Use query with {} for a read-only local brief, or describe all before running bounded metadata queries.",
         "Only when asked to delegate, use ask with an explicit recipient or projectPath and harness codex. Follow the receipt with wait. Use reply only for an assigned task. Installing Scout authorizes no sends or launches.",
@@ -142,6 +144,7 @@ export function createServerCore(options: {
     ].join("\n") : buildScoutMcpInstructions(toolFilter, {
       env,
       shared: Boolean(options.sessionScope),
+      guest: Boolean(options.remotePrincipal),
     }),
   });
 

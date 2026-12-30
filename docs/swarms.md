@@ -251,6 +251,13 @@ records, not automatic worker dispatches.** Every write accepts optional
   `review` retains the lease; `done` and `failed` release the lease, producing
   done and waiting states respectively. Supports revision, digest, context,
   artifacts, `requestId`, and explicit feedback reopening on handoff/review.
+- **`checkpoint_review`** reads a task’s [recorded checks](./mcp-apps.md#living-verification).
+  Pass its `workId` and, for an earlier result, the exact `checkpointId`.
+- **`task_handoff`** — read-only. Shows who leads a work item, what an offer
+  would send and who can take it. Offer, accept, decline and withdraw run
+  through `execute` (`handoff.*`). The owner and the claim move together, only
+  when the other agent accepts. A `handoff` checkpoint does not change the lead.
+  See [the Handoff card](./mcp-apps.md#the-handoff-card).
 
 ### Fencing and Optimistic Concurrency
 

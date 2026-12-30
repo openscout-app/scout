@@ -33,6 +33,7 @@ export * from "./board-store.js";
 export * from "./board-swarm.js";
 export * from "./work-claims.js";
 export * from "./work-update.js";
+export * from "./work-handoff.js";
 export * from "./watch.js";
 export * from "./assigned-roles.js";
 export * from "./orchestrator-prompt.js";

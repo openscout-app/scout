@@ -22,7 +22,7 @@ function passLabel(p: WorkVerificationPass): string {
 function trail(view: WorkVerification, disabled: boolean): string {
   if (view.history.length < 2) return "";
   const choices = view.history.map((p, i) => {
-    const label = (i ? "Earlier" : "Latest") + " · " + short(p.headCommit ?? p.revision)
+    const label = (i ? "Earlier" : "Latest") + " · " + short(p.revision ?? p.headCommit)
       + " · " + passLabel(p) + " · " + clock(p.at);
     return '<option value="' + i + '"' + (p.checkpointId === view.selected?.checkpointId ? " selected" : "")
       + ">" + esc(label) + "</option>";

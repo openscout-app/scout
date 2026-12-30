@@ -16,6 +16,8 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
   "scout_viewport_control",
   "scout_decisions_snapshot",
   "scout_board_snapshot",
+  "scout_handoff_snapshot",
+  "scout_handoff_act",
 ] as const;
 
 // Coordination, messaging, rooms, sessions, providers, and hub tools for local
@@ -23,7 +25,7 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
 export const SCOUT_MCP_LOCAL_COORDINATION_TOOLS = [
   "whoami", "feedback_send", "search", "host_list", "agent_search", "agent_resolve",
   "ask", "work_start", "reply", "current_reply_context", "flight_get", "wait", "execute",
-  "message_inbox", "message_channel", "broker_feed", "attachment_read", "show", "checkpoint_review", "announce", "notify",
+  "message_inbox", "message_channel", "broker_feed", "attachment_read", "show", "checkpoint_review", "task_handoff", "announce", "notify",
   "room_convene", "room_convene_status", "room_read", "room_say",
   "session_attach_current", "session_radar", "session_peek",
   "providers",
