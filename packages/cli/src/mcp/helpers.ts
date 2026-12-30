@@ -18,7 +18,7 @@ import { parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 export { isScoutReplyContext, parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 import { resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { flightSettlesAsk, supersedingFlightId } from "@openscout/protocol";
+import { flightSettlesAsk, flightWaitingOn, supersedingFlightId } from "@openscout/protocol";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
 import * as z from "zod/v4";
 import type { ScoutAgentBrokerFeed, ScoutFlightRecord } from "../lib/core/broker/transport.ts";
@@ -767,6 +767,19 @@ export function renderInvocationLookupSummary(result: {
     return formatTargetHarnessError(result.error);
   }
   const followText = renderFollowLinkText(result);
+  if (result.flight.state === "waiting") {
+    const waitingOn = result.flight.waitingOn ?? flightWaitingOn(result.flight);
+    if (waitingOn) {
+      const refHint = waitingOn.requestRef ? ` (${waitingOn.requestRef})` : "";
+      const urlHint = waitingOn.actionUrl ? ` Action URL: ${waitingOn.actionUrl}.` : "";
+      const actionHint = waitingOn.kind === "auth"
+        ? " Facilitate sign-in with the operator, then resume waiting."
+        : waitingOn.kind === "permission"
+          ? " Approve/deny with the operator or steer/cancel the flight, then resume waiting."
+          : " Unblock it, then resume waiting.";
+      return `Flight ${result.flightId} is waiting on ${waitingOn.kind}${refHint}: ${waitingOn.summary}.${urlHint}${actionHint}${followText}`;
+    }
+  }
   if (result.waitStatus === "pending") {
     const hintText = result.waitHint ? ` ${result.waitHint}` : "";
     return `Flight ${result.flightId} is still ${result.flight.state}.${followText}${hintText}`;

@@ -1,5 +1,6 @@
 import type { FlightRecord, InvocationRequest, QuestionRecord, ScoutAttribution } from "@openscout/protocol";
 import { brokerAttributionFromMetadata } from "./broker-attribution.js";
+import { summarizePermissionBlocker, type PermissionWaitDetail } from "./broker-blocked-reply.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
 import { PERMISSION_SUPERVISOR_ACTOR_ID, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
@@ -135,6 +136,7 @@ type Pending = {
   busy: boolean;
   done: boolean;
   adopted?: boolean;
+  flightWaiting?: boolean;
   held?: boolean;
   autoApplyAt?: number;
   autoApplyTimer?: ReturnType<typeof setTimeout>;
@@ -166,6 +168,8 @@ export class BrokerPermissionService {
   private reconciling?: Promise<{ adopted: string[]; closed: string[]; failed: string[] }>;
   constructor(private readonly deps: {
     conversationForSession?: (sessionId: string) => string | null;
+    /** Finds the active managed invocation/flight running on a native harness sessionId, if any. */
+    invocationForSession?: (sessionId: string) => { invocationId: string; flightId?: string; conversationId?: string } | null;
     operatorId: string;
     nodeId: string;
     createId: () => string;
@@ -178,7 +182,7 @@ export class BrokerPermissionService {
     localInvocation: (invocationId: string) => boolean;
     /** Finds the prompt a session still shows for a record whose waiter was lost. */
     reattach: (request: { sessionId: string; projectRoot: string; text: string; native?: Record<string, unknown> }) => Promise<PermissionReattachment>;
-    transition: (invocationId: string, state: "waiting" | "running", requestId: string | null) => Promise<unknown>;
+    transition: (invocationId: string, state: "waiting" | "running", requestId: string | null, detail?: PermissionWaitDetail) => Promise<unknown>;
     notify: (invocation: InvocationRequest, record: QuestionRecord, prompt: ManagedPermissionPrompt) => void;
     /** The watcher's verdict. `invocation` is the flight's, when there is one: a chain grant is found from it. */
     supervisor?: (prompt: ManagedPermissionPrompt, invocation?: InvocationRequest) => PermissionSupervisorVerdict;
@@ -388,8 +392,14 @@ export class BrokerPermissionService {
           throw error;
         }
       }
+      const waitDetail: PermissionWaitDetail = {
+        ...summarizePermissionBlocker(prompt),
+        version: prompt.version,
+        sessionId: prompt.sessionId,
+        ...(prompt.harness ? { harness: prompt.harness } : {}),
+      };
       if (!pending.done && deputyEligible && deputyId && automatic && this.deps.consultDeputy) {
-        await this.deps.transition(invocation.id, "waiting", id);
+        await this.deps.transition(invocation.id, "waiting", id, waitDetail);
         const timeoutMs = Math.max(10, this.deps.deputyTimeoutMs ?? DEFAULT_DEPUTY_TIMEOUT_MS);
         const consultation = new AbortController();
         let deputyReply: DeputyPermissionDecision | null | undefined = null;
@@ -439,7 +449,7 @@ export class BrokerPermissionService {
             reason: automatic.reason });
         }
       } else if (!pending.done) {
-        await this.deps.transition(invocation.id, "waiting", id);
+        await this.deps.transition(invocation.id, "waiting", id, waitDetail);
         this.deps.notify(invocation, record, prompt);
         this.log({ decision: "asked", requestId: id, record, prompt, ...(automatic ? { verdict: automatic } : {}),
           reason: automatic?.reason ?? "no supervisor" });
@@ -503,13 +513,20 @@ export class BrokerPermissionService {
     const existing = this.findOpenPending(prompt.sessionId, prompt.version);
     if (existing) return existing.id;
     this.assertNotFlapping(prompt.sessionId);
-    const conversationId = this.deps.conversationForSession?.(prompt.sessionId) ?? null;
+    const activeInvocation = this.deps.invocationForSession?.(prompt.sessionId) ?? null;
+    const conversationId = activeInvocation?.conversationId ?? this.deps.conversationForSession?.(prompt.sessionId) ?? null;
     const id = this.deps.createId();
     const delayMs = typeof input.autoApplyDelayMs === "number" && Number.isFinite(input.autoApplyDelayMs) && input.autoApplyDelayMs > 0
       && input.autoApplyVerdict && prompt.decisions.includes("once")
       ? Math.round(input.autoApplyDelayMs)
       : 0;
     const autoApplyAt = delayMs > 0 ? this.now() + delayMs : undefined;
+    const waitDetail: PermissionWaitDetail = {
+      ...summarizePermissionBlocker(prompt),
+      version: prompt.version,
+      sessionId: prompt.sessionId,
+      ...(prompt.harness ? { harness: prompt.harness } : {}),
+    };
     const record: QuestionRecord = {
       id, kind: "question", state: "open", acceptanceState: "none",
       title: "Permission request", summary: prompt.text,
@@ -520,6 +537,8 @@ export class BrokerPermissionService {
       metadata: {
         permissionRequest: {
           sessionId: prompt.sessionId, projectRoot: prompt.projectRoot, nodeId: this.deps.nodeId,
+          ...(activeInvocation?.invocationId ? { invocationId: activeInvocation.invocationId } : {}),
+          ...(activeInvocation?.flightId ? { flightId: activeInvocation.flightId } : {}),
           version: prompt.version, decisions: prompt.decisions, decisionLabels: prompt.decisionLabels, native: input.native,
           ...(autoApplyAt !== undefined ? { autoApplyAt } : {}),
           ...(input.classifier ? { classifier: input.classifier } : {}),
@@ -528,7 +547,7 @@ export class BrokerPermissionService {
       },
     };
     const pending = createPending({
-      invocationId: "", prompt, busy: false, done: false, adopted: true,
+      invocationId: activeInvocation?.invocationId ?? "", prompt, busy: false, done: false, adopted: true,
       ...(autoApplyAt !== undefined ? { autoApplyAt } : {}),
       ...(input.canAutoApply ? { canAutoApply: input.canAutoApply } : {}),
     });
@@ -542,6 +561,13 @@ export class BrokerPermissionService {
       this.pending.delete(id);
       throw error;
     }
+    const transitionWaiting = async () => {
+      if (!activeInvocation?.invocationId || pending.done || pending.flightWaiting) return;
+      pending.flightWaiting = true;
+      await this.deps.transition(activeInvocation.invocationId, "waiting", id, waitDetail).catch(() => {
+        pending.flightWaiting = false;
+      });
+    };
     const logAsked = (current: QuestionRecord) => this.log({
       decision: "asked", requestId: id, record: current, prompt, ...(input.verdict ? { verdict: input.verdict } : {}),
       reason: input.verdict?.reason ?? "no supervisor",
@@ -575,6 +601,7 @@ export class BrokerPermissionService {
                 }).catch(() => undefined);
                 const waiting = this.deps.read(id);
                 if (!pending.done && !pending.busy && !pending.held && waiting?.state === "open") {
+                  await transitionWaiting();
                   logAsked(waiting);
                   input.onAutoApplyRevoked?.();
                 }
@@ -590,6 +617,7 @@ export class BrokerPermissionService {
       }, delayMs);
       pending.autoApplyTimer.unref?.();
     } else {
+      await transitionWaiting();
       logAsked(record);
     }
     return id;
@@ -654,6 +682,10 @@ export class BrokerPermissionService {
     if (record?.state === "open") {
       await this.close(id, answer, "closed", null);
       this.logClosed(id, answer);
+    }
+    if (pending?.flightWaiting && pending.invocationId) {
+      pending.flightWaiting = false;
+      await this.deps.transition(pending.invocationId, "running", null).catch(() => undefined);
     }
   }
 
@@ -831,6 +863,10 @@ export class BrokerPermissionService {
       await this.close(id, decision, "closed", automatic ? PERMISSION_SUPERVISOR_ACTOR_ID : undefined);
       pending.done = true;
       pending.resolveSettled();
+      if (pending.flightWaiting && pending.invocationId) {
+        pending.flightWaiting = false;
+        await this.deps.transition(pending.invocationId, "running", null).catch(() => undefined);
+      }
       this.logAnswer(id, pending.prompt, decision, true, automatic, via);
     } catch (error) {
       const sent = actuated;

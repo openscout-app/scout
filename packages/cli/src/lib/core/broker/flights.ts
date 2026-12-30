@@ -429,6 +429,8 @@ export async function waitForScoutInvocation(
   options: {
     timeoutSeconds?: number;
     replacementGraceMs?: number;
+    /** When true, return immediately if the active flight transitions to `waiting` so callers can unblock it. */
+    returnOnWaiting?: boolean;
     onUpdate?: (snapshot: ScoutInvocationSnapshot, detail: string) => void;
   } = {},
 ): Promise<ScoutInvocationSnapshot> {
@@ -437,6 +439,8 @@ export async function waitForScoutInvocation(
       ? Date.now() + options.timeoutSeconds * 1000
       : null;
   const replacementGraceMs = options.replacementGraceMs ?? REPLACEMENT_GRACE_MS;
+  const doneWaiting = (snap: ScoutInvocationSnapshot) =>
+    isSettled(snap) || Boolean(options.returnOnWaiting && snap.flight?.state === "waiting");
   let latest = await loadFollowedScoutInvocation(baseUrl, invocationId);
   if (!latest) {
     throw new Error(`Invocation ${invocationId} is not available.`);
@@ -445,7 +449,7 @@ export async function waitForScoutInvocation(
   let lastDetail = "";
   let unresolvedSince: number | null = null;
   while (true) {
-    if (isSettled(latest)) {
+    if (doneWaiting(latest)) {
       return latest;
     }
     if (deadline !== null && Date.now() > deadline) {
@@ -467,6 +471,7 @@ export async function waitForScoutInvocation(
     try {
       latest = await readScoutInvocationStream(baseUrl, invocationId, latest, {
         deadline,
+        returnOnWaiting: options.returnOnWaiting,
         onSnapshot(snapshot) {
           const detail = renderInvocationWaitDetail(snapshot);
           if (detail && detail !== lastDetail) {
@@ -521,7 +526,8 @@ export async function waitForScoutFlight(
      * Defaults to false so task waits follow the invocation's current flight.
      */
     exactFlight?: boolean;
-    waitUntil?: "acknowledged" | "completed";
+    waitUntil?: "acknowledged" | "waiting" | "completed";
+    returnOnWaiting?: boolean;
     useStream?: boolean;
     onHandoff?: (event: ScoutFlightHandoffEvent<ScoutFlightRecord>) => void;
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
@@ -537,6 +543,7 @@ async function readScoutInvocationStream(
   initial: ScoutInvocationSnapshot,
   options: {
     deadline: number | null;
+    returnOnWaiting?: boolean;
     onSnapshot: (snapshot: ScoutInvocationSnapshot) => void;
   },
 ): Promise<ScoutInvocationSnapshot> {
@@ -577,7 +584,11 @@ async function readScoutInvocationStream(
             ? await loadFollowedScoutInvocation(baseUrl, invocationId, controller.signal) ?? latest
             : update;
           options.onSnapshot(latest);
-          if (isSettled(latest) || (latest.flight && supersedingFlightId(latest.flight))) {
+          if (
+            isSettled(latest)
+            || Boolean(options.returnOnWaiting && latest.flight?.state === "waiting")
+            || (latest.flight && supersedingFlightId(latest.flight))
+          ) {
             controller.abort();
             return latest;
           }

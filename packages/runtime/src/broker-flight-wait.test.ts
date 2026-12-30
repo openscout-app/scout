@@ -579,4 +579,62 @@ describe("waitForBrokerFlight", () => {
       registerActiveScoutBrokerService(null);
     }
   });
+
+  test("returnOnWaiting wakes immediately on SSE flight.updated waiting state", async () => {
+    const waitingOn = {
+      kind: "permission" as const,
+      summary: "Approve command: gh repo view example/repo",
+      requestRef: "permission-9",
+      since: 12345,
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path === "/v1/invocations/inv-wait-1/stream") {
+        return sseResponse([
+          {
+            text: `event: snapshot\ndata: ${JSON.stringify({
+              invocationId: "inv-wait-1",
+              invocation: { id: "inv-wait-1" },
+              flight: {
+                id: "flt-wait-1",
+                invocationId: "inv-wait-1",
+                requesterId: "operator",
+                targetAgentId: "worker",
+                state: "running",
+              },
+            })}\n\n`,
+          },
+          {
+            delayMs: 10,
+            text: `event: event\ndata: ${JSON.stringify({
+              kind: "flight.updated",
+              payload: {
+                flight: {
+                  id: "flt-wait-1",
+                  invocationId: "inv-wait-1",
+                  requesterId: "operator",
+                  targetAgentId: "worker",
+                  state: "waiting",
+                  summary: waitingOn.summary,
+                  waitingOn,
+                  metadata: { waitingOn },
+                },
+              },
+            })}\n\n`,
+          },
+        ], true);
+      }
+      throw new Error(`unexpected path: ${path}`);
+    }) as typeof fetch;
+
+    const started = performance.now();
+    const flight = await waitForBrokerFlight("https://broker.test", "flt-wait-1", {
+      invocationId: "inv-wait-1",
+      timeoutSeconds: 10,
+      returnOnWaiting: true,
+    });
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(flight.state).toBe("waiting");
+    expect(flight.metadata?.waitingOn).toEqual(waitingOn);
+  });
 });

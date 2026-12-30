@@ -227,4 +227,36 @@ describe("an ask that moves to another flight", () => {
     const result = await waitForScoutInvocation(BROKER, "inv-ask", { timeoutSeconds: 5 });
     expect(result.flight).toMatchObject({ id: "flt-a", output: "The reply." });
   });
+
+  test("returns immediately when a flight transitions to waiting and renders facilitation guidance", async () => {
+    const authWaitingOn = {
+      kind: "auth" as const,
+      summary: "Sign-in required: gh auth login",
+      requestRef: "permission-auth-1",
+      actionUrl: "https://github.com/login/device",
+      since: 12345,
+    };
+    serve({
+      records: [flight("flt-auth", "running")],
+      current: "flt-auth",
+      updates: [{
+        flight: flight("flt-auth", "waiting", {
+          summary: authWaitingOn.summary,
+          waitingOn: authWaitingOn,
+          metadata: { waitingOn: authWaitingOn },
+        }),
+      }],
+    });
+    const waitResult = await runWait("flt-auth", "--timeout", "5");
+    expect(waitResult).toMatchObject({
+      timedOut: false,
+      flight: { id: "flt-auth", state: "waiting", waitingOn: authWaitingOn },
+    });
+    expect(waitResult.nextAction).toContain("Facilitate sign-in with the operator");
+    expect(waitResult.nextAction).toContain("https://github.com/login/device");
+
+    const rendered = renderWaitCommandResult(waitResult);
+    expect(rendered).toContain("Waiting on: auth (permission-auth-1) — Sign-in required: gh auth login");
+    expect(rendered).toContain("Action URL: https://github.com/login/device");
+  });
 });
