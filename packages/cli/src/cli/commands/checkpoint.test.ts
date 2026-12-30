@@ -263,10 +263,15 @@ describe("scout checkpoint CLI", () => {
 
     let capturedPath: string | undefined;
     let capturedBody: Record<string, unknown> | undefined;
+    const lookups: Record<string, string>[] = [];
     const server = Bun.serve({
       unix: sockPath,
       async fetch(request) {
         capturedPath = new URL(request.url).pathname;
+        if (capturedPath === "/v1/work/session-actor") {
+          lookups.push(Object.fromEntries(new URL(request.url).searchParams));
+          return Response.json({ actorId: "agent-test" });
+        }
         capturedBody = (await request.json()) as Record<string, unknown>;
         if (capturedPath === "/v1/work/checkpoint") {
           if (capturedBody.leaseGeneration !== 2) {
@@ -337,7 +342,13 @@ describe("scout checkpoint CLI", () => {
       const flags = ["--work-id", "work-1", "--expected-head", "none", "--check", "test -f missing"];
       await expect(runCheckpointCommand(context, flags)).rejects.toThrow("--lease-generation");
       await expect(runCheckpointCommand(context, [...flags, "--lease-generation", "1"])).rejects.toThrow("Old lease");
-      await runCheckpointCommand(context, [...flags, "--lease-generation", "2"]);
+      expect(lookups).toEqual([]); // A pinned sender never needs a lookup.
+      const subdirectory = {
+        ...context, cwd: join(repoDir, "packages", "sub"),
+        env: { PATH: process.env.PATH, CODEX_THREAD_ID: "session-test" },
+      };
+      await runCheckpointCommand(subdirectory, [...flags, "--lease-generation", "2"]);
+      expect(lookups).toEqual([{ harness: "codex", sessionId: "session-test", workId: "work-1", leaseGeneration: "2" }]);
       expect(capturedPath).toBe("/v1/work/checkpoint");
       expect(capturedBody).toMatchObject({
         actorId: "agent-test", sessionAddress: "session-test", workId: "work-1", leaseGeneration: 2,
