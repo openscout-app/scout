@@ -19,7 +19,7 @@ export function sessionObservation(entry: BrokerJournalEntry): SessionObservatio
   const trace = flightSessionTrace(f).at(-1);
   if (!trace?.nodeId || !trace.harness) return;
   const state = f.state === "running" ? "working" :
-    f.state === "waiting" && ["permission", "question"].includes(f.waitingOn?.kind ?? "") ? "waiting_for_approval" :
+    f.state === "waiting" && ["permission", "question", "auth"].includes(f.waitingOn?.kind ?? "") ? "waiting_for_approval" :
     ["completed", "failed", "cancelled"].includes(f.state) ? "idle" : undefined;
   if (state) return { host: trace.nodeId, harness: trace.harness, sessionId: trace.sessionId, state, flightId: f.id };
 }

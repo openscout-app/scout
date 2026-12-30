@@ -228,7 +228,7 @@ describe("an ask that moves to another flight", () => {
     expect(result.flight).toMatchObject({ id: "flt-a", output: "The reply." });
   });
 
-  test("returns immediately when a flight transitions to waiting and renders facilitation guidance", async () => {
+  test("returns when a flight waits, with the request that unblocks it", async () => {
     const authWaitingOn = {
       kind: "auth" as const,
       summary: "Sign-in required: gh auth login",
@@ -243,7 +243,10 @@ describe("an ask that moves to another flight", () => {
         flight: flight("flt-auth", "waiting", {
           summary: authWaitingOn.summary,
           waitingOn: authWaitingOn,
-          metadata: { waitingOn: authWaitingOn },
+          metadata: {
+            waitingOn: authWaitingOn, permissionRequestId: "permission-auth-1", permissionVersion: "v-7", permissionSummary: authWaitingOn.summary,
+            permissionDecisions: ["once", "deny"], permissionAuth: true, permissionActionUrl: authWaitingOn.actionUrl,
+          },
         }),
       }],
     });
@@ -251,8 +254,10 @@ describe("an ask that moves to another flight", () => {
     expect(waitResult).toMatchObject({
       timedOut: false,
       flight: { id: "flt-auth", state: "waiting", waitingOn: authWaitingOn },
+      pendingPermission: { requestId: "permission-auth-1", version: "v-7", decisions: ["once", "deny"], auth: true, actionUrl: authWaitingOn.actionUrl },
     });
-    expect(waitResult.nextAction).toContain("Facilitate sign-in with the operator");
+    expect(waitResult.nextAction).toContain("scout permissions decide permission-auth-1 --version v-7 --decision <once|deny>");
+    expect(waitResult.nextAction).toContain("Then run `scout wait inv-ask");
     expect(waitResult.nextAction).toContain("https://github.com/login/device");
 
     const rendered = renderWaitCommandResult(waitResult);

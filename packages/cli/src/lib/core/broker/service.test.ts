@@ -40,6 +40,7 @@ import {
 } from "./service.ts";
 import {
   cancelScoutFlight,
+  steerScoutFlight,
   loadScoutFlight,
   waitForScoutFlight,
 } from "./flights.ts";
@@ -5176,6 +5177,16 @@ describe("explicit completion client fences", () => {
 });
 
 describe("flight cancellation", () => {
+  test("steerScoutFlight keeps what a refusal says to do next", async () => {
+    const refusal = {
+      ok: false, steered: false, flightId: "flt-1", code: "steer_unsupported", method: null, transport: "claude_stream_json",
+      reason: "steer_unsupported", detail: "Not sent.",
+      recovery: { queue: 'scout ask --to worker "<message>"', replace: ["scout flight cancel flt-1", 'scout ask --continue inv-1 "<message>"'] },
+    };
+    globalThis.fetch = (async () => Response.json(refusal, { status: 409 })) as unknown as typeof fetch;
+    expect(await steerScoutFlight("https://broker.test", "flt-1", { prompt: "Use the beta tag" })).toEqual(refusal as never);
+  });
+
   test("cancels running and remote flights via POST /v1/flights/:id/cancel without hitting A2A -32004", async () => {
     const paths: string[] = [];
     globalThis.fetch = (async (input, init) => {

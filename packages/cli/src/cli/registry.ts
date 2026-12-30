@@ -30,7 +30,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "notify", summary: "Send a durable operator notification (with iPhone push and in-app target)" },
   { name: "decision", summary: "Read and answer operator asks as decision cards" },
   { name: "deputy", summary: "Preview actions, inspect leases and review decisions made without you" },
-  { name: "permissions", summary: "Read the permission watcher's rules, record and stats" },
+  { name: "permissions", summary: "List and answer open permission requests; read the watcher's rules, record and stats" },
   { name: "diff", summary: "Inspect worktree or session-scoped diffs" },
   { name: "checkpoint", summary: "Create or verify an offline, revision-bound checkpoint (scout.checkpoint/v1)" },
   { name: "traces", summary: "Rotate, digest, archive, and protect harness session traces" },

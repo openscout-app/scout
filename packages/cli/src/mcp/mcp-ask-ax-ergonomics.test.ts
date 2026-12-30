@@ -1202,7 +1202,8 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
             state: "waiting",
             summary: "Waiting on sign-in: Bash: gh auth login",
             waitingOn,
-            metadata: { waitingOn },
+            metadata: { waitingOn, permissionRequestId: "permission-auth-9", permissionVersion: "v-3", permissionSummary: waitingOn.summary,
+              permissionDecisions: ["once", "deny"], permissionAuth: true, permissionActionUrl: waitingOn.actionUrl },
           };
         },
         getFlight: async () => null,
@@ -1220,8 +1221,12 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       expect(sc.waitStatus).toBe("pending");
       expect(sc.terminal).toBe(false);
       expect((sc.flight as Record<string, unknown>).waitingOn).toEqual(waitingOn);
+      expect(sc.pendingPermission).toEqual({ requestId: "permission-auth-9", version: "v-3", summary: "Bash: gh auth login",
+        decisions: ["once", "deny"], auth: true, actionUrl: "https://github.com/login/device" });
       const text = (waitRes.content as Array<{ text?: string }>)[0]?.text ?? "";
-      expect(text).toContain("waiting on auth (permission-auth-9): Bash: gh auth login");
+      expect(text).toContain("is waiting on auth. Sign-in needed.");
+      expect(text).toContain("scout permissions decide permission-auth-9 --version v-3 --decision <once|deny>");
+      expect(text).toContain("`decision_read` with id permission-auth-9");
       expect(text).toContain("https://github.com/login/device");
     } finally {
       await close();

@@ -1,5 +1,6 @@
 import {
   completionReply,
+  flightPermissionRequest,
   flightWaitingOn,
   parseReplyWaitingOn,
   taskReadyOf,
@@ -10,6 +11,7 @@ import {
   type MetadataMap,
 } from "@openscout/protocol";
 import type { InvocationStatusPatch } from "./broker-local-invocation-helpers.js";
+import { findSignInUrl, redactPromptText, showsDeviceLogin } from "./permission-sign-in.js";
 
 const TERMINAL = ["completed", "failed", "cancelled"];
 const KIND_LABEL = { permission: "permission", question: "an answer", review: "review", auth: "sign-in" } as const;
@@ -20,15 +22,19 @@ export type PermissionWaitDetail = {
   version?: string;
   sessionId?: string;
   harness?: string;
+  decisions?: readonly string[];
   auth?: boolean;
   actionUrl?: string;
 };
 
-/** Extracts a concise single-line blocker summary and detects CLI login/auth prompts. */
+/**
+ * Extracts a concise single-line blocker summary without secrets, detects CLI
+ * sign-in prompts, and keeps the sign-in URL such a prompt shows.
+ */
 export function summarizePermissionBlocker(input: {
   text?: string;
   view?: { view?: string; command?: string; tool?: string; summary?: string; files?: Array<{ path?: string }> };
-}): { summary: string; auth: boolean } {
+}): { summary: string; auth: boolean; actionUrl?: string } {
   const clip = (value: string) => {
     const collapsed = value.replace(/\s+/g, " ").trim();
     return collapsed.length > 220 ? `${collapsed.slice(0, 219)}…` : collapsed;
@@ -50,9 +56,10 @@ export function summarizePermissionBlocker(input: {
       .filter((line) => line && !/^(?:do you want to proceed|esc to cancel|[❯›]?\s*\d+\.)/i.test(line));
     candidate = lines.slice(0, 2).join(" — ");
   }
-  const summary = clip(candidate || "Waiting on permission");
-  const auth = AUTH_COMMAND_RE.test(summary) || AUTH_COMMAND_RE.test(input.text ?? "");
-  return { summary, auth };
+  const summary = clip(redactPromptText(candidate || "Waiting on permission"));
+  const auth = AUTH_COMMAND_RE.test(summary) || AUTH_COMMAND_RE.test(input.text ?? "") || showsDeviceLogin(input.text);
+  const actionUrl = auth ? findSignInUrl(candidate) ?? findSignInUrl(input.text) : undefined;
+  return { summary, auth, ...(actionUrl ? { actionUrl } : {}) };
 }
 
 /** The permission request a waiting flight shows the operator, while that request is open. */
@@ -84,8 +91,12 @@ export function blockedFlight(flight: FlightRecord, message: MessageRecord): Fli
   const waiting = reply?.kind === "blocked" ? parseReplyWaitingOn(reply.waitingOn) : undefined;
   if (!waiting || TERMINAL.includes(flight.state)) return undefined;
   const permissionRequestId = typeof flight.metadata?.permissionRequestId === "string" ? flight.metadata.permissionRequestId : undefined;
+  // A device login prints its URL in the output the agent reports.
+  const actionUrl = waiting.kind === "auth"
+    ? waiting.actionUrl ?? findSignInUrl(waiting.summary) ?? findSignInUrl(message.body) : undefined;
   const waitingOn: FlightWaitingOn = {
     ...waiting,
+    ...(actionUrl ? { actionUrl } : {}),
     ...(!waiting.requestRef && waiting.kind === "permission" && permissionRequestId ? { requestRef: permissionRequestId } : {}),
     since: message.createdAt,
     replyMessageId: message.id,
@@ -101,7 +112,8 @@ export function resumedFlight(flight: FlightRecord, message: MessageRecord): Fli
   const { waitingOn: _waitingOn, ...metadata } = flight.metadata ?? {};
   const permissionOpen = Boolean(flight.metadata?.waitingOnPermission);
   return { ...flight, state: permissionOpen ? "waiting" : "running", summary: permissionOpen ? "Waiting on permission" : message.body,
-    metadata: permissionOpen ? { ...metadata, waitingOn: permissionWaitingOn(String(flight.metadata?.permissionRequestId), message.createdAt) } : metadata };
+    metadata: permissionOpen ? { ...metadata, waitingOn: permissionWaitingOn(String(flight.metadata?.permissionRequestId), message.createdAt,
+      flightPermissionRequest(flight)) } : metadata };
 }
 
 function permissionWaitingOn(requestId: string, since: number, detail?: PermissionWaitDetail): FlightWaitingOn {
@@ -118,8 +130,9 @@ function permissionWaitingOn(requestId: string, since: number, detail?: Permissi
 
 /**
  * The patch for a permission wait. Opening one records a typed waitingOn
- * unless a blocked reply already set one. Resolving it clears a permission
- * waitingOn for that request; any other blocker stays.
+ * unless a blocked reply set one; it replaces the one an earlier prompt left.
+ * Resolving it clears a permission waitingOn for that request; any other
+ * blocker stays.
  */
 export function permissionWaitPatch(
   current: FlightRecord | undefined,
@@ -135,12 +148,15 @@ export function permissionWaitPatch(
     permissionVersion: requestId ? (detail?.version ?? null) : null,
     permissionSummary: requestId ? (detail?.summary ?? null) : null,
     permissionSessionId: requestId ? (detail?.sessionId ?? null) : null,
+    permissionDecisions: requestId && detail?.decisions ? [...detail.decisions] : null,
+    permissionAuth: requestId ? Boolean(detail?.auth) : null,
+    permissionActionUrl: requestId ? (detail?.actionUrl ?? null) : null,
     waitingOnPermission: Boolean(requestId),
     nextMoveOwnerId: requestId ? operatorActorId : null,
   };
   if (requestId) {
     const waitingOn = permissionWaitingOn(requestId, now, detail);
-    if (!existing) metadata.waitingOn = waitingOn;
+    if (!existing?.replyMessageId) metadata.waitingOn = waitingOn;
     const label = detail?.auth ? "Waiting on sign-in" : "Waiting on permission";
     const summary = detail?.summary && detail.summary !== "Waiting on permission"
       ? `${label}: ${detail.summary}`
@@ -148,8 +164,9 @@ export function permissionWaitPatch(
     return { state, summary, metadata };
   }
   const resolved = current?.metadata?.permissionRequestId;
+  // A sign-in an agent reported without a request is not settled by some other prompt.
   const clears = (existing?.kind === "permission" || existing?.kind === "auth")
-    && (!existing.requestRef || existing.requestRef === resolved);
+    && (existing.requestRef ? existing.requestRef === resolved : existing.kind === "permission");
   if (existing && !clears) return { state: "waiting", metadata };
   return { state, summary: "Permission wait resolved; continuing live session.",
     metadata: { ...metadata, ...(existing ? { waitingOn: undefined } : {}) } };

@@ -199,6 +199,7 @@ const expectedRouteInventory = [
   "GET /v1/permissions/history",
   "GET /v1/permissions/log",
   "GET /v1/permissions/mode",
+  "GET /v1/permissions/pending",
   "GET /v1/permissions/rules",
   "GET /v1/permissions/rules/dry-run",
   "GET /v1/permissions/stats",

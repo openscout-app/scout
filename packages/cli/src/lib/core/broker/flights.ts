@@ -104,6 +104,8 @@ export type SteerScoutFlightResult =
       transport: string | null;
       reason?: string;
       detail: string;
+      /** When the turn takes no input: the prompt that holds it, and the commands that queue or replace it. */
+      recovery?: Record<string, unknown>;
     };
 
 export type InterruptScoutSessionResult =
@@ -805,6 +807,11 @@ function parseBrokerErrorBody(error: ScoutBrokerHttpError): Record<string, unkno
   }
 }
 
+function steerRecoveryField(body: Record<string, unknown> | null): { recovery?: Record<string, unknown> } {
+  const recovery = body?.recovery;
+  return recovery && typeof recovery === "object" && !Array.isArray(recovery) ? { recovery: recovery as Record<string, unknown> } : {};
+}
+
 export async function steerScoutFlight(
   baseUrl: string,
   flightId: string,
@@ -839,6 +846,7 @@ export async function steerScoutFlight(
       transport: typeof raw?.transport === "string" ? raw.transport : null,
       ...(typeof raw?.reason === "string" ? { reason: raw.reason } : {}),
       detail: typeof raw?.detail === "string" ? raw.detail : "Flight steer was not accepted.",
+      ...steerRecoveryField(raw),
     };
   } catch (error) {
     if (error instanceof ScoutBrokerHttpError) {
@@ -852,6 +860,7 @@ export async function steerScoutFlight(
         transport: typeof body?.transport === "string" ? body.transport : null,
         ...(typeof body?.reason === "string" ? { reason: body.reason } : {}),
         detail: typeof body?.detail === "string" ? body.detail : error.message,
+        ...steerRecoveryField(body),
       };
     }
     throw error;
