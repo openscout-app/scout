@@ -321,7 +321,7 @@ export class BrokerWorkHandoffService {
         offeredById: command.actorId, offeredAt: now, ...(requestId ? { requestId } : {}), requestSha256,
         items: selectedHandoffItems(context, leaveOut, note),
         left: left.map(({ id, kind, label }) => ({ id, kind, label })),
-        delivery: { state: "sending" },
+        delivery: { state: "sending", nodeId: this.options.nodeId },
       };
       return {
         result: { offer, replayed: false },
@@ -329,7 +329,7 @@ export class BrokerWorkHandoffService {
         event: this.event(command, now, "progressed", `${offer.from.name} offered the lead to ${offer.to.name}.`, offer),
       };
     });
-    if (offer.delivery.state !== "sent") await this.send(command, offer);
+    if (offer.delivery.state !== "sent") await this.send(command.workId, offer);
     return this.respond(command, offer.id, replayed ? { replayed: true } : {});
   }
 
@@ -345,14 +345,45 @@ export class BrokerWorkHandoffService {
     return undefined;
   }
 
+  /** A stop can leave an offer committed on either side of delivery. Submit the frozen
+   * request under its original key. The delivery ledger owns admission and replay. */
+  async recoverSending(): Promise<void> {
+    const failures: unknown[] = [];
+    for (const record of this.options.work.list()) {
+      const offer = workHandoffOf(record)?.offer;
+      if (offer?.status !== "pending" || offer.delivery?.state !== "sending"
+        || offer.delivery.nodeId !== this.options.nodeId || notOfferable(record) || workHandoffLapse(record, offer)) continue;
+      if (offer.offeredById !== offer.from.id && offer.offeredById !== this.options.operatorActorId) continue;
+      try {
+        await this.send(record.id, offer);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, "Could not reconcile all handoff receipts");
+  }
+
   /** Ask the recipient, then record what the delivery path said. Runs outside the writer: delivery takes it too. */
-  private async send(command: Command, offer: WorkHandoffOffer): Promise<void> {
-    const record = this.options.work.read(command.workId);
+  private async send(workId: string, offer: WorkHandoffOffer): Promise<void> {
+    const record = this.options.work.read(workId);
     const standing = workHandoffOf(record)?.offer;
-    if (standing?.id !== offer.id || standing.status !== "pending" || standing.delivery.state === "sent" || workHandoffLapse(record, standing)) return;
+    if (standing?.id !== offer.id || standing.status !== "pending" || standing.delivery.state === "sent"
+      || workHandoffLapse(record, standing) || notOfferable(record)) return;
+    const delivery = await this.deliverOffer(record, offer);
+    await this.options.work.change(workId, (current, { now }) => {
+      const handoff = workHandoffOf(current);
+      if (handoff?.offer.id !== offer.id || handoff.offer.delivery.state === "sent") return { result: undefined };
+      return { result: undefined, record: withHandoff(current, { ...handoff, offer: { ...handoff.offer, delivery } }, now) };
+    });
+  }
+
+  private async deliverOffer(record: WorkItemRecord, offer: WorkHandoffOffer): Promise<WorkHandoffDelivery> {
     // Not `workId`: a linked ask would move the work when its flight ends.
     const metadata = { source: "work-handoff", handoffId: offer.id, handoffWorkId: record.id };
-    let delivery: WorkHandoffDelivery;
+    if (this.options.directory().agents[offer.to.id]?.authorityNodeId !== this.options.nodeId) {
+      // A directory change must never turn a local offer into a mesh send.
+      return { state: "unknown", reason: "The recipient is no longer on this runtime.", at: this.now() };
+    }
     try {
       const sent = await this.options.deliver({
         requestId: `work-handoff.${offer.id}`,
@@ -363,17 +394,15 @@ export class BrokerWorkHandoffService {
         messageMetadata: metadata,
         invocationMetadata: metadata,
       });
-      delivery = sent.accepted
+      return sent.accepted
         ? { state: "sent", messageId: sent.message.id, conversationId: sent.conversation.id, ...(sent.flight ? { flightId: sent.flight.id } : {}), at: this.now() }
         : { state: "failed", reason: (sent.kind === "question" ? sent.question : sent.rejection).detail.slice(0, 300), at: this.now() };
     } catch (error) {
-      delivery = { state: "failed", reason: (error instanceof Error ? error.message : String(error)).slice(0, 300), at: this.now() };
+      const reason = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      return reason.startsWith("request_outcome_unknown")
+        ? { state: "unknown", at: this.now() }
+        : { state: "failed", reason, at: this.now() };
     }
-    await this.options.work.change(command.workId, (current, { now }) => {
-      const handoff = workHandoffOf(current);
-      if (handoff?.offer.id !== offer.id || handoff.offer.delivery.state === "sent") return { result: undefined };
-      return { result: undefined, record: withHandoff(current, { ...handoff, offer: { ...handoff.offer, delivery } }, now) };
-    });
   }
 
   /** The offer a command names, when it is the one that stands. */

@@ -103,6 +103,9 @@ test("a pending offer keeps the lead in place, says how far it got, and can be t
     [{ flightState: "queued" }, "Queued"], [{ flightState: "completed" }, "Awaiting a decision"], [{ flightState: "failed" }, "Stopped, no answer"],
     [{ delivery: { state: "sending" } }, "Sending"], [{ checkpointsSince: 2 }, "2 checkpoints since the offer, not sent."],
   ] as Array<[Partial<WorkHandoffOfferView>, string]>) expect((await show(answer(pending(over)))).text()).toContain(says);
+  const uncertain = await show(answer(pending({ delivery: { state: "unknown" } })));
+  expect(uncertain.text()).toContain("Delivery unconfirmed");
+  expect(uncertain.text()).not.toMatch(/Not reached|Sent to Harper|Sending/);
   const lost = await show(answer(pending({ delivery: { state: "failed", reason: "Harper is offline." } })));
   expect(lost.text()).toContain("The offer did not reach Harper. Harper is offline.");
   expect(lost.text()).toContain("What the offer holds");

@@ -1053,6 +1053,7 @@ var agentCell = (agent, status, cls = "", input = "") => {
 var itemLine = (item) => `<span><b>${esc(item.label)}</b><small>${esc(item.detail)}</small></span>`;
 function reached(offer) {
 	if (offer.delivery.state === "sending") return "Sending";
+	if (offer.delivery.state === "unknown") return "Delivery unconfirmed";
 	if (offer.delivery.state === "failed") return "Not reached";
 	switch (offer.flightState) {
 		case "running":

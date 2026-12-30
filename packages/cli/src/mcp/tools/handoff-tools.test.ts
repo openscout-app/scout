@@ -74,6 +74,10 @@ test("the text names each state plainly, and only the calls the caller may make"
   const mine: WorkHandoffView = { ...view, offer, viewer: { id: "harper", role: "recipient", may: ["accept", "decline"], cannotOffer: "Only Fabric can." } };
   const text = formatHandoffRead({ senderId: "harper", work: null, more: false, handoff: mine, next: handoffNextSteps(mine) });
   expect(text).toContain("Offered to Harper (harper), who has not answered. The offer did not reach them: offline.");
+  const uncertain = { ...mine, offer: { ...offer, delivery: { state: "unknown" as const } } };
+  const receipt = formatHandoffRead({ senderId: "harper", work: null, more: false, handoff: uncertain, next: handoffNextSteps(uncertain) });
+  expect(receipt).toContain("Delivery unconfirmed. The original offer is still open.");
+  expect(receipt).not.toMatch(/did not reach|accepted the ask/);
   expect(text).toContain("Not sent: Files to read");
   expect(text).toContain('Take the lead: execute({"op":"handoff.accept","args":{"workId":"work-1","handoffId":"handoff-1"}})');
   expect(text).not.toContain("handoff.offer");

@@ -42,6 +42,7 @@ function offerLines(view: WorkHandoffView): string[] {
   const why = offer.reason ? ` ${offer.reason}` : "";
   const reached = offer.delivery.state === "sent" ? "Scout accepted the ask for delivery."
     : offer.delivery.state === "failed" ? `The offer did not reach them: ${offer.delivery.reason ?? "no reason given"}.`
+    : offer.delivery.state === "unknown" ? "Delivery unconfirmed. The original offer is still open."
     : "The offer has no delivery result yet.";
   const status = {
     pending: `Offered to ${to}, who has not answered. ${reached}`,

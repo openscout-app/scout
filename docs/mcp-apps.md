@@ -145,6 +145,8 @@ The card refreshes through `scout_flight_tail` with `workId` set to the plan's `
 - **Accept** from the recipient’s chat. **Take the lead** asks that agent to accept for itself. The runtime changes the owner and invalidates the previous lease in one write. The new lead receives a claim if the work is ready. If dependencies are outstanding, it can claim the task when they clear.
 - **Read the receipt** to see who leads the work and which items the sender included. The card follows a pending offer while visible.
 
+If the runtime stops while sending, it checks the original delivery at startup. An unsent offer can proceed, and a recorded delivery restores its receipt. If the outcome remains uncertain, the card says **Delivery unconfirmed**. Scout keeps the original offer and sends no duplicate ask.
+
 A chat reply or a completed turn leaves an offer pending. An offer lapses when the owner changes or the task enters review or closes. Returning the task to the original lead or reopening it requires a fresh offer. A withdrawn offer cannot be accepted, even if the original ask arrives later. Leaving an item out controls the offer and its receipt. Existing access to the underlying task is unchanged. Guests and agents on other runtimes cannot take the work.
 
 Agents and hosts without cards use the same steps through [`execute`](./mcp-api-posture.md#handing-work-to-another-agent).

@@ -61,7 +61,9 @@ export type WorkHandoffStatus = "pending" | "accepted" | "declined" | "withdrawn
 
 export interface WorkHandoffDelivery {
   /** `sending` means the runtime recorded the offer and has no delivery result yet. */
-  state: "sending" | "sent" | "failed";
+  state: "sending" | "sent" | "failed" | "unknown";
+  /** Only the runtime that began sending can resume the delivery. */
+  nodeId?: ScoutId;
   messageId?: ScoutId;
   conversationId?: ScoutId;
   flightId?: ScoutId;
@@ -378,13 +380,14 @@ export function workHandoffContextOf(record: WorkItemRecord): WorkHandoffItem[] 
 }
 
 /** The message that carries an offer: the same items the sender chose, and how to answer. */
-export function formatWorkHandoffOffer(record: Pick<WorkItemRecord, "id" | "title">, offer: WorkHandoffOffer): string {
+export function formatWorkHandoffOffer(record: Pick<WorkItemRecord, "id">, offer: WorkHandoffOffer): string {
   const checkpointId = offer.items.find(item => item.kind === "verification")?.ref?.checkpointId;
   // Keep the link pinned to exactly what the lead included, even as the lane moves.
   const call = (action: WorkHandoffAction, args: Record<string, string> = {}) =>
     `execute(${JSON.stringify({ op: `handoff.${action}`, args: { workId: record.id, handoffId: offer.id, ...args } })})`;
   return [
-    `${offer.from.name} offers you the lead on "${record.title}" (Scout work item ${record.id}).`,
+    // The frozen task item holds the title. A later rename must not change the delivery fingerprint.
+    `${offer.from.name} offers you the lead on Scout work item ${record.id}.`,
     "",
     ...offer.items.map((item) => `- ${item.label}: ${item.detail}${item.ref && item.kind !== "files" ? ` [checkpoint ${item.ref.checkpointId}]` : ""}`),
     ...(offer.left.length ? ["", `Not included: ${offer.left.map((item) => item.label.toLowerCase()).join(", ")}.`] : []),

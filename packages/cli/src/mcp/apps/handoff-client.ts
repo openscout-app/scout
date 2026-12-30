@@ -244,6 +244,7 @@ const itemLine = (item: Pick<WorkHandoffItem, "label"> & { detail: string }) => 
 /** What the recipient's cell says. It names only what the runtime knows about the ask that carried the offer. */
 function reached(offer: WorkHandoffOfferView): string {
   if (offer.delivery.state === "sending") return "Sending";
+  if (offer.delivery.state === "unknown") return "Delivery unconfirmed";
   if (offer.delivery.state === "failed") return "Not reached";
   switch (offer.flightState) {
     case "running": return "Working";

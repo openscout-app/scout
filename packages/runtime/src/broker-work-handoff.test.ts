@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   WORK_HANDOFF_METADATA_KEY, workClaimOf, workHandoffOf, workRevisionOf,
   type AgentDefinition, type AgentEndpoint, type CollaborationEvent, type FlightRecord, type InvocationRequest, type ScoutDeliverRequest,
-  type ScoutDeliverResponse, type WorkItemRecord,
+  type ScoutDeliverResponse, type WorkHandoffOffer, type WorkItemRecord,
 } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
+import { BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { reconcileWorkClaimOnWrite } from "./broker-work-claims.js";
 import { BrokerWorkHandoffService, WorkHandoffConflictError } from "./broker-work-handoff.js";
 import { BrokerWorkItemStore } from "./broker-work-item-store.js";
@@ -174,6 +178,54 @@ describe("offering work", () => {
       const { offer, handoffs } = await setup(input);
       expect((await refused(offer())).code).toBe("handoff_work_not_open");
       expect(handoffs.view({ workId: "work-1", actorId: "lead" }).viewer.may).toEqual([]);
+    }
+  });
+
+  for (const interrupted of ["before send", "after acceptance", "during reservation"]) {
+    test(`startup recovers the original offer interrupted ${interrupted}`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "scout-handoff-"));
+      try {
+        const first = await setup();
+        const { handoffId } = await first.offer({ note: "Mind the lexer" });
+        // The journal event is the snapshot before delivery. Reopen that state with a new task title.
+        const { offer } = first.events[0]!.metadata!.workHandoff as { offer: WorkHandoffOffer };
+        expect(offer.delivery).toMatchObject({ state: "sending" });
+        const record = { title: "Later title", metadata: { [WORK_HANDOFF_METADATA_KEY]: { version: 1, passes: 0, offer } } };
+        let calls = 0;
+        const deliver = (request: ScoutDeliverRequest) =>
+          new BrokerRequestReceipts(dir).run("lead", request.requestId!, "deliver", request, async () => {
+            calls++;
+            if (interrupted === "during reservation") throw new Error("interrupted after reservation");
+            return { kind: "delivery", accepted: true, message: { id: "msg" }, conversation: { id: "dm" } } as ScoutDeliverResponse;
+          });
+        if (interrupted === "after acceptance") await deliver(first.asks[0]!);
+        if (interrupted === "during reservation") await expect(deliver(first.asks[0]!)).rejects.toThrow("interrupted");
+
+        const next = await setup(record, { deliver });
+        await next.handoffs.recoverSending();
+        await next.handoffs.recoverSending();
+        expect(next.asks).toEqual(first.asks);
+        expect(calls).toBe(1);
+        expect(next.item().ownerId).toBe("lead");
+        const restored = workHandoffOf(next.item())!.offer;
+        expect(restored).toMatchObject({ id: handoffId, status: "pending" });
+        if (interrupted === "during reservation") expect(restored.delivery.state).toBe("unknown");
+        else expect(restored.delivery).toMatchObject({ state: "sent", messageId: "msg", conversationId: "dm" });
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+
+  test("startup never sends a withdrawn, lapsed, foreign or moved offer", async () => {
+    const first = await setup();
+    await first.offer();
+    const { offer } = first.events[0]!.metadata!.workHandoff as { offer: WorkHandoffOffer };
+    for (const change of [
+      { status: "withdrawn" }, { invalidated: true }, { delivery: { state: "sending", nodeId: "another-node" } },
+      { to: { id: "far", name: "Far" } }, { offeredById: "other" },
+    ]) {
+      const next = await setup({ metadata: { [WORK_HANDOFF_METADATA_KEY]: { version: 1, passes: 0, offer: { ...offer, ...change } } } });
+      await next.handoffs.recoverSending();
+      expect(next.asks).toEqual([]);
     }
   });
 

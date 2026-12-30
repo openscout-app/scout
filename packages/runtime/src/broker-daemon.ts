@@ -9820,7 +9820,10 @@ function recoverStartupWork(): void {
     .catch((error) => console.error("[openscout-runtime] external session recovery failed", error));
   replyCompletionRecovery.recover()
     .then(() => bootstrapRegisteredLocalAgents())
-    .then(() => dispatchRecoveryService.recoverQueuedFlights({ reason: "startup" }))
+    .then(() => {
+      void workHandoffs.recoverSending().catch(error => console.warn("[openscout-runtime] handoff recovery incomplete:", error));
+      return dispatchRecoveryService.recoverQueuedFlights({ reason: "startup" });
+    })
     .catch((error) => {
       console.error("[openscout-runtime] local agent bootstrap or dispatch recovery failed:", error);
     });
