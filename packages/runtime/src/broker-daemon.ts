@@ -11,6 +11,7 @@ import {
   trueMetadataActivityAt,
 } from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
+import { steerRecovery, steerRefusalText, type SteerRecovery } from "./broker-steer-recovery.js";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
@@ -7206,6 +7207,7 @@ async function steerBrokerFlight(
       transport: string | null;
       reason?: string;
       detail: string;
+      recovery?: SteerRecovery;
     }
 > {
   const prompt = options.prompt.trim();
@@ -7308,6 +7310,8 @@ async function steerBrokerFlight(
         || code === "no_live_surface"
         || code === "invalid_prompt"
       ) ? code : "steer_failed";
+      // This host's copy of the flight, so an older peer's refusal still says what to do.
+      const recovery = mappedCode === "steer_unsupported" ? steerRecovery(flight) : undefined;
       return {
         ok: false,
         steered: false,
@@ -7316,9 +7320,12 @@ async function steerBrokerFlight(
         method: typeof payload?.method === "string" ? payload.method : null,
         transport: typeof payload?.transport === "string" ? payload.transport : null,
         ...(typeof payload?.reason === "string" ? { reason: payload.reason } : {}),
-        detail: typeof payload?.detail === "string"
-          ? payload.detail
-          : `Remote host ${remoteHome} refused flight steer (${response.status}).`,
+        detail: recovery
+          ? steerRefusalText(`Not sent: ${remoteHome} did not accept input during the turn.`, recovery)
+          : typeof payload?.detail === "string"
+            ? payload.detail
+            : `Remote host ${remoteHome} refused flight steer (${response.status}).`,
+        ...(recovery ? { recovery } : {}),
       };
     } catch (error) {
       return {
@@ -7375,6 +7382,8 @@ async function steerBrokerFlight(
     || steered.reason === "no_live_surface"
     || steered.reason === "invalid_prompt"
   ) ? steered.reason : "steer_failed";
+  const detail = steered.detail ?? `Could not steer flight ${flight.id}.`;
+  const recovery = code === "steer_unsupported" ? steerRecovery(flight) : undefined;
   return {
     ok: false,
     steered: false,
@@ -7383,7 +7392,8 @@ async function steerBrokerFlight(
     method: steered.method,
     transport: steered.transport,
     ...(steered.reason ? { reason: steered.reason } : {}),
-    detail: steered.detail ?? `Could not steer flight ${flight.id}.`,
+    detail: recovery ? steerRefusalText(detail, recovery) : detail,
+    ...(recovery ? { recovery } : {}),
   };
 }
 

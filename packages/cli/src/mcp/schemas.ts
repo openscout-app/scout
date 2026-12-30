@@ -1545,6 +1545,16 @@ export const invocationLookupResultSchema = z.object({
   terminal: z.boolean(),
   supersededByFlightId: z.string().optional(),
   flight: flightSchema.nullable(),
+  /** The harness prompt that holds a waiting flight. Only the operator can answer it. */
+  pendingPermission: z.object({
+    requestId: z.string(),
+    version: z.string().optional(),
+    sessionId: z.string().optional(),
+    decisions: z.array(z.string()).optional(),
+    summary: z.string().optional(),
+    auth: z.boolean(),
+    actionUrl: z.string().optional(),
+  }).optional(),
   lifecycle: invocationLifecycleSchema.nullable().optional(),
   output: z.string().nullable(),
   error: z.string().nullable(),

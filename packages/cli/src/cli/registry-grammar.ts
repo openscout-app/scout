@@ -47,7 +47,11 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "ledger": node("--kind= --unreviewed --limit="),
     "ack": node("--note="),
   }),
-  "permissions": node("--agent= --decision= --limit= --project= --rule= --signal= --since= --tool= --until= --via=", { "log": node(), "stats": node(), "rules": node(), "dry-run": node() }),
+  "permissions": node("--agent= --decision= --limit= --project= --rule= --signal= --since= --tool= --until= --via=", {
+    "pending": node("--session="),
+    "decide": node("--decision= --version="),
+    "log": node(), "stats": node(), "rules": node(), "dry-run": node(),
+  }),
   "diff": node("--all --changed --file= --raw --touched", { "worktree": node(), "session": node() }),
   "checkpoint": node("--attach= --audience= --base= --check= --cwd= --harness= --model= --note= --out= --session= --show --title=", { "verify": node("--strict") }),
   "traces": node("--backend= --branch= --digests-only --dry-run --evict --harness= --include-user-harnesses --limit= --older-than= --out= --raw --repo=", {

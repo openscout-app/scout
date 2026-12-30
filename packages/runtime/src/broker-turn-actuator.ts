@@ -986,7 +986,7 @@ export async function steerEndpointTurn(
         method: null,
         transport,
         reason: "steer_unsupported",
-        detail: "Claude stream-json does not support mid-turn steering; interrupt the turn or queue a follow-up instead.",
+        detail: "Not sent: a Claude stream-json session takes no input during a turn.",
       };
     }
   }
@@ -1166,7 +1166,7 @@ export async function steerEndpointTurn(
     method: null,
     transport,
     reason: "steer_unsupported",
-    detail: `Transport ${transport ?? "unknown"} does not support mid-turn steering.`,
+    detail: `Not sent: transport ${transport ?? "unknown"} takes no input during a turn.`,
   };
 }
 

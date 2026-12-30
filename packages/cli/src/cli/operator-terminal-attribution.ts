@@ -77,6 +77,12 @@ export type OperatorTerminalInput = {
   stdoutIsTty: boolean;
 };
 
+/** A shell a coding agent runs in: an agent host, an OPENSCOUT_AGENT, or a named Herdr agent. */
+export function isAgentShell(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(isCodingAgentHost(env) || env.OPENSCOUT_AGENT?.trim()
+    || resolveHerdrAgentName(env) || env.HERDR_AGENT_NAME?.trim());
+}
+
 /**
  * A person at a terminal, as far as this process can tell: not a coding-agent
  * host, no OPENSCOUT_AGENT, no Herdr agent name, and a TTY on stdin or stdout.
@@ -84,10 +90,7 @@ export type OperatorTerminalInput = {
  * services under launchd) out: they are not agent hosts by environment.
  */
 export function isOperatorTerminal(input: OperatorTerminalInput): boolean {
-  const { env } = input;
-  if (isCodingAgentHost(env)) return false;
-  if (env.OPENSCOUT_AGENT?.trim()) return false;
-  if (resolveHerdrAgentName(env) || env.HERDR_AGENT_NAME?.trim()) return false;
+  if (isAgentShell(input.env)) return false;
   return input.stdinIsTty || input.stdoutIsTty;
 }
 

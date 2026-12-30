@@ -131,6 +131,10 @@ test("person registration and operator-only routes require operator proof", asyn
 
   const body = { requestId: "missing-permission", version: "v", decision: "once" };
   expect((await post(h.baseUrl, "/v1/permissions/decide", body)).status).toBe(403);
+  // Reading what is open needs no proof; answering it does.
+  const pending = await fetch(`${h.baseUrl}/v1/permissions/pending`);
+  expect(pending.status).toBe(200);
+  expect(await pending.json()).toEqual({ permissions: [] });
   const signed = await broker.postJsonStatus(h.baseUrl, "/v1/permissions/decide", body);
   expect(signed.status).toBe(410);
   expect(signed.body).toMatchObject({ outcome: "ended" });

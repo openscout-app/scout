@@ -456,6 +456,7 @@ export class NativePermissionRequests {
           view.summary = [heldVerdict.reason, view.summary].filter(Boolean).join(" ");
         }
       }
+      prompt.view = view;
       const notify = () => this.deps.notify?.({ requestId: live.id, prompt, actorId, view });
       const requestVerdict = heldVerdict ?? claudeVerdict;
       live.id = await this.deps.permissions.raise({
