@@ -36,7 +36,7 @@ function fixture() {
 }
 test("the default assessment contains only core checks, never CA or private Web-PTY prerequisites", () => {
   // `host` is Scout core's own read-only host inventory, not a private app prerequisite.
-  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host", "wired"]);
+  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "mesh-versions", "shared-mcp", "probes", "post-quantum", "host", "wired"]);
 });
 test("real source setup is headless/core-only even with hostile private dependency executables on PATH", () => {
   const f = fixture();

@@ -12,13 +12,13 @@ import {
 } from "./schemas.ts";
 import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./target-text.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
-import { classifyAskReceiptErrorOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
+import { classifyAskReceiptErrorOrigin, classifyFailedFlightOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 export { isScoutReplyContext, parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 import { resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { flightSettlesAsk, flightWaitingOn, supersedingFlightId } from "@openscout/protocol";
+import { flightPermissionRequest, flightSettlesAsk, flightWaitingOn, supersedingFlightId } from "@openscout/protocol";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
 import * as z from "zod/v4";
 import type { ScoutAgentBrokerFeed, ScoutFlightRecord } from "../lib/core/broker/transport.ts";
@@ -26,6 +26,7 @@ import type { ScoutInvocationLifecycleRecord } from "../lib/core/broker/flights.
 import type { ScoutLabelBrief, ScoutLabelFeed } from "../lib/core/broker/labels.ts";
 import type { ScoutTrackedWorkItem } from "../lib/core/broker/board.ts";
 import type { ScoutAskReceipt } from "../lib/core/broker/ask-types.ts";
+import { waitingNextStep } from "../lib/waiting-guidance.ts";
 
 export function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
   const replyContext = parseScoutReplyContextFromEnv(env);
@@ -714,9 +715,10 @@ export function buildInvocationLookupContent(input: {
   const reactiveWait = (!terminal || replaced) && input.flightId
     ? buildReactiveWaitGuidance(input.flightId)
     : undefined;
+  const pendingPermission = flightPermissionRequest(input.flight);
   const isTargetFailure = !replaced && (input.flight?.state === "failed" || input.flight?.state === "cancelled");
   const lookupErrorOrigin = isTargetFailure
-    ? { errorOrigin: "target_harness" as const, retryable: false }
+    ? classifyFailedFlightOrigin(input.flight)
     : !input.flight
       ? { errorOrigin: "caller_input" as const, retryable: false }
       : undefined;
@@ -728,6 +730,7 @@ export function buildInvocationLookupContent(input: {
     terminal,
     ...(supersededByFlightId ? { supersededByFlightId } : {}),
     flight,
+    ...(pendingPermission ? { pendingPermission } : {}),
     lifecycle: input.lifecycle ?? null,
     output,
     error: input.flight?.error
@@ -769,15 +772,11 @@ export function renderInvocationLookupSummary(result: {
   const followText = renderFollowLinkText(result);
   if (result.flight.state === "waiting") {
     const waitingOn = result.flight.waitingOn ?? flightWaitingOn(result.flight);
-    if (waitingOn) {
-      const refHint = waitingOn.requestRef ? ` (${waitingOn.requestRef})` : "";
-      const urlHint = waitingOn.actionUrl ? ` Action URL: ${waitingOn.actionUrl}.` : "";
-      const actionHint = waitingOn.kind === "auth"
-        ? " Facilitate sign-in with the operator, then resume waiting."
-        : waitingOn.kind === "permission"
-          ? " Approve/deny with the operator or steer/cancel the flight, then resume waiting."
-          : " Unblock it, then resume waiting.";
-      return `Flight ${result.flightId} is waiting on ${waitingOn.kind}${refHint}: ${waitingOn.summary}.${urlHint}${actionHint}${followText}`;
+    const permission = flightPermissionRequest(result.flight);
+    if (waitingOn || permission) {
+      const kind = waitingOn?.kind ?? "permission";
+      const readHint = permission ? ` \`decision_read\` with id ${permission.requestId} shows the full prompt.` : "";
+      return `Flight ${result.flightId} is waiting on ${kind}. ${waitingNextStep(result.flight)}${readHint} Then resume waiting.${followText}`;
     }
   }
   if (result.waitStatus === "pending") {

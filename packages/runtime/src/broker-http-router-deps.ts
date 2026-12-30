@@ -20,6 +20,7 @@ import type {
   TurnCredentialClaims,
   WorkloadGrantJwks,
 } from "@openscout/protocol";
+import type { SteerRecovery } from "./broker-steer-recovery.js";
 import type { SteerOptions, SteerReceipt } from "./broker-steer.js";
 import type { SessionControlAuthorityTier, SuperuserProofVerifier } from "./session-control-authority.js";
 import type { SessionControlIntent, SessionControlOperationRecord } from "./session-control-ledger.js";
@@ -304,6 +305,7 @@ export type BrokerHttpRouterDeps = {
         transport: string | null;
         reason?: string;
         detail: string;
+        recovery?: SteerRecovery;
       }
   >;
   interruptSession?: (

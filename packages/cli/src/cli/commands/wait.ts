@@ -3,7 +3,7 @@ import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { flightSettlesAsk, flightWaitingOn, supersedingFlightId, type WorkRunSummary } from "@openscout/protocol";
+import { flightPermissionRequest, flightSettlesAsk, supersedingFlightId, type FlightPermissionRequest, type WorkRunSummary } from "@openscout/protocol";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import {
   lookupScoutAskRequestReceipt,
@@ -25,6 +25,7 @@ import {
   formatTargetHarnessError,
   type ScoutErrorOrigin,
 } from "../../lib/core/broker/broker-capability.ts";
+import { waitingDetailLines, waitingNextStep } from "../../lib/waiting-guidance.ts";
 import { waitForWorkRun } from "./work.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
@@ -42,6 +43,8 @@ type ScoutWaitCommandResult = {
   resolution: Extract<ScoutWaitResolution, { found: true }> | null;
   invocationId: string | null;
   flight: ScoutFlightRecord | null;
+  /** The harness prompt that holds a waiting flight: what to answer, and with what version. */
+  pendingPermission?: FlightPermissionRequest;
   output: string | null;
   summary: string | null;
   error: string | null;
@@ -272,20 +275,11 @@ export function renderWaitCommandResult(result: ScoutWaitCommandResult): string 
     return `Wait ref ${result.input} was not found.`;
   }
 
-  const waitingOn = result.flight?.state === "waiting"
-    ? (result.flight.waitingOn ?? flightWaitingOn(result.flight))
-    : undefined;
-  const waitingOnLine = waitingOn
-    ? `Waiting on: ${waitingOn.kind}${waitingOn.requestRef ? ` (${waitingOn.requestRef})` : ""} — ${waitingOn.summary}`
-    : null;
-  const actionUrlLine = waitingOn?.actionUrl ? `Action URL: ${waitingOn.actionUrl}` : null;
-
   const lines = [
     `Invocation: ${result.invocationId}`,
     result.flight ? `Flight: ${result.flight.id}` : null,
     result.flight ? `State: ${result.flight.state}` : null,
-    waitingOnLine,
-    actionUrlLine,
+    ...(result.flight ? waitingDetailLines(result.flight) : []),
     `Resolved: ${result.resolution.kind}`,
     result.resolution.messageId ? `Message: ${result.resolution.messageId}` : null,
     result.resolution.bindingRef ? `Ref: ref:${result.resolution.bindingRef}` : null,
@@ -310,6 +304,7 @@ function buildWaitCommandResult(input: {
   const attributedError = isTargetFailure && rawError
     ? formatTargetHarnessError(rawError)
     : rawError;
+  const pendingPermission = flightPermissionRequest(flight);
   return {
     input: input.input,
     found: true,
@@ -317,6 +312,7 @@ function buildWaitCommandResult(input: {
     resolution: input.resolution,
     invocationId: input.resolution.invocationId,
     flight,
+    ...(pendingPermission ? { pendingPermission } : {}),
     output: flight?.output ?? null,
     summary: flight?.summary ?? null,
     error: attributedError,
@@ -339,16 +335,7 @@ function renderWaitNextAction(
     return "Inspect the error above, then retry or follow up in the conversation.";
   }
   if (flight?.state === "waiting") {
-    const waitingOn = flight.waitingOn ?? flightWaitingOn(flight);
-    if (waitingOn?.kind === "auth") {
-      const urlHint = waitingOn.actionUrl ? ` at ${waitingOn.actionUrl}` : "";
-      return `Blocked on sign-in/auth (${waitingOn.summary})${urlHint}. Facilitate sign-in with the operator, then run \`${command}\`.`;
-    }
-    if (waitingOn?.kind === "permission") {
-      const refHint = waitingOn.requestRef ? ` request ${waitingOn.requestRef}` : "";
-      return `Blocked on permission${refHint} (${waitingOn.summary}). Approve/deny with the operator or steer/cancel the flight, then run \`${command}\`.`;
-    }
-    return `Flight is waiting${waitingOn ? ` on ${waitingOn.kind} (${waitingOn.summary})` : ""}. Unblock it, then run \`${command}\`.`;
+    return `${waitingNextStep(flight)} Then run \`${command}\`.`;
   }
   if (timedOut) {
     return `Still ${flight?.state ?? "pending"}; run \`${command}\` again.`;

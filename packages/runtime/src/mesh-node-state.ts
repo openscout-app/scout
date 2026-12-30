@@ -19,7 +19,7 @@
  * render it as such rather than as an idle machine with zero agents.
  */
 
-import type { AgentEndpoint, FlightRecord } from "@openscout/protocol";
+import type { AgentEndpoint, FlightRecord, ScoutNodeBuild } from "@openscout/protocol";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { projectHomeAgents } from "./broker-home-service.js";
 import { isWorkingFlightState } from "./broker-local-invocation-helpers.js";
@@ -106,6 +106,8 @@ export type MeshNodeStateReport = {
   name: string | null;
   hostName: string | null;
   capabilities: readonly string[];
+  /** The Scout build answering this read. Older peers omit it: unknown, never a match. */
+  build?: ScoutNodeBuild;
   /** When this broker computed the report, by its own clock. */
   observedAt: number;
   /**
@@ -152,6 +154,7 @@ export type MeshNodeStateDeps = {
   snapshot: () => RuntimeRegistrySnapshot;
   nodeId: string;
   meshId: string | null;
+  build?: ScoutNodeBuild;
   actorDisplayName: (snapshot: RuntimeRegistrySnapshot, actorId: string) => string;
   /** Session names (operator, then current work); null keeps the endpoint's display name. */
   sessionNamer?: () => (endpoint: AgentEndpoint) => string | null;
@@ -265,6 +268,7 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
     name: node?.name ?? null,
     hostName: node?.hostName ?? null,
     capabilities: node?.capabilities ?? [],
+    ...(deps.build ? { build: deps.build } : {}),
     observedAt,
     workload: { ...workload, truncated: own.length >= limit },
     roster: own.slice(0, limit).map((agent) => ({

@@ -36,6 +36,7 @@ import {
   permissionAnswerVia,
   PermissionDeliveryUnconfirmedError,
   PermissionRequestEndedError,
+  pendingPermissionsView,
 } from "./broker-permission-service.js";
 import { parsePermissionDesktopReport } from "./permission-alerts.js";
 import { DecisionAnswerError } from "./broker-decision-cards.js";
@@ -852,6 +853,20 @@ export async function handlePermissionRoute(ctx: BrokerRouteContext): Promise<bo
       if (senderUnverified(response, error)) return true;
       json(response, 400, { error: "invalid_desktop_report" });
     }
+    return true;
+  }
+  if (method === "GET" && url.pathname === "/v1/permissions/pending") {
+    // Any local agent may see what it waits on, as with /v1/decisions. Only the operator answers.
+    const context = request.transportContext;
+    if (context?.transport === "remote" || context?.guest || context?.scoped || context?.peer
+      || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined) {
+      json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return true;
+    }
+    if (!deps.permissionService) { json(response, 404, { error: "permissions_unavailable" }); return true; }
+    json(response, 200, { permissions: pendingPermissionsView(deps.permissionService.listPending(), {
+      id: url.searchParams.get("id")?.trim() || undefined,
+      sessionId: url.searchParams.get("sessionId")?.trim() || undefined,
+    }) });
     return true;
   }
   if (method === "POST" && url.pathname === "/v1/permissions/hold") {

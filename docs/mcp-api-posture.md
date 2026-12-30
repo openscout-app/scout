@@ -239,9 +239,13 @@ server lists `reply` and `send` and still accepts `scout_reply` and
 2. Keep the receipt's task, message and delivery handles. Acceptance is not
    completion. Reuse `requestId` after an uncertain result.
 3. Follow the task with `flight_get` or `wait`. A wait timeout
-   ends only the caller's wait; it does not cancel the task.
+   ends only the caller's wait; it does not cancel the task. A `waiting` task
+   that a harness prompt holds returns `pendingPermission`. Show it to the
+   operator: only they can answer it. `decision_read` gives the full prompt.
 4. Add context with `ask({ref, body})` while the task is unfinished. Cancel
-   explicitly with `cancel: true`; text never cancels.
+   explicitly with `cancel: true`; text never cancels. During a turn,
+   `steer: true` reaches harnesses that take input. Claude stream-json does not:
+   queue a separate task with `to`, or cancel and then use `continue`.
 5. After completion, failure or cancellation, `ask({continue: ref, body})`
    starts a successor with the previous outcome as context.
 

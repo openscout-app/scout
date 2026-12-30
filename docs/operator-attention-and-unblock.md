@@ -247,6 +247,29 @@ answers, and sends only to that process. The Requests page and Scoutbot share
 this API through `useRequestActions`. No background resume, fork, or project hook
 is installed.
 
+`GET /v1/permissions/pending?sessionId=&id=` lists the open requests on this
+machine: `id`, `version`, `sessionId`, `invocationId`, `flightId`, `decisions`,
+`actionKind`, `title`, `detail`, `summary`, `auth`, `actionUrl` and `createdAt`.
+Any local caller may read it, because an agent must be able to say what it waits
+on. Remote, guest, scoped and browser callers get 403. Secrets are redacted.
+
+`scout permissions pending [--session <id>] [--json]` prints that list.
+`scout permissions decide <request id> --decision once|project|deny
+[--version <version>]` answers one request through `POST /v1/permissions/decide`.
+Pass the version you read: a prompt that changed since refuses the answer.
+The command sends nothing from a coding agent's shell, and a key the CLI adopts
+for a terminal does not sign it, so without operator proof it gets the 403 below.
+
+`scout wait`, `scout flight get|wait` and MCP `wait` and `flight_get` return
+`pendingPermission` for a flight a prompt holds, and their next step names the
+request, its version and the offered decisions. When a session shows several
+prompts at once, the flight waits until each one is settled.
+
+A prompt that starts a sign-in sets `auth`. `actionUrl` is copied from the prompt,
+or from the output an agent quotes in a `--waiting-on auth` reply. It must be
+https, or http on loopback. A URL that is cut off, is an OAuth callback, or
+carries a password, token or authorization code is left out.
+
 Operator decisions and dismissal require a verified local operator proof. Set
 `OPENSCOUT_ATTRIBUTION_KEY_FILE` on the runtime and CLI to an owner-only key, or
 use the existing local-admin key. Unauthenticated requests receive 403 with

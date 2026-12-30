@@ -17,6 +17,7 @@ import {
   type NodeDefinition,
 } from "@openscout/protocol";
 
+import { PeerRejectedError } from "./peer-rejected-error.js";
 import { createRuntimeRegistrySnapshot, type RuntimeRegistrySnapshot } from "./registry.js";
 import {
   BrokerMeshForwardingService,
@@ -281,6 +282,14 @@ function createHarness(input: {
   return { service, snapshot };
 }
 
+test("postMeshPeerJson keeps the status callers match on, and never quotes a proxy page", async () => {
+  const post = (response: Response) => postMeshPeerJson("https://peer.tailnet.example:43110", "/v1/mesh/flights", {}, async () => response);
+  await expect(post(new Response("<html><body>proxy-internal</body></html>", { status: 502 })))
+    .rejects.toThrow("/v1/mesh/flights returned 502: the answer was an HTML page, not a Scout error");
+  await expect(post(Response.json({ error: "denied", detail: "observe tier" }, { status: 403 })))
+    .rejects.toThrow("/v1/mesh/flights returned 403: denied: observe tier");
+});
+
 describe("broker mesh forwarding helpers", () => {
   test("recognizes HTTP and supported Iroh mesh reachability", () => {
     expect(isReachableMeshNode(node({ brokerUrl: "http://peer.test" }))).toBe(true);
@@ -401,6 +410,27 @@ describe("broker mesh forwarding helpers", () => {
       originNode: localNode,
       bindings: [expect.objectContaining({ id: "binding-1" })],
     }));
+  });
+
+  test("a message an older authority refuses leaves with both builds compared", async () => {
+    const localNode = { ...node(), version: "0.11.2" };
+    const peerNode = { ...node({ id: "node-peer", name: "Peer", brokerUrl: "http://peer.test" }), version: "0.10.0" };
+    const remoteConversation = conversation({ authorityNodeId: peerNode.id });
+    const localActor = actor();
+    const { service } = createHarness({
+      snapshot: createRuntimeRegistrySnapshot({
+        nodes: { [localNode.id]: localNode, [peerNode.id]: peerNode },
+        actors: { [localActor.id]: localActor },
+        conversations: { [remoteConversation.id]: remoteConversation },
+      }),
+      forwardMessage: async () => {
+        throw new PeerRejectedError("refused", "http://peer.test/v1/mesh/messages", 422, "Unprocessable Entity", '{"error":"invalid_bundle"}');
+      },
+    });
+
+    const error = await service.forwardConversationMessageToAuthority(message()).catch((caught) => caught);
+    expect(error).toBeInstanceOf(PeerRejectedError);
+    expect(error.rejection).toMatchObject({ code: "invalid_bundle", errorOrigin: "scout_version", drift: "behind", versionMismatch: true });
   });
 
   test("posts flight updates only to HTTP authority nodes", async () => {

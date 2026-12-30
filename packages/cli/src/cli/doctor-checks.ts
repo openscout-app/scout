@@ -25,6 +25,8 @@ import { postQuantumWarnings } from "../lib/core/mesh/service.ts";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
 import type { HostInventory } from "../lib/host/inventory.ts";
 import { loadHostManifest } from "../lib/host/host-manifest.ts";
+import { formatScoutNodeBuild, isScoutBuildMismatch } from "@openscout/protocol";
+import type { ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
 import {
   resolveMeshBridgeDesiredState,
   resolveMeshBridgeExtension,
@@ -37,7 +39,7 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host", "wired"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "mesh-versions", "shared-mcp", "probes", "post-quantum", "host", "wired"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
@@ -193,6 +195,39 @@ export function doctorMeshIdentityCheck(report: NodeIdentityInspection, now = Da
     detail: brief(`This host has a new mesh identity ${key} (created ${new Date(report.origin.at).toISOString()}); peers must re-approve it.`),
   };
   return { name, state: "working", detail: brief(`Mesh identity ${key} in ${report.home.directory}.`) };
+}
+
+/**
+ * Which machines run another Scout build than this one. Drift is reported, not
+ * failed: machines on nearby releases work together, and an update is the
+ * operator's choice. A machine that did not answer is counted, never guessed at.
+ */
+export function doctorMeshVersionsCheck(overview: ScoutMeshOverview | null, error?: string): DoctorCheck {
+  const name = "mesh-versions" as const;
+  if (!overview) return { name, state: "inconclusive", detail: brief(`Other machines' builds could not be read${error ? `: ${error}` : ""}.`), next: "scout hosts" };
+  const here = overview.localBuild ? formatScoutNodeBuild(overview.localBuild, { commit: true }) : "unknown";
+  const runs = here === "unknown" ? "This runtime does not say which Scout it runs." : `This runtime runs Scout ${here}.`;
+  const peers = overview.machines.filter((machine) => !machine.local);
+  if (peers.length === 0) return { name, state: "working", detail: `${runs} No other machines in the mesh.` };
+  const drifted = peers.filter((machine) => machine.drift && isScoutBuildMismatch(machine.drift));
+  const matching = peers.filter((machine) => machine.drift === "match").length;
+  const unknown = peers.length - drifted.length - matching;
+  const list = drifted.slice(0, 4).map((machine) =>
+    `${machine.host} ${machine.drift} (${formatScoutNodeBuild(machine.build!, { commit: machine.drift === "different" })})`).join(", ");
+  const update = [
+    drifted.some((machine) => machine.drift === "ahead") ? "here" : "",
+    drifted.some((machine) => machine.drift === "behind") ? "on each machine that is behind" : "",
+  ].filter(Boolean).join(" and ");
+  return {
+    name, state: "working",
+    detail: brief([
+      runs,
+      drifted.length ? `Drift: ${list}${drifted.length > 4 ? ` and ${drifted.length - 4} more` : ""}.` : "",
+      update ? `Run \`scout update\` ${update}.` : "",
+      matching ? `${matching} match${matching === 1 ? "es" : ""}.` : "",
+      unknown ? `${unknown} unknown (no answer, or no build reported).` : "",
+    ].filter(Boolean).join(" ")),
+  };
 }
 
 /** Verify that the CLI and installed runtime service point at the same store directory. Read-only. */
@@ -416,6 +451,14 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
     }
     case "mesh-identity": {
       return doctorMeshIdentityCheck(inspectNodeIdentity({ env: context.env }));
+    }
+    case "mesh-versions": {
+      try {
+        const { loadScoutMeshOverview } = await import("../lib/core/mesh/overview.ts");
+        return doctorMeshVersionsCheck(await loadScoutMeshOverview({ askCheck: false }));
+      } catch (error) {
+        return doctorMeshVersionsCheck(null, error instanceof Error ? error.message : String(error));
+      }
     }
     case "shared-mcp": {
       return doctorSharedMcpCheck({ env: context.env });

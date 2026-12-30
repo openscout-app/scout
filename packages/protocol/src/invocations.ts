@@ -194,16 +194,36 @@ export interface FlightWaitingOn extends ReplyWaitingOn {
   replyMessageId?: ScoutId;
 }
 
-function parseSafeActionUrl(value: unknown): string | undefined {
+/** Parameter names, lowercased and without separators, whose value signs someone in. */
+const CREDENTIAL_PARAM_RE = /^(?:.*(?:token|secret|password|passwd|apikey|signature|credentials?)|code|codeverifier|oobcode|otp|key|sig|jwt|assertion|idtokenhint|samlresponse|authorization)$/;
+
+/** Reads the query and fragment as written and once decoded, so a credential inside a redirect counts. */
+function carriesCredential(url: URL): boolean {
+  const written = `${url.search}${url.hash}`;
+  return [written, decodeURIComponent(written)].some((text) =>
+    [...text.matchAll(/[?&#;]([^=?&#;]+)=([^?&#;]*)/g)].some(([, name, value]) => {
+      const key = name!.toLowerCase().replace(/[^a-z0-9]/g, "");
+      // `code=true` asks an authorize page to show its code; it is not one.
+      return Boolean(value) && !(key === "code" && value === "true") && CREDENTIAL_PARAM_RE.test(key);
+    }));
+}
+
+/**
+ * A URL the operator can open to sign in or approve: https on any host, or
+ * http on loopback. A URL that carries a password, token or authorization
+ * code is refused whole, because a trimmed one would not work.
+ */
+export function safeActionUrl(value: unknown): string | undefined {
   if (typeof value !== "string" || !value.trim() || value.length > FLIGHT_WAITING_ON_URL_MAX_LENGTH) return undefined;
   try {
     const parsed = new URL(value.trim());
-    if (parsed.protocol === "https:") return parsed.href;
-    if (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")) return parsed.href;
+    const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname);
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) return undefined;
+    if (parsed.username || parsed.password || carriesCredential(parsed)) return undefined;
+    return parsed.href;
   } catch {
     return undefined;
   }
-  return undefined;
 }
 
 export function parseReplyWaitingOn(value: unknown): ReplyWaitingOn | undefined {
@@ -212,8 +232,8 @@ export function parseReplyWaitingOn(value: unknown): ReplyWaitingOn | undefined 
   if (!FLIGHT_WAITING_ON_KINDS.includes(v.kind as FlightWaitingOnKind)) return undefined;
   if (typeof v.summary !== "string" || !v.summary.trim() || v.summary.length > FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH) return undefined;
   if (v.requestRef !== undefined && (typeof v.requestRef !== "string" || !v.requestRef)) return undefined;
-  if (v.actionUrl !== undefined && !parseSafeActionUrl(v.actionUrl)) return undefined;
-  const actionUrl = parseSafeActionUrl(v.actionUrl);
+  const actionUrl = safeActionUrl(v.actionUrl);
+  if (v.actionUrl !== undefined && !actionUrl) return undefined;
   return {
     kind: v.kind as FlightWaitingOnKind,
     summary: v.summary,
@@ -229,6 +249,52 @@ export function flightWaitingOn(flight: Pick<FlightRecord, "metadata"> | null | 
   if (!parsed || typeof value?.since !== "number" || !Number.isFinite(value.since)) return undefined;
   const replyMessageId = typeof value.replyMessageId === "string" && value.replyMessageId ? value.replyMessageId : undefined;
   return { ...parsed, since: value.since, ...(replyMessageId ? { replyMessageId } : {}) };
+}
+
+/** The live permission request a waiting flight is held on, as the runtime recorded it. */
+export interface FlightPermissionRequest {
+  requestId: ScoutId;
+  /** Changes with the prompt. A decision must name the version it answers. */
+  version?: string;
+  sessionId?: ScoutId;
+  /** The scopes the harness offers. Absent on flights an older runtime wrote. */
+  decisions?: string[];
+  summary?: string;
+  /** The prompt starts a sign-in the operator must finish. */
+  auth: boolean;
+  actionUrl?: string;
+}
+
+/**
+ * Reads the `permission*` metadata the runtime writes while a harness prompt
+ * holds the flight. It stays readable when a blocked reply names another
+ * blocker in `waitingOn`.
+ */
+export function flightPermissionRequest(
+  flight: { state: string; metadata?: MetadataMap } | null | undefined,
+): FlightPermissionRequest | undefined {
+  const metadata = flight?.metadata;
+  const text = (key: string) => typeof metadata?.[key] === "string" && metadata[key] ? metadata[key] as string : undefined;
+  const requestId = text("permissionRequestId");
+  if (flight?.state !== "waiting" || !requestId) return undefined;
+  const version = text("permissionVersion");
+  const sessionId = text("permissionSessionId");
+  const summary = text("permissionSummary");
+  const waitingOn = flightWaitingOn(flight);
+  const actionUrl = safeActionUrl(metadata?.permissionActionUrl);
+  const decisions = Array.isArray(metadata?.permissionDecisions)
+    ? metadata.permissionDecisions.filter((value): value is string => typeof value === "string")
+    : undefined;
+  return {
+    requestId,
+    ...(version ? { version } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(decisions?.length ? { decisions } : {}),
+    ...(summary ? { summary } : {}),
+    // Older runtimes said so only in `waitingOn`, which may instead name a sign-in the agent reported.
+    auth: metadata?.permissionAuth === true || (waitingOn?.kind === "auth" && waitingOn.requestRef === requestId),
+    ...(actionUrl ? { actionUrl } : {}),
+  };
 }
 
 /**

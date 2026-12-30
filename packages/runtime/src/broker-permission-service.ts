@@ -3,6 +3,7 @@ import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import { summarizePermissionBlocker, type PermissionWaitDetail } from "./broker-blocked-reply.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
+import { redactPromptText } from "./permission-sign-in.js";
 import { PERMISSION_SUPERVISOR_ACTOR_ID, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /** The surface that answered a permission request: the phone, the Mac Companion, the web app, the CLI, the watcher, or a deputized orchestrator. */
@@ -125,11 +126,39 @@ export type PendingBrokerPermission = {
   risk?: string;
   actionKind: "command" | "file_change" | "tool_call" | "subagent";
   detail: string | null;
+  /** The harness's own session id, when `sessionId` names Scout's session. */
+  harnessSessionId?: string;
+  /** The flight the prompt holds. Null for a session no task is running in. */
+  invocationId: string | null;
+  flightId: string | null;
+  /** The scopes the harness offers. A decision outside them is refused. */
+  decisions: PermissionDecision[];
+  summary: string;
+  /** The prompt starts a sign-in the operator must finish. */
+  auth: boolean;
+  actionUrl: string | null;
   createdAt: number;
 };
 
+/** What `GET /v1/permissions/pending` serves: open requests, without the secrets their commands carry. */
+export function pendingPermissionsView(
+  permissions: readonly PendingBrokerPermission[],
+  filter: { id?: string; sessionId?: string } = {},
+): PendingBrokerPermission[] {
+  return permissions
+    .filter((item) => !filter.id || item.id === filter.id)
+    .filter((item) => !filter.sessionId || item.sessionId === filter.sessionId || item.harnessSessionId === filter.sessionId)
+    .map((item) => ({
+      ...item,
+      text: redactPromptText(item.text),
+      title: redactPromptText(item.title),
+      detail: item.detail === null ? null : redactPromptText(item.detail),
+    }));
+}
+
 export type PermissionReattachment = { prompt?: ManagedPermissionPrompt; sessionOpen: boolean };
-type PermissionRequest = { sessionId: string; projectRoot: string; version: string; invocationId?: string; nodeId?: string; native?: Record<string, unknown> };
+type PermissionRequest = { sessionId: string; projectRoot: string; version: string; invocationId?: string; flightId?: string; harnessSessionId?: string;
+  decisions?: PermissionDecision[]; nodeId?: string; native?: Record<string, unknown> };
 type Pending = {
   invocationId: string;
   prompt: ManagedPermissionPrompt;
@@ -137,6 +166,8 @@ type Pending = {
   done: boolean;
   adopted?: boolean;
   flightWaiting?: boolean;
+  /** Set while this prompt holds its flight, so the flight can show it again when another prompt settles. */
+  waitDetail?: PermissionWaitDetail;
   held?: boolean;
   autoApplyAt?: number;
   autoApplyTimer?: ReturnType<typeof setTimeout>;
@@ -240,6 +271,8 @@ export class BrokerPermissionService {
             : view?.view === "turn.approve.tool"
               ? (view.summary?.trim() || view.tool?.trim() || null)
               : (req.projectRoot || null);
+      const blocker = summarizePermissionBlocker(prompt ?? { text: record.summary });
+      const harnessSessionId = prompt?.harnessSessionId ?? req.harnessSessionId;
       return {
         id,
         sessionId: prompt?.sessionId ?? req.sessionId,
@@ -251,6 +284,13 @@ export class BrokerPermissionService {
         ...(risk ? { risk } : {}),
         actionKind,
         detail,
+        ...(harnessSessionId ? { harnessSessionId } : {}),
+        invocationId: req.invocationId ?? null,
+        flightId: req.flightId ?? null,
+        decisions: [...(prompt?.decisions ?? req.decisions ?? [])],
+        summary: blocker.summary,
+        auth: blocker.auth,
+        actionUrl: blocker.actionUrl ?? null,
         createdAt: record.createdAt,
       };
     };
@@ -392,12 +432,8 @@ export class BrokerPermissionService {
           throw error;
         }
       }
-      const waitDetail: PermissionWaitDetail = {
-        ...summarizePermissionBlocker(prompt),
-        version: prompt.version,
-        sessionId: prompt.sessionId,
-        ...(prompt.harness ? { harness: prompt.harness } : {}),
-      };
+      const waitDetail = permissionWaitDetail(prompt);
+      if (!pending.done) pending.waitDetail = waitDetail;
       if (!pending.done && deputyEligible && deputyId && automatic && this.deps.consultDeputy) {
         await this.deps.transition(invocation.id, "waiting", id, waitDetail);
         const timeoutMs = Math.max(10, this.deps.deputyTimeoutMs ?? DEFAULT_DEPUTY_TIMEOUT_MS);
@@ -475,7 +511,7 @@ export class BrokerPermissionService {
         }
       }
       if (pending.error) throw pending.error;
-      await this.deps.transition(invocation.id, "running", null);
+      await this.releaseFlight(invocation.id);
     } catch (error) {
       pending.error ??= error instanceof Error ? error : new Error(String(error));
       if (!pending.done) {
@@ -521,12 +557,7 @@ export class BrokerPermissionService {
       ? Math.round(input.autoApplyDelayMs)
       : 0;
     const autoApplyAt = delayMs > 0 ? this.now() + delayMs : undefined;
-    const waitDetail: PermissionWaitDetail = {
-      ...summarizePermissionBlocker(prompt),
-      version: prompt.version,
-      sessionId: prompt.sessionId,
-      ...(prompt.harness ? { harness: prompt.harness } : {}),
-    };
+    const waitDetail = permissionWaitDetail(prompt);
     const record: QuestionRecord = {
       id, kind: "question", state: "open", acceptanceState: "none",
       title: "Permission request", summary: prompt.text,
@@ -564,8 +595,10 @@ export class BrokerPermissionService {
     const transitionWaiting = async () => {
       if (!activeInvocation?.invocationId || pending.done || pending.flightWaiting) return;
       pending.flightWaiting = true;
+      pending.waitDetail = waitDetail;
       await this.deps.transition(activeInvocation.invocationId, "waiting", id, waitDetail).catch(() => {
         pending.flightWaiting = false;
+        pending.waitDetail = undefined;
       });
     };
     const logAsked = (current: QuestionRecord) => this.log({
@@ -685,8 +718,16 @@ export class BrokerPermissionService {
     }
     if (pending?.flightWaiting && pending.invocationId) {
       pending.flightWaiting = false;
-      await this.deps.transition(pending.invocationId, "running", null).catch(() => undefined);
+      await this.releaseFlight(pending.invocationId).catch(() => undefined);
     }
+  }
+
+  /** A harness can show several prompts at once. The flight runs again when none of them holds it. */
+  private async releaseFlight(invocationId: string): Promise<void> {
+    const next = [...this.pending].find(([, pending]) =>
+      !pending.done && pending.waitDetail && pending.invocationId === invocationId);
+    if (next) await this.deps.transition(invocationId, "waiting", next[0], next[1].waitDetail);
+    else await this.deps.transition(invocationId, "running", null);
   }
 
   /** Audit failure never blocks a decision: the record already carries it. */
@@ -865,7 +906,7 @@ export class BrokerPermissionService {
       pending.resolveSettled();
       if (pending.flightWaiting && pending.invocationId) {
         pending.flightWaiting = false;
-        await this.deps.transition(pending.invocationId, "running", null).catch(() => undefined);
+        await this.releaseFlight(pending.invocationId).catch(() => undefined);
       }
       this.logAnswer(id, pending.prompt, decision, true, automatic, via);
     } catch (error) {
@@ -1039,6 +1080,16 @@ export class BrokerPermissionService {
     await this.deps.record({ ...record, state, answer, ...attributed,
       nextMoveOwnerId: undefined, closedAt: now, updatedAt: now });
   }
+}
+
+function permissionWaitDetail(prompt: ManagedPermissionPrompt): PermissionWaitDetail {
+  return {
+    ...summarizePermissionBlocker(prompt),
+    version: prompt.version,
+    sessionId: prompt.sessionId,
+    decisions: prompt.decisions,
+    ...(prompt.harness ? { harness: prompt.harness } : {}),
+  };
 }
 
 function permissionRequest(record: QuestionRecord): PermissionRequest | undefined {

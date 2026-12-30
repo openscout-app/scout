@@ -217,6 +217,7 @@ describe("broker turn actuator", () => {
       method: null,
       transport: "claude_stream_json",
       reason: "steer_unsupported",
+      detail: "Not sent: a Claude stream-json session takes no input during a turn.",
     });
   });
 

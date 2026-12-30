@@ -10,10 +10,13 @@ import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { parseDecideArgs, parsePendingArgs, runPermissionsDecide, runPermissionsPending, type DecideOptions, type PendingOptions } from "../permission-requests.ts";
 
 export function renderPermissionsCommandHelp(): string {
   return [
     "Usage:",
+    "  scout permissions pending [--session <id>] [--json]",
+    "  scout permissions decide <request id> --decision once|project|deny [--version <version>] [--json]",
     "  scout permissions log [--since 7d] [--decision approved|asked|denied|closed|answered]",
     "                        [--agent <id or name>] [--rule <rule>] [--tool <tool>] [--project <path>] [--signal <name>] [--limit N] [--json]",
     "  scout permissions stats [--since 7d] [--agent <id or name>] [--project <path>] [--json]",
@@ -28,6 +31,13 @@ export function renderPermissionsCommandHelp(): string {
     "  scout permissions classifier [--provider auto|jev|xai|openai|anthropic|openrouter|custom]",
     "                               [--model <name>] [--endpoint <url>] [--enable|--disable]",
     "                               [--api-key-env <ENV_VAR>] [--clear-key] [--test] [--json]",
+    "",
+    "pending lists the prompts sessions on this machine wait on: what each asks, the task it",
+    "holds, the decisions its harness offers and any sign-in URL. Anyone local can read it.",
+    "",
+    "decide answers one. Only the operator can: the runtime refuses it without operator proof,",
+    "and it refuses in an agent's shell. --version names the prompt you read, so a changed",
+    "prompt refuses the answer; without it the answer goes to the prompt open now.",
     "",
     "mode shows or sets the mode outside every grant: auto (Turbo) answers what no rule",
     "covers, default asks. Only the operator sets it; each change goes in the record.",
@@ -73,8 +83,10 @@ export type ChainOptions =
   | { action: "revoke" | "stop"; id: string };
 
 type Options = {
-  command: "log" | "stats" | "advise" | "rules" | "dry-run" | "mode" | "classifier" | "chain";
+  command: "log" | "stats" | "advise" | "rules" | "dry-run" | "mode" | "classifier" | "chain" | "pending" | "decide";
   chain?: ChainOptions;
+  pending?: PendingOptions;
+  decide?: DecideOptions;
   query: URLSearchParams;
   local: boolean;
   /** For `mode`: the mode to set; absent only reads it. */
@@ -147,6 +159,8 @@ function parse(args: string[]): Options | "help" {
   if (!args.length || args.includes("--help") || args.includes("-h")) return "help";
   const [command, ...rest] = args;
   if (command === "chain") return { command, query: new URLSearchParams(), local: false, chain: parseChainArgs(rest) };
+  if (command === "pending") return { command, query: new URLSearchParams(), local: false, pending: parsePendingArgs(rest) };
+  if (command === "decide") return { command, query: new URLSearchParams(), local: false, decide: parseDecideArgs(rest) };
   if (command !== "log" && command !== "stats" && command !== "advise" && command !== "rules" && command !== "dry-run" && command !== "mode" && command !== "classifier") {
     throw new ScoutCliError(`unknown permissions command ${command} (see scout permissions --help)`);
   }
@@ -353,6 +367,8 @@ export async function runPermissionsCommand(context: ScoutCommandContext, args: 
   const socketPath = context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined;
   const signal = AbortSignal.timeout(15_000);
   const path = (route: string) => `${route}${options.query.size ? `?${options.query}` : ""}`;
+  if (options.pending) return runPermissionsPending(context, { baseUrl, socketPath, signal }, options.pending);
+  if (options.decide) return runPermissionsDecide(context, { baseUrl, socketPath, signal }, options.decide);
   if (options.command === "log") {
     const result = await requestScoutBrokerJson<{ records: Row[] }>(baseUrl, path("/v1/permissions/log"), { method: "GET", socketPath, signal });
     context.output.writeValue(result, (value) => value.records.length ? value.records.map(renderRow).join("\n") : "No permission decisions in that window.");

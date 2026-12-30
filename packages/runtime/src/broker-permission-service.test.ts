@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { assertValidCollaborationRecord, type FlightRecord, type InvocationRequest, type QuestionRecord } from "@openscout/protocol";
+import { assertValidCollaborationRecord, projectFlightRecord, type FlightRecord, type InvocationRequest, type QuestionRecord } from "@openscout/protocol";
 import { BrokerPermissionService, PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, isDeputyEligiblePermission, permissionAnswerVia, type DeputyConsultationInput, type DeputyPermissionDecision, type PermissionDecisionLog, type PermissionReattachment } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, withManagedPermissionContext } from "./managed-permission.js";
 import { parseTmuxPermission, tmuxPermissionPrompt, waitForTmuxPermission } from "./tmux-permission.js";
@@ -8,6 +8,7 @@ import { decideNativeToolSupervisor as superviseNative, type PermissionSuperviso
 import { acpPermissionTool as mapAcp } from "./acp-permission-tool.js";
 import { consultLiveDeputy, deputyLedgerEntryForPermission, withSwarmDeputy } from "./broker-permission-deputy.js";
 import { DeputyLedger } from "./deputy-ledger.js";
+import { permissionWaitPatch } from "./broker-blocked-reply.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import { planNativeWorkSwarm } from "./broker-board-swarm.js";
 import * as fs from "node:fs";
@@ -1135,5 +1136,65 @@ describe("the decision record", () => {
 
     await service.withdraw(req2, "Answered in terminal");
     expect(transitions[3]).toEqual({ invocationId: "inv-live", state: "running", requestId: null, detail: undefined });
+  });
+});
+
+describe("prompts on one flight", () => {
+  function linked() {
+    const records = new Map<string, QuestionRecord>();
+    let flight = { id: "flt-live", invocationId: "inv-live", requesterId: "operator", targetAgentId: "worker", state: "running" } as FlightRecord;
+    let count = 0;
+    const service = new BrokerPermissionService({
+      operatorId: "operator", nodeId: "node", createId: () => `permission-${++count}`,
+      record: async record => { records.set(record.id, record); }, read: id => records.get(id), requests: () => [...records.values()],
+      flight: () => flight, invocationForSession: () => ({ invocationId: "inv-live", flightId: "flt-live" }), localInvocation: () => true,
+      reattach: async () => ({ sessionOpen: false }), notify: () => undefined, sleep: async () => undefined,
+      transition: async (_, state, requestId, detail) => {
+        const patch = permissionWaitPatch(flight, state, requestId, "operator", count, detail);
+        flight = projectFlightRecord({ ...flight, state: patch.state, metadata: { ...flight.metadata, ...patch.metadata } } as FlightRecord);
+      },
+    });
+    const ask = (version: string, command: string, text = command) => service.raise({
+      actorId: "worker", native: { harness: "claude", toolName: "Bash" },
+      prompt: { sessionId: "claude-live", projectRoot: "/work/app", harness: "claude", text, version, decisions: ["once", "deny"],
+        view: { view: "turn.approve.command", command }, isCurrent: async () => true, answer: async () => undefined },
+    });
+    return { service, ask, records, flight: () => flight };
+  }
+
+  test("two at once keep the flight waiting until both are settled, in either order", async () => {
+    for (const order of [[0, 1], [1, 0]] as const) {
+      const h = linked();
+      const ids = [await h.ask("v-1", "make one"), await h.ask("v-2", "make two")];
+      expect(h.flight().waitingOn).toMatchObject({ requestRef: ids[1], summary: "Bash: make two" });
+      const [first, last] = order;
+      await h.service.decide(ids[first]!, `v-${first + 1}`, "once");
+      expect(h.flight()).toMatchObject({ state: "waiting", waitingOn: { requestRef: ids[last] },
+        metadata: { permissionRequestId: ids[last], permissionVersion: `v-${last + 1}`, permissionDecisions: ["once", "deny"] } });
+      await h.service.withdraw(ids[last]!, "Answered in terminal");
+      expect(h.flight().state).toBe("running");
+      expect(h.flight().waitingOn).toBeUndefined();
+    }
+  });
+
+  test("the pending list says which flight a prompt holds, what it offers and how to sign in", async () => {
+    const h = linked();
+    const id = await h.ask("v-1", "gh auth login --web", "Enter the code ABCD-1234 at https://example.com/login/device");
+    expect(h.service.listPending()).toEqual([expect.objectContaining({
+      id, version: "v-1", sessionId: "claude-live", invocationId: "inv-live", flightId: "flt-live", decisions: ["once", "deny"],
+      actionKind: "command", title: "Approve Command", detail: "gh auth login --web", summary: "Bash: gh auth login --web",
+      auth: true, actionUrl: "https://example.com/login/device", createdAt: h.records.get(id)!.createdAt,
+    })]);
+    await h.service.decide(id, "v-1", "deny");
+    expect(h.service.listPending()).toEqual([]);
+  });
+
+  test("a request a restart left without its waiter still lists its flight and decisions", () => {
+    const h = harness();
+    orphan(h, tool, { decisions: ["once", "project", "deny"], harnessSessionId: "native-1" });
+    expect(h.service.listPending()).toEqual([expect.objectContaining({
+      id: "permission-0", invocationId: "inv", flightId: "flt", harnessSessionId: "native-1",
+      decisions: ["once", "project", "deny"], auth: false, actionUrl: null,
+    })]);
   });
 });

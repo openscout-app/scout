@@ -156,7 +156,7 @@ export function validateTaskReply(reply: Pick<ScoutTaskReply, "ref" | "to" | "pr
   }
   if (reply.to && (reply.progress || reply.failed || reply.waitingOn !== undefined)) throw new Error("--progress, --failed and --waiting-on require --ref <task>");
   if (reply.waitingOn !== undefined && !parseReplyWaitingOn(reply.waitingOn)) {
-    throw new Error(`--waiting-on takes permission, question or review, and a summary of up to ${FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH} characters`);
+    throw new Error(`--waiting-on takes permission, question, review or auth, and a summary of up to ${FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH} characters. An actionUrl must be https, or http on loopback, and carry no credential.`);
   }
   const pointProblems = replyPointProblems(reply.points);
   if (pointProblems.length) throw new Error(`reply points are not valid:\n- ${pointProblems.join("\n- ")}`);

@@ -11,6 +11,7 @@ import {
   trueMetadataActivityAt,
 } from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
+import { steerRecovery, steerRefusalText, type SteerRecovery } from "./broker-steer-recovery.js";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
@@ -157,7 +158,7 @@ import { createMeshPing } from "./mesh-ping.js";
 import { createMeshPeerRead } from "./mesh-peer-read.js";
 import { createSignedNodeCardCache } from "./signed-node-card-cache.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
-import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
+import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, readScoutNodeBuild, type PeerRejectionRecord, type ScoutNodeBuild } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
 import { createScoutRuntime } from "@openscout/adapters";
 import { MeshForwarder } from "@openscout/mesh";
@@ -579,6 +580,8 @@ import {
   isInactiveLocalAgent,
 } from "./broker-endpoint-selection.js";
 import { readMeshNodeState } from "./mesh-node-state.js";
+import { loadScoutNodeBuild } from "./node-build.js";
+import { describePeerErrorBody, readPeerErrorText } from "./peer-rejection.js";
 import { searchLocalSessionKnowledge } from "./knowledge/session-search.js";
 import { BrokerHomeService } from "./broker-home-service.js";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
@@ -1239,9 +1242,34 @@ const daemonMeshPeerFetch = createMeshPeerFetch({
   loadIdentity: () => nodeIdentity,
   trustedPeers: (baseUrl) => trustedPeersForBrokerBaseUrl(baseUrl),
   onConflictResolved: holdStalePeerKeys,
-  onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
+  onVerifiedPeerCard: (card) => {
+    notePresentedPeerVersion(card);
+    learnPeerPqKeyFromCard(card);
+  },
   localNodeCard: () => currentSignedNodeCard(),
 });
+
+/**
+ * The version in the last card each enrolled peer presented. A node record can
+ * be older: with direct discovery off, only its liveness is refreshed. A card is
+ * self-signed, so only an enrolled key may speak for its node.
+ */
+const presentedPeerVersions = new Map<string, string>();
+function notePresentedPeerVersion(card: SignedNodeCard): void {
+  try {
+    const peerNodeId = trustedPeerStore?.trustedPeer(card.keyId)?.nodeId;
+    if (peerNodeId) presentedPeerVersions.set(peerNodeId, card.version);
+  } catch {
+    // Only a diagnosis reads this; a send never waits on it.
+  }
+}
+
+function reportedBuildForNode(peerNodeId: string): ScoutNodeBuild {
+  const recorded = readScoutNodeBuild(runtime.node(peerNodeId));
+  const presented = readScoutNodeBuild({ version: presentedPeerVersions.get(peerNodeId) });
+  // A recorded commit belongs to the recorded version, not to a newer one.
+  return !presented.version || presented.version === recorded.version ? recorded : presented;
+}
 
 // Scout 0.7.2: a peer enrolled before 0.7.2 has no ML-DSA-65 key on file;
 // learn it from its verified hybrid card (bound by the enrolled Ed25519 key).
@@ -1384,6 +1412,7 @@ const meshForwardingService = new BrokerMeshForwardingService({
   nodeId,
   runtime,
   currentLocalNode,
+  buildForNode: reportedBuildForNode,
   invocationFor: (invocationId) => knownInvocations.get(invocationId),
   endpointForAgent: (agentId) => homeEndpointForAgent(runtime.peek(), agentId),
   projectRootForTarget: brokerTargetProjectRoot,
@@ -2322,6 +2351,12 @@ if (!localAdminKey && !localIrohEntrypoint) {
   }
 }
 
+/** The build fields of this node's record. A field this runtime cannot establish is left out. */
+function advertisedNodeBuild(): Pick<NodeDefinition, "version" | "buildSha"> {
+  const { version, buildSha } = loadScoutNodeBuild();
+  return { ...(version ? { version } : {}), ...(buildSha ? { buildSha } : {}) };
+}
+
 const localNode: NodeDefinition = {
   id: nodeId,
   meshId,
@@ -2333,6 +2368,7 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
+  ...advertisedNodeBuild(),
   capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), RUN_CONTRACT_SCHEMA, WORK_COVERAGE_CAPABILITY, ...(sqliteDisabled ? [] : [WATCH_SETUPS_CAPABILITY]), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
@@ -5172,8 +5208,8 @@ async function dispatchAcceptedInvocation(invocation: InvocationRequest): Promis
   await invocationDispatchService.dispatchAcceptedInvocation(invocation);
 }
 
-async function failAcceptedInvocation(invocation: InvocationRequest, detail: string): Promise<void> {
-  await invocationDispatchService.failAcceptedInvocation(invocation, detail);
+async function failAcceptedInvocation(invocation: InvocationRequest, detail: string, rejection?: PeerRejectionRecord): Promise<void> {
+  await invocationDispatchService.failAcceptedInvocation(invocation, detail, rejection);
 }
 
 const peerDelivery: PeerDeliveryWorker = createPeerDeliveryWorker({
@@ -5183,6 +5219,7 @@ const peerDelivery: PeerDeliveryWorker = createPeerDeliveryWorker({
   localNode: currentLocalNode,
   localNodeId: nodeId,
   nodeFor: (id) => runtime.node(id),
+  buildForNode: reportedBuildForNode,
   agentFor: (id) => runtime.agent(id),
   invocationFor: (id) => knownInvocations.get(id),
   recordDelivery: recordDeliveryDurably,
@@ -5986,7 +6023,7 @@ const taskService = new BrokerTaskService({
           throw new ProvenRequestFailure(refusal.detail, refusal.error, refusal.evidence);
         }
       }
-      throw new Error(`task home rejected request (${response.status}): ${await response.text()}`);
+      throw new Error(`task home rejected request (${response.status}): ${describePeerErrorBody(await readPeerErrorText(response)) ?? "no reason given"}`);
     }
     return response.json();
   },
@@ -6297,6 +6334,7 @@ const brokerService = createBrokerCoreService({
     snapshot: () => runtime.peek(),
     nodeId,
     meshId,
+    build: loadScoutNodeBuild(),
     actorDisplayName: brokerActorDisplayName,
     sessionNamer: sessionNameService ? () => sessionNameService.endpointNamer() : undefined,
   }, query),
@@ -7217,6 +7255,7 @@ async function steerBrokerFlight(
       transport: string | null;
       reason?: string;
       detail: string;
+      recovery?: SteerRecovery;
     }
 > {
   const prompt = options.prompt.trim();
@@ -7319,6 +7358,8 @@ async function steerBrokerFlight(
         || code === "no_live_surface"
         || code === "invalid_prompt"
       ) ? code : "steer_failed";
+      // This host's copy of the flight, so an older peer's refusal still says what to do.
+      const recovery = mappedCode === "steer_unsupported" ? steerRecovery(flight) : undefined;
       return {
         ok: false,
         steered: false,
@@ -7327,9 +7368,12 @@ async function steerBrokerFlight(
         method: typeof payload?.method === "string" ? payload.method : null,
         transport: typeof payload?.transport === "string" ? payload.transport : null,
         ...(typeof payload?.reason === "string" ? { reason: payload.reason } : {}),
-        detail: typeof payload?.detail === "string"
-          ? payload.detail
-          : `Remote host ${remoteHome} refused flight steer (${response.status}).`,
+        detail: recovery
+          ? steerRefusalText(`Not sent: ${remoteHome} did not accept input during the turn.`, recovery)
+          : typeof payload?.detail === "string"
+            ? payload.detail
+            : `Remote host ${remoteHome} refused flight steer (${response.status}).`,
+        ...(recovery ? { recovery } : {}),
       };
     } catch (error) {
       return {
@@ -7386,6 +7430,8 @@ async function steerBrokerFlight(
     || steered.reason === "no_live_surface"
     || steered.reason === "invalid_prompt"
   ) ? steered.reason : "steer_failed";
+  const detail = steered.detail ?? `Could not steer flight ${flight.id}.`;
+  const recovery = code === "steer_unsupported" ? steerRecovery(flight) : undefined;
   return {
     ok: false,
     steered: false,
@@ -7394,7 +7440,8 @@ async function steerBrokerFlight(
     method: steered.method,
     transport: steered.transport,
     ...(steered.reason ? { reason: steered.reason } : {}),
-    detail: steered.detail ?? `Could not steer flight ${flight.id}.`,
+    detail: recovery ? steerRefusalText(detail, recovery) : detail,
+    ...(recovery ? { recovery } : {}),
   };
 }
 
