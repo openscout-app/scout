@@ -28,18 +28,18 @@ const LOCAL_AGENTS = `${RUNTIME}/local-agents.ts`;
  * @type {{ entry: string, maxFiles: number, forbid: string[], allow?: string[] }[]}
  */
 export const ENTRY_BUDGETS = [
-  { entry: "packages/protocol/src/index.ts", maxFiles: 154, forbid: ["packages/runtime/", "packages/cli/", "packages/pairing/"] },
+  { entry: "packages/protocol/src/index.ts", maxFiles: 156, forbid: ["packages/runtime/", "packages/cli/", "packages/pairing/"] },
   { entry: "packages/client/src/index.ts", maxFiles: 5, forbid: [DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/client.ts`, maxFiles: 334, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/config.ts`, maxFiles: 181, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/daemon.ts`, maxFiles: 225, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/client.ts`, maxFiles: 336, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/config.ts`, maxFiles: 183, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/daemon.ts`, maxFiles: 227, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/extensions.ts`, maxFiles: 14, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   // This facade re-exports local-agents.ts.
-  { entry: `${RUNTIME}/facades/harnesses.ts`, maxFiles: 478, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE] },
-  { entry: `${RUNTIME}/facades/mesh.ts`, maxFiles: 231, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/routing.ts`, maxFiles: 201, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/setup.ts`, maxFiles: 331, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/storage.ts`, maxFiles: 307, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/harnesses.ts`, maxFiles: 480, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE] },
+  { entry: `${RUNTIME}/facades/mesh.ts`, maxFiles: 233, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/routing.ts`, maxFiles: 203, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/setup.ts`, maxFiles: 333, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/storage.ts`, maxFiles: 309, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
 ];
 
 /** `export * from` statements in the runtime root. The count may only go down. */

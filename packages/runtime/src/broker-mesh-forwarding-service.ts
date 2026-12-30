@@ -14,8 +14,10 @@ import {
   type MessageRecord,
   type NodeDefinition,
   type ScoutDispatchUnavailableTarget,
+  type ScoutNodeBuild,
   collaborationRequesterId,
   isWorkItem,
+  readScoutNodeBuild,
 } from "@openscout/protocol";
 
 import {
@@ -33,6 +35,8 @@ import {
 import { meshPeerFetch, type MeshPeerFetch } from "./mesh-peer-client.js";
 import { endpointCandidateState } from "./broker-endpoint-selection.js";
 import { isReachableRemoteBrokerUrl, isRoutableBrokerUrl } from "./broker-url.js";
+import { PeerRejectedError } from "./peer-rejected-error.js";
+import { describePeerErrorBody, diagnosePeerRejection, readPeerErrorText } from "./peer-rejection.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 
 export { isReachableRemoteBrokerUrl } from "./broker-url.js";
@@ -66,6 +70,8 @@ export type BrokerMeshForwardingServiceDeps = {
   nodeId: string;
   runtime: BrokerMeshForwardingRuntime;
   currentLocalNode: () => NodeDefinition;
+  /** The build a peer last reported. Defaults to its node record. */
+  buildForNode?: (nodeId: string) => ScoutNodeBuild;
   invocationFor: (invocationId: string) => InvocationRequest | undefined;
   endpointForAgent: (agentId: string) => AgentEndpoint | null;
   projectRootForTarget: (agent: AgentDefinition, endpoint: AgentEndpoint | null) => string | null;
@@ -163,7 +169,9 @@ export async function postMeshPeerJson<TResponse>(
   });
 
   if (!response.ok) {
-    throw new Error(`${path} returned ${response.status}: ${await response.text()}`);
+    // Callers match on `returned <status>:`. The rest is the peer's text, made safe to show.
+    const said = describePeerErrorBody(await readPeerErrorText(response));
+    throw new Error(`${path} returned ${response.status}: ${said ?? "no reason given"}`);
   }
 
   return await response.json() as TResponse;
@@ -251,6 +259,22 @@ export class BrokerMeshForwardingService {
     return { conversation, authorityNode };
   }
 
+  /** Run one send. A refusal leaves here with both builds compared. */
+  private async sendToAuthority<T>(authorityNode: NodeDefinition, send: () => Promise<T>): Promise<T> {
+    try {
+      return await send();
+    } catch (error) {
+      if (error instanceof PeerRejectedError) {
+        error.rejection = diagnosePeerRejection(error, {
+          localBuild: readScoutNodeBuild(this.deps.currentLocalNode()),
+          peerBuild: this.deps.buildForNode?.(authorityNode.id) ?? readScoutNodeBuild(authorityNode),
+          peerName: authorityNode.name,
+        });
+      }
+      throw error;
+    }
+  }
+
   async forwardConversationMessageToAuthority(
     message: MessageRecord,
   ): Promise<MeshMessageAuthorityForwardResult> {
@@ -262,7 +286,7 @@ export class BrokerMeshForwardingService {
     const bundle = buildMeshMessageBundle(this.deps.runtime.peek(), this.deps.currentLocalNode(), message, {
       bindings: this.deps.runtime.bindingsForConversation(authority.conversation.id),
     });
-    const result = await this.forwardMessage(authority.authorityNode, bundle);
+    const result = await this.sendToAuthority(authority.authorityNode, () => this.forwardMessage(authority.authorityNode, bundle));
     return {
       forwarded: true,
       authorityNodeId: authority.conversation.authorityNodeId,
@@ -289,7 +313,7 @@ export class BrokerMeshForwardingService {
       this.deps.currentLocalNode(),
       record,
     );
-    const result = await this.forwardCollaborationRecord(authority.authorityNode, bundle);
+    const result = await this.sendToAuthority(authority.authorityNode, () => this.forwardCollaborationRecord(authority.authorityNode, bundle));
     return {
       forwarded: true,
       authorityNodeId: authority.conversation.authorityNodeId,
@@ -316,7 +340,7 @@ export class BrokerMeshForwardingService {
       event,
       record,
     );
-    const result = await this.forwardCollaborationEvent(authority.authorityNode, bundle);
+    const result = await this.sendToAuthority(authority.authorityNode, () => this.forwardCollaborationEvent(authority.authorityNode, bundle));
     return {
       forwarded: true,
       authorityNodeId: authority.conversation.authorityNodeId,

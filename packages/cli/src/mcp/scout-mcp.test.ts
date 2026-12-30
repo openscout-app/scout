@@ -1125,6 +1125,7 @@ describe("createScoutMcpServer", () => {
         receivedMachine = machine;
         return {
           howTo: "Start work on another machine with `scout ask --on`.",
+          localBuild: { version: "0.11.2", buildSha: null },
           machines: [
             {
               host: "arts-mini", nodeId: "arts-mini-openscout", nodeName: "arts-mini", local: true,
@@ -1135,6 +1136,7 @@ describe("createScoutMcpServer", () => {
             },
             {
               host: "archie", nodeId: "archie-openscout", nodeName: "archie", local: false,
+              build: { version: "0.10.0", buildSha: null }, drift: "behind",
               reach: "answering",
               activity: { agents: 1, working: 0, liveSessions: 0, runningWork: 0 },
               projects: { total: 1, truncated: false, items: [{ root: "/home/guest/renders/arsenal-x", name: "arsenal-x", agents: 1, liveSessions: 0 }] },
@@ -1151,8 +1153,13 @@ describe("createScoutMcpServer", () => {
     const text = (result.content as Array<{ text: string }>)[0]!.text;
     expect(text).toContain("arts-mini (this machine): 1 working · 2 live sessions · projects: /Users/you/dev/openscout");
     expect(text).toContain("archie: quiet · projects: /home/guest/renders/arsenal-x");
+    expect(text).toContain(" · Scout 0.10.0 is behind this machine's 0.11.2; run `scout update` there");
     expect(text).toContain("hutch: no answer (no answer in 3s) · next: `scout mesh doctor`");
     expect(result.structuredContent).toMatchObject({ machines: [{ host: "arts-mini" }, { host: "archie" }, { host: "hutch", reach: "no_answer" }] });
+    expect(result.structuredContent).toMatchObject({
+      localBuild: { version: "0.11.2" },
+      machines: [{}, { build: { version: "0.10.0" }, drift: "behind" }, {}],
+    });
   });
 
   test("both discovery tools use the MCP broker rather than the process default", async () => {

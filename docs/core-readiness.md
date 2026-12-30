@@ -77,6 +77,13 @@ The runtime check uses the shared core assessor. Runtime inspection reports
 executable presence, not authenticated readiness. Native and probe diagnostics
 are separate observations, not prerequisites in the core report.
 
+`mesh-versions` compares the Scout build of each machine that answers with this
+runtime's build. It reports drift, but drift does not fail the check. A machine
+that does not answer, or does not report a build, counts as unknown.
+`scout hosts` shows a build only when it differs from this one. `scout hosts --json`
+and MCP `host_list` give each machine's `build` and `drift`: `behind`, `ahead`,
+`different`, `match` or `unknown`.
+
 Detailed plain output retains project inventory, broker service status, public
 runtime capabilities, system probes, and native daemon diagnostics. It also
 renders the core report's individual checks. Private app dependency checks are

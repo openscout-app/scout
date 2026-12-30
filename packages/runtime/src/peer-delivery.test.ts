@@ -10,6 +10,7 @@ import type {
   FlightRecord,
   InvocationRequest,
   NodeDefinition,
+  PeerRejectionRecord,
 } from "@openscout/protocol";
 
 import {
@@ -86,7 +87,7 @@ interface Harness {
   deliveries: Map<string, DeliveryIntent>;
   attempts: Map<string, Array<{ attempt: number; status: string; metadata?: Record<string, unknown> }>>;
   flights: FlightRecord[];
-  failedInvocations: Array<{ invocation: InvocationRequest; detail: string }>;
+  failedInvocations: Array<{ invocation: InvocationRequest; detail: string; rejection?: PeerRejectionRecord }>;
   setNow: (ms: number) => void;
   setForward: (
     impl: (target: MeshForwardTarget) => Promise<{ ok: true; flight: FlightRecord; duplicate?: boolean }>,
@@ -106,7 +107,7 @@ function makeHarness(opts: {
     Array<{ attempt: number; status: string; metadata?: Record<string, unknown> }>
   >();
   const flights: FlightRecord[] = [];
-  const failedInvocations: Array<{ invocation: InvocationRequest; detail: string }> = [];
+  const failedInvocations: Harness["failedInvocations"] = [];
 
   let currentTime = 0;
   let invocation = opts.invocation;
@@ -168,8 +169,8 @@ function makeHarness(opts: {
       if (eligible && !eligible()) return;
       flights.push(flight);
     },
-    failInvocation: async (inv, detail) => {
-      failedInvocations.push({ invocation: inv, detail });
+    failInvocation: async (inv, detail, rejection) => {
+      failedInvocations.push({ invocation: inv, detail, ...(rejection ? { rejection } : {}) });
     },
     forward: async (brokerUrl) => {
       if (!forwardImpl) throw new Error("forward impl not configured");
@@ -387,6 +388,52 @@ describe("peer-delivery outbox worker", () => {
     expect(harness.failedInvocations).toHaveLength(1);
     expect(harness.failedInvocations[0]?.detail).toContain("rejected");
     expect(harness.failedInvocations[0]?.detail).toContain("unknown_node");
+  });
+
+  test("a refusal by a peer on an older build records both builds and what to update", async () => {
+    const invocation = makeInvocation("inv-drift", "scout.main.mini");
+    const peer = { ...makeNode("mini-node", "http://10.0.0.2:65501"), version: "0.10.0" };
+    const harness = makeHarness({ invocation, peer });
+    harness.deps.localNode = () => ({ ...makeNode("local-node"), version: "0.11.2" });
+    harness.setForward(async (target) => {
+      throw new PeerRejectedError("peer broker rejected request: 422 Unprocessable Entity (invalid_bundle)", targetErrorUrl(target), 422, "Unprocessable Entity",
+        JSON.stringify({ error: "invalid_bundle", detail: "unknown field runContract" }));
+    });
+
+    const worker = createPeerDeliveryWorker(harness.deps, { tickIntervalMs: 999_999 });
+    const delivery = await worker.enqueue(invocation, peer);
+    await worker.tick();
+
+    const expected = {
+      status: 422, code: "invalid_bundle", detail: "unknown field runContract", errorOrigin: "scout_version", retryable: false,
+      versionMismatch: true, drift: "behind", localBuild: { version: "0.11.2" }, peerBuild: { version: "0.10.0" },
+    };
+    const stored = harness.deliveries.get(delivery.id);
+    expect(stored?.status).toBe("failed");
+    expect(stored?.metadata?.peerRejection).toMatchObject(expected);
+    expect(harness.attempts.get(delivery.id)?.at(-1)?.metadata?.peerRejection).toMatchObject(expected);
+    const failed = harness.failedInvocations[0]!;
+    expect(failed.rejection).toMatchObject(expected);
+    expect(failed.detail).toStartWith("peer broker rejected invocation: 422 Unprocessable Entity");
+    expect(failed.detail).toContain("Run `scout update` on mini-node");
+    expect(failed.detail).toEndWith("[origin=scout_version; retryable=false]");
+  });
+
+  test("the build a peer presented wins over its older node record", async () => {
+    const invocation = makeInvocation("inv-presented", "scout.main.mini");
+    const peer = { ...makeNode("mini-node", "http://10.0.0.2:65501"), version: "0.10.0" };
+    const harness = makeHarness({ invocation, peer });
+    harness.deps.localNode = () => ({ ...makeNode("local-node"), version: "0.11.2" });
+    harness.deps.buildForNode = () => ({ version: "0.11.2", buildSha: null });
+    harness.setForward(async (target) => {
+      throw new PeerRejectedError("refused", targetErrorUrl(target), 400, "Bad Request", "{\"error\":\"bad_request\",\"detail\":\"body is required\"}");
+    });
+
+    const worker = createPeerDeliveryWorker(harness.deps, { tickIntervalMs: 999_999 });
+    await worker.enqueue(invocation, peer);
+    await worker.tick();
+
+    expect(harness.failedInvocations[0]?.rejection).toMatchObject({ errorOrigin: "caller_input", versionMismatch: false, drift: "match" });
   });
 
   test("on PeerRejectedError 5xx, defers (treated like unreachable)", async () => {

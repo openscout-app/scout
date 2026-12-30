@@ -5,6 +5,7 @@ import {
   type InvocationRequest,
   type MessageRecord,
   type NodeDefinition,
+  type PeerRejectionRecord,
   type ScoutDispatchEnvelope,
   type ScoutDispatchRecord,
   type ScoutDispatchRequest,
@@ -430,6 +431,8 @@ export class BrokerInvocationDispatchService {
   readonly failAcceptedInvocation = async (
     invocation: InvocationRequest,
     detail: string,
+    /** Set when another machine refused the work, so clients can say why. */
+    rejection?: PeerRejectionRecord,
   ): Promise<void> => {
     const now = currentTime(this.deps);
     const existing = this.deps.runtime.flightForInvocation(invocation.id);
@@ -442,9 +445,14 @@ export class BrokerInvocationDispatchService {
       state: "failed",
       startedAt: existing?.startedAt ?? now,
       completedAt: now,
-      summary: detail,
+      summary: rejection ? detail.replace(/ \[origin=[^\]]*\]$/, "") : detail,
       error: detail,
-      metadata: { ...invocation.metadata, failureCause: "endpoint_lost" },
+      metadata: {
+        ...invocation.metadata,
+        // `endpoint_lost` advises a plain retry, which a refusal would meet again.
+        failureCause: rejection && !rejection.retryable ? "unknown" : "endpoint_lost",
+        ...(rejection ? { peerRejection: rejection } : {}),
+      },
     };
     await this.deps.recordFlight(failed);
     await this.deps.postInvocationStatusMessage(invocation, failed);

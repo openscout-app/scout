@@ -12,7 +12,7 @@ import {
 } from "./schemas.ts";
 import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./target-text.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
-import { classifyAskReceiptErrorOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
+import { classifyAskReceiptErrorOrigin, classifyFailedFlightOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 export { isScoutReplyContext, parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
@@ -718,7 +718,7 @@ export function buildInvocationLookupContent(input: {
   const pendingPermission = flightPermissionRequest(input.flight);
   const isTargetFailure = !replaced && (input.flight?.state === "failed" || input.flight?.state === "cancelled");
   const lookupErrorOrigin = isTargetFailure
-    ? { errorOrigin: "target_harness" as const, retryable: false }
+    ? classifyFailedFlightOrigin(input.flight)
     : !input.flight
       ? { errorOrigin: "caller_input" as const, retryable: false }
       : undefined;

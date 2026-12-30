@@ -134,7 +134,7 @@ describe("scout doctor exit codes and output contract", () => {
       const result = await runDoctorFixture(mode, []);
       expect(result.exitCode, result.stderr).toBe(expectedExit);
       expect(result.stdout).toContain(`Assessment: ${mode}`);
-      for (const name of ["runtimes", "native", "mesh-identity", "probes", "post-quantum", "wired"]) {
+      for (const name of ["runtimes", "native", "mesh-identity", "mesh-versions", "probes", "post-quantum", "wired"]) {
         expect(result.stdout).toContain(`${name}: Checked.`);
       }
       if (mode !== "ready") {
@@ -148,7 +148,7 @@ describe("scout doctor exit codes and output contract", () => {
       const lines = result.stdout.trim().split("\n").filter(Boolean);
       const complete = JSON.parse(lines.at(-1)!) as Record<string, unknown>;
       expect(complete.phase).toBe("complete");
-      for (const [key, name] of Object.entries({ runtimes: "runtimes", native: "native", identity: "mesh-identity",
+      for (const [key, name] of Object.entries({ runtimes: "runtimes", native: "native", identity: "mesh-identity", meshVersions: "mesh-versions",
         probes: "probes", pq: "post-quantum", wired: "wired" })) {
         expect(complete[key]).toMatchObject({ name, detail: "Checked." });
       }
