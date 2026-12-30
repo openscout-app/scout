@@ -1980,11 +1980,12 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         trimmedFlightId,
         {
           timeoutSeconds,
+          returnOnWaiting: true,
           ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
           ...(extra?.signal ? { signal: extra.signal } : {}),
         },
       );
-      waitStatus = "completed";
+      waitStatus = flight?.state === "completed" ? "completed" : "pending";
     } catch (error) {
       if (error instanceof ScoutFlightWaitError && error.flight) {
         flight = error.flight;

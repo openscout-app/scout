@@ -80,6 +80,13 @@ export type SessionBriefReadDeps = ObservedSessionReadDeps & {
   readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
   /** Optional persistent local swarm attribution store (cached incremental brief + FTS5). */
   attributionStore?: SessionAttributionStore | null;
+  /** Live pending permission prompts owned by the broker for a given native session ID. */
+  pendingPermissionsForSession?: (sessionId: string) => Array<{
+    id: string;
+    title: string;
+    detail: string | null;
+    text: string;
+  }>;
 };
 
 export class SessionBriefError extends Error {
@@ -1583,7 +1590,19 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
           nowMs,
         });
       }
-      deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, projected.activity.state);
+      const livePermissions = deps.pendingPermissionsForSession?.(row.identity.nativeSessionId) ?? [];
+      const livePermissionBlockers = livePermissions.map((perm) =>
+        `Waiting on permission (${perm.id}): ${redactAndClip(perm.detail ?? perm.title ?? perm.text, 160)}`,
+      );
+      const mergedBlockers = [
+        ...livePermissionBlockers,
+        ...projected.blockers.filter((b) => !livePermissionBlockers.includes(b)),
+      ];
+      const effectiveActivity = livePermissionBlockers.length > 0
+        ? { ...projected.activity, state: "waiting_for_approval" as const }
+        : projected.activity;
+
+      deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, effectiveActivity.state);
       const workspace = await readWorkspace(projected.cwd);
 
       const body: ObservedSessionBrief = {
@@ -1593,13 +1612,13 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         title: redactAndClip(row.title, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
         cwd: projected.cwd,
         ...(projected.model ? { model: projected.model } : {}),
-        activity: projected.activity,
+        activity: effectiveActivity,
         workspace,
         goal: projected.goal,
         latestIntent: projected.latestIntent,
         recentActions: projected.recentActions,
         touchedFiles: projected.touchedFiles,
-        blockers: projected.blockers,
+        blockers: mergedBlockers,
         coverage: {
           transcriptBytes,
           headTailTruncated,

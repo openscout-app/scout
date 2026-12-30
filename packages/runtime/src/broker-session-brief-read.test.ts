@@ -1389,4 +1389,43 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     expect(row.files).toEqual(["src/index.ts"]);
     expect(row.files.some((f) => f.includes('"'))).toBe(false);
   });
+
+  test("surfaces live pending broker permissions in brief blockers and flips activity to waiting_for_approval", async () => {
+    const transcriptPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "claude-perm-live", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+      { type: "user", timestamp: "2026-06-15T12:00:01Z", message: { role: "user", content: "Inspect repository status" } },
+      { type: "assistant", timestamp: "2026-06-15T12:00:05Z", message: { role: "assistant", content: "Running command now." } },
+    ]);
+    const cached = makeCache([
+      transcriptEntry({
+        source: "claude",
+        sessionId: "claude-perm-live",
+        transcriptPath,
+        cwd: root,
+        mtimeMs: BASE_NOW_MS,
+      }),
+    ]);
+
+    const briefRead = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+      pendingPermissionsForSession: (sessionId) => sessionId === "claude-perm-live"
+        ? [{
+          id: "permission-77",
+          title: "Approve Command",
+          detail: "gh repo view example/repo",
+          actionKind: "command",
+          createdAt: BASE_NOW_MS - 1_000,
+        }]
+        : [],
+    });
+
+    const res = await briefRead(new URL("http://local/v1/observed-sessions/brief?ref=claude-perm-live"));
+    expect(res.status).toBe(200);
+    const brief = res.body as ObservedSessionBrief;
+    expect(brief.activity.state).toBe("waiting_for_approval");
+    expect(brief.blockers).toContain("Waiting on permission (permission-77): gh repo view example/repo");
+  });
 });

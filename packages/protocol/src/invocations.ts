@@ -172,9 +172,10 @@ export interface FlightRecord {
   sessionId?: ScoutId;
 }
 
-export type FlightWaitingOnKind = "permission" | "question" | "review";
-export const FLIGHT_WAITING_ON_KINDS: readonly FlightWaitingOnKind[] = ["permission", "question", "review"];
+export type FlightWaitingOnKind = "permission" | "question" | "review" | "auth";
+export const FLIGHT_WAITING_ON_KINDS: readonly FlightWaitingOnKind[] = ["permission", "question", "review", "auth"];
 export const FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH = 500;
+const FLIGHT_WAITING_ON_URL_MAX_LENGTH = 2048;
 
 /** What a reply says it is blocked on. */
 export interface ReplyWaitingOn {
@@ -182,6 +183,8 @@ export interface ReplyWaitingOn {
   summary: string;
   /** The record that unblocks the work: a permission request, question, or task ref. */
   requestRef?: ScoutId;
+  /** Optional safe sign-in or approval URL the orchestrator can hand to the operator. */
+  actionUrl?: string;
 }
 
 /** What a waiting flight is blocked on. */
@@ -191,13 +194,32 @@ export interface FlightWaitingOn extends ReplyWaitingOn {
   replyMessageId?: ScoutId;
 }
 
+function parseSafeActionUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim() || value.length > FLIGHT_WAITING_ON_URL_MAX_LENGTH) return undefined;
+  try {
+    const parsed = new URL(value.trim());
+    if (parsed.protocol === "https:") return parsed.href;
+    if (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")) return parsed.href;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export function parseReplyWaitingOn(value: unknown): ReplyWaitingOn | undefined {
   if (!value || typeof value !== "object") return undefined;
   const v = value as Record<string, unknown>;
   if (!FLIGHT_WAITING_ON_KINDS.includes(v.kind as FlightWaitingOnKind)) return undefined;
   if (typeof v.summary !== "string" || !v.summary.trim() || v.summary.length > FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH) return undefined;
   if (v.requestRef !== undefined && (typeof v.requestRef !== "string" || !v.requestRef)) return undefined;
-  return { kind: v.kind as FlightWaitingOnKind, summary: v.summary, ...(v.requestRef ? { requestRef: v.requestRef as string } : {}) };
+  if (v.actionUrl !== undefined && !parseSafeActionUrl(v.actionUrl)) return undefined;
+  const actionUrl = parseSafeActionUrl(v.actionUrl);
+  return {
+    kind: v.kind as FlightWaitingOnKind,
+    summary: v.summary,
+    ...(v.requestRef ? { requestRef: v.requestRef as string } : {}),
+    ...(actionUrl ? { actionUrl } : {}),
+  };
 }
 
 /** Reads `metadata.waitingOn`, the canonical store of a flight's blocker. */

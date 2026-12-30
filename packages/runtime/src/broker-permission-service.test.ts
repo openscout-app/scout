@@ -1048,4 +1048,92 @@ describe("the decision record", () => {
     await timeoutWait;
     expect(timeoutAnswers).toEqual(["once"]);
   });
+
+  test("native raise links an active flight via invocationForSession, parks it with blocker detail, and resumes on decide or withdraw", async () => {
+    const records = new Map<string, QuestionRecord>();
+    const transitions: Array<{ invocationId: string; state: "waiting" | "running"; requestId: string | null; detail?: unknown }> = [];
+    let seqId = 0;
+    const service = new BrokerPermissionService({
+      operatorId: "operator",
+      nodeId: "node",
+      createId: () => `permission-native-${++seqId}`,
+      record: async (record) => { assertValidCollaborationRecord(record); records.set(record.id, record); },
+      read: (id) => records.get(id),
+      requests: () => [...records.values()],
+      flight: () => ({ id: "flt-live", state: "running" } as FlightRecord),
+      invocationForSession: (sessionId) => sessionId === "claude-live-1"
+        ? { invocationId: "inv-live", flightId: "flt-live", conversationId: "chn-live" }
+        : null,
+      localInvocation: () => true,
+      reattach: async () => ({ sessionOpen: false }),
+      transition: async (invocationId, state, requestId, detail) => {
+        transitions.push({ invocationId, state, requestId, detail });
+      },
+      notify: () => undefined,
+      sleep: async () => undefined,
+    });
+
+    const answers: string[] = [];
+    const req1 = await service.raise({
+      actorId: "worker",
+      native: { harness: "claude", toolName: "Bash" },
+      prompt: {
+        sessionId: "claude-live-1",
+        projectRoot: "/work/app",
+        harness: "claude",
+        text: "Run gh repo view",
+        version: "v-1",
+        decisions: ["once", "deny"],
+        view: { view: "turn.approve.command", command: "gh repo view example/repo" },
+        isCurrent: async () => true,
+        answer: async (decision) => { answers.push(decision); },
+      },
+    });
+    expect(records.get(req1)).toMatchObject({
+      conversationId: "chn-live",
+      metadata: { permissionRequest: { invocationId: "inv-live", flightId: "flt-live" } },
+    });
+    expect(transitions).toEqual([{
+      invocationId: "inv-live",
+      state: "waiting",
+      requestId: req1,
+      detail: expect.objectContaining({
+        auth: false,
+        summary: "Bash: gh repo view example/repo",
+        version: "v-1",
+        sessionId: "claude-live-1",
+        harness: "claude",
+      }),
+    }]);
+
+    await service.decide(req1, "v-1", "once");
+    expect(answers).toEqual(["once"]);
+    expect(transitions).toHaveLength(2);
+    expect(transitions[1]).toEqual({ invocationId: "inv-live", state: "running", requestId: null, detail: undefined });
+
+    const req2 = await service.raise({
+      actorId: "worker",
+      native: { harness: "claude", toolName: "Bash" },
+      prompt: {
+        sessionId: "claude-live-1",
+        projectRoot: "/work/app",
+        harness: "claude",
+        text: "Sign in",
+        version: "v-2",
+        decisions: ["once", "deny"],
+        view: { view: "turn.approve.command", command: "gh auth login" },
+        isCurrent: async () => true,
+        answer: async () => undefined,
+      },
+    });
+    expect(transitions[2]).toMatchObject({
+      invocationId: "inv-live",
+      state: "waiting",
+      requestId: req2,
+      detail: expect.objectContaining({ auth: true, summary: "Bash: gh auth login" }),
+    });
+
+    await service.withdraw(req2, "Answered in terminal");
+    expect(transitions[3]).toEqual({ invocationId: "inv-live", state: "running", requestId: null, detail: undefined });
+  });
 });

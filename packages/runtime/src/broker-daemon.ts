@@ -5345,8 +5345,36 @@ function recordDeputyDecision(build: () => Parameters<DeputyLedger["record"]>[0]
   }
 }
 
+function findActiveInvocationForSession(
+  sessionId: string,
+): { invocationId: string; flightId: string; conversationId?: string } | null {
+  const needle = sessionId.trim();
+  if (!needle) return null;
+  const snapshot = runtime.peek();
+  const candidates = Object.values(snapshot.flights)
+    .filter((flight) => flight && flight.state !== "completed" && flight.state !== "failed" && flight.state !== "cancelled")
+    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+  for (const flight of candidates) {
+    if (runtime.flightForInvocation(flight.invocationId)?.id !== flight.id) continue;
+    const inv = knownInvocations.get(flight.invocationId);
+    const traceMatch = flightSessionTrace(flight).some((entry) => entry.sessionId === needle);
+    const metaSession = typeof flight.metadata?.sessionId === "string" ? flight.metadata.sessionId : undefined;
+    const targetSession = inv?.execution?.targetSessionId;
+    const endpoint = Object.values(snapshot.endpoints).find((ep) => ep.agentId === flight.targetAgentId);
+    if (traceMatch || metaSession === needle || targetSession === needle || endpoint?.sessionId === needle) {
+      return {
+        invocationId: flight.invocationId,
+        flightId: flight.id,
+        ...(inv?.conversationId ? { conversationId: inv.conversationId } : {}),
+      };
+    }
+  }
+  return null;
+}
+
 const permissionService = new BrokerPermissionService({
   conversationForSession: sessionId => conversationIdForSession(runtime.peek(), sessionId),
+  invocationForSession: findActiveInvocationForSession,
   operatorId: operatorActorId,
   nodeId,
   createId: () => createRuntimeId("permission"),
@@ -5379,8 +5407,8 @@ const permissionService = new BrokerPermissionService({
   },
   // A native session's request has no tmux pane to rebind: its hook went with the old runtime.
   reattach: request => request.native ? Promise.resolve({ sessionOpen: false }) : reattachTmuxPermission(request),
-  transition: (id, state, requestId) => transitionInvocation(id,
-    permissionWaitPatch(runtime.flightForInvocation(id), state, requestId, operatorActorId, Date.now())),
+  transition: (id, state, requestId, detail) => transitionInvocation(id,
+    permissionWaitPatch(runtime.flightForInvocation(id), state, requestId, operatorActorId, Date.now(), detail)),
   // A harness dialog, not a question an agent put to the operator: it reads
   // and rings as a permission request, and a tap opens the request.
   notify: (invocation, record, prompt) => {
@@ -5487,14 +5515,18 @@ const nativePermissions = new NativePermissionRequests({
   // Structured Claude PermissionRequest hooks own Scout-launched Claude sessions too
   // (superseding tmux pane scraping); never skip them as `scout_managed`.
   notify: ({ requestId, prompt, actorId, view }) => {
+    const active = prompt.sessionId ? findActiveInvocationForSession(prompt.sessionId) : null;
     if (prompt.sessionId && prompt.harness) mcpEvents?.observeSession({ host: nodeId, harness: prompt.harness,
-      sessionId: prompt.sessionId, state: "waiting_for_approval" });
+      sessionId: prompt.sessionId, state: "waiting_for_approval", ...(active?.flightId ? { flightId: active.flightId } : {}) });
     const verdict = runtime.collaborationRecord(requestId)?.metadata?.permissionVerdict as Record<string, unknown> | undefined;
     operatorAttentionService.queuePermissionRequest({
       requestId, text: prompt.text, view: withSignalLine(view, verdict), agentId: actorId, requesterNodeId: nodeId,
       // A call an escalation signal held gets no always-allow: the next one should reach the operator too.
       ...(prompt.decisions.includes("project") && typeof verdict?.signal !== "string" ? { canAlwaysAllow: true } : {}),
       projectRoot: prompt.projectRoot, sessionId: prompt.sessionId, createdAt: Date.now(),
+      ...(active?.conversationId ? { conversationId: active.conversationId } : {}),
+      ...(active?.flightId ? { flightId: active.flightId } : {}),
+      ...(active?.invocationId ? { invocationId: active.invocationId } : {}),
     });
   },
   notifyQuestion: ({ itemId, ask, actorId, view }) => {

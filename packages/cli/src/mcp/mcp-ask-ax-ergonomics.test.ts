@@ -1179,4 +1179,52 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     }
     expect(fallbackLaunches).toBe(0);
   });
+
+  test("MCP wait enables returnOnWaiting and surfaces waitingOn details with pending status", async () => {
+    const dir = makeTempDir();
+    let observedReturnOnWaiting: boolean | undefined;
+    const waitingOn = {
+      kind: "auth" as const,
+      summary: "Bash: gh auth login",
+      requestRef: "permission-auth-9",
+      actionUrl: "https://github.com/login/device",
+      since: 12345,
+    };
+    const { client, close } = await connectMcp(
+      {
+        waitForFlight: async (_baseUrl, flightId, options) => {
+          observedReturnOnWaiting = options?.returnOnWaiting;
+          return {
+            id: flightId,
+            invocationId: "inv-wait-mcp",
+            requesterId: "operator.main",
+            targetAgentId: "claude.main",
+            state: "waiting",
+            summary: "Waiting on sign-in: Bash: gh auth login",
+            waitingOn,
+            metadata: { waitingOn },
+          };
+        },
+        getFlight: async () => null,
+      },
+      { defaultCurrentDirectory: dir },
+    );
+    try {
+      const waitRes = await client.callTool({
+        name: "wait",
+        arguments: { flightId: "flt-wait-mcp", timeoutSeconds: 5 },
+      });
+      expect(waitRes.isError).toBeFalsy();
+      expect(observedReturnOnWaiting).toBe(true);
+      const sc = waitRes.structuredContent as Record<string, unknown>;
+      expect(sc.waitStatus).toBe("pending");
+      expect(sc.terminal).toBe(false);
+      expect((sc.flight as Record<string, unknown>).waitingOn).toEqual(waitingOn);
+      const text = (waitRes.content as Array<{ text?: string }>)[0]?.text ?? "";
+      expect(text).toContain("waiting on auth (permission-auth-9): Bash: gh auth login");
+      expect(text).toContain("https://github.com/login/device");
+    } finally {
+      await close();
+    }
+  });
 });

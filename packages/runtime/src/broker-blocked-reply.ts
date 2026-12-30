@@ -12,7 +12,48 @@ import {
 import type { InvocationStatusPatch } from "./broker-local-invocation-helpers.js";
 
 const TERMINAL = ["completed", "failed", "cancelled"];
-const KIND_LABEL = { permission: "permission", question: "an answer", review: "review" } as const;
+const KIND_LABEL = { permission: "permission", question: "an answer", review: "review", auth: "sign-in" } as const;
+const AUTH_COMMAND_RE = /\b(?:gh\s+auth\s+login|wrangler\s+login|cf\s+login|gcloud\s+auth\s+login|aws\s+sso\s+login|npm\s+login|vercel\s+login|fly(?:ctl)?\s+auth\s+login|stripe\s+login|supabase\s+login|docker\s+login|tailscale\s+login|scout\s+login)\b/i;
+
+export type PermissionWaitDetail = {
+  summary?: string;
+  version?: string;
+  sessionId?: string;
+  harness?: string;
+  auth?: boolean;
+  actionUrl?: string;
+};
+
+/** Extracts a concise single-line blocker summary and detects CLI login/auth prompts. */
+export function summarizePermissionBlocker(input: {
+  text?: string;
+  view?: { view?: string; command?: string; tool?: string; summary?: string; files?: Array<{ path?: string }> };
+}): { summary: string; auth: boolean } {
+  const clip = (value: string) => {
+    const collapsed = value.replace(/\s+/g, " ").trim();
+    return collapsed.length > 220 ? `${collapsed.slice(0, 219)}…` : collapsed;
+  };
+  const view = input.view;
+  let candidate = "";
+  if (view?.view === "turn.approve.command" && view.command?.trim()) {
+    candidate = `Bash: ${view.command.trim()}`;
+  } else if (view?.view === "turn.approve.edit") {
+    const file = view.files?.[0]?.path?.trim();
+    candidate = file ? `Edit: ${file}` : (view.summary?.trim() ? `Edit: ${view.summary.trim()}` : "Edit files");
+  } else if (view?.view === "turn.approve.tool") {
+    candidate = [view.tool?.trim(), view.summary?.trim()].filter(Boolean).join(": ");
+  }
+  if (!candidate && input.text) {
+    const lines = input.text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !/^(?:do you want to proceed|esc to cancel|[❯›]?\s*\d+\.)/i.test(line));
+    candidate = lines.slice(0, 2).join(" — ");
+  }
+  const summary = clip(candidate || "Waiting on permission");
+  const auth = AUTH_COMMAND_RE.test(summary) || AUTH_COMMAND_RE.test(input.text ?? "");
+  return { summary, auth };
+}
 
 /** The permission request a waiting flight shows the operator, while that request is open. */
 export function openPermissionRequestId(
@@ -63,8 +104,16 @@ export function resumedFlight(flight: FlightRecord, message: MessageRecord): Fli
     metadata: permissionOpen ? { ...metadata, waitingOn: permissionWaitingOn(String(flight.metadata?.permissionRequestId), message.createdAt) } : metadata };
 }
 
-function permissionWaitingOn(requestId: string, since: number): FlightWaitingOn {
-  return { kind: "permission", summary: "Waiting on permission", requestRef: requestId, since };
+function permissionWaitingOn(requestId: string, since: number, detail?: PermissionWaitDetail): FlightWaitingOn {
+  const kind = detail?.auth ? "auth" : "permission";
+  const summary = detail?.summary?.trim() || (kind === "auth" ? "Waiting on sign-in" : "Waiting on permission");
+  return {
+    kind,
+    summary: summary.slice(0, 500),
+    requestRef: requestId,
+    since,
+    ...(detail?.actionUrl ? { actionUrl: detail.actionUrl } : {}),
+  };
 }
 
 /**
@@ -78,16 +127,29 @@ export function permissionWaitPatch(
   requestId: string | null,
   operatorActorId: string,
   now: number,
+  detail?: PermissionWaitDetail,
 ): InvocationStatusPatch {
   const existing = flightWaitingOn(current);
-  const metadata: MetadataMap = { permissionRequestId: requestId, waitingOnPermission: Boolean(requestId),
-    nextMoveOwnerId: requestId ? operatorActorId : null };
+  const metadata: MetadataMap = {
+    permissionRequestId: requestId,
+    permissionVersion: requestId ? (detail?.version ?? null) : null,
+    permissionSummary: requestId ? (detail?.summary ?? null) : null,
+    permissionSessionId: requestId ? (detail?.sessionId ?? null) : null,
+    waitingOnPermission: Boolean(requestId),
+    nextMoveOwnerId: requestId ? operatorActorId : null,
+  };
   if (requestId) {
-    if (!existing) metadata.waitingOn = permissionWaitingOn(requestId, now);
-    return { state, summary: "Waiting on permission", metadata };
+    const waitingOn = permissionWaitingOn(requestId, now, detail);
+    if (!existing) metadata.waitingOn = waitingOn;
+    const label = detail?.auth ? "Waiting on sign-in" : "Waiting on permission";
+    const summary = detail?.summary && detail.summary !== "Waiting on permission"
+      ? `${label}: ${detail.summary}`
+      : label;
+    return { state, summary, metadata };
   }
   const resolved = current?.metadata?.permissionRequestId;
-  const clears = existing?.kind === "permission" && (!existing.requestRef || existing.requestRef === resolved);
+  const clears = (existing?.kind === "permission" || existing?.kind === "auth")
+    && (!existing.requestRef || existing.requestRef === resolved);
   if (existing && !clears) return { state: "waiting", metadata };
   return { state, summary: "Permission wait resolved; continuing live session.",
     metadata: { ...metadata, ...(existing ? { waitingOn: undefined } : {}) } };

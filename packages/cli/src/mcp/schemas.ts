@@ -568,7 +568,8 @@ export type ScoutMcpDependencies = {
       signal?: AbortSignal;
       invocationId?: string;
       exactFlight?: boolean;
-      waitUntil?: "acknowledged" | "completed";
+      waitUntil?: "acknowledged" | "waiting" | "completed";
+      returnOnWaiting?: boolean;
       onHandoff?: (event: ScoutFlightHandoffEvent) => void;
       onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
     },
@@ -679,6 +680,7 @@ export const flightSchema = z.object({
   waitingOn: z.object({
     kind: z.enum(FLIGHT_WAITING_ON_KINDS), summary: z.string(), since: z.number(),
     requestRef: z.string().optional(), replyMessageId: z.string().optional(),
+    actionUrl: z.string().optional(),
   }).optional(),
   invocationId: z.string(),
   requesterId: z.string(),

@@ -32,3 +32,53 @@ test("a blocked completion reply needs a valid waitingOn; a held final reads bac
   expect(submittedCompletionReply({ ...identity, kind: "blocked", held: "final", waitingOn: { kind: "permission", summary: "Waiting on permission" } }))
     .toEqual({ ...identity, kind: "final" });
 });
+
+test("waitingOn supports auth blockers and validates safe actionUrl schemes", () => {
+  const httpsAuth = projectFlightRecord({
+    ...base,
+    metadata: {
+      waitingOn: {
+        kind: "auth",
+        summary: "Run gh auth login",
+        requestRef: "permission-auth-1",
+        actionUrl: "https://github.com/login/device",
+        since: 10,
+      },
+    },
+  });
+  expect(httpsAuth.waitingOn).toEqual({
+    kind: "auth",
+    summary: "Run gh auth login",
+    requestRef: "permission-auth-1",
+    actionUrl: "https://github.com/login/device",
+    since: 10,
+  });
+
+  const loopbackAuth = projectFlightRecord({
+    ...base,
+    metadata: {
+      waitingOn: {
+        kind: "auth",
+        summary: "Finish local callback",
+        actionUrl: "http://127.0.0.1:43120/auth/callback",
+        since: 11,
+      },
+    },
+  });
+  expect(loopbackAuth.waitingOn?.actionUrl).toBe("http://127.0.0.1:43120/auth/callback");
+
+  for (const unsafeUrl of ["javascript:alert(1)", "http://example.com/login", "file:///etc/passwd"]) {
+    const rejected = projectFlightRecord({
+      ...base,
+      metadata: {
+        waitingOn: {
+          kind: "auth",
+          summary: "Unsafe url",
+          actionUrl: unsafeUrl,
+          since: 12,
+        },
+      },
+    });
+    expect(rejected.waitingOn).toBeUndefined();
+  }
+});

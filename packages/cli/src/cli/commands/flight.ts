@@ -1,4 +1,4 @@
-import { flightSettlesAsk, supersedingFlightId, type flightFriction } from "@openscout/protocol";
+import { flightSettlesAsk, flightWaitingOn, supersedingFlightId, type flightFriction } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/broker-api";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
@@ -279,6 +279,7 @@ export async function runFlightCommand(
     flight = await waitForScoutFlight(brokerUrl, options.flightId, {
       timeoutSeconds: options.timeoutSeconds ?? DEFAULT_FLIGHT_WAIT_TIMEOUT_SECONDS,
       waitUntil: "completed",
+      returnOnWaiting: true,
       onUpdate: (_flight, detail) => context.stderr(detail),
     });
   } catch (error) {
@@ -321,6 +322,14 @@ export function renderFlightCommandResult(result: ScoutFlightCommandResult): str
   if (result.follow.messageId) lines.push(`Message: ${result.follow.messageId}`);
   if (result.follow.workId) lines.push(`Work: ${result.follow.workId}`);
   if (result.follow.sessionId) lines.push(`Session: ${result.follow.sessionId}`);
+  const waitingOn = result.flight.state === "waiting"
+    ? (result.flight.waitingOn ?? flightWaitingOn(result.flight))
+    : undefined;
+  if (waitingOn) {
+    const refPart = waitingOn.requestRef ? ` (${waitingOn.requestRef})` : "";
+    lines.push(`Waiting on: ${waitingOn.kind}${refPart} — ${waitingOn.summary}`);
+    if (waitingOn.actionUrl) lines.push(`Action URL: ${waitingOn.actionUrl}`);
+  }
   if (result.summary) lines.push(`Summary: ${result.summary}`);
   if (result.output) lines.push(`Output:\n${result.output}`);
   if (result.error) lines.push(`Error: ${result.error}`);
@@ -472,6 +481,20 @@ function renderNextAction(
   }
   if (flight.state === "failed" || flight.state === "cancelled") {
     return "Inspect the error above, then retry or follow up in the conversation.";
+  }
+  if (flight.state === "waiting") {
+    const waitingOn = flight.waitingOn ?? flightWaitingOn(flight);
+    const waitCommand = `scout flight wait ${flight.id}`;
+    const followText = follow?.links.follow ? ` or open ${follow.links.follow}` : "";
+    if (waitingOn?.kind === "auth") {
+      const urlHint = waitingOn.actionUrl ? ` at ${waitingOn.actionUrl}` : "";
+      return `Blocked on sign-in/auth (${waitingOn.summary})${urlHint}. Facilitate sign-in with the operator, then run \`${waitCommand}\`${followText}.`;
+    }
+    if (waitingOn?.kind === "permission") {
+      const refHint = waitingOn.requestRef ? ` request ${waitingOn.requestRef}` : "";
+      return `Blocked on permission${refHint} (${waitingOn.summary}). Approve/deny with the operator or steer/cancel the flight, then run \`${waitCommand}\`${followText}.`;
+    }
+    return `Flight is waiting${waitingOn ? ` on ${waitingOn.kind} (${waitingOn.summary})` : ""}. Unblock it, then run \`${waitCommand}\`${followText}.`;
   }
   const waitCommand = `scout flight wait ${flight.id}`;
   const followText = follow?.links.follow ? ` or open ${follow.links.follow}` : "";

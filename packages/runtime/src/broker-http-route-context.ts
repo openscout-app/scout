@@ -121,6 +121,9 @@ export function createBrokerRouteServices(deps: BrokerHttpRouterDeps) {
     readWorkspaceFootprint: deps.readObservedSessionWorkspaceFootprint,
     defaultMaxAgeSeconds: deps.defaultRadarMaxAgeSeconds,
     attributionStore,
+    pendingPermissionsForSession: deps.permissionService
+      ? (sessionId) => deps.permissionService!.listPending().filter((perm) => perm.sessionId === sessionId)
+      : undefined,
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);

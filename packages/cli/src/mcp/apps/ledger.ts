@@ -23,7 +23,7 @@ export type LedgerTask = {
   /** The task itself was put to the operator. */
   operator: boolean;
   /** `text` is what blocks it, `since` when it began to wait. */
-  wait: { kind: "permission" | "question" | "review" | null; text: string; since: number | null } | null;
+  wait: { kind: "permission" | "question" | "review" | "auth" | null; text: string; since: number | null } | null;
   output: string | null;
   error: string | null;
   parts: LedgerPart[];
@@ -190,6 +190,7 @@ export function statusOf(task: LedgerTask): { status: string; lead: string | nul
   if (mark === "waiting") {
     const kind = task.wait?.kind;
     if (kind === "permission") return say("Waiting for approval");
+    if (kind === "auth") return say("Waiting for sign-in");
     if (kind === "question") return say("1 question waiting");
     if (kind === "review") return say("Waiting for review");
     const on = short(task.wait?.text);
@@ -223,7 +224,7 @@ export function toLedgerRow(task: LedgerTask): LedgerRow {
     mark,
     status,
     lead,
-    onYou: task.operator || task.questions.length > 0 || task.wait?.kind === "permission",
+    onYou: task.operator || task.questions.length > 0 || task.wait?.kind === "permission" || task.wait?.kind === "auth",
     since: (done ? task.completedAt : task.phase === "waiting" ? task.wait?.since : null) ?? task.startedAt,
     canCancel: task.canCancel,
     wait: done || task.questions.length || !task.wait ? null : { text: task.wait.text.slice(0, 500), since: task.wait.since },
