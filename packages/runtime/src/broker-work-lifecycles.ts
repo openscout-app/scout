@@ -9,6 +9,7 @@
  * `metadata.workReview`, so the ledger is append-only and replays with the
  * journal.
  */
+import { workVerification } from "./broker-work-verification.js";
 import { enforceRunTransition, RunDoneRefused } from "./work-run.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -18,6 +19,7 @@ import {
   BUILTIN_WORK_LIFECYCLES,
   DEFAULT_WORK_LIFECYCLE,
   WORK_REVISION_METADATA_KEY,
+  WORK_SWARM_LIMITS,
   type BoardPage,
   type BoardReadQuery,
   assertValidCollaborationEvent,
@@ -68,7 +70,7 @@ import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { isCollaborationDormant } from "./registry.js";
 import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { planNativeWorkSwarm, planWorkTaskCheckpoint, swarmBackEdgesFor } from "./broker-board-swarm.js";
-import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, planWorkClaim } from "./broker-work-claims.js";
+import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, invalidateLapsedOffer, planWorkClaim } from "./broker-work-claims.js";
 import {
   WORK_UPDATE_FINGERPRINT_METADATA_KEY,
   WORK_UPDATE_REQUEST_ID_METADATA_KEY,
@@ -545,6 +547,28 @@ export class BrokerWorkLifecycleService {
     };
   }
 
+  /** One work item as the runtime holds it now. */
+  readonly read = (workId: string): WorkItemRecord => this.workItem(workId);
+
+  readonly list = (): WorkItemRecord[] => this.options.listWorkItems();
+
+  /** An item's newest ledger events. */
+  readonly eventsOf = (workId: string, limit = 200): CollaborationEvent[] =>
+    this.options.listEvents({ recordId: workId, limit });
+
+  /** Read one item, decide, and commit the item and its event in one write. A thrown plan changes nothing. */
+  readonly change = <T>(
+    workId: string,
+    plan: (record: WorkItemRecord, context: { now: number; allRecords: Record<string, CollaborationRecord> }) =>
+      { result: T; record?: WorkItemRecord; event?: CollaborationEvent },
+  ): Promise<T> =>
+    this.options.durableStore.runWrite(async () => {
+      const record = this.workItem(workId);
+      const planned = plan(record, { now: this.now(), allRecords: this.allWorkRecords(record) });
+      await this.commit(planned.record, planned.event);
+      return planned.result;
+    });
+
   private async commit(record: WorkItemRecord | undefined, event: CollaborationEvent | undefined): Promise<void> {
     const entries: BrokerJournalEntry[] = [];
     if (record) entries.push({ kind: "collaboration.record", record });
@@ -564,6 +588,7 @@ export class BrokerWorkLifecycleService {
     const recordsById = new Map<string, CollaborationRecord>();
     for (const entry of entries) {
       if (entry.kind === "collaboration.record") {
+        entry.record = invalidateLapsedOffer(entry.record);
         assertValidCollaborationRecord(entry.record);
         recordsById.set(entry.record.id, entry.record);
       }
@@ -732,8 +757,29 @@ export class BrokerWorkLifecycleService {
       return planned.response;
     });
 
-  /** Every task of one plan as it stands now. Reads the root's own task list, never the whole board. */
-  readonly swarmStatus = (rootWorkId: string): WorkSwarmStatusResponse => {
+  /** Read only this task and the siblings that can advance its published head. */
+  readonly verification = (workId: string, checkpointId?: string) => {
+    if (!workId) throw new WorkLifecycleError(400, "workId is required.");
+    const { records, load } = this.workReader();
+    load([workId]);
+    const item = records[workId];
+    if (!item) throw new WorkLifecycleError(404, "Work item unavailable.");
+    const node = workSwarmNodeOf(item);
+    if (node?.lane) {
+      load([node.rootWorkId]);
+      const plan = workSwarmRootOf(records[node.rootWorkId]);
+      if (!plan?.taskWorkIds.includes(workId) || plan.taskWorkIds.length > WORK_SWARM_LIMITS.maxPlanTasks) {
+        throw new WorkLifecycleError(409, "Work lane unavailable.");
+      }
+      load(plan.taskWorkIds);
+      if (plan.taskWorkIds.some(id => !records[id])) throw new WorkLifecycleError(409, "Incomplete work lane.");
+    }
+    const result = workVerification(item, records, this.now(), checkpointId);
+    if (!result) throw new WorkLifecycleError(404, "Checkpoint unavailable.");
+    return result;
+  };
+
+  private workReader() {
     const records: Record<string, WorkItemRecord> = Object.create(null);
     const load = (ids: readonly string[]) => {
       const wanted = [...new Set(ids)].filter(id => !records[id]);
@@ -741,6 +787,12 @@ export class BrokerWorkLifecycleService {
       const found = this.options.durableWorkItems?.(wanted) ?? wanted.map(id => this.options.runtime.collaborationRecord(id));
       for (const record of found) if (record?.kind === "work_item") records[record.id] = record;
     };
+    return { records, load };
+  }
+
+  /** Every task of one plan as it stands now. Reads the root's own task list, never the whole board. */
+  readonly swarmStatus = (rootWorkId: string): WorkSwarmStatusResponse => {
+    const { records, load } = this.workReader();
     load([rootWorkId]);
     const root = records[rootWorkId];
     const plan = workSwarmRootOf(root);

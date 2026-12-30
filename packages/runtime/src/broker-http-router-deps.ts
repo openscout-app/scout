@@ -100,6 +100,7 @@ import type { ManualReviewOccurrenceService } from "./manual-review-occurrences.
 import type { ManualReviewDispatchService } from "./manual-review-dispatch.js";
 import type { ManualReviewBoardTickets } from "./manual-review-board-ticket.js";
 import type { ManualReviewBoardService } from "./manual-review-board.js";
+import type { BrokerWorkHandoffService } from "./broker-work-handoff.js";
 import type { BrokerWorkLifecycleService } from "./broker-work-lifecycles.js";
 import type { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import type { BrokerWorkOrchestrator } from "./broker-work-orchestrator.js";
@@ -199,6 +200,7 @@ export const CHANNEL_INVITE_COMMAND_KINDS = new Set<string>([
 export type BrokerHttpRouterDeps = {
   /** Work lifecycles: stations, moves and reviews. */
   workLifecycles?: BrokerWorkLifecycleService;
+  workHandoffs?: BrokerWorkHandoffService;
   /** Design sweeps: pinned runs, calibration gates, evidence, and atomic outbox handoffs. */
   workSweeps?: BrokerWorkSweepService;
   /** Unified multi-agent work orchestrator (`/v1/work/start`, `/v1/work/runs*`, `/v1/work/:id/{cancel,pause,resume,workers*}`). */

@@ -397,6 +397,7 @@ import { withDrainReadiness } from "./broker-operator-http-routes.js";
 import { installMemorySnapshot, MemoryTrim } from "./memory-snapshot.js";
 import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
+import { BrokerWorkHandoffService } from "./broker-work-handoff.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry, placeRuntimeChange, workLifecycleDirectory } from "./broker-work-lifecycles.js";
 import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import {
@@ -1608,6 +1609,17 @@ const workLifecycles = new BrokerWorkLifecycleService({
   latestFlightForWork: workId => journal.newestFlightForWork(workId),
   requestReceipts: () => requestReceipts,
   createId: createRuntimeId,
+  operatorActorId,
+});
+// Handoffs: the lead offers work to one agent, and that agent accepts it here.
+const workHandoffs = new BrokerWorkHandoffService({
+  work: workLifecycles,
+  deliveryReceipt: (actorId, requestId) => deliveryAcceptanceService.deliveryReceipt(actorId, requestId),
+  directory: () => runtime.peek(),
+  flight: flightId => runtime.flight(flightId) ?? journal.getFlight(flightId) ?? undefined,
+  deliver: (request, handoffActorId) => deliveryAcceptanceService.accept(request, { handoffActorId }),
+  createId: createRuntimeId,
+  nodeId,
   operatorActorId,
 });
 // Boards: the lifecycle board with each card's content, for clients that read only the runtime.
@@ -8877,6 +8889,7 @@ const routeRequest = createBrokerHttpRouter({
     } catch { return { status: 502, body: { error: "remote_login_unavailable" } }; }
   },
   workLifecycles,
+  workHandoffs,
   workSweeps,
   workOrchestrator,
   cancelFlight: cancelBrokerFlight,
@@ -9808,7 +9821,10 @@ function recoverStartupWork(): void {
     .catch((error) => console.error("[openscout-runtime] external session recovery failed", error));
   replyCompletionRecovery.recover()
     .then(() => bootstrapRegisteredLocalAgents())
-    .then(() => dispatchRecoveryService.recoverQueuedFlights({ reason: "startup" }))
+    .then(() => {
+      void workHandoffs.recoverSending().catch(error => console.warn("[openscout-runtime] handoff recovery incomplete:", error));
+      return dispatchRecoveryService.recoverQueuedFlights({ reason: "startup" });
+    })
     .catch((error) => {
       console.error("[openscout-runtime] local agent bootstrap or dispatch recovery failed:", error);
     });

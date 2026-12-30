@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
 
 import {
+  WORK_HANDOFF_METADATA_KEY,
   WORK_REVISION_METADATA_KEY,
   taskReadyOf,
   assertValidCollaborationEvent,
@@ -11,6 +12,7 @@ import {
   rolePassAssignmentId,
   workClaimOf,
   workClaimStatus,
+  workHandoffOutlivesFlight,
   workRevisionOf,
   type CollaborationEvent,
   type CollaborationPriority,
@@ -22,6 +24,7 @@ import {
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
+import { invalidateLapsedOffer } from "./broker-work-claims.js";
 import { isCollaborationDormant } from "./registry.js";
 import { planDoneWorkItem, planReadyWorkItem, TASK_READY_PRIOR_ACCEPTANCE_KEY } from "./broker-task-ready.js";
 
@@ -221,7 +224,7 @@ export type WorkPromotionIntent = {
   at: number;
   settledAt?: number;
   /** Why a superseded intent was settled without a promotion, when it was not a newer change. */
-  settledReason?: "baseline_unavailable";
+  settledReason?: "baseline_unavailable" | "handed_off";
 };
 
 /** How many recovery promotions run between yields to the event loop. */
@@ -273,8 +276,19 @@ export class BrokerWorkItemStore {
       flightState: flight.state, conversationId: invocation.conversationId, messageId: invocation.messageId, eventId: workPromotionEventId(flight, workId),
       expectedRecordHash: record ? workRecordHash(record) : null, at: flight.completedAt ?? Date.now(),
     };
+    // The lead ended its turn, but the work is offered or already someone else's: settle the intent here.
+    if (workHandoffOutlivesFlight(record, { targetAgentId: flight.targetAgentId, askedAt: invocation.createdAt })) {
+      return { ...flight, metadata: { ...metadata, workPromotion: { ...intent, status: "superseded", settledAt: intent.at, settledReason: "handed_off" } } };
+    }
     return { ...flight, metadata: { ...metadata, workPromotion: intent } };
   };
+
+  /** The newest flight that says anything about the work. One that a handoff outlived does not. */
+  private evidenceFlight(workId: string): FlightRecord | undefined {
+    const newest = this.options.newestFlightForWork?.(workId);
+    const promotion = newest?.metadata?.workPromotion as Partial<WorkPromotionIntent> | undefined;
+    return promotion?.settledReason === "handed_off" ? undefined : newest;
+  }
 
   /**
    * Bounded caller-owned pages; one failed record cannot block another. The
@@ -409,7 +423,7 @@ export class BrokerWorkItemStore {
       if (intent.expectedRecordHash === null) return this.settleSuperseded(flight, intent, "baseline_unavailable");
       const record = this.options.durableWorkItem ? this.options.durableWorkItem(intent.workId) : this.options.runtime.collaborationRecord(intent.workId);
       if (!record) throw new Error(`Work item ${intent.workId} is unavailable; promotion remains pending`);
-      const latest = this.options.newestFlightForWork?.(intent.workId) ?? flight;
+      const latest = this.evidenceFlight(intent.workId) ?? flight;
       const current = this.options.durableCurrentFlight?.(latest.invocationId) ?? this.options.runtime.flightForInvocation(latest.invocationId);
       if (current?.id !== latest.id || record.kind !== "work_item" || workItemProtected(record)
         || (latest.state === "failed" && record.state === "waiting" && record.waitingOn && !isFailedWork(record))
@@ -428,7 +442,7 @@ export class BrokerWorkItemStore {
       const placed = this.options.placeWorkChange?.(record, promotedRecord, {
         now, actorId: flight.targetAgentId, moveId: `${intent.eventId}:move`,
       });
-      const candidateRecord = placed?.record ?? promotedRecord;
+      const candidateRecord = invalidateLapsedOffer(placed?.record ?? promotedRecord);
       const nextRecord = workRevisionOf(candidateRecord) > workRevisionOf(record)
         ? candidateRecord
         : {
@@ -504,7 +518,7 @@ export class BrokerWorkItemStore {
         const entries = await this.options.durableStore.runWrite(async () => {
           const record = this.options.durableWorkItem?.(candidate.id) ?? this.options.runtime.collaborationRecord(candidate.id);
           if (!record || record.kind !== "work_item" || workItemProtected(record)) return [];
-          const latest = this.options.newestFlightForWork?.(candidate.id);
+          const latest = this.evidenceFlight(candidate.id);
           if (!isFailedWork(record, latest)) return [];
 
           let now: number;
@@ -558,7 +572,7 @@ export class BrokerWorkItemStore {
           }
 
           const placed = this.options.placeWorkChange?.(record, projected, { now, actorId, moveId: `${eventId}:move` });
-          const next = placed?.record ?? projected;
+          const next = invalidateLapsedOffer(placed?.record ?? projected);
           const event: CollaborationEvent = { id: eventId, recordId: record.id, recordKind: "work_item",
             kind: next.state === "review" ? "review_requested" : next.state === "working" ? "progressed" : next.state as "waiting" | "done" | "cancelled",
             actorId, at: now, summary: projected.progress?.summary ?? projected.summary ?? "Reconciled failed run.",
@@ -633,7 +647,7 @@ export class BrokerWorkItemStore {
           if (workClaimStatus(workClaimOf(record), now) === "active") return { entries: [], outcome: "none" };
           if (options.hasActiveFlight?.(record.id)) return { entries: [], outcome: "none" };
 
-          const latest = this.options.newestFlightForWork?.(record.id);
+          const latest = this.evidenceFlight(record.id);
           if (latest && !isTerminalFlightState(latest.state)) return { entries: [], outcome: "none" };
 
           const waitingOnHuman = record.state === "review"
@@ -679,7 +693,7 @@ export class BrokerWorkItemStore {
             if (sameDeliveryWorkItemValue(record, projected)) return { entries: [], outcome: "none" };
             const eventId = `work-inactive-land-${createHash("sha256").update(JSON.stringify([record.id, latest.id])).digest("hex").slice(0, 32)}`;
             const placed = this.options.placeWorkChange?.(record, projected, { now, actorId: latest.targetAgentId, moveId: `${eventId}:move` });
-            const next = placed?.record ?? projected;
+            const next = invalidateLapsedOffer(placed?.record ?? projected);
             const event: CollaborationEvent = {
               id: eventId,
               recordId: record.id,
@@ -714,7 +728,7 @@ export class BrokerWorkItemStore {
           const eventId = `work-inactive-cancel-${createHash("sha256").update(JSON.stringify([record.id, record.updatedAt])).digest("hex").slice(0, 32)}`;
           const actorId = record.ownerId ?? record.createdById;
           const placed = this.options.placeWorkChange?.(record, projected, { now, actorId, moveId: `${eventId}:move` });
-          const next = placed?.record ?? projected;
+          const next = invalidateLapsedOffer(placed?.record ?? projected);
           const event: CollaborationEvent = {
             id: eventId,
             recordId: record.id,
@@ -759,10 +773,11 @@ export class BrokerWorkItemStore {
     const entries = await this.options.durableStore.runWrite(async () => {
       const record = this.options.runtime.collaborationRecord(workId);
       if (!record || record.kind !== "work_item" || workItemProtected(record)) return [];
+      if (workHandoffOutlivesFlight(record, { targetAgentId: flight.targetAgentId, askedAt: invocation!.createdAt })) return [];
       const planned = planReadyWorkItem(record, { operatorActorId, summary: ready.summary, now: ready.at, flightId: flight.id });
       if (!planned) return [];
       const placed = this.options.placeWorkChange?.(record, planned, { now: ready.at, actorId: flight.targetAgentId, moveId: `${flight.id}:ready:move` });
-      const nextRecord = placed?.record ?? planned;
+      const nextRecord = invalidateLapsedOffer(placed?.record ?? planned);
       const event: CollaborationEvent = {
         id: `work-ready-${flight.id}`, recordId: nextRecord.id, recordKind: "work_item", kind: "review_requested",
         actorId: flight.targetAgentId, at: ready.at, summary: ready.summary || "Ready.",
@@ -802,11 +817,13 @@ export class BrokerWorkItemStore {
       if (!record || record.kind !== "work_item" || workItemProtected(record, true)) return [];
       const newest = this.options.newestFlightForWork?.(workId);
       if (newest && newest.id !== flight.id && !isTerminalFlightState(newest.state)) return [];
+      // Done on a former lead's task does not close work another agent now leads.
+      if (workHandoffOutlivesFlight(record, { targetAgentId: flight.targetAgentId, askedAt: invocation.createdAt }, { ignoreOpenOffer: true })) return [];
       const planned = planDoneWorkItem(record, input);
       if (!planned) return [];
       const eventId = `work-done-${flight.id}`;
       const placed = this.options.placeWorkChange?.(record, planned, { now: input.now, actorId: input.actorId, moveId: `${eventId}:move` });
-      const nextRecord = confirmPlacement(placed?.record ?? planned);
+      const nextRecord = invalidateLapsedOffer(confirmPlacement(placed?.record ?? planned));
       const event: CollaborationEvent = {
         id: eventId, recordId: nextRecord.id, recordKind: "work_item", kind: "done",
         actorId: input.actorId, at: input.now, summary: "Done: closed by the operator.",
@@ -871,6 +888,8 @@ export class BrokerWorkItemStore {
       },
     };
     if (record.runContract && record.metadata) delete record.metadata.runState;
+    // An offer is made through the runtime, never carried in by the ask that creates the work.
+    if (record.metadata) delete record.metadata[WORK_HANDOFF_METADATA_KEY];
     record.metadata = {
       ...(record.metadata ?? {}),
       deliveryWorkItemFingerprint: deliveryWorkItemFingerprint(record),

@@ -61,6 +61,11 @@ import type {
   ScoutWorkItemInput,
 } from "../lib/core/broker/board.ts";
 import type {
+  applyScoutWorkHandoff,
+  listScoutWorkHandoffs,
+  readScoutWorkHandoff,
+} from "../lib/core/broker/handoff.ts";
+import type {
   ScoutAgentBrokerFeed,
   ScoutFlightRecord,
   ScoutBrokerMessageRecord,
@@ -549,6 +554,9 @@ export type ScoutMcpDependencies = {
   moveWorkItem?: typeof moveScoutWorkItem;
   readBoard?: typeof readScoutBoard;
   claimWorkItem?: typeof claimScoutWorkItem;
+  readWorkHandoff?: typeof readScoutWorkHandoff;
+  listWorkHandoffs?: typeof listScoutWorkHandoffs;
+  applyWorkHandoff?: typeof applyScoutWorkHandoff;
   planWorkSwarm?: typeof planScoutWorkSwarm;
   readWorkSwarm?: typeof readScoutWorkSwarm;
   checkpointWorkItem?: typeof checkpointScoutWorkItem;

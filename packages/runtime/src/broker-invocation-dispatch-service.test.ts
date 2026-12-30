@@ -308,6 +308,18 @@ describe("BrokerInvocationDispatchService", () => {
     expect(harness.jobs[job.id]?.state).toBe("completed");
   });
 
+  test("a handoff whose recipient moved while queued never goes to a peer or a local fallback", async () => {
+    const request = invocation({ metadata: { source: "work-handoff" }, targetNodeId: "node-local" });
+    const harness = createHarness({
+      agents: { "agent-1": agent({ authorityNodeId: "node-peer" }) },
+      flights: { [request.id]: flight() },
+    });
+    await harness.service.dispatchAcceptedInvocation(request);
+    expect(harness.peerEnqueues).toEqual([]);
+    expect(harness.launched).toEqual([]);
+    expect(harness.recordedFlights[0]?.error).toContain("handoff recipient");
+  });
+
   test("an expired running lease does not authorize replay of an unknown submission", async () => {
     const request = invocation();
     const initialFlight = flight();

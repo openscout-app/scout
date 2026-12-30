@@ -14,6 +14,8 @@ import { metadataStringValue } from "../target-text.ts";
 import type { McpServerContext } from "../context.ts";
 import {
   CHECKPOINT_SHOW_MEDIA_TYPE,
+  scoutBrokerPaths,
+  type WorkVerification,
   type WorkRunSummary,
   deriveWorkTopology,
   normalizeWorkTopologyPhase,
@@ -179,6 +181,7 @@ export function registerScoutMcpAppSurfaces(
 
   registerScoutMcpApps(ctx.server, {
     codex: ctx.codex,
+    handoffs: !ctx.remotePrincipal && ctx.toolFilter("task_handoff"),
     readCoordinationWork: ctx.remotePrincipal ? undefined : async input => {
       if (ctx.call().scope || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) {
         throw new Error("Work requires a local runtime.");
@@ -882,7 +885,14 @@ export function registerScoutMcpAppSurfaces(
       };
     },
     readBoard: input => readBoardForTool(ctx.boardReadDeps, input),
-    readCheckpointReview: async ({ showId }) => {
+    readWorkVerification: ctx.remotePrincipal ? undefined : async ({ workId, checkpointId }) => {
+      if (!isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return null;
+      const query = new URLSearchParams({ workId });
+      if (checkpointId) query.set("checkpointId", checkpointId);
+      return ctx.brokerRequest<WorkVerification>(scoutBrokerPaths.v1.workCheckpoint + "?" + query);
+    },
+    // Reading a Show still requires the apps group, even where local work checks are available.
+    readCheckpointReview: !ctx.toolFilter("artifact_view") ? undefined : async ({ showId }) => {
       const baseUrl = ctx.deps.resolveBrokerUrl();
       const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl);
       const detail = await requestScoutBrokerJson<{

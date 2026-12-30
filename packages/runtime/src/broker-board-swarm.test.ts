@@ -1,6 +1,7 @@
 import { Readable } from "node:stream";
 import { describe, expect, test } from "bun:test";
 import {
+  CHECKPOINT_SCHEMA, deriveCheckpointMissingFlags, type ScoutCheckpoint,
   scoutBrokerPaths,
   type WorkItemRecord,
   type WorkSwarmPlanRequest,
@@ -66,6 +67,88 @@ function setup() {
   }
   return { work, card, batches, call, post, status, claim, clock, journal };
 }
+
+function receipt(head: string, exitCode = 0, bound = true): ScoutCheckpoint {
+  const subject: ScoutCheckpoint["subject"] = {
+    vcs: "git", objectFormat: "sha1", head, base: null, remotes: [], branch: "main", dirty: !bound,
+  };
+  const checks: ScoutCheckpoint["checks"] = [
+    { command: "bun test", cwd: "private-dir", revision: bound ? head : null, evidence: "observed", exitCode, durationMs: 341 },
+    { command: "TOKEN=private-env bun test", cwd: ".", revision: bound ? head : null, evidence: "observed", exitCode: 0, durationMs: 38 },
+  ];
+  return {
+    schema: CHECKPOINT_SCHEMA, createdAt: 99_000, subject, checks, assets: [],
+    source: { kind: "session", harness: "codex", nativeSessionId: "private-id", model: null },
+    note: "private-note", missing: deriveCheckpointMissingFlags(subject, checks),
+  };
+}
+
+describe("work verification", () => {
+  const a = "a".repeat(40);
+  const b = "b".repeat(40);
+
+  test("HTTP shows one task's checks, follows changes of head, and preserves older passes", async () => {
+    const { work, claim, call, post, batches } = setup();
+    const { tasks: [{ workId }] } = await work.planSwarm(plan);
+    const path = paths.workCheckpoint + "?workId=" + workId;
+    const read = async (checkpointId?: string) => {
+      const result = await call("GET", path + (checkpointId ? "&checkpointId=" + checkpointId : ""));
+      expect(result.status).toBe(200);
+      return result.body;
+    };
+    expect(await read()).toMatchObject({ workId, basis: "unverified", history: [], selected: null });
+    const lease = await claim(workId);
+    const publish = { ...lease, summary: "private-summary", headCommit: a, verification: receipt(a, 2), requestId: "first" };
+    const first = await post(paths.workCheckpoint, publish);
+    expect(first.status).toBe(200);
+    expect((await post(paths.workCheckpoint, publish)).body.idempotentReplay).toBe(true);
+    const failed = await read();
+    expect(failed.history).toHaveLength(1);
+    expect(failed).toMatchObject({
+      basis: "latest", laneHeadCommit: a, selected: {
+        status: "failed", total: 2, failed: 1, unbound: 0, checks: [
+          { label: "bun test", exitCode: 2, bound: true, durationMs: 341 },
+          { label: "Check 2 (command withheld)", exitCode: 0 },
+        ],
+      },
+    });
+    expect(JSON.stringify(failed)).not.toContain("private-");
+    const old = first.body.checkpoint.id;
+    await work.checkpoint({ ...lease, summary: "Fix", headCommit: b, expectedHeadCommit: a });
+    expect(await read()).toMatchObject({ basis: "earlier", laneHeadCommit: b, selected: { revision: a } });
+    const latest = await work.checkpoint({ ...lease, summary: "Retest", headCommit: b, verification: receipt(b) });
+    const n = batches.length;
+    expect(await read()).toMatchObject({ basis: "latest", selected: { checkpointId: latest.checkpoint.id, status: "passed" } });
+    expect(await read(old)).toMatchObject({ basis: "earlier", selected: { checkpointId: old, status: "failed" } });
+    expect((await call("GET", path + "&checkpointId=unknown")).status).toBe(404);
+    expect((await call("GET", paths.workCheckpoint + "?workId=missing")).status).toBe(404);
+    expect(batches.length).toBe(n);
+  });
+
+  test("checks cannot silently follow a different lane head, a new lead or a dirty tree", async () => {
+    const { work, claim } = setup();
+    const { tasks: [coder, critic] } = await work.planSwarm(plan);
+    const lease = await claim(coder.workId);
+    const read = () => work.verification(coder.workId);
+    await work.checkpoint({ ...lease, summary: "No revision", verification: receipt(a) });
+    expect(read().basis).toBe("unknown");
+    await work.checkpoint({ ...lease, summary: "Mismatch", headCommit: b, verification: receipt(a) });
+    expect(read().basis).toBe("different_head");
+    await work.checkpoint({ ...lease, summary: "Edits", headCommit: b, verification: receipt(b, 0, false) });
+    expect(read().selected).toMatchObject({ status: "unbound", dirty: true, unbound: 2 });
+    await work.checkpoint({ ...lease, summary: "Pass", headCommit: b, verification: receipt(b) });
+    expect(read().basis).toBe("latest");
+    await work.claim({ ...lease, action: "release" });
+    const next = await claim(coder.workId, "next");
+    await expect(work.checkpoint({ ...lease, summary: "Late", headCommit: a, verification: receipt(a) })).rejects.toThrow();
+    await work.checkpoint({ ...next, summary: "Handoff" });
+    expect(read().basis).toBe("earlier");
+    await work.checkpoint({ ...next, summary: "Complete", headCommit: b, verification: receipt(b), status: "done" });
+    const reviewer = await claim(critic.workId);
+    await work.checkpoint({ ...reviewer, summary: "Changed", headCommit: a, expectedHeadCommit: b });
+    expect(read()).toMatchObject({ basis: "different_head", laneHeadCommit: a, selected: { revision: b } });
+  });
+});
 
 describe("native board swarm", () => {
   test("HTTP plans commit the entire graph once, even with concurrent retries", async () => {

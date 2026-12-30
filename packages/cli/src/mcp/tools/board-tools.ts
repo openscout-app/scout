@@ -395,7 +395,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
         requestId: requestIdField,
         leaseGeneration: leaseGenerationField,
         force: z.boolean().optional().describe("Request an operator override of the lease check."),
-        verification: z.record(z.string(), z.unknown()).optional().describe("Observed Scout checkpoint JSON from scout checkpoint."),
+        verification: z.record(z.string(), z.unknown()).optional().describe("JSON from scout checkpoint --check … --out -. Publish its full headCommit and inspect with checkpoint_review(workId)."),
         status: checkpointStatusSchema.optional(),
         summary: summaryField,
         branch: z.string().nullable().optional(),

@@ -20,6 +20,7 @@ import { claimedSessionId } from "../../lib/core/broker/sender.js";
 import { createHash } from "node:crypto";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "../vercel-board-plan.ts";
 import { registerBoardTools } from "./board-tools.ts";
+import { registerHandoffTools } from "./handoff-tools.ts";
 import * as z from "zod/v4";
 import { deferred, lazyCall } from "../lazy.ts";
 import type { ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
@@ -40,6 +41,10 @@ const readScoutWorkLifecycles = lazyCall(board, "readScoutWorkLifecycles");
 const readScoutDerivedRecord = lazyCall(board, "readScoutDerivedRecord");
 const writeScoutDerivedRecord = lazyCall(board, "writeScoutDerivedRecord");
 const readScoutDerivedPending = lazyCall(board, "readScoutDerivedPending");
+const handoffs = deferred(() => import("../../lib/core/broker/handoff.ts"));
+const readScoutWorkHandoff = lazyCall(handoffs, "readScoutWorkHandoff");
+const listScoutWorkHandoffs = lazyCall(handoffs, "listScoutWorkHandoffs");
+const applyScoutWorkHandoff = lazyCall(handoffs, "applyScoutWorkHandoff");
 const readScoutLabelCancelTargets = lazyCall(() => import("../../lib/core/broker/labels.ts"), "readScoutLabelCancelTargets");
 
 export function registerWorkAndLabelTools(ctx: McpServerContext): void {
@@ -394,6 +399,14 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
       ]);
       return { localId: local?.id ?? null, nodes: Object.values(nodes) };
     },
+  });
+
+  // A guest cannot lead work on this runtime, or put it in front of its agents.
+  if (!ctx.remotePrincipal) registerHandoffTools(ctx.server, {
+    read: input => (ctx.deps.readWorkHandoff ?? readScoutWorkHandoff)(input, ctx.deps.resolveBrokerUrl()),
+    list: actorId => (ctx.deps.listWorkHandoffs ?? listScoutWorkHandoffs)(actorId, ctx.deps.resolveBrokerUrl()),
+    apply: request => (ctx.deps.applyWorkHandoff ?? applyScoutWorkHandoff)(request, ctx.deps.resolveBrokerUrl()),
+    resolveSender: currentDirectory => resolveMcpSenderId(ctx.deps, undefined, resolveToolCurrentDirectory(currentDirectory, ctx.call().defaultCurrentDirectory), ctx.call().env),
   });
 
   ctx.registerTool(

@@ -14,8 +14,9 @@ import type { CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
 
 import { FEED_WORK_SQL, queryFeedWorkFromSpine } from "../feed-work.js";
 import { SpineBrokerStore } from "../spine-broker-store.js";
-import type { Verdict } from "../sql-gate.js";
-import { SQLiteControlPlaneStore } from "../sqlite-store.js";
+import { assertAction, type Verdict } from "../sql-gate.js";
+import { SQLiteControlPlaneStore, spineWorkRecords } from "../sqlite-store.js";
+import { BrokerWorkLifecycleService, type BrokerWorkLifecycleServiceOptions } from "../broker-work-lifecycles.js";
 import { openSpineKernel } from "../spine/index.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
@@ -63,7 +64,9 @@ function open(phase: Phase, n: number) {
       shareMode: "local", authorityNodeId: "local", createdAt: tick() } });
     put({ op: "member.put", record: { conversationId: "c" + i, actorId: "operator", readSeq: 0, lastReadAt: 0 } });
     // Finished work: one in four has a result the operator has not reviewed.
-    records.push(item("done" + i, { state: "done", conversationId: "c" + i }));
+    const lane = i === 0 ? { workSwarm: { version: 1, taskWorkIds: ["done1", "done2"] } }
+      : i < 3 ? { workSwarmNode: { rootWorkId: "done0", lane: "code" } } : undefined;
+    records.push(item("done" + i, { state: "done", conversationId: "c" + i, metadata: lane }));
     ask("done-ask" + i, { conversationId: "c" + i, collaborationRecordId: "done" + i });
     flight("done-run" + i, "done-ask" + i, "completed", i % 4 ? undefined
       : { ready: { state: "ready", at: clock, summary: "Review " + i, nodeId: "local" } });
@@ -218,6 +221,22 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
       expect(planRefusals(sample, allowed)).toEqual([]);
       return sample;
     }, { statements: 3 });
+  }, 120_000);
+
+  test("verification reads only the requested task, its plan and the scoped sibling batch", () => {
+    const review = (durableWorkItems: (ids: readonly string[]) => WorkItemRecord[]) =>
+      new BrokerWorkLifecycleService({ durableWorkItems } as BrokerWorkLifecycleServiceOptions).verification("done1");
+    compare(`verification (${phase})`, n => {
+      const { kernel, store: aux } = at(n);
+      const store = new SpineBrokerStore({ kernel, aux });
+      if (phase === "spine") {
+        const db = kernel.writer.db;
+        assertAction(db, () => review(ids => spineWorkRecords(db, ids)), { statements: 6, rows: 6, bytes: 8192 });
+      }
+      const sample = sampled(() => expect(review(ids => store.getWorkItems(ids)).workId).toBe("done1"));
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      return sample;
+    }, { statements: 9 });
   }, 120_000);
 
   test.each(COORDINATION)("%s costs the same at 40 and at 400", (name, path, statements) => {

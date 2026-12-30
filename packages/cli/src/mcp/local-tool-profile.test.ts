@@ -76,6 +76,13 @@ describe("local MCP profiles", () => {
     expect(() => resolveLocalMcpProfile("coordination,bogus")).toThrow(/Invalid MCP profile/);
   });
 
+  test("local checkpoints follow coordination and remain available with either optional task or app tools", () => {
+    for (const name of ["default", "coordination", "codex", "lean,tasks", "lean,apps", "full"]) {
+      expect(resolveLocalMcpProfile(name).includes("checkpoint_review")).toBe(true);
+    }
+    for (const name of ["lean", "computer"]) expect(resolveLocalMcpProfile(name).includes("checkpoint_review")).toBe(false);
+  });
+
   test("default and full profiles preserve existing behavior", () => {
     expect(resolveLocalMcpProfile("default").includes("ask")).toBe(true);
     expect(resolveLocalMcpProfile("default").includes("scua_act")).toBe(true);
