@@ -1614,6 +1614,7 @@ const workLifecycles = new BrokerWorkLifecycleService({
 // Handoffs: the lead offers work to one agent, and that agent accepts it here.
 const workHandoffs = new BrokerWorkHandoffService({
   work: workLifecycles,
+  deliveryReceipt: (actorId, requestId) => deliveryAcceptanceService.deliveryReceipt(actorId, requestId),
   directory: () => runtime.peek(),
   flight: flightId => runtime.flight(flightId) ?? journal.getFlight(flightId) ?? undefined,
   deliver: request => deliveryAcceptanceService.accept(request),

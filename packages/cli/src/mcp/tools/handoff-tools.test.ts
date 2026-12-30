@@ -113,7 +113,13 @@ test("local chats get the handoff card, and guests and the directory package do 
   const listed = async (options: Options) => {
     let names: string[] = [], pages: string[] = [];
     await withServer({}, async (client) => {
-      names = (await client.listTools()).tools.map((tool) => tool.name).filter((name) => name.includes("handoff")).sort();
+      const tools = (await client.listTools()).tools;
+      if (options.remotePrincipal) {
+        expect(tools.some(tool => tool.name === "execute")).toBe(false);
+        const review = tools.find(tool => tool.name === "checkpoint_review");
+        if (review) expect(review.inputSchema.properties).not.toHaveProperty("workId");
+      }
+      names = tools.map((tool) => tool.name).filter((name) => name.includes("handoff")).sort();
       pages = (await client.listResources()).resources.map((resource) => resource.uri);
     }, options);
     return { names, page: pages.includes(SCOUT_HANDOFF_APP_URI) };

@@ -176,7 +176,8 @@ export function createServerCore(options: {
   registerSessionDiscoveryTools(server, sessionDiscoveryDependencies(resolveScoutWebOrigin(env), { env }));
   registerHerdrWorkspaceTools(server, herdrWorkspacesDependencies({ env }));
   registerSessionSendTool(server, sessionSendDependencies(env, deps.resolveBrokerUrl()));
-  registerExecuteTool(server, {
+  // A bridge would otherwise turn a guest call into a local runtime mutation.
+  if (!options.remotePrincipal) registerExecuteTool(server, {
     resolveBrokerUrl: () => deps.resolveBrokerUrl(),
     resolveRequesterId: (currentDirectory) => resolveMcpSenderId(
       deps,

@@ -56,6 +56,7 @@ import {
 } from "@openscout/protocol";
 
 import { searchBrokerAgents, type BrokerAgentSearchCandidate } from "./broker-agent-search.js";
+import type { RequestReceipt } from "./broker-request-receipts.js";
 import { applyWorkClaim, holdsWorkClaim, releaseHeldClaim, workClaimConflict } from "./broker-work-claims.js";
 import { WorkLifecycleError } from "./broker-work-lifecycles.js";
 
@@ -92,6 +93,7 @@ export interface BrokerWorkHandoffServiceOptions {
   directory(): { agents: Record<string, AgentDefinition>; endpoints: Record<string, AgentEndpoint> };
   flight(flightId: string): FlightRecord | undefined;
   deliver(request: ScoutDeliverRequest): Promise<ScoutDeliverResponse>;
+  deliveryReceipt(actorId: string, requestId: string): Promise<Pick<RequestReceipt, "state" | "result"> | null>;
   createId(prefix: string): string;
   nodeId: string;
   operatorActorId: string;
@@ -121,7 +123,9 @@ function notOfferable(record: WorkItemRecord): string | undefined {
 }
 
 export function workHandoffContextHash(record: WorkItemRecord, items: WorkHandoffItem[] = workHandoffContextOf(record)): string {
-  return sha256([record.ownerId, workClaimOf(record)?.leaseGeneration, workHandoffOf(record)?.lastPass?.offerId, record.title, items]).slice(0, 32);
+  // A draft predating a different offer must not reopen it, even after the
+  // original request ages out of the recent event window.
+  return sha256([record.ownerId, workClaimOf(record)?.leaseGeneration, workHandoffOf(record)?.offer.id, record.title, items]).slice(0, 32);
 }
 
 /** Use the same selection for an offered message and for its dry run. */
@@ -140,6 +144,10 @@ export class BrokerWorkHandoffService {
     const agent = agents[id];
     const harness = Object.values(endpoints).find((endpoint) => endpoint.agentId === id)?.harness;
     return { id, name: agent?.displayName || agent?.handle || id, ...(harness ? { harness } : {}) };
+  }
+
+  private localRecipient(id: string): boolean {
+    return this.options.directory().agents[id]?.authorityNodeId === this.options.nodeId;
   }
 
   /** Agents this runtime can reach now. An agent on another machine cannot accept work this runtime holds. */
@@ -175,7 +183,8 @@ export class BrokerWorkHandoffService {
     const { found } = this.search(record.ownerId!, to);
     const exact = found.find((candidate) => candidate.agentId === to);
     if (exact) return exact;
-    const named = found.filter((candidate) => [candidate.agentId, candidate.label, candidate.displayName, candidate.handle,
+    // Never reinterpret a now-unavailable ID from the picker as someone else's name.
+    const named = this.options.directory().agents[to] ? [] : found.filter((candidate) => [candidate.agentId, candidate.label, candidate.displayName, candidate.handle,
       candidate.selector, candidate.defaultSelector].some((name) => name?.replace(/^@/, "").toLowerCase() === wanted));
     if (named.length === 1) return named[0]!;
     throw conflict("handoff_recipient_unavailable", record,
@@ -217,7 +226,7 @@ export class BrokerWorkHandoffService {
       ?? (!leadId || isLead || isOperator ? undefined : `Only ${this.party(leadId).name}, who has the lead, can hand this on.`);
     const may: WorkHandoffAction[] = [
       ...(!blocked && (!pending || lapsedReason) ? ["offer" as const] : []),
-      ...(pending && !lapsedReason && isRecipient ? ["accept" as const] : []),
+      ...(pending && !lapsedReason && isRecipient && this.localRecipient(stored.to.id) ? ["accept" as const] : []),
       ...(pending && isRecipient ? ["decline" as const] : []),
       ...(pending && !isRecipient && (isLead || isOperator || actorId === stored.offeredById) ? ["withdraw" as const] : []),
     ];
@@ -351,8 +360,8 @@ export class BrokerWorkHandoffService {
     const failures: unknown[] = [];
     for (const record of this.options.work.list()) {
       const offer = workHandoffOf(record)?.offer;
-      if (offer?.status !== "pending" || offer.delivery?.state !== "sending"
-        || offer.delivery.nodeId !== this.options.nodeId || notOfferable(record) || workHandoffLapse(record, offer)) continue;
+      if (!offer || (offer.delivery?.state !== "sending" && offer.delivery?.state !== "unknown")
+        || offer.delivery.nodeId !== this.options.nodeId) continue;
       if (offer.offeredById !== offer.from.id && offer.offeredById !== this.options.operatorActorId) continue;
       try {
         await this.send(record.id, offer);
@@ -367,9 +376,13 @@ export class BrokerWorkHandoffService {
   private async send(workId: string, offer: WorkHandoffOffer): Promise<void> {
     const record = this.options.work.read(workId);
     const standing = workHandoffOf(record)?.offer;
-    if (standing?.id !== offer.id || standing.status !== "pending" || standing.delivery.state === "sent"
-      || workHandoffLapse(record, standing) || notOfferable(record)) return;
-    const delivery = await this.deliverOffer(record, offer);
+    if (standing?.id !== offer.id || standing.delivery.state === "sent" || standing.delivery.nodeId !== this.options.nodeId) return;
+    // A decision can land before the ask's receipt is saved. Reconcile it without
+    // reopening a closed offer, redirecting it off-host or resending an uncertain ask.
+    const canSend = standing.status === "pending" && standing.delivery.state !== "unknown"
+      && !workHandoffLapse(record, standing) && !notOfferable(record) && this.localRecipient(standing.to.id);
+    const delivery = await this.deliverOffer(record, standing, canSend);
+    if (delivery.state === "unknown" && standing.delivery.state === "unknown") return;
     await this.options.work.change(workId, (current, { now }) => {
       const handoff = workHandoffOf(current);
       if (handoff?.offer.id !== offer.id || handoff.offer.delivery.state === "sent") return { result: undefined };
@@ -377,32 +390,38 @@ export class BrokerWorkHandoffService {
     });
   }
 
-  private async deliverOffer(record: WorkItemRecord, offer: WorkHandoffOffer): Promise<WorkHandoffDelivery> {
+  private async deliverOffer(record: WorkItemRecord, offer: WorkHandoffOffer, canSend: boolean): Promise<WorkHandoffDelivery> {
     // Not `workId`: a linked ask would move the work when its flight ends.
     const metadata = { source: "work-handoff", handoffId: offer.id, handoffWorkId: record.id };
-    if (this.options.directory().agents[offer.to.id]?.authorityNodeId !== this.options.nodeId) {
-      // A directory change must never turn a local offer into a mesh send.
-      return { state: "unknown", reason: "The recipient is no longer on this runtime.", at: this.now() };
+    const nodeId = this.options.nodeId;
+    const requestId = `work-handoff.${offer.id}`;
+    const result = (sent: ScoutDeliverResponse): WorkHandoffDelivery => sent.accepted
+      ? { state: "sent", messageId: sent.message.id, conversationId: sent.conversation.id, ...(sent.flight ? { flightId: sent.flight.id } : {}), at: this.now() }
+      : { state: "failed", nodeId, reason: (sent.kind === "question" ? sent.question : sent.rejection).detail.slice(0, 300), at: this.now() };
+    if (canSend) {
+      try {
+        return result(await this.options.deliver({
+          requestId, caller: { actorId: offer.offeredById, nodeId },
+          target: { kind: "agent_id", agentId: offer.to.id },
+          intent: "consult",
+          body: formatWorkHandoffOffer(record, offer),
+          messageMetadata: metadata,
+          invocationMetadata: metadata,
+        }));
+      } catch {
+        // A lost response or failed receipt flush does not prove non-delivery.
+      }
     }
     try {
-      const sent = await this.options.deliver({
-        requestId: `work-handoff.${offer.id}`,
-        caller: { actorId: offer.offeredById, nodeId: this.options.nodeId },
-        target: { kind: "agent_id", agentId: offer.to.id },
-        intent: "consult",
-        body: formatWorkHandoffOffer(record, offer),
-        messageMetadata: metadata,
-        invocationMetadata: metadata,
-      });
-      return sent.accepted
-        ? { state: "sent", messageId: sent.message.id, conversationId: sent.conversation.id, ...(sent.flight ? { flightId: sent.flight.id } : {}), at: this.now() }
-        : { state: "failed", reason: (sent.kind === "question" ? sent.question : sent.rejection).detail.slice(0, 300), at: this.now() };
-    } catch (error) {
-      const reason = (error instanceof Error ? error.message : String(error)).slice(0, 300);
-      return reason.startsWith("request_outcome_unknown")
-        ? { state: "unknown", at: this.now() }
-        : { state: "failed", reason, at: this.now() };
+      const receipt = await this.options.deliveryReceipt(offer.offeredById, requestId);
+      if (receipt?.state === "done") return result(receipt.result as ScoutDeliverResponse);
+      if (receipt?.state === "failed" || receipt?.state === "retryable") {
+        return { state: "failed", nodeId, reason: "The runtime could not accept the ask.", at: this.now() };
+      }
+    } catch {
+      // No reliable outcome yet. The next recovery can look again.
     }
+    return { state: "unknown", nodeId, at: this.now() };
   }
 
   /** The offer a command names, when it is the one that stands. */
@@ -437,6 +456,9 @@ export class BrokerWorkHandoffService {
 
       const blocked = notOfferable(record);
       if (blocked) throw conflict("handoff_work_not_open", record, blocked, "Read the work again.");
+      if (!this.localRecipient(offer.to.id)) {
+        throw conflict("handoff_recipient_unavailable", record, "The recipient is no longer on this runtime.", "Ask the lead to offer the work to a local agent.");
+      }
       const held = workClaimOf(record);
       if (held && workClaimStatus(held, now) === "active" && !holdsWorkClaim(held, offer.from.id, undefined)) {
         throw workClaimConflict("work_claim_held", record, `Accept refused: ${held.claimantId} holds the claim.`, "Read the item again.", now, held);

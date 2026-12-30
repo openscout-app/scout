@@ -12,7 +12,7 @@ import {
 import { createInMemoryControlRuntime } from "./broker.js";
 import { BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { reconcileWorkClaimOnWrite } from "./broker-work-claims.js";
-import { BrokerWorkHandoffService, WorkHandoffConflictError } from "./broker-work-handoff.js";
+import { BrokerWorkHandoffService, WorkHandoffConflictError, type BrokerWorkHandoffServiceOptions } from "./broker-work-handoff.js";
 import { BrokerWorkItemStore } from "./broker-work-item-store.js";
 import { BrokerWorkLifecycleService, WorkLifecycleError, WorkLifecycleRegistry } from "./broker-work-lifecycles.js";
 import { createHandoffExecuteOperations } from "./execute-handoff-operations.js";
@@ -27,7 +27,7 @@ const endpoint = (agentId: string, state: AgentEndpoint["state"] = "idle"): Agen
   id: `ep-${agentId}`, agentId, nodeId: "node-1", harness: "codex", transport: "codex_app_server", state, projectRoot: "/work/repo",
 } as AgentEndpoint);
 
-async function setup(input: Partial<WorkItemRecord> = {}, options: { deliver?: (request: ScoutDeliverRequest) => Promise<ScoutDeliverResponse> } = {}) {
+async function setup(input: Partial<WorkItemRecord> = {}, options: Partial<Pick<BrokerWorkHandoffServiceOptions, "deliver" | "deliveryReceipt">> = {}) {
   const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
   await runtime.upsertCollaboration({
     id: "work-1", kind: "work_item", title: "Ship the parser", summary: "Make it stream", createdById: "operator", ownerId: "lead", nextMoveOwnerId: "lead",
@@ -60,6 +60,7 @@ async function setup(input: Partial<WorkItemRecord> = {}, options: { deliver?: (
   const flights: Record<string, FlightRecord> = {};
   const handoffs = new BrokerWorkHandoffService({
     work, directory: () => directory, flight: (id) => flights[id], createId, nodeId: "node-1", operatorActorId: "operator", now: () => clock.now,
+    deliveryReceipt: options.deliveryReceipt ?? (async () => null),
     deliver: async (request) => {
       asks.push(request);
       if (options.deliver) return options.deliver(request);
@@ -82,6 +83,10 @@ async function refused(promise: Promise<unknown>): Promise<WorkHandoffConflictEr
   }
   throw new Error("expected a handoff conflict");
 }
+
+const rejectDelivery = async () => ({
+  kind: "rejected", accepted: false, rejection: { detail: "route unavailable" },
+} as ScoutDeliverResponse);
 
 describe("offering work", () => {
   test("reading sends nothing and changes nothing", async () => {
@@ -140,7 +145,8 @@ describe("offering work", () => {
   });
 
   test("only a live agent on this runtime can be named", async () => {
-    const { offer, asks } = await setup();
+    const { offer, asks, directory } = await setup();
+    directory.agents.other!.displayName = "asleep";
     for (const to of ["asleep", "far", "nobody", "operator", "lead"]) {
       expect((await refused(offer({ to }))).code).toBe("handoff_recipient_unavailable");
     }
@@ -215,6 +221,27 @@ describe("offering work", () => {
     });
   }
 
+  test("an interrupted delivery can recover a receipt even after the recipient took the work", async () => {
+    const first = await setup({}, { deliver: async () => { throw new Error("lost response"); } });
+    const made = await first.offer({ requestId: "retry" });
+    expect(made.view.offer?.delivery.state).toBe("unknown");
+    await first.offer({ requestId: "retry" });
+    expect(first.asks).toHaveLength(1);
+    await first.answer("accept", "next", made.handoffId);
+    const reads: string[][] = [];
+    const next = await setup(first.item(), { deliveryReceipt: async (actorId, key) => {
+      reads.push([actorId, key]);
+      return { state: "done", result: { accepted: true, message: { id: "recovered" }, conversation: { id: "dm" } } };
+    } });
+    await next.handoffs.recoverSending();
+    expect(reads).toEqual([["lead", first.asks[0]!.requestId!]]);
+    expect(next.asks).toEqual([]);
+    expect(next.item().ownerId).toBe("next");
+    expect(workHandoffOf(next.item())?.offer).toMatchObject({
+      status: "accepted", delivery: { state: "sent", messageId: "recovered" },
+    });
+  });
+
   test("startup never sends a withdrawn, lapsed, foreign or moved offer", async () => {
     const first = await setup();
     await first.offer();
@@ -230,7 +257,7 @@ describe("offering work", () => {
   });
 
   test("a failed delivery cannot be retried after the lead changes", async () => {
-    const { offer, work, asks } = await setup({}, { deliver: async () => { throw new Error("route unavailable"); } });
+    const { offer, work, asks } = await setup({}, { deliver: rejectDelivery });
     const args = { requestId: "retry-1" };
     const made = await offer(args);
     expect(made.view.offer?.delivery.state).toBe("failed");
@@ -240,7 +267,7 @@ describe("offering work", () => {
   });
 
   test("an offer that did not reach them says so and can be withdrawn", async () => {
-    const { offer, answer, item } = await setup({}, { deliver: async () => { throw new Error("route unavailable"); } });
+    const { offer, answer, item } = await setup({}, { deliver: rejectDelivery });
     const made = await offer();
     expect(made.view.offer).toMatchObject({ status: "pending", delivery: { state: "failed", reason: "route unavailable" } });
     await answer("withdraw", "lead", made.handoffId);
@@ -272,6 +299,15 @@ describe("answering an offer", () => {
 
     // The former lead's claim is over: a late checkpoint is refused.
     await expect(work.checkpoint({ workId: "work-1", actorId: "lead", leaseGeneration: held.claim!.leaseGeneration, summary: "Late" })).rejects.toThrow();
+  });
+
+  test("a recipient that moved to another runtime cannot take the work", async () => {
+    const { offer, answer, handoffs, directory, item } = await setup();
+    const made = await offer();
+    directory.agents.next = agent("next", "node-2");
+    expect(handoffs.view({ workId: "work-1", actorId: "next" }).viewer.may).not.toContain("accept");
+    expect((await refused(answer("accept", "next", made.handoffId))).code).toBe("handoff_recipient_unavailable");
+    expect(item().ownerId).toBe("lead");
   });
 
   test("a retried accept returns the first result and moves nothing twice", async () => {
@@ -315,7 +351,8 @@ describe("answering an offer", () => {
   });
 
   test("declining keeps the lead and the reason, and the work can be offered again", async () => {
-    const { offer, answer, item, asks } = await setup();
+    const { offer, answer, item, asks, handoffs } = await setup();
+    const draft = handoffs.view({ workId: "work-1", actorId: "lead" });
     const made = await offer({ requestId: "r-1" });
     expect((await refused(answer("decline", "other", made.handoffId))).code).toBe("handoff_not_recipient");
     const declined = await answer("decline", "next", made.handoffId, { reason: "On the release" });
@@ -324,6 +361,7 @@ describe("answering an offer", () => {
     expect((await answer("decline", "next", made.handoffId)).replayed).toBe(true);
     // A late retry of the closed request does not reopen it.
     expect((await refused(offer({ requestId: "r-1" }))).code).toBe("handoff_settled");
+    expect((await refused(offer({ contextHash: draft.contextHash }))).code).toBe("handoff_context_changed");
     await offer({ to: "other" });
     expect((await refused(offer({ requestId: "r-1" }))).code).toBe("handoff_settled");
     expect(asks).toHaveLength(2);
@@ -355,6 +393,20 @@ describe("answering an offer", () => {
     const reopened = reconcileWorkClaimOnWrite(reviewed, original, 101);
     await runtime.upsertCollaboration(reopened);
     expect(handoffs.view({ workId: "work-1", actorId: "next" }).offer?.status).toBe("lapsed");
+  });
+
+  test("a transfer with unmet dependencies releases the old lease without granting a new one", async () => {
+    const { work, offer, answer, item } = await setup({
+      metadata: { workSwarmNode: { rootWorkId: "root", needs: ["upstream"] } },
+    });
+    await work.claim({ workId: "work-1", actorId: "lead", force: true });
+    expect(workClaimOf(item())?.claimantId).toBe("lead");
+    const made = await offer();
+    const accepted = await answer("accept", "next", made.handoffId);
+    expect(accepted.claim).toBeNull();
+    expect(item().ownerId).toBe("next");
+    expect(workClaimOf(item())).toBeUndefined();
+    await expect(work.claim({ workId: "work-1", actorId: "next" })).rejects.toThrow("unmet prerequisites");
   });
 
   test("a blocker that belongs to the operator is still theirs after the pass", async () => {
@@ -439,6 +491,16 @@ describe("what a handoff protects", () => {
     expect(s.item().state).toBe("working");
     await s.answer("accept", "next", made.handoffId);
     expect(s.item()).toMatchObject({ ownerId: "next", state: "working" });
+  });
+
+  test("operator Done during an offer prevents acceptance after the task reopens", async () => {
+    const s = await setup({ state: "working" });
+    const made = await s.offer();
+    const open = s.item();
+    await s.store.settleDoneWorkItem(ended, invocation, { actorId: "operator", now: ++s.clock.now });
+    expect(s.item().state).toBe("done");
+    await s.runtime.upsertCollaboration(reconcileWorkClaimOnWrite(s.item(), open, ++s.clock.now));
+    expect((await refused(s.answer("accept", "next", made.handoffId))).code).toBe("handoff_lapsed");
   });
 
   test("a former lead's late finish does not finish the new lead's work", async () => {

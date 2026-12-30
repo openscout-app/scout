@@ -24,6 +24,7 @@ import {
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
+import { invalidateLapsedOffer } from "./broker-work-claims.js";
 import { isCollaborationDormant } from "./registry.js";
 import { planDoneWorkItem, planReadyWorkItem, TASK_READY_PRIOR_ACCEPTANCE_KEY } from "./broker-task-ready.js";
 
@@ -441,7 +442,7 @@ export class BrokerWorkItemStore {
       const placed = this.options.placeWorkChange?.(record, promotedRecord, {
         now, actorId: flight.targetAgentId, moveId: `${intent.eventId}:move`,
       });
-      const candidateRecord = placed?.record ?? promotedRecord;
+      const candidateRecord = invalidateLapsedOffer(placed?.record ?? promotedRecord);
       const nextRecord = workRevisionOf(candidateRecord) > workRevisionOf(record)
         ? candidateRecord
         : {
@@ -571,7 +572,7 @@ export class BrokerWorkItemStore {
           }
 
           const placed = this.options.placeWorkChange?.(record, projected, { now, actorId, moveId: `${eventId}:move` });
-          const next = placed?.record ?? projected;
+          const next = invalidateLapsedOffer(placed?.record ?? projected);
           const event: CollaborationEvent = { id: eventId, recordId: record.id, recordKind: "work_item",
             kind: next.state === "review" ? "review_requested" : next.state === "working" ? "progressed" : next.state as "waiting" | "done" | "cancelled",
             actorId, at: now, summary: projected.progress?.summary ?? projected.summary ?? "Reconciled failed run.",
@@ -692,7 +693,7 @@ export class BrokerWorkItemStore {
             if (sameDeliveryWorkItemValue(record, projected)) return { entries: [], outcome: "none" };
             const eventId = `work-inactive-land-${createHash("sha256").update(JSON.stringify([record.id, latest.id])).digest("hex").slice(0, 32)}`;
             const placed = this.options.placeWorkChange?.(record, projected, { now, actorId: latest.targetAgentId, moveId: `${eventId}:move` });
-            const next = placed?.record ?? projected;
+            const next = invalidateLapsedOffer(placed?.record ?? projected);
             const event: CollaborationEvent = {
               id: eventId,
               recordId: record.id,
@@ -727,7 +728,7 @@ export class BrokerWorkItemStore {
           const eventId = `work-inactive-cancel-${createHash("sha256").update(JSON.stringify([record.id, record.updatedAt])).digest("hex").slice(0, 32)}`;
           const actorId = record.ownerId ?? record.createdById;
           const placed = this.options.placeWorkChange?.(record, projected, { now, actorId, moveId: `${eventId}:move` });
-          const next = placed?.record ?? projected;
+          const next = invalidateLapsedOffer(placed?.record ?? projected);
           const event: CollaborationEvent = {
             id: eventId,
             recordId: record.id,
@@ -776,7 +777,7 @@ export class BrokerWorkItemStore {
       const planned = planReadyWorkItem(record, { operatorActorId, summary: ready.summary, now: ready.at, flightId: flight.id });
       if (!planned) return [];
       const placed = this.options.placeWorkChange?.(record, planned, { now: ready.at, actorId: flight.targetAgentId, moveId: `${flight.id}:ready:move` });
-      const nextRecord = placed?.record ?? planned;
+      const nextRecord = invalidateLapsedOffer(placed?.record ?? planned);
       const event: CollaborationEvent = {
         id: `work-ready-${flight.id}`, recordId: nextRecord.id, recordKind: "work_item", kind: "review_requested",
         actorId: flight.targetAgentId, at: ready.at, summary: ready.summary || "Ready.",
@@ -822,7 +823,7 @@ export class BrokerWorkItemStore {
       if (!planned) return [];
       const eventId = `work-done-${flight.id}`;
       const placed = this.options.placeWorkChange?.(record, planned, { now: input.now, actorId: input.actorId, moveId: `${eventId}:move` });
-      const nextRecord = confirmPlacement(placed?.record ?? planned);
+      const nextRecord = invalidateLapsedOffer(confirmPlacement(placed?.record ?? planned));
       const event: CollaborationEvent = {
         id: eventId, recordId: nextRecord.id, recordKind: "work_item", kind: "done",
         actorId: input.actorId, at: input.now, summary: "Done: closed by the operator.",

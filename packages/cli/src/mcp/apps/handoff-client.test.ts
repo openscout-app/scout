@@ -82,12 +82,13 @@ test("a refused offer shows the reason with what stands now, and a new click is 
   const page = await show(answer(view()), { callTool: (call) => call.name === "scout_handoff_snapshot" ? answer(view())
     : { ...answer(changed), isError: true, content: [{ type: "text", text: "The work changed since you looked, so nothing was sent." }] } });
   await page.set("to:harper", {});
+  await page.set("item:verification:cp-1", { checked: false });
   await page.press("hand");
   expect(page.text()).toContain("nothing was sent");
   expect(page.text()).toContain("1 of 2 checks passed at bbbbbbb.");
   await page.press("hand");
   const [first, second] = acts(page);
-  expect(second).toMatchObject({ to: "harper", contextHash: "hash-2" });
+  expect(second).toMatchObject({ to: "harper", contextHash: "hash-2", leaveOut: ["verification:cp-2"] });
   expect(second!.requestId).not.toBe(first!.requestId);
 });
 

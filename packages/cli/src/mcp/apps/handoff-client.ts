@@ -27,7 +27,12 @@ let view: WorkHandoffView | null = null;
 let failure: { text: string; down: boolean } | null = null;
 /** What the user is putting together. Kept across refreshes. */
 let chosen: WorkHandoffCandidate | null = null;
-let without: string[] = [];
+// Omission is a choice about Checks or Files, even if a refresh replaces the checkpoint.
+let without: WorkHandoffItem["kind"][] = [];
+function exclusions(v: WorkHandoffView) {
+  const leaveOut = v.context.filter(item => !item.required && without.includes(item.kind)).map(item => item.id);
+  return leaveOut.length ? { leaveOut } : {};
+}
 let note = "";
 let query = "";
 /** The user asked to hand on work that an earlier offer already moved. */
@@ -64,7 +69,7 @@ let inspection: Inspection | undefined;
 
 function includedCheckpoint(): string | undefined {
   const items = composing() ? view?.context : view?.offer?.items;
-  return items?.find(item => item.kind === "verification" && (!composing() || !without.includes(item.id)))?.ref?.checkpointId;
+  return items?.find(item => item.kind === "verification" && (!composing() || !without.includes(item.kind)))?.ref?.checkpointId;
 }
 
 async function inspectChecks() {
@@ -117,8 +122,6 @@ function adopt(next: HandoffRead): void {
   stale = false;
   errors = 0;
   failure = null;
-  // An item that is gone cannot be left out, and an agent that took the work cannot take it again.
-  without = without.filter((id) => view?.context.some((item) => item.id === id && !item.required));
   if (chosen && chosen.id === view?.lead?.id) chosen = null;
 }
 
@@ -198,7 +201,7 @@ async function act(kind: "offer" | "withdraw", args: Record<string, unknown>): P
 
 function offer(): void {
   if (!view || !chosen) return;
-  const content = { to: chosen.id, ...(without.length ? { leaveOut: without } : {}), ...(note.trim() ? { note: note.trim() } : {}) };
+  const content = { to: chosen.id, ...exclusions(view), ...(note.trim() ? { note: note.trim() } : {}) };
   const key = JSON.stringify([view.workId, content]);
   if (attempt?.key !== key) attempt = { key, id: `card-${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}` };
   if (card.can("tools")) return void act("offer", { ...content, contextHash: view.contextHash, requestId: attempt.id });
@@ -294,7 +297,7 @@ function compose(v: LedWork): string {
   const nobody = cells.length ? "" : query ? empty(`No live agent matches “${query}”.`)
     : empty("No other live agent can take this.", "An agent has to be running on this machine's Scout runtime.");
   const items = v.context.map((item) => {
-    const off = without.includes(item.id), cls = `${off ? "h-off" : ""}${item.earlierHead ? " h-old" : ""}`.trim();
+    const off = without.includes(item.kind), cls = `${off ? "h-off" : ""}${item.earlierHead ? " h-old" : ""}`.trim();
     return `<li${cls ? ` class="${cls}"` : ""}>${item.required ? `<div>${TICK}${itemLine(item)}</div>`
       : `<label><input type="checkbox" value="${esc(item.id)}" data-h="item:${esc(item.id)}"${off ? "" : " checked"}${busy ? " disabled" : ""}>${itemLine(item)}</label>`}${inspectionRow(item)}</li>`;
   }).join("");
@@ -327,7 +330,7 @@ function foot(v: LedWork): string {
     const cancel: Action | null = again ? { id: "cancel", label: "Cancel", run: () => { [again, chosen, without, note] = [false, null, [], ""]; paint(); } } : null;
     return card.footer(!v.candidates.length && !chosen ? null : to ? `${v.lead.name} keeps the lead until ${to} accepts.` : "Choose who takes over. Nothing has been sent.",
       [cancel, tools || chat ? hand : null])
-      + (chosen ? plain(call("offer", { workId: v.workId, to: chosen.id, ...(without.length ? { leaveOut: without } : {}), ...(note.trim() ? { note: note.trim() } : {}), contextHash: v.contextHash })) : "");
+      + (chosen ? plain(call("offer", { workId: v.workId, to: chosen.id, ...exclusions(v), ...(note.trim() ? { note: note.trim() } : {}), contextHash: v.contextHash })) : "");
   }
   if (stands?.status === "pending" && may("accept")) {
     return card.footer(asked ? `Asked this chat to ${asked}.` : `${stands.from.name} keeps the lead until this chat accepts.`, chat ? [
@@ -385,8 +388,11 @@ document.addEventListener("change", (event) => {
   const input = event.target as HTMLInputElement | null, key = input?.dataset?.h ?? "";
   if (busy || !view) return;
   if (key.startsWith("to:")) chosen = view.candidates.find((candidate) => candidate.id === input!.value) ?? chosen;
-  else if (key.startsWith("item:")) without = input!.checked ? without.filter((id) => id !== input!.value) : [...without, input!.value];
-  else return;
+  else if (key.startsWith("item:")) {
+    const item = view.context.find(entry => entry.id === input!.value && !entry.required);
+    if (!item) return;
+    without = input!.checked ? without.filter(kind => kind !== item.kind) : [...without, item.kind];
+  } else return;
   notice = null;
   paint();
 });

@@ -406,6 +406,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         return true;
       }
       if (deps.workHandoffs && method === "GET" && url.pathname === "/v1/work/handoff") {
+        if (ctx.localCallerRefused()) { json(response, 403, { error: "forbidden" }); return true; }
         const workId = url.searchParams.get("workId")?.trim();
         const actorId = url.searchParams.get("actorId")?.trim() || undefined;
         json(response, 200, workId
@@ -414,6 +415,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         return true;
       }
       if (deps.workHandoffs && method === "POST" && url.pathname === "/v1/work/handoff") {
+        if (ctx.localCallerRefused()) { json(response, 403, { error: "forbidden" }); return true; }
         const body = await readRequestBody<WorkHandoffRequest>(request, { maxBytes: 16 * 1024 });
         const snapshot = currentAttributionSnapshot();
         const parent = brokerAttributionFromMetadata(snapshot.collaborationRecords?.[body.workId]?.metadata);
@@ -432,6 +434,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         return true;
       }
       if (method === "GET" && url.pathname === "/v1/work/checkpoint") {
+        if (ctx.localCallerRefused()) { json(response, 403, { error: "forbidden" }); return true; }
         json(response, 200, work.verification(url.searchParams.get("workId")?.trim() ?? "",
           url.searchParams.get("checkpointId")?.trim() || undefined));
         return true;

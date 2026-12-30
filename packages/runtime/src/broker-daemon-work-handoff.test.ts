@@ -62,6 +62,15 @@ test("work asked of one agent is offered, reaches the other, and changes lead on
   await view(h, "harper");
   expect(await invocations(h)).toHaveLength(asksBefore);
 
+  // A forwarded request must not acquire local privileges at the loopback boundary.
+  for (const [method, path] of [["GET", "handoff"], ["POST", "handoff"], ["GET", "checkpoint"]] as const) {
+    const response = await fetch(`${h.baseUrl}/v1/work/${path}?workId=handoff-work`, {
+      method, headers: { "x-forwarded-for": "192.0.2.1" },
+    });
+    expect(response.status).toBe(403);
+    await response.body?.cancel();
+  }
+
   // An unsigned caller cannot speak for the operator.
   expect((await handoff(h, { action: "offer", actorId: "operator", to: "harper" })).status).toBe(403);
   expect((await handoff<WorkHandoffConflict>(h, { action: "offer", actorId: "quill", to: "harper" })).body.code).toBe("handoff_not_lead");
