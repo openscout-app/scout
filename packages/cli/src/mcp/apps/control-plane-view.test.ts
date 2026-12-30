@@ -25,7 +25,9 @@ describe("surfaceOf", () => {
 
   test("side-pane control plane resets card max-width and computes edge gutter from container percentage", () => {
     const html = readFileSync(new URL("./html/artifacts.html", import.meta.url), "utf8");
-    expect(html).toContain("[data-pane] .card{padding:0;max-width:none;width:100%}");
+    expect(html).toContain("[data-pane] .card{padding:0;max-width:none;width:100%;height:100vh");
+    expect(html).toContain("[data-pane] .cp{flex:1;min-height:0;");
+    expect(html).toContain("[data-pane] .c-link-fallback{flex:none;");
     expect(html).toContain("--edge:max(20px,(100% - 1280px)/2)");
     expect(html).not.toContain("(100vw - 1000px)/2");
   });

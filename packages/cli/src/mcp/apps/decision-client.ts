@@ -6,6 +6,7 @@
  * Discuss takes it to the chat, and Open inbox goes to where Scout records it.
  */
 import type { CallToolResult } from "./host-bridge.ts";
+import { openCardLink } from "./work-link.ts";
 import { Card, age, empty, esc, header, noRuntime, resultText, runtimeUnavailable, skeleton } from "./card.ts";
 
 type Option = { key?: string; label?: string; result?: string };
@@ -101,7 +102,7 @@ function draw(): string {
 
 function openInbox() {
   const url = card.page("/inbox");
-  return card.linkable(url) ? { id: "inbox", label: "Open inbox", run: () => card.open(url) } : null;
+  return card.linkable(url) ? { id: "inbox", label: "Open inbox", run: () => openCardLink(card, url) } : null;
 }
 
 card.start({

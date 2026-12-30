@@ -8,7 +8,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createScoutMcpServer } from "./scout-mcp.ts";
-import { openWorkLink, workLink } from "./apps/work-link.ts";
+import { openCardPage } from "./apps/test-helpers/card-page.ts";
+import { openScoutLink, workLink } from "./apps/work-link.ts";
 import { downscaleImageToJpeg } from "./image-downscale.ts";
 import { noisyPng } from "./test-helpers/noisy-png.ts";
 import {
@@ -393,10 +394,13 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
-  test("Codex opens the local Work page once, through the app-only tool even if openLink would acknowledge it", async () => {
+  test("Codex opens local Scout destinations once, even when the host would silently acknowledge them", async () => {
     const opened: string[] = [];
     const origin = "http://127.0.0.1:24410";
+    const scope = { notify: async () => {}, lifetime: new AbortController().signal, flights: new Set<string>() };
+    let shared = false;
     const server = createScoutMcpServer({
+      sessionScope: () => shared ? scope : undefined,
       defaultCurrentDirectory: tmpdir(),
       env: { ...offlineBroker, OPENSCOUT_WEB_PORT: "24410", OPENSCOUT_WEB_HOST: "127.0.0.1" },
       dependencies: { openWorkPage: async url => { opened.push(url); return true; } },
@@ -412,21 +416,131 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         callServerTool: async (params: { name: string; arguments?: Record<string, unknown> }) => CallToolResultSchema.parse(await client.callTool(params)),
         openLink: async () => { opened.push("host"); return {}; },
       };
-      expect(await openWorkLink(host, url)).toBe("opened");
+      expect(await openScoutLink(host, url)).toBe("opened");
       expect(opened).toEqual([origin + "/work/work-1"]);
+      // Local shared HTTP supplies a session scope as well as the direct stdio transport above.
+      shared = true;
+      const sessionPath = "/sessions/hosts/build-1/session%3Aclaude%3As-1";
+      const card = await openCardPage("radar.html", {
+        name: "Codex",
+        callTool: host.callServerTool,
+        manualTimers: true,
+      });
+      try {
+        card.input({ on: "build-1" });
+        await card.result({
+          _meta: { "openscout/web": origin },
+          structuredContent: {
+            schema: "scout.session-brief/v1", title: "Review",
+            identity: { harness: "claude", nativeSessionId: "s-1" },
+            activity: { state: "working" }, workspace: {}, recentActions: [],
+          },
+        });
+        expect(card.html()).toContain(`data-key="open:${sessionPath}"`);
+        expect(card.calls).toHaveLength(0);
+        await card.row("open:" + sessionPath);
+        expect(card.links).toEqual([]);
+        expect(opened).toEqual([origin + "/work/work-1", origin + sessionPath]);
+      } finally { card.close(); }
+
+      const paths = ["/", "/work", "/work/board", "/inbox", "/hosts", "/sessions", "/chats", "/ops/tail",
+        "/sessions/session%3Acodex%3Anative-1", "/show/show-1", "/c/conversation-1", "/agents/agent-1/sessions/s-1",
+        "/agents/agent-1?tab=observe", "/follow?view=tail&flightId=flight-1&invocationId=inv-1",
+        "/follow?view=session&conversationId=ch-1&flightId=flight-1"];
+      for (const path of paths) expect(await openScoutLink(host, new URL(path, origin))).toBe("opened");
+      expect(opened.slice(2)).toEqual(paths.map(path => origin + path));
+      const count = opened.length;
       for (const args of [
         { origin: "http://127.0.0.1:9999", workId: "work-1" },
         { origin: "https://example.org", workId: "work-1" },
         { origin, workId: "../settings" },
         { origin, workId: ".." },
         { origin, workId: "work-1?redirect=elsewhere" },
+        { origin }, { origin, workId: "work-1", page: "/inbox" },
+        { origin: "http://localhost:24410", page: "/sessions" },
+        { origin: "http://127.0.0.1:9999", page: "/inbox" },
+        ...["https://example.org", "//example.org", "/api/session", "/settings", "/ops/admin", "/show/..",
+          "/sessions/hosts/host/..", "/sessions/%2e%2e", "/sessions/a%2Fb", "/sessions/a%252Fb",
+          "/agents/a?tab=observe&to=elsewhere", "/follow?view=tail", "/follow?view=session&flightId=..",
+          "/follow?view=tail&flightId=a&flightId=b", "/follow?view=tail&redirect=elsewhere",
+          "/follow?view=other&workId=w", "/follow?view=tail&workId=a%2Fb",
+          "/work/w?redirect=elsewhere", "/inbox#other", "/inbox\n", "/show/x/extra",
+        ].map(page => ({ origin, page })),
       ]) {
         expect((await client.callTool({ name: "scout_work_open", arguments: args })).isError).toBe(true);
       }
-      expect(opened).toHaveLength(1);
+      expect(opened).toHaveLength(count);
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+
+  test("the page opener refuses a guest even when its destination matches this host", async () => {
+    const opened: string[] = [];
+    const server = createScoutMcpServer({
+      remotePrincipal: true,
+      defaultCurrentDirectory: tmpdir(),
+      env: { ...offlineBroker, OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://127.0.0.1:24410" },
+      dependencies: { openWorkPage: async url => { opened.push(url); return true; } },
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([server.connect(b), client.connect(a)]);
+    try {
+      const result = await client.callTool({
+        name: "scout_work_open", arguments: { origin: "http://127.0.0.1:24410", page: "/inbox" },
+      });
+      expect(result.isError).toBe(true);
+      expect(opened).toEqual([]);
+    } finally { await client.close(); await server.close(); }
+  });
+
+  test("Show offers the exact link when an open is denied, unacknowledged or impossible", async () => {
+    const url = "http://127.0.0.1:24410/show/show-1";
+    const result = { structuredContent: { id: "show-1", title: "Review", url } };
+    for (const mode of ["deny", "silent", "missing", "timeout"]) {
+      const card = await openCardPage("show-preview.html", {
+        name: "Codex", manualTimers: true, ignoreLinks: mode === "timeout",
+        capabilities: mode === "deny" ? { serverTools: {}, openLinks: {} } : mode === "missing" ? {} : { openLinks: {} },
+        callTool: () => ({ isError: true, structuredContent: { opened: false } }),
+      });
+      try {
+        await card.result(result);
+        expect(card.html()).not.toContain("Copy link");
+        await card.press("open");
+        if (mode === "timeout") {
+          await card.press("open");
+          await card.tick();
+        }
+        expect(card.text()).toContain("Copy link");
+        expect(card.text()).toContain(url);
+        await card.press("copy-link");
+        expect(card.clipboard).toEqual([url]);
+        expect(card.links).toEqual(mode === "silent" || mode === "timeout" ? [url] : []);
+        expect(card.calls.length).toBe(mode === "deny" ? 1 : 0);
+        await card.result({ structuredContent: { id: "show-2", title: "Next", url: url + "b" } });
+        expect(card.html()).not.toContain("Copy link");
+      } finally { card.close(); }
+    }
+  });
+
+  test("Show keeps public links with the host and omits unsafe destinations", async () => {
+    const link = "https://example.org/shared/sample?mode=read#intro";
+    for (const name of ["Codex", "Claude", "Antigravity"]) {
+      const card = await openCardPage("show-preview.html", { name, manualTimers: true });
+      try {
+        await card.result({ structuredContent: { title: "Preview", shared: { link } } });
+        await card.press("shared");
+        expect(card.links).toEqual([link]);
+        expect(card.calls).toEqual([]);
+        await card.press("copy-link");
+        expect(card.clipboard).toEqual([link]);
+        for (const url of ["file:///example", "javascript:bad", "//example.org", "https://user@example.org"]) {
+          await card.result({ structuredContent: { title: "Preview", url, shared: { link: url } } });
+          expect(card.text()).not.toMatch(/Open page|Open shared link|Copy link/);
+        }
+      } finally { card.close(); }
     }
   });
 
@@ -440,16 +554,17 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       callServerTool: async () => { calls.push("unavailable"); throw new Error("Unknown tool"); },
       openLink: async ({ url }: { url: string }) => { calls.push(url); return {}; },
     };
-    expect(await openWorkLink(host, url)).toBe("opened");
+    expect(await openScoutLink(host, url)).toBe("opened");
     expect(calls).toEqual([url.href]);
     const codex = { ...host, getHostVersion: () => ({ name: "Codex", version: "1" }) };
     const remote = new URL("https://example.org/work/work-1");
-    expect(await openWorkLink(codex, remote)).toBe("opened");
-    expect(await openWorkLink(codex, url)).toBe("unconfirmed");
+    expect(await openScoutLink(codex, remote)).toBe("unconfirmed");
+    expect(await openScoutLink(codex, url)).toBe("unconfirmed");
     expect(calls).toEqual([url.href, remote.href, "unavailable", url.href]);
-    expect(await openWorkLink({ ...codex, openLink: async () => ({ isError: true }) }, url)).toBe("failed");
-    expect(await openWorkLink({ ...host, openLink: async () => { throw new Error("Denied"); } }, url)).toBe("failed");
-    expect(await openWorkLink({ ...host, getHostCapabilities: () => ({}) }, url)).toBe("failed");
+    expect(await openScoutLink({ ...codex, openLink: async () => ({ opened: true }) }, remote)).toBe("opened");
+    expect(await openScoutLink({ ...codex, openLink: async () => ({ isError: true }) }, url)).toBe("failed");
+    expect(await openScoutLink({ ...host, openLink: async () => { throw new Error("Denied"); } }, url)).toBe("failed");
+    expect(await openScoutLink({ ...host, getHostCapabilities: () => ({}) }, url)).toBe("failed");
   });
 
   test("registers Scout ui:// apps, inline tool bindings, and app-only snapshot/control tools", async () => {

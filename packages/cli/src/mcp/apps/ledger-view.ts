@@ -1,3 +1,4 @@
+import { workLink } from "./work-link.ts";
 import { ARROW, CHEV, coin, ctrl, noteHtml, type CoinMark } from "./coin.ts";
 import { isEnded, span, timeOf, type LedgerRow } from "./ledger-row.ts";
 import { esc, harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
@@ -21,7 +22,7 @@ export type LedgerView = {
 const hLabel = (r: LedgerRow) => r.harness === "scout" ? "Operator" : r.harness === "channel" ? "Channel" : harnessName(harnessKey(r.harness) ?? "") || r.harness;
 const actorOf = (r: LedgerRow) => { const t = r.actor === undefined ? r.name : r.actor; return t && t !== r.title ? t : r.project !== r.title ? r.project ?? null : null; };
 const openVerb = (r: LedgerRow) => (r.workUrl ? "Open work" : /\/sessions\//.test(r.followUrl ?? "") ? "Open session" : "Open conversation");
-const openWork = (r: LedgerRow, cls: string, body: string) => (r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `${openVerb(r)}: ${r.title}`, cls, body) : "");
+const openWork = (r: LedgerRow, cls: string, body: string) => (workLink(r) ? ctrl(`open:${r.key}`, `${openVerb(r)}: ${r.title}`, cls, body) : "");
 
 function status(r: LedgerRow): string {
   if (r.mark !== "waiting" && r.mark !== "part") return `<span class="l-quiet" title="${esc(r.status)}">${esc(r.status)}</span>`;

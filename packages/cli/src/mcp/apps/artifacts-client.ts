@@ -36,7 +36,7 @@ import {
 import { agentLabel, firstText, plainText, surfaceOf, unmarked, type Surface } from "./control-plane-view.ts";
 import { ARROW, coin, type CoinMark } from "./coin.ts";
 import { harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
-import { workLink } from "./work-link.ts";
+import { openCardLink, workLink } from "./work-link.ts";
 
 /** Most rows a pane lists before it says how many more there are. */
 const PANE_CAP = 15;
@@ -507,7 +507,7 @@ const PAGES: Record<string, [string, string]> = {
   hosts: ["Hosts", "/hosts"],
   decisions: ["Inbox", "/inbox"],
   rooms: ["Inbox", "/inbox"],
-  feed: ["Activity", "/activity"],
+  feed: ["Activity", "/ops/tail"],
   chat: ["Chats", "/chats"],
 };
 
@@ -562,7 +562,7 @@ const verbs: Record<string, (arg: string) => unknown> = {
     openMessage = key === openMessage ? null : key;
     card.render();
   },
-  open: (url) => card.open(url),
+  open: (url) => openCardLink(card, url),
   claim: (id) => tell(`Claim board task ${id} for 15 minutes.`),
   discuss: (id) => tell(`Help me decide on Scout decision ${id}.`),
   setup: () => tell("Help me set up Scout on this machine."),

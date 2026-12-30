@@ -189,11 +189,12 @@ export function registerScoutMcpAppSurfaces(
       return readWorkPage(ctx.brokerRequest, input);
     },
     frameDomains: extraFrameDomains,
-    openWork: async (workId, origin) => {
+    openCardPage: async (path, origin) => {
+      if (ctx.remotePrincipal || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
       // Never pass an iframe-supplied URL to the OS or silently switch instances.
       const web = new URL(resolveScoutWebOrigin(ctx.call().env));
       if (!isLoopbackProofOrigin(web) || web.origin !== origin || web.href !== web.origin + "/") return false;
-      const url = buildScoutPath(web.origin, `/work/${encodeURIComponent(workId)}`);
+      const url = buildScoutPath(web.origin, path);
       return ctx.deps.openWorkPage(url).catch(() => false);
     },
     allowedPreviewRoots: resolveAllowedPreviewRoots,
