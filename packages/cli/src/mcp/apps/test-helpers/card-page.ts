@@ -6,6 +6,8 @@ type ToolCall = { name: string; arguments?: Record<string, unknown> };
 type Listener = (event: any) => void;
 
 export interface CardPageHost {
+  name?: string;
+  ignoreLinks?: boolean;
   /** What the host says it can do. */
   capabilities?: Record<string, object>;
   /** Advance long polling intervals deterministically, without changing the process clock. */
@@ -26,10 +28,15 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
   let html = "", redraws = 0, answered = 0;
   const root = { get innerHTML() { return html; }, set innerHTML(value: string) { html = value; redraws += 1; }, addEventListener: (type: string, listener: Listener) => { (onRoot[type] ??= []).push(listener); }, querySelector: () => null };
   const send = (message: object) => receive({ source: parent, data: { jsonrpc: "2.0", ...message } });
+  const links: string[] = [], clipboard: string[] = [];
   const parent = {
     postMessage(message: any) {
       const answer = (result: object) => queueMicrotask(() => send({ id: message.id, result }));
-      if (message.method === "ui/initialize") answer({ hostCapabilities: host.capabilities ?? { serverTools: {}, openLinks: {}, message: {} } });
+      if (message.method === "ui/initialize") answer({
+        hostInfo: host.name && { name: host.name, version: "1" },
+        hostCapabilities: host.capabilities ?? { serverTools: {}, openLinks: {}, message: {} },
+      });
+      if (message.method === "ui/open-link") { links.push(message.params.url); if (!host.ignoreLinks) answer({}); }
       if (message.method === "ui/message") { messages.push(message.params?.content?.[0]?.text ?? ""); answer({}); }
       if (message.method === "tools/call") {
         calls.push({ name: message.params.name, arguments: message.params.arguments });
@@ -39,13 +46,15 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
     },
   };
   const document = {
-    documentElement: { style: { setProperty() {} }, setAttribute() {}, getBoundingClientRect: () => ({ height: 120 }) },
+    documentElement: { dataset: {} as Record<string, string>, toggleAttribute() {}, style: { setProperty() {} }, setAttribute() {}, getBoundingClientRect: () => ({ height: 120 }) },
     hidden: false, activeElement: null, getElementById: () => root, querySelector: () => null,
     addEventListener: (type: string, listener: Listener) => { (onDocument[type] ??= []).push(listener); },
   };
   runInNewContext(script, {
+    addEventListener() {}, innerWidth: 700, innerHeight: 200,
     window: { parent, innerWidth: 700, innerHeight: 200, matchMedia: () => ({ matches: true, addEventListener() {} }),
       addEventListener: (type: string, listener: Listener) => { if (type === "message") receive = listener; }, removeEventListener() {} },
+    navigator: { clipboard: { async writeText(value: string) { clipboard.push(value); } } },
     document, URL, queueMicrotask, performance, CSS: { escape: String },
     clearTimeout: host.manualTimers ? (id: number) => pending.delete(id) : clearTimeout,
     setTimeout: (run: () => void, ms: number) => {
@@ -69,7 +78,7 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
     return root.innerHTML;
   };
   return {
-    calls, messages, document, settle, fire,
+    calls, links, clipboard, messages, document, settle, fire,
     input(args: object) { send({ method: "ui/notifications/tool-input", params: { arguments: args } }); },
     async tick() {
       const scheduled = Array.from(pending.values());

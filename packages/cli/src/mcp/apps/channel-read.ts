@@ -1,5 +1,11 @@
 import type { CallToolResult } from "./host-bridge.ts";
 
+/** The operator Inbox is for decisions. Direct messages live under the sender. */
+export function messagesPath(senderId: unknown): string {
+  const id = typeof senderId === "string" ? senderId.trim() : "";
+  return id && id !== "." && id !== ".." ? `/messages/agent/${encodeURIComponent(id)}` : "/messages";
+}
+
 export type ChannelQuery = { view: "channel"; channel: string; limit: number; since?: number };
 
 /** Read identity is diagnostic. Refresh with the original name, never the display label. */

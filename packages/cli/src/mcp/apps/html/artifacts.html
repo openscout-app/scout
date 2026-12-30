@@ -153,8 +153,9 @@ html:not([data-view=wide]) .cp-row[aria-expanded=true] .cp-t{display:block;white
 .cp .c-more{margin:0;padding:6px 0 0}
 .cp-wait{animation:cp-late .2s step-end backwards}
 @keyframes cp-late{from{opacity:0}}
-[data-pane] .card{padding:0;max-width:none;width:100%}
-[data-pane] .cp{width:100%;height:100vh;--edge:max(20px,(100% - 1280px)/2)}
+[data-pane] .card{padding:0;max-width:none;width:100%;height:100vh;display:flex;flex-direction:column;--edge:max(20px,(100% - 1280px)/2)}
+[data-pane] .cp{flex:1;min-height:0;width:100%}
+[data-pane] .c-link-fallback{flex:none;max-height:35vh;overflow-y:auto;padding:8px var(--edge);border-top:1px solid var(--c-line)}
 [data-pane] .cp-top{padding:4px var(--edge) 0}
 [data-pane] .cp-body{flex:1;min-height:0;padding:0 var(--edge) 20px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
 [data-pane] .c-ft{margin:0;padding:8px var(--edge);border-top:1px solid var(--c-line)}
@@ -522,41 +523,6 @@ function harnessKey(raw) {
 function harnessName(key) {
 	return HARNESS_NAMES[key] ?? key;
 }
-function workLink(data) {
-	for (const value of [data.workUrl, data.followUrl]) {
-		if (!value) continue;
-		try {
-			const url = new URL(value);
-			if ((url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password) return url;
-		} catch {}
-	}
-	return null;
-}
-async function openWorkLink(app, url) {
-	const caps = app.getHostCapabilities();
-	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-	const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
-	const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
-	const preferLocal = local && (openAIHost || !caps?.openLinks);
-	if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
-		try {
-			const result = await app.callServerTool({
-				name: "scout_work_open",
-				arguments: { workId, origin: url.origin }
-			});
-			const receipt = result.structuredContent;
-			if (!result.isError && receipt?.opened === true) return "opened";
-		} catch {}
-	}
-	if (!caps?.openLinks) return "failed";
-	try {
-		const result = await app.openLink({ url: url.href });
-		if (result.isError) return "failed";
-		return preferLocal ? "unconfirmed" : "opened";
-	} catch {
-		return "failed";
-	}
-}
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -632,7 +598,7 @@ function readWeb(result) {
 	if (typeof raw !== "string") return null;
 	try {
 		const url = new URL(raw);
-		return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+		return !url.username && !url.password && (url.protocol === "http:" || url.protocol === "https:") ? url.origin : null;
 	} catch {
 		return null;
 	}
@@ -652,6 +618,7 @@ class Card {
 	root;
 	actions = new Map;
 	linkFallback = null;
+	opening = null;
 	hostTheme = false;
 	onSelect = null;
 	constructor(name, draw) {
@@ -665,19 +632,13 @@ class Card {
 	start(handlers) {
 		this.app.ontoolinput = (input) => handlers.input?.(input);
 		this.app.ontoolresult = (result) => {
+			this.opening = this.linkFallback = null;
 			this.build = readBuild(result) ?? this.build;
-			this.web = readWeb(result) ?? this.web;
+			this.web = readWeb(result);
 			const sc = recoverStrippedStructuredContent(result);
 			handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
 		};
 		this.app.onhostcontextchanged = (context) => this.applyContext(context);
-		document.addEventListener?.("securitypolicyviolation", (e) => {
-			const uri = e?.blockedURI?.trim() ?? "";
-			if (/^https?:\/\//.test(uri) && !this.linkFallback) {
-				this.linkFallback = uri;
-				this.render();
-			}
-		});
 		const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
 		const follow = () => {
 			if (!this.hostTheme)
@@ -707,11 +668,12 @@ class Card {
 	}
 	render() {
 		this.actions.clear();
-		this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+		const body = this.draw(this);
+		const link = this.linkFallback ? `<div class="c-link-fallback" role="status"><button type="button" data-act="copy-link" class="c-btn">Copy link</button> <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		this.root.innerHTML = `<div class="card">${body}${link}</div>`;
 	}
 	can(capability) {
 		const caps = this.app.getHostCapabilities();
-		if (capability === "links") return Boolean(caps?.openLinks);
 		if (capability === "tools") return Boolean(caps?.serverTools);
 		return Boolean(caps?.message);
 	}
@@ -723,35 +685,14 @@ class Card {
 		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
 		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>` : "";
 		const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || a.needsSelection && !this.selected ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
-		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
-		if (!note && !label && !buttons) return fallback;
-		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
+		if (!note && !label && !buttons) return "";
+		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>`;
 	}
 	page(path) {
 		return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
 	}
 	linkable(url) {
 		return typeof url === "string" && url !== "";
-	}
-	async open(url) {
-		if (!url) return;
-		const href = typeof url === "string" ? url : url.href;
-		let parsed = null;
-		try {
-			parsed = new URL(href);
-		} catch {
-			parsed = null;
-		}
-		if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-			if (await openWorkLink(this.app, parsed) === "opened") return;
-		} else if (this.can("links")) {
-			try {
-				const result = await this.app.openLink({ url: href });
-				if (!result?.isError) return;
-			} catch {}
-		}
-		this.linkFallback = href;
-		this.render();
 	}
 	async say(text) {
 		if (!this.can("message")) return false;
@@ -768,7 +709,10 @@ class Card {
 	async copy(text) {
 		try {
 			await navigator.clipboard.writeText(text);
-		} catch {}
+			return true;
+		} catch {
+			return false;
+		}
 	}
 	select(key) {
 		this.selected = key;
@@ -779,6 +723,12 @@ class Card {
 		const target = event.target;
 		const button = target?.closest("[data-act]");
 		if (button) {
+			if (button.dataset.act === "copy-link" && this.linkFallback) {
+				this.copy(this.linkFallback).then((ok) => {
+					button.textContent = ok ? "Copied" : "Select the link";
+				});
+				return;
+			}
 			const action = this.actions.get(button.dataset.act ?? "");
 			if (action && !button.disabled)
 				action.run();
@@ -1089,6 +1039,67 @@ function coin(r) {
 	const badge = r.mark === "part" ? `<i class="l-notch"></i>` : r.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>` : r.mark === "blocked" ? `<i class="l-block"></i>` : r.mark === "cancelled" ? `<i class="l-stop"></i>` : "";
 	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
 	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
+}
+function messagesPath(senderId) {
+	const id = typeof senderId === "string" ? senderId.trim() : "";
+	return id && id !== "." && id !== ".." ? `/messages/agent/${encodeURIComponent(id)}` : "/messages";
+}
+function workLink(data) {
+	for (const value of [data.workUrl, data.followUrl]) {
+		if (!value) continue;
+		try {
+			const url = new URL(value);
+			if ((url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password) return url;
+		} catch {}
+	}
+	return null;
+}
+async function openScoutLink(app, url) {
+	const caps = app.getHostCapabilities();
+	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+	const name = app.getHostVersion()?.name ?? "";
+	const openAIHost = /codex|chatgpt|openai/i.test(name) || "openai" in globalThis;
+	if (local && (openAIHost || !caps?.openLinks) && caps?.serverTools && !url.hash) {
+		const workId = !url.search && /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
+		try {
+			const result = await app.callServerTool({
+				name: "scout_work_open",
+				arguments: { origin: url.origin, ...workId ? { workId } : { page: url.pathname + url.search } }
+			}, { timeout: 6000, resetTimeoutOnProgress: false });
+			return !result.isError && result.structuredContent?.opened === true ? "opened" : "failed";
+		} catch (error) {
+			if (error?.code !== -32601 && !/unknown tool/i.test(String(error))) return "failed";
+		}
+	}
+	if (!caps?.openLinks) return "failed";
+	try {
+		const result = await app.openLink({ url: url.href }, { timeout: 3000 });
+		if (result?.isError || result?.opened === false) return "failed";
+		return result?.opened === true ? "opened" : "unconfirmed";
+	} catch {
+		return "failed";
+	}
+}
+async function openCardLink(card, value) {
+	const url = workLink({ workUrl: String(value) });
+	if (!url || card.opening?.href === url.href) return;
+	card.opening = url;
+	if (card.linkFallback) {
+		card.linkFallback = null;
+		card.render();
+	}
+	const timer = setTimeout(() => {
+		if (card.opening === url) {
+			card.linkFallback = url.href;
+			card.render();
+		}
+	}, 500);
+	const result = await openScoutLink(card.app, url);
+	clearTimeout(timer);
+	if (card.opening !== url) return;
+	card.opening = null;
+	card.linkFallback = result === "opened" ? null : url.href;
+	card.render();
 }
 var PANE_CAP = 15;
 var surface = "inline";
@@ -1447,8 +1458,8 @@ var PAGES = {
 	radar: ["Sessions", "/sessions"],
 	hosts: ["Hosts", "/hosts"],
 	decisions: ["Inbox", "/inbox"],
-	rooms: ["Inbox", "/inbox"],
-	feed: ["Activity", "/activity"],
+	rooms: ["Messages", "/messages"],
+	feed: ["Activity", "/ops/tail"],
 	chat: ["Chats", "/chats"]
 };
 function draw() {
@@ -1463,7 +1474,7 @@ function draw() {
 	const refresh = `<button type="button" class="cp-icon" data-go="refresh:" title="Refresh (r)" aria-label="Refresh" aria-busy="${slice.loading}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.6-3.7L13 5.8M13 2.6v3.2H9.8"/></svg></button>`;
 	const { radar: r, rooms: m } = store.state;
 	const [open, path] = PAGES[tab === "radar" ? r.mode : tab === "rooms" ? m.view : tab] ?? PAGES[tab];
-	const url = card.page(path);
+	const url = card.page(tab === "rooms" && m.view === "inbox" ? messagesPath(m.data?.senderId) : path);
 	const openLink = url ? `<button type="button" class="cp-open" data-go="open:${esc(url)}" aria-label="Open ${esc(open)}">${esc(open)} ${ARROW}</button>` : "";
 	return `<div class="cp"><header class="cp-top"><span class="cp-brand">${scoutMark()}Scout</span>${card.can("tools") ? `<nav class="cp-nav" aria-label="Scout views">${nav}</nav>` : ""}<span class="cp-status">${surface !== "inline" && slice.updatedAt ? clock(slice.updatedAt) : ""}${card.can("tools") ? refresh : ""}${openLink}</span></header><main class="cp-body">${bodyOf(tab)}</main>${card.footer(said, [])}</div>`;
 }
@@ -1494,7 +1505,7 @@ var verbs = {
 		openMessage = key === openMessage ? null : key;
 		card.render();
 	},
-	open: (url) => card.open(url),
+	open: (url) => openCardLink(card, url),
 	claim: (id) => tell(`Claim board task ${id} for 15 minutes.`),
 	discuss: (id) => tell(`Help me decide on Scout decision ${id}.`),
 	setup: () => tell("Help me set up Scout on this machine."),

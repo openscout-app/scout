@@ -199,6 +199,7 @@ export interface DecisionsSnapshotPayload {
 
 export interface RoomsSnapshotPayload {
   view?: RoomsView;
+  senderId?: string;
   agentId?: string;
   channel?: string;
   messages?: Array<Record<string, unknown>>;

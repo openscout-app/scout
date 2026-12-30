@@ -2,6 +2,7 @@ import { radarDeliveryLabel } from "../../lib/radar-delivery.ts";
 import type { ObservedSessionDelivery } from "@openscout/protocol";
 import { humanText, newWords, placeOf } from "./brief-text.ts";
 import { briefBody, type Activity, type Brief, type BriefBody } from "./brief-view.ts";
+import { openCardLink } from "./work-link.ts";
 import { Card, ROW_CAP, age, empty, esc, noRuntime, plural, resultText, runtimeUnavailable } from "./card.ts";
 import { ARROW, CHEV, coin, ctrl, noteHtml, type CoinMark } from "./coin.ts";
 import type { CallToolResult, ToolInput } from "./host-bridge.ts";
@@ -126,7 +127,7 @@ function act(key: string): void {
     const what = view.kind === "error" ? view.what : "radar";
     if (what === "session") void card.say("Peek at that Scout session again."); else void snap(what === "hosts" ? "hosts" : mode);
   } else if (verb === "setup") void card.say("Help me set up Scout on this machine.");
-  else if (verb === "open") { const u = arg.startsWith("http") ? arg : card.page(arg); if (u) void card.open(u); }
+  else if (verb === "open") { const u = arg.startsWith("http") ? arg : card.page(arg); if (u) void openCardLink(card, u); }
 }
 
 function hydrate(res: CallToolResult, asked?: Mode): void {
@@ -206,10 +207,9 @@ function drawRadar(v: Extract<View, { kind: "radar" }>): string {
 
 function draw(): string {
   document.documentElement.style.setProperty("--l-phase", `${-(Math.round(performance.now()) % 2400)}ms`);
-  const fb = card.linkFallback ? `<div class="c-link-fallback">Open: <span class="c-sel">${esc(card.linkFallback)}</span></div>` : "";
-  if (view.kind === "loading") return noteHtml(view.what === "hosts" ? "Reading hosts…" : view.what === "session" ? "Reading session…" : "Scanning sessions…") + fb;
-  if (view.kind === "error") return view.down ? noRuntime(card, view.what === "hosts" ? "Hosts" : view.what === "session" ? "Peek" : "Radar") : noteHtml(`Scout could not read this. ${view.text}`, card.can("tools") || (view.what === "session" && card.can("message")) ? ctrl("retry", "Try again", "l-link l-main", "Try again") : "") + fb;
-  if (view.kind === "radar") return drawRadar(view) + fb;
+  if (view.kind === "loading") return noteHtml(view.what === "hosts" ? "Reading hosts…" : view.what === "session" ? "Reading session…" : "Scanning sessions…");
+  if (view.kind === "error") return view.down ? noRuntime(card, view.what === "hosts" ? "Hosts" : view.what === "session" ? "Peek" : "Radar") : noteHtml(`Scout could not read this. ${view.text}`, card.can("tools") || (view.what === "session" && card.can("message")) ? ctrl("retry", "Try again", "l-link l-main", "Try again") : "");
+  if (view.kind === "radar") return drawRadar(view);
   if (view.kind === "session") {
     const b = view.brief, wait = b.activity?.state === "waiting_for_approval", mark = markOf(b.activity?.state, wait);
     const repo = repoOf(b.workspace?.repoName, b.cwd), branch = str(b.workspace?.branch), harness = hName(b.identity?.harness), seen = ageOf(b.activity);
@@ -217,11 +217,11 @@ function draw(): string {
     const word = mark === "working" ? "Working" : mark === "failed" ? "Errored" : b.activity?.state === "unknown" ? "Unknown" : "Idle";
     const now = wait ? `<span class="l-pill"><i class="l-wait"></i><span>Waiting on you</span></span>` : `<span class="l-quiet">${word}</span>`;
     const body = drawBrief({ brief: b, title, loading: view.loading, error: view.stale ? "Refresh failed. Showing the previous brief." : null, path: pathOf(b.identity, view.host), reload: view.ref ? "reload" : null });
-    return `<section class="ledger r-frame sb-peek" aria-label="Scout session"><article class="m-${mark}"><header class="sb-hd">${coin({ harness: b.identity?.harness ?? null, name: repo ?? title, mark })}<div><h3 class="sb-title" title="${esc(title)}">${esc(title)}</h3>${subHtml(harness, repo, branch, view.host, title)}</div><div class="sb-state">${now}${seen ? `<time title="Last activity">${seen === "now" ? "just now" : `${esc(seen)} ago`}</time>` : ""}</div></header>${body}</article></section>${fb}`;
+    return `<section class="ledger r-frame sb-peek" aria-label="Scout session"><article class="m-${mark}"><header class="sb-hd">${coin({ harness: b.identity?.harness ?? null, name: repo ?? title, mark })}<div><h3 class="sb-title" title="${esc(title)}">${esc(title)}</h3>${subHtml(harness, repo, branch, view.host, title)}</div><div class="sb-state">${now}${seen ? `<time title="Last activity">${seen === "now" ? "just now" : `${esc(seen)} ago`}</time>` : ""}</div></header>${body}</article></section>`;
   }
   const upCount = view.machines.filter((m) => m.reach === "answering").length, right = card.web ? ctrl("open:/hosts", "Open Hosts", "l-link", `Hosts ${ARROW}`) : "";
   const head = `<header class="l-hd">${scoutMark()}<span class="l-sum">${esc(view.machines.length ? `${upCount} of ${plural(view.machines.length, "machine")} answering` : "Hosts")}</span>${barHtml(false, right)}</header>`;
-  if (!view.machines.length) return `<section class="ledger r-frame" aria-label="Scout hosts">${head}${empty("No machines yet.", "This machine has not joined a mesh.")}</section>${fb}`;
+  if (!view.machines.length) return `<section class="ledger r-frame" aria-label="Scout hosts">${head}${empty("No machines yet.", "This machine has not joined a mesh.")}</section>`;
   const shown = view.machines.slice(0, expanded ? view.machines.length : CAP);
   const rows = shown.map((m, i) => {
     const up = m.reach === "answering", a = m.activity ?? {}, name = str(m.host) ?? str(m.nodeName) ?? "Machine", key = `${name}-${i}`, isOpen = openKey === key;
@@ -231,7 +231,7 @@ function draw(): string {
     const drawer = isOpen ? `<div class="sb-body">${!up && (str(m.error) || str(m.next)) ? `<p class="sb-now">${esc([str(m.error), str(m.next)].filter(Boolean).join(" — "))}</p>` : ""}<footer class="sb-ft"><span>${esc([sub, buildTag()].filter(Boolean).join(" · "))}</span>${card.web ? `<span class="sb-acts">${ctrl("open:/hosts", "Open Hosts", "sb-act sb-go", `Open Hosts ${ARROW}`)}</span>` : ""}</footer></div>` : "";
     return `<li class="l-item m-${mark}${isOpen ? " l-open" : ""}">${ctrl(`host:${key}`, `${name}, ${sum}`, "l-row", `${coin({ harness: null, name, mark })}<span class="r-main"><span class="r-title">${esc(name)}</span>${sub ? `<span class="r-sub">${esc(sub)}</span>` : ""}</span><span class="l-now"><span class="l-quiet">${esc(sum)}</span></span><time></time>${CHEV}`, ` aria-expanded="${isOpen}"`)}${drawer}</li>`;
   }).join("");
-  return `<section class="ledger r-frame" aria-label="Scout hosts">${head}<ul class="l-rows">${rows}</ul>${footMore(view.machines.length - shown.length, view.machines.length)}</section>${fb}`;
+  return `<section class="ledger r-frame" aria-label="Scout hosts">${head}<ul class="l-rows">${rows}</ul>${footMore(view.machines.length - shown.length, view.machines.length)}</section>`;
 }
 
 card.start({

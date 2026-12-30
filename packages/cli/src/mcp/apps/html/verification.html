@@ -353,31 +353,6 @@ function esc(text) {
 function scoutMark() {
 	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
-async function openWorkLink(app, url) {
-	const caps = app.getHostCapabilities();
-	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-	const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
-	const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
-	const preferLocal = local && (openAIHost || !caps?.openLinks);
-	if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
-		try {
-			const result = await app.callServerTool({
-				name: "scout_work_open",
-				arguments: { workId, origin: url.origin }
-			});
-			const receipt = result.structuredContent;
-			if (!result.isError && receipt?.opened === true) return "opened";
-		} catch {}
-	}
-	if (!caps?.openLinks) return "failed";
-	try {
-		const result = await app.openLink({ url: url.href });
-		if (result.isError) return "failed";
-		return preferLocal ? "unconfirmed" : "opened";
-	} catch {
-		return "failed";
-	}
-}
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
@@ -445,7 +420,7 @@ function readWeb(result) {
 	if (typeof raw !== "string") return null;
 	try {
 		const url = new URL(raw);
-		return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+		return !url.username && !url.password && (url.protocol === "http:" || url.protocol === "https:") ? url.origin : null;
 	} catch {
 		return null;
 	}
@@ -461,6 +436,7 @@ class Card {
 	root;
 	actions = new Map;
 	linkFallback = null;
+	opening = null;
 	hostTheme = false;
 	onSelect = null;
 	constructor(name, draw) {
@@ -474,19 +450,13 @@ class Card {
 	start(handlers) {
 		this.app.ontoolinput = (input) => handlers.input?.(input);
 		this.app.ontoolresult = (result) => {
+			this.opening = this.linkFallback = null;
 			this.build = readBuild(result) ?? this.build;
-			this.web = readWeb(result) ?? this.web;
+			this.web = readWeb(result);
 			const sc = recoverStrippedStructuredContent(result);
 			handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
 		};
 		this.app.onhostcontextchanged = (context) => this.applyContext(context);
-		document.addEventListener?.("securitypolicyviolation", (e) => {
-			const uri = e?.blockedURI?.trim() ?? "";
-			if (/^https?:\/\//.test(uri) && !this.linkFallback) {
-				this.linkFallback = uri;
-				this.render();
-			}
-		});
 		const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
 		const follow = () => {
 			if (!this.hostTheme)
@@ -516,11 +486,12 @@ class Card {
 	}
 	render() {
 		this.actions.clear();
-		this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+		const body = this.draw(this);
+		const link = this.linkFallback ? `<div class="c-link-fallback" role="status"><button type="button" data-act="copy-link" class="c-btn">Copy link</button> <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		this.root.innerHTML = `<div class="card">${body}${link}</div>`;
 	}
 	can(capability) {
 		const caps = this.app.getHostCapabilities();
-		if (capability === "links") return Boolean(caps?.openLinks);
 		if (capability === "tools") return Boolean(caps?.serverTools);
 		return Boolean(caps?.message);
 	}
@@ -532,35 +503,14 @@ class Card {
 		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
 		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>` : "";
 		const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || a.needsSelection && !this.selected ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
-		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
-		if (!note && !label && !buttons) return fallback;
-		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
+		if (!note && !label && !buttons) return "";
+		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>`;
 	}
 	page(path) {
 		return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
 	}
 	linkable(url) {
 		return typeof url === "string" && url !== "";
-	}
-	async open(url) {
-		if (!url) return;
-		const href = typeof url === "string" ? url : url.href;
-		let parsed = null;
-		try {
-			parsed = new URL(href);
-		} catch {
-			parsed = null;
-		}
-		if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-			if (await openWorkLink(this.app, parsed) === "opened") return;
-		} else if (this.can("links")) {
-			try {
-				const result = await this.app.openLink({ url: href });
-				if (!result?.isError) return;
-			} catch {}
-		}
-		this.linkFallback = href;
-		this.render();
 	}
 	async say(text) {
 		if (!this.can("message")) return false;
@@ -577,7 +527,10 @@ class Card {
 	async copy(text) {
 		try {
 			await navigator.clipboard.writeText(text);
-		} catch {}
+			return true;
+		} catch {
+			return false;
+		}
 	}
 	select(key) {
 		this.selected = key;
@@ -588,6 +541,12 @@ class Card {
 		const target = event.target;
 		const button = target?.closest("[data-act]");
 		if (button) {
+			if (button.dataset.act === "copy-link" && this.linkFallback) {
+				this.copy(this.linkFallback).then((ok) => {
+					button.textContent = ok ? "Copied" : "Select the link";
+				});
+				return;
+			}
 			const action = this.actions.get(button.dataset.act ?? "");
 			if (action && !button.disabled)
 				action.run();

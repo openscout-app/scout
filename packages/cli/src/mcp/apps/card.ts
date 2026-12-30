@@ -13,7 +13,6 @@ import {
   type ToolInput,
 } from "./host-bridge.ts";
 import { esc, scoutMark } from "./ui-kit.ts";
-import { openWorkLink } from "./work-link.ts";
 
 export { esc };
 
@@ -171,7 +170,7 @@ export function readWeb(result: CallToolResult | null | undefined): string | nul
   if (typeof raw !== "string") return null;
   try {
     const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+    return !url.username && !url.password && (url.protocol === "http:" || url.protocol === "https:") ? url.origin : null;
   } catch {
     return null;
   }
@@ -198,6 +197,7 @@ export class Card {
   private readonly root: HTMLElement;
   private readonly actions = new Map<string, Action>();
   linkFallback: string | null = null;
+  opening: URL | null = null;
   private hostTheme = false;
   onSelect: ((key: string | null) => void) | null = null;
 
@@ -214,19 +214,13 @@ export class Card {
   start(handlers: CardHandlers): void {
     this.app.ontoolinput = (input) => handlers.input?.(input);
     this.app.ontoolresult = (result) => {
+      this.opening = this.linkFallback = null;
       this.build = readBuild(result) ?? this.build;
-      this.web = readWeb(result) ?? this.web;
+      this.web = readWeb(result);
       const sc = recoverStrippedStructuredContent(result);
       handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
     };
     this.app.onhostcontextchanged = (context) => this.applyContext(context);
-    document.addEventListener?.("securitypolicyviolation", (e: SecurityPolicyViolationEvent) => {
-      const uri = e?.blockedURI?.trim() ?? "";
-      if (/^https?:\/\//.test(uri) && !this.linkFallback) {
-        this.linkFallback = uri;
-        this.render();
-      }
-    });
     const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
     const follow = () => {
       if (!this.hostTheme) applyDocumentTheme(scheme?.matches ? "dark" : "light");
@@ -255,12 +249,13 @@ export class Card {
 
   render(): void {
     this.actions.clear();
-    this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+    const body = this.draw(this);
+    const link = this.linkFallback ? `<div class="c-link-fallback" role="status"><button type="button" data-act="copy-link" class="c-btn">Copy link</button> <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+    this.root.innerHTML = `<div class="card">${body}${link}</div>`;
   }
 
-  can(capability: "links" | "tools" | "message"): boolean {
+  can(capability: "tools" | "message"): boolean {
     const caps = this.app.getHostCapabilities();
-    if (capability === "links") return Boolean(caps?.openLinks);
     if (capability === "tools") return Boolean(caps?.serverTools);
     return Boolean(caps?.message);
   }
@@ -279,11 +274,8 @@ export class Card {
       ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>`
       : "";
     const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || (a.needsSelection && !this.selected) ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
-    const fallback = this.linkFallback
-      ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>`
-      : "";
-    if (!note && !label && !buttons) return fallback;
-    return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
+    if (!note && !label && !buttons) return "";
+    return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>`;
   }
 
   /** A Scout web page on this server's instance, or null when links are off. */
@@ -294,30 +286,6 @@ export class Card {
   /** Whether a link action can do anything: the host opens links or the card shows the URL. */
   linkable(url: string | null | undefined): url is string {
     return typeof url === "string" && url !== "";
-  }
-
-  async open(url: string | URL | null | undefined): Promise<void> {
-    if (!url) return;
-    const href = typeof url === "string" ? url : url.href;
-    let parsed: URL | null = null;
-    try {
-      parsed = new URL(href);
-    } catch {
-      parsed = null;
-    }
-    if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-      // Work pages go through the Codex loopback workaround when it applies.
-      if ((await openWorkLink(this.app, parsed)) === "opened") return;
-    } else if (this.can("links")) {
-      try {
-        const result = await this.app.openLink({ url: href });
-        if (!result?.isError) return;
-      } catch {
-        // Fall through to the copyable link.
-      }
-    }
-    this.linkFallback = href;
-    this.render();
   }
 
   /** Sends the user's message to the chat. Only call from a click or key handler. */
@@ -335,12 +303,9 @@ export class Card {
     return this.app.callServerTool(params);
   }
 
-  async copy(text: string): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // The command stays visible and selectable.
-    }
+  async copy(text: string): Promise<boolean> {
+    try { await navigator.clipboard.writeText(text); return true; }
+    catch { return false; }
   }
 
   private select(key: string | null): void {
@@ -353,6 +318,10 @@ export class Card {
     const target = event.target as HTMLElement | null;
     const button = target?.closest<HTMLElement>("[data-act]");
     if (button) {
+      if (button.dataset.act === "copy-link" && this.linkFallback) {
+        void this.copy(this.linkFallback).then(ok => { button.textContent = ok ? "Copied" : "Select the link"; });
+        return;
+      }
       const action = this.actions.get(button.dataset.act ?? "");
       if (action && !(button as HTMLButtonElement).disabled) void action.run();
       return;

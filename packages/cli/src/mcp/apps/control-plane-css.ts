@@ -74,8 +74,9 @@ html:not([data-view=wide]) .cp-row[aria-expanded=true] .cp-t{display:block;white
 .cp .c-more{margin:0;padding:6px 0 0}
 .cp-wait{animation:cp-late .2s step-end backwards}
 @keyframes cp-late{from{opacity:0}}
-[data-pane] .card{padding:0;max-width:none;width:100%}
-[data-pane] .cp{width:100%;height:100vh;--edge:max(20px,(100% - 1280px)/2)}
+[data-pane] .card{padding:0;max-width:none;width:100%;height:100vh;display:flex;flex-direction:column;--edge:max(20px,(100% - 1280px)/2)}
+[data-pane] .cp{flex:1;min-height:0;width:100%}
+[data-pane] .c-link-fallback{flex:none;max-height:35vh;overflow-y:auto;padding:8px var(--edge);border-top:1px solid var(--c-line)}
 [data-pane] .cp-top{padding:4px var(--edge) 0}
 [data-pane] .cp-body{flex:1;min-height:0;padding:0 var(--edge) 20px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
 [data-pane] .c-ft{margin:0;padding:8px var(--edge);border-top:1px solid var(--c-line)}

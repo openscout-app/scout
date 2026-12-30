@@ -7,6 +7,7 @@
  * `task_claim` and reports the holder and expiry, or the conflict.
  */
 import type { CallToolResult } from "./host-bridge.ts";
+import { openCardLink } from "./work-link.ts";
 import { Card, ROW_CAP, age, empty, esc, header, noRuntime, more, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
 
 type Filter = "ready" | "blocked" | "claimed";
@@ -144,7 +145,7 @@ async function claim(): Promise<void> {
 
 function openBoard() {
   const url = card.page("/work/board");
-  return card.linkable(url) ? { id: "open", label: "Open board", run: () => card.open(url) } : null;
+  return card.linkable(url) ? { id: "open", label: "Open board", run: () => openCardLink(card, url) } : null;
 }
 
 document.addEventListener("click", (event) => {

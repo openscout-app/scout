@@ -4,7 +4,7 @@ import { isEnded, type LedgerMark, type LedgerRow, type WorkLedger } from "./led
 import { ledgerHtml, noteHtml, stubHtml } from "./ledger-view.ts";
 import { liveOf, planOf, standingOf, type Live, type Plan } from "./plan.ts";
 import { planHtml, type PlanView } from "./plan-view.ts";
-import { workLink } from "./work-link.ts";
+import { openCardLink, workLink } from "./work-link.ts";
 
 let rows: LedgerRow[] = [], more = 0, summary: string | null = null, flightId: string | null = null, at: number | undefined;
 let place: "listed" | "folded" | "stub" = "listed", pinned = false, expanded = false, forceRefresh = false, cancelling = false, started = false;
@@ -50,9 +50,9 @@ function draw(): string {
   if (!rows.length && !plan) return noteHtml(planning ? "Planning…" : "Sending…");
   const b = card.build, web = Boolean(card.web);
   const build = b?.stale ? `${b.version} → ${b.diskVersion}` : b?.channel === "dev" ? `dev ${b.version}` : null;
-  return (plan
+  return plan
     ? planHtml({ plan, live, open: Number(open), all: expanded, asked, canStart: card.can("message"), web, build })
-    : ledgerHtml({ rows, more, summary, expanded, open, notice, cancelling, canCall: card.can("tools"), web, build })) + (card.linkFallback ? `<div class="c-link-fallback">Open: <span class="c-sel">${esc(card.linkFallback)}</span></div>` : "");
+    : ledgerHtml({ rows, more, summary, expanded, open, notice, cancelling, canCall: card.can("tools"), web, build });
 }
 
 function paint(): void {
@@ -88,7 +88,7 @@ function act(key: string): void {
   else {
     const url = verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work")
       : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});
-    if (url) { card.linkFallback = null; void card.open(url); }
+    if (url) { card.linkFallback = null; void openCardLink(card, url); }
   }
 }
 

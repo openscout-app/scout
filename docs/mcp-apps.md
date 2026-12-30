@@ -29,6 +29,11 @@ The pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps) a
 
 Card results carry `_meta["openscout/build"]` (`live` or `dev`, and the version), which the card shows in its footer, and, where web links are enabled, `_meta["openscout/web"]`, the web origin of the instance that answered, so links open the right Scout. When the Scout runtime does not answer, the result carries `_meta["openscout/runtime"] = "unavailable"` and the card shows how to install and start Scout instead of an error.
 
+**Open** asks the host to navigate. For local pages in Codex, the app-only
+`scout_work_open` tool can send a [supported route](../packages/cli/src/mcp/apps/local-card-path.ts)
+to the browser on the same host. Public links stay with the embedding client.
+If a card cannot confirm the request, use **Copy link** or select the displayed address.
+
 ## Living verification
 
 Open **Checks** with `checkpoint_review({ workId })` on the local server.

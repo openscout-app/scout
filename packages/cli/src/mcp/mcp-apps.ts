@@ -19,6 +19,7 @@ import {
 } from "@openscout/protocol";
 import * as z from "zod/v4";
 import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
+import { localCardPath } from "./apps/local-card-path.ts";
 import type { LedgerRequest } from "./apps/ledger-read.ts";
 import type { WorkLedger } from "./apps/ledger-row.ts";
 import { compactTarget, isUsageEvent, ledgerTitle, toLedgerRow } from "./apps/ledger.ts";
@@ -510,7 +511,7 @@ export interface ScoutMcpAppsDependencies {
   /** Where each task of one `board_plan` stands. Absent for a guest, whose card keeps what the result said. */
   readPlan?: (rootWorkId: string) => Promise<WorkSwarmStatusResponse>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
-  openWork?: (workId: string, origin: string) => Promise<boolean>;
+  openCardPage?: (path: string, origin: string) => Promise<boolean>;
   readCoordinationWork?: (input: WorkQuery) => Promise<CoordinationWorkPage>;
   readWorkSnapshot?: (input: {
     workId?: string | null;
@@ -1483,24 +1484,26 @@ export function registerScoutMcpApps(
     },
   );
 
-  // Local Work pages may not be reachable through a host's external-link bridge.
+  // Keep the original app-only name and workId shape for already-rendered cards.
   server.registerTool(
     "scout_work_open",
     {
-      title: "Open Scout Work in the browser",
-      description: "Open one Work page on this Scout instance in the local default browser.",
+      title: "Open a local Scout page",
+      description: "Open one Scout card destination in this instance’s browser. Supply either workId or page.",
       inputSchema: z.object({
-        workId: z.string().max(200).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/),
+        workId: z.string().max(200).optional(),
+        page: z.string().max(1024).optional(),
         origin: z.string().max(256),
       }).strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
-    async ({ workId, origin }) => {
-      const opened = await deps.openWork?.(workId, origin) ?? false;
+    async (input) => {
+      const path = localCardPath(input);
+      const opened = path ? await deps.openCardPage?.(path, input.origin) ?? false : false;
       return {
         isError: !opened,
-        content: [{ type: "text" as const, text: opened ? "Opened Scout Work." : "Could not open this local Scout Work page." }],
+        content: [{ type: "text" as const, text: opened ? "Sent the Scout page to the browser." : "Could not open this local Scout page." }],
         structuredContent: { opened },
       };
     },
