@@ -32,6 +32,8 @@ import {
   type MeshPeerFetch,
 } from "./mesh-peer-client.js";
 import { httpMeshUrlsForNode, orderMeshDialUrls } from "./mesh-dial-order.js";
+import { PeerRejectedError } from "./peer-rejected-error.js";
+import { describePeerErrorBody, describePeerStatus, readPeerErrorText } from "./peer-rejection.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { readMessageRecord } from "./broker-message-records.js";
 
@@ -312,25 +314,12 @@ export class PeerUnreachableError extends Error {
   }
 }
 
-/**
- * Peer broker responded but rejected the request (HTTP non-2xx).
- * Originator outbox treats 5xx as retry-able and 4xx as terminal.
- */
-export class PeerRejectedError extends Error {
-  override readonly name = "PeerRejectedError";
-  constructor(
-    message: string,
-    readonly url: string,
-    readonly status: number,
-    readonly statusText: string,
-    readonly body?: string,
-  ) {
-    super(message);
-  }
+export { PeerRejectedError };
 
-  get retryable(): boolean {
-    return this.status >= 500;
-  }
+/** `400 Bad Request (bad_request: unknown field)`: safe to store, log and show. */
+function describePeerRefusal(status: number, statusText: string, body: string | undefined): string {
+  const said = describePeerErrorBody(body);
+  return `${describePeerStatus(status, statusText)}${said ? ` (${said})` : ""}`;
 }
 
 export interface MeshForwardRequestOptions {
@@ -389,14 +378,9 @@ async function postJson<TResponse>(
   }
 
   if (!response.ok) {
-    let body: string | undefined;
-    try {
-      body = await response.text();
-    } catch {
-      body = undefined;
-    }
+    const body = await readPeerErrorText(response);
     throw new PeerRejectedError(
-      `peer broker rejected request: ${response.status} ${response.statusText}`,
+      `peer broker rejected request: ${describePeerRefusal(response.status, response.statusText, body)}`,
       url,
       response.status,
       response.statusText,
@@ -465,12 +449,13 @@ async function forwardMeshEnvelope<TResponse>(
         return response.body;
       }
 
+      const body = JSON.stringify(response.body);
       throw new PeerRejectedError(
-        `peer broker rejected Iroh-forwarded request: ${response.status}`,
+        `peer broker rejected Iroh-forwarded request: ${describePeerRefusal(response.status, "", body)}`,
         `iroh:${irohEntrypoint.endpointId}/${route}`,
         response.status,
         "Iroh Bridge Response",
-        JSON.stringify(response.body),
+        body,
       );
     } catch (error) {
       if (error instanceof PeerRejectedError && !error.retryable) throw error;

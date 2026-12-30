@@ -740,6 +740,23 @@ describe("BrokerInvocationDispatchService", () => {
     expect(harness.peerEnqueues).toEqual([]);
   });
 
+  test("a peer refusal is kept on the failed flight, and is not offered as a plain retry", async () => {
+    const harness = createHarness();
+    const nextInvocation = invocation({ id: "invocation-refused", metadata: { source: "test" } });
+    const rejection = {
+      status: 422, errorOrigin: "scout_version" as const, retryable: false, drift: "behind" as const, versionMismatch: true,
+      localBuild: { version: "0.11.2", buildSha: null }, peerBuild: { version: "0.10.0", buildSha: null },
+    };
+
+    const error = "peer broker rejected invocation: 422. [origin=scout_version; retryable=false]";
+    await harness.service.failAcceptedInvocation(nextInvocation, error, rejection);
+
+    expect(harness.recordedFlights.at(-1)).toMatchObject({
+      state: "failed", error, summary: "peer broker rejected invocation: 422.",
+      metadata: { source: "test", failureCause: "unknown", peerRejection: rejection },
+    });
+  });
+
   test("acceptAndDispatch can preserve command-style response fields and logging", async () => {
     const harness = createHarness();
 

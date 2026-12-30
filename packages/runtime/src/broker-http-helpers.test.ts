@@ -4,6 +4,8 @@ import { PassThrough } from "node:stream";
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 
+import { PeerRejectedError } from "./peer-rejected-error.js";
+import { diagnosePeerRejection } from "./peer-rejection.js";
 import { ThreadWatchProtocolError } from "./thread-events.js";
 import {
   a2aJson,
@@ -43,6 +45,21 @@ class FakeResponse extends EventEmitter {
 }
 
 describe("broker http helpers", () => {
+  test("a peer's refusal answers 400 with its own code and the comparison, not a gateway error", () => {
+    const error = new PeerRejectedError("peer broker rejected request: 422 (invalid_bundle)", "http://peer.test", 422, "", '{"error":"invalid_bundle"}');
+    error.rejection = diagnosePeerRejection(error, {
+      localBuild: { version: "0.11.2", buildSha: null }, peerBuild: { version: "0.10.0", buildSha: null }, peerName: "studio",
+    });
+    const response = new FakeResponse();
+    badRequest(response as never, error);
+    expect(response.status).toBe(400);
+    expect(JSON.parse(response.body)).toMatchObject({
+      error: "peer_rejected",
+      detail: expect.stringContaining("Run `scout update` on studio"),
+      peerRejection: { status: 422, errorOrigin: "scout_version", versionMismatch: true },
+    });
+  });
+
   test("reads JSON request bodies and treats an empty body as an object", async () => {
     const request = new PassThrough();
     const parsed = readRequestBody<{ ok?: boolean }>(request as never);
