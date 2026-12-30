@@ -43,13 +43,17 @@ function evidence(checks: Check[], index: number, old: boolean): string {
   }).join("");
   const bar = '<div class="v-grid" role="group" aria-label="Recorded checks" data-old="' + old + '">' + cells + "</div>";
   if (!selected) return bar;
+  const failures = checks.map((c, i) => c.exitCode !== 0 && i !== index ? i : -1).filter(i => i >= 0);
+  const next = failures.find(i => i > index) ?? failures[0];
   const info = [
     "Exit " + selected.exitCode, selected.durationMs == null ? "" : selected.durationMs < 1000
       ? selected.durationMs + " ms" : (selected.durationMs / 1000).toFixed(1) + " s",
     selected.bound ? "Bound to the recorded revision" : "No clean revision binding",
   ].filter(Boolean).join(" · ");
-  return bar + '<div class="v-record" aria-live="polite"><div class="v-meta"><b>' + result(selected)
-    + "</b> · Check " + (index + 1) + " of " + checks.length + '</div><code class="c-sel">'
+  const jump = next == null ? "" : '<button type="button" class="c-btn" data-next="' + next + '">'
+    + (selected.exitCode ? "Next failure" : "Show failure") + "</button>";
+  return bar + '<div class="v-record" aria-live="polite"><div class="v-lead"><span class="v-meta"><b>' + result(selected)
+    + "</b> · Check " + (index + 1) + " of " + checks.length + "</span>" + jump + '</div><code class="c-sel">'
     + esc(selected.label) + '</code><div class="v-meta">' + esc(info) + "</div></div>";
 }
 

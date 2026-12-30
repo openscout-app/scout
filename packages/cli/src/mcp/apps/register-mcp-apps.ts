@@ -885,6 +885,7 @@ export function registerScoutMcpAppSurfaces(
     },
     readBoard: input => readBoardForTool(ctx.boardReadDeps, input),
     readWorkVerification: ctx.remotePrincipal ? undefined : async ({ workId, checkpointId }) => {
+      if (!isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return null;
       const query = new URLSearchParams({ workId });
       if (checkpointId) query.set("checkpointId", checkpointId);
       return ctx.brokerRequest<WorkVerification>(scoutBrokerPaths.v1.workCheckpoint + "?" + query);

@@ -33,7 +33,8 @@ Open **Checks** with `checkpoint_review({ workId })` on the local server.
 Start with a task from `board_read` or with the work ID on a Scout receipt.
 Each cell represents an observed command. The first failure opens automatically.
 Select a cell or use the arrow keys to read its label, exit code, duration and
-revision binding. Older passes stay available in History. To open a specific
+revision binding. **Next failure** moves between failing checks. Older passes
+stay available in History. To open a specific
 receipt directly, pass both `workId` and `checkpointId`.
 
 The card compares the recorded Git revision to the latest published head of

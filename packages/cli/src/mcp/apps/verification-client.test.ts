@@ -75,6 +75,11 @@ async function mount(capabilities: object) {
     },
     result(sc: WorkVerification) { send({ method: "ui/notifications/tool-result", params: { structuredContent: sc } }); return draw(); },
     next(sc: WorkVerification | null) { next = sc; },
+    stripped(workId: string, checkpointId: string) {
+      send({ method: "ui/notifications/tool-input", params: { arguments: { workId, checkpointId } } });
+      send({ method: "ui/notifications/tool-result", params: { content: [{ type: "text", text: "work-2" }] } });
+      return draw();
+    },
     history(value: string) { change({ target: { value, hasAttribute: () => true } }); return draw(); },
     click(key: string, name = "act") {
       const target = { dataset: { [name]: key }, closest: (selector: string) => selector === "[data-" + name + "]" ? target : null };
@@ -92,8 +97,10 @@ test("the Checks resource inspects a failure, asks by ID only and waits for a ne
   expect(first).toContain("Exit 2 · 800 ms");
   expect(first).toContain("&lt;img src=x&gt;");
   expect(first).not.toContain("<img src=x>");
-  expect(await card.click("0", "check")).toContain("Exit 0 · 231 ms");
-  await card.click("1", "check");
+  const good = await card.click("0", "check");
+  expect(good).toContain("Exit 0 · 231 ms");
+  expect(good).toContain("Show failure");
+  expect(await card.click("1", "next")).toContain("Exit 2 · 800 ms");
   expect(await card.click("again")).toContain("Send request");
   expect(card.messages).toEqual([]);
   expect(card.calls).toEqual([]);
@@ -118,6 +125,21 @@ test("the Checks resource inspects a failure, asks by ID only and waits for a ne
   expect(offline).toContain("Refresh failed");
   expect(offline).not.toContain("Recheck…");
   expect(card.messages).toHaveLength(1);
+});
+
+test("a stripped receipt recovers by the exact task and checkpoint and cycles the failures", async () => {
+  const card = await mount({ serverTools: {} });
+  const failed = receipt("chk-1", 2);
+  failed.selected!.checks[0]!.exitCode = 3;
+  failed.selected!.failed = 2;
+  card.next(failed);
+  expect(await card.stripped("work-1", "chk-1")).toContain('data-next="1">Next failure');
+  expect(card.calls).toHaveLength(1);
+  expect(card.calls[0].name).toBe("checkpoint_review");
+  expect(card.calls[0].arguments).toEqual({ workId: "work-1", checkpointId: "chk-1" });
+  expect(await card.click("1", "next")).toContain('data-next="0">Next failure');
+  expect(await card.click("0", "next")).toContain("Exit 3 · 231 ms");
+  expect(card.messages).toEqual([]);
 });
 
 test("hidden cards stop polling and revalidate on return without accepting a different task", async () => {
