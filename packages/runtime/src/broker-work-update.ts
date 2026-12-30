@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 
 import {
   WORK_CLAIM_METADATA_KEY,
+  WORK_HANDOFF_METADATA_KEY,
   WORK_REVISION_METADATA_KEY,
   assertValidCollaborationEvent,
   assertValidCollaborationRecord,
@@ -72,6 +73,7 @@ const RUNTIME_OWNED_METADATA_KEYS = new Set<string>([
   WORK_CLAIM_METADATA_KEY,
   "workClaimGeneration",
   "workPlacement",
+  WORK_HANDOFF_METADATA_KEY,
   WORK_REVISION_METADATA_KEY,
   "derivedRecords",
   "deliveryRequestId",

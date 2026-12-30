@@ -545,6 +545,26 @@ export class BrokerWorkLifecycleService {
     };
   }
 
+  /** One work item as the runtime holds it now. */
+  readonly read = (workId: string): WorkItemRecord => this.workItem(workId);
+
+  /** An item's newest ledger events. */
+  readonly eventsOf = (workId: string, limit = 200): CollaborationEvent[] =>
+    this.options.listEvents({ recordId: workId, limit });
+
+  /** Read one item, decide, and commit the item and its event in one write. A thrown plan changes nothing. */
+  readonly change = <T>(
+    workId: string,
+    plan: (record: WorkItemRecord, context: { now: number; allRecords: Record<string, CollaborationRecord> }) =>
+      { result: T; record?: WorkItemRecord; event?: CollaborationEvent },
+  ): Promise<T> =>
+    this.options.durableStore.runWrite(async () => {
+      const record = this.workItem(workId);
+      const planned = plan(record, { now: this.now(), allRecords: this.allWorkRecords(record) });
+      await this.commit(planned.record, planned.event);
+      return planned.result;
+    });
+
   private async commit(record: WorkItemRecord | undefined, event: CollaborationEvent | undefined): Promise<void> {
     const entries: BrokerJournalEntry[] = [];
     if (record) entries.push({ kind: "collaboration.record", record });

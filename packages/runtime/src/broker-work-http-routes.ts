@@ -3,6 +3,7 @@ import { BOARD_FILTERS, SCOUT_WATCHER_ROLE_ID } from "@openscout/protocol";
 import type {
   DerivedWriteRequest,
   WorkClaimRequest,
+  WorkHandoffRequest,
   WorkLifecycle,
   WorkMoveRequest,
   WorkPlanMode,
@@ -42,6 +43,7 @@ import { json, parseLimit, readRequestBody, senderUnverified } from "./broker-ht
 import { WorkLifecycleError } from "./broker-work-lifecycles.js";
 import type { RecordBrokerSweepEvidenceRequest, StartBrokerSweepRequest } from "./broker-work-sweeps.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
+import { WorkHandoffConflictError } from "./broker-work-handoff.js";
 import { WorkSwarmError } from "./broker-board-swarm.js";
 import { WorkUpdateConflictError } from "./broker-work-update.js";
 import { DerivedRecordError } from "./broker-derived-records.js";
@@ -403,6 +405,23 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         json(response, 200, await work.claim({ ...body, actorId: attribution.actorId }));
         return true;
       }
+      if (deps.workHandoffs && method === "GET" && url.pathname === "/v1/work/handoff") {
+        json(response, 200, deps.workHandoffs.view({
+          workId: url.searchParams.get("workId")?.trim() ?? "",
+          actorId: url.searchParams.get("actorId")?.trim() || undefined,
+          query: url.searchParams.get("q")?.trim() || undefined,
+        }));
+        return true;
+      }
+      if (deps.workHandoffs && method === "POST" && url.pathname === "/v1/work/handoff") {
+        const body = await readRequestBody<WorkHandoffRequest>(request, { maxBytes: 16 * 1024 });
+        const snapshot = currentAttributionSnapshot();
+        const parent = brokerAttributionFromMetadata(snapshot.collaborationRecords?.[body.workId]?.metadata);
+        const attribution = brokerAttributionFor({ claimedActorId: body.actorId, context: request.transportContext,
+          personActorIds: brokerPersonActorIds(snapshot), parent });
+        json(response, 200, await deps.workHandoffs.apply({ ...body, actorId: attribution.actorId, attribution }));
+        return true;
+      }
       if (method === "GET" && url.pathname === "/v1/work/plan") {
         json(response, 200, work.swarmStatus(url.searchParams.get("workId")?.trim() ?? ""));
         return true;
@@ -428,6 +447,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
       }
     } catch (error) {
       if (error instanceof WorkClaimConflictError) json(response, error.status, error.conflict);
+      else if (error instanceof WorkHandoffConflictError) json(response, error.status, error.conflict);
       else if (error instanceof WorkUpdateConflictError) json(response, error.status, error.conflict);
       else if (error instanceof WorkSwarmError) {
         json(response, error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) });
