@@ -29,16 +29,22 @@ function outcome(response: WorkHandoffResponse) {
 }
 
 /** What stands now, and whether the caller may do this. Sends and changes nothing. */
-function standing(view: WorkHandoffView, action: WorkHandoffRequest["action"], input: Omit<WorkHandoffRequest, "action">) {
+function standing(
+  view: WorkHandoffView, action: WorkHandoffRequest["action"], input: Omit<WorkHandoffRequest, "action">,
+  previewRecipient: BrokerWorkHandoffService["previewRecipient"],
+) {
   const matches = action === "offer"
     ? (!input.contextHash || input.contextHash === view.contextHash)
       && !input.leaveOut?.some(id => !view.context.some(item => item.id === id && !item.required))
     : input.handoffId === view.offer?.id;
-  const allowed = matches && view.viewer.may.includes(action);
+  const eligible = matches && view.viewer.may.includes(action);
+  const target = eligible && action === "offer" && input.to ? previewRecipient(view.workId, input.to) : undefined;
+  const allowed = eligible && !target?.cannotOffer;
   return {
     workId: view.workId, title: view.title, lead: view.lead, allowed,
     offer: view.offer ? { id: view.offer.id, status: view.offer.status, to: view.offer.to, items: view.offer.items } : null,
     ...(action === "offer" ? {
+      ...target,
       wouldSend: allowed ? selectedHandoffItems(view.context, input.leaveOut, input.note) : [],
       contextHash: view.contextHash, candidates: view.candidates.map(({ id, name, state }) => ({ id, name, state })),
       ...(view.viewer.cannotOffer ? { cannotOffer: view.viewer.cannotOffer } : {}),
@@ -57,13 +63,13 @@ async function asExecuteError<T>(work: () => T | Promise<T>): Promise<T> {
   }
 }
 
-export function createHandoffExecuteOperations(handoffs: Pick<BrokerWorkHandoffService, "view" | "apply">): ExecuteOperation<any, any, any>[] {
+export function createHandoffExecuteOperations(handoffs: Pick<BrokerWorkHandoffService, "view" | "apply" | "previewRecipient">): ExecuteOperation<any, any, any>[] {
   const operation = <T extends { workId: string }>(
     action: WorkHandoffRequest["action"], summary: string, inputSchema: z.ZodType<T>,
   ): ExecuteOperation<T> => ({
     id: `handoff.${action}`, summary, access: "agent", inputSchema,
     preview: (input, context: ExecuteOperationContext) =>
-      asExecuteError(() => standing(handoffs.view({ workId: input.workId, actorId: context.actorId }), action, input)),
+      asExecuteError(() => standing(handoffs.view({ workId: input.workId, actorId: context.actorId }), action, input, handoffs.previewRecipient)),
     execute: (input, context: ExecuteOperationContext) =>
       asExecuteError(async () => outcome(await handoffs.apply({ ...input, action, actorId: context.actorId }))),
   });

@@ -240,6 +240,19 @@ describe("answering an offer", () => {
     expect(workHandoffOf(item())).toMatchObject({ passes: 2, lastPass: { fromId: "next", toId: "other" } });
   });
 
+  test("retrying an old acceptance never returns a replacement lease", async () => {
+    const { offer, answer, work } = await setup();
+    const made = await offer();
+    const first = await answer("accept", "next", made.handoffId);
+    await work.claim({ action: "release", workId: "work-1", actorId: "next", leaseGeneration: first.claim!.leaseGeneration });
+    const current = await work.claim({ workId: "work-1", actorId: "next" });
+    expect(current.claim!.leaseGeneration).toBeGreaterThan(first.claim!.leaseGeneration);
+    const replay = await answer("accept", "next", made.handoffId);
+    expect(replay.replayed).toBe(true);
+    expect(replay.claim).toBeNull();
+    expect(replay.view.claim?.leaseGeneration).toBe(current.claim!.leaseGeneration);
+  });
+
   test("accept and withdraw cannot both win", async () => {
     const { offer, answer, item } = await setup();
     const made = await offer();
@@ -267,10 +280,29 @@ describe("answering an offer", () => {
   test("an offer lapses when the lead changes another way", async () => {
     const { offer, answer, work, handoffs } = await setup();
     const made = await offer();
-    await work.claim({ workId: "work-1", actorId: "other" });
+    const other = await work.claim({ workId: "work-1", actorId: "other" });
     expect((await refused(answer("accept", "next", made.handoffId)))).toMatchObject({ code: "handoff_lapsed", ownerId: "other", offerStatus: "lapsed" });
     expect(handoffs.view({ workId: "work-1", actorId: "other" })).toMatchObject({ offer: { status: "lapsed" }, viewer: { role: "lead", may: ["offer", "withdraw"] } });
     expect(handoffs.view({ workId: "work-1", actorId: "next" }).viewer.may).toEqual(["decline"]);
+
+    // Returning the work to the same lead cannot reauthorize their previous offer.
+    await work.claim({ workId: "work-1", action: "release", actorId: "other", leaseGeneration: other.claim!.leaseGeneration });
+    await work.claim({ workId: "work-1", actorId: "lead" });
+    expect(handoffs.view({ workId: "work-1", actorId: "next" }).offer?.status).toBe("lapsed");
+    expect(await refused(answer("accept", "next", made.handoffId))).toMatchObject({ code: "handoff_lapsed", ownerId: "lead" });
+    const fresh = await offer();
+    expect(fresh.handoffId).not.toBe(made.handoffId);
+    expect((await answer("accept", "next", fresh.handoffId)).view.lead?.id).toBe("next");
+  });
+
+  test("a client cannot revive an offer by reopening the work with old metadata", async () => {
+    const { handoffs, offer, item, runtime } = await setup();
+    await offer();
+    const original = item();
+    const reviewed = reconcileWorkClaimOnWrite(original, { ...original, state: "review" }, 100);
+    const reopened = reconcileWorkClaimOnWrite(reviewed, original, 101);
+    await runtime.upsertCollaboration(reopened);
+    expect(handoffs.view({ workId: "work-1", actorId: "next" }).offer?.status).toBe("lapsed");
   });
 
   test("a blocker that belongs to the operator is still theirs after the pass", async () => {
@@ -306,7 +338,12 @@ describe("through execute", () => {
     const registry = new ExecuteRegistry(createHandoffExecuteOperations(handoffs));
     const run = (op: string, args: object, actorId: string, dryRun = false) => registry.run({ op, args, dryRun }, { actorId, operator: false });
     expect(registry.ids()).toEqual(["handoff.accept", "handoff.decline", "handoff.offer", "handoff.withdraw"]);
-    expect(await run("handoff.offer", { workId: "work-1", to: "next" }, "lead", true)).toMatchObject({ preview: { allowed: true, offer: null, wouldSend: [{ id: "task" }] } });
+    expect(await run("handoff.offer", { workId: "work-1", to: "next" }, "lead", true)).toMatchObject({ preview: { allowed: true, offer: null, recipient: { id: "next" }, wouldSend: [{ id: "task" }] } });
+    for (const to of ["asleep", "far", "lead", "missing"]) {
+      expect(await run("handoff.offer", { workId: "work-1", to }, "lead", true)).toMatchObject({
+        preview: { allowed: false, wouldSend: [] },
+      });
+    }
     expect(asks).toEqual([]);
     const made = await run("handoff.offer", { workId: "work-1", to: "next" }, "lead") as { result: { handoffId: string } };
     const args = { workId: "work-1", handoffId: made.result.handoffId };

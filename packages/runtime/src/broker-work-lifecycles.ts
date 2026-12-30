@@ -70,7 +70,7 @@ import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { isCollaborationDormant } from "./registry.js";
 import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { planNativeWorkSwarm, planWorkTaskCheckpoint, swarmBackEdgesFor } from "./broker-board-swarm.js";
-import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, planWorkClaim } from "./broker-work-claims.js";
+import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, invalidateLapsedOffer, planWorkClaim } from "./broker-work-claims.js";
 import {
   WORK_UPDATE_FINGERPRINT_METADATA_KEY,
   WORK_UPDATE_REQUEST_ID_METADATA_KEY,
@@ -588,6 +588,7 @@ export class BrokerWorkLifecycleService {
     const recordsById = new Map<string, CollaborationRecord>();
     for (const entry of entries) {
       if (entry.kind === "collaboration.record") {
+        entry.record = invalidateLapsedOffer(entry.record);
         assertValidCollaborationRecord(entry.record);
         recordsById.set(entry.record.id, entry.record);
       }

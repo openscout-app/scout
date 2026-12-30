@@ -21,6 +21,8 @@ import {
   isWorkItemTerminalState,
   workClaimOf,
   workClaimStatus,
+  workHandoffLapse,
+  workHandoffOf,
   workTaskAttemptsOf,
   workTaskCheckpointsOf,
   type CollaborationEvent,
@@ -372,6 +374,15 @@ export function dropClaimWhenTerminal<T extends CollaborationRecord>(record: T):
   return { ...record, metadata };
 }
 
+/** Keep a lapsed offer closed even if a later write restores the prior owner or reopens the task. */
+export function invalidateLapsedOffer<T extends CollaborationRecord>(record: T): T {
+  if (record.kind !== "work_item") return record;
+  const handoff = workHandoffOf(record);
+  if (!handoff || handoff.offer.invalidated || !workHandoffLapse(record, handoff.offer)) return record;
+  const next = { ...handoff, offer: { ...handoff.offer, invalidated: true as const } };
+  return { ...record, metadata: { ...record.metadata, [WORK_HANDOFF_METADATA_KEY]: next } };
+}
+
 /** Runtime-owned state a client write can neither set nor erase. */
 const runtimeKeptMetadataKeys = [
   WORK_HANDOFF_METADATA_KEY,
@@ -420,7 +431,7 @@ export function reconcileWorkClaimOnWrite(
     && runtimeKeptMetadataKeys.every(key => incoming.metadata?.[key] === existing?.metadata?.[key])
     && !(incoming.metadata && WORK_CLAIM_METADATA_KEY in incoming.metadata)
     && (generation === 0 ? incomingGeneration === undefined : incomingGeneration === generation)
-  ) return incoming;
+  ) return invalidateLapsedOffer(incoming);
   const metadata = { ...(incoming.metadata ?? {}) };
   // A stale client must not erase an offer, dependencies, lease history or published heads.
   for (const key of runtimeKeptMetadataKeys) {
@@ -432,5 +443,5 @@ export function reconcileWorkClaimOnWrite(
   else delete metadata[WORK_CLAIM_GENERATION_METADATA_KEY];
   if (claim) metadata[WORK_CLAIM_METADATA_KEY] = claim;
   else delete metadata[WORK_CLAIM_METADATA_KEY];
-  return dropClaimWhenTerminal({ ...incoming, metadata });
+  return invalidateLapsedOffer(dropClaimWhenTerminal({ ...incoming, metadata }));
 }

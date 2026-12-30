@@ -73,6 +73,8 @@ export interface WorkHandoffDelivery {
 export interface WorkHandoffOffer {
   id: ScoutId;
   status: WorkHandoffStatus;
+  /** An intervening change made this offer ineligible, even if the same lead gets the work back. */
+  invalidated?: true;
   /** The lead when the offer was made. */
   from: WorkHandoffParty;
   to: WorkHandoffParty;
@@ -102,6 +104,8 @@ export interface WorkHandoffState {
   /** The most recent accepted offer. */
   lastPass?: {
     offerId: ScoutId; fromId: ScoutId; toId: ScoutId; at: number;
+    /** An acceptance retry can only return the lease issued by this transfer. */
+    leaseGeneration?: number;
     /** The previous transfer also fences old turns if the work comes back to a former lead. */
     previousAt?: number;
   };
@@ -256,7 +260,7 @@ export function workHandoffLapse(record: WorkItemRecord, offer: WorkHandoffOffer
   if (record.ownerId !== offer.from.id) {
     return `The lead changed another way: ${record.ownerId ?? "nobody"} has the work now.`;
   }
-  return workNotOpenReason(record);
+  return workNotOpenReason(record) ?? (offer.invalidated ? "The lead or task status changed after this offer." : undefined);
 }
 
 /** Why this work cannot change hands in its current state. */

@@ -156,6 +156,17 @@ export class BrokerWorkHandoffService {
     };
   }
 
+  /** Use the same directory and unambiguous match rules for a dry run and the actual ask. */
+  readonly previewRecipient = (workId: string, to: string) => {
+    try {
+      const match = this.recipient(this.options.work.read(workId), to);
+      return { recipient: { id: match.agentId, name: match.displayName } };
+    } catch (error) {
+      if (error instanceof WorkHandoffConflictError) return { cannotOffer: error.message };
+      throw error;
+    }
+  };
+
   private recipient(record: WorkItemRecord, to: string): BrokerAgentSearchCandidate {
     const wanted = to.replace(/^@/, "").toLowerCase();
     if (to === record.ownerId) {
@@ -380,7 +391,9 @@ export class BrokerWorkHandoffService {
       const lastPass = workHandoffOf(record)?.lastPass;
       // Still the lead through this offer: the first accept stands, whatever has happened to it since.
       if (lastPass && lastPass.offerId === command.handoffId && lastPass.toId === command.actorId && record.ownerId === command.actorId) {
-        return { result: { handoffId: lastPass.offerId, claim: workClaimOf(record) ?? null, replayed: true } };
+        const held = workClaimOf(record);
+        const claim = held && held.leaseGeneration === lastPass.leaseGeneration && workClaimStatus(held, now) === "active" ? held : null;
+        return { result: { handoffId: lastPass.offerId, claim, replayed: true } };
       }
       const handoff = this.standing(record, command.handoffId);
       const { offer } = handoff;
@@ -418,6 +431,7 @@ export class BrokerWorkHandoffService {
         version: 1, passes: handoff.passes + 1, offer: accepted,
         lastPass: {
           offerId: offer.id, fromId: offer.from.id, toId: offer.to.id, at: now,
+          ...(claim && { leaseGeneration: claim.leaseGeneration }),
           ...(lastPass && { previousAt: lastPass.at }),
         },
       }, now);
