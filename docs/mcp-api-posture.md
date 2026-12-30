@@ -5,15 +5,15 @@ noun is **task**. Internal records remain invocations, flights and work items.
 
 ## Choose a local tool profile
 
-Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **64
-model-facing tools by default**, plus 13 app-only tools that back the MCP App
-cards. Unregistered tools are absent from `tools/list` and cannot be called. A profile selects tools; it does not grant runtime permissions.
+Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register local
+model-facing tools and app-only tools that keep the cards up to date. Unregistered tools are absent from `tools/list` and cannot be called. A profile selects tools; it does not grant runtime permissions.
 Opting into a group does not add it to Claude's default tool allowlist.
 
 | Default tools | Use |
 | --- | --- |
 | `whoami`, `feedback_send`, `host_list`, `agent_search`, `agent_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
 | `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts coordinated multi-agent work (panel, relay, bakeoff, pool or sweep; see [Scout Swarms](./swarms.md)). |
+| `checkpoint_review` | Read the [Checks card](./mcp-apps.md#living-verification) for a local work ID and optional checkpoint ID. |
 | `execute` | Run one Scout action by name: `execute({ op, args })`. `execute({})` lists the operations and their argument schemas. See [One action verb](#one-action-verb-execute). |
 | `message_inbox`, `message_channel`, `broker_feed`, `attachment_read`, `show`, `announce` | Read recent runtime context, inspect inbound attachments, publish visuals on the project canvas, and speak a short milestone to the operator. |
 | `room_convene`, `room_convene_status`, `room_read`, `room_say` | Convene and participate in multi-agent rooms. |
@@ -29,7 +29,7 @@ group adds to the default; selecting two groups gives you their union.
 | Group | Additional tools |
 | --- | --- |
 | `aliases` | `alias_list`, `alias_resolve`, `alias_set`, `alias_repoint`, `alias_unset` |
-| `apps` | `artifact_view`, `checkpoint_review` |
+| `apps` | `artifact_view` and the `showId` option for `checkpoint_review` |
 | `board` | The Vercel Board viewer tools (`show_board_inline`, `view_board`, `vb_*`). Not Scout's board. |
 | `chat` | `chat_status`, `chat_catch_up`, `chat_ack`, `chat_post`, `chat_react` |
 | `git` | `worktree_changes`, `diff_read` |

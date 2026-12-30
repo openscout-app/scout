@@ -24,6 +24,7 @@ import {
   readSafeArtifactPreview,
   SCOUT_ARTIFACTS_APP_URI,
   SCOUT_BOARD_APP_URI,
+  SCOUT_VERIFICATION_APP_URI,
   SCOUT_WORK_APP_URI,
   SCOUT_DECISION_APP_URI,
   SCOUT_FLIGHT_TAIL_APP_URI,
@@ -511,13 +512,14 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_RADAR_APP_URI,
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
+        SCOUT_VERIFICATION_APP_URI,
         SCOUT_VIEWPORT_APP_URI,
         SCOUT_WORK_APP_URI,
       ]);
       for (const r of resources.resources) {
         expect(r.mimeType).toBe(SCOUT_MCP_APP_MIME_TYPE);
         const csp = (r._meta as any)?.ui?.csp;
-        if (r.uri === SCOUT_WORK_APP_URI) {
+        if (r.uri === SCOUT_WORK_APP_URI || r.uri === SCOUT_VERIFICATION_APP_URI) {
           expect(csp).toEqual({ frameDomains: [], connectDomains: [], resourceDomains: [] });
           continue;
         }
@@ -537,6 +539,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_RADAR_APP_URI,
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
+        SCOUT_VERIFICATION_APP_URI,
         SCOUT_VIEWPORT_APP_URI,
         SCOUT_WORK_APP_URI,
       ]) {
@@ -968,7 +971,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
-  test("readScoutMcpAppHtml lazily loads and caches all 8 externalized HTML assets, rejects corrupt/empty files without cache poisoning, and never falls back to parent directories", async () => {
+  test("readScoutMcpAppHtml lazily loads and caches all externalized HTML assets, rejects corrupt/empty files without cache poisoning, and never falls back to parent directories", async () => {
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const firstPromise = readScoutMcpAppHtml(fileName);
       const secondPromise = readScoutMcpAppHtml(fileName);
@@ -1054,18 +1057,20 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     // multi-view coin pages — the five-view Control Plane (`artifacts.html`),
     // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
     // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
-    // nine pages combined stay under 400 KiB.
-    let total = 0;
+    // nine original pages combined stay under 400 KiB. Keep separate,
+    // tighter allowances for additional single-view pages.
+    let original = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
-      total += bytes;
+      if (fileName === "verification.html") expect(bytes).toBeLessThan(40 * 1024);
+      else original += bytes;
       const limit = ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 * 1024 : 48 * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(total).toBeLessThan(400 * 1024);
+    expect(original).toBeLessThan(400 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {

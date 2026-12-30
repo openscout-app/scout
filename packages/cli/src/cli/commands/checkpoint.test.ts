@@ -253,7 +253,7 @@ describe("scout checkpoint CLI", () => {
     }
   });
 
-  test("publishes inline checkpoint and attached assets over the broker socket when --show is passed", async () => {
+  test("publishes Show assets or fenced check results over the selected socket", async () => {
     const { repoDir, currentHead } = createTempGitRepo();
     const sockPath = join(repoDir, "..", "broker.sock");
     const savedBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
@@ -268,6 +268,12 @@ describe("scout checkpoint CLI", () => {
       async fetch(request) {
         capturedPath = new URL(request.url).pathname;
         capturedBody = (await request.json()) as Record<string, unknown>;
+        if (capturedPath === "/v1/work/checkpoint") {
+          if (capturedBody.leaseGeneration !== 2) {
+            return Response.json({ code: "work_claim_stale_generation", workId: "work-1", error: "Old lease.", hint: "Refresh." }, { status: 409 });
+          }
+          return Response.json({ workId: "work-1", checkpoint: { id: "chk-1" } });
+        }
         return Response.json(
           {
             show: { id: "cp-show-1", title: "Ready checkpoint" },
@@ -327,6 +333,18 @@ describe("scout checkpoint CLI", () => {
       expect(cp.subject.head).toBe(currentHead);
       expect(out.join("\n")).toContain("http://127.0.0.1:43120/show/cp-show-1");
       expect(out.join("\n")).toContain("(2 exhibits)");
+
+      const flags = ["--work-id", "work-1", "--expected-head", "none", "--check", "test -f missing"];
+      await expect(runCheckpointCommand(context, flags)).rejects.toThrow("--lease-generation");
+      await expect(runCheckpointCommand(context, [...flags, "--lease-generation", "1"])).rejects.toThrow("Old lease");
+      await runCheckpointCommand(context, [...flags, "--lease-generation", "2"]);
+      expect(capturedPath).toBe("/v1/work/checkpoint");
+      expect(capturedBody).toMatchObject({
+        actorId: "agent-test", sessionAddress: "session-test", workId: "work-1", leaseGeneration: 2,
+        expectedHeadCommit: null, headCommit: currentHead, status: "progress", requestId: expect.stringMatching(/^verify-/),
+        verification: { subject: { head: currentHead }, checks: [{ revision: currentHead, exitCode: 1 }] },
+      });
+      expect(out.join("\n")).toContain("work-1 · chk-1");
 
       // Rejects --title/--audience without --show and --show with --out -
       await expect(runCheckpointCommand(context, ["--title", "Oops"])).rejects.toThrow("--title requires --show");

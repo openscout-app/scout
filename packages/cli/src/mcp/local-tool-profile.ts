@@ -117,7 +117,6 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   query: ["query"],
   apps: [
     "artifact_view",
-    "checkpoint_review",
   ],
 } as const;
 
@@ -168,7 +167,7 @@ export function codexProfile(directory = false): LocalMcpProfile {
   const names = new Set<string>([
     ...(directory ? [] : LEAN_PROFILE_TOOLS),
     "session_radar", "session_peek", "show", "scout_radar_snapshot", "scout_session_peek",
-    ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot",
+    ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot", "checkpoint_review",
   ]);
   const includes = (tool: string) => names.has(tool);
   return {
@@ -256,6 +255,8 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
     for (const backingTool of LOCAL_MCP_GROUP_APP_BACKING_TOOLS[groupKey] ?? []) tools.add(backingTool);
   }
 
+  // Keep checkpoint review available when apps or tasks are added to a minimal base.
+  if (tokens.has("apps") || tokens.has("tasks")) tools.add("checkpoint_review");
   const includes = (tool: string) => tools.has(tool);
   const leanGrantSet = hasLean ? new Set<ScoutQueryGrant>(LEAN_PROFILE_QUERY_GRANTS) : null;
   const fallbackGrants = deriveScoutQueryGrantsFromToolFilter(includes);

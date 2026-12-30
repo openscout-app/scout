@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Bundles the Scout MCP App cards (`flight-tail`, `artifacts`, `show-preview`,
- * `radar`, `rooms`, `viewport`, `decision`, `board`, `work`) into self-contained
+ * `radar`, `rooms`, `viewport`, `decision`, `board`, `verification`, `work`) into self-contained
  * single-file HTML pages in `html/*.html` for the `ui://scout/*` resources
  * (loaded lazily on `resources/read`). Every page shares the card frame
  * (`card.ts`) and the card stylesheet (`card-css.ts`).
@@ -16,6 +16,7 @@ import { controlPlaneCss } from "./control-plane-css.ts";
 import { coinCss, ledgerCss } from "./ledger-css.ts";
 import { planCss } from "./plan-css.ts";
 import { pruneCss } from "./prune-css.ts";
+import { verificationCss } from "./verification-css.ts";
 
 const dir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(dir, "../../../../..");
@@ -81,6 +82,7 @@ const pages = [
   ["decision.html", "Scout Decision", "decision-client.ts"],
   ["work.html", "Scout Work", "work-client.ts"],
   ["board.html", "Scout Board", "board-client.ts"],
+  ["verification.html", "Scout Checks", "verification-client.ts"],
 ] as const;
 
 const htmlDir = resolve(dir, "html");
@@ -95,8 +97,8 @@ for (const [fileName, title, entry] of pages) {
       ? cardCss() + ledgerCss() + briefCss()
       : fileName === "artifacts.html"
         ? cardCss() + coinCss() + controlPlaneCss()
-        : undefined;
-  const html = wrapCard(title, await bundleScript(entry), fileName === "work.html", customCss);
+        : fileName === "verification.html" ? cardCss() + verificationCss() : undefined;
+  const html = wrapCard(title, await bundleScript(entry), fileName === "work.html" || fileName === "verification.html", customCss);
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");
   manifest[fileName] = createHash("sha256").update(html, "utf8").digest("hex");
   sizes.push(`${fileName}=${Buffer.byteLength(html)}B`);

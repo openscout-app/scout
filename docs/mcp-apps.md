@@ -1,6 +1,6 @@
 # Scout MCP Apps and ADE plugins
 
-`scout mcp` ships eight interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `session_radar`, `message_inbox`, `scua_screenshot`, `decision_read`, `board_read`, `show`, `artifact_view`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
+`scout mcp` ships interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `session_radar`, `message_inbox`, `scua_screenshot`, `decision_read`, `board_read`, `checkpoint_review`, `show`, `artifact_view`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
 
 The canonical Antigravity plugin (`plugins/antigravity`, deployed to
 `~/.gemini/config/plugins/scout`) bundles the `scout` MCP server with the full
@@ -11,7 +11,7 @@ Deploy it with `bun run deploy:plugins --host antigravity` or `scout setup antig
 
 ## Available MCP Apps
 
-All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps) and bundle into single-file HTML under `apps/html/` with no external dependencies. Each page is a small card on one shared frame (`card.ts`, `card-css.ts`): it takes colour, type and corners from the host's theme variables, falls back to Scout's graphite palette in light and dark, draws on a transparent background, sizes itself to its content, and shows at most two actions. Each card links into Scout's web app for the full view.
+The pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps) and bundle into single-file HTML under `apps/html/` with no external dependencies. Each page is a small card on one shared frame (`card.ts`, `card-css.ts`): it takes colour, type and corners from the host's theme variables, falls back to Scout's graphite palette in light and dark, draws on a transparent background, sizes itself to its content, and shows at most two actions. Cards with a web destination can open its full view.
 
 | Resource URI | Attached tools | What the card shows |
 | --- | --- | --- |
@@ -21,10 +21,66 @@ All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/a
 | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | One capture with its caption, one status line, the drive leases, or the windows. No actions. |
 | `ui://scout/decision.html` | `decision_read` | The first open operator decision: the question, why it is asked, and each option with what it does. A settled decision shows its answer. Discuss takes it to the chat; Open inbox goes to where Scout records the answer. |
 | `ui://scout/board.html` | `board_read` | Scout's own board filtered to Ready, Blocked or Claimed, with counts and five cards. Pick a ready card and Claim asks Claude to claim it for 15 minutes. `board_read` is in the `tasks` tool group, which every generated plugin loads. |
+| `ui://scout/verification.html` | `checkpoint_review` | Recorded checks, revision changes and earlier results. Select a check to inspect it or ask the chat to verify it again. See [Living verification](#living-verification). |
 | `ui://scout/show-preview.html` | `show` | Publications show the title, Show ID, first block and one question. Looks good replies in chat; Open page appears when there’s a URL. In Codex Canvas, only Send to chat sends feedback. Remove and restore show the ID, item count and outcome (dry run, applied or unchanged) without review actions. |
 | `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | The Scout Control Plane: Overview, Board, Radar, Decisions and Rooms in one panel. See [The Control Plane](#the-control-plane). |
 
 Card results carry `_meta["openscout/build"]` (`live` or `dev`, and the version), which the card shows in its footer, and, where web links are enabled, `_meta["openscout/web"]`, the web origin of the instance that answered, so links open the right Scout. When the Scout runtime does not answer, the result carries `_meta["openscout/runtime"] = "unavailable"` and the card shows how to install and start Scout instead of an error.
+
+## Living verification
+
+Open **Checks** with `checkpoint_review({ workId })` on the local server.
+Start with a task from `board_read` or with the work ID on a Scout receipt.
+Each cell represents an observed command. The first failure opens automatically.
+Select a cell or use the arrow keys to read its label, exit code, duration and
+revision binding. Older passes stay available in History. To open a specific
+receipt directly, pass both `workId` and `checkpointId`.
+
+The card compares the recorded Git revision to the latest published head of
+the task or its shared lane. It keeps earlier checks visible when a later
+checkpoint omits evidence. A short or missing commit ID cannot establish a
+match. Dirty or unbound results cannot verify a clean revision. A passing
+result applies only to the commands shown. A local edit, merge, installation
+or deployment outside Scout requires separate evidence.
+
+### Record checks
+
+From the intended Git worktree, the holder of an active claim can publish
+a progress checkpoint in one command. This example assumes the first lease
+and no previously published head.
+
+```sh
+scout checkpoint --work-id work-123 --lease-generation 1 --expected-head none \
+  --check "bun test" --check "bun run check"
+```
+
+Use the actual `leaseGeneration` from the claim or accepted handoff. For a
+subsequent check, replace `none` with the full `laneHeadCommit` read before
+starting. A changed head or expired claim blocks the publication. The command
+records failures too. It leaves ownership and task completion unchanged.
+Only supply trusted commands suitable for storage on the task. The checkpoint
+contains their text, not their output.
+
+For an existing MCP workflow, run `scout checkpoint --check "bun test" --out -`
+and pass that JSON as `verification` to `task_checkpoint` with the full
+`subject.head` as `headCommit`, the prior `expectedHeadCommit`, the claim's
+`leaseGeneration` and a short summary. This route uses the same writer.
+
+### Recheck a result
+
+**Recheck** previews a request for the current chat. Sending it is explicit.
+The message names the work, checkpoint and check number. It leaves command
+selection to the agent using trusted project instructions. Hosts without
+chat messaging show a copyable request. The card never runs a stored command.
+It updates from new evidence through the read-only tool while visible. Use
+**Refresh** for an immediate read, or reopen the tool on snapshot-only hosts.
+
+The local runtime also serves
+`GET /v1/work/checkpoint?workId=<id>&checkpointId=<optional-id>`. The result
+includes summaries of up to 32 retained checkpoints and details for one.
+It omits logs, private paths, source identifiers and notes. With the `apps`
+profile, `checkpoint_review({ showId })` still reads a single portable Show
+checkpoint, including optional A2UI output. That snapshot has no task history.
 
 ## The Control Plane
 

@@ -259,6 +259,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/execute": "local",
   "POST /v1/execute": "local",
   "GET /v1/work/board": "local",
+  "GET /v1/work/checkpoint": "local",
   "GET /v1/work/lifecycles": "local",
   "GET /v1/work/moves": "local",
   "GET /v1/work/plan": "local",

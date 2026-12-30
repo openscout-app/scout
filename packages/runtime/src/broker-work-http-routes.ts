@@ -412,6 +412,11 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         json(response, 200, await work.planSwarm({ ...body, actorId: attributedActorId(body.actorId) }));
         return true;
       }
+      if (method === "GET" && url.pathname === "/v1/work/checkpoint") {
+        json(response, 200, work.verification(url.searchParams.get("workId")?.trim() ?? "",
+          url.searchParams.get("checkpointId")?.trim() || undefined));
+        return true;
+      }
       if (method === "POST" && url.pathname === "/v1/work/checkpoint") {
         const body = await readRequestBody<WorkTaskCheckpointRequest>(request, { maxBytes: 256 * 1024 });
         json(response, 200, await work.checkpoint({ ...body, actorId: attributedActorId(body.actorId) }));
