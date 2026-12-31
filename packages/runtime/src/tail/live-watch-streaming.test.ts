@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, writeSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,10 +8,12 @@ import { acpStreamEventToTailEvent } from "../acp-agent-invocation.js";
 import { HarnessTopologyObserver } from "../harness-topology/service.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { ClaudeSource } from "./claude-source.js";
+import { CodexSource } from "./codex-source.js";
 import {
   __testing,
   ingestLiveTailEvent,
   nudgeTailWatcher,
+  tailMemoryStats,
   tailEventMatchesSessionRef,
 } from "./service.js";
 import { serveTailSseStream } from "./sse-stream.js";
@@ -98,6 +100,72 @@ describe("live watch streaming in runtime", () => {
       __testing.clearWatchers();
     }
 
+    expect(__testing.fsWatcherCount()).toBe(0);
+  });
+
+  test("open-log metadata checks stay bounded and only run with a viewer and recent activity", async () => {
+    const cwd = makeTempDir("scout-open-demand-");
+    const keys = [];
+    const stopInternal = __testing.addInternalSubscriberWithoutLoop(() => {});
+    let stopPublic: (() => void) | undefined;
+    try {
+      for (let i = 0; i < 6; i++) {
+        const transcriptPath = join(cwd, i + ".jsonl");
+        writeFileSync(transcriptPath, "");
+        const session = { source: "codex", cwd, pid: 100 + i, harness: "unattributed" } as const;
+        keys.push(await __testing.installWatcher({
+          source: CodexSource,
+          process: { ...session, ppid: 1, command: "codex", etime: "00:04", parentChain: [] },
+          transcript: { ...session, sessionId: "bounded-" + i, transcriptPath, mtimeMs: Date.now(), size: 0, project: "test", parentPid: 1 },
+        }));
+      }
+      __testing.reconcileFsWatchers();
+      expect(tailMemoryStats().openLogWatchers).toBe(0);
+      stopPublic = __testing.addPublicSubscriberWithoutLoop(() => {});
+      __testing.reconcileFsWatchers();
+      expect(tailMemoryStats().openLogWatchers).toBe(process.platform === "darwin" ? 4 : 0);
+      for (const key of keys.slice(1)) __testing.setWatcherCadence(key, { lastObservedChangeAt: 0 });
+      __testing.reconcileFsWatchers();
+      expect(tailMemoryStats().openLogWatchers).toBe(process.platform === "darwin" ? 1 : 0);
+      stopPublic();
+      __testing.reconcileFsWatchers();
+      expect(tailMemoryStats().openLogWatchers).toBe(0);
+    } finally {
+      stopPublic?.();
+      stopInternal();
+    }
+  });
+
+  test("a Codex edit arrives before the writer closes its transcript, without a poll tick", async () => {
+    const cwd = makeTempDir("scout-open-log-");
+    const transcriptPath = join(cwd, "codex.jsonl");
+    const fd = openSync(transcriptPath, "a");
+    const received: TailEvent[] = [];
+    const unsubscribe = __testing.addPublicSubscriberWithoutLoop(event => received.push(event));
+    try {
+      const session = { source: "codex", cwd, pid: 123, harness: "unattributed" } as const;
+      await __testing.installWatcher({
+        source: CodexSource,
+        process: { ...session, ppid: 1, command: "codex", etime: "00:04", parentChain: [] },
+        transcript: { ...session, sessionId: "live-edit", transcriptPath, mtimeMs: Date.now(), size: 0, project: "test", parentPid: 1 },
+      });
+      __testing.reconcileFsWatchers();
+      await Bun.sleep(300);
+      const write = (id: string) => writeSync(fd, JSON.stringify({
+        timestamp: new Date().toISOString(), type: "event_msg",
+        payload: { type: "item_completed", item: { id, type: "FileChange", status: "completed", changes: [{ path: id }] } },
+      }) + "\n");
+      for (const id of ["first.ts", "second.ts"]) {
+        write(id);
+        const deadline = Date.now() + 1500;
+        while (!received.some(e => e.summary.includes(id)) && Date.now() < deadline) await Bun.sleep(20);
+        expect(received.filter(e => e.summary.includes(id))).toHaveLength(1);
+      }
+    } finally {
+      unsubscribe();
+      __testing.reconcileFsWatchers();
+      closeSync(fd);
+    }
     expect(__testing.fsWatcherCount()).toBe(0);
   });
 

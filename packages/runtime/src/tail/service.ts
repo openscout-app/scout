@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
-import { watch as fsWatch, type FSWatcher } from "node:fs";
+import { unwatchFile, watch as fsWatch, watchFile, type FSWatcher } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -76,6 +76,10 @@ const TAIL_MAX_FS_WATCHERS = readPositiveIntEnv(
   "OPENSCOUT_TAIL_MAX_FS_WATCHERS",
   64,
 );
+// On macOS, Bun's fs.watch can defer changes to an open Codex rollout
+// until close. Supplement FSEvents only for the busiest visible writers.
+// watchFile checks metadata; the ordinary incremental reader still owns I/O.
+const OPEN_LOG_LIMIT = process.platform === "darwin" && process.versions.bun ? 4 : 0;
 const TAIL_FS_WATCH_ENABLED = process.env.OPENSCOUT_TAIL_FS_WATCH !== "0";
 const HOT_DISCOVERY_INTERVAL_MS = readPositiveIntEnv(
   "OPENSCOUT_TAIL_HOT_DISCOVERY_INTERVAL_MS",
@@ -281,6 +285,7 @@ type Watcher = {
   lastInternalEvent: TailEvent | null;
   pumpInFlight: Promise<void> | null;
   fsWatcher: FSWatcher | null;
+  openLogListener?: () => void;
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
   /** Set for a store-backed session: the file to watch in place of the transcript path. */
   storeWatchPath?: string | null;
@@ -321,7 +326,26 @@ let lastReadOnlyAllDiscovery: DiscoverySnapshot | null = null;
 const READ_ONLY_ALL_DISCOVERY_CACHE_TTL_MS = 5_000;
 let activeFsWatcherCount = 0;
 
+function watchOpenLog(watcher: Watcher, needed: boolean): void {
+  if (needed === Boolean(watcher.openLogListener)) return;
+  if (watcher.openLogListener) {
+    unwatchFile(watcher.transcriptPath, watcher.openLogListener);
+    watcher.openLogListener = undefined;
+    return;
+  }
+  const changed = () => {
+    if (watcher.openLogListener === changed) scheduleFsTriggeredPump(watcher);
+  };
+  try {
+    watchFile(watcher.transcriptPath, { persistent: false, interval: 200 }, changed);
+    watcher.openLogListener = changed;
+  } catch {
+    // A disappearing file or a watch limit must not disrupt the normal pump.
+  }
+}
+
 function detachWatcherFsWatch(watcher: Watcher): void {
+  watchOpenLog(watcher, false);
   if (watcher.fsDebounceTimer) {
     clearTimeout(watcher.fsDebounceTimer);
     watcher.fsDebounceTimer = null;
@@ -384,8 +408,13 @@ function reconcileFsWatchers(): void {
   for (const watcher of watchers.values()) {
     if (!keep.has(watcher)) detachWatcherFsWatch(watcher);
   }
+  let slots = publicSubscriberCount() ? OPEN_LOG_LIMIT : 0;
+  const hotSince = Date.now() - INTERNAL_HOT_WATCHER_WINDOW_MS;
   for (const watcher of keep) {
     attachWatcherFsWatch(watcher);
+    const needed = slots > 0 && watcher.source.name === "codex" && watcher.lastObservedChangeAt >= hotSince;
+    watchOpenLog(watcher, needed);
+    if (needed) slots--;
   }
 }
 
@@ -1715,7 +1744,11 @@ function ensureLoopRunning(): void {
 }
 
 function stopLoopIfIdle(): void {
-  if (publicSubscriberCount() > 0 || internalSubscribers.size > 0) return;
+  if (publicSubscriberCount() > 0) return;
+  if (internalSubscribers.size > 0) {
+    for (const watcher of watchers.values()) watchOpenLog(watcher, false);
+    return;
+  }
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
@@ -1988,12 +2021,17 @@ export function subscribeTailInternal(handler: InternalSubscriber): () => void {
 
 /** What the tail holds, for the memory guard's snapshot. Counts only: cheap enough to read under pressure. */
 export function tailMemoryStats() {
-  let emittedIds = 0, carryChars = 0, sessionEvents = 0;
-  for (const watcher of watchers.values()) { emittedIds += watcher.emittedEventIds.size; carryChars += watcher.carry.length; }
+  let emittedIds = 0, carryChars = 0, sessionEvents = 0, openLogWatchers = 0;
+  for (const watcher of watchers.values()) {
+    emittedIds += watcher.emittedEventIds.size;
+    carryChars += watcher.carry.length;
+    if (watcher.openLogListener) openLogWatchers++;
+  }
   for (const bucket of perSessionBuffer.values()) sessionEvents += bucket.length;
   return {
     watchers: watchers.size,
     fsWatchers: activeFsWatcherCount,
+    openLogWatchers,
     knownTranscripts: knownTranscripts.size,
     emittedIds,
     carryChars,
@@ -2054,6 +2092,12 @@ export function nudgeTailWatcher(sessionIdOrPath: string): boolean {
     }
   }
   return matched;
+}
+
+// Key exact reads to the last publication, even if its source timestamp
+// predates a buffered event. A busy sibling must not churn this session.
+export function latestTailSessionEventId(sessionId: string): string | undefined {
+  return perSessionBuffer.get(sessionId)?.at(-1)?.id;
 }
 
 export function snapshotRecentEvents(limit = 500): TailEvent[] {
