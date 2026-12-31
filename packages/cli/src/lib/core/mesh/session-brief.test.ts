@@ -400,16 +400,16 @@ describe("cross-machine all-hosts session radar", () => {
       session: null,
       parent: { host: "local-box", nativeSessionId: "work-parent", handle: "builder", state: "working" },
     });
-    expect(fleet.recentlyFinished[0]!.subagents.map((s) => s.handle)).toEqual(["spec-checker"]);
+    expect(fleet.recentlyFinished[0].subagents.map((s) => s.handle)).toEqual(["spec-checker"]);
 
-    expect(fleet.recentlyFinished[1]!.session?.identity.nativeSessionId).toBe("done-parent");
-    expect(fleet.recentlyFinished[1]!.subagents.map((s) => s.handle)).toEqual(["auditor", "deep-check"]);
+    expect(fleet.recentlyFinished[1].session?.identity.nativeSessionId).toBe("done-parent");
+    expect(fleet.recentlyFinished[1].subagents.map((s) => s.handle)).toEqual(["auditor", "deep-check"]);
 
     expect(fleet.recentlyFinished[2]).toMatchObject({
       session: null,
       parent: { host: "peer-a", nativeSessionId: "older-parent-outside-window", state: "unseen" },
     });
-    expect(fleet.recentlyFinished[2]!.subagents.map((s) => s.handle)).toEqual(["log-reader"]);
+    expect(fleet.recentlyFinished[2].subagents.map((s) => s.handle)).toEqual(["log-reader"]);
 
     // 4. Can't see: peer-b partial explicitly names missing codex source AND omitted sessions, while still showing peer-b-work above.
     expect(fleet.cantSee).toEqual([
@@ -717,7 +717,7 @@ describe("cross-machine all-hosts session radar", () => {
       readLocalRadar: async () => sampleRadar(local.id),
       peerFetch: async () => Response.json({ detail: "\x1b[2J\x9bboom" }, { status: 500 }),
     });
-    expect(fleet.cantSee[0]!.why).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    expect(fleet.cantSee[0].why).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
   });
 
   test("a peer's error text carries no token, even one cut in half", async () => {
@@ -731,7 +731,7 @@ describe("cross-machine all-hosts session radar", () => {
         readLocalRadar: async () => sampleRadar(local.id),
         peerFetch: async () => Response.json({ detail }, { status: 500 }),
       });
-      expect(fleet.cantSee[0]!.why).toContain("500");
+      expect(fleet.cantSee[0].why).toContain("500");
       expect(JSON.stringify(fleet)).not.toContain("a1a1");
     }
   });

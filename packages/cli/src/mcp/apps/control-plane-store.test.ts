@@ -2,12 +2,6 @@ import { describe, expect, test } from "bun:test";
 import type { CallToolParams, CallToolResult } from "./host-bridge.ts";
 import { ControlPlaneStore, radarSessions, sessionRef } from "./control-plane-store.ts";
 
-function makeDeferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => { resolve = r; });
-  return { promise, resolve };
-}
-
 describe("ControlPlaneStore", () => {
   test("hydrates overview, computes tab badges, and lazily switches tabs over app-only tools", async () => {
     const calls: CallToolParams[] = [];
@@ -95,8 +89,8 @@ describe("ControlPlaneStore", () => {
   });
 
   test("monotonic request guards prevent stale board filter responses from overwriting newer selections", async () => {
-    const first = makeDeferred<CallToolResult>();
-    const second = makeDeferred<CallToolResult>();
+    const first = Promise.withResolvers<CallToolResult>();
+    const second = Promise.withResolvers<CallToolResult>();
     let count = 0;
 
     const store = new ControlPlaneStore({
@@ -148,7 +142,7 @@ describe("ControlPlaneStore", () => {
   });
 
   test("a filter, mode or session seen before draws at once while it is read again", async () => {
-    let held: ReturnType<typeof makeDeferred<CallToolResult>> | null = null;
+    let held: ReturnType<typeof Promise.withResolvers<CallToolResult>> | null = null;
     const answer = (params: CallToolParams): CallToolResult => {
       const args = params.arguments ?? {};
       if (params.name === "scout_session_peek") return { content: [], structuredContent: { goal: `goal of ${args.ref}` } };
@@ -171,7 +165,7 @@ describe("ControlPlaneStore", () => {
     await store.setBoardFilter("ready");
 
     // A first look at Blocked keeps the counts on screen and never shows Ready's cards under it.
-    held = makeDeferred<CallToolResult>();
+    held = Promise.withResolvers<CallToolResult>();
     const first = store.setBoardFilter("blocked");
     expect(store.state.board.data?.cards).toBeUndefined();
     expect(store.state.board.data?.filterCounts?.blocked).toBe(1);
@@ -179,7 +173,7 @@ describe("ControlPlaneStore", () => {
     await first;
 
     // Ready was read already, so it is there before the new answer.
-    held = makeDeferred<CallToolResult>();
+    held = Promise.withResolvers<CallToolResult>();
     const second = store.setBoardFilter("ready");
     expect(store.state.board.data?.cards?.[0]?.workId).toBe("w-ready");
     held.resolve(answer({ name: "scout_board_snapshot", arguments: { filter: "ready" } }));
@@ -188,7 +182,7 @@ describe("ControlPlaneStore", () => {
 
     // Another session's brief never stands in for the one just opened.
     await store.peekSession("a");
-    held = makeDeferred<CallToolResult>();
+    held = Promise.withResolvers<CallToolResult>();
     const peek = store.peekSession("b");
     expect(store.state.radar.selectedRef).toBe("b");
     expect(store.state.radar.peek.data).toBeNull();

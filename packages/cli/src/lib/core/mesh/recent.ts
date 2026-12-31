@@ -426,7 +426,7 @@ export async function loadScoutRecent(
         work: coverage(report.work.items.length, report.work.total, report.work.truncated, MESH_NODE_STATE_WORK_LIMIT),
       },
       entries: entries.filter((entry) => entry.timestamp !== null && (options.since === undefined || entry.timestamp >= options.since))
-        .sort((a, b) => b.timestamp! - a.timestamp!),
+        .sort((a, b) => Number(b.timestamp) - Number(a.timestamp)),
       noTimestamp: entries.filter((entry) => entry.timestamp === null),
     };
   });

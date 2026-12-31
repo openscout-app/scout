@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 
@@ -18,8 +19,8 @@ function fakeGateway(options: { decision: "approve" | "deny"; wrongState?: boole
     openUrl: async (value: string) => {
       opened.push(value);
       const url = new URL(value);
-      challenge = url.searchParams.get("code_challenge")!;
-      redirectUri = url.searchParams.get("redirect_uri")!;
+      challenge = required(url.searchParams.get("code_challenge"), "url");
+      redirectUri = required(url.searchParams.get("redirect_uri"), "url");
       const callback = new URL(redirectUri);
       if (options.wrongState) {
         callback.searchParams.set("state", "someone-else");
@@ -27,7 +28,7 @@ function fakeGateway(options: { decision: "approve" | "deny"; wrongState?: boole
         expect((await fetch(callback)).status).toBe(400);
         return;
       }
-      callback.searchParams.set("state", url.searchParams.get("state")!);
+      callback.searchParams.set("state", required(url.searchParams.get("state"), "url"));
       if (options.decision === "approve") callback.searchParams.set("code", "c".repeat(48));
       else callback.searchParams.set("error", "access_denied");
       await fetch(callback);
@@ -57,11 +58,11 @@ test("connect trades the loopback code and verifier for a bridge credential", as
   // A gateway that issues no expiry (a legacy credential) stores none.
   expect(result).toEqual({ credential: `osbr_${"f".repeat(64)}`, credentialId: "cred-1", node: "default", account: "someone", expiresAt: null });
 
-  const opened = new URL(gateway.opened[0]!);
+  const opened = new URL(gateway.opened[0]);
   expect(opened.origin + opened.pathname).toBe("https://mcp.example/v1/mcp/bridge/connect");
   expect(opened.searchParams.get("code_challenge_method")).toBe("S256");
   expect(opened.searchParams.get("label")).toBe("Studio Mac");
-  expect(new URL(opened.searchParams.get("redirect_uri")!).hostname).toBe("127.0.0.1");
+  expect(new URL(required(opened.searchParams.get("redirect_uri"), "opened")).hostname).toBe("127.0.0.1");
 });
 
 test("cancelling in the browser fails the connect", async () => {

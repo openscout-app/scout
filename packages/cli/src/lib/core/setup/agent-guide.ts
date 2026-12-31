@@ -102,7 +102,8 @@ export function runAgentGuide(options: {
   const path = join(root, "AGENTS.md");
   // A symlinked AGENTS.md can point anywhere, including a home-level file;
   // only a regular file inside the project is edited.
-  if (pathEntry(path) && !pathEntry(path)!.isFile()) {
+  const entry = pathEntry(path);
+  if (entry && !entry.isFile()) {
     throw new Error(`refusing to edit ${path}: it is a symlink or not a regular file. Add the block to the file it points at by hand, or replace the link with a file.`);
   }
   const current = existsSync(path) ? readFileSync(path, "utf8") : "";

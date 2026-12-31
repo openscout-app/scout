@@ -1,3 +1,4 @@
+import { str } from "./ui-kit.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { Card, noRuntime, resultText, runtimeUnavailable } from "./card.ts";
 import { isEnded, type LedgerMark, type LedgerRow, type WorkLedger } from "./ledger-row.ts";
@@ -17,17 +18,16 @@ let planning = false, asked: PlanView["asked"] = null;
 const card = new Card("Work", draw);
 card.onSelect = (key) => { card.selected = null; if (key) act(key); painted = draw(); };
 
-const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
-const obj = (v: unknown): Record<string, any> => (v && typeof v === "object" ? (v as Record<string, any>) : {});
+const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
 const pick = (...vals: unknown[]) => vals.map(str).find(Boolean) ?? null;
 const MARKS: Record<string, LedgerMark> = { running: "working", waiting: "waiting", completed: "done", failed: "failed", ambiguous: "failed", cancelled: "cancelled" };
 
-function ownRow(sc: Record<string, any>, rawMeta?: unknown, fallbackAt?: number): LedgerRow {
+function ownRow(sc: Record<string, unknown>, rawMeta?: unknown, fallbackAt?: number): LedgerRow {
   const m = obj(rawMeta);
   if (str(m.key) && str(m.title)) return { ...(m as LedgerRow), since: num(m.since) ?? fallbackAt ?? null };
   const fl = obj(sc.flight), meta = obj(fl.metadata), ids = obj(sc.ids);
-  const id = pick(sc.flightId, ids.flightId, fl.id, obj(sc.topology).members?.[0]?.flightId);
+  const id = pick(sc.flightId, ids.flightId, fl.id, (sc.topology as { members?: { flightId?: string }[] } | undefined)?.members?.[0]?.flightId);
   const msg = !id && sc.ok !== false ? pick(ids.messageId) : null;
   const mark: LedgerMark = sc.ok === false ? "failed" : msg ? "done" : (MARKS[String(sc.phase ?? fl.phase ?? sc.state ?? fl.state)] ?? "starting");
   const target = pick(sc.targetAgentId, ids.targetAgentId, fl.targetAgentId), err = pick(obj(sc.error).message, sc.error, fl.error);
@@ -84,7 +84,7 @@ function act(key: string): void {
   } else if (verb === "cancel") void cancel(id);
   else if (verb === "more" || verb === "less") { expanded = verb === "more"; forceRefresh = true; schedule(0); }
   else if (verb === "show") { pinned = true; move("listed"); schedule(0); }
-  else if (verb === "start") void start(plan!);
+  else if (verb === "start" && plan) void start(plan);
   else {
     const url = verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work")
       : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});

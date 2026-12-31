@@ -48,10 +48,7 @@ export async function connectMeshBridge(options: MeshBridgeConnectOptions): Prom
   const challenge = base64Url(createHash("sha256").update(verifier).digest());
   const state = base64Url(randomBytes(16));
 
-  let settle!: (value: { code: string } | { error: string }) => void;
-  const callback = new Promise<{ code: string } | { error: string }>((resolve) => {
-    settle = resolve;
-  });
+  const { promise: callback, resolve: settle } = Promise.withResolvers<{ code: string } | { error: string }>();
 
   const server = Bun.serve({
     hostname: "127.0.0.1",

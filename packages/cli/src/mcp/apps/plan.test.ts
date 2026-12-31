@@ -1,13 +1,14 @@
+import { required } from "../../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import { drawable, liveOf, modelWords, noteWords, orderWords, placeWords, planOf, railAt, stateWords, type Plan } from "./plan.ts";
 
 const task = (key: string, needs: string[] = [], over: object = {}) => ({
   key, workId: key, title: `Task ${key}`, stage: null, lane: null, host: null, harness: null, model: null, summary: null, needs, feedsBackTo: [], readiness: needs.length ? "waiting" : "ready", ...over,
 });
-const board = (tasks: object[], over: object = {}) => planOf({ rootWorkId: "root", title: "Plan", tasks, backEdges: [], ...over })!;
+const board = (tasks: object[], over: object = {}) => required(planOf({ rootWorkId: "root", title: "Plan", tasks, backEdges: [], ...over }), "plan");
 const worker = (index: number, over: object = {}) => ({ index, label: "claude", raw: "claude", stageRole: "worker", stageIndex: 0, harness: "claude", ...over });
-const run = (mode: string, workers: object[], over: object = {}) => planOf({ dryRun: true, workId: "w", mode, title: "Run", brief: "The brief.", state: "planned", workers, synthesizer: null, ...over })!;
-const live = (plan: Plan, ...readiness: string[]) => liveOf(plan, readiness.map((entry, i) => ({ workId: plan.stages[i]!.id, readiness: entry })));
+const run = (mode: string, workers: object[], over: object = {}) => required(planOf({ dryRun: true, workId: "w", mode, title: "Run", brief: "The brief.", state: "planned", workers, synthesizer: null, ...over }), "plan");
+const live = (plan: Plan, ...readiness: string[]) => liveOf(plan, readiness.map((entry, i) => ({ workId: plan.stages[i].id, readiness: entry })));
 
 test("only a plan is a plan", () => {
   for (const other of [null, {}, { flightId: "flt-1", state: "queued" }, { dryRun: false, state: "active", workers: [worker(0)] }, { rootWorkId: "root", tasks: [] }]) expect(planOf(other)).toBeNull();
@@ -74,7 +75,7 @@ test("the words follow the plan from planned to done", () => {
   expect(say("completed", "ready", "review")).toEqual(["Done", "Ready", "In review", "1 of 3 done. Check sent it back to Build."]);
   // A review that has not sent anything back is only a review.
   expect(say("completed", "completed", "review")).toEqual(["Done", "Done", "In review", "2 of 3 done."]);
-  expect(orderWords(plan, plan.stages[2]!)).toBe("Starts after Build. Can send work back to Build.");
+  expect(orderWords(plan, plan.stages[2])).toBe("Starts after Build. Can send work back to Build.");
 });
 
 test("the rail lights what is done, and the loop only while work is sent back", () => {
@@ -84,7 +85,7 @@ test("the rail lights what is done, and the loop only while work is sent back", 
   expect(first).toEqual({ into: null, out: true, bus: null });
   expect(second).toEqual({ into: true, out: false, bus: { kind: "loop", up: null, down: true, tap: true, end: true } });
   expect(third).toEqual({ into: false, out: null, bus: { kind: "loop", up: true, down: null, tap: true, end: false } });
-  expect(cells("completed", "claimed", "waiting")[1]!.bus).toMatchObject({ down: false, tap: false });
+  expect(cells("completed", "claimed", "waiting")[1].bus).toMatchObject({ down: false, tap: false });
 
   const join = board([task("a"), task("b"), task("c", ["a", "b"])]);
   expect(join.stages.map((stage) => railAt(join, live(join, "completed", "claimed", "waiting"), stage.n).bus)).toEqual([

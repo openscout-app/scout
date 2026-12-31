@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import { basename } from "node:path";
 
@@ -109,7 +110,7 @@ describe("buildScoutChannelCardRecords", () => {
       { currentDirectory: "/work/app", env: { CLAUDE_CODE_SESSION_ID: SESSION_A } },
       deps({ projectRoot: "/work/app", sharedId: "app.node" }),
     );
-    const { actor, agent } = buildScoutChannelCardRecords({ identity, card: identity.card!, nodeId: "node-1" });
+    const { actor, agent } = buildScoutChannelCardRecords({ identity, card: required(identity.card, "identity"), nodeId: "node-1" });
     expect(actor.id).toBe(identity.agentId);
     expect(agent.id).toBe(identity.agentId);
     expect(agent.wakePolicy).toBe("manual");

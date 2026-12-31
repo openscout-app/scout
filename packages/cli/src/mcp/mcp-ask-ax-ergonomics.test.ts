@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { testRunContract } from "../test-run-contract.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -488,9 +489,9 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       });
       expect(res.isError).toBeFalsy();
       expect(invokedSpecs).toHaveLength(1);
-      expect(invokedSpecs[0]!.harness).toBe("codex");
-      expect(invokedSpecs[0]!.stdinText).toBe(longBrief);
-      expect(invokedSpecs[0]!.cwd).toBe(dir);
+      expect(invokedSpecs[0].harness).toBe("codex");
+      expect(invokedSpecs[0].stdinText).toBe(longBrief);
+      expect(invokedSpecs[0].cwd).toBe(dir);
 
       const structured = res.structuredContent as Record<string, unknown>;
       expect(structured.ok).toBe(true);
@@ -525,7 +526,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       plan, prompt: "Review the patch.", requestId: "req-1", requesterId: "reviewer", env: { OPENSCOUT_CONTROL_HOME: dir }, logStderr: () => {}, runner,
       report: async (run) => { reported.push(run); if (!reachable) throw new Error("runtime is away"); return record; },
     });
-    const receiptAt = (path?: string) => JSON.parse(readFileSync(path!, "utf8"));
+    const receiptAt = (path?: string) => JSON.parse(readFileSync(required(path, "path"), "utf8"));
 
     const refused = await execute(async () => ({
       stdout: "", exitCode: 1,
@@ -634,9 +635,9 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       expect(written).toMatchObject({ receipt: { ids: { flightId: "flt-original" } } });
       expect(commands).toHaveLength(6);
       for (const three of [commands.slice(0, 3), commands.slice(3)]) {
-        expect(three[1]).toEqual(three[0]!);
-        expect(three[2]).toEqual(three[0]!);
-        expect(three[0]!.requestId).toBeTruthy();
+        expect(three[1]).toEqual(three[0]);
+        expect(three[2]).toEqual(three[0]);
+        expect(three[0].requestId).toBeTruthy();
       }
       expect(launched).toBe(0);
     } finally {
@@ -649,7 +650,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       let clock = 0;
       let asks = 0;
       const outcome = await askRuntimeWithRetry({
-        ask: async () => { throw errors[Math.min(asks++, errors.length - 1)]!; },
+        ask: async () => { throw errors[Math.min(asks++, errors.length - 1)]; },
         baseUrl: () => "http://127.0.0.1:43110",
         canRetry: (error) => !isCallerInputError(error),
         retry: { now: () => clock, sleep: async (ms) => { clock += ms; } },
@@ -674,7 +675,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     const error = Object.assign(new Error("reset"), { code: "ECONNRESET" });
     const plan = resolveDirectHarnessFallbackPlan({ error, model: "astra", projectPath: "/tmp/repo", env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1" } });
     expect(plan).toMatchObject({ harness: "codex", requestedModel: "astra", model: "gpt-6-astra" });
-    expect(buildDirectHarnessCommand({ ...plan!, prompt: "Review", env: {} }).args)
+    expect(buildDirectHarnessCommand({ ...required(plan, "plan"), prompt: "Review", env: {} }).args)
       .toEqual(["exec", "--model", "gpt-6-astra", "-"]);
   });
 
@@ -831,7 +832,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
           const idx = spec.args.indexOf("--prompt-file");
           expect(idx).toBeGreaterThanOrEqual(0);
           observedGrokPromptFile = spec.args[idx + 1];
-          observedGrokPromptContents = readFileSync(observedGrokPromptFile!, "utf8");
+          observedGrokPromptContents = readFileSync(observedGrokPromptFile, "utf8");
           return { stdout: "Grok direct fallback answer.", stderr: "", exitCode: 0 };
         },
       },

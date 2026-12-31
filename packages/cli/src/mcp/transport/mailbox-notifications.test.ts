@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import { mailboxNotification, watchMailboxNotifications } from "./mailbox-notifications.ts";
 
@@ -10,7 +11,7 @@ const queued = (owner = "muse", sessionId = "sess.muse") => ({
 });
 
 test("mailbox hint preserves owner and exact session without disclosing message body", () => {
-  const notification = mailboxNotification(queued())!;
+  const notification = required(mailboxNotification(queued()), "mailboxNotification");
   expect(notification.agent).toBe("muse");
   expect(JSON.parse(notification.payload)).toEqual({ jsonrpc: "2.0", method: "notifications/scout/mailbox",
     params: { sessionId: "sess.muse", deliveryId: "delivery-1" } });

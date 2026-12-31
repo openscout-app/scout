@@ -68,10 +68,10 @@ for (const mode of ["stdio", "shared"]) test(`Claude Code event negotiation reac
         accept: "application/json, text/event-stream", "content-type": "application/json",
         "mcp-protocol-version": version, "mcp-method": method, ...(params.name ? { "mcp-name": String(params.name) } : {}),
       }, body: JSON.stringify(request) });
-      return response.json() as Promise<any>;
+      return response.json() as Promise<{ result: { tools: unknown[]; events: unknown[]; cursor: string; id: string } }>;
     }
-    const result = new Promise<any>((resolve, reject) => {
-      stdio.onmessage = resolve;
+    const result = new Promise<{ result: { tools: unknown[]; events: unknown[]; cursor: string; id: string } }>((resolve, reject) => {
+      stdio.onmessage = message => resolve(message as unknown as Parameters<typeof resolve>[0]);
       stdio.onerror = reject;
       stdio.onclose = () => reject(new Error("stdio closed before response"));
     });

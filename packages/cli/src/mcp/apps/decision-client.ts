@@ -5,6 +5,7 @@
  * text. `decision_read` is read-only, so the card never records an answer:
  * Discuss takes it to the chat, and Open inbox goes to where Scout records it.
  */
+import { str } from "./ui-kit.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { openCardLink } from "./work-link.ts";
 import { Card, age, empty, esc, header, noRuntime, resultText, runtimeUnavailable, skeleton } from "./card.ts";
@@ -32,10 +33,6 @@ let views: View[] | null = null;
 let failure: { text: string; down: boolean } | null = null;
 
 const card = new Card("Decision", draw);
-
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
 
 function isOpen(v: View): boolean {
   return v.state === "open" || v.state === "needs_material";

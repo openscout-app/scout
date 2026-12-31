@@ -7,6 +7,7 @@
  * status line, or the drive leases, or the windows. It has no actions: Scout
  * Computer is driven through its tools, and released with `scua_drive_release`.
  */
+import { str } from "./ui-kit.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { Card, ROW_CAP, empty, esc, header, more, plural, resultText, rows, skeleton, type Row } from "./card.ts";
 
@@ -15,23 +16,22 @@ type View =
   | { kind: "capture"; src: string | null; caption: string; app: string | null }
   | { kind: "status"; available: boolean; line: string; detail: string | null }
   | { kind: "drive"; connected: boolean; leases: Lease[] }
-  | { kind: "windows"; windows: Array<Record<string, any>> };
+  | { kind: "windows"; windows: Array<Record<string, unknown>> };
 
 let view: View | null = null;
 let failure: string | null = null;
 
 const card = new Card("Computer", draw);
 
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
 function fileName(path: string | null): string | null {
   return path ? path.split("/").pop() ?? path : null;
 }
 
 function hydrate(result: CallToolResult): void {
-  const sc = (result.structuredContent ?? {}) as Record<string, any>;
+  const sc = (result.structuredContent ?? {}) as Record<string, unknown> & {
+    status?: Record<string, unknown> & { permissions?: { missing?: string[] } };
+    driveStatus?: { connected?: boolean; leases?: Lease[] }; preview?: Record<string, unknown>;
+  };
   failure = null;
   if (sc.kind === "computer_status" || (sc.status && typeof sc.status.available === "boolean" && !sc.preview)) {
     const s = sc.status ?? {};

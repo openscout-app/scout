@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -30,7 +31,7 @@ async function withServer(
       resolveBrokerUrl: () => "http://127.0.0.1:1", resolveSenderId: async () => "fabric",
       readWorkHandoff: async (input) => { reads.push(input); return (handlers.read ?? (() => view))(); },
       listWorkHandoffs: async () => handlers.list ?? { work: [lead], more: false },
-      applyWorkHandoff: async (request) => ({ ok: true, action: request.action, handoffId: "handoff-1", view: handlers.apply!(request) }),
+      applyWorkHandoff: async (request) => ({ ok: true, action: request.action, handoffId: "handoff-1", view: required(handlers.apply, "handlers")(request) }),
     },
   });
   const client = new Client({ name: "test", version: "1" });
@@ -38,7 +39,7 @@ async function withServer(
   await Promise.all([server.connect(a), client.connect(b)]);
   try { await run(client, reads); } finally { await client.close(); await server.close(); }
 }
-const textOf = (result: unknown) => (result as { content: Array<{ text: string }> }).content[0]!.text;
+const textOf = (result: unknown) => (result as { content: Array<{ text: string }> }).content[0].text;
 
 test("task_handoff is a read that opens the card, and its text is enough without one", async () => {
   await withServer({}, async (client, reads) => {
@@ -47,7 +48,7 @@ test("task_handoff is a read that opens the card, and its text is enough without
     for (const name of ["scout_handoff_snapshot", "scout_handoff_act"]) {
       expect(tools.find((tool) => tool.name === name)).toMatchObject({ inputSchema: { type: "object" }, _meta: { ui: { visibility: ["app"] } } });
     }
-    expect((await client.readResource({ uri: SCOUT_HANDOFF_APP_URI })).contents[0]!.mimeType).toContain("mcp-app");
+    expect((await client.readResource({ uri: SCOUT_HANDOFF_APP_URI })).contents[0].mimeType).toContain("mcp-app");
 
     // The only item needs no choice.
     const result = await client.callTool({ name: "task_handoff", arguments: { currentDirectory: "/tmp/parser" } });

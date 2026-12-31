@@ -39,7 +39,6 @@ export {
   SCOUT_ERROR_ORIGINS,
   type ScoutErrorOrigin,
 };
-import { assertLocalAttachmentBroker, postOperatorAttachment } from "./notify-attachment-runtime.ts";
 import type {
   LiveTerminalSession,
   inferLocalAgentBinding,
@@ -79,7 +78,6 @@ import {
 } from "@openscout/protocol";
 import {
   ensureRelayAgentConfigured,
-  loadResolvedRelayAgents,
   resolveRelayAgentConfig,
   SCOUT_AGENT_ID,
   type ResolvedRelayAgentConfig,
@@ -88,15 +86,11 @@ import {
   formatScoutBrokerUnreachableMessage,
   ScoutBrokerHttpError,
 } from "@openscout/runtime/client";
-import {
-  resolveBrokerSocketPathForBaseUrl,
-} from "@openscout/runtime/daemon";
 import { resolveOperatorName } from "@openscout/runtime/config";
 
 import {
   scoutBrokerPaths,
 } from "./paths.ts";
-import { buildScoutAskMetadata } from "./ask-metadata.ts";
 import type {
   ScoutAskReplyMode,
   ScoutAskSenderContext,
@@ -959,45 +953,6 @@ async function ensureTargetRelayAgentRegistered(
   return Boolean(binding);
 }
 
-export async function syncScoutBrokerBindings(input: {
-  currentDirectory: string;
-  operatorId?: string;
-  operatorName?: string;
-}): Promise<boolean> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) {
-    return false;
-  }
-
-  const operatorId = input.operatorId?.trim() || OPERATOR_ID;
-  await ensureBrokerActor(
-    broker.baseUrl,
-    broker.snapshot,
-    operatorId,
-    input.operatorName,
-  );
-
-  const setup = await loadResolvedRelayAgents({
-    currentDirectory: input.currentDirectory,
-  });
-
-  for (const error of setup.projectErrors) {
-    console.warn(`[scout] quarantined project ${error.relativePath}: ${error.message}`);
-  }
-
-  for (const agent of setup.discoveredAgents) {
-    await ensureTargetRelayAgentRegistered(
-      broker.baseUrl,
-      broker.snapshot,
-      broker.node.id,
-      agent.agentId,
-      input.currentDirectory,
-    );
-  }
-
-  return true;
-}
-
 function conversationDefinition(
   snapshot: ScoutBrokerSnapshot,
   nodeId: string,
@@ -1009,69 +964,25 @@ function conversationDefinition(
   if (!requestedChannel) throw new Error("Delivery requires an explicit target or channel; use scout ask --channel shared --fyi for shared news.");
   const normalizedChannel = scoutChannelName(requestedChannel);
   const naturalKey = scoutChannelNaturalKey(normalizedChannel);
-  const broadcastParticipants = normalizedChannel === "broadcast" ? [
-    ...new Set([OPERATOR_ID, senderId, ...Object.values(snapshot.endpoints)
-      .filter((endpoint) => endpoint.state !== "offline" && snapshot.agents[endpoint.agentId])
-      .map((endpoint) => endpoint.agentId)]),
-  ].sort() : [];
-  const scopedParticipants = [
-    ...new Set([OPERATOR_ID, senderId, ...targetParticipantIds]),
-  ].sort();
-
-  if (normalizedChannel === "voice") {
-    return {
-      id: stableChannelId(naturalKey),
-      kind: "channel",
-      title: "voice",
-      visibility: "workspace",
-      shareMode: resolveConversationShareMode(
-        snapshot,
-        nodeId,
-        scopedParticipants,
-        "local",
-      ),
-      authorityNodeId: nodeId,
-      participantIds: scopedParticipants,
-      metadata: { surface: "scout-cli", channel: "voice", naturalKey },
-    };
-  }
-  if (normalizedChannel === "system") {
-    return {
-      id: stableChannelId(naturalKey),
-      kind: "system",
-      title: "system",
-      visibility: "system",
-      shareMode: "local",
-      authorityNodeId: nodeId,
-      participantIds: [OPERATOR_ID, senderId].sort(),
-      metadata: { surface: "scout-cli", channel: "system", naturalKey },
-    };
-  }
-  if (normalizedChannel === "broadcast") {
-    return {
-      id: stableChannelId(naturalKey),
-      kind: "channel",
-      title: "broadcast",
-      visibility: "workspace",
-      shareMode: "shared",
-      authorityNodeId: nodeId,
-      participantIds: broadcastParticipants,
-      metadata: { surface: "scout-cli", channel: "broadcast", naturalKey },
-    };
-  }
+  const system = normalizedChannel === "system";
+  const broadcast = normalizedChannel === "broadcast";
+  const targets = broadcast
+    ? Object.values(snapshot.endpoints)
+        .filter(endpoint => endpoint.state !== "offline" && snapshot.agents[endpoint.agentId])
+        .map(endpoint => endpoint.agentId)
+    : targetParticipantIds;
+  const participantIds = system
+    ? [OPERATOR_ID, senderId].sort()
+    : [...new Set([OPERATOR_ID, senderId, ...targets])].sort();
   return {
     id: stableChannelId(naturalKey),
-    kind: "channel",
+    kind: system ? "system" : "channel",
     title: normalizedChannel,
-    visibility: "workspace",
-    shareMode: resolveConversationShareMode(
-      snapshot,
-      nodeId,
-      scopedParticipants,
-      "local",
-    ),
+    visibility: system ? "system" : "workspace",
+    shareMode: system ? "local" : broadcast ? "shared"
+      : resolveConversationShareMode(snapshot, nodeId, participantIds, "local"),
     authorityNodeId: nodeId,
-    participantIds: scopedParticipants,
+    participantIds,
     metadata: { surface: "scout-cli", channel: normalizedChannel, naturalKey },
   };
 }
@@ -1408,19 +1319,6 @@ async function ensureBrokerDirectConversationBetween(
     conversation: definition,
     existed: Boolean(existing),
   };
-}
-
-/** Preserve the ordinary sender enrichment; the broker alone chooses the operator DM. */
-export async function sendScoutOperatorAttachment(input: {
-  senderId: string; currentDirectory: string; body: string; attachment: import("@openscout/protocol").AttachmentUpload;
-}): Promise<MessageRecord> {
-  assertLocalAttachmentBroker(resolveScoutBrokerUrl());
-  const contextResult = await loadScoutBrokerContextResult(undefined, { scope: "identity" });
-  if (!contextResult.ok) throw new Error("operator attachment broker is unavailable");
-  const { baseUrl, snapshot, node } = contextResult.context;
-  const senderId = await resolveConversationActorId(baseUrl, snapshot, node.id, input.senderId, input.currentDirectory);
-  return await postOperatorAttachment({ baseUrl, socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl), actorId: senderId,
-    requestId: `notify-${randomUUID()}`, body: input.body, attachment: input.attachment });
 }
 
 export async function sendScoutMessage(input: {
@@ -2104,24 +2002,6 @@ export async function sendScoutMessageToAgentIds(input: {
   };
 }
 
-export async function openScoutDirectSession(input: {
-  agentId: string;
-  currentDirectory?: string;
-  operatorName?: string;
-}): Promise<ScoutDirectSessionResult> {
-  const session = await openScoutPeerSession({
-    sourceId: OPERATOR_ID,
-    targetId: input.agentId,
-    currentDirectory: input.currentDirectory,
-    sourceName: input.operatorName,
-  });
-  return {
-    agent: session.agent,
-    conversation: session.conversation,
-    existed: session.existed,
-  };
-}
-
 export async function openScoutPeerSession(input: {
   sourceId: string;
   targetId: string;
@@ -2277,24 +2157,14 @@ export async function sendScoutDirectMessage(input: {
   };
 }
 
-export async function askScoutAgentById(input: {
+type AskById = {
   senderId: string;
-  targetAgentId: string;
   body: string;
   workItem?: ScoutWorkItemInput;
   channel?: string;
   shouldSpeak?: boolean;
   createdAtMs?: number;
   executionHarness?: AgentHarness;
-  executionModel?: string;
-  executionReasoningEffort?: string;
-  executionPlacement?: import("@openscout/protocol").SessionPlacement;
-  executionMode?: import("@openscout/protocol").ExecutionMode;
-  executionWorkload?: string;
-  executionSandbox?: import("@openscout/protocol").SandboxRequest;
-  executionSource?: ScoutDeliverRequest["executionSource"];
-  crewRole?: string;
-  executionSession?: "new" | "existing" | "any";
   workspace?: ScoutAskWorkspace;
   senderContext?: ScoutAskSenderContext;
   labels?: string[];
@@ -2306,40 +2176,21 @@ export async function askScoutAgentById(input: {
   replyMode?: ScoutAskReplyMode;
   currentDirectory?: string;
   source?: string;
-}): Promise<ScoutAskByIdResult> {
-  const result = await deliverScoutAsk({
-    senderId: input.senderId,
-    target: {
-      kind: "agent_id",
-      agentId: input.targetAgentId.trim(),
-    },
-    targetLabel: input.targetAgentId.trim(),
-    body: input.body,
-    workItem: input.workItem,
-    channel: input.channel,
-    shouldSpeak: input.shouldSpeak,
-    createdAtMs: input.createdAtMs,
-    executionHarness: input.executionHarness,
-    executionModel: input.executionModel,
-    executionReasoningEffort: input.executionReasoningEffort,
-    executionPlacement: input.executionPlacement,
-    executionMode: input.executionMode,
-    executionWorkload: input.executionWorkload,
-    executionSandbox: input.executionSandbox,
-    executionSource: input.executionSource,
-    executionSession: input.executionSession,
-    workspace: input.workspace,
-    senderContext: input.senderContext,
-    labels: input.labels,
-    requesterSessionId: input.requesterSessionId,
-    replyToSessionId: input.replyToSessionId,
-    replyToSessionHarness: input.replyToSessionHarness,
-    replyToRootSessionId: input.replyToRootSessionId,
-    traceparent: input.traceparent,
-    replyMode: input.replyMode,
-    currentDirectory: input.currentDirectory,
-    source: input.source ?? "scout-mcp",
-  });
+};
+
+type AgentExecution = {
+  executionModel?: string;
+  executionReasoningEffort?: string;
+  executionPlacement?: import("@openscout/protocol").SessionPlacement;
+  executionMode?: import("@openscout/protocol").ExecutionMode;
+  executionWorkload?: string;
+  executionSandbox?: import("@openscout/protocol").SandboxRequest;
+  executionSource?: ScoutDeliverRequest["executionSource"];
+  crewRole?: string;
+  executionSession?: "new" | "existing" | "any";
+};
+
+function byIdResult(result: ScoutAskResult): ScoutAskByIdResult {
   return {
     usedBroker: result.usedBroker,
     flight: result.flight,
@@ -2351,64 +2202,23 @@ export async function askScoutAgentById(input: {
   };
 }
 
-export async function askScoutSessionById(input: {
-  senderId: string;
-  targetSessionId: string;
-  body: string;
-  workItem?: ScoutWorkItemInput;
-  channel?: string;
-  shouldSpeak?: boolean;
-  createdAtMs?: number;
-  executionHarness?: AgentHarness;
-  workspace?: ScoutAskWorkspace;
-  senderContext?: ScoutAskSenderContext;
-  labels?: string[];
-  requesterSessionId?: string;
-  replyToSessionId?: string;
-  replyToSessionHarness?: AgentHarness;
-  replyToRootSessionId?: string;
-  traceparent?: string;
-  replyMode?: ScoutAskReplyMode;
-  currentDirectory?: string;
-  source?: string;
-}): Promise<ScoutAskByIdResult> {
-  const targetSessionId = input.targetSessionId.trim();
-  const result = await deliverScoutAsk({
-    senderId: input.senderId,
-    target: {
-      kind: "session_id",
-      sessionId: targetSessionId,
-    },
-    targetLabel: `session:${targetSessionId}`,
-    targetSessionId,
-    body: input.body,
-    workItem: input.workItem,
-    channel: input.channel,
-    shouldSpeak: input.shouldSpeak,
-    createdAtMs: input.createdAtMs,
-    executionHarness: input.executionHarness,
-    executionSession: "existing",
-    workspace: input.workspace,
-    senderContext: input.senderContext,
-    labels: input.labels,
-    requesterSessionId: input.requesterSessionId,
-    replyToSessionId: input.replyToSessionId,
-    replyToSessionHarness: input.replyToSessionHarness,
-    replyToRootSessionId: input.replyToRootSessionId,
-    traceparent: input.traceparent,
-    replyMode: input.replyMode,
-    currentDirectory: input.currentDirectory,
-    source: input.source ?? "scout-mcp",
-  });
-  return {
-    usedBroker: result.usedBroker,
-    flight: result.flight,
-    conversationId: result.conversationId,
-    messageId: result.messageId,
-    workItem: result.workItem,
-    unresolvedTargetId: result.unresolvedTarget,
-    targetDiagnostic: result.targetDiagnostic,
-  };
+export async function askScoutAgentById({
+  targetAgentId, crewRole: _crewRole, source, ...ask
+}: AskById & AgentExecution & { targetAgentId: string }): Promise<ScoutAskByIdResult> {
+  const agentId = targetAgentId.trim();
+  return byIdResult(await deliverScoutAsk({
+    ...ask, source: source ?? "scout-mcp", target: { kind: "agent_id", agentId }, targetLabel: agentId,
+  }));
+}
+
+export async function askScoutSessionById({
+  targetSessionId, source, ...ask
+}: AskById & { targetSessionId: string }): Promise<ScoutAskByIdResult> {
+  const sessionId = targetSessionId.trim();
+  return byIdResult(await deliverScoutAsk({
+    ...ask, source: source ?? "scout-mcp", target: { kind: "session_id", sessionId },
+    targetLabel: `session:${sessionId}`, targetSessionId: sessionId, executionSession: "existing",
+  }));
 }
 
 function directAgentIdForAskTarget(target: ScoutRouteTarget): string | undefined {
@@ -2427,7 +2237,7 @@ function defaultAskExecutionSession(
     : "new";
 }
 
-export async function deliverScoutAsk(input: {
+export async function deliverScoutAsk(input: AskById & AgentExecution & {
   runContract?: import("@openscout/protocol").AskRunContractInput;
   task?: import("@openscout/protocol").ScoutTaskAsk;
   image?: AttachmentUpload;
@@ -2436,38 +2246,11 @@ export async function deliverScoutAsk(input: {
   requestId?: string;
   completion?: ScoutCompletionRequest;
   relation?: ScoutCompletionRelation;
-  senderId: string;
   senderResolution?: "exact" | "legacy";
   target: ScoutRouteTarget;
   targetLabel?: string;
-  body: string;
-  workItem?: ScoutWorkItemInput;
-  channel?: string;
-  shouldSpeak?: boolean;
-  createdAtMs?: number;
-  executionHarness?: AgentHarness;
-  executionModel?: string;
-  executionReasoningEffort?: string;
-  executionPlacement?: import("@openscout/protocol").SessionPlacement;
-  executionMode?: import("@openscout/protocol").ExecutionMode;
-  executionWorkload?: string;
-  executionSandbox?: import("@openscout/protocol").SandboxRequest;
-  executionSource?: ScoutDeliverRequest["executionSource"];
-  crewRole?: string;
-  executionSession?: "new" | "existing" | "any";
-  workspace?: ScoutAskWorkspace;
-  senderContext?: ScoutAskSenderContext;
-  labels?: string[];
   projectAgent?: ScoutProjectAgentSpec;
   targetSessionId?: string;
-  requesterSessionId?: string;
-  replyToSessionId?: string;
-  replyToSessionHarness?: AgentHarness;
-  replyToRootSessionId?: string;
-  traceparent?: string;
-  replyMode?: ScoutAskReplyMode;
-  currentDirectory?: string;
-  source?: string;
 }, brokerBaseUrl = resolveScoutBrokerUrl()): Promise<ScoutAskResult> {
   const renderedTarget = input.targetLabel?.trim() || renderedScoutAskTarget(input.target);
   if (input.runContract) await requireRunContracts(brokerBaseUrl);
@@ -2530,17 +2313,14 @@ export async function deliverScoutAsk(input: {
   const deliveryWorkItem = input.workItem && workRecordId
     ? { id: workRecordId, ...input.workItem }
     : undefined;
-  const askMetadata = buildScoutAskMetadata({
-    source,
-    workRecordId,
-    senderContext: input.senderContext,
-    workspace: input.workspace,
-    labels,
-  });
   const requesterSessionId = input.requesterSessionId?.trim();
   const replyToSessionId = input.replyToSessionId?.trim();
   const deliveryMetadata = {
-    ...askMetadata,
+    source,
+    ...(workRecordId ? { collaborationRecordId: workRecordId, workId: workRecordId } : {}),
+    ...(input.senderContext ? { senderContext: input.senderContext } : {}),
+    ...(input.workspace ? { askWorkspace: input.workspace } : {}),
+    ...(labels ? { labels } : {}),
     ...(targetSessionId ? { targetSessionId } : {}),
     ...(requesterSessionId ? { requesterSessionId } : {}),
     ...(replyToSessionId ? { replyToSessionId } : {}),

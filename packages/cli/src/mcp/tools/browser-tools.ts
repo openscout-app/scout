@@ -45,10 +45,10 @@ export function registerBrowserTools(
   injectedSetup?: ScoutProfileSetupRunner,
 ): void {
   const router = providedRouter ?? lazyClient<BrowserToolRouter>(async () => (await browserUse()).createDefaultBrowserRouter());
-  const setup: ScoutProfileSetupRunner = async options => injectedSetup
-    ? injectedSetup(options)
-    : (await setupModule()).defaultScoutProfileSetup(providedRouter ? { dryRun: true } : options);
-  const execute = async (request: BrowserActionRequest) => (await setupModule()).executeBrowser(router, request, setup);
+  const setup: ScoutProfileSetupRunner = injectedSetup ?? (async options =>
+    (await setupModule()).defaultScoutProfileSetup(providedRouter ? { dryRun: true } : options));
+  const execute = async (request: BrowserActionRequest) =>
+    formatReceipt(await (await setupModule()).executeBrowser(router, request, setup));
   server.registerTool(
     "scua_browser_status",
     {
@@ -75,12 +75,11 @@ export function registerBrowserTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async () => {
-      const receipt = await execute({
+      return execute({
         action: "profiles",
         driverId: defaultDriverId,
         adapter: "scout-native",
       });
-      return formatReceipt(receipt);
     },
   );
 
@@ -116,22 +115,13 @@ export function registerBrowserTools(
           at: Date.now(),
         });
       }
-      const receipt = await execute({
-        action: "open",
+      const { direct, allowOrigins, ...options } = args;
+      return execute({
+        ...options, action: "open",
         driverId: defaultDriverId,
-        url: args.url,
-        screen: args.screen ?? (args.direct ? "live" : undefined),
-        pip: args.pip,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        adapter: args.adapter,
-        mode: args.mode,
-        newTab: args.newTab,
-        background: args.background,
-        policy: args.allowOrigins?.length ? { allowOrigins: args.allowOrigins } : undefined,
+        screen: args.screen ?? (direct ? "live" : undefined),
+        policy: allowOrigins?.length ? { allowOrigins } : undefined,
       });
-      return formatReceipt(receipt);
     },
   );
 
@@ -144,18 +134,7 @@ export function registerBrowserTools(
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "tabs",
-        driverId: defaultDriverId,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-      });
-      return formatReceipt(receipt);
-    },
+    args => execute({ ...args, action: "tabs", driverId: defaultDriverId }),
   );
 
   server.registerTool(
@@ -170,20 +149,11 @@ export function registerBrowserTools(
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "snapshot",
-        driverId: defaultDriverId,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-        url: args.url,
-        policy: args.secretCutoffOrigins?.length ? { secretCutoffOrigins: args.secretCutoffOrigins } : undefined,
+    async ({ secretCutoffOrigins, ...args }) => {
+      return execute({
+        ...args, action: "snapshot", driverId: defaultDriverId,
+        policy: secretCutoffOrigins?.length ? { secretCutoffOrigins } : undefined,
       });
-      return formatReceipt(receipt);
     },
   );
 
@@ -198,21 +168,7 @@ export function registerBrowserTools(
         tabId: tabIdSchema,
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "click",
-        driverId: defaultDriverId,
-        selector: args.selector,
-        label: args.label,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-      });
-      return formatReceipt(receipt);
-    },
+    args => execute({ ...args, action: "click", driverId: defaultDriverId }),
   );
 
   server.registerTool(
@@ -227,22 +183,7 @@ export function registerBrowserTools(
         tabId: tabIdSchema,
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "fill",
-        driverId: defaultDriverId,
-        selector: args.selector,
-        label: args.label,
-        text: args.text,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-      });
-      return formatReceipt(receipt);
-    },
+    args => execute({ ...args, action: "fill", driverId: defaultDriverId }),
   );
 
   server.registerTool(
@@ -259,28 +200,10 @@ export function registerBrowserTools(
         tabId: tabIdSchema,
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "resize",
-        driverId: defaultDriverId,
-        viewport: args.width && args.height
-          ? {
-              width: args.width,
-              height: args.height,
-              mobile: args.mobile,
-              deviceScaleFactor: args.deviceScaleFactor,
-            }
-          : undefined,
-        reset: args.reset,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-      });
-      return formatReceipt(receipt);
-    },
+    async ({ width, height, mobile, deviceScaleFactor, ...args }) => execute({
+      ...args, action: "resize", driverId: defaultDriverId,
+      viewport: width && height ? { width, height, mobile, deviceScaleFactor } : undefined,
+    }),
   );
 
   server.registerTool(
@@ -295,21 +218,11 @@ export function registerBrowserTools(
         secretCutoffOrigins: z.array(z.string()).optional(),
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "screenshot",
-        driverId: defaultDriverId,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-        url: args.url,
-        outputPath: args.outputPath,
-        policy: args.secretCutoffOrigins?.length ? { secretCutoffOrigins: args.secretCutoffOrigins } : undefined,
+    async ({ secretCutoffOrigins, ...args }) => {
+      return execute({
+        ...args, action: "screenshot", driverId: defaultDriverId,
+        policy: secretCutoffOrigins?.length ? { secretCutoffOrigins } : undefined,
       });
-      return formatReceipt(receipt);
     },
   );
 
@@ -323,19 +236,6 @@ export function registerBrowserTools(
         tabId: tabIdSchema,
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "close",
-        driverId: defaultDriverId,
-        scope: args.scope,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-      });
-      return formatReceipt(receipt);
-    },
+    args => execute({ ...args, action: "close", driverId: defaultDriverId }),
   );
 }

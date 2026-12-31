@@ -77,7 +77,12 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">var PROTOCOL_VERSION = "2026-01-26";
+<script type="module">function required(value, label) {
+	if (value == null)
+		throw new Error(`Missing ${label}`);
+	return value;
+}
+var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
 class ProtocolError extends Error {
@@ -661,7 +666,7 @@ function renderReview(view, index, busy, offline) {
 	].filter(Boolean).join(" · ");
 	return header("Checks", caption, work ? offline ? "Offline" : clock(work.asOf) : "Snapshot") + '<section class="v-body"><div class="v-lead" role="status"><strong>' + esc(offline ? "Last known results" : title) + '</strong><div class="v-meta">' + esc(notes.join(" · ")) + "</div></div>" + (detail ? '<div class="v-meta v-head" title="' + esc(work?.laneHeadCommit) + '">' + esc(detail) + "</div>" : "") + checkGrid(checks, index, old) + (work ? trail(work, busy) : "") + "</section>";
 }
-var root = document.getElementById("app");
+var root = required(document.getElementById("app"), "app root");
 var card = new Card("Checks", draw);
 var view;
 var input;
@@ -795,10 +800,11 @@ function draw(c) {
 			c.can("message") ? { id: "send", label: busy ? "Sending…" : "Send request", primary: true, disabled: busy, run: send } : { id: "copy", label: "Copy request", primary: true, run: () => c.copy(request) }
 		]);
 	}
-	const pinned = input?.checkpointId;
+	const current = input;
+	const pinned = current?.checkpointId;
 	const info = unavailable ? "Refresh failed · saved results only" : notice || (!canRead ? "Snapshot · reopen to update" : pinned ? "Viewing history" : "Published checkpoints");
 	return contents + c.footer(info, [
-		pinned && input && canRead ? { id: "latest", label: "Latest", disabled: busy, run: () => refresh({ workId: input.workId }) } : retry,
+		pinned && current && canRead ? { id: "latest", label: "Latest", disabled: busy, run: () => refresh({ workId: current.workId }) } : retry,
 		waitingFor !== null ? { id: "dismiss", label: "Dismiss", disabled: busy, run() {
 			waitingFor = null;
 			notice = "";

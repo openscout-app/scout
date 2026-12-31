@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateReport } from "@openscout/runtime/mesh";
@@ -53,10 +54,10 @@ describe("mesh overview", () => {
       ["archie", false, "answering"],
       ["hutch", false, "no_answer"],
     ]);
-    const archieRow = overview.machines[1]!;
+    const archieRow = overview.machines[1];
     if (archieRow.reach !== "answering") throw new Error("archie should answer");
     expect(archieRow.startWork).toBe('scout ask --on archie --project /home/guest/renders/arsenal-x --harness codex "<brief>"');
-    const hutchRow = overview.machines[2]!;
+    const hutchRow = overview.machines[2];
     if (hutchRow.reach !== "no_answer") throw new Error("hutch should not answer");
     expect(hutchRow.next).toBe("scout mesh doctor");
 
@@ -104,7 +105,7 @@ describe("mesh overview", () => {
       expect(overview.machines.find((machine) => machine.host === "silent")).not.toHaveProperty("build");
 
       const lines = renderScoutMeshOverviewLines(overview);
-      const line = (host: string) => lines.find((candidate) => candidate.startsWith(host))!;
+      const line = (host: string) => required(lines.find((candidate) => candidate.startsWith(host)), "lines");
       expect(line(mini.name)).toEndWith("Scout 0.11.2 is behind 1 machine; run `scout update` here");
       expect(line("behind")).toEndWith("Scout 0.10.0 is behind this machine's 0.11.2; run `scout update` there");
       expect(line("ahead")).toEndWith("Scout 0.12.0 is ahead of this machine's 0.11.2");
@@ -121,7 +122,7 @@ describe("mesh overview", () => {
       const overview = await load([ahead], "ahead");
       expect(overview.machines.map((machine) => machine.host)).toEqual(["ahead"]);
       expect(renderScoutMeshOverviewLines(overview)[0]).toEndWith("is ahead of this machine's 0.11.2; run `scout update` here");
-      expect(describeMachineDrift(overview.machines[0]!, undefined)).toBeNull();
+      expect(describeMachineDrift(overview.machines[0], undefined)).toBeNull();
     });
   });
 
@@ -144,7 +145,7 @@ describe("mesh overview", () => {
       peerFetch: async () => Response.json(report(box)),
     });
 
-    const row = overview.machines.find((machine) => machine.host === "box")!;
+    const row = required(overview.machines.find((machine) => machine.host === "box"), "overview");
     if (row.reach !== "answering") throw new Error("box should answer");
     expect(row.ask).toEqual({ status: "ready" });
     expect(row.heldKeys).toEqual([{
@@ -161,10 +162,9 @@ describe("mesh overview", () => {
   });
 
   test("the ask check runs beside the state read, and only for machines that are read", async () => {
-    const archieOnly = deps({ [archie.brokerUrl!]: report(archie) });
+    const archieOnly = deps({ [required(archie.brokerUrl, "archie")]: report(archie) });
     const started: string[] = [];
-    let askStarted!: () => void;
-    const asked = new Promise<void>((resolve) => { askStarted = resolve; });
+    const { promise: asked, resolve: askStarted } = Promise.withResolvers<void>();
     const overview = await loadScoutMeshOverview({}, {
       ...archieOnly,
       timeoutMs: 1_000,
@@ -178,7 +178,7 @@ describe("mesh overview", () => {
       },
       readLocal: async (path, signal) => path === "/v1/trust/peers"
         ? { peers: [], held: [] }
-        : archieOnly.readLocal!(path, signal),
+        : required(archieOnly.readLocal, "archieOnly")(path, signal),
     });
     expect(overview.machines.map((machine) => [machine.host, machine.reach, "ask" in machine ? machine.ask : undefined])).toEqual([
       [mini.name, "answering", undefined],
@@ -191,14 +191,14 @@ describe("mesh overview", () => {
     started.length = 0;
     await loadScoutMeshOverview({ askCheck: false }, { ...archieOnly, peerFetch: async (url, path) => {
       started.push(path);
-      return archieOnly.peerFetch!(url, path);
+      return required(archieOnly.peerFetch, "archieOnly")(url, path);
     } });
     expect(started).not.toContain("/v1/mesh/observers");
   });
 
   test("an older peer without a project list says unknown, not empty", async () => {
     const overview = await loadScoutMeshOverview({ machine: "archie" }, deps({ "http://archie:43110": report(archie) }));
-    const row = overview.machines[0]!;
+    const row = overview.machines[0];
     if (row.reach !== "answering") throw new Error("archie should answer");
     expect(row.projects).toBeUndefined();
     expect(row.startWork).toContain("--project <path on archie>");
@@ -219,7 +219,7 @@ describe("mesh overview", () => {
       }),
     }));
 
-    const row = overview.machines[0]!;
+    const row = overview.machines[0];
     if (row.reach !== "answering") throw new Error("archie should answer");
     expect(row.activity.working).toBe(3);
     expect(renderScoutMeshOverviewLines(overview)[0]).toBe("archie: 3 working · 2 live sessions");

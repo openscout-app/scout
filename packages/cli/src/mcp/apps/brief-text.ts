@@ -54,7 +54,7 @@ function repeats(text: string, shown: string): boolean {
 
 /** Whether one text is the other, or the other cut short. */
 export function sameText(a: string | null, b: string | null): boolean {
-  return Boolean(a && b) && (repeats(a!, b!) || repeats(b!, a!));
+  return Boolean(a && b && (repeats(a, b) || repeats(b, a)));
 }
 
 /** What `text` adds to words already shown above it. Null when it only repeats them. */
@@ -145,7 +145,7 @@ export function briefSteps(actions: unknown[], folders?: Folders): BriefStep[] {
     if (!row.tool || (row.target && row.target !== row.text)) return { ...base, verb: "", text: row.text, prose: true };
     const verb = verbOf(row.kind, row.tool), word = verb[status === "running" ? 1 : status === "failed" ? 2 : 0];
     if (isRedacted(row.text)) return { ...base, verb: word, text: `redacted ${verb[3]}`, prose: true, vague: true };
-    const tool = row.tool.split("__").at(-1)!, named = verb[0] === "Used";
+    const tool = row.tool.split("__").at(-1) ?? row.tool, named = verb[0] === "Used";
     if (!row.detailed) return named || verb[3] === "query" ? { ...base, verb: word, text: tool, prose: false } : { ...base, verb: word, text: `a ${verb[3]}`, prose: true, vague: true };
     const target = shortPaths(row.text, folders);
     return { ...base, verb: word, text: named ? `${tool} ${target}` : target, prose: row.kind === "subagent" };

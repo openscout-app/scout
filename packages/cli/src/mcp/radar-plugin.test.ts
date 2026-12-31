@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 // plain JavaScript with no dependencies, so it is loaded by URL here.
 const REPO = resolve(import.meta.dir, "../../../..");
 const SERVER = resolve(REPO, "plugins/radar/server/radar.mjs");
-const radar: any = await import(pathToFileURL(SERVER).href);
+const radar = await import(pathToFileURL(SERVER).href);
 const { buildRadarPlugin } = await import(pathToFileURL(resolve(REPO, "scripts/build-radar-plugin.ts")).href);
 
 let home: string;
@@ -79,7 +79,7 @@ describe("Scout Radar plugin sweep", () => {
   test("finds live Claude Code sessions, their subagents and recent Codex sessions, with branches", () => {
     const { radar: result } = radar.sweep({});
     expect(result.schema).toBe("scout.session-radar/v1");
-    const byId = Object.fromEntries(result.sessions.map((s: any) => [s.identity.nativeSessionId, s]));
+    const byId = Object.fromEntries(result.sessions.map((s: RadarSession) => [s.identity.nativeSessionId, s]));
 
     expect(byId["s-wait"].activity.state).toBe("waiting_for_approval");
     expect(byId["s-wait"].branch).toBe("fix/retry");
@@ -101,7 +101,7 @@ describe("Scout Radar plugin sweep", () => {
 
   test("reads a worktree's branch through its .git file", () => {
     const { radar: result } = radar.sweep({ project: "payments-docs" });
-    expect(result.sessions.map((s: any) => s.branch)).toEqual(["docs/radar"]);
+    expect(result.sessions.map((s: RadarSession) => s.branch)).toEqual(["docs/radar"]);
   });
 
   test("says what it read and never repeats file contents it should not open", () => {
@@ -128,7 +128,7 @@ describe("Scout Radar plugin sweep", () => {
       const result = radar.sweep({ project: "payments-docs" });
       expect(result.radar.sessions).toEqual([]);
       expect(result.recentClaude).toBe(0);
-      expect(radar.sweep({}).radar.sessions.some((s: any) => s.identity.harness === "codex")).toBe(false);
+      expect(radar.sweep({}).radar.sessions.some((s: RadarSession) => s.identity.harness === "codex")).toBe(false);
     } finally {
       process.env.CODEX_HOME = codex;
     }
@@ -148,9 +148,9 @@ describe("Scout Radar plugin sweep", () => {
       write(join(dir, "rollout-b.jsonl"), "{}\n" + header("later"));
       write(join(dir, "rollout-c.jsonl"), " ".repeat(65536) + header("oversized"));
       const result = radar.sweep({});
-      const rows = result.radar.sessions.filter((s: any) => s.identity.harness === "codex");
+      const rows = result.radar.sessions.filter((s: RadarSession) => s.identity.harness === "codex");
       expect(rows).toHaveLength(3);
-      expect(rows.every((s: any) => s.cwd === null)).toBe(true);
+      expect(rows.every((s: RadarSession) => s.cwd === null)).toBe(true);
       expect(JSON.stringify(result)).not.toContain("not-for-the-result");
     } finally {
       process.env.CODEX_HOME = codex;
@@ -159,7 +159,7 @@ describe("Scout Radar plugin sweep", () => {
 
   test("activeOnly keeps only sessions that work or need the operator", () => {
     const { radar: result } = radar.sweep({ activeOnly: true });
-    expect(result.sessions.map((s: any) => s.identity.nativeSessionId)).toEqual(["s-wait"]);
+    expect(result.sessions.map((s: RadarSession) => s.identity.nativeSessionId)).toEqual(["s-wait"]);
   });
 
   test("only ever reads a runtime on the loopback address", () => {
@@ -172,7 +172,19 @@ describe("Scout Radar plugin sweep", () => {
 });
 
 /** Runs the plugin server over stdio and sends it JSON-RPC requests, one per line. */
-async function talk(env: Record<string, string>, requests: unknown[]): Promise<any[]> {
+type RadarSession = { identity: { nativeSessionId: string; harness: string }; branch: string; cwd: string | null };
+type RadarReply = {
+  id: number; error: { code: number; message: string };
+  result: {
+    isError?: boolean; serverInfo: { name: string };
+    tools: { name: string; _meta: { ui: { resourceUri: string; visibility: string[] } }; annotations: { readOnlyHint: boolean } }[];
+    _meta: Record<string, unknown> & { "openscout/sweep": { open: number } };
+    content: { text: string }[]; contents: { mimeType: string; text: string }[];
+    structuredContent: { nodeId: string; identity: { nodeId: string }; sessions: RadarSession[] };
+  };
+};
+
+async function talk(env: Record<string, string>, requests: object[]): Promise<RadarReply[]> {
   const proc = Bun.spawn(["node", join(home, "plugin/server/radar.mjs")], {
     cwd: home,
     stdin: "pipe",
@@ -188,7 +200,7 @@ async function talk(env: Record<string, string>, requests: unknown[]): Promise<a
   expect(exit).toBe(0);
   expect(stderr).toBe("");
   const replies = stdout.trim().split("\n").map(line => JSON.parse(line));
-  expect(replies).toHaveLength(requests.filter((r: any) => r.id !== undefined).length);
+  expect(replies).toHaveLength(requests.filter(r => "id" in r && r.id !== undefined).length);
   return replies.sort((a, b) => a.id - b.id);
 }
 
@@ -206,7 +218,7 @@ describe("Scout Radar plugin server", () => {
       call(6, "session_radar", { allHosts: true }),
     ]);
     expect(init.result.serverInfo.name).toBe("scout-radar");
-    const tools = Object.fromEntries(list.result.tools.map((t: any) => [t.name, t]));
+    const tools = Object.fromEntries(list.result.tools.map(t => [t.name, t]));
     expect(Object.keys(tools).sort()).toEqual(["scout_radar_snapshot", "scout_session_peek", "session_peek", "session_radar"]);
     expect(tools.session_radar._meta.ui.resourceUri).toBe("ui://scout/radar.html");
     expect(tools.scout_session_peek._meta.ui.visibility).toEqual(["app"]);
@@ -214,7 +226,7 @@ describe("Scout Radar plugin server", () => {
 
     expect(swept.result.isError).toBeUndefined();
     expect(swept.result._meta["openscout/sweep"].open).toBe(0);
-    expect(swept.result.structuredContent.sessions.some((s: any) => s.identity.nativeSessionId === "c-1")).toBe(true);
+    expect(swept.result.structuredContent.sessions.some((s: RadarSession) => s.identity.nativeSessionId === "c-1")).toBe(true);
 
     expect(peek.result.isError).toBe(true);
     expect(peek.result._meta["openscout/runtime"]).toBe("unavailable");
@@ -295,7 +307,7 @@ describe("Scout Radar plugin server", () => {
       sessions: [{ identity: { nodeId: "air", harness: "claude", nativeSessionId: "r-1" }, links: [{ kind: "agent", id: "tlm" }], title: "Ship the radar", cwd: "/x/scout", repoName: "scout", branch: "main", activity: { state: "waiting_for_approval", lastActivityAt: Date.now(), ageSeconds: 1, activeTool: "Bash" }, headline: "Ship the radar", changedFileCount: 2, hasBlocker: true, blockers: ["Bash: bun run build"] }],
     };
     let status = 200;
-    const brief = { schema: "scout.session-brief/v1", identity: body.sessions[0]!.identity,
+    const brief = { schema: "scout.session-brief/v1", identity: body.sessions[0].identity,
       title: "Ship the radar", recentActions: [], activity: { state: "working" } };
     const seen: string[] = [];
     const server = Bun.serve({
@@ -345,7 +357,7 @@ describe("Scout Radar plugin server", () => {
         call(3, "session_peek", { ref: "tlm" }),
         call(4, "session_peek", { ref: "air/claude/r-2" }),
       ]);
-      for (const r of [peek, refresh, plain]) expect(r.result.structuredContent).toEqual(brief);
+      for (const r of [peek, refresh, plain]) expect<unknown>(r.result.structuredContent).toEqual(brief);
       expect(mismatch.result.isError).toBe(true);
       expect(seen.filter(path => path === "/v1/observed-sessions/brief?nodeId=air&harness=claude&nativeSessionId=r-1")).toHaveLength(2);
       expect(seen).toContain("/v1/observed-sessions/brief?ref=tlm");

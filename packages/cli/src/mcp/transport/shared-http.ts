@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 /**
  * One Scout MCP process for every local harness session.
  *
@@ -379,7 +380,7 @@ export async function startSharedScoutMcpServer(options: SharedMcpServerOptions 
       scope: {
         lifetime: lifetime.signal,
         flights: new Set(),
-        notify: (params) => server!.notification({ method: "notifications/scout/reply", params }),
+        notify: (params) => required(server, "connected MCP server").notification({ method: "notifications/scout/reply", params }),
       },
     };
     if (modern) {
@@ -402,7 +403,7 @@ export async function startSharedScoutMcpServer(options: SharedMcpServerOptions 
         return jsonRpcError(503, -32603, "Local MCP Events unavailable; use initialize for legacy tools");
       } finally {
         lifetime.abort();
-        const remaining = modernInFlight.get(peerPid)! - 1;
+        const remaining = (modernInFlight.get(peerPid) ?? 1) - 1;
         if (remaining) modernInFlight.set(peerPid, remaining);
         else modernInFlight.delete(peerPid);
       }
@@ -543,7 +544,7 @@ export async function startSharedScoutMcpServer(options: SharedMcpServerOptions 
       }
     }
   };
-  const port = httpServer.port!;
+  const port = required(httpServer.port, "HTTP port");
   const keyFile = sharedMcpKeyFile(resolveOpenScoutStateDirectory(baseEnv), port);
   try { publishLoopbackKey(keyFile, diagnostics.key); }
   catch (error) { lag.stop(); httpServer.stop(true); throw error; }

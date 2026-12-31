@@ -39,7 +39,7 @@ const also = (n: BriefNotice) => fact("Also", `<span class="sb-exact">${n.label 
 
 function filesHtml(files: string[], total: number): string {
   if (!files.length) return esc(plural(total, "file"));
-  const base = (path: string) => path.split("/").at(-1)!;
+  const base = (path: string) => path.split("/").at(-1);
   const shown = files.slice(0, 8).map((path) => {
     const name = files.some((other) => other !== path && base(other) === base(path)) ? path.split("/").slice(-2).join("/") : base(path);
     return `<code title="${esc(path)}">${esc(name)}</code>`;
@@ -97,7 +97,7 @@ export function briefBody(d: BriefBody): { html: string; open: boolean } {
   const p = (cls: string, html: string, clamped = false) => `<p class="${cls}${clamped ? " sb-clamp" : ""}">${html}</p>`;
 
   const words = lead
-    ? notice?.tone === "ask" ? p("sb-rest", inline(now!), clamp) : p("sb-now", inline(lead)) + (rest ? p("sb-rest", inline(rest), clamp) : "")
+    ? notice?.tone === "ask" ? p("sb-rest", inline(now ?? lead), clamp) : p("sb-now", inline(lead)) + (rest ? p("sb-rest", inline(rest), clamp) : "")
     : b && !notice && !said ? p("sb-dim", isRedacted(rawIntent) ? "The latest update is redacted." : "No recent update to show.") : "";
   const facts = (list: string[]) => list.length ? `<dl class="sb-facts">${list.join("")}</dl>` : "";
   const alert = notice ? `<div class="sb-ask${notice.tone === "bad" ? " sb-bad" : ""}">${notice.label ? `<b>${esc(notice.label)}</b>` : ""}${notice.text ? `<p class="sb-exact">${esc(notice.text)}</p>` : ""}</div>` : "";

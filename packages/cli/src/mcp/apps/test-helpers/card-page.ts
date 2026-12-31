@@ -28,7 +28,7 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
   if (!script) throw new Error(`Missing card script in ${file}`);
   const calls: ToolCall[] = [], messages: string[] = [];
   const onRoot: Record<string, Listener[]> = {}, onDocument: Record<string, Listener[]> = {};
-  let receive!: Listener;
+  let receive: Listener = () => { throw new Error("No card listener"); };
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const pending = new Map<number, () => void>();
   let serial = 0;

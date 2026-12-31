@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import type { NodeDefinition } from "@openscout/protocol";
 import { PeerCardVerificationError, PeerTlsPinError } from "@openscout/runtime/mesh-peer-client";
@@ -75,7 +76,7 @@ describe("live recent", () => {
   test("sorts and filters by the timestamp actually present, keeping sessions under no timestamp", async () => {
     const { deps } = fixture([]);
     const report = await loadScoutRecent({ since: now - 2_000 }, deps);
-    const machine = report.machines[0]!;
+    const machine = report.machines[0];
     if (machine.status !== "ok") throw new Error(machine.error);
     expect(machine.entries.map((entry) => [entry.id, entry.timestampKind])).toEqual([["old-agent", "completedAt"], ["agent-1", "lastSeenAt"]]);
     expect(machine.noTimestamp.map((entry) => entry.id)).toEqual(["endpoint-1"]);
@@ -92,24 +93,24 @@ describe("live recent", () => {
   });
   test("never uses observedAt or a parent's timestamp for sessions; work times identify their kind", () => {
     const report = state();
-    report.roster[0]!.lastSeenAt = null;
+    report.roster[0].lastSeenAt = null;
     let entries = projectScoutRecentEntries(report);
     expect(entries.find((entry) => entry.id === "agent-1")).toMatchObject({ timestamp: now - 3_000, timestampKind: "startedAt" });
     expect(entries.find((entry) => entry.id === "endpoint-1")?.timestamp).toBeNull();
-    report.work.items[0]!.startedAt = null;
+    report.work.items[0].startedAt = null;
     entries = projectScoutRecentEntries(report);
     expect(entries.filter((entry) => entry.timestamp === null).map((entry) => entry.id)).toEqual(["agent-1", "endpoint-1"]);
   });
   test("reports all caps even when an old peer reports false at the cap, before since filtering", async () => {
     const report = state();
-    report.roster = Array.from({ length: 24 }, (_, index) => ({ ...report.roster[0]!, id: `a${index}` }));
+    report.roster = Array.from({ length: 24 }, (_, index) => ({ ...report.roster[0], id: `a${index}` }));
     report.workload.total = 24;
-    report.sessions.items = Array.from({ length: 16 }, (_, index) => ({ ...report.sessions.items[0]!, id: `s${index}` }));
+    report.sessions.items = Array.from({ length: 16 }, (_, index) => ({ ...report.sessions.items[0], id: `s${index}` }));
     report.sessions.total = 16;
-    report.work.items = Array.from({ length: 16 }, (_, index) => ({ ...report.work.items[0]!, id: `w${index}` }));
+    report.work.items = Array.from({ length: 16 }, (_, index) => ({ ...report.work.items[0], id: `w${index}` }));
     report.work.total = 16;
     const result = await loadScoutRecent({ since: now }, fixture([], report).deps);
-    const machine = result.machines[0]!;
+    const machine = result.machines[0];
     if (machine.status !== "ok") throw new Error(machine.error);
     expect(machine.entries).toHaveLength(0);
     expect(machine.noTimestamp).toHaveLength(16);
@@ -123,7 +124,7 @@ describe("live recent", () => {
     const entries = projectScoutRecentEntries(report);
     expect(entries.find((entry) => entry.id === "work-1")).toMatchObject({ projectRoot: "/work/project", harness: "codex" });
     expect(entries.find((entry) => entry.id === "work-old")).toMatchObject({ projectRoot: null, harness: null, sessionId: null });
-    report.sessions.items.push({ ...report.sessions.items[0]!, id: "another", sessionId: "session-2" });
+    report.sessions.items.push({ ...report.sessions.items[0], id: "another", sessionId: "session-2" });
     expect(projectScoutRecentEntries(report).find((entry) => entry.id === "work-1")?.sessionId).toBeNull();
   });
   test("merges current/latest work into one agent row; only unmatched work gets its own row", () => {
@@ -171,11 +172,11 @@ describe("live recent", () => {
   });
   test("out-of-range peer timestamps stay unknown rather than breaking plain output", async () => {
     const report = state();
-    report.roster[0]!.lastSeenAt = 1e20;
-    report.work.items[0]!.startedAt = 1e20;
+    report.roster[0].lastSeenAt = 1e20;
+    report.work.items[0].startedAt = 1e20;
     const result = await loadScoutRecent({}, fixture([], report).deps);
     expect(() => renderScoutRecent(result)).not.toThrow();
-    const machine = result.machines[0]!;
+    const machine = result.machines[0];
     if (machine.status !== "ok") throw new Error(machine.error);
     expect(machine.noTimestamp.find((entry) => entry.id === "agent-1")?.timestamp).toBeNull();
   });
@@ -227,11 +228,11 @@ describe("live recent", () => {
       const urls: string[] = [];
       deps.peerFetch = async (url, _path, init) => {
         urls.push(url);
-        signals.push(init!.signal!);
+        signals.push(required(init?.signal, "signal"));
         if (url === lan) return stalledBody
           ? new Response(new ReadableStream({ start() {} }))
           : new Promise<Response>(() => {});
-        expect(signals[0]!.aborted).toBe(true);
+        expect(signals[0].aborted).toBe(true);
         return Response.json(state(archie));
       };
       const result = await loadScoutRecent({ machine: "archie" }, deps);
@@ -243,12 +244,12 @@ describe("live recent", () => {
 
   test("a real identity or pin rejection is not bypassed through another alias", async () => {
     const peer = { ...archie, meshEntrypoints: [{ kind: "http" as const, url: "https://100.119.71.19:43110" }] };
-    for (const failure of [new PeerCardVerificationError("wrong enrolled key", archie.brokerUrl!), new PeerTlsPinError("wrong TLS key", archie.brokerUrl!, "f".repeat(64))]) {
+    for (const failure of [new PeerCardVerificationError("wrong enrolled key", required(archie.brokerUrl, "archie")), new PeerTlsPinError("wrong TLS key", required(archie.brokerUrl, "archie"), "f".repeat(64))]) {
       const { deps } = fixture([peer]);
       const urls: string[] = [];
       deps.peerFetch = async (url) => { urls.push(url); throw failure; };
       expect((await loadScoutRecent({ machine: "archie" }, deps)).machines[0]).toMatchObject({ status: "unavailable", error: failure.message });
-      expect(urls).toEqual([archie.brokerUrl!]);
+      expect(urls).toEqual([required(archie.brokerUrl, "archie")]);
     }
   });
 
@@ -262,7 +263,7 @@ describe("live recent", () => {
       return Response.json(state(archie));
     };
     const report = await loadScoutRecent({ machine: "archie" }, deps);
-    expect(urls).toEqual([archie.brokerUrl!, "http://archie-other:43110"]);
+    expect(urls).toEqual([required(archie.brokerUrl, "archie"), "http://archie-other:43110"]);
     expect(report.machines).toHaveLength(1);
     expect(report.machines[0]?.status).toBe("ok");
   });
@@ -270,12 +271,12 @@ describe("live recent", () => {
 
 test("scoped live reads send encoded filters and reject unrelated rows from older peers", async () => {
   const { deps, calls } = fixture([]);
-  const original = deps.readLocal!;
+  const original = required(deps.readLocal, "deps");
   deps.readLocal = async (path, signal) => path.startsWith("/v1/mesh/node-state?")
     ? (calls.push(path), state()) : original(path, signal);
   const report = await loadScoutRecent({ machine: mini.id, projectRoot: "/work/project", agentId: "agent-1" }, deps);
   expect(calls.at(-1)).toBe("/v1/mesh/node-state?projectRoot=%2Fwork%2Fproject&agentId=agent-1");
-  const machine = report.machines[0]!;
+  const machine = report.machines[0];
   if (machine.status !== "ok") throw new Error(machine.error);
   expect(machine.entries.map((e) => e.id)).toEqual(["agent-1"]);
   expect(machine.noTimestamp.map((e) => e.id)).toEqual(["endpoint-1"]);
@@ -293,9 +294,9 @@ test("dormant nodes are hidden and --all never probes them; explicit names still
     status: "unavailable",
     error: `dormant: last seen 13 days ago; probe it with scout hosts ${dormant.name ?? dormant.id}`,
   });
-  expect(calls.some(call => call.startsWith(dormant.brokerUrl!))).toBe(false);
+  expect(calls.some(call => call.startsWith(required(dormant.brokerUrl, "dormant")))).toBe(false);
   await loadMachineNodeStates({ machine: dormant.id }, deps);
-  expect(calls.some(call => call.startsWith(dormant.brokerUrl!))).toBe(true);
+  expect(calls.some(call => call.startsWith(required(dormant.brokerUrl, "dormant")))).toBe(true);
 });
 
 test("single-host probes and local inventory get more headroom than multi-host fan-out and label local timeouts clearly", async () => {

@@ -42,7 +42,7 @@ test("one selected local broker GET carries no web cookie, bearer, origin or for
       expect(init).toMatchObject({ method: "GET", credentials: "omit", redirect: "error" });
       expect(init?.signal).toBeInstanceOf(AbortSignal);
       for (const header of ["authorization", "cookie", "origin", "x-openscout-forwarded-node-id"]) expect(new Headers(init?.headers).get(header)).toBeNull();
-      return Response.json(value({ requestedSession: "Space & Case", digests: [{ ...value().digests[0]!, session: "Space & Case" }] }));
+      return Response.json(value({ requestedSession: "Space & Case", digests: [{ ...value().digests[0], session: "Space & Case" }] }));
     }) });
   expect(result.requestedSession).toBe("Space & Case"); expect(calls).toBe(1);
 });
@@ -62,7 +62,7 @@ test("actual runtime projection preserves live, saved, unavailable, partial and 
     expect(projected.status).toBe(200);
     if (!("schema" in projected.body)) throw Error("expected a runtime observation");
     const parsed = await read(Response.json(projected.body)); expect(parsed).toEqual(projected.body);
-    if (kind === "saved") expect(parsed.digests[0]!.groups[0]!.panes[0]).toMatchObject({ target: null, status: "unknown" });
+    if (kind === "saved") expect(parsed.digests[0].groups[0].panes[0]).toMatchObject({ target: null, status: "unknown" });
   }
 });
 
@@ -75,29 +75,29 @@ test.each([401, 403, 404, 409, 503])("HTTP %i preserves safe status/code without
 });
 
 test("actual maximum distinct-directory groups fit even when most panes were omitted", async () => {
-  const input = topology(); const p = input.workspaces[0]!.tabs[0]!.panes[0]!;
-  input.workspaces[0]!.tabs[0]!.panes = Array.from({ length: 300 }, (_, i) => ({ ...p, paneId: `p${i}`, cwd: `/dir/${i}` }));
+  const input = topology(); const p = input.workspaces[0].tabs[0].panes[0];
+  input.workspaces[0].tabs[0].panes = Array.from({ length: 300 }, (_, i) => ({ ...p, paneId: `p${i}`, cwd: `/dir/${i}` }));
   const projected = await readHerdrWorkspaces({ nodeId: "node-one", sessions: async () => ({ id: "herdr.sessions",
     value: [{ name: "alpha", running: true, isDefault: false, sessionDir: "/fixture" }], at: 100, ageMs: 0,
     stale: false, refreshing: false, status: "fresh", error: null, consecutiveFailures: 0, backend: "local" }),
     topology: async () => ({ topology: input, availability: "available" }) }, new URL("http://localhost" + path));
   if (!("schema" in projected.body)) throw Error("expected a runtime observation");
-  expect(projected.body.digests[0]!.groups).toHaveLength(256);
+  expect(projected.body.digests[0].groups).toHaveLength(256);
   const result = await read(Response.json(projected.body)); expect(result).toEqual(projected.body);
-  expect(result.digests[0]!.groups.flatMap(g => g.panes)).toHaveLength(40);
+  expect(result.digests[0].groups.flatMap(g => g.panes)).toHaveLength(40);
   expect(result.truncated).toBe(true);
 });
 
 test("attached clients, their apps and pane branches pass validation and survive the read", async () => {
   const live = topology();
   live.clients = 2; live.apps = ["Example Term"];
-  live.workspaces[0]!.tabs[0]!.panes[0]!.gitBranch = "main";
+  live.workspaces[0].tabs[0].panes[0].gitBranch = "main";
   const v = value({ digests: [{ ...digestHerdrTopology(live), availability: "available" }] });
   const result = await read(Response.json(v));
   expect(result).toEqual(v);
   expect(result.digests[0]).toMatchObject({ clients: 2, apps: ["Example Term"] });
-  expect(result.digests[0]!.needsYou[0]!.gitBranch).toBe("main");
-  const d = v.digests[0]!;
+  expect(result.digests[0].needsYou[0].gitBranch).toBe("main");
+  const d = v.digests[0];
   const saved = { ...digestHerdrTopology({ ...topology(), running: false, savedAt: 90, unavailable: "not_running" }), availability: "partial" as const };
   await expect(read(Response.json({ ...v, availability: "partial", digests: [saved] }))).resolves.toBeDefined();
   for (const bad of [{ ...d, apps: undefined }, { ...d, clients: undefined }, { ...d, clients: -1 },
@@ -111,7 +111,7 @@ test("non-JSON denial preserves status without reflecting raw server text", asyn
 });
 
 test("scope, schema, count, session binding, duplicate and nested malformed responses refuse", async () => {
-  const v = value(), d = v.digests[0]!;
+  const v = value(), d = v.digests[0];
   for (const bad of [{}, { ...v, schema: "other" }, { ...v, count: 0 }, { ...v, nodeId: "" },
     { ...v, coverage: { ...v.coverage, scope: "fleet" } }, { ...v, digests: [d, d], count: 2 },
     { ...v, digests: [{ ...d, live: true, savedAt: 90 }] }, { ...v, digests: [{ ...d, groups: [{ ...d.groups[0], panes: [{}] }] }] },
@@ -125,7 +125,7 @@ test("scope, schema, count, session binding, duplicate and nested malformed resp
 });
 
 test("fields a newer runtime adds are dropped at every level, never refused and never passed on", async () => {
-  const v = value(), d = v.digests[0]!, pane = d.needsYou[0]!, group = d.groups[0]!, shape = d.shapes[0]!;
+  const v = value(), d = v.digests[0], pane = d.needsYou[0], group = d.groups[0], shape = d.shapes[0];
   const newer = { ...v, credential: "never pass on", coverage: { ...v.coverage, added: 1, limits: { ...v.coverage.limits, added: 1 } },
     digests: [{ ...d, added: "x", totals: { ...d.totals, added: 1 }, counts: { ...d.counts, added: 1 },
       needsYou: [{ ...pane, added: "x", agentSession: pane.agentSession ? { ...pane.agentSession, added: "x" } : pane.agentSession }],

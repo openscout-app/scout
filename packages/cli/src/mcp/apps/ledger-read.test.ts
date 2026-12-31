@@ -173,9 +173,9 @@ describe("older cards", () => {
     const cards = new LedgerCards();
     for (let i = 0; i < 500; i += 1) cards.place(`chat-${i}`, { flightId: "f", at: i }, NOW);
     for (let i = 0; i < 200; i += 1) cards.place("busy", { flightId: "f", at: 1_000 + i }, NOW);
-    expect((cards as any).chats.size).toBeLessThanOrEqual(200);
-    expect((cards as any).chats.get("busy").size).toBeLessThanOrEqual(60);
-    expect((cards as any).chatOf.size).toBeLessThanOrEqual(260);
+    expect(cards["chats"].size).toBeLessThanOrEqual(200);
+    expect(cards["chats"].get("busy")?.size).toBeLessThanOrEqual(60);
+    expect(cards["chatOf"].size).toBeLessThanOrEqual(260);
   });
 
   test("an unknown task has no ledger", async () => {

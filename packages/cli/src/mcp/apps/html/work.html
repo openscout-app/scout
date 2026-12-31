@@ -605,9 +605,10 @@ function mountWorkView() {
 		if (page.surface === "digest")
 			return `<div class="c-note">${esc(fallback)}</div>`;
 		const tools = card.can("tools");
+		const { lens, counts } = page;
 		const inline = page.surface === "inline";
-		const tabs = !inline && tools ? '<div class="c-tabs" role="group" aria-label="Work lens">' + lenses.map((l) => `<button class="c-tab" data-lens="${l}" aria-pressed="${l === page.lens}">${l[0].toUpperCase() + l.slice(1)}</button>`).join("") + "</div>" : "";
-		const entries = inline ? groups.map((g) => ({ title: labels[g], tone: tones[g], age: String(page.counts[g]) })) : pane(page);
+		const tabs = !inline && tools ? '<div class="c-tabs" role="group" aria-label="Work lens">' + lenses.map((l) => `<button class="c-tab" data-lens="${l}" aria-pressed="${l === lens}">${l[0].toUpperCase() + l.slice(1)}</button>`).join("") + "</div>" : "";
+		const entries = inline ? groups.map((g) => ({ title: labels[g], tone: tones[g], age: String(counts[g]) })) : pane(page);
 		const next = page.next;
 		return header("Work", page.partial ? "Partial" : null) + tabs + (entries.length ? rows(entries) : empty("No matching work.")) + card.footer(busy ? "Loading…" : inline ? null : fallback, [
 			tools && { id: "refresh", label: "Refresh", disabled: busy, run: () => refresh() },

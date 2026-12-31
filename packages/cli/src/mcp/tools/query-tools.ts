@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { resolveMcpSenderId, parseScoutReplyContextFromEnv, createPlainTextContent } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
 import { buildScoutQueryDescription } from "../local-tool-profile.ts";
@@ -70,8 +71,9 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
     );
   }
 
-  function buildScoutQueryOperations(ctx: ScoutQueryRequestContext): ScoutQueryOperation<any, any>[] {
-    const ops: ScoutQueryOperation<any, any>[] = [];
+  function buildScoutQueryOperations(ctx: ScoutQueryRequestContext): ScoutQueryOperation[] {
+    const ops: ScoutQueryOperation[] = [];
+    const add = <T>(op: ScoutQueryOperation<T>) => ops.push(op);
     const {
       sessionCwd,
       requestEnv,
@@ -97,7 +99,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
       (await addressServiceModule()).createAddressQueryService(serverCtx.deps.addressServiceDeps));
 
     if (!serverCtx.remotePrincipal && serverCtx.queryGrantFilter("whoami")) {
-      ops.push({
+      add({
         id: "whoami",
         section: "core",
         methodName: "whoami",
@@ -127,7 +129,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
     }
 
     if (serverCtx.queryGrantFilter("agents")) {
-      ops.push({
+      add({
         id: "agents",
         section: "core",
         methodName: "agents",
@@ -167,7 +169,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
     }
 
     if (serverCtx.queryGrantFilter("sessions")) {
-      ops.push({
+      add({
         id: "sessions",
         section: "core",
         methodName: "sessions",
@@ -242,7 +244,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
         return new ScoutQueryOperationError(message, { retryable: /HTTP (?:503|504)\b/u.test(message) });
       };
 
-      ops.push({
+      add({
         id: "session.normalized",
         section: "session",
         namespace: "session",
@@ -271,7 +273,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
         },
       });
 
-      ops.push({
+      add({
         id: "session.raw",
         section: "session",
         namespace: "session",
@@ -293,7 +295,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
         },
       });
 
-      ops.push({
+      add({
         id: "session.jsonSchema",
         section: "session",
         namespace: "session",
@@ -383,7 +385,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
         };
       };
 
-      ops.push({
+      add({
         id: "flights",
         section: "core",
         methodName: "flights",
@@ -452,7 +454,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
                 const morePagesExist =
                   sessionResult.truncated === true
                   || (initialHasTotal
-                    ? sessionResult.totalMatched! > sessionResult.flights.length
+                    ? (sessionResult.totalMatched ?? 0) > sessionResult.flights.length
                     : sessionResult.truncated !== false && sessionResult.flights.length >= 1);
                 if (morePagesExist) {
                   let compatResult: {
@@ -557,7 +559,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
               });
             } else {
               scopedResult = await fetchScopedBrokerFlights({
-                requesterId: explicitAgentId!,
+                requesterId: explicitAgentId ?? undefined,
                 ownership: "exact",
                 ...(opts?.state ? { state: opts.state } : {}),
                 limit: requestLimit,
@@ -579,7 +581,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
 
           const hasBackendTotal = typeof scopedResult.totalMatched === "number";
           const backendTotal = hasBackendTotal
-            ? scopedResult.totalMatched!
+            ? scopedResult.totalMatched ?? 0
             : scopedResult.flights.length;
           const backendTruncated = hasBackendTotal
             ? backendTotal > scopedResult.flights.length
@@ -621,7 +623,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
         now: serverCtx.deps.providerNow?.(),
       });
 
-      ops.push({
+      add({
         id: "providers.snapshot",
         section: "providers",
         namespace: "providers",
@@ -644,7 +646,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
         },
       });
 
-      ops.push({
+      add({
         id: "providers.advise",
         section: "providers",
         namespace: "providers",
@@ -679,7 +681,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
           methodDts:
             "/** Dry-run structured diff for listing or updating an agent's scoped A2A address. Never mutates state. */\n  previewSet(opts: { agent: string; scope?: AddressScope; team?: string; owner?: string; node?: string; slug?: string; posture?: AddressPosture; card?: \"private\" | \"members\" | \"public\"; offlineQueue?: \"hub\" | \"reject\"; issuers?: string[]; subjects?: string[]; maxTtlSeconds?: number; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"set\"; agentId: string; workloadId: string; before: Record<string, unknown> | null; after: Record<string, unknown>; changes: AddressDiffChange[]; canonicalUrl: string | null; workloadUrl: string | null; edgeSync: \"upsert\" | \"revoke\" | \"skipped\" }>;",
           inputSchema: addressPreviewSetQueryInputSchema,
-          execute: async (opts) => addressService.previewSet(opts),
+          execute: async (opts: z.infer<typeof addressPreviewSetQueryInputSchema>) => addressService.previewSet(opts),
         },
         {
           id: "address.previewUnlist",
@@ -689,7 +691,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
           methodDts:
             "/** Dry-run structured diff for unlisting an agent from a2a.openscout.app. Never mutates state. */\n  previewUnlist(opts: { target: string; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"unlist\"; workloadId: string; agentId?: string; before: Record<string, unknown> | null; after: null; changes: AddressDiffChange[]; edgeSync: \"revoke\" | \"skipped\" }>;",
           inputSchema: addressPreviewUnlistQueryInputSchema,
-          execute: async (opts) => addressService.previewUnlist(opts),
+          execute: async (opts: z.infer<typeof addressPreviewUnlistQueryInputSchema>) => addressService.previewUnlist(opts),
         },
         {
           id: "address.previewGrant",
@@ -699,7 +701,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
           methodDts:
             "/** Dry-run structured diff for granting explicit A2A actions to a principal. Requires explicit actions; never mutates state. */\n  previewGrant(opts: { target: string; principal: string; actions: AddressGrantAction[]; expiresAt?: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"grant\"; workloadId: string; agentId?: string; before: null; after: { principalId: string; allowedActions: AddressGrantAction[]; expiresAt?: string }; changes: AddressDiffChange[] }>;",
           inputSchema: addressPreviewGrantQueryInputSchema,
-          execute: async (opts) => addressService.previewGrant(opts),
+          execute: async (opts: z.infer<typeof addressPreviewGrantQueryInputSchema>) => addressService.previewGrant(opts),
         },
         {
           id: "address.previewUngrant",
@@ -709,7 +711,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
           methodDts:
             "/** Dry-run preview of an intended principal grant revocation (remote grant presence is not queried locally). Never mutates state. */\n  previewUngrant(opts: { target: string; principal: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"ungrant\"; workloadId: string; agentId?: string; before: null; after: null; intendedRevoke: { principalId: string }; changes: AddressDiffChange[]; note: string }>;",
           inputSchema: addressPreviewUngrantQueryInputSchema,
-          execute: async (opts) => addressService.previewUngrant(opts),
+          execute: async (opts: z.infer<typeof addressPreviewUngrantQueryInputSchema>) => addressService.previewUngrant(opts),
         },
       );
     }
@@ -915,7 +917,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
                   brokerUrl,
                   `/v1/brief?${params.toString()}`,
                   {
-                    signal: briefAbort!.signal,
+                    signal: briefAbort?.signal,
                     socketPath: resolveBrokerSocketPathForBaseUrl(brokerUrl),
                   },
                 );
@@ -1219,7 +1221,7 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
       }
 
       const run = await runScoutQuery({
-        code: code!,
+        code: required(code, "query code"),
         operations,
         timeoutMs,
       });

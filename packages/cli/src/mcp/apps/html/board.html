@@ -75,7 +75,16 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">function workLink(data) {
+<script type="module">function str(value) {
+	return typeof value === "string" ? value.trim() || null : null;
+}
+function esc(text) {
+	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+function scoutMark() {
+	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
+}
+function workLink(data) {
 	for (const value of [data.workUrl, data.followUrl]) {
 		if (!value) continue;
 		try {
@@ -402,12 +411,6 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 			root.style.setProperty(name, value);
 	}
 }
-function esc(text) {
-	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
-}
-function scoutMark() {
-	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
-}
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -636,9 +639,6 @@ var filter = null;
 var loading = false;
 var failure = null;
 var card = new Card("Board", draw);
-function str(value) {
-	return typeof value === "string" && value.trim() ? value.trim() : null;
-}
 function columnName(id) {
 	if (!id) return null;
 	return str(snap?.columns?.find((c) => c.id === id)?.name) ?? id;
@@ -699,7 +699,7 @@ function draw() {
 	const tabs = counts && card.can("tools") ? `<div class="c-tabs" role="group" aria-label="Filter">${FILTERS.map(([key, label]) => `<button type="button" class="c-tab" data-filter="${key}" aria-pressed="${filter === key}">${esc(label)}<b>${counts[key] ?? 0}</b></button>`).join("")}</div>` : "";
 	const visible = (snap.cards ?? []).filter((c) => {
 		if (!filter) return true;
-		const col = snap.columns?.find((x) => x.id === c.column);
+		const col = snap?.columns?.find((x) => x.id === c.column);
 		return col?.state !== "done";
 	});
 	const list = visible.slice(0, ROW_CAP).map((c) => rowOf(c, filter));

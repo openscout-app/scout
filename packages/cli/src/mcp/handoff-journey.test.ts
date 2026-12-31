@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 /**
  * The whole handoff on real parts: the built card page, shared MCP tools
  * across chats, and a runtime process with its own state and port. Only
@@ -30,7 +31,7 @@ async function chat(tools: SharedScoutTools, agent: string, env: NodeJS.ProcessE
   const client = new Client({ name: agent, version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
-  const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as Promise<any>;
+  const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as unknown as Promise<{ isError?: boolean; content: { text: string }[]; structuredContent: { claim: { leaseGeneration: number }; checkpoint: { id: string }; senderId: string; result: { leaseGeneration: number }; handoff: unknown } }>;
   return {
     call,
     openCard: async (workId?: string) => {
@@ -109,11 +110,11 @@ test("a user hands work on from the card, and the lead moves when the other agen
       targetAgentId: marker, targetNodeId: h.nodeId, ensureAwake: false,
       execution: { session: "existing", targetSessionId: expect.stringMatching(/^sess\./), harness: "codex" },
     });
-    for (const line of ["Where it stands: Lexer done", "Checks: 1 of 1 checks passed", "Files to read: src/lexer.ts", "Note: Mind the lexer"]) expect(ask!.task).toContain(line);
-    const accept = JSON.parse(ask!.task.match(/execute\((\{"op":"handoff\.accept".*?\}\})\)/u)![1]!);
+    for (const line of ["Where it stands: Lexer done", "Checks: 1 of 1 checks passed", "Files to read: src/lexer.ts", "Note: Mind the lexer"]) expect(ask.task).toContain(line);
+    const accept = JSON.parse(required(required(ask, "ask").task.match(/execute\((\{"op":"handoff\.accept".*?\}\})\)/u), "ask")[1]);
 
     const firstId = published.structuredContent.checkpoint.id;
-    expect(ask!.task).toContain(`checkpoint_review({"workId":"work-journey","checkpointId":"${firstId}"})`);
+    expect(ask.task).toContain(`checkpoint_review({"workId":"work-journey","checkpointId":"${firstId}"})`);
     // The lead publishes later progress. Inspecting the offer must still read the exact original result.
     const update = await fabric.call("task_checkpoint", {
       workId: "work-journey", leaseGeneration: claimed.structuredContent.claim.leaseGeneration,
@@ -169,10 +170,10 @@ test("a user hands work on from the card, and the lead moves when the other agen
     expect(next.text()).not.toContain("Inspect checks");
     await next.press("hand");
     await next.settle(400);
-    const following = (await asks()).find((entry) => entry.targetAgentId === "quill")!;
+    const following = required((await asks()).find((entry) => entry.targetAgentId === "quill"), "asks");
     expect(following.task).not.toContain("checkpoint_review");
     expect(following.task).not.toContain("1 of 1 checks passed");
-    const late = JSON.parse(following.task.match(/execute\((\{"op":"handoff\.accept".*?\}\})\)/u)![1]!);
+    const late = JSON.parse(required(following.task.match(/execute\((\{"op":"handoff\.accept".*?\}\})\)/u), "following")[1]);
     await next.press("back");
     await next.settle(200);
     expect(next.text()).toContain("The offer to Quill was taken back just now.");

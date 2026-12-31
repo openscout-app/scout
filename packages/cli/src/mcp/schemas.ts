@@ -110,11 +110,6 @@ export const REGISTRATION_KIND_VALUES = [
   "discovered",
 ] as const;
 export const RESOLVE_KIND_VALUES = ["resolved", "ambiguous", "unresolved"] as const;
-export const MESSAGE_ROUTE_KIND_VALUES = ["dm", "channel", "broadcast"] as const;
-export const MESSAGE_ROUTING_ERROR_VALUES = [
-  "missing_destination",
-  "multi_target_requires_explicit_channel",
-] as const;
 export const REPLY_MODE_VALUES = ["none", "inline", "notify"] as const;
 export const REPLY_DELIVERY_VALUES = ["none", "inline", "mcp_notification"] as const;
 export const LOCAL_AGENT_HARNESS_VALUES = SCOUT_LAUNCHABLE_HARNESSES;
@@ -1257,12 +1252,6 @@ export const followLinksSchema = z.object({
   agent: z.string().nullable(),
   observe: z.string().nullable(),
   swarm: z.string().nullable().optional().describe("Swarm board view for a plan envelope or a parent's fanned-out children. Share it as 'Follow the swarm'."),
-});
-
-export const sendRoutingAdviceSchema = z.object({
-  code: z.enum(MESSAGE_ROUTING_ERROR_VALUES),
-  summary: z.string(),
-  nextAction: z.string(),
 });
 
 export const nonBlankToolStringSchema = z.string().refine(

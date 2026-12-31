@@ -38,7 +38,7 @@ async function row(input: {
       return (input.read ?? (() => Response.json(state(peer))))();
     },
   });
-  return { machine: overview.machines.find((machine) => !machine.local)!, text: renderScoutMeshOverviewLines(overview)[1]!, calls };
+  return { machine: overview.machines.find((machine) => !machine.local), text: renderScoutMeshOverviewLines(overview)[1], calls };
 }
 
 describe("mesh access", () => {

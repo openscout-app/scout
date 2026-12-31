@@ -850,7 +850,8 @@ export async function readContainedGitDiff(
 export async function buildCallerContextSplice(
   input: BuildContextSpliceInput,
 ): Promise<BuiltContextSplice | null> {
-  const hasDiff = input.attachDiff !== undefined && input.attachDiff !== false;
+  const { attachDiff } = input;
+  const hasDiff = attachDiff !== undefined && attachDiff !== false;
   const rawFiles = (input.attachFiles ?? []).filter((entry) => entry.length > 0);
   if (!hasDiff && rawFiles.length === 0) {
     return null;
@@ -872,7 +873,7 @@ export async function buildCallerContextSplice(
   const rawItems: ContextSpliceItem[] = [];
 
   if (hasDiff) {
-    rawItems.push(await readContainedGitDiff(input.attachDiff!, containment, maxDiffBytes));
+    rawItems.push(await readContainedGitDiff(attachDiff, containment, maxDiffBytes));
   }
 
   const seenCanonicalLabels = new Set<string>();

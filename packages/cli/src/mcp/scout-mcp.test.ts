@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -811,11 +812,11 @@ describe("createScoutMcpServer", () => {
   });
 
   test("feedback_send files a note tagged as the mcp client with its sender", async () => {
-    let received: Record<string, any> | undefined;
+    let received: Record<string, unknown> & { reporter?: { agentId?: string; project?: string } } | undefined;
     const { client } = await connectTestServer({
       resolveSenderId: async () => "hudson.main",
       submitFeedback: async (feedback) => {
-        received = feedback as Record<string, any>;
+        received = feedback as Record<string, unknown> & { reporter?: { agentId?: string; project?: string } };
         return { id: "report-1", status: "saved", localPath: "/tmp/report-1.json" };
       },
     });
@@ -862,13 +863,13 @@ describe("createScoutMcpServer", () => {
   });
 
   test("feedback_send still files when the sender cannot be resolved", async () => {
-    let received: Record<string, any> | undefined;
+    let received: Record<string, unknown> & { reporter?: { agentId?: string; project?: string } } | undefined;
     const { client } = await connectTestServer({
       resolveSenderId: async () => {
         throw new Error("broker unreachable");
       },
       submitFeedback: async (feedback) => {
-        received = feedback as Record<string, any>;
+        received = feedback as Record<string, unknown> & { reporter?: { agentId?: string; project?: string } };
         return { id: "report-2", status: "uploaded", localPath: "/tmp/report-2.json" };
       },
     });
@@ -884,11 +885,11 @@ describe("createScoutMcpServer", () => {
   });
 
   test("feedback_send resolves image and images paths relative to currentDirectory", async () => {
-    let received: Record<string, any> | undefined;
+    let received: Record<string, unknown> & { reporter?: { agentId?: string; project?: string } } | undefined;
     const { client } = await connectTestServer({
       resolveSenderId: async () => "hudson.main",
       submitFeedback: async (feedback) => {
-        received = feedback as Record<string, any>;
+        received = feedback as Record<string, unknown> & { reporter?: { agentId?: string; project?: string } };
         return { id: "report-3", status: "uploaded", localPath: "/tmp/report-3.json", screenshotCount: 2 };
       },
     });
@@ -1150,7 +1151,7 @@ describe("createScoutMcpServer", () => {
 
     const result = await client.callTool({ name: "host_list", arguments: {} });
     expect(receivedMachine).toBeUndefined();
-    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    const text = (result.content as Array<{ text: string }>)[0].text;
     expect(text).toContain("arts-mini (this machine): 1 working · 2 live sessions · projects: /Users/you/dev/openscout");
     expect(text).toContain("archie: quiet · projects: /home/guest/renders/arsenal-x");
     expect(text).toContain(" · Scout 0.10.0 is behind this machine's 0.11.2; run `scout update` there");
@@ -3508,7 +3509,7 @@ describe("swarm follow links", () => {
     }, { OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://scout.test" });
     const result = await client.callTool({ name: "ask", arguments: { to: "id:child", body: "Review", replyMode: "none", ...args } });
     expect(result.isError).not.toBe(true);
-    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    const text = (result.content as Array<{ text: string }>)[0].text;
     return { links: (result.structuredContent as { links: Record<string, string | null> }).links, text };
   }
 
@@ -3549,14 +3550,14 @@ describe("swarm follow links", () => {
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({ swarm: true, swarmUrl: "http://scout.test/swarms/work-1",
       links: { swarm: "http://scout.test/swarms/work-1" } });
-    expect((result.content as Array<{ text: string }>).at(-1)!.text).toBe("Follow the swarm: http://scout.test/swarms/work-1");
+    expect(required((result.content as Array<{ text: string }>).at(-1), "result").text).toBe("Follow the swarm: http://scout.test/swarms/work-1");
   });
 });
 
 test("pending reply subscriptions coalesce retries by canonical flight and release terminal ownership", async () => {
   const flight = { id: "retry-flight", invocationId: "retry-invocation", requesterId: "operator", targetAgentId: "worker", state: "running" as const };
   let waits = 0;
-  let complete!: (flight: any) => void;
+  const { promise: pendingFlight, resolve: complete } = Promise.withResolvers<import("../lib/core/broker/transport.ts").ScoutFlightRecord>();
   let terminal = false;
   const { client } = await connectTestServer({
     resolveSenderId: async () => "operator",
@@ -3565,7 +3566,7 @@ test("pending reply subscriptions coalesce retries by canonical flight and relea
     waitForFlight: async () => {
       waits++;
       if (terminal) return { ...flight, state: "completed", output: "late result" };
-      return new Promise(resolve => { complete = resolve; });
+      return pendingFlight;
     },
   }, { OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1" });
   const replies: unknown[] = [];
@@ -3596,7 +3597,7 @@ test("reply coalescing is per MCP server and disconnect cancels only its owned w
     resolveBrokerUrl: () => "http://broker.test",
     askAgentById: async () => ({ usedBroker: true, conversationId: "conversation", messageId: "message", flight }),
     waitForFlight: async (_url: string, _id: string, options?: { signal?: AbortSignal }) => {
-      const signal = options!.signal!;
+      const signal = required(options?.signal, "signal");
       signals.push(signal);
       return new Promise<never>((_resolve, reject) => {
         signal.addEventListener("abort", () => { cancellations++; reject(signal.reason); }, { once: true });
@@ -3655,7 +3656,7 @@ describe("two-verb MCP contract", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ requestId: "stable", senderId: "sender", body: "payload", replyMode: "notify", task: { version: 1 } });
     for (const key of ["operator", "fyi", "ref", "continue", "cancel", "notify", "defaultAction", "options", "window", "permission", "because", "skill", "subject"] as const)
-      if (key in route) expect((calls[0]!.task as any)[key]).toEqual((route as any)[key]);
+      if (key in route) expect((calls[0].task as Record<string, unknown>)[key]).toEqual((route as Record<string, unknown>)[key]);
   });
   test.each([
     { to: "worker", operator: true },
@@ -3700,7 +3701,7 @@ describe("two-verb MCP contract", () => {
 
 test("show MCP is discoverable and sends local path, caption and resolved caller", async () => {
   const originalFetch = globalThis.fetch;
-  const requests: Array<{ path: string; body: any }> = [];
+  const requests: Array<{ path: string; body: Record<string, unknown> & { caller: { currentDirectory: string; actorId?: string; metadata?: object } } }> = [];
   try {
     globalThis.fetch = (async (input, init) => {
       requests.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
@@ -3723,7 +3724,7 @@ test("show, post and notify MCP act from the caller's directory when the server 
   tempPaths.add(project);
   mkdirSync(join(project, "brief"));
   writeFileSync(join(project, "brief", "README.md"), "# Project brief\n\nReady to review.\n");
-  const requests: Array<{ path: string; body: any }> = [];
+  const requests: Array<{ path: string; body: Record<string, unknown> & { caller: { currentDirectory: string; actorId?: string; metadata?: object } } }> = [];
   const senders: string[] = [];
   try {
     globalThis.fetch = (async (input, init) => {
@@ -3748,10 +3749,10 @@ test("show, post and notify MCP act from the caller's directory when the server 
 
     expect(senders).toEqual([project, project, project, "/tmp/openscout-test/nested", "/tmp/openscout-test"]);
     const [brief, post, , nested, blank] = requests;
-    expect(brief!.body).toMatchObject({ path: join(project, "brief", "README.md"), title: "Project brief", caller: { currentDirectory: project } });
-    expect(post!.body).toMatchObject({ file: "shot.png", caller: { currentDirectory: project } });
-    expect(nested!.body.caller.currentDirectory).toBe("/tmp/openscout-test/nested");
-    expect(blank!.body.caller.currentDirectory).toBe("/tmp/openscout-test");
+    expect(brief.body).toMatchObject({ path: join(project, "brief", "README.md"), title: "Project brief", caller: { currentDirectory: project } });
+    expect(post.body).toMatchObject({ file: "shot.png", caller: { currentDirectory: project } });
+    expect(nested.body.caller.currentDirectory).toBe("/tmp/openscout-test/nested");
+    expect(blank.body.caller.currentDirectory).toBe("/tmp/openscout-test");
     // The runtime's schemas are strict: the directory travels only inside caller.
     for (const request of requests) expect(request.body).not.toHaveProperty("currentDirectory");
   } finally { globalThis.fetch = originalFetch; }
@@ -3759,7 +3760,7 @@ test("show, post and notify MCP act from the caller's directory when the server 
 
 test("a remote principal cannot choose the directory show and post publish from", async () => {
   const originalFetch = globalThis.fetch;
-  const requests: any[] = [];
+  const requests: { caller: { currentDirectory: string } }[] = [];
   try {
     globalThis.fetch = (async (_input, init) => {
       requests.push(JSON.parse(String(init?.body)));
@@ -3877,7 +3878,7 @@ test("show MCP does not expose visibility to a remote principal or the read-only
 
 test("room writes over MCP send this session's agent id and never the operator", async () => {
   const originalFetch = globalThis.fetch;
-  const requests: Array<{ path: string; body: any }> = [];
+  const requests: Array<{ path: string; body: Record<string, unknown> & { caller: { currentDirectory: string; actorId?: string; metadata?: object } } }> = [];
   try {
     globalThis.fetch = (async (input, init) => {
       requests.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
@@ -3902,7 +3903,7 @@ test("room writes over MCP send this session's agent id and never the operator",
 
 test("post MCP carries its posting guidance and sends text, file, links and caller", async () => {
   const originalFetch = globalThis.fetch;
-  const requests: Array<{ path: string; body: any }> = [];
+  const requests: Array<{ path: string; body: Record<string, unknown> & { caller: { currentDirectory: string; actorId?: string; metadata?: object } } }> = [];
   try {
     globalThis.fetch = (async (input, init) => {
       requests.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });

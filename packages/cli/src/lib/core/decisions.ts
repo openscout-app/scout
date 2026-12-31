@@ -34,7 +34,7 @@ export function renderDecisionView(view: OperatorCardView): string {
     if (card.reason) lines.push(`  reason: ${card.reason}`);
     lines.push(`  answers: ${card.answers.map((answer) => answer.label).join(" / ")}`);
   }
-  if (view.requests?.length) lines.push(`  asked for more ${view.requests.length}×${view.requests.at(-1)?.note ? `: ${view.requests.at(-1)!.note}` : ""}`);
+  if (view.requests?.length) lines.push(`  asked for more ${view.requests.length}×${view.requests.at(-1)?.note ? `: ${view.requests.at(-1)?.note}` : ""}`);
   if (view.answer) lines.push(`  answer (${view.answer.by}): ${view.answer.text}`);
   return lines.join("\n");
 }

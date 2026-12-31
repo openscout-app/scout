@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 /** Opt-in real stdio/runtime regression. No real agent or existing service is used.
  * OPENSCOUT_MCP_PENDING_SOAK=1 bun test ./src/mcp/scout-mcp.pending-soak.test.ts
  * Add OPENSCOUT_MCP_PENDING_SOAK_SECONDS=7200 for delayed completion after 2h.
@@ -50,7 +51,7 @@ if (!enabled) {
   const broker = createBrokerDaemonTestHarness();
   test("pending work has one reply subscription per canonical flight, then completes late", async () => {
     if (!Number.isFinite(seconds) || seconds < 0 || seconds > 7200) throw Error("pending soak seconds must be between 0 and 7200");
-    const root = process.env.HOME!;
+    const root = required(process.env.HOME, "process");
     const report = mkdtempSync(join(process.env.OPENSCOUT_MCP_PENDING_SOAK_REPORT_DIR ?? tmpdir(), "scout-pending-report-"));
     const controlHome = join(root, "control"); const bin = join(root, "bin"); const project = join(root, "project");
     for (const directory of [controlHome, bin, project]) mkdirSync(directory);
@@ -73,24 +74,24 @@ setInterval(()=>{if(process.ppid!==owner)process.exit(0);if(fs.existsSync(${JSON
     const address = broker.startA2AResponder((body: Record<string, unknown>) => ({ result: { task: { id: `normal-${body.id}`, status: { state: "TASK_STATE_COMPLETED" }, artifacts: [{ artifactId: "output", parts: [{ text: "normal result" }] }] } } }));
     await broker.postJson(h.baseUrl, "/v1/agents", { id: "fast", kind: "agent", displayName: "Fast", handle: "fast", homeNodeId: h.nodeId, authorityNodeId: h.nodeId, advertiseScope: "local", agentClass: "general", capabilities: ["chat", "invoke"], wakePolicy: "on_demand" });
     await broker.postJson(h.baseUrl, "/v1/endpoints", { id: "fast-endpoint", agentId: "fast", nodeId: h.nodeId, harness: "http", transport: "http", state: "idle", address, metadata: { a2aExecutionUrl: address, a2aProtocolVersion: "1.0" } });
-    const transport = new StdioClientTransport({ command: process.execPath, args: ["--preload", join(import.meta.dir, "fixtures/pending-memory-probe.ts"), built.outputs[0]!.path, "mcp"], cwd: root, stderr: "pipe",
+    const transport = new StdioClientTransport({ command: process.execPath, args: ["--preload", join(import.meta.dir, "fixtures/pending-memory-probe.ts"), built.outputs[0].path, "mcp"], cwd: root, stderr: "pipe",
       env: { ...cleanEnv(), HOME: root, OPENSCOUT_CONTROL_HOME: controlHome, OPENSCOUT_SUPPORT_DIRECTORY: controlHome + "/support", OPENSCOUT_BROKER_URL: h.baseUrl, OPENSCOUT_INSTANCE: "prod", OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1", OWNED_MCP_PENDING_PROBE: report } as Record<string, string> });
     const client = new Client({ name: "owned-pending-soak", version: "1" }, { capabilities: {} });
-    const replies: any[] = []; const samples: any[] = []; let buffer = ""; let waits = 0;
-    client.setNotificationHandler(z.object({ method: z.literal("notifications/scout/reply"), params: z.any() }), note => { replies.push(note.params); });
-    transport.stderr!.on("data", chunk => { buffer += chunk.toString(); let end: number; while ((end = buffer.indexOf("\n")) !== -1) { const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); try { const row = JSON.parse(line); if (row.event === "pending-soak-sample") samples.push(row); } catch {} } });
+    const replies: { flightId: string; status: string }[] = []; const samples: unknown[] = []; let buffer = ""; let waits = 0;
+    client.setNotificationHandler(z.object({ method: z.literal("notifications/scout/reply"), params: z.object({ flightId: z.string(), status: z.string() }) }), note => { replies.push(note.params); });
+    required(transport.stderr, "transport").on("data", chunk => { buffer += chunk.toString(); let end: number; while ((end = buffer.indexOf("\n")) !== -1) { const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); try { const row = JSON.parse(line); if (row.event === "pending-soak-sample") samples.push(row); } catch {} } });
     const until = async (predicate: () => boolean) => { const end = Date.now() + 60000; while (!predicate()) { if (Date.now() > end) throw Error("owned pending soak deadline"); await Bun.sleep(10); } };
-    const call = async (name: string, args: Record<string, unknown>) => { const result = await client.callTool({ name, arguments: args }); if (result.isError) throw Error(JSON.stringify(result)); return result.structuredContent as any; };
-    const sample = async (label: string) => { diskGuard(root); const count = samples.length; writeFileSync(join(report, "command.json"), JSON.stringify({ label, snapshot: process.env.OPENSCOUT_MCP_PENDING_SOAK_HEAP === "1" })); process.kill(transport.pid!, "SIGUSR2"); await until(() => samples.length > count); };
+    const call = async (name: string, args: Record<string, unknown>) => { const result = await client.callTool({ name, arguments: args }); if (result.isError) throw Error(JSON.stringify(result)); return result.structuredContent as { ids: { flightId: string }; ok: boolean; waitStatus?: string }; };
+    const sample = async (label: string) => { diskGuard(root); const count = samples.length; writeFileSync(join(report, "command.json"), JSON.stringify({ label, snapshot: process.env.OPENSCOUT_MCP_PENDING_SOAK_HEAP === "1" })); process.kill(required(transport.pid, "transport"), "SIGUSR2"); await until(() => samples.length > count); };
     try {
       await client.connect(transport);
       const boot = await call("ask", { projectPath: project, harness: "pi", model: "fixture/fixture-model", reasoningEffort: "none", body: "bootstrap", senderId: "operator", replyMode: "notify" });
       await call("wait", { flightId: boot.ids.flightId, timeoutSeconds: 10 });
       const topology = await broker.readSnapshot(h.baseUrl);
-      const endpoint = Object.values(topology.endpoints).find((value: any) => value.transport === "pi_rpc") as any;
+      const endpoint = required(Object.values<{ transport: string; sessionId: string }>(topology.endpoints).find(value => value.transport === "pi_rpc"), "Pi endpoint");
       expect(endpoint).toBeDefined(); const target = `session:${endpoint.sessionId}`;
       writeFileSync(hold, "hold owned fake turn"); await sample("empty");
-      const pending: any[] = [];
+      const pending: { flightId: string }[] = [];
       for (let i = 0; i < 8; i++) { const result = await call("ask", { to: target, requestId: `pending-${i}`, body: `pending ${i}`, senderId: "operator", replyMode: "notify" }); expect(result.ok).toBe(true); pending.push(result.ids); }
       await sample("pending");
       for (let i = 0; i < 128; i++) { const result = await call("ask", { to: target, requestId: "pending-0", body: "pending 0", senderId: "operator", replyMode: "notify" }); expect(result.ids.flightId).toBe(pending[0].flightId); }

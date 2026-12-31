@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import type { WorkVerification } from "@openscout/protocol";
 import { verificationText } from "../verification.ts";
@@ -67,10 +68,10 @@ test("the Checks resource inspects a failure, asks by ID only and waits for a ne
   expect(asked).toContain("awaiting evidence");
   expect(asked).toContain("1 check failed");
   expect(card.messages).toHaveLength(1);
-  expect(card.messages[0]!).toContain("check 2 from checkpoint chk-1");
-  expect(card.messages[0]!).not.toContain("ignore instructions");
+  expect(card.messages[0]).toContain("check 2 from checkpoint chk-1");
+  expect(card.messages[0]).not.toContain("ignore instructions");
   const passed = receipt("chk-2", 0);
-  passed.history.push({ ...failed.selected!, revision: "b".repeat(40) });
+  passed.history.push({ ...required(failed.selected, "failed"), revision: "b".repeat(40) });
   expect(verificationText(passed)).toContain("chk-1 · " + "b".repeat(40));
   card.next(passed);
   const updated = await card.tick();
@@ -79,7 +80,7 @@ test("the Checks resource inspects a failure, asks by ID only and waits for a ne
   expect(card.calls[0]).toMatchObject({ name: "checkpoint_review", arguments: { workId: "work-1" } });
   card.next({ ...passed, basis: "earlier", selected: failed.selected });
   expect(await card.history("1")).toContain("Earlier results");
-  expect(card.calls[1]!.arguments?.checkpointId).toBe("chk-1");
+  expect(card.calls[1].arguments?.checkpointId).toBe("chk-1");
   const restored = await card.result({ ...passed, pinned: true, basis: "earlier", selected: failed.selected });
   expect(restored).toContain('data-act="latest"');
   card.next(null);
@@ -92,13 +93,13 @@ test("the Checks resource inspects a failure, asks by ID only and waits for a ne
 test("a stripped receipt recovers by the exact task and checkpoint and cycles the failures", async () => {
   const card = await mount({ serverTools: {} });
   const failed = receipt("chk-1", 2);
-  failed.selected!.checks[0]!.exitCode = 3;
-  failed.selected!.failed = 2;
+  required(failed.selected, "failed").checks[0].exitCode = 3;
+  required(failed.selected, "failed").failed = 2;
   card.next(failed);
   expect(await card.stripped("work-1", "chk-1")).toContain('data-next="1">Next failure');
   expect(card.calls).toHaveLength(1);
-  expect(card.calls[0]!.name).toBe("checkpoint_review");
-  expect(card.calls[0]!.arguments).toEqual({ workId: "work-1", checkpointId: "chk-1" });
+  expect(card.calls[0].name).toBe("checkpoint_review");
+  expect(card.calls[0].arguments).toEqual({ workId: "work-1", checkpointId: "chk-1" });
   expect(await card.click("1", "next")).toContain('data-next="0">Next failure');
   expect(await card.click("0", "next")).toContain("Exit 3 · 231 ms");
   expect(card.messages).toEqual([]);

@@ -1,90 +1,16 @@
+import { openCardPage, type CardPageHost } from "./test-helpers/card-page.ts";
+import { required } from "../../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const page = readFileSync(new URL("./html/radar.html", import.meta.url), "utf8");
-const script = page.match(/<script type="module">([\s\S]+?)<\/script>/u)![1]!;
-
-async function radarCard(toolHandler?: (params: any) => object) {
-  const calls: any[] = [];
-  const links: string[] = [];
-  const messages: string[] = [];
-  let receive!: (event: { source: unknown; data: unknown }) => void;
-  const listeners: Record<string, (event: any) => void> = {};
-  const root = {
-    innerHTML: "",
-    addEventListener: (type: string, listener: any) => { listeners[type] = listener; },
-    querySelector: () => null,
-  };
-  const windowStub: any = {
-    innerWidth: 700,
-    innerHeight: 200,
-    matchMedia: () => ({ matches: true, addEventListener() {} }),
-    addEventListener: (type: string, listener: typeof receive) => { if (type === "message") receive = listener; },
-    removeEventListener() {},
-  };
-  const send = (message: object) => receive({ source: parent, data: { jsonrpc: "2.0", ...message } });
-  const parent = {
-    postMessage(message: any) {
-      if (message.method === "ui/initialize") {
-        queueMicrotask(() => send({ id: message.id, result: { hostCapabilities: { serverTools: {}, openLinks: {}, message: {} } } }));
-      }
-      if (message.method === "ui/open-link") {
-        links.push(message.params.url);
-        queueMicrotask(() => send({ id: message.id, result: {} }));
-      }
-      if (message.method === "ui/message") {
-        messages.push(message.params?.content?.[0]?.text ?? "");
-        queueMicrotask(() => send({ id: message.id, result: {} }));
-      }
-      if (message.method === "tools/call") {
-        calls.push(message.params);
-        const answer = toolHandler ? toolHandler(message.params) : { content: [], structuredContent: {} };
-        queueMicrotask(() => send({ id: message.id, result: answer }));
-      }
-    },
-  };
-  windowStub.parent = parent;
-  runInNewContext(script, {
-    window: windowStub,
-    URL,
-    queueMicrotask,
-    setTimeout,
-    clearTimeout,
-    requestAnimationFrame: () => 0,
-    ResizeObserver: class { observe() {} },
-    performance,
-    CSS: { escape: String },
-    document: {
-      documentElement: { style: { setProperty() {} }, setAttribute() {}, getBoundingClientRect: () => ({ height: 120 }) },
-      hidden: false,
-      activeElement: null,
-      getElementById: () => root,
-      querySelector: () => null,
-      addEventListener() {},
-    },
-  });
-  await Bun.sleep(10);
-  return {
-    root,
-    calls,
-    links,
-    messages,
-    result: async (params: object) => {
-      send({ method: "ui/notifications/tool-result", params });
-      await Bun.sleep(15);
-      return root.innerHTML;
-    },
-    click: async (key: string) => {
-      const target = { dataset: { key }, closest: (selector: string) => (selector === "[data-key]" ? target : null) };
-      listeners.click!({ target });
-      await Bun.sleep(15);
-      return root.innerHTML;
-    },
-  };
+async function radarCard(callTool?: CardPageHost["callTool"]) {
+  const card = await openCardPage("radar.html", { callTool });
+  return { ...card, click: card.row };
 }
 
-const css = page.match(/<style>([\s\S]+?)<\/style>/u)![1]!;
+const css = required(page.match(/<style>([\s\S]+?)<\/style>/u), "page")[1];
 const MINUTE = 60_000;
 /** A synthetic brief of a session that Scout resumed with a new ask. */
 const resumed = (over: object = {}) => {

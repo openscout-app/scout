@@ -69,8 +69,6 @@ export type CallToolParams = { name: string; arguments?: JsonObject; _meta?: Jso
 
 export type ToolInput = { arguments?: JsonObject };
 
-export type ToolCancelled = { reason?: string };
-
 export type HostResult = { isError?: boolean; [key: string]: unknown };
 
 export type RequestOptions = {

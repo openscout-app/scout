@@ -8,10 +8,11 @@ function isolated(root: string): NodeJS.ProcessEnv {
   return { ...env, HOME: root, SCOUT_HOME: join(root, "scout"), OPENSCOUT_HOME: join(root, "legacy"),
     OPENSCOUT_SUPPORT_DIRECTORY: join(root, "support"), OPENSCOUT_INSTANCE: "prod", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
 }
-async function childProbe(args: string[], env: NodeJS.ProcessEnv, run: (child: ReturnType<typeof Bun.spawn>, response: (id: number) => Promise<any>) => Promise<void>) {
+type Frame = { id: number; result: { serverInfo: { name: string }; tools: { name: string }[]; isError?: boolean } };
+async function childProbe(args: string[], env: NodeJS.ProcessEnv, run: (child: Bun.Subprocess<"pipe", "pipe", "pipe">, response: (id: number) => Promise<Frame>) => Promise<void>) {
   const child = Bun.spawn([process.execPath, ...args], { env, detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const stderr = new Response(child.stderr).text();
-  const messages: any[] = [];
+  const messages: Frame[] = [];
   const output = (async () => {
     let buffer = "";
     const reader = child.stdout.getReader();
@@ -47,13 +48,13 @@ async function childProbe(args: string[], env: NodeJS.ProcessEnv, run: (child: R
   }
   return messages;
 }
-function send(child: ReturnType<typeof Bun.spawn>, message: unknown) { (child.stdin as any).write(JSON.stringify(message) + "\n"); }
+function send(child: Bun.Subprocess<"pipe", "pipe", "pipe">, message: unknown) { child.stdin.write(JSON.stringify(message) + "\n"); }
 
 test("public MCP factory import starts no listener, socket, timer, worker, child or runtime contact", async () => {
   const root = mkdtempSync(join(tmpdir(), "scout-pure-mcp-"));
   try {
-    const messages = await childProbe([resolve(import.meta.dir, "test-helpers/import-purity.ts")], isolated(root), async (child) => { (child.stdin as any).end(); });
-    expect(messages).toEqual([{ imported: true, effects: [] }]);
+    const messages = await childProbe([resolve(import.meta.dir, "test-helpers/import-purity.ts")], isolated(root), async (child) => { child.stdin.end(); });
+    expect<unknown>(messages).toEqual([{ imported: true, effects: [] }]);
     expect(readdirSync(root)).toEqual([]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -71,7 +72,7 @@ for (const mode of ["mcp", "channel"] as const) for (const shutdown of ["EOF", "
       return Response.json({ items: [], hasMore: false });
     }
     if (path === "/v1/messages") return Response.json([]);
-    if (path === "/v1/endpoints") { endpointStates.push((await request.json() as any).state); return Response.json({ ok: true }); }
+    if (path === "/v1/endpoints") { endpointStates.push((await request.json() as { state: string }).state); return Response.json({ ok: true }); }
     if (path === "/v1/inbox/stream") return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(": fixture\n\n")); }, cancel() { streamCancelled = true; } }), { headers: { "content-type": "text/event-stream" } });
     throw new Error(`unexpected fixture request ${path}`);
   } });
@@ -93,12 +94,12 @@ for (const mode of ["mcp", "channel"] as const) for (const shutdown of ["EOF", "
       send(child, { jsonrpc: "2.0", method: "notifications/initialized" });
       send(child, { jsonrpc: "2.0", id: 2, method: "tools/list" });
       const tools = (await response(2)).result.tools;
-      expect(tools.some((t: any) => t.name === (mode === "mcp" ? "current_reply_context" : "send"))).toBe(true);
+      expect(tools.some((t) => t.name === (mode === "mcp" ? "current_reply_context" : "send"))).toBe(true);
       // The channel server still answers its legacy name scout_send.
       send(child, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: mode === "mcp" ? "current_reply_context" : "scout_send", arguments: {} } });
       const called = (await response(3)).result;
       expect(called.isError === true).toBe(mode === "channel"); // channel validates the request, without sending a message
-      if (shutdown === "EOF") (child.stdin as any).end(); else child.kill("SIGTERM");
+      if (shutdown === "EOF") child.stdin.end(); else child.kill("SIGTERM");
     });
     if (mode === "channel") { expect(endpointStates).toContain("active"); expect(endpointStates).toContain("offline"); expect(streamCancelled).toBe(true); }
   } finally { broker.stop(true); rmSync(root, { recursive: true, force: true }); }

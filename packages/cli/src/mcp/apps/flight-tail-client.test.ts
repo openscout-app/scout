@@ -1,9 +1,10 @@
+import { required } from "../../lib/shared/errors.ts";
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import type { LedgerRow, WorkLedger } from "./ledger-row.ts";
 
-const script = readFileSync(new URL("./html/flight-tail.html", import.meta.url), "utf8").match(/<script type="module">([\s\S]+?)<\/script>/u)![1]!;
+const script = required(readFileSync(new URL("./html/flight-tail.html", import.meta.url), "utf8").match(/<script type="module">([\s\S]+?)<\/script>/u), "readFileSync")[1];
 const timers = new Set<ReturnType<typeof setTimeout>>();
 afterEach(() => { for (const timer of timers) clearTimeout(timer); timers.clear(); });
 
@@ -17,25 +18,26 @@ const row = (key: string, over: Partial<LedgerRow> = {}): LedgerRow => ({
  * asks for, zero included. The card's own waits run 100 times faster.
  */
 async function workCard(answers: Array<WorkLedger | { plan: object } | Error>, { honours = true, chats = false } = {}) {
-  const calls: any[] = [];
+  type Call = { name: string; arguments: Record<string, unknown> };
+  const calls: Call[] = [];
   const said: string[] = [];
   const heights: number[] = [];
   const links: string[] = [];
-  let receive!: (event: { source: unknown; data: unknown }) => void;
-  const listeners: Record<string, (event: any) => void> = {};
-  const root = { innerHTML: "", addEventListener: (type: string, listener: any) => { listeners[type] = listener; }, querySelector: () => null };
+  let receive: (event: { source: unknown; data: unknown }) => void = () => { throw new Error("No card listener"); };
+  const listeners: Record<string, (event: unknown) => void> = {};
+  const root = { innerHTML: "", addEventListener: (type: string, listener: (event: unknown) => void) => { listeners[type] = listener; }, querySelector: () => null };
   // 34px for a card with rows, 24px for one line, nothing for an empty card.
   const measured = () => (root.innerHTML.includes("l-rows") ? 34 : root.innerHTML.includes("l-note") ? 24 : 0);
-  const windowStub: any = { innerWidth: 700, innerHeight: 150, addEventListener: (_: string, listener: typeof receive) => { receive = listener; } };
+  const windowStub = { parent: undefined as unknown, innerWidth: 700, innerHeight: 150, addEventListener: (_: string, listener: typeof receive) => { receive = listener; } };
   const send = (message: object) => receive({ source: parent, data: { jsonrpc: "2.0", ...message } });
-  const parent = { postMessage(message: any) {
+  const parent = { postMessage(message: { method: string; id: number; params: Call & { height: number; url: string; content: { text: string }[] } }) {
     if (message.method === "ui/initialize") queueMicrotask(() => send({ id: message.id, result: { hostCapabilities: { serverTools: {}, openLinks: {}, ...(chats && { message: {} }) } } }));
     if (message.method === "ui/open-link") { links.push(message.params.url); queueMicrotask(() => send({ id: message.id, result: {} })); }
     if (message.method === "ui/message") { said.push(message.params.content[0].text); queueMicrotask(() => send({ id: message.id, result: {} })); }
     if (message.method === "ui/notifications/size-changed") { heights.push(message.params.height); if (honours) windowStub.innerHeight = message.params.height; }
     if (message.method !== "tools/call") return;
     calls.push(message.params);
-    const answer = answers.length > 1 ? answers.shift()! : answers[0]!;
+    const answer = answers.length > 1 ? required(answers.shift(), "answers") : answers[0];
     queueMicrotask(() => send({ id: message.id, result: answer instanceof Error ? { isError: true, content: [] } : { content: [], structuredContent: "plan" in answer ? answer : { ledger: answer } } }));
   } };
   windowStub.parent = parent;
@@ -55,7 +57,7 @@ async function workCard(answers: Array<WorkLedger | { plan: object } | Error>, {
     result: async (params: object) => { send({ method: "ui/notifications/tool-result", params }); await settle(); return root.innerHTML; },
     click: async (key: string) => {
       const target = { dataset: { key }, closest: (selector: string) => (selector === "[data-key]" ? target : null) };
-      listeners.click!({ target });
+      listeners.click({ target });
       await settle(5);
       return root.innerHTML;
     },
@@ -203,13 +205,13 @@ const task = (key: string, needs: string[] = [], over: object = {}) => ({
   key, workId: `work-${key}`, title: `Task ${key}`, stage: null, lane: null, host: null, harness: "claude", model: null, summary: `Scope of ${key}.`,
   needs: needs.map((need) => `work-${need}`), feedsBackTo: [] as string[], unmetNeeds: [] as string[], contextPaths: [], readiness: needs.length ? "waiting" : "ready", ...over,
 });
-const boardPlan = (tasks: object[]) => ({ senderId: "agent.lead", rootWorkId: "swarm-1", parentWorkId: null, title: "Ship the importer", summary: "Import old boards.", deputizeLead: false, localHost: "workstation", tasks, readyWorkIds: [], backEdges: [] });
+const boardPlan = <T extends object>(tasks: T[]) => ({ senderId: "agent.lead", rootWorkId: "swarm-1", parentWorkId: null, title: "Ship the importer", summary: "Import old boards.", deputizeLead: false, localHost: "workstation", tasks, readyWorkIds: [], backEdges: [] });
 const relay = boardPlan([
   task("design", [], { stage: "Design", lane: "workstation", host: "workstation", model: "claude-opus-5-6" }),
   task("review", ["design"], { stage: "Review", lane: "build-host", host: "build-host", harness: "codex", feedsBackTo: ["work-design"] }),
   task("build", ["review"], { stage: "Build", lane: "build-host", host: "build-host", harness: "codex" }),
 ]);
-const stands = (...readiness: string[]) => ({ plan: { rootWorkId: "swarm-1", title: "Ship the importer", tasks: relay.tasks.map((entry: any, i) => ({ key: entry.key, workId: entry.workId, readiness: readiness[i], unmetNeeds: [], summary: null, updatedAt: 1 })) } });
+const stands = (...readiness: string[]) => ({ plan: { rootWorkId: "swarm-1", title: "Ship the importer", tasks: relay.tasks.map((entry, i) => ({ key: entry.key, workId: entry.workId, readiness: readiness[i], unmetNeeds: [], summary: null, updatedAt: 1 })) } });
 
 test("a dry run draws every worker and the last step as a preview, and never says that anything was sent", async () => {
   const card = await workCard([listed(row("a"))], { chats: true });
@@ -298,7 +300,7 @@ test("a long plan lists eight stages until the rest are asked for", async () => 
   const names = Array.from({ length: 12 }, (_, i) => `t${i + 1}`);
   const card = await workCard([new Error("down")]);
   const rows = (html: string) => count(html, 'data-key="row:');
-  const html = await card.result({ structuredContent: boardPlan(names.map((name, i) => task(name, i ? [names[i - 1]!] : []))) });
+  const html = await card.result({ structuredContent: boardPlan(names.map((name, i) => task(name, i ? [names[i - 1]] : []))) });
   expect(rows(html)).toBe(8);
   expect(words(html)).toContain("Show all 12 stages");
   expect(rows(await card.click("more"))).toBe(12);

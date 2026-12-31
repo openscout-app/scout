@@ -10,7 +10,6 @@ import {
   type ScoutDispatchRecord,
   type ScoutFallbackRunRecord,
   type ScoutFallbackRunReport,
-  type ScoutOwnedRuntimeCatalog,
   type ScoutRendezvousRequest,
   type ScoutRendezvousResponse,
 } from "@openscout/protocol";
@@ -175,16 +174,6 @@ export type ScoutBrokerSnapshotResult =
 export type ScoutBrokerTargetedWorkSnapshotResult =
   | { ok: true; found: boolean; snapshot: ScoutBrokerSnapshot }
   | { ok: false; reason: "snapshot_read_failed"; detail: string };
-
-export type ScoutRuntimeCatalogSnapshot = {
-  schemaVersion: "openscout.runtime-catalog-snapshot.v1";
-  catalog: ScoutOwnedRuntimeCatalog;
-  source: "remote" | "persisted" | "bundled";
-  checkedAt: number;
-  nextCheckAt: number;
-  url: string;
-  warnings: string[];
-};
 
 export type BrokerPostJsonOptions<T> = {
   acceptErrorJson?: (value: unknown) => value is T;
@@ -544,19 +533,6 @@ export async function readScoutCapabilityMatrix(
     return await brokerReadJson<ScoutCapabilitySnapshot>(
       baseUrl,
       scoutBrokerPaths.v1.capabilities,
-    );
-  } catch {
-    return null;
-  }
-}
-
-export async function readScoutRuntimeCatalog(
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutRuntimeCatalogSnapshot | null> {
-  try {
-    return await brokerReadJson<ScoutRuntimeCatalogSnapshot>(
-      baseUrl,
-      scoutBrokerPaths.v1.runtimeCatalog,
     );
   } catch {
     return null;

@@ -254,7 +254,7 @@ function repeats(text, shown) {
 	return a === b || a.length >= 16 && b.startsWith(a);
 }
 function sameText(a, b) {
-	return Boolean(a && b) && (repeats(a, b) || repeats(b, a));
+	return Boolean(a && b && (repeats(a, b) || repeats(b, a)));
 }
 function newWords(text, shown) {
 	if (!text || !shown) return text;
@@ -312,7 +312,7 @@ function briefSteps(actions, folders) {
 		const verb = verbOf(row.kind, row.tool), word = verb[status === "running" ? 1 : status === "failed" ? 2 : 0];
 		if (isRedacted(row.text))
 			return { ...base, verb: word, text: `redacted ${verb[3]}`, prose: true, vague: true };
-		const tool = row.tool.split("__").at(-1), named = verb[0] === "Used";
+		const tool = row.tool.split("__").at(-1) ?? row.tool, named = verb[0] === "Used";
 		if (!row.detailed)
 			return named || verb[3] === "query" ? { ...base, verb: word, text: tool, prose: false } : { ...base, verb: word, text: `a ${verb[3]}`, prose: true, vague: true };
 		const target = shortPaths(row.text, folders);
@@ -621,6 +621,9 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 		if (value !== undefined)
 			root.style.setProperty(name, value);
 	}
+}
+function str(value) {
+	return typeof value === "string" ? value.trim() || null : null;
 }
 function esc(text) {
 	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -961,7 +964,7 @@ function briefBody(d) {
 	const open = more && (d.open ?? (!now && !notice));
 	const clamp = more && !open;
 	const p = (cls, html, clamped = false) => `<p class="${cls}${clamped ? " sb-clamp" : ""}">${html}</p>`;
-	const words = lead ? notice?.tone === "ask" ? p("sb-rest", inline(now), clamp) : p("sb-now", inline(lead)) + (rest ? p("sb-rest", inline(rest), clamp) : "") : b && !notice && !said ? p("sb-dim", isRedacted(rawIntent) ? "The latest update is redacted." : "No recent update to show.") : "";
+	const words = lead ? notice?.tone === "ask" ? p("sb-rest", inline(now ?? lead), clamp) : p("sb-now", inline(lead)) + (rest ? p("sb-rest", inline(rest), clamp) : "") : b && !notice && !said ? p("sb-dim", isRedacted(rawIntent) ? "The latest update is redacted." : "No recent update to show.") : "";
 	const facts = (list) => list.length ? `<dl class="sb-facts">${list.join("")}</dl>` : "";
 	const alert = notice ? `<div class="sb-ask${notice.tone === "bad" ? " sb-bad" : ""}">${notice.label ? `<b>${esc(notice.label)}</b>` : ""}${notice.text ? `<p class="sb-exact">${esc(notice.text)}</p>` : ""}</div>` : "";
 	const label = more ? digest(steps, changed, others.length, state) : "";
@@ -1048,7 +1051,6 @@ card.onSelect = (k) => {
 	if (k)
 		act(k);
 };
-var str = (v) => typeof v === "string" && v.trim() ? v.trim() : null;
 var cut = (v, max = 44) => {
 	const s = (v ?? "").replace(/\s+/g, " ").trim();
 	return !s ? null : s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
@@ -1067,11 +1069,11 @@ var placeName = (repo, br, cwd) => {
 };
 var titleOf = (title, goal) => {
 	const t = humanText(title), g = cut(humanText(goal), 120), start = t?.replace(/(?:…|\.{3})$/, "");
-	return !t || g && start !== t && g.length > t.length && g.startsWith(start) ? g : t;
+	return !t || g && start !== t && g.length > t.length && g.startsWith(start ?? "") ? g : t;
 };
 var refOf = (id, nodeId = null) => {
 	const n = str(id?.nodeId) ?? nodeId;
-	return n && str(id?.harness) && str(id?.nativeSessionId) ? `${n}/${id.harness}/${id.nativeSessionId}` : null;
+	return n && id && str(id.harness) && str(id?.nativeSessionId) ? `${n}/${id.harness}/${id.nativeSessionId}` : null;
 };
 var keyOf = (s) => s.identity?.nativeSessionId ? `${s.host ?? ""}|${s.identity.harness ?? ""}|${s.identity.nativeSessionId}` : `${s.host ?? ""}|${s.title ?? s.cwd ?? "s"}`;
 var pathOf = (id, host = null) => {
@@ -1201,8 +1203,8 @@ function hydrate(res, asked) {
 		view = { kind: "session", brief: sc, ref: refOf(sc.identity) ?? str(input.ref), host: str(input.on) };
 	} else if (sc.mode === "fleet" || Array.isArray(sc.workingNow) || Array.isArray(sc.waitingOnOperator)) {
 		mode = "fleet";
-		const list = [...sc.waitingOnOperator ?? [], ...sc.workingNow ?? [], ...(sc.recentlyFinished ?? []).map((g) => g?.session).filter(Boolean)];
-		const gaps = (sc.cantSee ?? []).map((g) => str(g?.host) && str(g?.why) ? `${g.host}: ${g.why}` : null).filter(Boolean);
+		const list = [...sc.waitingOnOperator ?? [], ...sc.workingNow ?? [], ...(sc.recentlyFinished ?? []).map((g) => g?.session).filter((s) => Boolean(s))];
+		const gaps = (sc.cantSee ?? []).map((g) => str(g?.host) && str(g?.why) ? `${g.host}: ${g.why}` : null).filter((g) => g !== null);
 		view = { kind: "radar", scope: sc.machines?.length ? plural(sc.machines.length, "machine") : "all machines", fleet: true, list, nodeId: null, total: list.length, sweep: null, gaps };
 	} else {
 		mode = "local";

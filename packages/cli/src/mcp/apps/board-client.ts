@@ -6,6 +6,7 @@
  * card is picked for them. Claiming goes through the chat, where Claude calls
  * `task_claim` and reports the holder and expiry, or the conflict.
  */
+import { str } from "./ui-kit.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { openCardLink } from "./work-link.ts";
 import { Card, ROW_CAP, empty, esc, header, noRuntime, more, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
@@ -40,10 +41,6 @@ let loading = false;
 let failure: { text: string; down: boolean } | null = null;
 
 const card = new Card("Board", draw);
-
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
 
 function columnName(id: string | undefined): string | null {
   if (!id) return null;
@@ -116,7 +113,7 @@ function draw(): string {
     : "";
   const visible = (snap.cards ?? []).filter((c) => {
     if (!filter) return true;
-    const col = snap!.columns?.find((x) => x.id === c.column);
+    const col = snap?.columns?.find((x) => x.id === c.column);
     return col?.state !== "done";
   });
   const list = visible.slice(0, ROW_CAP).map((c) => rowOf(c, filter));

@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,7 +34,7 @@ function setup(routes: Record<string, (body: Record<string, unknown>) => Compute
       const fields = (body ?? {}) as Record<string, unknown>;
       if (path !== "/capabilities") sent.push({ path, body: fields });
       if (path === "/capabilities") return { status: 200, body: { reachable: true, leased: true, methods: METHODS } };
-      if (routes[path]) return routes[path]!(fields);
+      if (routes[path]) return routes[path](fields);
       switch (path) {
         case "/drive/begin":
           return { status: 200, body: { leaseId: LEASE, driveToken: TOKEN, consent: "active", targets: ["agent-screen"], tiers: ["read", "act"] } };
@@ -62,7 +63,7 @@ async function connect(computer: ScoutComputerClient) {
   await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
   const call = async (name: string, args: Record<string, unknown>) => {
     const result = await mcp.callTool({ name, arguments: args });
-    return { isError: result.isError, receipt: JSON.parse((result.content as Array<{ text: string }>)[0]!.text) };
+    return { isError: result.isError, receipt: JSON.parse((result.content as Array<{ text: string }>)[0].text) };
   };
   return { call, close: () => mcp.close() };
 }
@@ -88,7 +89,7 @@ describe("recording the agent screen through scua_* tools", () => {
       expect(stopped.receipt.data.writtenAt).toBe(movie);
       expect(readFileSync(out, "utf8")).toBe("movie-bytes");
       // No recordingId: the screen's own recording is stopped.
-      const stop = sent.find((entry) => entry.path === "/screen/record/stop")!;
+      const stop = required(sent.find((entry) => entry.path === "/screen/record/stop"), "sent");
       expect(stop.body.screenId).toBe(SCREEN);
       expect(stop.body.recordingId).toBeUndefined();
     } finally {
@@ -137,7 +138,7 @@ describe("recording the agent screen through scua_* tools", () => {
       // Twelve and a half minutes of recording with no call from the session.
       for (let minute = 0; minute < 25; minute += 1) {
         advance(30_000);
-        await client.renewLeases!();
+        await required(client.renewLeases, "client")();
       }
       const renewals = sent.filter((entry) => entry.path === "/screen/status");
       expect(renewals.length).toBeGreaterThanOrEqual(2);
@@ -153,7 +154,7 @@ describe("recording the agent screen through scua_* tools", () => {
     const { client, sent, advance } = setup();
     await client.driveBegin(begin as Parameters<ScoutComputerClient["driveBegin"]>[0]);
     advance(11 * 60_000);
-    expect(await client.renewLeases!()).toEqual([]);
+    expect(await required(client.renewLeases, "client")()).toEqual([]);
     expect(sent.some((entry) => entry.path === "/screen/status")).toBe(false);
   });
 
@@ -170,7 +171,7 @@ describe("recording the agent screen through scua_* tools", () => {
       await call("scua_layer_open", { record: true });
       ended = true;
       advance(6 * 60_000);
-      const renewals = await client.renewLeases!();
+      const renewals = await required(client.renewLeases, "client")();
       expect(renewals).toEqual([{ leaseId: LEASE, renewed: false, code: "lease_ended" }]);
       const next = await call("scua_layer_record", { action: "stop" });
       expect(next.isError).toBe(true);

@@ -68,8 +68,8 @@ describe("installScoutMcpAppResultMeta", () => {
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([s.connect(a), client.connect(b)]);
     try {
-      const first = (await client.callTool({ name: "card_tool", arguments: {} }))._meta as Record<string, any>;
-      const second = (await client.callTool({ name: "card_tool", arguments: {} }))._meta as Record<string, any>;
+      const first = (await client.callTool({ name: "card_tool", arguments: {} }))._meta as Record<string, unknown> & { [SCOUT_BUILD_META_KEY]: { channel: string } };
+      const second = (await client.callTool({ name: "card_tool", arguments: {} }))._meta as Record<string, unknown> & { [SCOUT_BUILD_META_KEY]: { channel: string } };
       expect([first[SCOUT_BUILD_META_KEY].channel, first[SCOUT_WEB_META_KEY]]).toEqual(["dev", "http://127.0.0.1:24411"]);
       expect([second[SCOUT_BUILD_META_KEY].channel, second[SCOUT_WEB_META_KEY]]).toEqual(["live", "http://127.0.0.1:24412"]);
     } finally {

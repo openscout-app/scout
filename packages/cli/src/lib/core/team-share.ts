@@ -71,7 +71,7 @@ export function describeThreads({ title, threads }: TeamThreads): string {
   const settled = threads.length - open.length;
   const who = ({ by, via }: Words) => (via ? `${via} for ${by}` : by);
   const where = ({ anchor }: TeamThread) => [
-    anchor?.x === undefined ? "" : `at ${Math.round(anchor.x * 100)}% across, ${Math.round(anchor.y! * 100)}% down`,
+    anchor?.x === undefined || anchor.y === undefined ? "" : `at ${Math.round(anchor.x * 100)}% across, ${Math.round(anchor.y * 100)}% down`,
     anchor?.time === undefined ? "" : `at ${Math.floor(anchor.time / 60)}:${String(Math.floor(anchor.time % 60)).padStart(2, "0")}`,
     anchor?.section ? `on passage ${anchor.section}` : "",
   ].filter(Boolean).join(", ");

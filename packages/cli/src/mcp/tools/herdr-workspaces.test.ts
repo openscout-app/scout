@@ -90,7 +90,7 @@ describe("herdr_workspaces", () => {
   test("leads with what is blocked and carries the digest as structured content", async () => {
     const client = await clientFor(dependencies());
     const result = await client.callTool({ name: "herdr_workspaces", arguments: {} });
-    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    const text = (result.content as Array<{ text: string }>)[0].text;
     expect(text).toContain("herdr · openscout — live");
     expect(text.indexOf("Requests")).toBeLessThan(text.indexOf("Grouped by directory"));
     expect(result.structuredContent).toMatchObject({
@@ -107,7 +107,7 @@ describe("herdr_workspaces", () => {
     }));
     const result = await client.callTool({ name: "herdr_workspaces", arguments: {} });
     expect(result.structuredContent).toMatchObject({ available: false, reason: "herdr_unavailable" });
-    expect((result.content as Array<{ text: string }>)[0]!.text).toContain("not evidence that there are no workspaces");
+    expect((result.content as Array<{ text: string }>)[0].text).toContain("not evidence that there are no workspaces");
   });
 
   test("no sessions is an ordinary empty state, distinct from unavailable", async () => {
@@ -116,7 +116,7 @@ describe("herdr_workspaces", () => {
     }));
     const result = await client.callTool({ name: "herdr_workspaces", arguments: {} });
     expect(result.structuredContent).toMatchObject({ available: true, sessions: [] });
-    expect((result.content as Array<{ text: string }>)[0]!.text).toBe("No herdr sessions on this host.");
+    expect((result.content as Array<{ text: string }>)[0].text).toBe("No herdr sessions on this host.");
   });
 
   test("orders sessions by what is waiting and declares its own truncation", async () => {
@@ -145,7 +145,7 @@ describe("herdr_workspaces", () => {
       }),
     }));
     const result = await client.callTool({ name: "herdr_workspaces", arguments: {} });
-    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    const text = (result.content as Array<{ text: string }>)[0].text;
     expect(text).toContain("herdr · parked — not running");
     expect(text).toContain("persisted last-known layout");
   });
@@ -202,7 +202,7 @@ describe("herdrWorkspacesDependencies", () => {
   test("partial empty observations never claim there are no sessions", async () => {
     const client = await clientFor(dependencies({ readDigests: async () => ({ digests: [], available: true, truncated: true }) }));
     const result = await client.callTool({ name: "herdr_workspaces", arguments: {} });
-    expect((result.content as Array<{ text: string }>)[0]!.text).toContain("incomplete observation");
+    expect((result.content as Array<{ text: string }>)[0].text).toContain("incomplete observation");
     expect(result.structuredContent).toMatchObject({ available: true, truncated: true });
   });
 });

@@ -1,3 +1,4 @@
+import { required } from "../shared/errors.ts";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,7 +43,7 @@ function fixture() {
     exists: (path) => path.startsWith(home + "/") && existsSync(path),
     readBundle: (path) => ({ bundleId: ids.get(path) ?? null, version: "1", build: null, executable: null }),
     processes: () => [...running].map(([pid, args]) => ({ pid, args, ppid: 1, command: args, executable: args, elapsedSeconds: 5 })),
-    readServiceDefinition: (path) => ({ label: readFileSync(path, "utf8"), programArguments: [definitions.get(path)!],
+    readServiceDefinition: (path) => ({ label: readFileSync(path, "utf8"), programArguments: [required(definitions.get(path), "definitions")],
       environment: { OPENSCOUT_SUPPORT_DIRECTORY: "/old" } }),
     serviceLabel: "app.openscout", serviceDefinitionPath: join(agents, "app.openscout.plist"),
     launchdJob: () => ({ loaded: true, pid: 72, state: "running" }),
@@ -176,7 +177,7 @@ test("checkout support drift requires both confirmation and force, and changes o
   mkdirSync(join(home, ".git"));
   let supportDirectory = "/old";
   const read = deps.readServiceDefinition;
-  deps.readServiceDefinition = async (path) => ({ ...(await read(path))!, environment: { OPENSCOUT_SUPPORT_DIRECTORY: supportDirectory } });
+  deps.readServiceDefinition = async (path) => ({ ...required((await read(path)), "await"), environment: { OPENSCOUT_SUPPORT_DIRECTORY: supportDirectory } });
   run.replaceSupport = async (_path, value) => { supportDirectory = value; };
   const host = await inspectHostInventory(deps);
   expect(host.facets.runtime.source).toBe("checkout");

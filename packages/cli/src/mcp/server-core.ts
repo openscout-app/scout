@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
@@ -117,10 +118,11 @@ export function createServerCore(options: {
   }
   const resolvedProfile = options.profile
     ?? (!options.toolFilter ? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE) : undefined);
-  const toolFilter = options.toolFilter ?? resolvedProfile!.includes;
+  const toolFilter = options.toolFilter ?? required(resolvedProfile, "MCP profile").includes;
   const baseQueryGrantFilter = resolvedProfile?.queryGrants ?? deriveScoutQueryGrantsFromToolFilter(toolFilter);
-  const queryGrantFilter = options.queryGrantFilter
-    ? (grant: ScoutQueryGrant) => baseQueryGrantFilter(grant) && options.queryGrantFilter!(grant)
+  const filter = options.queryGrantFilter;
+  const queryGrantFilter = filter
+    ? (grant: ScoutQueryGrant) => baseQueryGrantFilter(grant) && filter(grant)
     : baseQueryGrantFilter;
 
   const codex = resolvedProfile?.name === "codex";

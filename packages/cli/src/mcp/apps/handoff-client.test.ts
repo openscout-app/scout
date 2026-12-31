@@ -1,10 +1,11 @@
+import { required } from "../../lib/shared/errors.ts";
 import { afterEach, expect, test } from "bun:test";
 import type { WorkHandoffOfferView, WorkHandoffView } from "@openscout/protocol";
 
 import type { HandoffRead } from "../handoff-text.ts";
 import { openCardPage, type CardPageHost } from "./test-helpers/card-page.ts";
 
-const candidate = (id: string, over: object = {}) => ({ id, name: id[0]!.toUpperCase() + id.slice(1), label: `@${id}`, harness: "codex", model: null, project: "parser", state: "idle", ...over });
+const candidate = (id: string, over: object = {}) => ({ id, name: id[0].toUpperCase() + id.slice(1), label: `@${id}`, harness: "codex", model: null, project: "parser", state: "idle", ...over });
 
 const view = (over: Partial<WorkHandoffView> = {}): WorkHandoffView => ({
   workId: "work-1", title: "Ship the <parser>", state: "working", lead: { id: "fabric", name: "Fabric", harness: "claude" }, claim: null, passes: 0,
@@ -37,7 +38,7 @@ async function show(first: object, host: CardPageHost = {}) {
   await page.result(first);
   return page;
 }
-const acts = (page: Awaited<ReturnType<typeof show>>) => page.calls.filter((call) => call.name === "scout_handoff_act").map((call) => call.arguments!);
+const acts = (page: Awaited<ReturnType<typeof show>>) => page.calls.filter((call) => call.name === "scout_handoff_act").map((call) => call.arguments);
 
 test("opening the card only reads, and picks nobody for the user", async () => {
   const page = await show(answer(view()));
@@ -72,7 +73,7 @@ test("the user picks an agent and the context, and the card offers exactly that 
   await page.press("hand");
   const [first, second] = acts(page);
   expect(first).toMatchObject({ action: "offer", workId: "work-1", to: "harper", leaveOut: ["verification:cp-1"], note: "Mind the \"lexer\"", contextHash: "hash-1" });
-  expect(second).toEqual(first!);
+  expect(second).toEqual(first);
   expect(page.text()).toContain("Sent to Harper");
   expect(page.text()).toContain("Checks Not sent");
 });
@@ -89,7 +90,7 @@ test("a refused offer shows the reason with what stands now, and a new click is 
   await page.press("hand");
   const [first, second] = acts(page);
   expect(second).toMatchObject({ to: "harper", contextHash: "hash-2", leaveOut: ["verification:cp-2"] });
-  expect(second!.requestId).not.toBe(first!.requestId);
+  expect(required(second, "second").requestId).not.toBe(required(first, "first").requestId);
 });
 
 test("a pending offer keeps the lead in place, says how far it got, and can be taken back", async () => {

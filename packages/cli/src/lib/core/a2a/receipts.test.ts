@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -110,7 +111,7 @@ test("remote ask → status → wait uses one send and an instance-local credent
     const lines: string[] = [];
     const context = (outputMode: "plain" | "json") => createScoutCommandContext({ env, outputMode, stdout: line => lines.push(line) });
     await runAskCommand(context("json"), [server.url.href, "--a2a-token", token, "private question"]);
-    expect(JSON.parse(lines.pop()!)).toMatchObject({ transport: "a2a", taskId: "task-42", timedOut: false,
+    expect(JSON.parse(required(lines.pop(), "lines"))).toMatchObject({ transport: "a2a", taskId: "task-42", timedOut: false,
       outputText: "private output", nextAction: "scout wait a2a:task-42" });
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(readFileSync(path, "utf8")).not.toMatch(/private|osa2a_/);
@@ -120,7 +121,7 @@ test("remote ask → status → wait uses one send and an instance-local credent
     await runStatusCommand(context("plain"), ["a2a:task-42"]);
     expect(lines.pop()).toMatch(/task-42.*state=TASK_STATE_WORKING\nprivate output\nNext: scout wait a2a:task-42/);
     await runWaitCommand(context("json"), ["task-42"]);
-    expect(JSON.parse(lines.pop()!)).toMatchObject({ state: "TASK_STATE_COMPLETED", nextAction: null });
+    expect(JSON.parse(required(lines.pop(), "lines"))).toMatchObject({ state: "TASK_STATE_COMPLETED", nextAction: null });
     expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ state: "TASK_STATE_COMPLETED" }]);
     expect(calls).toEqual(["SendMessage", "GetTask", "GetTask"]);
   } finally {
@@ -261,7 +262,7 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
 
     // Bare `scout status shared-42` MUST resolve the local broker handle, never shadowed by remote.
     await runStatusCommand(context("json"), ["shared-42"]);
-    const localStatus = JSON.parse(lines.pop()!);
+    const localStatus = JSON.parse(required(lines.pop(), "lines"));
     expect(localStatus.scope).toBe("broker_snapshot");
     expect(localStatus.work[0]?.id).toBe("shared-42");
     expect(remoteCalls).toEqual(["SendMessage"]);
@@ -272,14 +273,14 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
     // Explicit `scout status a2a:shared-42` routes to remote and sets process.exitCode = 1 on TASK_STATE_FAILED.
     process.exitCode = 0;
     await runStatusCommand(context("json"), ["a2a:shared-42"]);
-    const remoteStatus = JSON.parse(lines.pop()!);
+    const remoteStatus = JSON.parse(required(lines.pop(), "lines"));
     expect(remoteStatus).toMatchObject({ transport: "a2a", taskId: "shared-42", state: "TASK_STATE_FAILED", ok: false });
     expect(process.exitCode).toBe(1);
     expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
 
     // Bare `scout wait shared-42` MUST resolve the local broker handle first.
     await runWaitCommand(context("json"), ["shared-42"]);
-    const localWait = JSON.parse(lines.pop()!);
+    const localWait = JSON.parse(required(lines.pop(), "lines"));
     expect(localWait.found).toBe(true);
     expect(localWait.invocationId).toBe("inv-local-42");
     expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
@@ -295,7 +296,7 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
     // Explicit `a2a:` still resolves directly without requiring the local broker.
     process.exitCode = 0;
     await runStatusCommand(context("json"), ["a2a:shared-42"]);
-    expect(JSON.parse(lines.pop()!)).toMatchObject({ transport: "a2a", taskId: "shared-42" });
+    expect(JSON.parse(required(lines.pop(), "lines"))).toMatchObject({ transport: "a2a", taskId: "shared-42" });
     expect(remoteCalls).toEqual(["SendMessage", "GetTask", "GetTask"]);
   } finally {
     process.exitCode = previousExitCode ?? 0;
@@ -394,7 +395,7 @@ test("bare scout wait fails closed on non-404 /v1/work/runs errors without falli
 
     // Explicit a2a: still routes directly to remote.
     await runWaitCommand(ctx, ["a2a:work-42"]);
-    expect(JSON.parse(lines.pop()!)).toMatchObject({ transport: "a2a", taskId: "work-42", state: "TASK_STATE_COMPLETED" });
+    expect(JSON.parse(required(lines.pop(), "lines"))).toMatchObject({ transport: "a2a", taskId: "work-42", state: "TASK_STATE_COMPLETED" });
     expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
   } finally {
     if (previousBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;

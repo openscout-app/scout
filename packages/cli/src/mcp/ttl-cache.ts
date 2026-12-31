@@ -20,7 +20,10 @@ export function cachedWithTtl<T>(
   for (const [id, entry] of cache) {
     if (entry.expiresAt <= now) cache.delete(id);
   }
-  if (cache.size >= maxEntries) cache.delete(cache.keys().next().value!);
+  if (cache.size >= maxEntries) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
   cache.set(key, { expiresAt: now + ttlMs, promise });
   return promise;
 }

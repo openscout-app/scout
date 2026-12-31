@@ -962,7 +962,7 @@ function rememberCapture(path: string, digest: string, image: DownscaledImage): 
   const evict = capturePreviews.has(path) ? path
     : capturePreviews.size >= 8 ? capturePreviews.keys().next().value : undefined;
   if (evict !== undefined) {
-    clearTimeout(capturePreviews.get(evict)!.expiry);
+    clearTimeout(capturePreviews.get(evict)?.expiry);
     capturePreviews.delete(evict);
   }
   const expiry = setTimeout(() => capturePreviews.delete(path), 60_000);

@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -124,7 +125,7 @@ async function call(client: Client, showId = "show-fixture", _meta?: Record<stri
 function uiMessages(result: CallToolResult): A2UIMessage[] {
   const ui = result._meta?.["org.a2ui/ui"] as { messages?: A2UIMessage[] } | undefined;
   expect(ui?.messages).toHaveLength(3);
-  return ui!.messages!;
+  return required(ui?.messages, "messages");
 }
 
 const fixtureLoader = async () => ({ checkpoint: makeFixtureCheckpoint(), review: REVIEW });
@@ -295,7 +296,7 @@ describe("MCP checkpoint review", () => {
 
   test("missing fields, wrong revisions and oversized evidence return only the fixed invalid sentence", async () => {
     const fixture = makeFixtureCheckpoint();
-    const check = fixture.checks[0]!;
+    const check = fixture.checks[0];
     const invalid: Record<string, unknown> = {
       subject: { ...fixture, subject: undefined },
       missing: { ...fixture, missing: undefined },
@@ -350,7 +351,7 @@ describe("MCP checkpoint review", () => {
     const head = "f".repeat(64);
     const checkpoint = makeFixtureCheckpoint({
       subject: { ...fixture.subject, head, objectFormat: "sha256", base: null, dirty: true },
-      checks: [{ ...fixture.checks[0]!, command: "env -i demo=withheld-value bun test", revision: null }],
+      checks: [{ ...fixture.checks[0], command: "env -i demo=withheld-value bun test", revision: null }],
     });
     await withClient({
       readCheckpointReview: async () => ({ checkpoint, review: { ...REVIEW, outcome: "failed" } }),

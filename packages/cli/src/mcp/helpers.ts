@@ -7,7 +7,6 @@ import {
   type ScoutReplyNotificationParams,
   type ScoutMcpDependencies,
   tailEventsResultSchema,
-  sendRoutingAdviceSchema,
   type ScoutMcpSessionScope,
 } from "./schemas.ts";
 import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./target-text.ts";
@@ -75,30 +74,6 @@ export function createPlainTextContent(
   text: string,
 ): [{ type: "text"; text: string }] {
   return [{ type: "text", text }];
-}
-
-export type SendRoutingAdvice = z.infer<typeof sendRoutingAdviceSchema>;
-
-export function buildSendRoutingAdvice(
-  routingError: string | null | undefined,
-): SendRoutingAdvice | null {
-  if (routingError === "missing_destination") {
-    return {
-      code: "missing_destination",
-      summary: "no destination",
-      nextAction:
-        "Pass one targetAgentId or targetLabel for a DM, or pass channel for a group update.",
-    };
-  }
-  if (routingError === "multi_target_requires_explicit_channel") {
-    return {
-      code: "multi_target_requires_explicit_channel",
-      summary: "multiple targets need an explicit channel",
-      nextAction:
-        "Pass channel for group coordination, or send separate one-target DMs.",
-    };
-  }
-  return null;
 }
 
 export function isSessionObserveUrl(url: string | null | undefined): boolean {
@@ -647,7 +622,7 @@ export function buildInvocationLookupContent(input: {
   const supersededByFlightId = input.flight ? supersedingFlightId(input.flight) : null;
   // A replaced placeholder is terminal, but the ask is not: a wait on the same
   // id still reaches the reply.
-  const replaced = supersededByFlightId !== null && !flightSettlesAsk(input.flight!);
+  const replaced = supersededByFlightId !== null && input.flight !== null && !flightSettlesAsk(input.flight);
   const reactiveWait = (!terminal || replaced) && input.flightId
     ? buildReactiveWaitGuidance(input.flightId)
     : undefined;

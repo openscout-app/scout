@@ -58,7 +58,7 @@ describe("MCP browser tools", () => {
     try {
       const res = await client.callTool({ name: "scua_browser_open", arguments: { url: "https://example.com", adapter: "scout-native" } });
       expect(res.isError).toBe(true);
-      const payload = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+      const payload = JSON.parse((res.content as Array<{ text: string }>)[0].text);
       expect(payload).toMatchObject({
         next: "Confirm Scout profile and allowed origins", data: { code: "chrome_access_denied" },
         readiness: {
@@ -71,7 +71,7 @@ describe("MCP browser tools", () => {
       for (const name of ["status", "profiles", "tabs", "snapshot", "click", "fill"]) {
         const args = name === "click" || name === "fill" ? { selector: "#field", text: "value" } : {};
         const result = await client.callTool({ name: "scua_browser_" + name, arguments: args });
-        expect(JSON.parse((result.content as Array<{ text: string }>)[0]!.text).readiness.next).toBe(payload.next);
+        expect(JSON.parse((result.content as Array<{ text: string }>)[0].text).readiness.next).toBe(payload.next);
       }
       expect(runs).toEqual([false, true, false, false, false, true, true]);
     } finally {
@@ -105,14 +105,14 @@ describe("MCP browser tools", () => {
 
       const tabsRes = await client.callTool({ name: "scua_browser_tabs", arguments: {} });
       expect(tabsRes.isError).toBe(false);
-      expect(JSON.parse((tabsRes.content as Array<{ text: string }>)[0]!.text).data.tabs).toHaveLength(1);
+      expect(JSON.parse((tabsRes.content as Array<{ text: string }>)[0].text).data.tabs).toHaveLength(1);
 
       const resizeRes = await client.callTool({
         name: "scua_browser_resize",
         arguments: { width: 390, height: 844, mobile: true },
       });
       expect(resizeRes.isError).toBe(false);
-      expect(JSON.parse((resizeRes.content as Array<{ text: string }>)[0]!.text).viewport).toEqual({
+      expect(JSON.parse((resizeRes.content as Array<{ text: string }>)[0].text).viewport).toEqual({
         width: 390,
         height: 844,
         deviceScaleFactor: undefined,
@@ -124,7 +124,7 @@ describe("MCP browser tools", () => {
         arguments: { url: "https://example.com", direct: true, screen: "agent" },
       });
       expect(conflictRes.isError).toBe(true);
-      expect(JSON.parse((conflictRes.content as Array<{ text: string }>)[0]!.text).error).toContain("direct=true cannot be combined");
+      expect(JSON.parse((conflictRes.content as Array<{ text: string }>)[0].text).error).toContain("direct=true cannot be combined");
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

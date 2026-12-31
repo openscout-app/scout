@@ -6,7 +6,7 @@ import { openCardLink } from "./work-link.ts";
 import { Card, ROW_CAP, age, empty, esc, noRuntime, plural, resultText, runtimeUnavailable } from "./card.ts";
 import { ARROW, CHEV, coin, ctrl, noteHtml, type CoinMark } from "./coin.ts";
 import type { CallToolResult, ToolInput } from "./host-bridge.ts";
-import { harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
+import { harnessKey, harnessName, scoutMark, str } from "./ui-kit.ts";
 
 type Identity = { nodeId?: string; harness?: string; nativeSessionId?: string };
 type Session = {
@@ -37,7 +37,6 @@ const briefs = new Map<string, { loading?: boolean; data?: Brief; error?: string
 const card = new Card("Radar", draw);
 card.onSelect = (k) => { card.selected = null; if (k) act(k); };
 
-const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
 const cut = (v: string | null | undefined, max = 44) => { const s = (v ?? "").replace(/\s+/g, " ").trim(); return !s ? null : s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s; };
 const hName = (raw?: string | null) => { const k = harnessKey(raw); return k ? harnessName(k) : str(raw); };
 const isWait = (s: Session) => s.activity?.state === "waiting_for_approval" || Boolean(s.approval);
@@ -48,9 +47,9 @@ const placeName = (repo?: string | null, br?: string | null, cwd?: string | null
 /** A person's words for the session. When the title was cut short, the first ask often has the whole sentence. */
 const titleOf = (title?: string | null, goal?: string | null) => {
   const t = humanText(title), g = cut(humanText(goal), 120), start = t?.replace(/(?:…|\.{3})$/, "");
-  return !t || (g && start !== t && g.length > t.length && g.startsWith(start!)) ? g : t;
+  return !t || (g && start !== t && g.length > t.length && g.startsWith(start ?? "")) ? g : t;
 };
-const refOf = (id?: Identity, nodeId: string | null = null) => { const n = str(id?.nodeId) ?? nodeId; return n && str(id?.harness) && str(id?.nativeSessionId) ? `${n}/${id!.harness}/${id!.nativeSessionId}` : null; };
+const refOf = (id?: Identity, nodeId: string | null = null) => { const n = str(id?.nodeId) ?? nodeId; return n && id && str(id.harness) && str(id?.nativeSessionId) ? `${n}/${id.harness}/${id.nativeSessionId}` : null; };
 const keyOf = (s: Session) => s.identity?.nativeSessionId ? `${s.host ?? ""}|${s.identity.harness ?? ""}|${s.identity.nativeSessionId}` : `${s.host ?? ""}|${s.title ?? s.cwd ?? "s"}`;
 const pathOf = (id?: Identity, host: string | null = null) => {
   const h = harnessKey(id?.harness) ?? str(id?.harness), n = str(id?.nativeSessionId);
@@ -133,7 +132,10 @@ function act(key: string): void {
 function hydrate(res: CallToolResult, asked?: Mode): void {
   const what: Kind = asked === "hosts" ? "hosts" : view.kind === "loading" ? view.what : str(input.ref) || str(input.nativeSessionId) ? "session" : "host" in input ? "hosts" : "radar";
   if (res.isError) { view = { kind: "error", what, text: firstLine(resultText(res)) || "Scout could not read this.", down: runtimeUnavailable(res) }; card.render(); return; }
-  const sc = (res.structuredContent ?? {}) as Record<string, any>;
+  const sc = (res.structuredContent ?? {}) as Record<string, unknown> & {
+    machines?: Machine[]; waitingOnOperator?: Session[]; workingNow?: Session[];
+    recentlyFinished?: { session?: Session }[]; cantSee?: { host?: string; why?: string }[];
+  };
   openKey = null; expanded = false; detail = null;
   if (sc.mode === "hosts" || (Array.isArray(sc.machines) && !Array.isArray(sc.sessions) && !Array.isArray(sc.workingNow))) {
     mode = "hosts"; view = { kind: "hosts", machines: sc.machines ?? [] };
@@ -141,15 +143,15 @@ function hydrate(res: CallToolResult, asked?: Mode): void {
     view = { kind: "session", brief: sc as Brief, ref: refOf((sc as Brief).identity) ?? str(input.ref), host: str(input.on) };
   } else if (sc.mode === "fleet" || Array.isArray(sc.workingNow) || Array.isArray(sc.waitingOnOperator)) {
     mode = "fleet";
-    const list: Session[] = [...(sc.waitingOnOperator ?? []), ...(sc.workingNow ?? []), ...(sc.recentlyFinished ?? []).map((g: any) => g?.session).filter(Boolean)];
-    const gaps = (sc.cantSee ?? []).map((g: any) => str(g?.host) && str(g?.why) ? `${g.host}: ${g.why}` : null).filter(Boolean);
+    const list: Session[] = [...(sc.waitingOnOperator ?? []), ...(sc.workingNow ?? []), ...(sc.recentlyFinished ?? []).map((g) => g?.session).filter(s => Boolean(s)) as Session[]];
+    const gaps = (sc.cantSee ?? []).map((g) => str(g?.host) && str(g?.why) ? `${g.host}: ${g.why}` : null).filter(g => g !== null);
     view = { kind: "radar", scope: sc.machines?.length ? plural(sc.machines.length, "machine") : "all machines", fleet: true, list, nodeId: null, total: list.length, sweep: null, gaps };
   } else {
     mode = "local";
     const list: Session[] = Array.isArray(sc.sessions) ? sc.sessions : [];
     const src: Array<{ harness?: string; availability?: string }> = sc.availability === "partial" && Array.isArray(sc.sources) ? sc.sources : [];
     const gap = (lbl: string, fn: (a?: string) => boolean) => { const n = src.filter((x) => fn(x?.availability)).map((x) => hName(x?.harness) ?? "a harness"); return n.length ? `${lbl}: ${n.slice(0, 3).join(", ")}${n.length > 3 ? ` +${n.length - 3}` : ""}` : null; };
-    const sw = (res._meta as Record<string, any> | undefined)?.["openscout/sweep"];
+    const sw = (res._meta as Record<string, { read?: string; open?: number }> | undefined)?.["openscout/sweep"];
     view = {
       kind: "radar", scope: str(input.on) ?? "this machine", fleet: false, list, nodeId: str(sc.nodeId),
       total: typeof sc.totalMatched === "number" ? sc.totalMatched : list.length,

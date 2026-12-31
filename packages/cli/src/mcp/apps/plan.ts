@@ -3,7 +3,7 @@
  * previews it. The rows, their order and their words come from the tool's result and never change. Only where each stage
  * stands does, so a live card keeps its shape.
  */
-import { harnessKey, harnessName } from "./ui-kit.ts";
+import { harnessKey, harnessName, str } from "./ui-kit.ts";
 
 export type Stage = {
   /** 1-based, in the order the stages can run. */
@@ -54,15 +54,14 @@ export type Live = {
 };
 export type Standing = Phase | "between";
 
-type Raw = Record<string, any>;
-const str = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
+type Raw = Record<string, unknown>;
 const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []);
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 /** A model by its name, and the effort its id carries: `gemini-4-neon-high` is Gemini 4 Neon, high. */
 export function modelWords(id: string): { name: string; effort: string | null } {
   const [, base = id, effort = null] = /^(.*?)-(minimal|low|medium|high|xhigh|max)$/.exec(id) ?? [];
-  const name = base.split("/").at(-1)!.replace(/^claude-|-\d{8}$/g, "").replace(/(\d+)-(\d{1,2})(?=-|$)/, "$1.$2");
+  const name = base.slice(base.lastIndexOf("/") + 1).replace(/^claude-|-\d{8}$/g, "").replace(/(\d+)-(\d{1,2})(?=-|$)/, "$1.$2");
   return { name: name.split("-").map(capital).join(" ").replace(/^Gpt /, "GPT-"), effort };
 }
 
@@ -89,13 +88,13 @@ function numbered(drafts: Draft[]): Stage[] {
     rows.push(next);
     numbers.set(next.id, rows.length);
   }
-  const toNumbers = (ids: string[]) => [...new Set(ids.map((id) => numbers.get(id)!))].sort((a, b) => a - b);
+  const toNumbers = (ids: string[]) => [...new Set(ids.map((id) => numbers.get(id)).filter(n => n !== undefined))].sort((a, b) => a - b);
   return rows.map((draft, i) => ({ ...draft, n: i + 1, after: toNumbers(draft.after), backTo: toNumbers(draft.backTo) }));
 }
 
-function fromBoardPlan(raw: Raw): Plan {
-  const tasks = (raw.tasks as Raw[]).filter((task) => str(task?.workId));
-  const known = new Set(tasks.map((task) => task.workId as string));
+function fromBoardPlan(raw: Raw, rootWorkId: string): Plan {
+  const tasks = (raw.tasks as Raw[]).filter((task): task is Raw & { workId: string } => Boolean(str(task?.workId)));
+  const known = new Set(tasks.map((task) => task.workId));
   // The runtime names the needs that close a cycle, as `need->task`. They are loops, not order.
   const loops = new Set(list(raw.backEdges));
   const back = new Map<string, string[]>(tasks.map((task) => [task.workId, list(task.feedsBackTo).filter((id) => known.has(id) && id !== task.workId)]));
@@ -107,17 +106,17 @@ function fromBoardPlan(raw: Raw): Plan {
   const hosts = tasks.some((task) => str(task.host)) && tasks.every((task) => str(task.host) || !str(task.lane));
   const drafts = tasks.map((task, i): Draft => {
     // Several tasks can share one stage. Only a name of its own can stand for a row.
-    const stage = stageNames.filter((name) => name === stageNames[i]).length === 1 ? stageNames[i]! : null;
+    const stage = stageNames.filter((name) => name === stageNames[i]).length === 1 ? stageNames[i] : null;
     const title = str(task.title) ?? str(task.key) ?? "Task";
     const needs = list(task.needs).filter((id) => id !== task.workId && !loops.has(`${id}->${task.workId}`));
     return {
       ...targetOf(task), id: task.workId, workId: task.workId, name: stage ?? title, title: stage && title, host: str(hosts ? task.host : task.lane),
       owns: str(task.summary) ?? (stage && title), branch: null,
-      after: needs.filter((id) => known.has(id)), backTo: back.get(task.workId)!, outside: needs.some((id) => !known.has(id)),
+      after: needs.filter((id) => known.has(id)), backTo: back.get(task.workId) ?? [], outside: needs.some((id) => !known.has(id)),
     };
   });
   return {
-    source: "board", id: raw.rootWorkId, mode: "board", title: str(raw.title) ?? "Plan", brief: str(raw.summary),
+    source: "board", id: rootWorkId, mode: "board", title: str(raw.title) ?? "Plan", brief: str(raw.summary),
     place: hosts ? "Host" : drafts.some((draft) => draft.host) ? "Lane" : null, home: str(raw.localHost),
     stages: numbered(drafts), shared: 0,
   };
@@ -168,7 +167,7 @@ function fromWorkStart(raw: Raw): Plan {
 /** The plan a tool result holds, or null when the result is work that was sent. */
 export function planOf(result: unknown): Plan | null {
   const raw = (result && typeof result === "object" ? result : {}) as Raw;
-  if (str(raw.rootWorkId) && Array.isArray(raw.tasks) && raw.tasks.length) return fromBoardPlan(raw);
+  if (typeof raw.rootWorkId === "string" && raw.rootWorkId.trim() && Array.isArray(raw.tasks) && raw.tasks.length) return fromBoardPlan(raw, raw.rootWorkId);
   // A saved run whose first ask went out is work the ledger can follow.
   if ((raw.dryRun === true || (raw.state === "planned" && !str(raw.flightId))) && Array.isArray(raw.workers) && raw.workers.length) return fromWorkStart(raw);
   return null;
@@ -181,10 +180,11 @@ const PHASES: Record<string, Phase> = { claimed: "working", review: "review", co
 /** Where each stage stands, from the tasks of a `board_plan` result or of a refresh. A task they leave out keeps its place. */
 export function liveOf(plan: Plan, tasks: unknown, before?: Live): Live {
   const byId = new Map((Array.isArray(tasks) ? tasks as Raw[] : []).map((task) => [task?.workId, task]));
+  const current = plan.stages.map(stage => byId.get(stage.workId));
   return {
-    phases: plan.stages.map((stage, i) => (byId.has(stage.workId) ? PHASES[byId.get(stage.workId)!.readiness] ?? "planned" : before?.phases[i] ?? "planned")),
+    phases: current.map((task, i) => (task ? PHASES[String(task.readiness)] ?? "planned" : before?.phases[i] ?? "planned")),
     // A result's `summary` is the scope. Only a refresh carries the latest checkpoint there.
-    notes: plan.stages.map((stage, i) => (before && byId.has(stage.workId) ? str(byId.get(stage.workId)!.summary) : before?.notes[i] ?? null)),
+    notes: current.map((task, i) => (before && task ? str(task.summary) : before?.notes[i] ?? null)),
     known: true,
   };
 }
@@ -214,7 +214,7 @@ const joined = (words: Array<string | number>) => (words.length < 2 ? String(wor
 export const namesOf = (plan: Plan, numbers: number[]) => joined(numbers.map((n) => plan.stages[n - 1].name));
 
 /** `1`, `1 and 2`, `1–3`. */
-export const listed = (numbers: number[]) => (numbers.length > 2 && numbers.at(-1)! - numbers[0] === numbers.length - 1 ? `${numbers[0]}–${numbers.at(-1)}` : joined(numbers));
+export const listed = (numbers: number[]) => (numbers.length > 2 && numbers[numbers.length - 1] - numbers[0] === numbers.length - 1 ? `${numbers[0]}–${numbers.at(-1)}` : joined(numbers));
 
 const isStarter = (stage: Stage) => !stage.after.length && !stage.outside;
 const isReady = (stage: Stage, live: Live) => live.phases[stage.n - 1] === "planned" && !stage.outside && stage.after.every((n) => live.phases[n - 1] === "done");

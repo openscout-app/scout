@@ -1,3 +1,4 @@
+import { required } from "../shared/errors.ts";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,7 +32,7 @@ beforeEach(() => {
 
 afterEach(() => {
   server.stop(true);
-  rmSync(env.OPENSCOUT_HOME!, { recursive: true, force: true });
+  rmSync(required(env.OPENSCOUT_HOME, "env"), { recursive: true, force: true });
 });
 
 test("rejects unsafe scopes, cursors and non-local origins before transport selection", async () => {

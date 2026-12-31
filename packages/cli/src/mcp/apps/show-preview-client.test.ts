@@ -10,7 +10,7 @@ async function previewCard() {
   const posted: Array<{ id?: number; method: string }> = [];
   const parent = { postMessage: (message: (typeof posted)[number]) => posted.push(message) };
   const root = { innerHTML: "", addEventListener() {} };
-  let receive!: (event: { source: unknown; data: unknown }) => void;
+  let receive: (event: { source: unknown; data: unknown }) => void = () => { throw new Error("No card listener"); };
   runInNewContext(script, {
     window: { parent, addEventListener: (_: string, listener: typeof receive) => { receive = listener; } },
     document: { documentElement: { style: {}, setAttribute() {} }, getElementById: () => root, addEventListener() {} },

@@ -518,7 +518,7 @@ export function registerScoutMcpAppSurfaces(
         ?? null;
       const tailFlightRecord =
         tailFlightId && matchedFlightsMap.has(tailFlightId)
-          ? matchedFlightsMap.get(tailFlightId)!
+          ? matchedFlightsMap.get(tailFlightId)
           : tailFlightId
             ? await ctx.deps.getFlight(brokerUrl, tailFlightId).catch(() => null)
             : null;

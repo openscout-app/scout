@@ -50,7 +50,7 @@ test("not-scanned, unavailable, partial and truncated are values, not available-
 });
 test("malformed shape, foreign-node rows, repeated tuple and extra fields refuse", async () => {
   const v = runtimeInventory();
-  for (const value of [{}, { ...v, schema: "other" }, { ...v, sessions: [{ ...v.sessions[0], identity: { ...v.sessions[0]!.identity, nodeId: "elsewhere" } }] }, { ...v, sessions: [v.sessions[0], v.sessions[0]] }, { ...v, url: "https://must-not-fetch.invalid" }, { ...v, coverage: { ...v.coverage, links: { agents: "available", terminals: "available", conversations: "unsupported" } } }, { ...v, sessions: Array(201).fill(v.sessions[0]) }]) {
+  for (const value of [{}, { ...v, schema: "other" }, { ...v, sessions: [{ ...v.sessions[0], identity: { ...v.sessions[0].identity, nodeId: "elsewhere" } }] }, { ...v, sessions: [v.sessions[0], v.sessions[0]] }, { ...v, url: "https://must-not-fetch.invalid" }, { ...v, coverage: { ...v.coverage, links: { agents: "available", terminals: "available", conversations: "unsupported" } } }, { ...v, sessions: Array(201).fill(v.sessions[0]) }]) {
     await expect(read(Response.json(value))).rejects.toMatchObject({ code: "invalid_session_inventory_response" });
   }
 });

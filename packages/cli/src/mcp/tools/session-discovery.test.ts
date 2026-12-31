@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,17 +60,17 @@ function herdrInventory(options: { live?: boolean; harness?: string; kind?: stri
 
 describe("Scoutbot read-only session tools", () => {
   test("a renamed session shows its name, keeps the harness title, and still matches the old title", async () => {
-    const runtime = runtimeFixture({ sessions: [{ ...runtimeFixture().sessions[0]!, title: "Session names", titleSource: "operator", harnessTitle: "kernel-panic-last-boot" }] });
+    const runtime = runtimeFixture({ sessions: [{ ...runtimeFixture().sessions[0], title: "Session names", titleSource: "operator", harnessTitle: "kernel-panic-last-boot" }] });
     // The fixture index, never this machine's.
     const client = await clientFor({ ...runtimeDeps(runtime), openStore: dependencies().openStore });
     for (const query of ["Session names", "kernel-panic"]) {
       const result = await client.callTool({ name: "session_inventory", arguments: { query } });
-      expect((result.structuredContent as any).results).toEqual([
+      expect((result.structuredContent as { results: unknown[] }).results).toEqual([
         expect.objectContaining({ title: "Session names", titleSource: "operator", harnessTitle: "kernel-panic-last-boot", nativeSessionId: "native-1" }),
       ]);
     }
     const search = await client.callTool({ name: "session_search", arguments: { query: "build" } });
-    expect((search.structuredContent as any).results[0]).toMatchObject({ title: "Session names", harnessTitle: "kernel-panic-last-boot" });
+    expect((search.structuredContent as { results: unknown[] }).results[0]).toMatchObject({ title: "Session names", harnessTitle: "kernel-panic-last-boot" });
   });
 
   test("a panel-name lookup joins exact harness identity and keeps observed status separate", async () => {
@@ -225,8 +226,8 @@ describe("Scoutbot read-only session tools", () => {
         expect(result.structuredContent).toMatchObject({ requestedHours: 168, searchedHours: 72,
           narrowedToWarmedWindow: true, coverage: { kind: "warmed" }, results: [{ sessionId: "native-1" }] });
         expect(requested).toMatchObject({ facets: { harness: "codex", project: "openscout" } });
-        expect(requested!.sourceUpdatedAfterMs).toBeGreaterThanOrEqual(now - 72 * 3_600_000);
-        expect(requested!.sourceUpdatedAfterMs).toBeLessThanOrEqual(Date.now() - 72 * 3_600_000);
+        expect(required(requested, "requested").sourceUpdatedAfterMs).toBeGreaterThanOrEqual(now - 72 * 3_600_000);
+        expect(required(requested, "requested").sourceUpdatedAfterMs).toBeLessThanOrEqual(Date.now() - 72 * 3_600_000);
       } else {
         expect(result.structuredContent).toMatchObject({ coverage: { kind: "not_warmed" }, results: [] });
         expect(requested).toBeUndefined();
@@ -360,8 +361,8 @@ describe("Scoutbot read-only session tools", () => {
 
 
 test("runtime inventory exposes exact opaque tuple and facts without fabricated host/web links", async () => {
-  const value = runtimeFixture(); value.sessions[0]!.identity.nativeSessionId = "Native:Opaque/1";
-  value.sessions[0]!.cwd = null; value.sessions[0]!.title = null;
+  const value = runtimeFixture(); value.sessions[0].identity.nativeSessionId = "Native:Opaque/1";
+  value.sessions[0].cwd = null; value.sessions[0].title = null;
   const client = await clientFor(runtimeDeps(value));
   const reply = await client.callTool({ name: "session_inventory", arguments: {} });
   expect(reply.structuredContent).toMatchObject({ source: "runtime_observed_sessions_and_optional_host_overlays",
@@ -376,13 +377,13 @@ test.each(["not_scanned", "unavailable", "unknown"] as const)("runtime %s covera
   expect(reply.structuredContent).toMatchObject({ available: false, inventoryStatus: "unavailable", runtimeInventory: { availability }, results: [] });
 });
 test("runtime partial/truncated/conflicted rows retain facts, never imply attachability or uniqueness", async () => {
-  const value = runtimeFixture({ availability: "partial" }); value.coverage.truncated = true; value.sessions[0]!.identityConflict = true;
+  const value = runtimeFixture({ availability: "partial" }); value.coverage.truncated = true; value.sessions[0].identityConflict = true;
   const client = await clientFor(runtimeDeps(value));
   const reply = await client.callTool({ name: "session_inventory", arguments: {} });
   expect(reply.structuredContent).toMatchObject({ available: true, inventoryStatus: "partial", truncated: true, runtimeInventory: { availability: "partial", coverage: { truncated: true } }, results: [{ identityStatus: "conflict", identityConflict: true, state: "unknown", actions: [] }] });
 });
 test("runtime coverage replaces the legacy 80-session heuristic and query matches node tuple", async () => {
-  const value = runtimeFixture(); value.sessions = Array.from({ length: 85 }, (_, n) => ({ ...value.sessions[0]!, identity: { nodeId: "node-one", harness: "codex", nativeSessionId: `native-${n}` } }));
+  const value = runtimeFixture(); value.sessions = Array.from({ length: 85 }, (_, n) => ({ ...value.sessions[0], identity: { nodeId: "node-one", harness: "codex", nativeSessionId: `native-${n}` } }));
   const client = await clientFor(runtimeDeps(value));
   const reply = await client.callTool({ name: "session_inventory", arguments: { query: "native-84" } });
   expect(reply.structuredContent).toMatchObject({ truncated: false, candidateCount: 1, results: [{ identity: { nativeSessionId: "native-84" } }] });
@@ -395,7 +396,7 @@ test("search keeps index coordinates and adds only an exact matched runtime tupl
     identity: { nodeId: "node-one", harness: "codex", nativeSessionId: "native-1" }, sessionId: "native-1", state: "unknown", actions: [], source: { kind: "harness_transcript" }, freshness: "stale" }] });
 });
 test("search missing or conflicting runtime identity never guesses a node or picks the first row", async () => {
-  for (const sessions of [[], [runtimeFixture().sessions[0]!, { ...runtimeFixture().sessions[0]!, identity: { nodeId: "node-two", harness: "codex", nativeSessionId: "native-1" } }]]) {
+  for (const sessions of [[], [runtimeFixture().sessions[0], { ...runtimeFixture().sessions[0], identity: { nodeId: "node-two", harness: "codex", nativeSessionId: "native-1" } }]]) {
     const base = dependencies();
     const inventory = await runtimeDeps(runtimeFixture()).readInventory();
     const client = await clientFor({ ...base, readInventory: async () => ({ ...inventory, sessions: sessions.map(row => ({ id: JSON.stringify(row.identity), harness: row.identity.harness, sessionId: row.identity.nativeSessionId, harnessSessionId: row.identity.nativeSessionId, workspaceRoot: row.cwd, ...row })) }) });

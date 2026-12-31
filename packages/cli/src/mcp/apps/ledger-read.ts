@@ -144,7 +144,7 @@ function invocationModel(invocation: InvocationRequest | null): string | null {
 
 function rowHarness(asks: readonly Ask[], fallback: Ask): string | null {
   const values = [...new Set(asks.map((ask) => ask.meta.harness ?? invocationHarness(ask.invocation) ?? inferTargetHarness(ask.flight.targetAgentId)).filter(Boolean))];
-  return values.length === 1 ? values[0]! : (asks.length === 1 ? fallback.meta.harness ?? invocationHarness(fallback.invocation) ?? inferTargetHarness(fallback.flight.targetAgentId) : null);
+  return values.length === 1 ? values[0] : (asks.length === 1 ? fallback.meta.harness ?? invocationHarness(fallback.invocation) ?? inferTargetHarness(fallback.flight.targetAgentId) : null);
 }
 function hostOf(ask: Ask): string | null {
   const target = ask.flight.targetAgentId ?? "";
@@ -219,7 +219,7 @@ async function stepsFor(source: LedgerSource, ask: Ask): Promise<LedgerStep[]> {
 }
 
 async function rowOf(source: LedgerSource, stream: Stream, questions: Map<string, LedgerQuestion[]>): Promise<LedgerRow> {
-  const lead = stream.asks.find((ask) => !isDone(ask.phase)) ?? stream.asks.at(-1)!;
+  const lead = stream.asks.find((ask) => !isDone(ask.phase)) ?? stream.asks[stream.asks.length - 1];
   const { flight, meta, invocation } = lead;
   const conversationId = invocation?.conversationId ?? meta.conversationId;
   const workId = stream.runRoot ?? meta.workId;
@@ -371,16 +371,14 @@ export async function readWorkLedger(
     if (ownItem) kept = [...kept.slice(0, Math.max(0, cap - 1)), ownItem];
   }
 
-  const keptStreams = kept.flatMap((item) => (item.kind === "stream" ? [item.stream] : []));
-  const shown = keptStreams.flatMap((stream) => stream.asks);
+  const shown = kept.flatMap(item => item.kind === "stream" ? item.stream.asks : []);
   const views = shown.some((ask) => !isDone(ask.phase)) ? await source.openQuestions().catch(() => []) : [];
   const questions = assignQuestions(views, shown.map((ask) => ({
     id: ask.id, sentAt: ask.sentAt, active: !isDone(ask.phase), targetAgentId: ask.flight.targetAgentId,
   })));
-  const streamRows = new Map<Stream, LedgerRow>(
-    await Promise.all(keptStreams.map(async (stream) => [stream, await rowOf(source, stream, questions)] as const)),
-  );
-  const rows = kept.map((item) => (item.kind === "stream" ? streamRows.get(item.stream)! : item.note.row));
+  const rows = await Promise.all(kept.map(item =>
+    item.kind === "stream" ? rowOf(source, item.stream, questions) : item.note.row,
+  ));
 
   // Register original + resolved flight IDs and note keys so older cards in the chat fold cleanly.
   const listedIds = new Set<string>([

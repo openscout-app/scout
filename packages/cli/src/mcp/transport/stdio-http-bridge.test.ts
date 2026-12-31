@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
@@ -234,7 +235,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
 
   afterEach(async () => {
     while (handles.length > 0) {
-      await handles.pop()!.stop();
+      await required(handles.pop(), "handles").stop();
     }
   });
 
@@ -291,7 +292,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
       params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-ide", version: "1.0" } },
     })}\n`);
     await collector.waitFor((items) => items.some((frame) => frame.id === 1));
-    const initFrame = collector.frames.find((frame) => frame.id === 1)!;
+    const initFrame = required(collector.frames.find((frame) => frame.id === 1), "collector");
     expect((initFrame.result as { serverInfo?: { name?: string } })?.serverInfo?.name).toBe("openscout");
 
     stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
@@ -317,7 +318,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
 
     expect(collector.frames.some((frame) => frame.method === "notifications/tools/list_changed")).toBe(true);
     expect(collector.frames.some((frame) => frame.method === "notifications/resources/list_changed")).toBe(true);
-    const listAfterRestart = collector.frames.find((frame) => frame.id === 3)!;
+    const listAfterRestart = required(collector.frames.find((frame) => frame.id === 3), "collector");
     expect(Array.isArray((listAfterRestart.result as { tools?: unknown[] })?.tools)).toBe(true);
 
     stdin.end();
@@ -380,7 +381,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
     await collector.waitFor((items) => items.some((f) => f.id === 2));
 
     expect(toolCalls).toBe(1);
-    const errFrame = collector.frames.find((f) => f.id === 2)!;
+    const errFrame = required(collector.frames.find((f) => f.id === 2), "collector");
     expect((errFrame.error as { code?: number })?.code).toBe(-32001);
 
     stdin.end();
@@ -466,7 +467,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
     daemonOnline = true;
     stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} })}\n`);
     await collector.waitFor((items) => items.some((f) => f.id === 3));
-    const recoveredFrame = collector.frames.find((f) => f.id === 3)!;
+    const recoveredFrame = required(collector.frames.find((f) => f.id === 3), "collector");
     expect(recoveredFrame.error).toBeUndefined();
     expect(Array.isArray((recoveredFrame.result as { tools?: unknown[] })?.tools)).toBe(true);
     expect(headerlessNonInitSeen).toBe(0);

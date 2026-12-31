@@ -169,16 +169,14 @@ function nextCallForAskFailure(input: {
           : "Choose one concrete project agent, then retry the ask.",
       };
     }
+    const detail = input.result.targetDiagnostic.detail;
     return {
       tool: "agent_resolve",
-      arguments: {
-        label: input.target.display,
-        currentDirectory: input.currentDirectory,
-      },
-      reason: input.result.targetDiagnostic.detail
-        ? (selectorList.length > 0 && !selectorList.every((sel) => input.result.targetDiagnostic!.detail!.includes(sel))
-            ? `${input.result.targetDiagnostic.detail} ${selectorHint}`
-            : input.result.targetDiagnostic.detail)
+      arguments: { label: input.target.display, currentDirectory: input.currentDirectory },
+      reason: detail
+        ? (selectorList.length > 0 && !selectorList.every((sel) => detail.includes(sel))
+            ? `${detail} ${selectorHint}`
+            : detail)
         : selectorList.length > 0
           ? `${input.target.display} matches multiple agents. ${selectorHint}`
           : "Choose one concrete target, then retry the ask.",
@@ -218,12 +216,13 @@ function askRefusalError(
   }
   const detail = "detail" in diagnostic ? diagnostic.detail?.trim() : undefined;
   const reason = "sessionWakeReason" in diagnostic ? diagnostic.sessionWakeReason?.trim() : undefined;
-  if (!detail && !reason) {
+  const message = detail || reason;
+  if (!message) {
     return undefined;
   }
   return {
     code: "target_unroutable",
-    message: detail || reason!,
+    message,
     ...(reason ? { reason } : {}),
   };
 }
@@ -653,7 +652,7 @@ const submitAsk: ScoutAskHandler = async (command, brokerUrl) => {
     };
   }
   const taskTarget = command.task?.operator ? { kind: "agent_label" as const, label: "operator" }
-    : command.task?.ref || command.task?.continue ? { kind: "binding_ref" as const, ref: (command.task.ref ?? command.task.continue!).replace(/^ref:/, "") }
+    : command.task?.ref || command.task?.continue ? { kind: "binding_ref" as const, ref: (command.task.ref ?? command.task.continue ?? "").replace(/^ref:/, "") }
     : command.channel ? { kind: "channel" as const, channel: command.channel } : undefined;
   const target = taskTarget ?? buildScoutAskRoute({
     to: requestedTo,
