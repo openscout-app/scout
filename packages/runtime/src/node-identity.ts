@@ -501,8 +501,11 @@ export function loadOrCreateStableNodeQualifier(
 }
 
 /** Read the stable qualifier without creating user state. */
-export function readStableNodeQualifier(supportDirectory?: string): string | null {
-  const path = nodeIdentityPath(supportDirectory);
+export function readStableNodeQualifier(
+  supportDirectory?: string,
+  options: NodeIdentityLocationOptions = {},
+): string | null {
+  const path = nodeIdentityPath(supportDirectory, options);
   const cached = stableNodeQualifierCache.get(path);
   if (cached) {
     return cached;
@@ -528,8 +531,21 @@ export function resolveStableLocalNodeId(input: {
   if (configuredNodeId) {
     return configuredNodeId;
   }
-  const meshQualifier = normalizeNodeQualifier(input.meshId) || "openscout";
-  return `${nodeQualifier}-${meshQualifier}`;
+  return stableNodeId(nodeQualifier, input.meshId);
+}
+
+function stableNodeId(nodeQualifier: string, meshId: string): string {
+  return `${nodeQualifier}-${normalizeNodeQualifier(meshId) || "openscout"}`;
+}
+
+/**
+ * The node id a runtime on this host starts with when none is configured, read
+ * from the persisted identity. Null until a runtime has created that identity.
+ * Never creates, adopts or changes it.
+ */
+export function readStableLocalNodeId(meshId: string, options: NodeIdentityLocationOptions = {}): string | null {
+  const nodeQualifier = readStableNodeQualifier(undefined, options);
+  return nodeQualifier ? stableNodeId(nodeQualifier, meshId) : null;
 }
 
 function readAndValidateNodeIdentity(path: string): NodeIdentity {
