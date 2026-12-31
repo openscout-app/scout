@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { skillBrief } from "./skills.js";
+import { stripClientApprovalMetadata } from "./cloud-steer-approvals.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
 
 /** Set on a delivery rerun after its agent thread's fork failed: plan no thread, and say why. */
@@ -1713,7 +1714,7 @@ export class BrokerDeliveryAcceptanceService {
     const {
       brokerAuthorizedProjectRoot: _strippedAuthorizedRoot,
       ...safePayloadInvocationMetadata
-    } = (payload.invocationMetadata ?? {}) as Record<string, unknown>;
+    } = stripClientApprovalMetadata((payload.invocationMetadata ?? {}) as Record<string, unknown>);
     const invocationMetadata = {
       ...(typeof payload.messageMetadata?.source === "string" && safePayloadInvocationMetadata.source === undefined
         ? { source: payload.messageMetadata.source }
