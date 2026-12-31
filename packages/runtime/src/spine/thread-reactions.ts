@@ -413,49 +413,6 @@ export function recordSpineCollaborationEventThreadEvent(
   );
 }
 
-export function mirrorAuxThreadEventToSpine(
-  db: ControlPlaneSqliteDatabase,
-  event: ThreadEventEnvelope,
-  seedSeqFloor: number,
-  hydrators: SpineThreadEventHydrators,
-): ThreadEventEnvelope {
-  const existing = db.query<SpineThreadEventRow>(
-    "SELECT id, conversation_id, authority_node_id, seq, kind, actor_id, ts, payload_json, notification_json FROM thread_event WHERE id = ?1 LIMIT 1",
-  ).get(event.id);
-  if (existing) {
-    return hydrateSpineThreadEventRows([existing], hydrators)[0]!;
-  }
-
-  const maxRow = db.query<{ max_seq: number | null }>(
-    "SELECT MAX(seq) AS max_seq FROM thread_event WHERE conversation_id = ?1",
-  ).get(event.conversationId);
-  const baseSeq = maxRow?.max_seq != null ? maxRow.max_seq : Math.max(0, Math.floor(seedSeqFloor));
-  const seq = Math.max(baseSeq + 1, event.seq);
-  const ts = writeTimestampMs(event.ts);
-
-  db.query(
-    `INSERT INTO thread_event (
-      id, conversation_id, authority_node_id, seq, kind, actor_id, ts, payload_json, notification_json
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
-  ).run(
-    event.id,
-    event.conversationId,
-    event.authorityNodeId,
-    seq,
-    event.kind,
-    event.actorId ?? null,
-    ts,
-    JSON.stringify(event.payload),
-    event.notification === undefined ? null : JSON.stringify(event.notification),
-  );
-
-  return {
-    ...event,
-    seq,
-    ts,
-  };
-}
-
 export function oldestSpineThreadSeq(db: ControlPlaneSqliteDatabase, conversationId: string): number {
   const row = db.query<{ seq: number }>(
     "SELECT seq FROM thread_event WHERE conversation_id = ?1 ORDER BY seq ASC LIMIT 1",
@@ -481,14 +438,6 @@ export function readSpineThreadEventRows(
      ORDER BY seq ASC
      LIMIT ?3`,
   ).all(options.conversationId, options.afterSeq ?? 0, options.limit ?? 500);
-}
-
-export function listSpineThreadEvents(
-  db: ControlPlaneSqliteDatabase,
-  options: { conversationId: string; afterSeq?: number; limit?: number },
-  hydrators: SpineThreadEventHydrators,
-): ThreadEventEnvelope[] {
-  return hydrateSpineThreadEventRows(readSpineThreadEventRows(db, options), hydrators);
 }
 
 const PRUNE_SPINE_THREAD_EVENTS_SQL = `SELECT t.id,

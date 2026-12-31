@@ -216,13 +216,6 @@ export type EnsurePairingSessionForCodexThreadInput = {
   systemPrompt?: string;
 };
 
-export type EnsurePairingSessionForAdapterInput = {
-  adapterType: string;
-  cwd?: string;
-  name?: string;
-  options?: Record<string, unknown>;
-};
-
 type PairingSessionDiscoveryOptions = {
   createClient?: PairingBridgeClientFactory;
   port?: number;
@@ -688,25 +681,6 @@ export async function ensurePairingSessionForCodexThread(
       },
     });
   });
-}
-
-export async function ensurePairingSessionForAdapter(
-  input: EnsurePairingSessionForAdapterInput,
-  options: PairingSessionDiscoveryOptions = {},
-): Promise<PairingSession> {
-  const adapterType = input.adapterType.trim();
-  if (!adapterType) {
-    throw new Error("adapterType is required");
-  }
-
-  return withPairingBridgeClient(options, async (client) =>
-    client.mutation<PairingSession>("session.create", {
-      adapterType,
-      name: input.name,
-      cwd: input.cwd,
-      ...(input.options ? { options: input.options } : {}),
-    })
-  );
 }
 
 function truncateSyntheticOutput(value: string): string {

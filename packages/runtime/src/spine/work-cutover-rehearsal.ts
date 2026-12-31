@@ -303,7 +303,7 @@ function* pageAuxWorkIds(aux: Db, batchSize: number): Generator<string[]> {
     ).all(cursor, batchSize).map((row) => row.id);
     if (ids.length === 0) return;
     yield ids;
-    cursor = ids[ids.length - 1]!;
+    cursor = ids[ids.length - 1];
     if (ids.length < batchSize) return;
   }
 }
@@ -725,7 +725,7 @@ function buildSourceGraphIndex(aux: Db, batchSize: number): Map<string, GraphEnt
         ...(Array.isArray(order) ? { rootOrder: stringArray(order) } : {}),
       });
     }
-    cursor = rows[rows.length - 1]!.id;
+    cursor = rows[rows.length - 1].id;
     if (rows.length < batchSize) break;
   }
   return index;
@@ -919,7 +919,7 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
         });
       }
       if (rows.length < batchSize) break;
-      claimCursor = rows[rows.length - 1]!.task_id;
+      claimCursor = rows[rows.length - 1].task_id;
     }
   }
 
@@ -936,7 +936,7 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
     limitIds = new Set(ids.slice(0, limit));
   }
   const fullSourceIndex = buildSourceGraphIndex(aux, batchSize);
-  const sourceIndex = limitIds ? new Map([...fullSourceIndex].filter(([id]) => limitIds!.has(id))) : fullSourceIndex;
+  const sourceIndex = limitIds ? new Map([...fullSourceIndex].filter(([id]) => limitIds.has(id))) : fullSourceIndex;
 
   const cycleMembers = findParentCycleMembers(fullSourceIndex);
   for (const id of [...cycleMembers].filter((id) => sourceIndex.has(id)).sort()) {
@@ -997,7 +997,7 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
       "SELECT * FROM collaboration_records WHERE kind = 'work_item' AND id > ? ORDER BY id LIMIT ?",
     ).all(cursor, take);
     if (rows.length === 0) break;
-    cursor = rows[rows.length - 1]!.id;
+    cursor = rows[rows.length - 1].id;
     processed += rows.length;
     counters.workItemsRead += rows.length;
 
@@ -1135,7 +1135,7 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
          ORDER BY record_id, created_at, id LIMIT ?`,
       ).all(...pageIds, ...eventCursor, batchSize);
       if (eventRows.length === 0) break;
-      const last = eventRows[eventRows.length - 1]!;
+      const last = eventRows[eventRows.length - 1];
       eventCursor = [last.record_id, last.created_at, last.id];
       counters.eventsRead += eventRows.length;
       const byWork = new Map<string, CollaborationEvent[]>();
@@ -1243,7 +1243,7 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
            ORDER BY work_id, created_at, id LIMIT ?`,
         ).all(...stagedIds, ...stagedCursor, batchSize);
         if (eventRows.length === 0) break;
-        const last = eventRows[eventRows.length - 1]!;
+        const last = eventRows[eventRows.length - 1];
         stagedCursor = [last.work_id, last.created_at, last.id];
         for (const row of eventRows) {
           const digest = stagedEventDigest.get(row.work_id) ?? { n: 0, hash: createHash("sha256") };

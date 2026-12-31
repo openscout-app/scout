@@ -1730,102 +1730,68 @@ export async function loadScoutMessages(options: {
   return brokerReadJson<ScoutBrokerMessageRecord[]>(baseUrl, `/v1/messages${suffix}`);
 }
 
+async function watchBrokerEvents<T>(
+  baseUrl: string,
+  path: string,
+  eventName: string,
+  signal: AbortSignal | undefined,
+  onEvent: (event: T) => void,
+): Promise<void> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+
+  try {
+    const response = await openScoutBrokerEventStream(baseUrl, path, {
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
+      headers: { accept: "text/event-stream" },
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) throw new Error(`${path} returned ${response.status}`);
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true });
+      let next;
+      while ((next = nextSseBlock(buffer))) {
+        buffer = next.rest;
+        let name = "";
+        const data: string[] = [];
+        for (const line of next.block.trim().split("\n")) {
+          if (line.startsWith("event:")) name = line.slice(6).trim();
+          if (line.startsWith("data:")) data.push(line.slice(5).trim());
+        }
+        if (name !== eventName || !data.length) continue;
+        let event: T;
+        try { event = JSON.parse(data.join("\n")); }
+        catch { continue; }
+        onEvent(event);
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof Error && error.name === "AbortError")) throw error;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
 export async function watchScoutMessages(options: ScoutWatchOptions): Promise<void> {
   const broker = await requireScoutBrokerContext();
   const conversationId = resolveConversationIdForChannel(broker.snapshot, options.channel);
   if (!conversationId) {
     throw new Error(`Channel "${options.channel?.trim() || "shared"}" does not have a chat yet.`);
   }
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-
-  if (options.signal) {
-    if (options.signal.aborted) {
-      controller.abort();
-    } else {
-      options.signal.addEventListener("abort", abort, { once: true });
-    }
-  }
-
-  try {
-    const response = await openScoutBrokerEventStream(broker.baseUrl, "/v1/events/stream", {
-      socketPath: resolveBrokerSocketPathForBaseUrl(broker.baseUrl),
-      headers: {
-        accept: "text/event-stream",
-      },
-      signal: controller.signal,
-    });
-    if (!response.ok || !response.body) {
-      throw new Error(`/v1/events/stream returned ${response.status}`);
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    const handleBlock = (block: string) => {
-      const trimmed = block.trim();
-      if (!trimmed) {
-        return;
-      }
-
-      let eventName = "";
-      const dataLines: string[] = [];
-      for (const line of trimmed.split("\n")) {
-        if (line.startsWith("event:")) {
-          eventName = line.slice("event:".length).trim();
-          continue;
-        }
-        if (line.startsWith("data:")) {
-          dataLines.push(line.slice("data:".length).trim());
-        }
-      }
-
-      if (eventName !== "message.posted" || dataLines.length === 0) {
-        return;
-      }
-
-      let event: ControlEvent;
-      try {
-        event = JSON.parse(dataLines.join("\n")) as ControlEvent;
-      } catch {
-        return;
-      }
-
-      const message = (event as Extract<ControlEvent, { kind: "message.posted" }>).payload?.message as ScoutBrokerMessageRecord | undefined;
-      if (!message || message.conversationId !== conversationId) {
-        return;
-      }
-
-      options.onMessage(message);
-    };
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-
-      buffer += decoder.decode(value, { stream: true });
-      while (true) {
-        const next = nextSseBlock(buffer);
-        if (!next) {
-          break;
-        }
-        buffer = next.rest;
-        handleBlock(next.block);
-      }
-    }
-  } catch (error) {
-    const isAbort = error instanceof Error && error.name === "AbortError";
-    if (!isAbort) {
-      throw error;
-    }
-  } finally {
-    if (options.signal) {
-      options.signal.removeEventListener("abort", abort);
-    }
-  }
+  return watchBrokerEvents<Extract<ControlEvent, { kind: "message.posted" }>>(
+    broker.baseUrl, "/v1/events/stream", "message.posted", options.signal, event => {
+      const message = event.payload?.message;
+      if (message?.conversationId === conversationId) options.onMessage(message);
+    },
+  );
 }
 
 export async function openScoutThreadWatch(
@@ -1904,16 +1870,6 @@ export async function watchScoutThread(options: ScoutThreadWatchOptions): Promis
     leaseMs: options.leaseMs,
   });
 
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  if (options.signal) {
-    if (options.signal.aborted) {
-      controller.abort();
-    } else {
-      options.signal.addEventListener("abort", abort, { once: true });
-    }
-  }
-
   const renewEveryMs = Math.max(5_000, Math.floor((watch.leaseExpiresAt - Date.now()) / 2));
   const renewTimer = setInterval(() => {
     void renewScoutThreadWatch({
@@ -1925,84 +1881,15 @@ export async function watchScoutThread(options: ScoutThreadWatchOptions): Promis
   renewTimer.unref?.();
 
   try {
-    const response = await openScoutBrokerEventStream(baseUrl, `/v1/thread-watches/${encodeURIComponent(watch.watchId)}/stream`, {
-      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
-      headers: {
-        accept: "text/event-stream",
-      },
-      signal: controller.signal,
-    });
-    if (!response.ok || !response.body) {
-      throw new Error(`/v1/thread-watches/${watch.watchId}/stream returned ${response.status}`);
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    const handleBlock = (block: string) => {
-      const trimmed = block.trim();
-      if (!trimmed) {
-        return;
-      }
-
-      let eventName = "";
-      const dataLines: string[] = [];
-      for (const line of trimmed.split("\n")) {
-        if (line.startsWith("event:")) {
-          eventName = line.slice("event:".length).trim();
-          continue;
-        }
-        if (line.startsWith("data:")) {
-          dataLines.push(line.slice("data:".length).trim());
-        }
-      }
-
-      if (eventName !== "thread.event" || dataLines.length === 0) {
-        return;
-      }
-
-      let event: ThreadEventEnvelope;
-      try {
-        event = JSON.parse(dataLines.join("\n")) as ThreadEventEnvelope;
-      } catch {
-        return;
-      }
-
-      options.onEvent(event);
-    };
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-
-      buffer += decoder.decode(value, { stream: true });
-      while (true) {
-        const next = nextSseBlock(buffer);
-        if (!next) {
-          break;
-        }
-        buffer = next.rest;
-        handleBlock(next.block);
-      }
-    }
-  } catch (error) {
-    const isAbort = error instanceof Error && error.name === "AbortError";
-    if (!isAbort) {
-      throw error;
-    }
+    await watchBrokerEvents(baseUrl, `/v1/thread-watches/${encodeURIComponent(watch.watchId)}/stream`,
+      "thread.event", options.signal, (event: ThreadEventEnvelope) => options.onEvent(event));
   } finally {
     clearInterval(renewTimer);
-    if (options.signal) {
-      options.signal.removeEventListener("abort", abort);
-    }
     try {
       await closeScoutThreadWatch({
         baseUrl,
         watchId: watch.watchId,
-        reason: controller.signal.aborted ? "aborted" : "stream_closed",
+        reason: options.signal?.aborted ? "aborted" : "stream_closed",
       });
     } catch {
       // Best-effort close.

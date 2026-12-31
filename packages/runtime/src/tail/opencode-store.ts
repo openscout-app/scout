@@ -363,16 +363,6 @@ function readTurns(db: Database, schemas: AvailableSchemas, sessionId: string, l
 
 }
 
-/** The newest `limit` turns of one OpenCode 2 session, oldest first; null when unreadable. */
-export function readOpenCodeV2Rows(dbPath: string, sessionId: string, limit: number): OpenCodeV2Row[] | null {
-  return withDb(dbPath, (db) => readV2RowsFromDb(db, sessionId, limit));
-}
-
-/** The newest `limit` messages of one OpenCode 1.x session with their parts, oldest first. */
-export function readOpenCodeV1Messages(dbPath: string, sessionId: string, limit: number): OpenCodeV1Message[] | null {
-  return withDb(dbPath, (db) => readV1MessagesFromDb(db, sessionId, limit));
-}
-
 /** The WAL that a live writer appends to; it changes before the main file does. */
 export function opencodeDbWatchPath(dbPath: string): string {
   const wal = `${dbPath}-wal`;

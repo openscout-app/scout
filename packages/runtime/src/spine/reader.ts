@@ -362,7 +362,7 @@ export function buildIndexedListQuery(
       const colMap: Record<string, string> = { kind: "kind", handle: "handle", authorityNodeId: "authority_node_id" };
       const k = keys[0];
       return k
-        ? ascIdQuery("actor", [colMap[k]!], [String(f[k])], before, fetchLimit)
+        ? ascIdQuery("actor", [colMap[k]], [String(f[k])], before, fetchLimit)
         : ascIdQuery("actor", [], [], before, fetchLimit);
     }
 
@@ -385,7 +385,7 @@ export function buildIndexedListQuery(
       const colMap: Record<string, string> = { actorId: "actor_id", nodeId: "node_id", state: "state" };
       const k = keys[0];
       return k
-        ? ascIdQuery("endpoint", [colMap[k]!], [String(f[k])], before, fetchLimit)
+        ? ascIdQuery("endpoint", [colMap[k]], [String(f[k])], before, fetchLimit)
         : ascIdQuery("endpoint", [], [], before, fetchLimit);
     }
 
@@ -470,7 +470,7 @@ export function buildIndexedListQuery(
       const k = keys[0];
       return descTupleQuery(
         "invocation", "id, created_at, data_json", "created_at",
-        k ? [colMap[k]!] : [], k ? [String(f[k])] : [], before, fetchLimit,
+        k ? [colMap[k]] : [], k ? [String(f[k])] : [], before, fetchLimit,
       );
     }
 
@@ -521,7 +521,7 @@ export function buildIndexedListQuery(
       const k = keys[0];
       return descTupleQuery(
         "decision", "id, created_at, data_json", "created_at",
-        k ? [colMap[k]!] : [], k ? [String(f[k])] : [], before, fetchLimit,
+        k ? [colMap[k]] : [], k ? [String(f[k])] : [], before, fetchLimit,
       );
     }
 
@@ -823,7 +823,7 @@ export class SpineReaderPool {
       const hasMore = rows.length > limit;
       const candidates = hasMore ? rows.slice(0, limit) : rows;
       const items = candidates.map((row) => projectEdges(db, collection, built.hydrateRow(row)));
-      const lastRow = candidates.length > 0 ? candidates[candidates.length - 1]! : null;
+      const lastRow = candidates.length > 0 ? candidates[candidates.length - 1] : null;
       const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
       return { head, collection, items, nextCursor, hasMore, bytes: 0 };
     });
@@ -850,7 +850,7 @@ export class SpineReaderPool {
         const page = rows.length > limit ? rows.slice(0, limit) : rows;
         for (const row of page) out.push(projectEdges(db, collection, built.hydrateRow(row)));
         if (rows.length <= limit || page.length === 0) break;
-        before = encodeCursor(built.cursorTuple(page[page.length - 1]!));
+        before = encodeCursor(built.cursorTuple(page[page.length - 1]));
       }
       return out;
     });
@@ -1213,7 +1213,7 @@ export class SpineReaderPool {
 
   private pickReader(): ControlPlaneSqliteDatabase {
     if (this.closed) throw new Error("SpineReaderPool is closed.");
-    return this.readers[this.nextIndex++ % this.readers.length]!;
+    return this.readers[this.nextIndex++ % this.readers.length];
   }
 
   private withReadTx<T>(fn: (db: ControlPlaneSqliteDatabase) => T): T {

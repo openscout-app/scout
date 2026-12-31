@@ -948,7 +948,7 @@ export class BrokerWorkOrchestrator {
     if (crewRoles.length >= 2) {
       const selected = crewRoles.slice(0, 3);
       for (let i = 0; i < selected.length; i += 1) {
-        const entry = selected[i]!;
+        const entry = selected[i];
         workers.push({
           index: i,
           label: entry.role,
@@ -985,7 +985,7 @@ export class BrokerWorkOrchestrator {
         warnings.push(`Only one ready harness (${selected[0]}) was detected; pass --workers to target additional runtimes or hosts.`);
       }
       for (let i = 0; i < selected.length; i += 1) {
-        const harness = selected[i]!;
+        const harness = selected[i];
         workers.push({
           index: i,
           label: harness,
@@ -1034,7 +1034,7 @@ export class BrokerWorkOrchestrator {
           state: "planned",
         };
       } else {
-        const first = workers[0]!;
+        const first = workers[0];
         defaultSynthesizer = {
           index: workers.length,
           label: `synthesizer (${first.label})`,
@@ -1111,7 +1111,7 @@ export class BrokerWorkOrchestrator {
     let liveInFlight = 0;
 
     for (let i = 0; i < params.workers.length; i += 1) {
-      const worker = params.workers[i]!;
+      const worker = params.workers[i];
       if (isTerminalWorkerState(worker.state)) continue;
       const activeDispatch = this.inFlightWorkerDispatches.has(this.workerDispatchKey(runId, i));
       if (activeDispatch) {
@@ -1128,7 +1128,7 @@ export class BrokerWorkOrchestrator {
 
     const selected: number[] = strandedQueued.slice(0, slotsRemaining);
     for (let i = 0; i < params.workers.length && selected.length < slotsRemaining; i += 1) {
-      if (params.workers[i]!.state === "planned" && !this.inFlightWorkerDispatches.has(this.workerDispatchKey(runId, i))) {
+      if (params.workers[i].state === "planned" && !this.inFlightWorkerDispatches.has(this.workerDispatchKey(runId, i))) {
         selected.push(i);
       }
     }
@@ -1138,7 +1138,7 @@ export class BrokerWorkOrchestrator {
   private findPendingRelayStageIndex(params: PersistedWorkPlanParams): number {
     if (params.mode !== "relay") return -1;
     for (let i = 0; i < params.workers.length; i += 1) {
-      const worker = params.workers[i]!;
+      const worker = params.workers[i];
       if (worker.state === "completed") continue;
       if (this.needsWorkerDispatch(worker)) return i;
       return -1;
@@ -1578,9 +1578,9 @@ export class BrokerWorkOrchestrator {
                     const snap = this.deps.runs.getRun(runId);
                     if (!snap || !isPersistedWorkPlanParams(snap.params)) return;
                     const next = [...snap.params.workers];
-                    if (next[idx] && !isTerminalWorkerState(next[idx]!.state)) {
+                    if (next[idx] && !isTerminalWorkerState(next[idx].state)) {
                       next[idx] = {
-                        ...next[idx]!,
+                        ...next[idx],
                         projectPath: prepared.worktreePath,
                         worktreePath: prepared.worktreePath,
                         branchName: prepared.branchName,
@@ -1618,7 +1618,7 @@ export class BrokerWorkOrchestrator {
           }),
         );
         for (let i = 0; i < dispatched.length; i += 1) {
-          updatedWorkers[i] = dispatched[i]!;
+          updatedWorkers[i] = dispatched[i];
         }
       } else if (mode === "pool") {
         // Reserve initial pool slots under lock AND mark them in-flight BEFORE dispatching,
@@ -1633,7 +1633,7 @@ export class BrokerWorkOrchestrator {
           if (picked.length === 0) return picked;
           const reservedWorkers = [...snap.params.workers];
           for (const idx of picked) {
-            reservedWorkers[idx] = { ...reservedWorkers[idx]!, state: "queued" };
+            reservedWorkers[idx] = { ...reservedWorkers[idx], state: "queued" };
             this.inFlightWorkerDispatches.add(this.workerDispatchKey(runId, idx));
           }
           this.deps.runs.updateRunParams(runId, { ...snap.params, workers: reservedWorkers } as unknown as Record<string, unknown>);
@@ -1643,7 +1643,7 @@ export class BrokerWorkOrchestrator {
         try {
           const dispatched = await Promise.all(
             initialIndices.map(async (idx) => {
-              const worker = currentWorkers[idx]!;
+              const worker = currentWorkers[idx];
               if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") {
                 return { idx, worker };
               }
@@ -1673,7 +1673,7 @@ export class BrokerWorkOrchestrator {
         }
       } else {
         // Relay: dispatch only stage 0 now; subsequent stages advance in onTerminalFlight.
-        const first = currentWorkers[0]!;
+        const first = currentWorkers[0];
         if (
           this.needsWorkerDispatch(first)
           && !this.isCancelRequested(runId)
@@ -1704,7 +1704,7 @@ export class BrokerWorkOrchestrator {
         const mergedWorkers = current.params.workers.map((existingWorker, idx) => {
           if (!dispatchedIndices.has(idx)) return existingWorker;
           if (isTerminalWorkerState(existingWorker.state)) return existingWorker;
-          return updatedWorkers[idx]!;
+          return updatedWorkers[idx];
         });
 
         // Release initial dispatch reservations now that mergedWorkers has live flightIds/states.
@@ -1943,7 +1943,7 @@ export class BrokerWorkOrchestrator {
         let templates: WorkPlanResolvedWorker[] = [];
         if (explicitTokens.length > 0) {
           for (let i = 0; i < explicitTokens.length; i += 1) {
-            templates.push(await this.resolveSingleWorker(explicitTokens[i]!, {
+            templates.push(await this.resolveSingleWorker(explicitTokens[i], {
               index: i,
               stageRole: "worker",
               stageIndex: 0,
@@ -1956,7 +1956,7 @@ export class BrokerWorkOrchestrator {
         }
         concurrency = Math.min(items.length, spec.concurrency ?? Math.max(1, templates.length));
         workers = items.map((itemText, idx) => {
-          const tpl = templates[idx % templates.length]!;
+          const tpl = templates[idx % templates.length];
           return {
             ...tpl,
             index: idx,
@@ -1981,7 +1981,7 @@ export class BrokerWorkOrchestrator {
       } else if (explicitTokens.length > 0) {
         const stageRole = mode === "relay" ? "stage" : "worker";
         for (let i = 0; i < explicitTokens.length; i += 1) {
-          workers.push(await this.resolveSingleWorker(explicitTokens[i]!, {
+          workers.push(await this.resolveSingleWorker(explicitTokens[i], {
             index: i,
             stageRole,
             stageIndex: mode === "relay" ? i : 0,
@@ -2779,7 +2779,7 @@ export class BrokerWorkOrchestrator {
       const latestParams = latest && isPersistedWorkPlanParams(latest.params) ? latest.params : params;
       const workers = [...latestParams.workers];
       if (!isTerminalWorkerState(worker.state)) {
-        workers[index] = { ...workers[index]!, state: "cancelled", error: reason, completedAt: this.now() };
+        workers[index] = { ...workers[index], state: "cancelled", error: reason, completedAt: this.now() };
       }
       const waivers = [...coverage.waivers, {
         index, reason, actorId: input.actorId?.trim() || this.deps.operatorActorId, at: this.now(),
@@ -2929,7 +2929,7 @@ export class BrokerWorkOrchestrator {
     if (params.mode === "panel" || params.mode === "bakeoff" || params.mode === "pool") {
       const coverage = coverageOf(params.mode, params.workers, params)!;
       if (!coverage.met) {
-        const gaps = coverage.gaps.map((i) => params.workers[i]!.item ?? params.workers[i]!.label);
+        const gaps = coverage.gaps.map((i) => params.workers[i].item ?? params.workers[i].label);
         return `${teamOutcome(params)}: ${coverage.completed}/${coverage.total} completed (minimum ${coverage.minCompleted}). Gaps: ${gaps.join(", ")}`;
       }
       if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
@@ -3073,14 +3073,14 @@ export class BrokerWorkOrchestrator {
       if (params.mode === "relay") {
         const haltedIdx = params.workers.findIndex((w) => w.state === "failed" || w.state === "cancelled");
         if (haltedIdx !== -1) {
-          const halted = params.workers[haltedIdx]!;
+          const halted = params.workers[haltedIdx];
           const cancelled = halted.state === "cancelled";
           const completedAt = halted.completedAt ?? this.now();
           const nextWorkers = [...params.workers];
           for (let j = haltedIdx + 1; j < nextWorkers.length; j += 1) {
-            if (nextWorkers[j]!.state === "planned") {
+            if (nextWorkers[j].state === "planned") {
               nextWorkers[j] = {
-                ...nextWorkers[j]!,
+                ...nextWorkers[j],
                 state: "cancelled",
                 error: `Skipped because stage ${haltedIdx + 1} (${halted.label}) ${halted.state}.`,
                 completedAt,
@@ -3101,7 +3101,7 @@ export class BrokerWorkOrchestrator {
         }
 
         if (params.workers.every((w) => w.state === "completed")) {
-          const finalStage = params.workers[params.workers.length - 1]!;
+          const finalStage = params.workers[params.workers.length - 1];
           const nextParams: PersistedWorkPlanParams = { ...params, failed: false };
           current = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
           current = this.deps.runs.setRunState(runId, "completed");
@@ -3173,9 +3173,9 @@ export class BrokerWorkOrchestrator {
 
     if (dispatchedNext.state === "failed") {
       for (let j = nextIdx + 1; j < nextWorkers.length; j += 1) {
-        if (nextWorkers[j]!.state === "planned") {
+        if (nextWorkers[j].state === "planned") {
           nextWorkers[j] = {
-            ...nextWorkers[j]!,
+            ...nextWorkers[j],
             state: "cancelled",
             error: `Skipped because stage ${nextIdx + 1} failed to dispatch.`,
             completedAt: this.now(),
@@ -3213,7 +3213,7 @@ export class BrokerWorkOrchestrator {
 
       const nextWorkers = [...currentParams.workers];
       for (const idx of slotIndices) {
-        nextWorkers[idx] = { ...nextWorkers[idx]!, state: "queued" };
+        nextWorkers[idx] = { ...nextWorkers[idx], state: "queued" };
         this.inFlightWorkerDispatches.add(this.workerDispatchKey(runId, idx));
       }
       currentParams = { ...currentParams, workers: nextWorkers };
@@ -3223,7 +3223,7 @@ export class BrokerWorkOrchestrator {
       try {
         dispatched = await Promise.all(
           slotIndices.map(async (idx) => {
-            const itemWorker = nextWorkers[idx]!;
+            const itemWorker = nextWorkers[idx];
             const result = await this.dispatchWorker(
               runId,
               currentRun.rootWorkId,
@@ -3467,7 +3467,7 @@ export class BrokerWorkOrchestrator {
 
         // If this worker is already terminal, recover a stranded synthesis handoff or pool slot if needed,
         // otherwise treat the replay as a strict no-op.
-        if (isTerminalWorkerState(params.workers[idx]!.state)) {
+        if (isTerminalWorkerState(params.workers[idx].state)) {
           if (held) return;
           if (params.workers.every((w) => isTerminalWorkerState(w.state))) {
             await this.advanceCompletedPanel(run, params, completedAt);
@@ -3483,7 +3483,7 @@ export class BrokerWorkOrchestrator {
         }
 
         const nextWorkers = [...params.workers];
-        nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
+        nextWorkers[idx] = applyTerminal(nextWorkers[idx]);
         const nextParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers };
         if (held) {
           this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
@@ -3511,7 +3511,7 @@ export class BrokerWorkOrchestrator {
 
         // If this stage is already terminal, recover any stranded next-stage handoff
         // (queued without a flightId after a crash); otherwise treat the replay as a no-op.
-        if (isTerminalWorkerState(params.workers[idx]!.state)) {
+        if (isTerminalWorkerState(params.workers[idx].state)) {
           if (held) return;
           const pendingIdx = this.findPendingRelayStageIndex(params);
           if (pendingIdx > 0) {
@@ -3521,20 +3521,20 @@ export class BrokerWorkOrchestrator {
         }
 
         const nextWorkers = [...params.workers];
-        nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
+        nextWorkers[idx] = applyTerminal(nextWorkers[idx]);
         if (held) {
           this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers } as unknown as Record<string, unknown>);
           return;
         }
 
-        if (nextWorkers[idx]!.state !== "completed") {
-          const cancelled = nextWorkers[idx]!.state === "cancelled";
+        if (nextWorkers[idx].state !== "completed") {
+          const cancelled = nextWorkers[idx].state === "cancelled";
           for (let j = idx + 1; j < nextWorkers.length; j += 1) {
-            if (nextWorkers[j]!.state === "planned") {
+            if (nextWorkers[j].state === "planned") {
               nextWorkers[j] = {
-                ...nextWorkers[j]!,
+                ...nextWorkers[j],
                 state: "cancelled",
-                error: `Skipped because stage ${idx + 1} (${nextWorkers[idx]!.label}) ${nextWorkers[idx]!.state}.`,
+                error: `Skipped because stage ${idx + 1} (${nextWorkers[idx].label}) ${nextWorkers[idx].state}.`,
                 completedAt,
               };
             }
@@ -3546,7 +3546,7 @@ export class BrokerWorkOrchestrator {
             saved,
             haltedParams,
             "cancelled",
-            nextWorkers[idx]!.error ?? `Relay halted at stage ${idx + 1}.`,
+            nextWorkers[idx].error ?? `Relay halted at stage ${idx + 1}.`,
             completedAt,
           );
           return;
@@ -3564,7 +3564,7 @@ export class BrokerWorkOrchestrator {
         }
 
         // Only the actual final stage (`idx === nextWorkers.length - 1`) settles the relay.
-        const finalStage = nextWorkers[idx]!;
+        const finalStage = nextWorkers[idx];
         const finalParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed: false };
         this.deps.runs.updateRunParams(runId, finalParams as unknown as Record<string, unknown>);
         const saved = this.deps.runs.setRunState(runId, "completed");

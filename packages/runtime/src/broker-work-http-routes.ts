@@ -100,7 +100,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
       const closedSince = Number(url.searchParams.get("closedSince"));
       const filter = BOARD_FILTERS.find(value => value === url.searchParams.get("filter"));
       if (url.searchParams.has("filter") && !filter) throw new WorkLifecycleError(400, "Unknown board filter.");
-      json(response, 200, deps.boards.read(decodeURIComponent(boardMatch[1]!), {
+      json(response, 200, deps.boards.read(decodeURIComponent(boardMatch[1]), {
         filter,
         closedSince: Number.isFinite(closedSince) && closedSince > 0 ? closedSince : undefined,
         ...(url.searchParams.has("perColumn") && { perColumn: Number(url.searchParams.get("perColumn")) }),
@@ -155,7 +155,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
     const runDetailMatch = /^\/v1\/work\/runs\/([^/]+)$/.exec(url.pathname);
     if (method === "GET" && runDetailMatch) {
       try {
-        const runId = decodeURIComponent(runDetailMatch[1]!);
+        const runId = decodeURIComponent(runDetailMatch[1]);
         if (url.searchParams.has("usage")) {
           if (url.searchParams.get("usage") !== "1") throw new Error("Expected usage=1.");
           if (!brokerService.budget) {
@@ -181,7 +181,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
     const cancelMatch = /^\/v1\/work\/([^/]+)\/cancel$/.exec(url.pathname);
     if (method === "POST" && cancelMatch) {
       try {
-        const id = decodeURIComponent(cancelMatch[1]!);
+        const id = decodeURIComponent(cancelMatch[1]);
         const body = await readRequestBody<{ reason?: unknown }>(request, {
           maxBytes: 16 * 1024,
         });
@@ -229,7 +229,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         }
       };
       try {
-        const id = decodeURIComponent(runCommandMatch[1]!);
+        const id = decodeURIComponent(runCommandMatch[1]);
         const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
         if (typeof body !== "object" || body === null || Array.isArray(body)) {
           json(response, 400, { error: "Command body must be a JSON object." });
@@ -245,7 +245,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         const attribution = brokerAttributionFor({ claimedActorId: text("requesterId"), context: request.transportContext,
           personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
         const actorId = attribution.actorId;
-        const verb = runCommandMatch.length === 4 ? runCommandMatch[3]! : runCommandMatch[2]!;
+        const verb = runCommandMatch.length === 4 ? runCommandMatch[3] : runCommandMatch[2];
         const index = runCommandMatch.length === 4 ? Number(runCommandMatch[2]) : -1;
         let result: unknown;
         if (verb === "pause") {
@@ -294,7 +294,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
       }
       const match = /^\/v1\/work\/sweeps\/([^/]+?)(?:\/(approve|revision|evidence))?$/.exec(url.pathname);
       if (match) {
-        const runId = decodeURIComponent(match[1]!);
+        const runId = decodeURIComponent(match[1]);
         const action = match[2];
         if (method === "GET" && !action) {
           const detail = sweeps.detail(runId);
@@ -561,7 +561,7 @@ export async function handleRoleRoute(ctx: BrokerRouteContext): Promise<boolean>
       json(response, 403, { error: "forbidden" });
       return true;
     }
-    const slug = decodeURIComponent(roleStageMatch[1]!);
+    const slug = decodeURIComponent(roleStageMatch[1]);
     const result = await roleStageRoutes.getRoleStage(slug, url);
     json(response, result.status, result.body);
     return true;
@@ -575,7 +575,7 @@ export async function handleRoleRoute(ctx: BrokerRouteContext): Promise<boolean>
       json(response, 403, { error: "forbidden" });
       return true;
     }
-    const slug = decodeURIComponent(roleMaterializeMatch[1]!);
+    const slug = decodeURIComponent(roleMaterializeMatch[1]);
     const body = await readRequestBody<{ force?: boolean; workspaceId?: string; viewerId?: string; cwd?: string }>(request).catch(() => ({}));
     const result = await roleStageRoutes.materializeRole(slug, body);
     json(response, result.status, result.body);
@@ -590,7 +590,7 @@ export async function handleRoleRoute(ctx: BrokerRouteContext): Promise<boolean>
       json(response, 403, { error: "forbidden" });
       return true;
     }
-    const slug = decodeURIComponent(roleSeenMatch[1]!);
+    const slug = decodeURIComponent(roleSeenMatch[1]);
     const body = await readRequestBody<{
       workspaceId?: string;
       viewerId?: string;
@@ -620,7 +620,7 @@ export async function handleRoleRoute(ctx: BrokerRouteContext): Promise<boolean>
       json(response, 403, { error: "forbidden" });
       return true;
     }
-    const slug = decodeURIComponent(roleMemoryMatch[1]!);
+    const slug = decodeURIComponent(roleMemoryMatch[1]);
     const body = await readRequestBody<{
       action?: "put" | "pin" | "unpin" | "supersede" | "forget";
       workspaceId?: string;
@@ -646,7 +646,7 @@ export async function handleRoleRoute(ctx: BrokerRouteContext): Promise<boolean>
       json(response, 403, { error: "forbidden" });
       return true;
     }
-    const slug = decodeURIComponent(roleWakeMatch[1]!);
+    const slug = decodeURIComponent(roleWakeMatch[1]);
     const result = await roleStageRoutes.wakeRole(slug, url);
     json(response, result.status, result.body);
     return true;
@@ -660,7 +660,7 @@ export async function handleRoleRoute(ctx: BrokerRouteContext): Promise<boolean>
       json(response, 403, { error: "forbidden" });
       return true;
     }
-    const slug = decodeURIComponent(rolePublishMatch[1]!);
+    const slug = decodeURIComponent(rolePublishMatch[1]);
     const body = await readRequestBody<{
       workspaceId?: string;
       cwd?: string;

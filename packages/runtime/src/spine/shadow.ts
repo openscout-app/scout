@@ -753,7 +753,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
             }
           }
           if (memberActorIds.length < pageLimit) break;
-          afterActorId = memberActorIds[memberActorIds.length - 1]!;
+          afterActorId = memberActorIds[memberActorIds.length - 1];
         }
 
         const memberUpdatedAt = conv.updatedAt ?? conv.createdAt ?? 0;
@@ -786,7 +786,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         }
       }
       if (convPage.length < pageLimit) break;
-      afterConvId = convPage[convPage.length - 1]!.id;
+      afterConvId = convPage[convPage.length - 1].id;
     }
 
     const watermark: Readonly<SpineShadowWatermark> = Object.freeze({
@@ -908,7 +908,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     let ignoredEntries = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
-      const entry = structuredClone(entries[idx]!);
+      const entry = structuredClone(entries[idx]);
       const entryNum = state.nextEntryIndex + idx;
       const entryKey = makeSourceEntryKey(state.idemPrefix, entryNum);
       if (entryNum < committedWatermark || idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {
@@ -1020,7 +1020,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           }
         }
         if (page.length < pageLimit) break;
-        afterActorId = page[page.length - 1]!;
+        afterActorId = page[page.length - 1];
       }
       if (convOverlay) {
         for (const [actorId, rec] of convOverlay) {
@@ -1102,7 +1102,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     }
 
     for (let idx = 0; idx < entries.length; idx += 1) {
-      const entry = entries[idx]!;
+      const entry = entries[idx];
       const makeIdem = (kind: string, id: string): string => this.nextIdem(prefix, kind, id);
       const mapped = this.translateEntry(entry, makeIdem, accessors);
       if (mapped.length === 0) {
@@ -1181,7 +1181,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         return hasPrimaryReceipt("flight.put", entry.kind, entry.flight.id);
       case "deliveries.record":
         return entry.deliveries.length > 0
-          && hasPrimaryReceipt("delivery.put", entry.kind, entry.deliveries[0]!.id);
+          && hasPrimaryReceipt("delivery.put", entry.kind, entry.deliveries[0].id);
       case "delivery.status.update":
         return hasPrimaryReceipt("delivery.put", entry.kind, entry.deliveryId);
       default:
@@ -1206,7 +1206,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       const hasPrimaryReceipt = (op: SpineCommand["op"], kind: string, id: string): boolean => (
         this.reader.hasReceipt(op, makeDeterministicShadowIdem(idemPrefix, entryNum, 0, kind, id))
       );
-      if (this.entryHasCommittedReceipt(entries[idx]!, hasPrimaryReceipt)) {
+      if (this.entryHasCommittedReceipt(entries[idx], hasPrimaryReceipt)) {
         return idx;
       }
     }

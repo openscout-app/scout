@@ -62,7 +62,7 @@ export async function handleSessionFollowupQueueRoute(ctx: BrokerRouteContext): 
     };
     if (!sessionQueueGetMatch && denyQueueMutation()) return true;
     if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return true; }
-    const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch ?? sessionQueueDrainMatch ?? sessionQueueDeleteMatch)![1]!);
+    const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch ?? sessionQueueDrainMatch ?? sessionQueueDeleteMatch)![1]);
     try {
       if (sessionQueueGetMatch) {
         json(response, 200, {
@@ -74,7 +74,7 @@ export async function handleSessionFollowupQueueRoute(ctx: BrokerRouteContext): 
         return true;
       }
       if (sessionQueueDeleteMatch) {
-        const itemId = decodeURIComponent(sessionQueueDeleteMatch[2]!);
+        const itemId = decodeURIComponent(sessionQueueDeleteMatch[2]);
         const cancelled = deps.followupQueueService.cancel(sessionId, itemId, "operator_cancelled");
         if (!cancelled) {
           json(response, 404, { error: "followup_not_found", message: `No queued follow-up ${itemId} for session ${sessionId}.` });
@@ -93,7 +93,7 @@ export async function handleSessionFollowupQueueRoute(ctx: BrokerRouteContext): 
         return true;
       }
       if (sessionQueuePostMatch) {
-        const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+        const input = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 128 * 1024 });
         const isOperator = brokerAttributionRequiresOperator(request.transportContext);
         const requestedActorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
         const personActorIds = brokerPersonActorIds(currentAttributionSnapshot());
@@ -222,7 +222,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
         json(response, 403, { ok: false, flightId: activeFlightCancelMatch[1] ?? "", code: "forbidden" });
         return true;
       }
-      const id = decodeURIComponent(activeFlightCancelMatch[1]!);
+      const id = decodeURIComponent(activeFlightCancelMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid flight id");
       if (!deps.cancelFlight) {
         json(response, 503, { ok: false, flightId: id, code: "unconfirmed", detail: "Flight cancellation is unavailable on this runtime." });
@@ -267,7 +267,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
         json(response, 403, { ok: false, steered: false, code: "forbidden" });
         return true;
       }
-      const id = decodeURIComponent(activeFlightSteerMatch[1]!);
+      const id = decodeURIComponent(activeFlightSteerMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid flight id");
       if (!deps.steerFlight) {
         json(response, 503, {
@@ -340,7 +340,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
         json(response, 403, { ok: false, interrupted: false, sessionId: activeSessionInterruptMatch[1] ?? "", code: "forbidden" });
         return true;
       }
-      const id = decodeURIComponent(activeSessionInterruptMatch[1]!);
+      const id = decodeURIComponent(activeSessionInterruptMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
       if (!deps.interruptSession) {
         json(response, 503, {
@@ -402,7 +402,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
         json(response, 403, { ok: false, steered: false, code: "forbidden" });
         return true;
       }
-      const id = decodeURIComponent(activeSessionSteerMatch[1]!);
+      const id = decodeURIComponent(activeSessionSteerMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
       if (!deps.steerSession) {
         json(response, 503, {
@@ -473,7 +473,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
       json(response, 403, { ok: false, code: "forbidden" });
       return true;
     }
-    const id = decodeURIComponent(sessionControlGetMatch[1]!);
+    const id = decodeURIComponent(sessionControlGetMatch[1]);
     if (!deps.listSessionControl) {
       json(response, 503, { ok: false, code: "session_control_unavailable" });
       return true;
@@ -494,7 +494,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
       json(response, 403, { action: "none", code: "forbidden" });
       return true;
     }
-    const id = decodeURIComponent(sessionHookClaimMatch[1]!);
+    const id = decodeURIComponent(sessionHookClaimMatch[1]);
     if (!deps.claimSessionHookControl) {
       json(response, 200, { action: "none" });
       return true;
@@ -537,7 +537,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
   const activeSessionControlMatch = sessionControlMatch ?? meshSessionControlMatch;
   if (activeSessionControlMatch) {
     try {
-      const id = decodeURIComponent(activeSessionControlMatch[1]!);
+      const id = decodeURIComponent(activeSessionControlMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
       const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
       const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)

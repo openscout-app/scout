@@ -68,12 +68,13 @@ export async function handleBoardStoreRoute(ctx: BrokerRouteContext): Promise<bo
       if (method !== "POST") { notFound(response); return true; }
       if (denyRemoteMutation()) return true;
       if (forwardedNodeId) { json(response, 403, { error: "board_store_local_only" }); return true; }
-      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 256 * 1024 });
-      if (method === "POST" && url.pathname === "/v1/board/provider") { json(response, 200, await store.setProvider(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/board/messages") { json(response, 200, await store.postMessage(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/board/tasks") { json(response, 200, await store.createTask(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/board/claim") { json(response, 200, await store.claimTask(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/board/settle") { json(response, 200, await store.settleTask(input as any)); return true; }
+      const body = <T>() => readRequestBody<T>(request, { maxBytes: 256 * 1024 });
+      if (method === "POST" && url.pathname === "/v1/board/provider") { json(response, 200, await store.setProvider(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/board/messages") { json(response, 200, await store.postMessage(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/board/tasks") { json(response, 200, await store.createTask(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/board/claim") { json(response, 200, await store.claimTask(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/board/settle") { json(response, 200, await store.settleTask(await body())); return true; }
+      await body();
       notFound(response);
     } catch (error) {
       if (error instanceof BoardStoreProviderError) {
@@ -109,12 +110,13 @@ export async function handleBoardStoreRoute(ctx: BrokerRouteContext): Promise<bo
       if (method !== "POST") { notFound(response); return true; }
       if (denyRemoteMutation()) return true;
       if (forwardedNodeId) { json(response, 403, { error: "shares_local_only" }); return true; }
-      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+      const body = <T>() => readRequestBody<T>(request, { maxBytes: 128 * 1024 });
       if (method === "POST" && url.pathname === "/v1/shares") {
-        json(response, 200, { share: shares.createShare(input as any) });
+        json(response, 200, { share: shares.createShare(await body()) });
         return true;
       }
       if (method === "POST" && url.pathname === "/v1/shares/revoke") {
+        const input = await body<{ shareId?: unknown; denyGrantLocally?: unknown }>();
         if (typeof input.shareId !== "string" || !input.shareId.trim()) {
           json(response, 400, { error: "share_id_required" });
           return true;
@@ -122,15 +124,14 @@ export async function handleBoardStoreRoute(ctx: BrokerRouteContext): Promise<bo
         const revoked = shares.revokeShare(input.shareId, { denyGrantLocally: Boolean(input.denyGrantLocally) });
         deps.followupQueueService?.cancelForShare(input.shareId, "share_revoked");
         deps.presenceBus?.revokeShare(input.shareId);
-        json(response, 200, {
-          share: revoked,
-        });
+        json(response, 200, { share: revoked });
         return true;
       }
       if (method === "POST" && url.pathname === "/v1/shares/evaluate") {
-        json(response, 200, shares.evaluate(input as any));
+        json(response, 200, shares.evaluate(await body()));
         return true;
       }
+      await body();
       notFound(response);
     } catch (error) {
       if (error instanceof ShareCustodyError) {
@@ -178,14 +179,15 @@ export async function handlePresenceAndVercelBoardRoute(ctx: BrokerRouteContext)
       if (method !== "POST") { notFound(response); return true; }
       if (denyRemoteMutation()) return true;
       if (forwardedNodeId) { json(response, 403, { error: "presence_local_only" }); return true; }
-      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+      const body = <T>() => readRequestBody<T>(request, { maxBytes: 128 * 1024 });
       if (method === "POST" && url.pathname === "/v1/presence/state") {
-        json(response, 200, deps.presenceBus.publish(input as any));
+        json(response, 200, deps.presenceBus.publish(await body()));
         return true;
       }
       if (method === "POST" && url.pathname === "/v1/presence/submit-together") {
+        const input = await body<Parameters<typeof deps.presenceBus.submitTogether>[0]>();
         if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return true; }
-        const submitted = deps.presenceBus.submitTogether(input as any, deps.followupQueueService, operatorActorId);
+        const submitted = deps.presenceBus.submitTogether(input, deps.followupQueueService, operatorActorId);
         let dispatched = false;
         if (deps.drainSessionFollowupQueue && submitted.sessionId) {
           const drainOutcome = await deps.drainSessionFollowupQueue(submitted.sessionId, { onlyIfIdle: true });
@@ -194,6 +196,7 @@ export async function handlePresenceAndVercelBoardRoute(ctx: BrokerRouteContext)
         json(response, 200, { ...submitted, dispatched });
         return true;
       }
+      await body();
       notFound(response);
     } catch (error) {
       if (error instanceof PresenceBusError) {
@@ -271,16 +274,17 @@ export async function handlePresenceAndVercelBoardRoute(ctx: BrokerRouteContext)
       // Board credentials and claim tokens stay on the host that holds them: no remote mutation, no forwarding.
       if (denyRemoteMutation()) return true;
       if (forwardedNodeId) { json(response, 403, { error: "vercel_board_local_only" }); return true; }
-      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 256 * 1024 });
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/connect") { json(response, 200, await board.connect(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/follow") { json(response, 200, await board.followChannel(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/claim") { json(response, 200, await board.claim(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher") { json(response, 200, await board.setDispatch(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher/run") { json(response, 200, await board.runDispatcher(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/plan") { json(response, 200, await board.plan(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/lead") { json(response, 200, await board.setLead(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/promote") { json(response, 200, await board.promote(input as any)); return true; }
-      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/roles") { json(response, 200, await board.declareRole(input as any)); return true; }
+      const body = <T>() => readRequestBody<T>(request, { maxBytes: 256 * 1024 });
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/connect") { json(response, 200, await board.connect(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/follow") { json(response, 200, await board.followChannel(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/claim") { json(response, 200, await board.claim(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher") { json(response, 200, await board.setDispatch(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/dispatcher/run") { json(response, 200, await board.runDispatcher(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/plan") { json(response, 200, await board.plan(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/lead") { json(response, 200, await board.setLead(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/promote") { json(response, 200, await board.promote(await body())); return true; }
+      if (method === "POST" && url.pathname === "/v1/integrations/vercel-board/roles") { json(response, 200, await board.declareRole(await body())); return true; }
+      await body();
       notFound(response);
     } catch (error) {
       // Only service error codes and messages cross this boundary; credentials and tokens never do.

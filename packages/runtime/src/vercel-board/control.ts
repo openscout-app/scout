@@ -1,4 +1,3 @@
-import type { VercelBoardTransport } from "./client.js";
 import type { VercelBoardWireMessage } from "./wire.js";
 
 /**
@@ -192,20 +191,6 @@ export function parseControlMessages(messages: readonly VercelBoardWireMessage[]
   }
 
   return { manifests, hosts, teamDefaults };
-}
-
-/** Register the 3 control schemas and ensure `scout/control` exists. Idempotent. */
-export async function ensureScoutControlPlane(transport: VercelBoardTransport): Promise<void> {
-  await transport.ensureChannel(SCOUT_CONTROL_CHANNEL);
-  if (!transport.createSchema) return;
-  for (const schema of SCOUT_CONTROL_SCHEMAS) {
-    await transport.createSchema({
-      name: schema.name,
-      version: schema.version,
-      description: schema.description,
-      schema: schema.schema as unknown as Record<string, unknown>,
-    });
-  }
 }
 
 /** Return the sorted list of channel paths actively followed by a manifest. */
