@@ -42,17 +42,7 @@ export interface EventInventoryAdapter {
   extract(record: Record<string, unknown>, context: EventInventoryContext): AdapterEventExtraction[];
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-export function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
-export function recordValue(value: unknown): Record<string, unknown> | undefined {
-  return isRecord(value) ? value : undefined;
-}
+export { isRecord, recordValue, stringValue } from "../protocol/normalizer.js";
 
 export function arrayValue(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];

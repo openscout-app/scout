@@ -71,9 +71,9 @@ function parseSemverTriplet(raw: string | null | undefined): [number, number, nu
   const match = /(\d+)\.(\d+)\.(\d+)/u.exec(raw);
   if (!match) return null;
   return [
-    Number.parseInt(match[1]!, 10),
-    Number.parseInt(match[2]!, 10),
-    Number.parseInt(match[3]!, 10),
+    Number.parseInt(match[1], 10),
+    Number.parseInt(match[2], 10),
+    Number.parseInt(match[3], 10),
   ];
 }
 
@@ -82,7 +82,7 @@ function versionAtLeast(
   minimum: readonly [number, number, number],
 ): boolean {
   for (let i = 0; i < 3; i++) {
-    if (actual[i]! !== minimum[i]!) return actual[i]! > minimum[i]!;
+    if (actual[i] !== minimum[i]) return actual[i] > minimum[i];
   }
   return true;
 }
@@ -418,7 +418,7 @@ async function extractTarExecutable(
     entries.length !== 1
     || entries[0] !== executableName
     || typeLines.length !== 1
-    || !typeLines[0]!.startsWith("-")
+    || !typeLines[0].startsWith("-")
   ) {
     throw new Error(
       "The downloaded Antigravity archive did not contain a single regular executable. Nothing was installed.",

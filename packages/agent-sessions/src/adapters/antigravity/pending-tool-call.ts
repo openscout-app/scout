@@ -72,7 +72,10 @@ function bool(value: unknown): boolean {
 }
 
 function bounded(value: string | null, max: number): string | null {
-  if (!value) return null;
+  return value ? boundedText(value, max) : null;
+}
+
+function boundedText(value: string, max: number): string {
   const clean = redactSecrets(value);
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
@@ -99,7 +102,7 @@ export function parseAntigravityQuestions(rawQuestions: unknown): AntigravityPen
       .flatMap((opt): Array<{ label: string; description?: string }> => {
         const cleanOpt = unwrapArg(opt);
         if (typeof cleanOpt === "string" && cleanOpt.trim()) {
-          return [{ label: bounded(cleanOpt.trim(), 120)! }];
+          return [{ label: boundedText(cleanOpt.trim(), 120) }];
         }
         if (cleanOpt && typeof cleanOpt === "object" && !Array.isArray(cleanOpt)) {
           const obj = cleanOpt as Record<string, unknown>;
@@ -107,16 +110,16 @@ export function parseAntigravityQuestions(rawQuestions: unknown): AntigravityPen
           const description = text(unwrapArg(obj.description));
           if (label) {
             return [{
-              label: bounded(label, 120)!,
-              ...(description ? { description: bounded(description, 240)! } : {}),
+              label: boundedText(label, 120),
+              ...(description ? { description: boundedText(description, 240) } : {}),
             }];
           }
         }
         return [];
       });
     questions.push({
-      ...(header ? { header: bounded(header, 60)! } : {}),
-      question: bounded(question, 500)!,
+      ...(header ? { header: boundedText(header, 60) } : {}),
+      question: boundedText(question, 500),
       options,
     });
   }
@@ -403,7 +406,7 @@ export function findAntigravityPendingToolCall(
     return lower === "ask_question" || lower === "notify_user" || lower === "plan_input";
   });
   if (askCallIndex >= 0) {
-    const askCall = remaining[askCallIndex]!;
+    const askCall = remaining[askCallIndex];
     return {
       toolUseId: askCall.id,
       tool: askCall.tool,

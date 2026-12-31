@@ -67,7 +67,7 @@ function parseCodexHostDirective(line: string): CodexHostDirectiveMetadata | nul
   if (!match) {
     return null;
   }
-  const name = match[1]!;
+  const name = match[1];
   if (!CODEX_HOST_DIRECTIVE_NAMES.has(name)) {
     return null;
   }
@@ -93,7 +93,7 @@ function parseCodexCitationSection(raw: string, tag: "citation_entries" | "rollo
   if (!match) {
     return [];
   }
-  return match[1]!
+  return match[1]
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter(Boolean);

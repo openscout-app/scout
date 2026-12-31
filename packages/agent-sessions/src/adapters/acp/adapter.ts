@@ -1,3 +1,4 @@
+import { isRecord } from "../../protocol/normalizer.js";
 import { isolateStdioProcessGroup, ownedStdioProcessCleanup } from "../../local/owned-stdio-process.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -271,15 +272,25 @@ const JSON_RPC_INVALID_PARAMS = -32602;
 const JSON_RPC_INTERNAL_ERROR = -32603;
 const ACP_PROTOCOL_VERSION = 1;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
-function stringValue(value: unknown): string | null {
+export function stringValue(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function stringArray(value: unknown): string[] {
+export function stringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const entries = value.filter((entry): entry is string => typeof entry === "string");
+  return entries.length === value.length ? entries : null;
+}
+
+export function firstNonEmptyString(...values: Array<string | null | undefined>): string | null {
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) return trimmed;
+  }
+  return null;
+}
+
+function filterStrings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
 
@@ -304,7 +315,7 @@ function parseOptions(config: AdapterConfig): AcpAdapterOptions {
     ? sessionModeRaw
     : "auto";
 
-  const args = stringArray(raw.args);
+  const args = filterStrings(raw.args);
   return {
     adapterType: stringValue(raw.adapterType) ?? "acp",
     command,
@@ -323,10 +334,10 @@ function parseOptions(config: AdapterConfig): AcpAdapterOptions {
     model: stringValue(raw.model),
     reasoningEffort: stringValue(raw.reasoningEffort),
     authMethodId: stringValue(raw.authMethodId),
-    authMethodPreference: stringArray(raw.authMethodPreference),
+    authMethodPreference: filterStrings(raw.authMethodPreference),
     requireAuth: booleanValue(raw.requireAuth, false),
     mcpServers: Array.isArray(raw.mcpServers) ? raw.mcpServers : [],
-    additionalDirectories: stringArray(raw.additionalDirectories),
+    additionalDirectories: filterStrings(raw.additionalDirectories),
     readTextFile: booleanValue(raw.readTextFile, true),
     writeTextFile: booleanValue(raw.writeTextFile, booleanValue(raw.allowWriteTextFile, false)),
     cursorExtensions: booleanValue(raw.cursorExtensions, false),
@@ -1867,9 +1878,9 @@ export class AcpAdapter extends BaseAdapter {
       const duplicateLabels = new Set(labels.filter((label, index) => labels.indexOf(label) !== index));
       const options = rawOptions.map((option, optionIndex) => ({
         id: stringValue(option.id) ?? `option-${optionIndex + 1}`,
-        label: duplicateLabels.has(labels[optionIndex]!)
+        label: duplicateLabels.has(labels[optionIndex])
           ? `${labels[optionIndex]} (${stringValue(option.id) ?? optionIndex + 1})`
-          : labels[optionIndex]!,
+          : labels[optionIndex],
       }));
       const block: QuestionBlock = {
         id: crypto.randomUUID(),

@@ -26,15 +26,14 @@
 // does not inherit the full environment; it forwards only runtime basics and
 // credentials for the selected provider.
 
-import { BaseAdapter } from "../../protocol/adapter.js";
-import type { AdapterConfig, AdapterLiveInputReceipt } from "../../protocol/adapter.js";
+import { isRecord, recordValue } from "../../protocol/normalizer.js";
+import { StreamingAdapter, type AdapterConfig, type AdapterLiveInputReceipt } from "../../protocol/adapter.js";
 import type {
   Action,
   Block,
   BlockStatus,
   Prompt,
   Turn,
-  TurnStatus,
 } from "../../protocol/primitives.js";
 import {
   spawnHarnessProcess,
@@ -187,7 +186,11 @@ function isLikelySessionFilePath(value: string | undefined): value is string {
 const MAX_PI_STDERR_CHARS = 4_096;
 const PI_LIVE_INPUT_TIMEOUT_MS = 10_000;
 
-type PiResponse = { success?: boolean; error?: unknown; data?: { disposition?: unknown } };
+type Fields = Record<string, unknown>;
+
+function stringField(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
 
 function piImages(prompt: Prompt): Array<{ type: "image"; mimeType: string; data: string }> | undefined {
   return prompt.images?.map((img) => ({ type: "image", mimeType: img.mimeType, data: img.data }));
@@ -282,7 +285,7 @@ export function buildPiProcessEnv(
 // Adapter
 // ---------------------------------------------------------------------------
 
-export class PiAdapter extends BaseAdapter {
+export class PiAdapter extends StreamingAdapter {
   // A prompt can run several tool steps. Only turn_end counts each assistant
   // message once (message_end and streaming updates repeat the same usage).
   private promptUsage: Record<string, number> = {};
@@ -290,8 +293,6 @@ export class PiAdapter extends BaseAdapter {
   readonly type = "pi";
 
   private process: HarnessProcess | null = null;
-  private currentTurn: Turn | null = null;
-  private blockIndex = 0;
 
   // Track streaming blocks for delta accumulation.
   private currentTextBlock: Block | null = null;
@@ -308,7 +309,7 @@ export class PiAdapter extends BaseAdapter {
   private queuedInputCount = 0;
   private liveInputTimeoutMs = PI_LIVE_INPUT_TIMEOUT_MS;
   // Commands awaiting their own response. A null reply means the process ended.
-  private pendingResponses = new Map<string, (response: PiResponse | null) => void>();
+  private pendingResponses = new Map<string, (response: Fields | null) => void>();
 
   constructor(config: AdapterConfig) {
     super(config);
@@ -468,14 +469,14 @@ export class PiAdapter extends BaseAdapter {
   }
 
   // Runs as the response is read, so runActive still describes that moment.
-  private liveInputReceipt(type: "steer" | "follow_up", response: PiResponse | null): AdapterLiveInputReceipt {
+  private liveInputReceipt(type: "steer" | "follow_up", response: Fields | null): AdapterLiveInputReceipt {
     if (!response) {
       return { ok: false, reason: "unconfirmed", detail: `The Pi process ended before it confirmed the ${type}.` };
     }
     if (!response.success) {
       return { ok: false, reason: "refused", detail: `Pi refused the ${type}: ${String(response.error ?? "no reason given")}` };
     }
-    if (response.data?.disposition === "handled") {
+    if (recordValue(response.data)?.disposition === "handled") {
       return { ok: true, detail: `A Pi extension handled the ${type}.` };
     }
     if (!this.runActive) {
@@ -534,10 +535,11 @@ export class PiAdapter extends BaseAdapter {
   // Event router — Pi RPC events → Pairing primitives
   // ---------------------------------------------------------------------------
 
-  private handleEvent(event: any): void {
+  private handleEvent(event: unknown): void {
+    if (!isRecord(event)) return;
+    const message = recordValue(event.message);
     switch (event.type) {
       case "turn_start": {
-        this.blockIndex = 0;
         this.currentTextBlock = null;
         this.currentReasoningBlock = null;
         this.toolBlockByIndex.clear();
@@ -559,57 +561,59 @@ export class PiAdapter extends BaseAdapter {
       }
 
       case "turn_end": {
-        this.handleTurnEndPayload(event);
-        const raw = event.message?.role === "assistant" && event.message.usage;
+        this.handleTurnEndPayload(event, message);
+        const raw = message?.role === "assistant" && recordValue(message.usage);
         if (raw) {
           for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoningOutputTokens"]) {
-            if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) {
-              this.promptUsage[key] = (this.promptUsage[key] ?? 0) + raw[key];
+            const count = raw[key];
+            if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
+              this.promptUsage[key] = (this.promptUsage[key] ?? 0) + count;
             }
           }
-          const total = raw.totalTokens ?? ((raw.input ?? 0) + (raw.output ?? 0) + (raw.cacheRead ?? 0) + (raw.cacheWrite ?? 0));
-          if (Number.isSafeInteger(total) && total >= 0) this.promptUsage.totalTokens = (this.promptUsage.totalTokens ?? 0) + total;
-          const cost = raw.cost?.total;
+          const total = raw.totalTokens ?? [raw.input, raw.output, raw.cacheRead, raw.cacheWrite]
+            .reduce<number>((sum, count) => sum + (typeof count === "number" ? count : 0), 0);
+          if (typeof total === "number" && Number.isSafeInteger(total) && total >= 0) this.promptUsage.totalTokens = (this.promptUsage.totalTokens ?? 0) + total;
+          const cost = recordValue(raw.cost)?.total;
           if (typeof cost === "number" && Number.isFinite(cost) && cost > 0) {
             this.promptUsage.estimatedUsd = (this.promptUsage.estimatedUsd ?? 0) + cost;
           }
           this.updateSessionProviderMeta({
             usage: {
               ...this.promptUsage,
-              provider: event.message.provider,
-              model: event.message.model,
-              billingMode: raw.billingMode ?? event.message.billingMode,
-              planType: raw.planType ?? event.message.planType,
+              provider: message.provider,
+              model: message.model,
+              billingMode: raw.billingMode ?? message.billingMode,
+              planType: raw.planType ?? message.planType,
             },
             usageTurnId: this.usageTurnId,
           });
         }
         this.closeOpenBlocks();
         if (this.currentTurn) {
-          this.endTurn(this.currentTurn, event.message?.stopReason === "error" ? "failed"
-            : event.message?.stopReason === "aborted" ? "stopped" : "completed");
+          this.endTurn(this.currentTurn, message?.stopReason === "error" ? "failed"
+            : message?.stopReason === "aborted" ? "stopped" : "completed");
         }
         this.updateSessionProviderMeta({
           turnPhase: "ended",
-          ...(typeof event.message?.stopReason === "string" ? { lastStopReason: event.message.stopReason } : {}),
+          ...(typeof message?.stopReason === "string" ? { lastStopReason: message.stopReason } : {}),
         });
         break;
       }
 
       case "message_update": {
-        this.handleMessageUpdate(event);
+        this.handleMessageUpdate(event, message);
         break;
       }
 
       case "message": {
-        this.handleMessageRecord(event);
+        this.handleMessageRecord(event, message);
         break;
       }
 
       case "message_end": {
         // Close any open blocks when a message ends.
-        if (event.message?.role === "assistant") {
-          this.handleMessageRecord(event);
+        if (message?.role === "assistant") {
+          this.handleMessageRecord(event, message);
           this.closeOpenBlocks();
         }
         break;
@@ -617,9 +621,9 @@ export class PiAdapter extends BaseAdapter {
 
       case "message_start": {
         // Extract model info from assistant message start.
-        if (event.message?.role === "assistant" && event.message?.model) {
-          (this.session as any).model = event.message.model;
-          this.updateSessionMetadataFromMessageRecord(event, event.message);
+        if (message?.role === "assistant" && typeof message.model === "string" && message.model) {
+          this.session.model = message.model;
+          this.updateSessionMetadataFromMessageRecord(event, message);
         }
         break;
       }
@@ -631,14 +635,14 @@ export class PiAdapter extends BaseAdapter {
           settle(event);
           break;
         }
-        if (event.command === "get_state" && event.success && event.data) {
+        if (event.command === "get_state" && event.success && isRecord(event.data)) {
           this.updateSessionMetadataFromState(event.data);
           break;
         }
         // RPC response — check for errors.
         if (!event.success && event.error) {
           if (this.currentTurn) {
-            this.emitError(this.currentTurn, event.error);
+            this.emitError(this.currentTurn, String(event.error));
           }
           this.emit("error", new Error(String(event.error)));
         }
@@ -712,7 +716,7 @@ export class PiAdapter extends BaseAdapter {
         // Background dispatch cannot safely choose provider/login/approval
         // answers on the operator's behalf. Fail explicitly, never fabricate
         // consent or let a first-run dialog strand a tracked flight.
-        if (["select", "confirm", "input", "editor", "custom"].includes(event.method)) {
+        if (typeof event.method === "string" && ["select", "confirm", "input", "editor", "custom"].includes(event.method)) {
           this.emit("error", new Error(
             "Pi extension requires interactive setup: "
             + String(event.title ?? event.method)
@@ -740,227 +744,125 @@ export class PiAdapter extends BaseAdapter {
   // Message update handler — the core streaming logic
   // ---------------------------------------------------------------------------
 
-  private handleMessageUpdate(event: any): void {
+  private handleMessageUpdate(event: Fields, message: Fields | undefined): void {
     if (!this.currentTurn) return;
 
-    const ame = event.assistantMessageEvent;
+    const ame = recordValue(event.assistantMessageEvent);
     if (!ame) return;
-    if (event.message?.role === "assistant") {
-      this.updateSessionMetadataFromMessageRecord(event, event.message);
+    if (message?.role === "assistant") {
+      this.updateSessionMetadataFromMessageRecord(event, message);
     }
 
+    const contentIndex = typeof ame.contentIndex === "number" ? ame.contentIndex : 0;
+    const delta = stringField(ame.delta) ?? "";
+    const slot = typeof ame.type === "string" && ame.type.startsWith("text_")
+      ? "currentTextBlock" : "currentReasoningBlock";
     switch (ame.type) {
-      // -- Text streaming ---------------------------------------------------
-      case "text_start": {
-        this.sawStreamingTextInTurn = true;
-        this.currentTextBlock = this.startBlock(this.currentTurn, {
-          type: "text",
-          text: "",
-          status: "streaming",
+      case "text_start":
+      case "thinking_start":
+        if (ame.type === "text_start") this.sawStreamingTextInTurn = true;
+        this[slot] = this.startBlock(this.currentTurn, {
+          type: ame.type === "text_start" ? "text" : "reasoning", text: "", status: "streaming",
         });
         break;
-      }
-
-      case "text_delta": {
-        this.sawStreamingTextInTurn = true;
-        if (this.currentTextBlock) {
-          this.emit("event", {
-            event: "block:delta",
-            sessionId: this.session.id,
-            turnId: this.currentTurn.id,
-            blockId: this.currentTextBlock.id,
-            text: ame.delta ?? "",
-          });
-        }
-        break;
-      }
-
-      case "text_end": {
-        if (this.currentTextBlock) {
-          this.emitBlockEnd(this.currentTurn, this.currentTextBlock, "completed");
-          this.currentTextBlock = null;
-        }
-        break;
-      }
-
-      // -- Thinking/reasoning streaming -------------------------------------
-      case "thinking_start": {
-        this.currentReasoningBlock = this.startBlock(this.currentTurn, {
-          type: "reasoning",
-          text: "",
-          status: "streaming",
-        });
-        break;
-      }
-
+      case "text_delta":
       case "thinking_delta": {
-        if (this.currentReasoningBlock) {
-          this.emit("event", {
-            event: "block:delta",
-            sessionId: this.session.id,
-            turnId: this.currentTurn.id,
-            blockId: this.currentReasoningBlock.id,
-            text: ame.delta ?? "",
-          });
-        }
+        if (ame.type === "text_delta") this.sawStreamingTextInTurn = true;
+        const block = this[slot];
+        if (block) this.emit("event", {
+          event: "block:delta", sessionId: this.session.id, turnId: this.currentTurn.id,
+          blockId: block.id, text: delta,
+        });
         break;
       }
-
+      case "text_end":
       case "thinking_end": {
-        if (this.currentReasoningBlock) {
-          this.emitBlockEnd(this.currentTurn, this.currentReasoningBlock, "completed");
-          this.currentReasoningBlock = null;
-        }
+        const block = this[slot];
+        if (block) this.emitBlockEnd(this.currentTurn, block, "completed");
+        this[slot] = null;
         break;
       }
-
-      // -- Tool use ---------------------------------------------------------
       case "tool_start":
-      case "toolcall_start": {
-        const contentIndex: number = ame.contentIndex ?? 0;
-        const toolCall = this.toolCallFromAssistantEvent(ame, event.message);
-        if (!toolCall.id && !toolCall.name) {
-          break;
-        }
-        this.ensureToolActionBlock({
-          contentIndex,
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-          input: toolCall.input,
-        });
-        break;
-      }
-
-      case "tool_delta": {
-        const contentIndex: number = ame.contentIndex ?? 0;
-        const block = this.toolBlockByIndex.get(contentIndex);
-        if (block) {
-          this.emit("event", {
-            event: "block:action:output",
-            sessionId: this.session.id,
-            turnId: this.currentTurn.id,
-            blockId: block.id,
-            output: ame.delta ?? "",
-          });
-        }
-        break;
-      }
-
-      case "toolcall_delta": {
-        // Pi streams tool-call arguments separately from tool execution output.
-        // The top-level tool_execution_* events carry the user-visible result.
-        break;
-      }
-
-      case "tool_end": {
-        const contentIndex: number = ame.contentIndex ?? 0;
-        const block = this.toolBlockByIndex.get(contentIndex);
-        if (block) {
-          this.emit("event", {
-            event: "block:action:status",
-            sessionId: this.session.id,
-            turnId: this.currentTurn.id,
-            blockId: block.id,
-            status: "completed",
-          });
-          this.emitBlockEnd(this.currentTurn, block, "completed");
-          this.deleteToolBlock(block);
-        }
-        break;
-      }
-
+      case "toolcall_start":
       case "toolcall_end": {
-        const contentIndex: number = ame.contentIndex ?? 0;
-        const toolCall = this.toolCallFromAssistantEvent(ame, event.message);
-        this.ensureToolActionBlock({
-          contentIndex,
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-          input: toolCall.input,
-        });
+        const { id, name, input } = this.toolCallFromAssistantEvent(ame, message);
+        if (ame.type === "toolcall_end" || id || name) {
+          this.ensureToolActionBlock({ contentIndex, toolCallId: id, toolName: name, input });
+        }
         break;
       }
-
-      // -- Tool result (separate from tool_end in some flows) ---------------
+      // toolcall_delta streams arguments, not user-visible output.
+      case "tool_delta":
       case "tool_result_start":
       case "tool_result_delta": {
-        const contentIndex: number = ame.contentIndex ?? 0;
         const block = this.toolBlockByIndex.get(contentIndex);
-        if (block && ame.delta) {
-          this.emit("event", {
-            event: "block:action:output",
-            sessionId: this.session.id,
-            turnId: this.currentTurn.id,
-            blockId: block.id,
-            output: ame.delta,
-          });
-        }
+        if (block && (delta || ame.type === "tool_delta")) this.emit("event", {
+          event: "block:action:output", sessionId: this.session.id, turnId: this.currentTurn.id,
+          blockId: block.id, output: delta,
+        });
         break;
       }
-
+      case "tool_end":
       case "tool_result_end": {
-        const contentIndex: number = ame.contentIndex ?? 0;
         const block = this.toolBlockByIndex.get(contentIndex);
-        if (block) {
-          const isError = ame.content?.is_error ?? false;
-          this.emit("event", {
-            event: "block:action:status",
-            sessionId: this.session.id,
-            turnId: this.currentTurn.id,
-            blockId: block.id,
-            status: isError ? "failed" : "completed",
-          });
-          this.emitBlockEnd(this.currentTurn, block, isError ? "failed" : "completed");
-          this.deleteToolBlock(block);
-        }
+        if (!block) break;
+        const failed = ame.type === "tool_result_end" && recordValue(ame.content)?.is_error;
+        const status = failed ? "failed" : "completed";
+        this.emit("event", {
+          event: "block:action:status", sessionId: this.session.id, turnId: this.currentTurn.id,
+          blockId: block.id, status,
+        });
+        this.emitBlockEnd(this.currentTurn, block, status);
+        this.deleteToolBlock(block);
         break;
       }
     }
   }
 
-  private handleTurnEndPayload(event: any): void {
-    if (this.currentTurn && typeof event.message?.errorMessage === "string") {
-      this.emitError(this.currentTurn, event.message.errorMessage);
+  private handleTurnEndPayload(event: Fields, message: Fields | undefined): void {
+    if (this.currentTurn && typeof message?.errorMessage === "string") {
+      this.emitError(this.currentTurn, message.errorMessage);
     }
-    if (event.message?.role === "assistant") {
-      this.handleMessageRecord(event);
-      this.updateSessionMetadataFromMessageRecord(event, event.message);
+    if (message?.role === "assistant") {
+      this.handleMessageRecord(event, message);
+      this.updateSessionMetadataFromMessageRecord(event, message);
     }
     if (Array.isArray(event.toolResults)) {
       for (const result of event.toolResults) {
-        this.handleToolResultMessage(result);
+        if (isRecord(result)) this.handleToolResultMessage(result);
       }
     }
   }
 
-  private handleToolExecutionStart(event: any): void {
+  private handleToolExecutionStart(event: Fields): void {
     if (!this.currentTurn) return;
     this.ensureToolActionBlock({
-      toolCallId: typeof event.toolCallId === "string" ? event.toolCallId : undefined,
-      toolName: typeof event.toolName === "string" ? event.toolName : undefined,
+      toolCallId: stringField(event.toolCallId),
+      toolName: stringField(event.toolName),
       input: event.args,
     });
   }
 
-  private handleToolExecutionUpdate(event: any): void {
+  private handleToolExecutionUpdate(event: Fields): void {
     if (!this.currentTurn) return;
-    const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
+    const toolCallId = stringField(event.toolCallId);
     const block = toolCallId ? this.toolBlockByToolCallId.get(toolCallId) : undefined;
-    if (!block) return;
+    if (!block || !toolCallId) return;
     const output = this.textFromToolResultLike(event.partialResult ?? event.result);
     this.emitToolOutputDelta(block, toolCallId, output);
   }
 
-  private handleToolExecutionEnd(event: any): void {
+  private handleToolExecutionEnd(event: Fields): void {
     if (!this.currentTurn) return;
-    const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
+    const toolCallId = stringField(event.toolCallId);
     const block = toolCallId ? this.toolBlockByToolCallId.get(toolCallId) : undefined;
-    if (!block) return;
+    if (!block || !toolCallId) return;
     const output = this.textFromToolResultLike(event.result ?? event.finalResult ?? event.partialResult);
     this.emitToolOutputDelta(block, toolCallId, output);
+    const result = recordValue(event.result);
     const failed = Boolean(event.isError)
-      || Boolean(event.result?.isError)
-      || Boolean(event.result?.is_error)
+      || Boolean(result?.isError)
+      || Boolean(result?.is_error)
       || (typeof event.exitCode === "number" && event.exitCode !== 0);
     this.emit("event", {
       event: "block:action:status",
@@ -976,11 +878,11 @@ export class PiAdapter extends BaseAdapter {
     this.deleteToolBlock(block, toolCallId);
   }
 
-  private handleToolResultMessage(message: any): void {
+  private handleToolResultMessage(message: Fields): void {
     if (!this.currentTurn || message?.role !== "toolResult") return;
-    const toolCallId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
+    const toolCallId = stringField(message.toolCallId);
     const block = toolCallId ? this.toolBlockByToolCallId.get(toolCallId) : undefined;
-    if (!block) return;
+    if (!block || !toolCallId) return;
     const output = this.textFromToolResultLike(message);
     this.emitToolOutputDelta(block, toolCallId, output);
     const failed = Boolean(message.isError) || Boolean(message.is_error);
@@ -1081,41 +983,24 @@ export class PiAdapter extends BaseAdapter {
     return typeof value === "string" ? value : undefined;
   }
 
-  private toolCallFromAssistantEvent(ame: any, message: any): { id?: string; name?: string; input?: unknown } {
-    const byIndex = Array.isArray(message?.content) && typeof ame.contentIndex === "number"
-      ? message.content[ame.contentIndex]
-      : undefined;
-    const byType = Array.isArray(message?.content)
-      ? message.content.find((part: any) => part?.type === "toolCall")
-      : undefined;
+  private toolCallFromAssistantEvent(ame: Fields, message: Fields | undefined): { id?: string; name?: string; input?: unknown } {
+    const content: unknown[] = Array.isArray(message?.content) ? message.content : [];
+    const byIndex = typeof ame.contentIndex === "number" ? content[ame.contentIndex] : undefined;
+    const byType = content.find(part => recordValue(part)?.type === "toolCall");
     const candidate = [ame.content, ame.toolCall, byIndex, byType, ame.partial]
-      .find((part) => (
-        part
-        && typeof part === "object"
-        && (
-          typeof part.id === "string"
-          || typeof part.name === "string"
-          || part.input !== undefined
-          || part.arguments !== undefined
-        )
-      ));
-    const id = typeof candidate?.id === "string"
-      ? candidate.id
-      : typeof ame.id === "string"
-        ? ame.id
-        : undefined;
-    const name = typeof candidate?.name === "string"
-      ? candidate.name
-      : typeof ame.name === "string"
-        ? ame.name
-        : undefined;
-    const input = candidate?.input ?? candidate?.arguments ?? ame.input ?? ame.arguments;
-    return { id, name, input };
+      .map(recordValue)
+      .find(part => part && (typeof part.id === "string" || typeof part.name === "string"
+        || part.input !== undefined || part.arguments !== undefined));
+    return {
+      id: stringField(candidate?.id) ?? stringField(ame.id),
+      name: stringField(candidate?.name) ?? stringField(ame.name),
+      input: candidate?.input ?? candidate?.arguments ?? ame.input ?? ame.arguments,
+    };
   }
 
-  private textFromToolResultLike(value: any): string {
-    if (!value) return "";
+  private textFromToolResultLike(value: unknown): string {
     if (typeof value === "string") return value;
+    if (!isRecord(value)) return "";
     if (typeof value.output === "string") return value.output;
     if (typeof value.stdout === "string") return value.stdout;
     if (typeof value.text === "string") return value.text;
@@ -1163,8 +1048,7 @@ export class PiAdapter extends BaseAdapter {
     }
   }
 
-  private handleMessageRecord(event: any): void {
-    const message = event.message;
+  private handleMessageRecord(event: Fields, message: Fields | undefined): void {
     if (!this.currentTurn || message?.role !== "assistant") {
       return;
     }
@@ -1194,7 +1078,7 @@ export class PiAdapter extends BaseAdapter {
     this.emitBlockEnd(this.currentTurn, block, "completed");
   }
 
-  private assistantTextFromMessage(message: any): string {
+  private assistantTextFromMessage(message: Fields): string {
     const content = message?.content;
     if (typeof content === "string") {
       return content;
@@ -1214,17 +1098,13 @@ export class PiAdapter extends BaseAdapter {
       .join("\n\n");
   }
 
-  private updateSessionMetadataFromMessageRecord(event: any, message: any): void {
+  private updateSessionMetadataFromMessageRecord(event: Fields, message: Fields): void {
     const model = typeof event.model === "string"
       ? event.model
-      : typeof message.model === "string"
-      ? message.model
-      : undefined;
+      : stringField(message.model);
     const provider = typeof event.provider === "string"
       ? event.provider
-      : typeof message.provider === "string"
-      ? message.provider
-      : undefined;
+      : stringField(message.provider);
 
     const usage = this.observeUsageFromMessage(message);
 
@@ -1254,9 +1134,9 @@ export class PiAdapter extends BaseAdapter {
   // the web Tokens panel + context gauge read off providerMeta.observeUsage,
   // merging onto whatever is already there so repeated assistant messages keep
   // the latest cumulative figures. Only fields actually reported are emitted.
-  private observeUsageFromMessage(message: any): Record<string, unknown> | undefined {
-    const raw = message?.usage;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  private observeUsageFromMessage(message: Fields): Record<string, unknown> | undefined {
+    const raw = message.usage;
+    if (!isRecord(raw)) {
       return undefined;
     }
 
@@ -1303,12 +1183,9 @@ export class PiAdapter extends BaseAdapter {
     return { ...previous, ...usage };
   }
 
-  private updateSessionMetadataFromState(data: any): void {
-    const model = typeof data.model === "string"
-      ? data.model
-      : typeof data.model?.id === "string"
-        ? data.model.id
-        : undefined;
+  private updateSessionMetadataFromState(data: Fields): void {
+    const details = recordValue(data.model);
+    const model = stringField(data.model) ?? stringField(details?.id);
     if (model) {
       this.session.model = model;
     }
@@ -1317,19 +1194,19 @@ export class PiAdapter extends BaseAdapter {
       this.session.reasoningEffort = data.thinkingLevel === "off" ? "none" : data.thinkingLevel;
     }
 
-    const sessionId = typeof data.sessionId === "string" ? data.sessionId : undefined;
-    const sessionFile = typeof data.sessionFile === "string" ? data.sessionFile : undefined;
+    const sessionId = stringField(data.sessionId);
+    const sessionFile = stringField(data.sessionFile);
     const pendingMessageCount = typeof data.pendingMessageCount === "number"
       ? data.pendingMessageCount
       : undefined;
     const isStreaming = typeof data.isStreaming === "boolean" ? data.isStreaming : undefined;
-    const followUpMode = typeof data.followUpMode === "string" ? data.followUpMode : undefined;
-    const sessionName = typeof data.sessionName === "string" ? data.sessionName : undefined;
+    const followUpMode = stringField(data.followUpMode);
+    const sessionName = stringField(data.sessionName);
     this.updateSessionProviderMeta({
       observeRuntime: {
         source: "pi_rpc",
         ...(model ? { model } : {}),
-        ...(typeof data.model?.provider === "string" ? { modelProvider: data.model.provider } : {}),
+        ...(typeof details?.provider === "string" ? { modelProvider: details.provider } : {}),
         ...(typeof data.thinkingLevel === "string" ? { effort: data.thinkingLevel } : {}),
       },
       ...(sessionId ? { externalSessionId: sessionId, threadId: sessionId } : {}),
@@ -1361,6 +1238,11 @@ export class PiAdapter extends BaseAdapter {
   // Helpers
   // ---------------------------------------------------------------------------
 
+  protected override emitBlockEnd(turn: Turn, block: Block, status: BlockStatus): void {
+    block.status = status;
+    super.emitBlockEnd(turn, block, status);
+  }
+
   private closeOpenBlocks(): void {
     if (!this.currentTurn) return;
 
@@ -1384,58 +1266,6 @@ export class PiAdapter extends BaseAdapter {
     this.toolBlockByIndex.clear();
     this.toolBlockByToolCallId.clear();
     this.toolOutputByToolCallId.clear();
-  }
-
-  private startBlock(turn: Turn, partial: Record<string, unknown> & { type: string; status: BlockStatus }): Block {
-    const block: Block = {
-      ...partial,
-      id: crypto.randomUUID(),
-      turnId: turn.id,
-      index: this.blockIndex++,
-    } as Block;
-
-    turn.blocks.push(block);
-
-    this.emit("event", {
-      event: "block:start",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      block,
-    });
-
-    return block;
-  }
-
-  private emitBlockEnd(turn: Turn, block: Block, status: BlockStatus): void {
-    block.status = status;
-    this.emit("event", {
-      event: "block:end",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      blockId: block.id,
-      status,
-    });
-  }
-
-  private emitError(turn: Turn, message: string): void {
-    const block = this.startBlock(turn, {
-      type: "error",
-      message,
-      status: "completed",
-    });
-    this.emitBlockEnd(turn, block, "completed");
-  }
-
-  private endTurn(turn: Turn, status: TurnStatus): void {
-    turn.status = status;
-    turn.endedAt = new Date().toISOString();
-    this.currentTurn = null;
-    this.emit("event", {
-      event: "turn:end",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      status,
-    });
   }
 }
 

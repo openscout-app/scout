@@ -90,7 +90,7 @@ function sessionMessage(element: MarkupElement): PromptPart {
   if (element.attrs.from) refs.from = element.attrs.from;
   return {
     kind: "notice",
-    source: SESSION_TAGS[element.name]!,
+    source: SESSION_TAGS[element.name],
     summary: first.length > 200 ? `${first.slice(0, 199)}…` : first,
     ...(from ? { title: from } : {}),
     ...(Object.keys(refs).length ? { refs } : {}),
@@ -118,7 +118,7 @@ function envelopeChildren(body: string, tag: string, keep: (attrs: Record<string
   for (const match of body.matchAll(child)) {
     if (!keep(parseMarkupAttrs(match[1] ?? ""))) continue;
     // a file the person attached rides inside their message as an element; it is not their words
-    const text = decodeEntities(match[2]!.replace(/<attachment\b[^<>]*?(?:\/>|>[\s\S]*?<\/attachment\s*>)/g, "")).trim();
+    const text = decodeEntities(match[2].replace(/<attachment\b[^<>]*?(?:\/>|>[\s\S]*?<\/attachment\s*>)/g, "")).trim();
     if (text) out.push(text);
   }
   return out;
@@ -178,7 +178,7 @@ function wordsOrPreamble(chunk: string, rest: string, previous: PromptPart | und
   }
   const skill = trimmed.match(SKILL);
   if (skill) {
-    const name = skill[1]!.replace(/\/+$/, "").split("/").at(-1);
+    const name = skill[1].replace(/\/+$/, "").split("/").at(-1);
     return { parts: [{ kind: "context", name: "skill", label: "Skill", ...(name ? { detail: name } : {}), text: (trimmed + rest).trim() }], consumeRest: true };
   }
   if (CAVEAT.test(trimmed)) return { parts: [{ kind: "context", name: "local-command-caveat", label: "Command note", text: trimmed }], consumeRest: false };
@@ -249,7 +249,7 @@ function classifyMarkup(text: string): ClassifiedPrompt {
     } else if (name === "bash-input") parts.push({ kind: "command", name: body.trim(), shell: true });
     else if (name in OUTPUT_TAGS) {
       const output = body.trim();
-      if (output) parts.push({ kind: "output", ...OUTPUT_TAGS[name]!, text: output });
+      if (output) parts.push({ kind: "output", ...OUTPUT_TAGS[name], text: output });
     } else parts.push(contextPart(element));
   }
   flushCommand();

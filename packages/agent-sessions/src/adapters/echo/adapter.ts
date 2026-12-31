@@ -28,7 +28,6 @@ export class EchoAdapter extends BaseAdapter {
   readonly type = "echo";
 
   private interrupted = false;
-  private stepping = false;
   private stepDelay: number;
   private requireApproval: boolean;
 
@@ -51,10 +50,7 @@ export class EchoAdapter extends BaseAdapter {
 
   send(prompt: Prompt): void {
     this.interrupted = false;
-    this.stepping = true;
-    this.runTurn(prompt.text).finally(() => {
-      this.stepping = false;
-    });
+    void this.runTurn(prompt.text);
   }
 
   interrupt(): void {

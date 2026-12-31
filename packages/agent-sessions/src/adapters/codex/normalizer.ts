@@ -154,6 +154,11 @@ function threadStatusToSessionStatus(status: string | undefined): SessionStatus 
   }
 }
 
+function actionExitCode(item: { exitCode?: unknown; status?: unknown }): number | undefined {
+  const code = typeof item.exitCode === "number" ? item.exitCode : asRecord(item.status)?.exitCode;
+  return typeof code === "number" ? code : undefined;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -281,8 +286,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     // Speech doesn't start or interrupt agent work. A standalone utterance
     // needs a closed container only while we emit its ordinary session events.
     const standalone = !this.currentTurnState;
-    const events = standalone ? this.ensureTurn("voice:" + speech.id) : [];
-    const state = this.currentTurnState!;
+    const { events, turnState: state } = this.ensureTurn(this.currentTurnState?.turn.id ?? "voice:" + speech.id);
     if (speech.role === "user") {
       events.push(this.userEvent(speech.id, state.turn.id, speech.text, standalone));
     } else {
@@ -387,7 +391,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
         const turn = asRecord(params.turn);
         const startedTurnId = typeof turn?.id === "string" ? turn.id : turnId;
         if (!startedTurnId) return [];
-        const events = this.ensureTurn(startedTurnId);
+        const { events } = this.ensureTurn(startedTurnId);
         this.session.status = "active";
         events.push(this.sessionUpdateEvent());
         return events;
@@ -447,8 +451,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
       return [];
     }
 
-    const events = this.ensureTurn(turnId);
-    const turnState = this.currentTurnState!;
+    const { events, turnState } = this.ensureTurn(turnId);
     switch (itemType) {
       case "agentMessage": {
         const initialText = typeof item.text === "string"
@@ -483,8 +486,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     const delta = extractTextDelta(params);
     if (!turnId || !itemId || !delta) return [];
 
-    const events = this.ensureTurn(turnId);
-    const turnState = this.currentTurnState!;
+    const { events, turnState } = this.ensureTurn(turnId);
     const nextText = this.projectAgentMessageStreamText(itemId, delta, events, { append: true });
     if (!nextText) return events;
     const block = this.ensureTextBlock(turnState, itemId, "", events);
@@ -500,8 +502,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     const delta = extractTextDelta(params);
     if (!turnId || !itemId || !delta) return [];
 
-    const events = this.ensureTurn(turnId);
-    const turnState = this.currentTurnState!;
+    const { events, turnState } = this.ensureTurn(turnId);
     const block = this.ensureReasoningBlock(turnState, itemId, "", events);
     this.emitTextDelta(turnState.turn, block, delta, events);
     return events;
@@ -513,8 +514,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     const output = extractTextDelta(params) || stringifyValue(params.output);
     if (!turnId || !itemId || !output) return [];
 
-    const events = this.ensureTurn(turnId);
-    const turnState = this.currentTurnState!;
+    const { events, turnState } = this.ensureTurn(turnId);
     const block = this.ensureActionBlock(
       turnState,
       itemId,
@@ -530,16 +530,11 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     const itemId = typeof params.itemId === "string" ? params.itemId : null;
     if (!turnId || !itemId) return [];
 
-    const events = this.ensureTurn(turnId);
-    const turnState = this.currentTurnState!;
+    const { events, turnState } = this.ensureTurn(turnId);
     const block = turnState.blocksByItemId.get(itemId);
     if (block?.type !== "action") return events;
 
-    const exitCode = typeof params.exitCode === "number"
-      ? params.exitCode
-      : typeof asRecord(params.status)?.exitCode === "number"
-        ? Number(asRecord(params.status)!.exitCode)
-        : undefined;
+    const exitCode = actionExitCode(params);
     if (exitCode === undefined) return events;
     this.emitActionStatus(
       turnState.turn,
@@ -566,13 +561,12 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
       if (fallback === undefined && !this.voice.hasSpeech) return [];
       const text = fallback ?? classifyCodexPrompt(input).words;
       if (!text) return [];
-      const events = this.ensureTurn(turnId);
+      const { events } = this.ensureTurn(turnId);
       events.push(this.userEvent(itemId, turnId, text, this.blockIndex === 0));
       return events;
     }
 
-    const events = this.ensureTurn(turnId);
-    const turnState = this.currentTurnState!;
+    const { events, turnState } = this.ensureTurn(turnId);
     switch (itemType) {
       case "agentMessage": {
         const raw = typeof item.text === "string" && item.text ? item.text : this.agentMessageStreams.get(itemId)?.rawText ?? "";
@@ -650,11 +644,11 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
     }
   }
 
-  private ensureTurn(turnId: string): AgentSessionStreamEvent[] {
+  private ensureTurn(turnId: string) {
     const events: AgentSessionStreamEvent[] = [];
     const current = this.currentTurnState;
     if (current?.turn.id === turnId) {
-      return events;
+      return { events, turnState: current };
     }
 
     if (current) {
@@ -679,7 +673,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
       sessionId: this.session.id,
       turn: snapshotNormalizedValue(turn),
     });
-    return events;
+    return { events, turnState: this.currentTurnState };
   }
 
   private ensureTextBlock(
@@ -1138,11 +1132,7 @@ export class CodexEventNormalizer implements HarnessEventNormalizer {
   }
 
   private buildActionMeta(item: Record<string, unknown>): Record<string, unknown> | undefined {
-    const exitCode = typeof item.exitCode === "number"
-      ? item.exitCode
-      : typeof asRecord(item.status)?.exitCode === "number"
-        ? Number(asRecord(item.status)!.exitCode)
-        : undefined;
+    const exitCode = actionExitCode(item);
     return exitCode !== undefined ? { exitCode } : undefined;
   }
 

@@ -49,7 +49,7 @@ const DEFAULT_BASE_URL = /^https:\/\/api\.anthropic\.com\/?$/;
 function choosesSignIn(env: Env): boolean {
   return CHOSEN_SIGN_IN.some((name) => {
     const value = env[name]?.trim();
-    return Boolean(value) && !(name === "ANTHROPIC_BASE_URL" && DEFAULT_BASE_URL.test(value!));
+    return !!value && !(name === "ANTHROPIC_BASE_URL" && DEFAULT_BASE_URL.test(value));
   });
 }
 

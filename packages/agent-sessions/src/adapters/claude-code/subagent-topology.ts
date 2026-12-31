@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, normalize, sep } from "node:path";
+import { join } from "node:path";
 import type {
   ObservedHarnessAgent,
   ObservedHarnessGroup,
@@ -10,6 +10,15 @@ import type {
   ObservedHarnessTopology,
 } from "../../protocol/primitives.js";
 import {
+  appendSourceRef,
+  isObject,
+  pathContains,
+  readJsonObject,
+  sourceRefId,
+  stableSegment,
+  statIsDirectory,
+  statMtimeMs,
+  stringValue,
   BoundedFileCache,
   extractJsonStringProperty,
   hasAnyBuffer,
@@ -142,59 +151,8 @@ const parentSummaryCache = new BoundedFileCache<CachedParentSummary>(MAX_CACHE_E
 const childSummaryCache = new BoundedFileCache<ChildTranscriptSummary>(MAX_CACHE_ENTRIES);
 const subagentMetaCache = new BoundedFileCache<SubagentMeta | null>(MAX_CACHE_ENTRIES);
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
 function booleanValue(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
-}
-
-function stableSegment(value: string): string {
-  return value.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "unknown";
-}
-
-function sourceRefId(kind: string, value: string): string {
-  return `${kind}:${stableSegment(value)}`;
-}
-
-function statIsDirectory(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function statMtimeMs(path: string): number {
-  try {
-    return statSync(path).mtimeMs;
-  } catch {
-    return 0;
-  }
-}
-
-function readText(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-}
-
-function readJsonObject(path: string): Record<string, unknown> | null {
-  const raw = readText(path);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return isObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 function tryParseJsonLine(buf: Buffer): ClaudeJsonEvent | null {
@@ -782,16 +740,6 @@ function* readSubagentRecord(
   };
 }
 
-function normalizePathForCompare(path: string): string {
-  return normalize(path).replace(/[\\/]+$/u, "");
-}
-
-function pathContains(left: string, right: string): boolean {
-  const a = normalizePathForCompare(left);
-  const b = normalizePathForCompare(right);
-  return a === b || a.startsWith(`${b}${sep}`) || b.startsWith(`${a}${sep}`);
-}
-
 function parentMatchesOptions(
   parent: ParentSessionDir,
   parentSummary: ParentSummary,
@@ -810,16 +758,6 @@ function parentMatchesOptions(
     ...records.map((record) => record.prompt),
   ].filter((value): value is string => Boolean(value));
   return candidates.some((candidate) => pathContains(candidate, cwd));
-}
-
-function appendSourceRef(
-  sourceRefs: ObservedHarnessSourceRef[],
-  seen: Set<string>,
-  sourceRef: ObservedHarnessSourceRef,
-): void {
-  if (seen.has(sourceRef.id)) return;
-  seen.add(sourceRef.id);
-  sourceRefs.push(sourceRef);
 }
 
 function buildTopology(

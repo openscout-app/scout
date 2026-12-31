@@ -18,7 +18,7 @@ export function shapeAttentionContext(value: string | null | undefined, source: 
 export function attentionContextBeforeBlock(turn: TurnState, blockId: string): AttentionContext | null {
   const index = turn.blocks.findIndex(({ block }) => block.id === blockId);
   for (let i = index - 1; i >= 0; i--) {
-    const block = turn.blocks[i]!.block;
+    const block = turn.blocks[i].block;
     if (block.type === "text") return shapeAttentionContext(block.text, "assistant", turn.startedAt);
   }
   return null;

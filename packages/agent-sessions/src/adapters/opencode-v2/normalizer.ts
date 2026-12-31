@@ -589,11 +589,16 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
     if (removed) this.seenEventIds.delete(removed);
   }
 
+  private get activeTurn(): ActiveTurnState {
+    if (!this.current) throw new Error("OpenCode stream event outside an active turn");
+    return this.current;
+  }
+
   private noteStream(
     kind: TextStreamKind,
     data: { assistantMessageID: string; ordinal: number },
   ): TextStreamState {
-    const current = this.current!;
+    const current = this.activeTurn;
     const key = streamKey(kind, data);
     let stream = current.streams.get(key);
     if (!stream) {
@@ -630,7 +635,7 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
       ...splitTextForSessionEvents(delta, (text): AgentSessionStreamEvent => ({
         event: "block:delta",
         sessionId: this.context.sessionId,
-        turnId: this.current!.turn.id,
+        turnId: this.activeTurn.turn.id,
         blockId,
         text,
       })),
@@ -658,7 +663,7 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
         events.push(...splitTextForSessionEvents(missing, (text): AgentSessionStreamEvent => ({
           event: "block:delta",
           sessionId: this.context.sessionId,
-          turnId: this.current!.turn.id,
+          turnId: this.activeTurn.turn.id,
           blockId: ensured.blockId,
           text,
         })));
@@ -670,7 +675,7 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
   }
 
   private noteTool(id: string, name: string): ToolState {
-    const current = this.current!;
+    const current = this.activeTurn;
     let tool = current.tools.get(id);
     if (!tool) {
       tool = { id, name, inputText: "", blockId: null, ended: false };
@@ -717,10 +722,11 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
     metadata: unknown,
     errorMessage?: string,
   ): readonly AgentSessionStreamEvent[] {
-    const current = this.current!;
+    const current = this.activeTurn;
     const ensured = this.ensureTool(id);
     const tool = ensured.tool;
-    if (!tool.blockId || tool.ended) return ensured.events;
+    const { blockId } = tool;
+    if (!blockId || tool.ended) return ensured.events;
     const events: AgentSessionStreamEvent[] = [...ensured.events];
     const text = content
       .filter((item): item is { type: string; text: string } => item.type === "text" && typeof item.text === "string")
@@ -735,7 +741,7 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
           event: "block:action:output",
           sessionId: this.context.sessionId,
           turnId: current.turn.id,
-          blockId: tool.blockId!,
+          blockId,
           output: chunk,
         }),
         MAX_ACTION_OUTPUT_EVENT_UTF8_BYTES,
@@ -761,12 +767,12 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
       event: "block:action:status",
       sessionId: this.context.sessionId,
       turnId: current.turn.id,
-      blockId: tool.blockId,
+      blockId,
       status,
       ...(meta ? { meta: snapshotNormalizedValue(meta) } : {}),
     });
     tool.ended = true;
-    events.push(...this.endBlock(tool.blockId, status));
+    events.push(...this.endBlock(blockId, status));
     return events;
   }
 
@@ -785,7 +791,7 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
     mimeType: string;
     data: string;
   }): AgentSessionStreamEvent[] {
-    const current = this.current!;
+    const current = this.activeTurn;
     if (current.emittedFiles.has(file.key)) return [];
     current.emittedFiles.add(file.key);
     const started = this.startBlock({
@@ -804,7 +810,7 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
     resources: string[];
     source?: { type: "tool"; id: string; messageID: string };
   }): readonly AgentSessionStreamEvent[] {
-    const current = this.current!;
+    const current = this.activeTurn;
     if (current.permissionBlocks.has(data.id) || current.resolvedPermissionRequests.has(data.id)) {
       return [];
     }
@@ -869,7 +875,7 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
       multiple?: boolean;
     }>,
   ): readonly AgentSessionStreamEvent[] {
-    const current = this.current!;
+    const current = this.activeTurn;
     if (current.questionBlocks.has(requestId)) return [];
     const blockIds: string[] = [];
     const events: AgentSessionStreamEvent[] = [];
@@ -905,7 +911,7 @@ export class OpenCodeV2EventNormalizer implements HarnessEventNormalizer {
   private startBlock(
     partial: BlockDraft,
   ): { block: Block; events: AgentSessionStreamEvent[] } {
-    const current = this.current!;
+    const current = this.activeTurn;
     const block = {
       ...partial,
       id: this.context.nextId("block"),

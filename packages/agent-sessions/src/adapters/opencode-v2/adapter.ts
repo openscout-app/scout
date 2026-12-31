@@ -8,15 +8,13 @@
 // the breaking `/api/*` contract. The service is user-owned: this adapter may
 // ensure it exists, but never stops it on session shutdown.
 
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
   OpenCode,
   Service,
-  type DiscoverOptions,
   type Endpoint,
-  type EnsureOptions,
   type OpenCodeClient,
   type OpenCodeClientOptions,
   type OpenCodeEvent,
@@ -25,7 +23,7 @@ import {
   type SessionInfo,
 } from "./upstream.js";
 
-import { BaseAdapter, type AdapterConfig } from "../../protocol/adapter.js";
+import { BaseAdapter, deferred, type AdapterConfig, type Deferred } from "../../protocol/adapter.js";
 import { findOpenCodeV2Binary } from "./binary.js";
 import type {
   AgentSessionStreamEvent,
@@ -71,12 +69,6 @@ type OpenCodeV2AdapterOptions = {
   model?: { id: string; providerID: string; variant?: string };
 };
 
-type Deferred<T> = {
-  promise: Promise<T>;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-};
-
 type PendingQuestionRequest = {
   fields: Exclude<FormField, { type: "external" }>[];
   answers: string[][];
@@ -103,16 +95,6 @@ type OriginatedInputState = {
    */
   cleanupRevision: number;
 };
-
-function deferred<T>(): Deferred<T> {
-  let resolvePromise!: (value: T) => void;
-  let rejectPromise!: (error: unknown) => void;
-  const promise = new Promise<T>((resolve, reject) => {
-    resolvePromise = resolve;
-    rejectPromise = reject;
-  });
-  return { promise, resolve: resolvePromise, reject: rejectPromise };
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -197,7 +179,7 @@ function defaultDelay(milliseconds: number, signal?: AbortSignal): Promise<void>
     }, milliseconds);
     const abort = () => {
       clearTimeout(timer);
-      rejectPromise(abortReason(signal!));
+      if (signal) rejectPromise(abortReason(signal));
     };
     signal?.addEventListener("abort", abort, { once: true });
   });
@@ -693,6 +675,11 @@ export class OpenCodeV2Adapter extends BaseAdapter {
     this.serverVersion = info.version;
   }
 
+  private get connectedClient(): OpenCodeClient {
+    if (!this.client) throw new Error("OpenCode client is not connected");
+    return this.client;
+  }
+
   private async refreshClient(signal: AbortSignal): Promise<void> {
     const request = linkedTimeoutSignal(signal, this.options.startupTimeoutMs);
     try {
@@ -701,7 +688,7 @@ export class OpenCodeV2Adapter extends BaseAdapter {
         request.signal,
       );
       if (!this.nativeSessionId) return;
-      const resumed = await this.client!.session.get(
+      const resumed = await this.connectedClient.session.get(
         { sessionID: this.nativeSessionId },
         { signal: request.signal },
       );
@@ -806,7 +793,7 @@ export class OpenCodeV2Adapter extends BaseAdapter {
   }
 
   private async ensureSession(signal: AbortSignal): Promise<SessionInfo> {
-    const client = this.client!;
+    const client = this.connectedClient;
     if (this.options.remoteSessionId) {
       const resumed = await client.session.get(
         { sessionID: this.options.remoteSessionId },
@@ -871,7 +858,7 @@ export class OpenCodeV2Adapter extends BaseAdapter {
 
       let connectedThisAttempt = false;
       try {
-        const events = this.client!.event.subscribe({ signal });
+        const events = this.connectedClient.event.subscribe({ signal });
         for await (const event of events) {
           if (event.type === "server.connected") {
             await this.quiesceInterruptedExecution(signal);

@@ -64,7 +64,7 @@ function parseArgs(argv: string[]): CliOptions {
   let maxLines: number | null = null;
 
   for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index]!;
+    const arg = argv[index];
     if (arg === "--json") {
       format = "json";
       continue;
@@ -179,8 +179,7 @@ async function collectFiles(paths: string[], maxFiles: number | null): Promise<s
   const files: string[] = [];
   const queue = [...paths];
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
+  for (const current of queue) {
     let stat;
     try {
       stat = statSync(current);
@@ -350,7 +349,7 @@ function printTable(rows: InventoryRow[], stats: ScanStats): void {
 
   const headers = ["adapter", "semantic", "source", "raw", "detail", "count", "example"];
   const widths = [12, 15, 18, 34, 22, 8, 46];
-  console.log(headers.map((header, index) => pad(header, widths[index]!)).join("  "));
+  console.log(headers.map((header, index) => pad(header, widths[index])).join("  "));
   console.log(widths.map((width) => "-".repeat(width)).join("  "));
   for (const row of rows) {
     const raw = row.rawSubtype ? `${row.rawType}:${row.rawSubtype}` : row.rawType;
@@ -363,7 +362,7 @@ function printTable(rows: InventoryRow[], stats: ScanStats): void {
       String(row.count),
       row.examples[0] ?? "",
     ];
-    console.log(values.map((value, index) => pad(truncate(value, widths[index]!), widths[index]!)).join("  "));
+    console.log(values.map((value, index) => pad(truncate(value, widths[index]), widths[index])).join("  "));
   }
 }
 

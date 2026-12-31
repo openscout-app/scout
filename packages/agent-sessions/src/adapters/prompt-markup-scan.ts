@@ -31,7 +31,7 @@ const CHILD = /<([a-zA-Z][\w-]*)>([\s\S]*?)<\/\1>/g;
 
 export function parseMarkupAttrs(raw: string): Record<string, string> {
   const attrs: Record<string, string> = {};
-  for (const match of raw.matchAll(ATTR)) attrs[match[1]!] = match[2] ?? match[3] ?? match[4] ?? "";
+  for (const match of raw.matchAll(ATTR)) attrs[match[1]] = match[2] ?? match[3] ?? match[4] ?? "";
   return attrs;
 }
 
@@ -45,7 +45,7 @@ export function nextMarkupElement(text: string, from: number, options: MarkupSca
   const scan = new RegExp(OPEN_TAG.source, "g");
   scan.lastIndex = from;
   for (let match = scan.exec(text); match; match = scan.exec(text)) {
-    const name = match[1]!;
+    const name = match[1];
     const known = options.isKnown(name);
     if (!known && !/[-_]/.test(name)) continue;
     // An unknown wrapper must start a line or follow the previous element;
@@ -76,7 +76,7 @@ export function nextMarkupElement(text: string, from: number, options: MarkupSca
 /** Simple `<child>value</child>` fields inside an element's body. */
 export function markupChildren(body: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const match of body.matchAll(CHILD)) out[match[1]!] = match[2]!.trim();
+  for (const match of body.matchAll(CHILD)) out[match[1]] = match[2].trim();
   return out;
 }
 

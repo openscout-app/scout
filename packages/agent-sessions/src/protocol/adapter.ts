@@ -8,11 +8,16 @@
 // speaks primitives.
 
 import type {
+  Action,
   AgentSessionStreamEvent,
+  Block,
+  BlockStatus,
   Prompt,
   QuestionAnswer,
   Session,
   SessionStatus,
+  Turn,
+  TurnStatus,
 } from "./primitives.js";
 
 // ---------------------------------------------------------------------------
@@ -137,6 +142,10 @@ export type AdapterFactory = (config: AdapterConfig) => Adapter | Promise<Adapte
 // BaseAdapter — optional helper that wires up the EventEmitter boilerplate
 // ---------------------------------------------------------------------------
 
+type ListenerArgs =
+  | [event: "event", listener: (event: AgentSessionStreamEvent) => void]
+  | [event: "error", listener: (error: Error) => void];
+
 export abstract class BaseAdapter implements Adapter {
   abstract readonly type: string;
 
@@ -162,14 +171,14 @@ export abstract class BaseAdapter implements Adapter {
 
   on(event: "event", listener: (e: AgentSessionStreamEvent) => void): void;
   on(event: "error", listener: (e: Error) => void): void;
-  on(event: string, listener: (...args: any[]) => void): void {
+  on(...[event, listener]: ListenerArgs): void {
     if (event === "event") this.eventListeners.add(listener);
     else if (event === "error") this.errorListeners.add(listener);
   }
 
   off(event: "event", listener: (e: AgentSessionStreamEvent) => void): void;
   off(event: "error", listener: (e: Error) => void): void;
-  off(event: string, listener: (...args: any[]) => void): void {
+  off(...[event, listener]: ListenerArgs): void {
     if (event === "event") this.eventListeners.delete(listener);
     else if (event === "error") this.errorListeners.delete(listener);
   }
@@ -177,7 +186,7 @@ export abstract class BaseAdapter implements Adapter {
   /** Emit a session event. */
   protected emit(event: "event", payload: AgentSessionStreamEvent): void;
   protected emit(event: "error", payload: Error): void;
-  protected emit(event: string, payload: any): void {
+  protected emit(...[event, payload]: ["event", AgentSessionStreamEvent] | ["error", Error]): void {
     if (event === "event") {
       for (const fn of this.eventListeners) fn(payload);
     } else if (event === "error") {
@@ -187,8 +196,67 @@ export abstract class BaseAdapter implements Adapter {
 
   /** Convenience: update session status and emit the event. */
   protected setStatus(status: SessionStatus): void {
-    (this.session as { status: SessionStatus }).status = status;
-    (this.session as { adapterType: string }).adapterType = this.type;
+    this.session.status = status;
+    this.session.adapterType = this.type;
     this.emit("event", { event: "session:update", session: { ...this.session } });
   }
+}
+
+type StreamBlock = { status: BlockStatus } & (
+  | { type: "text" | "reasoning"; text: string }
+  | { type: "action"; action: Action }
+  | { type: "error"; message: string }
+);
+
+// Adapters that build a local turn directly from a stream of deltas.
+export abstract class StreamingAdapter extends BaseAdapter {
+  protected currentTurn: Turn | null = null;
+
+  protected startBlock(turn: Turn, partial: StreamBlock): Block {
+    const block: Block = {
+      ...partial,
+      id: crypto.randomUUID(),
+      turnId: turn.id,
+      index: turn.blocks.length,
+    };
+    turn.blocks.push(block);
+    this.emit("event", { event: "block:start", sessionId: this.session.id, turnId: turn.id, block });
+    return block;
+  }
+
+  protected emitBlockEnd(turn: Turn, block: Block, status: BlockStatus): void {
+    this.emit("event", {
+      event: "block:end", sessionId: this.session.id, turnId: turn.id, blockId: block.id, status,
+    });
+  }
+
+  protected emitError(turn: Turn, message: string): void {
+    const block = this.startBlock(turn, { type: "error", message, status: "completed" });
+    this.emitBlockEnd(turn, block, "completed");
+  }
+
+  protected endTurn(turn: Turn, status: TurnStatus): void {
+    turn.status = status;
+    turn.endedAt = new Date().toISOString();
+    this.currentTurn = null;
+    this.emit("event", { event: "turn:end", sessionId: this.session.id, turnId: turn.id, status });
+  }
+}
+
+// Promise.withResolvers is not available on all supported Node versions.
+export type Deferred<T> = {
+  promise: Promise<T>;
+  resolve(value: T): void;
+  reject(error: unknown): void;
+};
+
+export function deferred<T>(): Deferred<T> {
+  let resolve: Deferred<T>["resolve"] | undefined;
+  let reject: Deferred<T>["reject"] | undefined;
+  const promise = new Promise<T>((accept, fail) => {
+    resolve = accept;
+    reject = fail;
+  });
+  if (!resolve || !reject) throw new Error("Promise executor did not run");
+  return { promise, resolve, reject };
 }

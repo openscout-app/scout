@@ -1,3 +1,4 @@
+import { deferred } from "./protocol/adapter.js";
 import { execFile } from "node:child_process";
 import type {
   Adapter,
@@ -78,8 +79,7 @@ export class SessionRegistry {
       options: options?.options,
     };
 
-    let resolve!: () => void;
-    const done = new Promise<void>(finish => { resolve = finish; });
+    const { promise: done, resolve } = deferred<void>();
     const pending = { sessionId, done, cancelled: false };
     let adapter: Adapter;
     this.pendingCreations.add(pending);

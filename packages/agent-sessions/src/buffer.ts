@@ -39,23 +39,20 @@ export class OutboundBuffer {
   /** Unique epoch identifying this buffer's monotonic sequence timeline. */
   readonly epoch: string;
   /** Fixed-size storage array. Slots are reused in a circular fashion. */
-  private ring: (SequencedEvent | undefined)[];
+  private ring: SequencedEvent[];
   /** Maximum number of events the buffer can hold. */
   private capacity: number;
-  /** Index of the next write position in the ring. */
-  private head = 0;
-  /** Total number of events currently stored. */
-  private count = 0;
   /** Next sequence number to assign. */
+  private count = 0;
   private nextSeq = 1;
 
   constructor(capacity: number = DEFAULT_CAPACITY, epoch: string = defaultBufferEpoch()) {
-    if (capacity < 1) {
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 0xffffffff) {
       throw new Error("Buffer capacity must be at least 1");
     }
     this.epoch = epoch;
     this.capacity = capacity;
-    this.ring = new Array(capacity);
+    this.ring = [];
   }
 
   /**
@@ -73,13 +70,8 @@ export class OutboundBuffer {
       timestamp: Date.now(),
     };
 
-    this.ring[this.head] = entry;
-    this.head = (this.head + 1) % this.capacity;
-
-    if (this.count < this.capacity) {
-      this.count++;
-    }
-
+    this.ring[(seq - 1) % this.capacity] = entry;
+    this.count = Math.min(this.count + 1, this.capacity);
     return seq;
   }
 
@@ -92,34 +84,11 @@ export class OutboundBuffer {
    * - afterSeq older than the oldest buffered event returns everything available.
    */
   replay(afterSeq: number): SequencedEvent[] {
-    if (this.count === 0) return [];
-
-    const oldest = this.oldestSeq();
-    const current = this.currentSeq();
-
-    // Nothing to replay if the client is already caught up.
-    if (afterSeq >= current) return [];
-
-    // Determine where to start reading.  If the client's last seq is older
-    // than our oldest buffered event, give them everything we have.
-    const effectiveStart = afterSeq < oldest ? oldest : afterSeq + 1;
-
-    // Calculate how many events to skip from the tail of the ring.
-    const skip = effectiveStart - oldest;
-    const resultCount = this.count - skip;
-
-    if (resultCount <= 0) return [];
-
-    // The tail is where the oldest entry lives.
-    const tail = (this.head - this.count + this.capacity) % this.capacity;
-    const startIndex = (tail + skip) % this.capacity;
-
-    const result: SequencedEvent[] = new Array(resultCount);
-    for (let i = 0; i < resultCount; i++) {
-      const idx = (startIndex + i) % this.capacity;
-      result[i] = this.ring[idx]!;
+    const result: SequencedEvent[] = [];
+    const start = Math.max(this.nextSeq - this.count, afterSeq + 1);
+    for (let seq = start; seq < this.nextSeq; seq++) {
+      result.push(this.ring[(seq - 1) % this.capacity]);
     }
-
     return result;
   }
 
@@ -145,15 +114,12 @@ export class OutboundBuffer {
 
   /** The sequence number of the oldest buffered event (0 if empty). */
   oldestSeq(): number {
-    if (this.count === 0) return 0;
-    const tail = (this.head - this.count + this.capacity) % this.capacity;
-    return this.ring[tail]!.seq;
+    return this.count ? this.nextSeq - this.count : 0;
   }
 
-  /** Discard all buffered events.  Sequence numbers are NOT reset. */
+  /** Discard all buffered events. Sequence numbers are NOT reset. */
   clear(): void {
-    this.ring = new Array(this.capacity);
-    this.head = 0;
+    this.ring = [];
     this.count = 0;
   }
 }

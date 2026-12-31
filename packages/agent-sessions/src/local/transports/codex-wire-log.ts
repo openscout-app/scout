@@ -120,14 +120,14 @@ export class CodexWireLog {
       this.marker = null;
     }
     while (this.queue.length) {
-      const first = this.queue[0]!;
+      const first = this.queue[0];
       let count = 1, bytes = first.bytes;
-      while (count < this.queue.length && bytes < 131_072 && this.queue[count]!.path === first.path) { bytes += this.queue[count]!.bytes; count++; }
+      while (count < this.queue.length && bytes < 131_072 && this.queue[count].path === first.path) { bytes += this.queue[count].bytes; count++; }
       const text = this.queue.slice(0, count).map(entry => entry.text).join("");
       try { await append(first.path, text); }
       catch (error) {
         this.failed(error);
-        for (let index = 0; index < this.queue.length; index++) this.drop(this.queue[index]!, index < count);
+        for (let index = 0; index < this.queue.length; index++) this.drop(this.queue[index], index < count);
         this.queue.length = 0; this.bytes = 0;
         return;
       }

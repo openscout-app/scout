@@ -4,7 +4,6 @@ export { ownedStdioProcessGroupCount, closeOwnedStdioProcessGroups, isolateStdio
 import type { AcpPermissionToolCall } from "../protocol/primitives.js";
 import type { AcpAdapter } from "../adapters/acp/adapter.js";
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
 

@@ -6,15 +6,12 @@
 // Credentials stay local — apiKey lives in the adapter config, never
 // leaves the bridge process.
 
-import { BaseAdapter } from "../../protocol/adapter.js";
-import type { AdapterConfig } from "../../protocol/adapter.js";
+import { StreamingAdapter, type AdapterConfig } from "../../protocol/adapter.js";
 import type {
   Action,
   Block,
-  BlockStatus,
   Prompt,
   Turn,
-  TurnStatus,
 } from "../../protocol/primitives.js";
 
 // ---------------------------------------------------------------------------
@@ -91,12 +88,10 @@ function parseOptions(raw: Record<string, unknown> | undefined): OpenAIOptions {
 // Adapter
 // ---------------------------------------------------------------------------
 
-export class OpenAICompatAdapter extends BaseAdapter {
+export class OpenAICompatAdapter extends StreamingAdapter {
   readonly type = "openai";
 
   private options: OpenAIOptions;
-  private currentTurn: Turn | null = null;
-  private blockIndex = 0;
   private abortController: AbortController | null = null;
 
   constructor(config: AdapterConfig) {
@@ -112,7 +107,6 @@ export class OpenAICompatAdapter extends BaseAdapter {
 
   send(prompt: Prompt): void {
     this.abortController = new AbortController();
-    this.blockIndex = 0;
 
     const turn: Turn = {
       id: crypto.randomUUID(),
@@ -257,8 +251,8 @@ export class OpenAICompatAdapter extends BaseAdapter {
 
     // If single text-only content, use the simple string format for
     // maximum compatibility across providers.
-    if (contentParts.length === 1 && contentParts[0]!["type"] === "text") {
-      messages.push({ role: "user", content: contentParts[0]!["text"] });
+    if (contentParts.length === 1 && contentParts[0]["type"] === "text") {
+      messages.push({ role: "user", content: contentParts[0]["text"] });
     } else {
       messages.push({ role: "user", content: contentParts });
     }
@@ -501,29 +495,6 @@ export class OpenAICompatAdapter extends BaseAdapter {
   // Block helpers — mirrors the Claude Code adapter patterns.
   // ---------------------------------------------------------------------------
 
-  private startBlock(
-    turn: Turn,
-    partial: Record<string, unknown> & { type: string; status: BlockStatus },
-  ): Block {
-    const block: Block = {
-      ...partial,
-      id: crypto.randomUUID(),
-      turnId: turn.id,
-      index: this.blockIndex++,
-    } as Block;
-
-    turn.blocks.push(block);
-
-    this.emit("event", {
-      event: "block:start",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      block,
-    });
-
-    return block;
-  }
-
   private emitBlockDelta(turn: Turn, block: Block, text: string): void {
     this.emit("event", {
       event: "block:delta",
@@ -531,37 +502,6 @@ export class OpenAICompatAdapter extends BaseAdapter {
       turnId: turn.id,
       blockId: block.id,
       text,
-    });
-  }
-
-  private emitBlockEnd(turn: Turn, block: Block, status: BlockStatus): void {
-    this.emit("event", {
-      event: "block:end",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      blockId: block.id,
-      status,
-    });
-  }
-
-  private emitError(turn: Turn, message: string): void {
-    const block = this.startBlock(turn, {
-      type: "error",
-      message,
-      status: "completed",
-    });
-    this.emitBlockEnd(turn, block, "completed");
-  }
-
-  private endTurn(turn: Turn, status: TurnStatus): void {
-    turn.status = status;
-    turn.endedAt = new Date().toISOString();
-    this.currentTurn = null;
-    this.emit("event", {
-      event: "turn:end",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      status,
     });
   }
 }
