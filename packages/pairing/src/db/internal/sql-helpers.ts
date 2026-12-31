@@ -261,17 +261,6 @@ export const ACTIVE_FLIGHT_STATES = ["running", "waking", "waiting", "queued"] a
 
 export const ACTIVE_FLIGHT_STATES_SQL = sqlStringList([...ACTIVE_FLIGHT_STATES]);
 
-export function isExecutingFlightState(state: string | null): boolean {
-  return state === "running";
-}
-
-export function isActiveFlightState(state: string | null): boolean {
-  return state === "running"
-    || state === "queued"
-    || state === "waking"
-    || state === "waiting";
-}
-
 export function agentFlightPhaseFromFlightState(state: string | null): AgentFlightPhase | null {
   if (state === "running") {
     return "in_turn";
@@ -320,14 +309,6 @@ export function queryAgentFlightPhases(database?: Database): Map<string, AgentFl
     }
   }
   return phases;
-}
-
-export function queryExecutingAgentIds(): Set<string> {
-  return new Set(
-    [...queryAgentFlightPhases().entries()]
-      .filter(([, phase]) => phase === "in_turn")
-      .map(([agentId]) => agentId),
-  );
 }
 
 export function activeAgentMetadataPredicate(alias: string): string {

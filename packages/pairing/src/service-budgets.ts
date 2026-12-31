@@ -926,7 +926,7 @@ function quotaGaugeFromSnapshots(input: {
 
   const displayWindow =
     windows.find((window) => window.label === "7d") ??
-    windows[windows.length - 1]!;
+    windows[windows.length - 1];
   const fill = Math.max(...windows.map((window) => window.fill));
   const plan = snapshots
     .filter((snapshot) => snapshot.capturedAt >= minCurrentCapturedAt)
@@ -1041,12 +1041,8 @@ function quotaSnapshotUsage(row: ServiceQuotaSnapshot): {
   const usedPercent = finiteNumber(row.usedPercent)
     ?? (remainingPercent === undefined ? undefined : 100 - remainingPercent)
     ?? deriveUsedPercent(row.used, row.limitValue);
-  const percentRemaining = remainingPercent
-    ?? (usedPercent === undefined ? undefined : Math.max(0, 100 - usedPercent));
-
-  if (usedPercent === undefined && percentRemaining === undefined) return null;
-
-  const fill = Math.max(0, Math.min(1, (usedPercent ?? 100 - percentRemaining!) / 100));
+  if (usedPercent === undefined) return null;
+  const fill = Math.max(0, Math.min(1, usedPercent / 100));
   const used = finiteNumber(row.used);
   const limit = finiteNumber(row.limitValue);
 
@@ -1447,7 +1443,7 @@ function parseGrokDashboardImport(text: string, capturedAt: number): DashboardUs
   if (!Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100) {
     throw new Error("Could not find Grok's overall percent used. Copy the Usage panel, including its weekly limit.");
   }
-  const limitLine = limitIndex >= 0 ? lines[limitIndex]! : "Weekly Grok Limit";
+  const limitLine = limitIndex >= 0 ? lines[limitIndex] : "Weekly Grok Limit";
   const periodLabel = /^monthly\b/iu.test(limitLine) ? "30d" : "7d";
   const plan = limitLine
     .replace(/^(?:weekly|monthly)\s+/iu, "")
@@ -1471,7 +1467,7 @@ function parseCursorDashboardImport(text: string, capturedAt: number): Dashboard
   let eventCount = 0;
   const headerIndex = lines.findIndex((line) => /\bdate\b/iu.test(line) && /\btokens?\b/iu.test(line) && line.includes(","));
   if (headerIndex >= 0) {
-    const header = parseCsvLine(lines[headerIndex]!);
+    const header = parseCsvLine(lines[headerIndex]);
     const tokenIndex = header.findIndex((value) => value.trim().toLowerCase() === "tokens");
     for (const line of lines.slice(headerIndex + 1)) {
       const cells = parseCsvLine(line);
@@ -1509,7 +1505,7 @@ function parseCsvLine(line: string): string[] {
   let cell = "";
   let quoted = false;
   for (let index = 0; index < line.length; index += 1) {
-    const char = line[index]!;
+    const char = line[index];
     if (char === '"') {
       if (quoted && line[index + 1] === '"') {
         cell += '"';

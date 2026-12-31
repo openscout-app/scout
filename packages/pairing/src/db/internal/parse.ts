@@ -17,20 +17,6 @@ export function jsonBoolean(value: number | string | null | undefined): boolean 
   return value === 1 || value === "1" || value === "true";
 }
 
-/**
- * The broker annotates a dispatch attempt when the requester stops waiting for
- * a synchronous result (`requesterTimedOut` / `timeoutScope: requester_wait`).
- * The agent may still be running, but the operator's turn is no longer live,
- * so it must not present as an active "working" ask.
- */
-export function isRequesterWaitTimeoutMetadata(
-  metadata: Record<string, unknown> | null | undefined,
-): boolean {
-  if (!metadata) return false;
-  if (metadata["requesterTimedOut"] === true) return true;
-  return metadata["timeoutScope"] === "requester_wait";
-}
-
 export function parseJson<T>(value: string | null, fallback: T): T {
   if (!value) {
     return fallback;

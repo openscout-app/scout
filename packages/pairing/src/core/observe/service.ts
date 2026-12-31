@@ -46,7 +46,6 @@ import {
 } from "../broker/service.ts";
 import { buildObserveDataFromTail } from "./tail-observe.ts";
 import type {
-  ObserveEventKind,
   ObserveEvent,
   ObserveFile,
   ObserveUsageMeta,
@@ -55,7 +54,7 @@ import type {
   ObservePulse,
   ObserveData,
   ObserveInitiatingAsk,
-  AgentObservePayload,
+  AgentObservePayload
 } from "../../shared/api/observe.ts";
 export type {
   ObserveEventKind,
@@ -119,7 +118,6 @@ type HistorySnapshotCacheEntry = HistorySnapshotResult & {
 const HISTORY_SNAPSHOT_CACHE_LIMIT = 128;
 const HISTORY_SNAPSHOT_CACHE_BYTES = 32 * 1024 * 1024;
 const historySnapshotCache = new Map<string, HistorySnapshotCacheEntry>();
-const OBSERVE_SUMMARY_TAIL_SIZE = 8;
 // Tail discovery is the normal, materialized session index. This filesystem
 // lookup only covers cold/legacy Claude refs that are absent from that index,
 // so rebuilding it more often than discovery itself just restats thousands of
@@ -795,8 +793,8 @@ async function resolveDiscoveredHistoryCandidate(
         -right.transcript.size,
       ];
       for (let index = 0; index < leftTuple.length; index += 1) {
-        const leftValue = leftTuple[index]!;
-        const rightValue = rightTuple[index]!;
+        const leftValue = leftTuple[index];
+        const rightValue = rightTuple[index];
         if (leftValue < rightValue) {
           return -1;
         }
@@ -1126,8 +1124,8 @@ function buildTimingLookup(
     if (!turnStartedAtMs.has(turn.id) && Number.isFinite(turn.startedAt)) {
       turnStartedAtMs.set(turn.id, turn.startedAt);
     }
-    if (!turnEndedAtMs.has(turn.id) && Number.isFinite(turn.endedAt ?? NaN)) {
-      turnEndedAtMs.set(turn.id, turn.endedAt!);
+    if (!turnEndedAtMs.has(turn.id) && turn.endedAt !== undefined && Number.isFinite(turn.endedAt)) {
+      turnEndedAtMs.set(turn.id, turn.endedAt);
     }
     bootTimestampMs = Math.min(bootTimestampMs, turnStartedAtMs.get(turn.id) ?? Number.POSITIVE_INFINITY);
   }
@@ -1732,26 +1730,6 @@ async function loadAgentObservePayloadsInternal(
 
   const broker = await loadScoutBrokerContext();
   return await Promise.all(filteredAgents.map((agent) => buildAgentObservePayload(agent, broker, options)));
-}
-
-function summarizeAgentObservePayload(
-  payload: AgentObservePayload,
-): AgentObservePayload {
-  return {
-    ...payload,
-    data: {
-      ...payload.data,
-      events: payload.data.events.slice(-OBSERVE_SUMMARY_TAIL_SIZE),
-      files: [],
-    },
-  };
-}
-
-export async function loadAgentObserveSummaries(
-  agentIds?: string[],
-): Promise<AgentObservePayload[]> {
-  const payloads = await loadAgentObservePayloadsInternal(agentIds);
-  return payloads.map(summarizeAgentObservePayload);
 }
 
 export async function loadAgentObservePayload(

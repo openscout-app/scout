@@ -6,7 +6,6 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { observeSqliteDatabase } from "@openscout/runtime/storage";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 

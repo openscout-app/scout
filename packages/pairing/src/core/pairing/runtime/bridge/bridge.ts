@@ -210,3 +210,37 @@ export class Bridge {
     return this.registry.oldestBufferedSeq(sessionId);
   }
 }
+
+export function readSyncStatus(
+  bridge: Bridge,
+  sessionId: string,
+): {
+  currentSeq: ReturnType<Bridge["currentSeq"]>;
+  oldestBufferedSeq: ReturnType<Bridge["oldestBufferedSeq"]>;
+} {
+  return {
+    currentSeq: bridge.currentSeq(sessionId),
+    oldestBufferedSeq: bridge.oldestBufferedSeq(sessionId),
+  };
+}
+
+export function resolveSyncSessionId(
+  bridge: Bridge,
+  preferredSessionId?: string,
+): string | null {
+  if (preferredSessionId) {
+    return preferredSessionId;
+  }
+
+  let latestSessionId: string | null = null;
+  let latestActivityAt = Number.NEGATIVE_INFINITY;
+
+  for (const session of bridge.getSessionSummaries()) {
+    if (session.lastActivityAt > latestActivityAt) {
+      latestActivityAt = session.lastActivityAt;
+      latestSessionId = session.sessionId;
+    }
+  }
+
+  return latestSessionId;
+}

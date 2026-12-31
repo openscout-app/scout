@@ -137,7 +137,7 @@ export function mobileAskSessionRefusal(
   return {
     ok: false,
     code,
-    message: REFUSAL_MESSAGES[code] ?? REFUSAL_MESSAGES.delivery_failed!,
+    message: REFUSAL_MESSAGES[code] ?? REFUSAL_MESSAGES.delivery_failed,
     ...(options?.requestProvenUnaccepted ? { requestProvenUnaccepted: true } : {}),
   };
 }
@@ -200,10 +200,10 @@ function matchesExpiredAttachmentDelivery(
   const refLines = messageBody.slice(expectedPrefix.length).split("\n");
   if (refLines.length !== expected.attachmentIds.length) return false;
   for (let i = 0; i < expected.attachmentIds.length; i++) {
-    const id = expected.attachmentIds[i]!;
+    const id = expected.attachmentIds[i];
     if (!/^att-[a-f0-9-]{36}$/.test(id)) return false;
     let parsed: unknown;
-    try { parsed = JSON.parse(refLines[i]!); } catch { return false; }
+    try { parsed = JSON.parse(refLines[i]); } catch { return false; }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
     const path = (parsed as { path?: unknown }).path;
     if (typeof path !== "string" || basename(path) !== id) return false;

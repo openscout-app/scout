@@ -29,7 +29,7 @@ function* records(fd: number, size: number) {
     while (right > 0) {
       const newline = chunk.lastIndexOf(10, right - 1);
       for (let i = newline + 1; !nonblank && i < right; i++) {
-        const byte = chunk[i]!;
+        const byte = chunk[i];
         nonblank = byte !== 32 && (byte < 9 || byte > 13);
       }
       if (newline < 0) break;
@@ -57,7 +57,9 @@ export function readTranscriptPage(path: string, options: {
     if (lineCount === undefined) {
       lineCount = 0;
       for (const _ of records(fd, stat.size)) lineCount++;
-      if (counts.size >= 64) counts.delete(counts.keys().next().value!);
+      if (counts.size >= 64) {
+        for (const oldest of counts.keys()) { counts.delete(oldest); break; }
+      }
       counts.set(key, lineCount);
     }
     let start = Math.min(options.before ?? lineCount, lineCount);

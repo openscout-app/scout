@@ -52,33 +52,6 @@ const TASK_LINK_COLUMNS = `
   cr.title AS work_item_title`;
 
 /**
- * The latest ask in a conversation. When the conversation belongs to one
- * agent, only asks to that agent count: in a direct between two agents the
- * session is the target's, not the requester's.
- */
-export function querySessionTaskLinkForConversation(
-  conversationId: string,
-  targetAgentId: string | null,
-): SessionTaskLink {
-  try {
-    const row = db().prepare(
-      `SELECT ${TASK_LINK_COLUMNS}
-       FROM invocations i
-       LEFT JOIN collaboration_records cr ON cr.id = i.collaboration_record_id
-       WHERE i.conversation_id = ?
-         AND i.action != 'wake'
-         AND (? IS NULL OR i.target_agent_id = ?)
-       ORDER BY ${createdAtMs} DESC, i.id DESC
-       LIMIT 1`,
-    ).get(conversationId, targetAgentId, targetAgentId) as TaskLinkRow | null;
-    return linkFromRow(row);
-  } catch (error) {
-    if (isMissingTable(error)) return { ...EMPTY_SESSION_TASK_LINK };
-    throw error;
-  }
-}
-
-/**
  * `querySessionTaskLinkForConversation` for many conversations in one
  * statement, in request order.
  */

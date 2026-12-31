@@ -401,7 +401,7 @@ export function queryFleetActivity(opts?: {
   const missingConvIds = [...new Set(
     rows
       .filter((row) => row.conversation_id && !row.conversation_kind)
-      .map((row) => row.conversation_id!),
+      .map((row) => row.conversation_id),
   )];
   if (missingConvIds.length > 0) {
     const spine = spineDb();
@@ -911,7 +911,7 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
      LIMIT ?`,
   ).all(...params, limit) as Array<FleetAttentionRow>;
   const missingAgentIds = [...new Set(
-    rows.filter((r) => r.agent_id && !r.agent_name).map((r) => r.agent_id!),
+    rows.filter((r) => r.agent_id && !r.agent_name).map((r) => r.agent_id),
   )];
   if (missingAgentIds.length > 0) {
     const spine = spineDb();
@@ -1007,7 +1007,7 @@ export function liveFleetRuns(): LiveFleetRun[] {
   const ids = fleetRequesterIds();
   const spine = spineDb();
   if (spine) {
-    const version = spine.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+    const version = spine.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? NaN;
     const empty = emptyLivePage.get(spine);
     if (empty?.version === version && empty.requester === ids[0]) return [];
     const rows = spine.prepare(
@@ -1043,12 +1043,12 @@ export function liveFleetRuns(): LiveFleetRun[] {
        ORDER BY COALESCE(f.started_at, inv.created_at) DESC
        LIMIT 300`,
     ).all(...ids) as LiveFleetRow[];
-    if (!rows.length) emptyLivePage.set(spine, { version, requester: ids[0]! });
+    if (!rows.length) emptyLivePage.set(spine, { version, requester: ids[0] });
     return projectLiveFleetRuns(rows);
   }
 
   const connection = db();
-  const version = connection.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+  const version = connection.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? NaN;
   const empty = emptyLivePage.get(connection);
   if (empty?.version === version && empty.requester === ids[0]) return [];
   const rows = connection.prepare(`${recentAskPage(ids)}
@@ -1066,7 +1066,7 @@ export function liveFleetRuns(): LiveFleetRun[] {
      ${askStatusAndEndpoint(true)}
      WHERE inv.state IN ('queued','waking','running','waiting') OR inv.state IS NULL
      ORDER BY recent.activity_at DESC LIMIT 300`).all(...ids, 300) as LiveFleetRow[];
-  if (!rows.length) emptyLivePage.set(connection, { version, requester: ids[0]! });
+  if (!rows.length) emptyLivePage.set(connection, { version, requester: ids[0] });
   return projectLiveFleetRuns(rows);
 }
 

@@ -183,15 +183,15 @@ export class SshCredentialOwnershipReviewRequired extends Error {
 }
 
 export function isScoutManagedAuthorizedKeyForDevice(line: string, publicKey: string): boolean {
-  return ownsRecord(line, fullNoiseKey(publicKey));
+  return ownsRecord(parseScoutAuthorizedKeyMarker(line), fullNoiseKey(publicKey));
 }
 
 /** No implicit `scout` fallback: missing session provenance remains unknown. */
 export function findSshTerminalSessionForDevice(authorizedKeys: string, publicKey: string): string | undefined {
   const key = fullNoiseKey(publicKey), sessions = new Set<string>();
   for (const line of splitAuthorizedKeys(authorizedKeys)) {
-    if (!ownsRecord(line, key)) continue;
-    const marker = parseScoutAuthorizedKeyMarker(line)!;
+    const marker = parseScoutAuthorizedKeyMarker(line);
+    if (!marker || !ownsRecord(marker, key)) continue;
     const session = marker.fields.get("session")?.[0];
     if (session) {
       const decoded = decodeMarkerValue(session);
@@ -221,7 +221,7 @@ function createScoutAuthorizedKeyLine(input: {
 function removeScoutAuthorizedKeysForDevice(lines: string[], publicKey: string): {lines: string[]; removed: number} {
   const retained: string[] = []; let removed = 0;
   for (const line of lines) {
-    if (ownsRecord(line, fullNoiseKey(publicKey))) removed++;
+    if (ownsRecord(parseScoutAuthorizedKeyMarker(line), fullNoiseKey(publicKey))) removed++;
     else retained.push(line);
   }
   return {lines: retained, removed};
@@ -246,8 +246,7 @@ function parseScoutAuthorizedKeyMarker(line: string): Marker | null {
   return {version, fields: values};
 }
 
-function ownsRecord(line: string, publicKey: string): boolean {
-  const marker = parseScoutAuthorizedKeyMarker(line);
+function ownsRecord(marker: ReturnType<typeof parseScoutAuthorizedKeyMarker>, publicKey: string): boolean {
   if (!marker) return false;
   const owner = credentialOwnerId(publicKey), fields = marker.fields;
   const devices = (fields.get("device") ?? []).map(decodeMarkerValue);

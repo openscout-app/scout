@@ -1,5 +1,4 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import path from "node:path";
 
 import { loadLocalConfig, resolveOpenScoutInstanceName, resolvePairingPort, resolveOpenScoutPairingHome } from "@openscout/runtime/config";

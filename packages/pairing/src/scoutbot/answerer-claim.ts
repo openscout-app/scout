@@ -170,7 +170,7 @@ export function startAssistantAnswerer(input: {
           // of unrelated stops cannot jump straight to a long park.
           const same = reached && !busy && stopped?.failure === failure;
           const delay = busy ? retryMs : !reached ? Math.min(maxRetryMs, retryMs * 2)
-            : same ? Math.min(parkMs, Math.max(retryMs, stopped!.delay * 2))
+            : same && stopped ? Math.min(parkMs, Math.max(retryMs, stopped.delay * 2))
             : Math.min(maxRetryMs, retryMs * 2 ** Math.min(failures, 16));
           if (reached && !busy) failures++;
           const repeated = reached ? same && stopped?.delay === delay : unreachable === failure;

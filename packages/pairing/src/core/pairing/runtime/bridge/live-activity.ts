@@ -172,12 +172,12 @@ export function computeLiveActivityView(input: LiveActivitySummaryInput): LiveAc
     state: {
       working: working.length,
       asking: asks.length,
-      ...(askLine ?? runLine)!,
+      ...(askLine ?? runLine),
       since: starts.length > 0 ? Math.min(...starts) : null,
       readAt: input.readAt,
     },
     // An answered ask is not what finished; the run is, when there is one.
-    settled: { working: 0, asking: 0, ...(runLine ?? askLine)!, since: null, readAt: input.readAt },
+    settled: { working: 0, asking: 0, ...(runLine ?? askLine), since: null, readAt: input.readAt },
     unknown,
   };
 }

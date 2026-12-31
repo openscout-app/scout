@@ -16,8 +16,7 @@ import {
   queryAgentFlightPhases,
   sqlTimestampMsExpression,
   summarizeAgentState,
-  summarizeAgentStatusLabel,
-  type AgentFlightPhase,
+  summarizeAgentStatusLabel
 } from "../internal/sql-helpers.ts";
 import type {
   MobileAgentDetail,

@@ -16,8 +16,6 @@ type Listener = (event: TailEvent) => void;
 class TailFanout {
   private static readonly replayLimit = 500;
 
-  private wsClient: ReturnType<typeof createWSClient> | null = null;
-  private trpc: ReturnType<typeof createTRPCClient<BrokerRouter>> | null = null;
   private subscription: { unsubscribe: () => void } | null = null;
   private listeners = new Set<Listener>();
   private recentEvents: TailEvent[] = [];
@@ -47,19 +45,17 @@ class TailFanout {
     if (this.subscription) return;
     const url = this.wsUrl();
 
-    if (!this.wsClient) {
-      this.wsClient = createWSClient({
-        url,
-        onOpen: () => log.info("tail-fanout", "connected", { url }),
-        onClose: () => log.info("tail-fanout", "disconnected", { url }),
-        onError: (event) => log.warn("tail-fanout", "ws error", { url, event: String(event) }),
-      });
-      this.trpc = createTRPCClient<BrokerRouter>({
-        links: [wsLink({ client: this.wsClient })],
-      });
-    }
+    const client = createWSClient({
+      url,
+      onOpen: () => log.info("tail-fanout", "connected", { url }),
+      onClose: () => log.info("tail-fanout", "disconnected", { url }),
+      onError: (event) => log.warn("tail-fanout", "ws error", { url, event: String(event) }),
+    });
+    const trpc = createTRPCClient<BrokerRouter>({
+      links: [wsLink({ client })],
+    });
 
-    this.subscription = this.trpc!.tail.events.subscribe(undefined, {
+    this.subscription = trpc.tail.events.subscribe(undefined, {
       onData: (data) => {
         // tRPC `tracked` envelope: `{ id, data }`. The id is TailEvent.id.
         const event = (data as { data: TailEvent }).data;

@@ -1,12 +1,12 @@
 /** Serve the current broker read routes from a test snapshot. */
 export function respondSpineSnapshot(
   url: URL,
-  snapshot: Record<string, any>,
-  localNode: Record<string, any> = { id: "node-1", meshId: "mesh-1", name: "node-1", advertiseScope: "local" },
+  snapshot: Record<string, Record<string, Record<string, unknown>>>,
+  localNode: Record<string, unknown> = { id: "node-1", meshId: "mesh-1", name: "node-1", advertiseScope: "local" },
 ): Response | null {
   const path = url.pathname;
   const nodeId = String(localNode.id ?? "node-1");
-  const nodesMap: Record<string, any> = { [nodeId]: localNode, ...(snapshot.nodes ?? {}) };
+  const nodesMap: Record<string, unknown> = { [nodeId]: localNode, ...(snapshot.nodes ?? {}) };
   if (path === "/v1/head") return Response.json({ nodeId, seq: 1, storeEpoch: "test:1" });
   if (path === "/v1/nodes") return Response.json({ items: Object.values(nodesMap), hasMore: false });
   if (path.startsWith("/v1/actor/")) {
@@ -22,20 +22,20 @@ export function respondSpineSnapshot(
     return Response.json({ error: "not_found" }, { status: 404 });
   }
   if (path === "/v1/actor") {
-    const byId = new Map<string, any>();
+    const byId = new Map<string, unknown>();
     for (const actor of Object.values(snapshot.actors ?? {})) {
-      if (actor && typeof actor === "object" && "id" in actor) byId.set(String((actor as any).id), actor);
+      if (actor && typeof actor === "object" && "id" in actor) byId.set(String(actor.id), actor);
     }
     for (const agent of Object.values(snapshot.agents ?? {})) {
       if (agent && typeof agent === "object" && "id" in agent) {
-        byId.set(String((agent as any).id), { kind: "agent", ...(agent as any) });
+        byId.set(String(agent.id), { kind: "agent", ...agent });
       }
     }
     return Response.json({ items: [...byId.values()], hasMore: false });
   }
   if (path === "/v1/endpoint") {
     const actorId = url.searchParams.get("actorId");
-    const all = Object.values(snapshot.endpoints ?? {}) as Array<Record<string, any>>;
+    const all = Object.values(snapshot.endpoints ?? {});
     const items = actorId
       ? all.filter((ep) => ep?.agentId === actorId || ep?.actorId === actorId)
       : all;
@@ -48,7 +48,7 @@ export function respondSpineSnapshot(
   }
   if (path === "/v1/conversation") return Response.json({ items: Object.values(snapshot.conversations ?? {}), hasMore: false });
   if (path === "/v1/member") {
-    const items = Object.values(snapshot.readCursors ?? {}).map((cursor: any) => ({
+    const items = Object.values(snapshot.readCursors ?? {}).map((cursor) => ({
       ...cursor,
       readSeq: cursor.lastReadSeq,
     }));
@@ -61,7 +61,7 @@ export function respondSpineSnapshot(
   }
   if (path === "/v1/message") {
     const conversationId = url.searchParams.get("conversationId");
-    const all = Object.values(snapshot.messages ?? {}) as Array<Record<string, any>>;
+    const all = Object.values(snapshot.messages ?? {});
     const items = conversationId ? all.filter((m) => m?.conversationId === conversationId) : all;
     return Response.json({ items, hasMore: false });
   }
@@ -72,14 +72,14 @@ export function respondSpineSnapshot(
   }
   if (path === "/v1/invocation") {
     const conversationId = url.searchParams.get("conversationId");
-    const all = Object.values(snapshot.invocations ?? {}) as Array<Record<string, any>>;
+    const all = Object.values(snapshot.invocations ?? {});
     const items = conversationId ? all.filter((inv) => inv?.conversationId === conversationId) : all;
     return Response.json({ items, hasMore: false });
   }
   if (path === "/v1/flight") {
     const invocationId = url.searchParams.get("invocationId");
     const targetActorId = url.searchParams.get("targetActorId");
-    let items = Object.values(snapshot.flights ?? {}) as Array<Record<string, any>>;
+    let items = Object.values(snapshot.flights ?? {});
     if (invocationId) items = items.filter((f) => f?.invocationId === invocationId);
     if (targetActorId) items = items.filter((f) => f?.targetAgentId === targetActorId);
     return Response.json({ items, hasMore: false });

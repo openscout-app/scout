@@ -427,7 +427,7 @@ function isInactiveEndpoint(snapshot: ScoutBrokerSnapshot, endpoint: AgentEndpoi
 }
 
 function titleCaseToken(value: string): string {
-  return value.length === 0 ? value : `${value[0]!.toUpperCase()}${value.slice(1)}`;
+  return value.length === 0 ? value : `${value[0].toUpperCase()}${value.slice(1)}`;
 }
 
 function humanizeWorkspaceName(value: string | null | undefined): string | null {
@@ -592,7 +592,7 @@ async function resolveMobileWorkspaceRoot(rawWorkspaceId: string, currentDirecto
     && [basename(workspace.root), workspace.projectName, workspace.title]
       .some((value) => value.toLowerCase() === requestedName)
   ));
-  if (matches.length === 1) return resolve(matches[0]!.root);
+  if (matches.length === 1) return resolve(matches[0].root);
 
   throw new Error(`Workspace is not available on this Mac: ${rawWorkspaceId}. Choose a project from the current workspace list.`);
 }
@@ -1020,7 +1020,14 @@ function mobileRelayIndex(snapshot: ScoutBrokerSnapshot, agents: AgentDefinition
       }
     }
   }
-  return { facts, conversationActivity };
+  return {
+    conversationActivity,
+    facts(id: string) {
+      const entry = facts.get(id);
+      if (!entry) throw new Error(`Missing mobile agent facts: ${id}`);
+      return entry;
+    },
+  };
 }
 
 function oversizedAgentPage(snapshot: ScoutBrokerSnapshot, agentLimit?: number) {
@@ -1062,11 +1069,11 @@ export async function buildMobileAgentPage(
   let agentTotal: number;
   if (index) {
     const visible = candidates.filter(agent => {
-      const entry = index.facts.get(agent.id)!;
+      const entry = index.facts(agent.id);
       return !entry.hasEndpoint || entry.endpoint !== null;
     });
     agentTotal = visible.length;
-    const rank = (agent: AgentDefinition) => index.facts.get(agent.id)!.lastActiveAt ?? 0;
+    const rank = (agent: AgentDefinition) => index.facts(agent.id).lastActiveAt ?? 0;
     page = agentLimit !== undefined && agentTotal > agentLimit
       ? visible.sort((a, b) => rank(b) - rank(a) || a.displayName.localeCompare(b.displayName)).slice(0, agentLimit)
       : visible;
@@ -1076,7 +1083,7 @@ export async function buildMobileAgentPage(
   const agents = page
     .map((agent) => index
       ? hydrateMobileAgent(resolveMobileConversation(snapshot, agent.id, index.conversationActivity)?.id ?? null,
-          agent, index.facts.get(agent.id)!, attention)
+          agent, index.facts(agent.id), attention)
       : buildMobileAgentSummary(snapshot, agent, attention))
     .sort(compareMobileAgents);
 
@@ -1184,10 +1191,10 @@ export async function getScoutMobileAgents(
   const attention = await readMobileAgentAttentionIndex(broker);
   const rows: ScoutMobileAgentSummary[] = [];
   for (const item of agentRoster) {
-    const agent = snapshot.agents[item.agent.id]!;
+    const agent = snapshot.agents[item.agent.id];
     if (isInactiveAgent(agent)) continue;
     const endpoints = item.endpoints
-      .map(({ id }) => snapshot.endpoints[id]!)
+      .map(({ id }) => snapshot.endpoints[id])
       .filter((endpoint) => !isInactiveEndpoint(snapshot, endpoint))
       .sort(compareMobileEndpoints);
     if (item.endpoints.length && !endpoints.length) continue;
@@ -1279,7 +1286,7 @@ export function buildMobileSessionSnapshot(
     const agent = inferredAgentId ? snapshot.agents[inferredAgentId] : null;
     const endpoint = inferredAgentId ? endpointForAgent(snapshot, inferredAgentId) : null;
     const agentName = agent
-      ? agentDisplayName(snapshot, inferredAgentId!)
+      ? agentDisplayName(snapshot, inferredAgentId)
       : inferredAgentId ?? conversationId;
     return {
       session: {
@@ -1687,7 +1694,7 @@ export async function getScoutMobileActivity(
     })
     .sort((left, right) => requireTimestampMs(right.createdAt) - requireTimestampMs(left.createdAt))
     .map((message): ScoutBrokerHomeActivityRecord => {
-      const conversation = snapshot.conversations[message.conversationId]!;
+      const conversation = snapshot.conversations[message.conversationId];
       const actorName = commsActorLabel(snapshot, message.actorId, selfIds);
       const channel = conversation.kind === "channel"
         ? channelNaturalKeyFromMetadata(conversation.metadata) ?? conversation.title ?? null

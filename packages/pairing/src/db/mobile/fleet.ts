@@ -26,7 +26,7 @@ function legacyEvent(excerpt: string) {
   const match = /^- Task \S+ "([^"\r\n]{1,240})"( completed| failed| was canceled| waits on the operator|: the operator answered)/mu.exec(excerpt);
   if (!match) return [];
   const kind = match[2] === " was canceled" ? "canceled" : match[2] === " waits on the operator" ? "blocked"
-    : match[2] === ": the operator answered" ? "unblocked" : match[2]!.trim();
+    : match[2] === ": the operator answered" ? "unblocked" : match[2].trim();
   return [{ title: match[1], kind }];
 }
 

@@ -460,8 +460,9 @@ export function connectToRelay(
         },
 
         onMessage: (message) => {
-          if (kind === "account" && securePeers.get(clientId) === peer && handleAccountAdmissionMessage(peer, message)) return;
-          if (peer.admitted && securePeers.get(clientId) === peer) handleIncomingRPC(peer, message, peer.ingress);
+          if (securePeers.get(clientId) === peer && (kind === "account" || peer.admitted)) {
+            handleIncomingRPC(message, peer);
+          }
         },
 
         onError: (err) => {
@@ -528,7 +529,7 @@ export function connectToRelay(
       sendRelayClose(peer.clientId, 4003, "Not allowed by the host");
       teardownSecurePeer(peer.clientId);
     }
-    void Promise.resolve().then(() => options.admitNewDevice!(pubHex, waiting.signal)).then(decision => {
+    void Promise.resolve().then(() => options.admitNewDevice?.(pubHex, waiting.signal)).then(decision => {
       if (!live()) return;
       if (decision !== "admitted") { reject(); return; }
       // Fulfillment is necessary, but a stale/withdrawn authority or a departed
@@ -548,9 +549,7 @@ export function connectToRelay(
     }).catch(() => { if (live()) reject(); });
   }
 
-  function handleAccountAdmissionMessage(peer: RelayPeerState, message: string): boolean {
-    let req: any;
-    try { req = JSON.parse(message); } catch { return !peer.admitted; }
+  function handleAccountAdmissionMessage(peer: RelayPeerState, req: RelayRequest): boolean {
     const statusQuery = req?.jsonrpc === "2.0" && req.method === "query" && req.params?.path === "web.admission";
     if (!statusQuery && peer.admitted) return false;
     if (req?.id == null || req?.method === "subscription.stop") return true;
@@ -577,10 +576,8 @@ export function connectToRelay(
     leaving?.awaitingAdmission?.abort();
     for (const subscription of leaving?.subscriptions.values() ?? []) subscription.abort();
     leaving?.subscriptions.clear();
-    if (!securePeers.has(clientId)) {
-      return;
-    }
-    securePeers.get(clientId)!.admitted = false;
+    if (!leaving || securePeers.get(clientId) !== leaving) return;
+    leaving.admitted = false;
     securePeers.delete(clientId);
     maybeReleaseMobileSubscriptions();
     if (retired && securePeers.size === 0) disconnect();
@@ -607,7 +604,7 @@ export function connectToRelay(
       sendExistingSessions((json) => sendRelayMessage(clientId, json));
     }
 
-    handlePlaintextMessage(clientId, payload);
+    handleIncomingRPC(payload, clientId);
   }
 
   function ensureBridgeEventSubscription(): void {
@@ -684,8 +681,16 @@ export function connectToRelay(
     }
   }
 
+  type RelayRequest = {
+    id: string | number;
+    jsonrpc?: string;
+    method: string;
+    params?: { path?: string; input?: unknown; lastEventId?: string };
+  };
+  type TrpcRequest = RelayRequest & { method: "query" | "mutation" | "subscription" | "subscription.stop" };
+
   async function dispatchTRPC(
-    req: any,
+    req: TrpcRequest,
     send: (json: string) => void,
     context: { credentialBinding?: object; deviceId?: string; secureTransport?: boolean; trustedPeer?: boolean; peerScope?: TrustedPeerScope; reconnectRoom?: string; relayUrls?: string[] } = {},
     subscriptions?: Map<string | number, AbortController>,
@@ -699,7 +704,7 @@ export function connectToRelay(
       return;
     }
 
-    const type = method as "query" | "mutation" | "subscription";
+    const type = method;
     const path = params?.path;
     let input = params?.input;
 
@@ -830,66 +835,41 @@ export function connectToRelay(
     }
   }
 
-  function handlePlaintextMessage(clientId: string, raw: string): void {
-    let req;
-    try {
-      req = JSON.parse(raw);
-    } catch {
-      sendRelayMessage(clientId, JSON.stringify({ id: null, error: { code: -32700, message: "Parse error" } }));
-      return;
-    }
-
+  function handleIncomingRPC(message: string, source: RelayPeerState | string): void {
+    const peer = typeof source === "string" ? undefined : source;
     const send = (json: string) => {
-      sendRelayMessage(clientId, json);
+      if (typeof source === "string") sendRelayMessage(source, json);
+      else if (source.admitted && securePeers.get(source.clientId) === source && source.transport.isReady()) {
+        source.transport.send(json);
+      }
     };
 
-    if (isTRPCMessage(req)) {
-      trackRequest(dispatchTRPC(req, send));
-    } else {
-      trackRequest(handleRPC(bridge, req, undefined).then((res) => send(JSON.stringify(res))));
-    }
-  }
-
-  function handleIncomingRPC(peer: RelayPeerState, message: string, ingress?: RpcIngress): void {
-    let req;
+    let req: RelayRequest;
     try {
       req = JSON.parse(message);
+      if (!req || typeof req.method !== "string") throw new Error("Missing RPC method");
     } catch {
-      if (peer.admitted && securePeers.get(peer.clientId) === peer && peer.transport.isReady()) {
-        peer.transport.send(
-          JSON.stringify({ id: null, error: { code: -32700, message: "Parse error" } }),
-        );
-      }
+      send(JSON.stringify({ id: null, error: { code: -32700, message: "Parse error" } }));
       return;
     }
-
-    const send = (json: string) => {
-      if (peer.admitted && securePeers.get(peer.clientId) === peer && peer.transport.isReady()) {
-        peer.transport.send(json);
-      }
-    };
-
+    if (peer && kind === "account" && handleAccountAdmissionMessage(peer, req)) return;
+    const context = peer ? {
+      deviceId: peer.deviceId,
+      credentialBinding: peer.credentialBinding,
+      secureTransport: true,
+      trustedPeer: peer.trustedPeer,
+      peerScope: peer.peerScope,
+      reconnectRoom: options.reconnectRoom,
+      relayUrls: [qrPayload.relay, ...(qrPayload.fallbackRelays ?? [])],
+    } : undefined;
     if (isTRPCMessage(req)) {
-      trackRequest(dispatchTRPC(req, send, {
-        deviceId: peer.deviceId,
-        credentialBinding: peer.credentialBinding,
-        secureTransport: true,
-        trustedPeer: peer.trustedPeer,
-        peerScope: peer.peerScope,
-        reconnectRoom: options.reconnectRoom,
-        relayUrls: [qrPayload.relay, ...(qrPayload.fallbackRelays ?? [])],
-      }, peer.subscriptions, ingress));
+      trackRequest(dispatchTRPC(req, send, context, peer?.subscriptions, peer?.ingress));
     } else {
-      trackRequest(handleRPC(bridge, req, {
-        deviceId: peer.deviceId,
-        credentialBinding: peer.credentialBinding,
-        secureTransport: true,
-        trustedPeer: peer.trustedPeer,
-      }).then((res) => send(JSON.stringify(res))));
+      trackRequest(handleRPC(bridge, req, context).then(res => send(JSON.stringify(res))));
     }
   }
 
-  function isTRPCMessage(req: any): boolean {
+  function isTRPCMessage(req: RelayRequest): req is TrpcRequest {
     return req.jsonrpc === "2.0" && ["query", "mutation", "subscription", "subscription.stop"].includes(req.method);
   }
 

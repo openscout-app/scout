@@ -161,12 +161,9 @@ export interface MobileRemoteDictateResult {
   error?: string;
 }
 
-export interface AppleScriptKeySpec {
-  kind: "keyCode" | "keystroke";
-  code?: number;
-  char?: string;
-  modifiers: string[];
-}
+export type AppleScriptKeySpec =
+  | { kind: "keyCode"; code: number; modifiers: string[] }
+  | { kind: "keystroke"; char: string; modifiers: string[] };
 
 export const MAX_REMOTE_TEXT_LENGTH = 16_384;
 export const MAX_PASTE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -313,7 +310,7 @@ export class SlidingWindowRateLimiter {
     this.windows.set(key, active);
     if (this.windows.size > 256) {
       for (const [k, list] of this.windows) {
-        if (list.length === 0 || list[list.length - 1]! <= cutoff) {
+        if (list.length === 0 || list[list.length - 1] <= cutoff) {
           this.windows.delete(k);
         }
       }
@@ -426,7 +423,7 @@ export function resolveAppleScriptKeySpec(
 
   const chars = Array.from(trimmed);
   if (chars.length === 1) {
-    const ch = chars[0]!;
+    const ch = chars[0];
     const codePoint = ch.codePointAt(0) ?? 0;
     if (codePoint >= 0x20 && codePoint !== 0x7f) {
       return {
@@ -1357,7 +1354,7 @@ export async function runMobileRemoteType(
         return { ok: true, detail: input.key };
       }
       const script = `on run argv\nset ch to item 1 of argv\ntell application "System Events" to keystroke ch${usingClause}\nend run`;
-      await runOsascript(["-e", script, "--", spec.char!], { timeoutMs: 3_000 });
+      await runOsascript(["-e", script, "--", spec.char], { timeoutMs: 3_000 });
       return { ok: true, detail: "key" };
     }
 
@@ -1433,7 +1430,7 @@ export async function runMobileRemoteInsertText(
 
     if (previousClipboard !== null) {
       setTimeout(() => {
-        runCommandWithStdin("/usr/bin/pbcopy", [], previousClipboard!, 2_000).catch(() => {});
+        runCommandWithStdin("/usr/bin/pbcopy", [], previousClipboard, 2_000).catch(() => {});
       }, 350);
     }
 
