@@ -61,7 +61,9 @@ Always preview with `--dry-run --json` or `dryRun: true` before launching a real
 @agent | to:agent | label:@agent
 ```
 
-Bare names resolve in order: **profile → harness → crew role**. An unconfigured role fails resolution (`scout crew list` and `scout crew check` inspect bindings). An explicit `@host` overrides a crew binding's host.
+Bare names resolve in order: **profile → harness → crew role → model name**. A model name must match exactly one known model; otherwise the plan stops before launch and lists the candidates (`scout crew list` and `scout crew check` inspect role bindings). An explicit `@host` overrides a crew binding's host.
+
+Each planned worker has a `route`: harness, exact model, account and `availability`. Read it before you launch. `pinned: false` means the account default answers, and `not_listed` or `not_verified` means Scout could not confirm the model. Change one worker with `--route <n>=<worker>`. After completion, `answered` names the model and harness that replied, and `substituted: true` marks a difference.
 
 ### CLI recipes (`scout work --swarm`)
 

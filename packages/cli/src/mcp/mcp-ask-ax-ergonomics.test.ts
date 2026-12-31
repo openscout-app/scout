@@ -135,6 +135,24 @@ test("MCP work_start takes a watcher setup by name or with changes, and shows it
   } finally { await close(); }
 });
 
+test("MCP work_start says in text and in data who should answer each worker", async () => {
+  const route = { harness: "claude", harnessLabel: "Claude Code", model: "claude-opus-5-6", pinned: true, account: "Claude Max plan", availability: "not_verified", detail: "Scout has no list of the models this Claude Code account can use." };
+  const { client, close } = await connectMcp({
+    startWorkPlan: async () => ({
+      workers: [{ index: 0, label: "opus", raw: "opus", state: "planned", route }],
+      topology: { kind: "swarm" }, workId: "root", mode: "panel", dryRun: true,
+    }) as never,
+  });
+  try {
+    const result = await client.callTool({ name: "work_start", arguments: { brief: "Ship", workers: ["opus"], dryRun: true } });
+    expect((result.structuredContent as any).workers[0].route).toEqual(route);
+    expect((result.content as Array<{ text: string }>)[0]!.text).toContain([
+      "     model     claude-opus-5-6", "     harness   Claude Code", "     account   Claude Max plan",
+      "     available not verified. Scout has no list of the models this Claude Code account can use.",
+    ].join("\n"));
+  } finally { await close(); }
+});
+
 describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => {
   test("MCP ask and reply accept absolute promptFile paths outside repo (e.g. scratch/tmp) with 200-line briefs", async () => {
     const scratchDir = makeTempDir("openscout-scratch-");

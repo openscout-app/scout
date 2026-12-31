@@ -56,6 +56,8 @@ describe("work-plan protocol helpers", () => {
     });
     expect(() => parseWorkWorkerSpec("unknownharness/model")).toThrow(/Unknown harness/);
     expect(() => parseWorkWorkerSpec("codex/gpt-6/turbo")).toThrow(/Invalid reasoning effort/);
+    expect(parseWorkWorkerSpec("opencode/opencode-go/kimi-k3")).toMatchObject({ harness: "opencode", model: "opencode-go/kimi-k3" });
+    expect(parseWorkWorkerSpec("pi/openai/gpt-6.3-astra/high")).toMatchObject({ model: "openai/gpt-6.3-astra", reasoningEffort: "high" });
   });
 
   test("infers work plan mode from spec fields and derives concise titles", () => {
