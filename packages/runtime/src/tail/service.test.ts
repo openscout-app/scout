@@ -927,6 +927,59 @@ describe("session hot-buffer identity", () => {
 });
 
 describe("tail transcript replay memo", () => {
+  test("recent replay overlaps bounded reads and merges equal timestamps and duplicates in transcript order", async () => {
+    const started: string[] = [];
+    const gates = Array.from({ length: 8 }, () => Promise.withResolvers<void>());
+    let reading = false;
+    let siblingOverlap = false;
+    const readingIds = new Set<string>();
+    let peak = 0;
+    const source: TranscriptSource = {
+      ...testSource(),
+      async readStoreState({ sessionId }) {
+        if (reading) {
+          started.push(sessionId!);
+          if (sessionId === "5" && readingIds.has("4")) siblingOverlap = true;
+          readingIds.add(sessionId!);
+          peak = Math.max(peak, readingIds.size);
+          await gates[Number(sessionId)]!.promise;
+          readingIds.delete(sessionId!);
+        }
+        return { size: 1, mtimeMs: 1 };
+      },
+      parseFile(_text, { transcript }) {
+        const id = transcript.sessionId!;
+        return [event({ id: "shared", summary: id }), event({ id, summary: id })];
+      },
+    };
+    for (let i = 0; i < gates.length; i++) {
+      await __testing.installWatcher({
+        source, process: testProcess,
+        transcript: testTranscript(await transcriptFile(), String(i), {
+          mtimeMs: 100 - i,
+          // Two child transcripts can write their parent's session model.
+          parentSessionId: i === 4 || i === 5 ? "parent" : undefined,
+        }),
+      });
+    }
+    reading = true;
+    const pending = readRecentTranscriptEvents(12);
+    try {
+      expect(started).toEqual(["0", "1", "2", "3"]);
+    } finally {
+      for (const gate of [...gates].reverse()) gate.resolve();
+    }
+    const items = await pending;
+    expect(peak).toBe(4);
+    expect(siblingOverlap).toBe(false);
+    expect(items.map(({ id }) => id)).toEqual(["shared", ...gates.map((_, i) => String(i))]);
+    expect(items[0]?.summary).toBe("0");
+
+    peak = 0;
+    await readRecentTranscriptEvents(12, { kinds: ["system"] });
+    expect(peak).toBe(1);
+  });
+
   test("reuses unchanged replays without sharing mutable arrays", async () => {
     const path = await transcriptFile();
     let loads = 0;
@@ -1099,12 +1152,14 @@ describe("tail transcript replay memo", () => {
     const dep = { size: 3, mtimeMs: Date.now() - 20_000 };
     let loads = 0;
 
-    // Cold unavailable read returns [] without populating the memo.
-    const unavailable = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+    // Overlapping requests share even an unavailable read. There is no
+    // successful memo here to hide two loads racing across the first stat.
+    const readUnavailable = () => __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
       loads++;
       return null;
     }, dep);
-    expect(unavailable).toEqual([]);
+    expect(await Promise.all([readUnavailable(), readUnavailable()])).toEqual([[], []]);
+    expect(loads).toBe(1);
     expect(__testing.transcriptReplayMemoSize()).toBe(0);
 
     // Same fingerprint retries and populates the memo once available.
