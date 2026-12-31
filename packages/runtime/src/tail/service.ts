@@ -124,6 +124,10 @@ const SESSION_TRANSCRIPT_READ_BYTES = 8 * 1024 * 1024;
 // Keep the cold inbox scan bounded, but large enough for 12k ~1 KiB records.
 const RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES = 32 * 1024 * 1024;
 const RECENT_TRANSCRIPT_LINES_PER_FILE = 200;
+// A normal watched replay opens at most four 512 KiB windows at a time.
+// Unwatched reads can grow to 8 MiB each. A targeted scan can reach 32 MiB.
+const RECENT_WATCHED_BATCH = 4;
+const RECENT_ARCHIVE_BATCH = 2;
 const RECENT_TRANSCRIPT_MAX_FILES = readPositiveIntEnv("OPENSCOUT_TAIL_RECENT_TRANSCRIPT_MAX_FILES", 24);
 // The broker's projection reducer needs a bounded catch-up after restart, but
 // the public firehose must retain its live-only startup semantics. Reconcile a
@@ -2287,46 +2291,54 @@ async function memoizedTranscriptReplay(
   const cacheKey = `${transcriptPath}\u0000${variant}`;
   const inFlight = transcriptReplayInFlight.get(cacheKey);
   if (inFlight) return [...await inFlight];
-  let stats: Stats;
+  // Claim the read before stat yields. Otherwise two requests can both miss
+  // the memo and start loading the same transcript.
+  const promise = read();
+  transcriptReplayInFlight.set(cacheKey, promise);
   try {
-    stats = await stat(transcriptPath);
-  } catch {
-    forgetTranscriptReplay(cacheKey);
-    return [];
+    return [...await promise];
+  } finally {
+    if (transcriptReplayInFlight.get(cacheKey) === promise) transcriptReplayInFlight.delete(cacheKey);
   }
-  const fingerprint = [
-    stats.size,
-    stats.mtimeMs,
-    dependency?.size ?? "",
-    dependency?.mtimeMs ?? "",
-  ].join(":");
-  const effectiveMtimeMs = Math.max(stats.mtimeMs, dependency?.mtimeMs ?? 0);
-  const cached = transcriptReplayMemo.get(cacheKey);
-  const unchanged = cached && cached.fingerprint === fingerprint;
-  if (unchanged) {
-    cached.staleSinceMs = undefined;
-    return [...cached.events];
-  }
-  const now = Date.now();
-  if (cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
-    cached.staleSinceMs ??= now;
-    if (now - cached.staleSinceMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
-      return [...cached.events];
+
+  async function read(): Promise<TailEvent[]> {
+    let stats: Stats;
+    try {
+      stats = await stat(transcriptPath);
+    } catch {
+      forgetTranscriptReplay(cacheKey);
+      return [];
     }
-  }
-  const promise = (async () => {
+    const fingerprint = [
+      stats.size,
+      stats.mtimeMs,
+      dependency?.size ?? "",
+      dependency?.mtimeMs ?? "",
+    ].join(":");
+    const effectiveMtimeMs = Math.max(stats.mtimeMs, dependency?.mtimeMs ?? 0);
+    const cached = transcriptReplayMemo.get(cacheKey);
+    const unchanged = cached && cached.fingerprint === fingerprint;
+    if (unchanged) {
+      cached.staleSinceMs = undefined;
+      return cached.events;
+    }
+    const now = Date.now();
+    if (cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
+      cached.staleSinceMs ??= now;
+      if (now - cached.staleSinceMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
+        return cached.events;
+      }
+    }
     const loaded = await load(cached?.kept ?? null);
     if (loaded === null) {
       // Never cache an unavailable read against this fingerprint; serve prior
       // cached events if available so a transient store lock self-heals next read.
-      return cached ? [...cached.events] : [];
+      return cached?.events ?? [];
     }
     const { events, kept } = Array.isArray(loaded) ? { events: loaded, kept: null } : loaded;
     rememberTranscriptReplay(cacheKey, { events: [...events], fingerprint, kept });
     return events;
-  })().finally(() => transcriptReplayInFlight.delete(cacheKey));
-  transcriptReplayInFlight.set(cacheKey, promise);
-  return [...await promise];
+  }
 }
 
 // Replayed events carry the process and workspace discovered for this read.
@@ -2336,24 +2348,22 @@ function replayContextKey(transcript: DiscoveredTranscript, process: DiscoveredP
     process.cwd, transcript.cwd, transcript.project, transcript.harness]);
 }
 
-async function appendWatcherTranscriptEvents(
-  events: TailEvent[],
-  seenEvents: Set<string>,
+async function readWatcherTranscriptEvents(
   watcher: Watcher,
   options?: {
     perTranscriptLineLimit?: number;
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
   },
-): Promise<void> {
+): Promise<TailEvent[]> {
   const { source, transcript, process, transcriptPath } = watcher;
   if (source.parseFile) {
     const readBytes = options?.kinds?.size
       ? RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES
       : RECENT_TRANSCRIPT_READ_BYTES;
     const store = await source.readStoreState?.(transcript);
-    if (store === null) return;
-    const parsed = await memoizedTranscriptReplay(
+    if (store === null) return [];
+    return memoizedTranscriptReplay(
       transcriptPath,
       `recent:file:${source.name}:${replayContextKey(transcript, process)}:${readBytes}:${[...(options?.kinds ?? [])].sort().join(",")}`,
       async () => {
@@ -2373,16 +2383,11 @@ async function appendWatcherTranscriptEvents(
       },
       store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs },
     );
-    for (const event of parsed) {
-      if (options?.kinds?.size && !options.kinds.has(event.kind)) continue;
-      rememberTranscriptEvent(events, seenEvents, event);
-    }
-    return;
   }
 
   const lineLimit = options?.perTranscriptLineLimit ?? RECENT_TRANSCRIPT_LINES_PER_FILE;
   const kindKey = [...(options?.kinds ?? [])].sort().join(",");
-  const parsed = await memoizedTranscriptReplay(
+  return memoizedTranscriptReplay(
     transcriptPath,
     `recent:lines:${source.name}:${replayContextKey(transcript, process)}:${lineLimit}:${RECENT_TRANSCRIPT_READ_BYTES}:${kindKey}:${options?.kindQuota ?? ""}`,
     (kept) => replayTranscript({
@@ -2405,17 +2410,26 @@ async function appendWatcherTranscriptEvents(
       compact: (event) => compactEvent(event),
     }, kept),
   );
-  for (const event of parsed) {
-    if (options?.kinds?.size && !options.kinds.has(event.kind)) continue;
-    // Antigravity numbers native steps independently of the reader offset.
-    const eventKey = source.name === AntigravitySource.name ? event.id : [
-      event.source,
-      event.sessionId,
-      event.kind,
-      event.summary,
-    ].join("\u0000");
-    rememberTranscriptEvent(events, seenEvents, event, eventKey);
+}
+
+type RecentTranscriptRead = {
+  transcript: DiscoveredTranscript;
+  read: () => Promise<TailEvent[]>;
+  groupLines?: boolean;
+};
+
+// Child logs can contain events stamped with their parent's session ID.
+// Those parsers inherit a shared model, so even parsing must stay ordered.
+function independentReads(reads: RecentTranscriptRead[], start: number, width: number) {
+  const sessions = new Set<string | null>();
+  let end = start;
+  for (; end < reads.length && end < start + width; end++) {
+    const { sessionId, parentSessionId } = reads[end]!.transcript;
+    if (sessions.has(sessionId) || (parentSessionId && sessions.has(parentSessionId))) break;
+    sessions.add(sessionId);
+    if (parentSessionId) sessions.add(parentSessionId);
   }
+  return reads.slice(start, end);
 }
 
 export async function readRecentTranscriptEvents(
@@ -2462,23 +2476,26 @@ export async function readRecentTranscriptEvents(
     .sort((left, right) => right.transcript.mtimeMs - left.transcript.mtimeMs)
     .slice(0, transcriptReadLimit);
 
+  const reads: RecentTranscriptRead[] = [];
   for (const watcher of activeWatchers) {
     seenSessionKeys.add(sessionRegistryKey(watcher.transcript));
-    await appendWatcherTranscriptEvents(events, seenEvents, watcher, {
-      perTranscriptLineLimit: lineLimit,
-      kinds,
-      kindQuota,
+    reads.push({
+      transcript: watcher.transcript,
+      read: () => readWatcherTranscriptEvents(watcher, { perTranscriptLineLimit: lineLimit, kinds, kindQuota }),
+      // Antigravity numbers native steps independently of the reader offset.
+      groupLines: !watcher.source.parseFile && watcher.source.name !== AntigravitySource.name,
     });
   }
 
   // Replay discovered transcripts that are not actively watched — Claude/Codex
   // archives often have no live watcher while Grok floods the firehose buffer.
-  if (options?.discovery?.transcripts?.length) {
-    const discoveryTranscripts = [...options.discovery.transcripts]
+  const discovery = options?.discovery;
+  if (discovery?.transcripts?.length) {
+    const discoveryTranscripts = [...discovery.transcripts]
       .filter((transcript) => (
         (!sourceFilter || sourceFilter.has(transcript.source))
         && !seenSessionKeys.has(sessionRegistryKey(transcript))
-        && (options.since === undefined || transcript.mtimeMs >= options.since)
+        && (options?.since === undefined || transcript.mtimeMs >= options.since)
       ))
       .sort((left, right) => right.mtimeMs - left.mtimeMs)
       .slice(0, Math.max(0, transcriptReadLimit - activeWatchers.length));
@@ -2487,21 +2504,36 @@ export async function readRecentTranscriptEvents(
       const sessionKey = sessionRegistryKey(transcript);
       if (seenSessionKeys.has(sessionKey)) continue;
       seenSessionKeys.add(sessionKey);
-      const parsed = await parseTranscriptSessionEvents(
+      reads.push({
         transcript,
-        options.discovery.processes,
-        lineLimit,
-        {
+        read: () => parseTranscriptSessionEvents(transcript, discovery.processes, lineLimit, {
           kinds,
           kindQuota,
           initialReadBytes: RECENT_TRANSCRIPT_READ_BYTES,
-          accepts: options.accepts,
-        },
-      );
+          accepts: options?.accepts,
+        }),
+      });
+    }
+  }
+
+  // Overlap file waits, then fold each batch in discovery order. Completion
+  // order must not decide duplicate winners or the order of timestamp ties.
+  const serial = kinds !== null || options?.accepts !== undefined;
+  for (let i = 0; i < reads.length;) {
+    const watched = activeWatchers.length - i;
+    const width = serial ? 1 : watched > 0 ? Math.min(watched, RECENT_WATCHED_BATCH) : RECENT_ARCHIVE_BATCH;
+    const batch = independentReads(reads, i, width);
+    const results = await Promise.all(batch.map(({ read }) => read()));
+    for (const [index, parsed] of results.entries()) {
       for (const event of parsed) {
-        rememberTranscriptEvent(events, seenEvents, event);
+        if (kinds && !kinds.has(event.kind)) continue;
+        const key = batch[index]!.groupLines
+          ? [event.source, event.sessionId, event.kind, event.summary].join("\u0000")
+          : undefined;
+        rememberTranscriptEvent(events, seenEvents, event, key);
       }
     }
+    i += batch.length;
   }
 
   return events
