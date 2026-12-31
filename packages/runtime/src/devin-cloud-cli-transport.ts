@@ -30,13 +30,13 @@ export function devinCloudCliTransport(
         escalation.unref();
         child.once("close", () => clearTimeout(escalation));
       };
-      const finish = (error?: string, value?: Observation) => {
+      const finish = (result: string | Observation) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         kill();
-        if (error) reject(new ExternalSessionTransportError(false, error));
-        else resolve(value!);
+        if (typeof result === "string") reject(new ExternalSessionTransportError(false, result));
+        else resolve(result);
       };
       const timer = setTimeout(() => finish("devin_cli_inspect_timeout"), 30_000);
       const send = (value: unknown) => child.stdin.write(JSON.stringify(value) + "\n");
@@ -51,7 +51,10 @@ export function devinCloudCliTransport(
         let newline: number;
         while (!done && (newline = buffer.indexOf("\n")) >= 0) {
           const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-          let message: any;
+          let message: {
+            method?: unknown; id?: unknown; error?: unknown;
+            result?: { agentCapabilities?: { loadSession?: unknown }; _meta?: Record<string, unknown> };
+          };
           try { message = JSON.parse(line); } catch { return finish("devin_cli_invalid_response"); }
           if (message.method === "session/request_permission") {
             send({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "cancelled" } } });
@@ -66,7 +69,7 @@ export function devinCloudCliTransport(
             if (meta["cognition.ai/url"] !== expectedUrl) return finish("devin_cli_session_identity_mismatch");
             const state = meta["cognition.ai/sessionStatus"];
             if (typeof state !== "string" || meta["cognition.ai/readOnly"] === true || meta["cognition.ai/isArchived"] === true || ["exit", "error"].includes(state)) return finish("devin_cli_session_unavailable");
-            finish(undefined, { nativeSessionId: id, state });
+            finish({ nativeSessionId: id, state });
           }
         }
       });

@@ -52,26 +52,22 @@ export function createV2HttpMount(options: V2HttpMountOptions): NodeHttpMountHan
     const method = (request.method ?? "GET").toUpperCase();
     const pathname = new URL(rawUrl, "http://127.0.0.1").pathname;
 
-    if (options.authorizeRequest) {
-      const auth = options.authorizeRequest(request, pathname, method);
-      if (!auth.ok) {
-        request.resume?.();
-        response.writeHead(auth.status, { "content-type": "application/json; charset=utf-8" });
-        response.end(JSON.stringify({ error: auth.error, ...(auth.detail ? { detail: auth.detail } : {}) }));
-        return true;
-      }
+    const auth = options.authorizeRequest?.(request, pathname, method);
+    if (auth && !auth.ok) {
+      request.resume?.();
+      response.writeHead(auth.status, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ error: auth.error, ...(auth.detail ? { detail: auth.detail } : {}) }));
+      return true;
     }
 
+    const { authorizeGateAnswer } = options;
     const fetchHandler = createCoreFetchHandler({
       pipeline: options.pipeline,
       hostname: options.hostname ?? "127.0.0.1",
       allowOrigins: options.allowOrigins,
-      ...(options.authorizeGateAnswer
-        ? {
-            authorizeGateAnswer: (_req, requestedSenderId) =>
-              options.authorizeGateAnswer!(request, requestedSenderId),
-          }
-        : {}),
+      authorizeGateAnswer: authorizeGateAnswer
+        ? (_, senderId) => authorizeGateAnswer.call(options, request, senderId)
+        : undefined,
     });
     const headers = new Headers();
     for (const [k, v] of Object.entries(request.headers)) {
@@ -85,15 +81,11 @@ export function createV2HttpMount(options: V2HttpMountOptions): NodeHttpMountHan
       headers.set("host", "127.0.0.1");
     }
 
-    let bodyBuf: Buffer | undefined;
-    if (method !== "GET" && method !== "HEAD") {
-      const readRes = await readNodeBody(request, MAX_MOUNT_BODY_BYTES);
-      if (!readRes.ok) {
-        response.writeHead(413, { "content-type": "application/json; charset=utf-8" });
-        response.end(JSON.stringify({ ok: false, error: { code: "invalid_request", message: "Request body exceeds 1 MiB limit." } }));
-        return true;
-      }
-      bodyBuf = readRes.buffer;
+    const body = method === "GET" || method === "HEAD" ? undefined : await readNodeBody(request);
+    if (body === null) {
+      response.writeHead(413, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ ok: false, error: { code: "invalid_request", message: "Request body exceeds 1 MiB limit." } }));
+      return true;
     }
 
     const controller = new AbortController();
@@ -102,16 +94,12 @@ export function createV2HttpMount(options: V2HttpMountOptions): NodeHttpMountHan
     const webReq = new Request(`http://127.0.0.1${rawUrl}`, {
       method,
       headers,
-      body: bodyBuf ? new Uint8Array(bodyBuf) : undefined,
+      body,
       signal: controller.signal,
     });
 
     const webRes = await fetchHandler(webReq);
-    const outHeaders: Record<string, string> = {};
-    webRes.headers.forEach((value, key) => {
-      outHeaders[key] = value;
-    });
-    response.writeHead(webRes.status, outHeaders);
+    response.writeHead(webRes.status, Object.fromEntries(webRes.headers));
 
     if (!webRes.body) {
       response.end();
@@ -143,34 +131,21 @@ export function createV2HttpMount(options: V2HttpMountOptions): NodeHttpMountHan
   };
 }
 
-function readNodeBody(
-  request: Pick<IncomingMessage, "on">,
-  maxBytes: number,
-): Promise<{ readonly ok: true; readonly buffer: Buffer } | { readonly ok: false }> {
+// null means oversized; preserve empty-body handling for read errors.
+function readNodeBody(request: Pick<IncomingMessage, "on">): Promise<Uint8Array<ArrayBuffer> | null> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    let settled = false;
     request.on("data", (chunk: Buffer | string) => {
-      if (settled) return;
+      if (total > MAX_MOUNT_BODY_BYTES) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
       total += buf.byteLength;
-      if (total > maxBytes) {
-        settled = true;
-        resolve({ ok: false });
-        return;
-      }
-      chunks.push(buf);
+      if (total > MAX_MOUNT_BODY_BYTES) resolve(null);
+      else chunks.push(buf);
     });
     request.on("end", () => {
-      if (settled) return;
-      settled = true;
-      resolve({ ok: true, buffer: Buffer.concat(chunks) });
+      if (total <= MAX_MOUNT_BODY_BYTES) resolve(Buffer.concat(chunks, total));
     });
-    request.on("error", () => {
-      if (settled) return;
-      settled = true;
-      resolve({ ok: true, buffer: Buffer.alloc(0) });
-    });
+    request.on("error", () => resolve(new Uint8Array()));
   });
 }

@@ -58,7 +58,7 @@ describe("ExecuteRegistry", () => {
     const catalog = new ExecuteRegistry([guarded, echo]).catalog();
     expect(catalog.schema).toBe("scout.execute-catalog/v1");
     expect(catalog.operations.map((entry) => entry.op)).toEqual(["demo.echo", "demo.guarded"]);
-    const args = catalog.operations[0]!.args as { type: string; properties: Record<string, unknown>; required: string[] };
+    const args = catalog.operations[0].args as { type: string; properties: Record<string, unknown>; required: string[] };
     expect(args.type).toBe("object");
     expect(Object.keys(args.properties)).toEqual(["text"]);
     expect(args.required).toEqual(["text"]);

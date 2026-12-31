@@ -53,7 +53,7 @@ function planAdd(config: OpenScoutUserConfig, input: ProfileAddInput): { change:
   }
   const presets = [...(config.runtimePresets ?? [])];
   const index = presets.findIndex((entry) => entry.id === preset.id);
-  const before = index >= 0 ? presets[index]! : null;
+  const before = index >= 0 ? presets[index] : null;
   if (before && !input.replace) {
     throw new ExecuteOperationError("conflict", `profile "${preset.id}" already exists (${before.runtime}); pass replace: true to change it`, { field: "id" });
   }
@@ -70,7 +70,7 @@ function planRemove(config: OpenScoutUserConfig, input: ProfileRemoveInput): { c
     throw new ExecuteOperationError("not_found", `no user profile named "${input.id}"`, { field: "id" });
   }
   const [before] = presets.splice(index, 1);
-  return { change: { action: "remove", id, before: before!, after: null }, presets };
+  return { change: { action: "remove", id, before, after: null }, presets };
 }
 
 function apply(deps: Required<ProfileOperationsDeps>, config: OpenScoutUserConfig, presets: RuntimePresetConfig[]): void {
@@ -80,7 +80,7 @@ function apply(deps: Required<ProfileOperationsDeps>, config: OpenScoutUserConfi
   deps.save(next);
 }
 
-export function createProfileExecuteOperations(deps: ProfileOperationsDeps = {}): ExecuteOperation<any, any, any>[] {
+export function createProfileExecuteOperations(deps: ProfileOperationsDeps = {}) {
   const resolved: Required<ProfileOperationsDeps> = {
     load: deps.load ?? loadUserConfigFresh,
     save: deps.save ?? saveUserConfig,

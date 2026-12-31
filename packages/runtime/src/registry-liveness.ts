@@ -60,7 +60,8 @@ function sortedKeys(value: unknown): unknown {
 
 export function registrySubstanceChanged(kind: RegistryRecordKind, previous: object | undefined, next: object): boolean {
   if (!previous) return true;
-  const before = previous as Record<string, any>, after = next as Record<string, any>;
+  type Evidence = { card?: Record<string, unknown>; metadata?: { lastFailedAt?: unknown } };
+  const before = previous as Evidence, after = next as Evidence;
   const renewal = kind === "node" && renewedCard(before.card, after.card);
   const repeatedFailure = kind === "endpoint" && Number.isFinite(before.metadata?.lastFailedAt) && Number.isFinite(after.metadata?.lastFailedAt);
   return !isDeepStrictEqual(substantiveRecord(kind, previous, renewal, repeatedFailure), substantiveRecord(kind, next, renewal, repeatedFailure));

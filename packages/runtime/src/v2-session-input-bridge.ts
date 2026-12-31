@@ -7,7 +7,6 @@ import {
   Registry,
   RoutingPipeline,
   ScoutStore,
-  type HarnessProvider,
   type RuntimePlugin,
 } from "@openscout/core";
 import {
@@ -47,15 +46,10 @@ function createLiveProbePipeline(options: V2SessionInputBridgeOptions): { pipeli
   const registry = new Registry();
   registry.registerResolver(new HarnessDiskResolver(registry));
 
-  const claudeProvider = new ClaudeProvider(options.claude);
-  const claudeChannel = new ClaudeChannelAdapter(options.claudeChannel);
-  const codexProvider = new CodexProvider(options.codex);
-  const antigravityProvider: HarnessProvider = new AntigravityProvider(options.antigravityWaitingDir);
-
-  registry.registerProvider(claudeProvider);
-  registry.registerAdapter(claudeChannel);
-  registry.registerProvider(codexProvider);
-  registry.registerProvider(antigravityProvider);
+  registry.registerProvider(new ClaudeProvider(options.claude));
+  registry.registerAdapter(new ClaudeChannelAdapter(options.claudeChannel));
+  registry.registerProvider(new CodexProvider(options.codex));
+  registry.registerProvider(new AntigravityProvider(options.antigravityWaitingDir));
 
   for (const plugin of options.extraPlugins ?? []) {
     registry.use(plugin);
@@ -82,17 +76,16 @@ export async function deliverSessionInputViaV2(
   options: V2SessionInputBridgeOptions = {},
 ): Promise<InPlaceDelivery> {
   const via = legacyViaForHarness(input.harness);
-  const owned = options.pipeline ? null : createLiveProbePipeline(options);
-  const pipeline = options.pipeline ?? owned!.pipeline;
-  const close = () => owned?.close();
+  const { pipeline, close } = options.pipeline
+    ? { pipeline: options.pipeline, close: undefined }
+    : createLiveProbePipeline(options);
+  const target = { kind: "native", id: input.sessionId, harness: input.harness } as const;
+  const location = `${input.harness}:${input.sessionId.slice(0, 8)}`;
+  const failed = (detail: string): InPlaceDelivery =>
+    ({ ok: false, code: "in_place_failed", via, location, detail, nothingSent: true });
 
   try {
-    const inspected = await pipeline.inspect({
-      kind: "native",
-      id: input.sessionId,
-      harness: input.harness,
-    });
-
+    const inspected = await pipeline.inspect(target);
     if (!inspected.ok) {
       const code = inspected.error?.code;
       const msg = inspected.error?.message ?? "Live session check failed.";
@@ -101,19 +94,10 @@ export async function deliverSessionInputViaV2(
           ok: false,
           code: "session_blocked",
           via,
-          location: String(inspected.error?.details?.location ?? `${input.harness}:${input.sessionId.slice(0, 8)}`),
+          location: String(inspected.error?.details?.location ?? location),
         };
       }
-      if (code === "surface_unavailable") {
-        return {
-          ok: false,
-          code: "in_place_failed",
-          via,
-          location: `${input.harness}:${input.sessionId.slice(0, 8)}`,
-          detail: msg,
-          nothingSent: true,
-        };
-      }
+      if (code === "surface_unavailable") return failed(msg);
       if (code === "ambiguous_session" || code === "ambiguous_harness") {
         return { ok: false, code: "session_ambiguous" };
       }
@@ -134,22 +118,12 @@ export async function deliverSessionInputViaV2(
     // Ignore `unavailable` from cold-spawn protocol adapters (`canSpawn !== false`, e.g. CLI binary missing on PATH)
     // because Seam 1 targets an already-live session and may fall through to the live terminal surface.
     const unavailable = inspected.probes.find((p) => p.state === "unavailable" && p.canSpawn === false);
-    if (unavailable) {
-      return {
-        ok: false,
-        code: "in_place_failed",
-        via,
-        location: `${input.harness}:${input.sessionId.slice(0, 8)}`,
-        detail: unavailable.reason ?? "Structured channel probe failed.",
-        nothingSent: true,
-      };
-    }
+    if (unavailable) return failed(unavailable.reason ?? "Structured channel probe failed.");
 
-    // Live structured handle verified (e.g. claude-channel) -> deliver through v2 pipeline!
     const liveProbe = inspected.probes.find((p) => p.state === "live" && p.handle);
     if (liveProbe?.handle) {
       const dispatched = await pipeline.dispatch({
-        target: { kind: "native", id: input.sessionId, harness: input.harness },
+        target,
         body: input.body,
         mode: "submit",
         senderId: "broker-session-input",
@@ -205,6 +179,6 @@ export async function deliverSessionInputViaV2(
 
     return { ok: false, code: "not_live" };
   } finally {
-    close();
+    close?.();
   }
 }

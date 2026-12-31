@@ -1,15 +1,7 @@
-import { createHash, randomBytes } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { encodedBytes, truncateUtf8, writeArtifactAtomically } from "./conversation-feed-artifact.js";
 
 import {
   scoutConversationFeedId,
@@ -66,47 +58,6 @@ export class ConversationThreadArtifactError extends Error {
     super(message);
     this.name = "ConversationThreadArtifactError";
   }
-}
-
-function encodedBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value), "utf8");
-}
-
-function safeUtf16Prefix(value: string, end: number): string {
-  let safeEnd = Math.max(0, Math.min(value.length, end));
-  if (
-    safeEnd > 0
-    && safeEnd < value.length
-    && value.charCodeAt(safeEnd - 1) >= 0xd800
-    && value.charCodeAt(safeEnd - 1) <= 0xdbff
-    && value.charCodeAt(safeEnd) >= 0xdc00
-    && value.charCodeAt(safeEnd) <= 0xdfff
-  ) {
-    safeEnd -= 1;
-  }
-  return value.slice(0, safeEnd);
-}
-
-function truncateUtf8(value: string, maximumBytes: number): string {
-  if (Buffer.byteLength(value, "utf8") <= maximumBytes) return value;
-  const ellipsis = "…";
-  const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8");
-  if (maximumBytes <= ellipsisBytes) return "";
-
-  let low = 0;
-  let high = value.length;
-  let best = "";
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const candidate = `${safeUtf16Prefix(value, middle)}${ellipsis}`;
-    if (Buffer.byteLength(candidate, "utf8") <= maximumBytes) {
-      best = candidate;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  return best;
 }
 
 function validateBoundedIdentity(label: string, value: string): void {
@@ -269,7 +220,7 @@ export function buildNativeReadThreadArtifact(
   // Retain a contiguous newest page. Iterating backwards ensures an older
   // oversized row can never evict a newer message from first paint.
   for (let index = candidates.length - 1; index >= 0; index -= 1) {
-    const candidate = candidates[index]!;
+    const candidate = candidates[index];
     const nextCursorBytes = encodedBytes(candidate.id);
     // Only the inserted message, an optional array comma, and the cursor
     // change. Quote their exact JSON bytes without re-encoding prior bodies.
@@ -330,25 +281,6 @@ function readExistingCursor(path: string): ProjectionCursor | null {
     };
   } catch {
     return null;
-  }
-}
-
-function writeAtomically(path: string, contents: string): void {
-  const directory = dirname(path);
-  const temporaryPath = join(
-    directory,
-    `.${basename(path)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
-  );
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  try {
-    writeFileSync(temporaryPath, contents, {
-      encoding: "utf8",
-      mode: 0o600,
-      flag: "wx",
-    });
-    renameSync(temporaryPath, path);
-  } finally {
-    rmSync(temporaryPath, { force: true });
   }
 }
 
@@ -419,7 +351,7 @@ export class ConversationThreadArtifactPublisher {
         `native thread artifact exceeds ${NATIVE_READ_THREAD_MAX_BYTES} bytes`,
       );
     }
-    writeAtomically(outputPath, contents);
+    writeArtifactAtomically(outputPath, contents, 0o700);
     this.#publishedCursors.set(outputPath, {
       projectionId: snapshot.projectionId,
       sequence: snapshot.sequence,

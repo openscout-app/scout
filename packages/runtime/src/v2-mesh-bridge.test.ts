@@ -61,10 +61,11 @@ describe("Seam 3: v2-mesh-bridge (two-node Ed25519 + real-stdio zero-LLM Claude 
       identityFilePath: idPathA,
       runtime: runtimeA,
     });
+    if (!bridgeB.listenUrl) throw new Error("Missing Beta listener");
     bridgeA.syncTrustedPeer({
       nodeId: "beta",
       label: "beta",
-      baseUrl: bridgeB.listenUrl!,
+      baseUrl: bridgeB.listenUrl,
       keyId: bridgeB.identity.keyId,
       publicKey: bridgeB.identity.publicKey,
       trustState: "trusted",

@@ -59,7 +59,8 @@ describe("Seam 4: v2-http-mount on Node http.Server + gap-free >500 SSE replay",
         signal: abort.signal,
       });
       expect(sseRes.status).toBe(200);
-      const reader = sseRes.body!.getReader();
+      if (!sseRes.body) throw new Error("Missing event stream");
+      const reader = sseRes.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
       const seenSeqs: number[] = [];
@@ -69,7 +70,7 @@ describe("Seam 4: v2-http-mount on Node http.Server + gap-free >500 SSE replay",
         if (done) break;
         buf += decoder.decode(value, { stream: true });
         for (const m of buf.matchAll(/^id:\s*(\d+)$/gm)) {
-          const seq = Number.parseInt(m[1]!, 10);
+          const seq = Number.parseInt(m[1], 10);
           if (!seenSeqs.includes(seq)) seenSeqs.push(seq);
         }
         buf = buf.slice(Math.max(0, buf.lastIndexOf("\n") + 1));
@@ -86,7 +87,8 @@ describe("Seam 4: v2-http-mount on Node http.Server + gap-free >500 SSE replay",
         signal: resetAbort.signal,
       });
       expect(resetRes.status).toBe(200);
-      const rReader = resetRes.body!.getReader();
+      if (!resetRes.body) throw new Error("Missing event stream");
+      const rReader = resetRes.body.getReader();
       let resetChunk = "";
       const resetDeadline = Date.now() + 2_000;
       while (!resetChunk.includes("event: reset") && Date.now() < resetDeadline) {

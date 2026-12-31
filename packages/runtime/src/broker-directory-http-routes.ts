@@ -5,6 +5,7 @@ import type {
   A2AApprovalDecideRequest,
   A2AApprovalStatus,
   A2AJsonRpcRequest,
+  A2ASendMessageParams,
   AgentRosterImportRequest,
   RosterProjectCodeSetRequest,
   RouteAliasListRequest,
@@ -119,7 +120,8 @@ export async function handleAliasRoute(ctx: BrokerRouteContext): Promise<boolean
     }
   }
 
-  if ((url.pathname.startsWith("/v1/aliases") || url.pathname.startsWith("/v1/mesh/aliases")) && !routeAliasService) {
+  if (!url.pathname.startsWith("/v1/aliases") && !url.pathname.startsWith("/v1/mesh/aliases")) return false;
+  if (!routeAliasService) {
     json(response, 503, { error: "aliases_unavailable", detail: "route aliases require broker SQLite persistence" });
     return true;
   }
@@ -128,7 +130,7 @@ export async function handleAliasRoute(ctx: BrokerRouteContext): Promise<boolean
     try {
       const body = await readRequestBody<RouteAliasSetRequest>(request);
       if (await forwardAliasIfRemote(body.scope?.nodeId, url.pathname, "POST", body)) return true;
-      json(response, 201, { binding: routeAliasService!.set(body) });
+      json(response, 201, { binding: routeAliasService.set(body) });
     } catch (error) {
       handleAliasError(error);
     }
@@ -154,7 +156,7 @@ export async function handleAliasRoute(ctx: BrokerRouteContext): Promise<boolean
         },
       };
       if (await forwardAliasIfRemote(query.scope?.nodeId, `${url.pathname}${url.search}`, "GET")) return true;
-      json(response, 200, { bindings: routeAliasService!.list(query) });
+      json(response, 200, { bindings: routeAliasService.list(query) });
     } catch (error) {
       handleAliasError(error);
     }
@@ -168,7 +170,7 @@ export async function handleAliasRoute(ctx: BrokerRouteContext): Promise<boolean
     try {
       const body = await readRequestBody<RouteAliasResolveRequest>(request);
       if (await forwardAliasIfRemote(body.scope?.nodeId, url.pathname, "POST", body)) return true;
-      json(response, 200, routeAliasService!.resolve(body));
+      json(response, 200, routeAliasService.resolve(body));
     } catch (error) {
       handleAliasError(error);
     }
@@ -178,7 +180,7 @@ export async function handleAliasRoute(ctx: BrokerRouteContext): Promise<boolean
   if (method === "GET" && aliasHistoryMatch) {
     try {
       if (await forwardAliasIfRemote(url.searchParams.get("nodeId") ?? undefined, `${url.pathname}${url.search}`, "GET")) return true;
-      json(response, 200, { history: routeAliasService!.history(decodeURIComponent(aliasHistoryMatch[1]!)) });
+      json(response, 200, { history: routeAliasService.history(decodeURIComponent(aliasHistoryMatch[1])) });
     } catch (error) {
       handleAliasError(error);
     }
@@ -189,7 +191,7 @@ export async function handleAliasRoute(ctx: BrokerRouteContext): Promise<boolean
     try {
       const body = await readRequestBody<RouteAliasMutationRequest>(request);
       if (await forwardAliasIfRemote(body.scope?.nodeId, url.pathname, "PATCH", body)) return true;
-      json(response, 200, { binding: routeAliasService!.repoint(decodeURIComponent(aliasItemMatch[1]!), body) });
+      json(response, 200, { binding: routeAliasService.repoint(decodeURIComponent(aliasItemMatch[1]), body) });
     } catch (error) {
       handleAliasError(error);
     }
@@ -200,7 +202,7 @@ export async function handleAliasRoute(ctx: BrokerRouteContext): Promise<boolean
     try {
       const body: RouteAliasMutationRequest = await readRequestBody<RouteAliasMutationRequest>(request).catch(() => ({}));
       if (await forwardAliasIfRemote(body.scope?.nodeId, url.pathname, "DELETE", body)) return true;
-      json(response, 200, { binding: routeAliasService!.unset(decodeURIComponent(aliasItemMatch[1]!), body) });
+      json(response, 200, { binding: routeAliasService.unset(decodeURIComponent(aliasItemMatch[1]), body) });
     } catch (error) {
       handleAliasError(error);
     }
@@ -359,9 +361,9 @@ export async function handleA2ARoute(ctx: BrokerRouteContext): Promise<boolean> 
       const wireContext = parseA2AHttpWireContext();
       let body = await readRequestBody<A2AJsonRpcRequest>(request);
       if (["message/send", "message/sendStreaming", "SendMessage"].includes(body.method)) {
-        const params = body.params as any;
+        const params = body.params as A2ASendMessageParams | undefined;
         if (params?.message) {
-          const attribution = brokerAttributionFor({ claimedActorId: params.message.metadata?.scoutRequesterId ?? "a2a-client",
+          const attribution = brokerAttributionFor({ claimedActorId: (params.message.metadata?.scoutRequesterId as string | undefined) ?? "a2a-client",
             context: request.transportContext, personActorIds: brokerPersonActorIds(currentAttributionSnapshot()), unverifiedPeer: url.pathname.startsWith("/v1/mesh/") });
           body = { ...body, params: { ...params,
             message: { ...params.message, metadata: { ...params.message.metadata, scoutRequesterId: attribution.actorId, attribution } },
@@ -371,7 +373,7 @@ export async function handleA2ARoute(ctx: BrokerRouteContext): Promise<boolean> 
       }
       const pathAgentId = a2aAgentRpcMatch ? decodeURIComponent(a2aAgentRpcMatch[1] ?? "") : undefined;
       const result = await a2aService.handleJsonRpc(body, url.origin, pathAgentId, wireContext);
-      a2aJson(response, result.error ? 200 : 200, result);
+      a2aJson(response, 200, result);
     } catch (error) {
       if (senderUnverified(response, error)) return true;
       const withCode = error as Error & { code?: number };
@@ -567,7 +569,7 @@ export async function handleEndpointAndCardRoute(ctx: BrokerRouteContext): Promi
   if (method === "GET" && url.pathname === "/v1/endpoints") {
     if (!runtime.peek) { json(response, 503, { error: "endpoint_inventory_unavailable" }); return true; }
     const agentId = url.searchParams.get("agentId"), endpointId = url.searchParams.get("endpointId");
-    const all = runtime.peek!().endpoints;
+    const all = runtime.peek().endpoints;
     const ids = endpointId ? [endpointId] : agentId
       ? Object.values(endpointDirectory(all)).filter(e => e.agentId === agentId).map(e => e.id)
       : Object.keys(all);
