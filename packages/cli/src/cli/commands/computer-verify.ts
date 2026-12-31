@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import type { ScoutComputerClient } from "@openscout/runtime";
+import { readComputerLease, type ScoutComputerClient } from "@openscout/runtime";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
@@ -404,13 +404,15 @@ export async function runComputerVerify(
       let active = false;
       while (now() < deadline) {
         const driveState = await client.driveStatus();
-        const lease = driveState.leases.find((entry) => entry.leaseId === leaseId);
-        if (lease?.status === "driving" || lease?.consent === "active") {
+        const lease = driveState.leases.find((entry) => entry.leaseId === leaseId)
+          ?? driveState.recentlyEnded?.find((entry) => entry.leaseId === leaseId);
+        const reading = lease ? readComputerLease(lease) : undefined;
+        if (reading?.state === "live") {
           active = true;
           break;
         }
-        if (lease?.consent === "refused" || lease?.status === "cancelled" || lease?.status === "stopped") {
-          throw new ScoutCliError(`Drive lease ${leaseId} was refused or cancelled before verification started`);
+        if (reading?.state === "ended") {
+          throw new ScoutCliError(`Drive lease ${leaseId} ended before verification started. ${reading.detail} ${reading.next}`);
         }
         await sleep(500);
       }

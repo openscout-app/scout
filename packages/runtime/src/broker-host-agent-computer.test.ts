@@ -943,8 +943,12 @@ test("a lease the agent no longer knows is answered with what the runtime saw of
   await h.begin();
   ended = true;
   await h.send("GET", "/drive/status");
-  // drive status dropped the secret, so this is the runtime's own answer.
-  expect((await h.send("POST", "/screen/status", { leaseId: LEASE, screenId: "screen-1" })).body.error).toBe("drive_token_mismatch");
+  // drive status dropped the secret, so this is the runtime's own answer. It is only for the caller with the token.
+  expect(h.computer.heldLeaseIds()).toEqual([]);
+  expect(await h.send("POST", "/screen/status", { leaseId: LEASE, screenId: "screen-1" })).toMatchObject({
+    status: 410, body: { error: "lease_ended", retryable: false, ended: { status: "expired", summary: "Lease expired after idle silence" } },
+  });
+  expect((await h.send("POST", "/screen/status", { leaseId: LEASE, screenId: "screen-1", driveToken: "A".repeat(43) })).body.error).toBe("drive_token_mismatch");
 
   const h2 = harness({ answers: { "screen.status": () => ({ ok: false, error: "[lease_unknown] No drive lease exists; it may have ended." }) } });
   await h2.begin();
@@ -1595,3 +1599,62 @@ test("POST /v1/hosts/computer/rpc resolves local and remote mesh peers and maps 
   forwardImpl = async () => { throw new Error("connect ECONNREFUSED"); };
   expect(await sendHostRpc({ host: "remote-mac", route: "GET /capabilities" })).toMatchObject({ status: 503, body: { error: "peer_unreachable", retryable: true } });
 });
+
+const endedRow = (leaseId: string, status: string, consent: string, endReason: string) =>
+  ({ leaseId, status, consent, endReason, outcome: status, releasedAt: "2026-12-30T10:00:00Z" });
+const snapshotOf = (leases: unknown[]): HeldAgentReply => ({ ok: true, result: { snapshot: JSON.stringify({ state: "driving", leases }) } });
+
+test("a quiet live lease behind 64 newer ended ones is still listed, and a cut list says so", async () => {
+  // The host sorts by activity: the live lease is last.
+  const newer = Array.from({ length: 64 }, (_, index) => endedRow(`drive_other_${String(index).padStart(8, "0")}`, "done", "active", "released"));
+  const h = harness({ answers: { "drive.status": snapshotOf([...newer, { leaseId: LEASE, status: "driving", consent: "active" }]) } });
+  await h.begin();
+  const { body } = await h.send("GET", "/drive/status");
+  expect(body.leases).toHaveLength(HOST_AGENT_COMPUTER_LIMITS.leases);
+  expect(body.leases.at(-1)).toMatchObject({ leaseId: LEASE, status: "driving", held: true });
+  expect(body).toMatchObject({ incomplete: true, omitted: 1 });
+
+  const whole = harness({ answers: { "drive.status": snapshotOf(newer) } });
+  const all = (await whole.send("GET", "/drive/status")).body;
+  expect(all.leases).toHaveLength(64);
+  expect(all).not.toHaveProperty("incomplete");
+});
+
+test("the reason a lease ended outlives the host's own record, for the caller that began it", async () => {
+  let rows: unknown[] = [endedRow(LEASE, "cancelled", "active", "operator_stop")];
+  const h = harness({ answers: { "drive.status": () => snapshotOf(rows) } });
+  await h.begin();
+  expect((await h.send("GET", "/drive/status")).body.leases[0]).toMatchObject({ status: "cancelled", endReason: "operator_stop", held: false });
+  rows = [];
+  expect((await h.send("GET", "/drive/status")).body).toMatchObject({ leases: [], recentlyEnded: [{ leaseId: LEASE, endReason: "operator_stop" }] });
+  const act = await h.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 });
+  expect(act).toMatchObject({ status: 410, body: { error: "lease_stopped", retryable: false } });
+  expect(JSON.stringify(act.body)).not.toMatch(/begin a/i);
+
+  // The host's own wording after Stop offers a new lease. The runtime does not pass that on.
+  const stopped = harness({ answers: { "pointer.click": { ok: false, error: "[lease_stopped] The operator stopped this lease. Begin a new one if the task still needs it." } } });
+  await stopped.begin();
+  for (let turn = 0; turn < 2; turn += 1) {
+    const answer = await stopped.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 });
+    expect(answer).toMatchObject({ status: 410, body: { error: "lease_stopped", retryable: false } });
+    expect(JSON.stringify(answer.body)).not.toMatch(/begin a/i);
+  }
+});
+
+for (const [name, row, error] of [
+  ["refused", endedRow(LEASE, "cancelled", "refused", "consent_refused"), "consent_denied"],
+  ["stopped before an answer", endedRow(LEASE, "cancelled", "refused", "operator_stop"), "consent_denied"],
+  ["left unanswered until it expired", endedRow(LEASE, "expired", "expired", "consent_expired"), "lease_ended"],
+  ["approved and then stopped", endedRow(LEASE, "cancelled", "active", "operator_stop"), "consent_denied"],
+] as const) {
+  test(`a browser lease the operator ${name} opens no screen and says what happened`, async () => {
+    const h = harness({ answers: {
+      "drive.begin": { ok: true, result: { status: "pending", consent: "pending", leaseSecret: SECRET, lease: JSON.stringify({ leaseId: LEASE, status: "pending" }) } },
+      "drive.status": snapshotOf([row]),
+    } });
+    const answer = await h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Browsing docs", consentWaitMs: 5_000 });
+    expect(answer).toMatchObject({ status: 403, body: { error, retryable: false, ended: { endReason: row.endReason } } });
+    expect(h.agentCalls().some((call) => call.method === "screen.open")).toBe(false);
+    expect(h.computer.heldLeaseIds()).toEqual([]);
+  });
+}

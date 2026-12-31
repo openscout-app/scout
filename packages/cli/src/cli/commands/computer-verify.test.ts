@@ -312,4 +312,22 @@ describe("scout computer verify", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("a lease the operator stopped is over, though its consent still reads active", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scua-verify-stopped-"));
+    try {
+      const { client, calls } = createFakeClient({ initialConsent: "pending", snapshotSourceFile: "" });
+      client.driveStatus = async () => ({
+        connected: true, state: "idle",
+        leases: [{ leaseId: "lease-1", status: "cancelled", consent: "active", endReason: "operator_stop" }],
+      });
+      const { context } = createTestContext(dir, "text");
+      await expect(
+        runComputerVerifyCommand(context, ["--url", "https://openscout.app"], client, { sleep: async () => {} }),
+      ).rejects.toThrow("The operator stopped this lease.");
+      expect(calls.some((call) => call.method === "layerOpen")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
