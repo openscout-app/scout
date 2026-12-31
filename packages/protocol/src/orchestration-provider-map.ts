@@ -381,19 +381,16 @@ export function summarizeProviderPacing(
   const windows = provider.windows
     .filter((window) => !/^video\b/iu.test(window.label))
     .map((window) => paceQuotaWindow(window, now));
-  const binding = [...windows].sort((left, right) => left.percentRemaining - right.percentRemaining)[0] ?? null;
-  const paced = windows
-    .filter((window) => window.paceRatio !== null)
-    .sort((left, right) => right.paceRatio! - left.paceRatio!)[0] ?? null;
-  const confidences = windows.map((window) => window.confidence);
-  const confidence: QuotaTelemetryConfidence = confidences.includes("stale")
-    ? "stale"
-    : confidences.includes("fresh")
-      ? "fresh"
-      : "unknown";
-  const nextReset = [...windows]
-    .filter((window) => window.resetAt !== null && window.resetAt > now)
-    .sort((left, right) => left.resetAt! - right.resetAt!)[0] ?? null;
+  let binding: QuotaWindowPacing | undefined;
+  let paced: QuotaWindowPacing | undefined;
+  let nextReset: QuotaWindowPacing | undefined;
+  let confidence: QuotaTelemetryConfidence = "unknown";
+  for (const window of windows) {
+    if (!binding || window.percentRemaining < binding.percentRemaining) binding = window;
+    if (window.paceRatio !== null && (!paced || window.paceRatio > (paced.paceRatio ?? -Infinity))) paced = window;
+    if (window.resetAt !== null && window.resetAt > now && window.resetAt < (nextReset?.resetAt ?? Infinity)) nextReset = window;
+    if (window.confidence === "stale" || confidence === "unknown") confidence = window.confidence;
+  }
   const minimumRemainingPercent = binding?.percentRemaining ?? null;
 
   return {

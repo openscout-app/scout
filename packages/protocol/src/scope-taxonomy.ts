@@ -329,11 +329,11 @@ function levenshtein(a: string, b: string): number {
     const curr = [i];
     for (let j = 1; j <= n; j += 1) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
     }
     prev = curr;
   }
-  return prev[n]!;
+  return prev[n];
 }
 
 export function findClosestToken(input: string, candidates: Iterable<string>): string | undefined {
@@ -410,7 +410,7 @@ export function validateFacet(
     };
   }
 
-  const axisName = segments[0]!;
+  const axisName = segments[0];
   const valueSegments = segments.slice(1);
   const spec = taxonomy.axes.get(axisName);
   if (!spec) {
@@ -430,7 +430,7 @@ export function validateFacet(
         error: `Enum axis "${axisName}" expects exactly one value segment, got "${valueSegments.join(".")}".`,
       };
     }
-    const val = valueSegments[0]!;
+    const val = valueSegments[0];
     const allowed = spec.values ?? [];
     if (!allowed.includes(val)) {
       const aliased = spec.aliases?.[val];
@@ -541,26 +541,20 @@ export function matchSegments(patternSegs: readonly string[], targetSegs: readon
   if (patternSegs.length > MAX_MATCH_SEGMENTS || targetSegs.length > MAX_MATCH_SEGMENTS) {
     return false;
   }
-  const m = patternSegs.length;
-  const n = targetSegs.length;
-  const dp: boolean[][] = Array.from({ length: m + 1 }, () => Array<boolean>(n + 1).fill(false));
-  dp[0]![0] = true;
-  for (let i = 1; i <= m; i += 1) {
-    if (patternSegs[i - 1] === "**") {
-      dp[i]![0] = dp[i - 1]![0]!;
-    }
-  }
-  for (let i = 1; i <= m; i += 1) {
-    const p = patternSegs[i - 1]!;
-    for (let j = 1; j <= n; j += 1) {
-      if (p === "**") {
-        dp[i]![j] = dp[i - 1]![j]! || dp[i]![j - 1]!;
-      } else if (matchSingleSegment(p, targetSegs[j - 1]!)) {
-        dp[i]![j] = dp[i - 1]![j - 1]!;
+  // reachable[j] means the pattern so far matches the first j target segments.
+  const reachable = Array<boolean>(targetSegs.length + 1).fill(false);
+  reachable[0] = true;
+  for (const pattern of patternSegs) {
+    if (pattern === "**") {
+      for (let j = 1; j <= targetSegs.length; j++) reachable[j] ||= reachable[j - 1];
+    } else {
+      for (let j = targetSegs.length; j > 0; j--) {
+        reachable[j] = reachable[j - 1] && matchSingleSegment(pattern, targetSegs[j - 1]);
       }
+      reachable[0] = false;
     }
   }
-  return dp[m]![n]!;
+  return reachable[targetSegs.length];
 }
 
 export type FacetDerivationInput = {
@@ -641,7 +635,8 @@ export function deriveFacets(
     if (rule.matchRepo && (!repoDotted || !globDottedMatch(rule.matchRepo, repoDotted))) continue;
     if (rule.matchLabel && !lowerLabels.has(rule.matchLabel.trim().toLowerCase())) continue;
     if (rule.matchExtension && !extensions.has(rule.matchExtension.trim().toLowerCase())) continue;
-    if (rule.matchPath && !normalizedPaths.some((p) => globPathMatch(rule.matchPath!, p))) continue;
+    const { matchPath } = rule;
+    if (matchPath && !normalizedPaths.some((p) => globPathMatch(matchPath, p))) continue;
     for (const facet of rule.add) {
       raw.add(facet);
     }

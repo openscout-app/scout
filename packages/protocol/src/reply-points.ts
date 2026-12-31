@@ -97,7 +97,7 @@ export function parseReplyPointArg(value: string): ReplyPointInput {
   const match = /^\s*([a-z]+)\s*(?:\[([^\]]*)\])?\s*:\s*([\s\S]*)$/.exec(value);
   if (!match) throw new Error(`--point takes '<stance>: <text>' or '<stance>[re=<id>,about=<key>]: <text>'; got '${value}'`);
   const [, stance, attrs, text] = match;
-  const point: Record<string, string> = { stance: stance!, text: text!.trim() };
+  const point: Record<string, string> = { stance, text: text.trim() };
   for (const pair of (attrs ?? "").split(",").map(part => part.trim()).filter(Boolean)) {
     const eq = pair.indexOf("=");
     const key = eq > 0 ? pair.slice(0, eq).trim() : "";

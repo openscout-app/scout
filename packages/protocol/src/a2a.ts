@@ -375,23 +375,27 @@ export function projectA2APart(part: A2APart, options: A2AWireOptions = {}): A2A
 
   const url = "url" in part ? part.url : file?.uri;
   const raw = "raw" in part ? part.raw : file?.bytes;
+  let content: { url: string } | { raw: string };
   if (url !== undefined) {
     if (typeof url !== "string" || !safePublicUrl(url)) throw new Error("Unsafe A2A evidence URL.");
+    content = { url };
   } else if (typeof raw !== "string" || raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) {
     throw new Error("A2A raw content must be non-empty base64.");
+  } else {
+    content = { raw };
   }
   if (legacy || (format === "compat" && file)) {
     return {
       ...(legacy ? { kind: "file" as const } : {}),
       file: {
-        ...(url !== undefined ? { uri: url } : { bytes: raw }),
+        ...("url" in content ? { uri: content.url } : { bytes: content.raw }),
         ...(mediaType ? { mimeType: mediaType } : {}),
         ...(filename ? { name: filename } : {}),
       },
       ...metadata,
     };
   }
-  return url !== undefined ? { url, ...fields } : { raw: raw!, ...fields };
+  return { ...content, ...fields };
 }
 
 export function a2aTextMessage(input: {

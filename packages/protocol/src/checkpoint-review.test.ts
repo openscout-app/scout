@@ -535,7 +535,7 @@ describe("checkpoint review projection", () => {
     // Over 32 checks also returns null.
     const overCheckModel = {
       ...projected.model,
-      checks: [...projected.model.checks, projected.model.checks[0]!],
+      checks: [...projected.model.checks, projected.model.checks[0]],
     };
     expect(a2uiMessagesForReview(overCheckModel, SURFACE_ID)).toBeNull();
   });

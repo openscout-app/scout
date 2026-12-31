@@ -89,7 +89,7 @@ describe("work lifecycle", () => {
     const x = workLifecycleToXState(machine) as { initial: string; states: Record<string, { on: Record<string, unknown> }> };
     expect(x.initial).toBe("ready");
     expect(Object.keys(x.states)).toEqual(machine.order);
-    expect(x.states.doing!.on["MOVE.review"]).toEqual({ target: "review" });
+    expect(x.states.doing.on["MOVE.review"]).toEqual({ target: "review" });
   });
 
   test("validates station steps, rejects intra-station cycles and unbounded stepped cycles, and allows gated cycles", () => {
@@ -116,10 +116,10 @@ describe("work lifecycle", () => {
       ...unbounded,
       id: "gated-sweep",
       stations: [
-        unbounded.stations[0]!,
-        unbounded.stations[1]!,
+        unbounded.stations[0],
+        unbounded.stations[1],
         { id: "review", name: "Review", state: "review", steps: [{ id: "approve", kind: "operator_gate", produces: ["approval"] }] },
-        unbounded.stations[2]!,
+        unbounded.stations[2],
       ],
       transitions: [
         { from: "authoring", to: "verifying" },

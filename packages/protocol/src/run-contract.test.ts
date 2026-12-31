@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import { CHECKPOINT_SCHEMA, type ScoutCheckpoint } from "./checkpoint.js";
@@ -448,7 +449,7 @@ describe("budget stops", () => {
   });
 
   test("retries: stops when the same failure reached the cap", () => {
-    const digest = evaluateCheckProbe({ kind: "check", command: "bun test" }, RED_CHECKPOINT).digest!;
+    const digest = required(evaluateCheckProbe({ kind: "check", command: "bun test" }, RED_CHECKPOINT).digest);
     expect(evaluateRunStop(makeContract(), working({ retriesByDigest: { [digest]: 2 } })).act).toBe("continue");
     expectStop(working({ retriesByDigest: { [digest]: 3 } }), "retries_spent");
   });
@@ -487,7 +488,7 @@ describe("budget stops", () => {
   });
 
   test("stop reasons follow a fixed order when several budgets are spent", () => {
-    const digest = evaluateCheckProbe({ kind: "check", command: "bun test" }, RED_CHECKPOINT).digest!;
+    const digest = required(evaluateCheckProbe({ kind: "check", command: "bun test" }, RED_CHECKPOINT).digest);
     const all = working({
       now: NOW + 86_400_000,
       turns: 99,

@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -208,7 +209,7 @@ describe("runtime execution contracts", () => {
     const catalog = {
       ...SCOUT_RUNTIME_CATALOG,
       harnesses: [{
-        ...SCOUT_RUNTIME_CATALOG.harnesses.find((entry) => entry.id === "claude")!,
+        ...required(SCOUT_RUNTIME_CATALOG.harnesses.find((entry) => entry.id === "claude")),
         models: [
           { id: "claude-opus-6", label: "Opus 6", enabled: false, family: "Opus" },
           { id: "claude-opus-5-5", label: "Opus 5.5", enabled: true, family: "Opus" },
@@ -254,9 +255,9 @@ describe("runtime execution contracts", () => {
   });
 
   test("devin with a catalog model passes model selectability", () => {
-    const model = SCOUT_RUNTIME_CATALOG.harnesses
-      .find((entry) => entry.id === "devin")!
-      .models.find((candidate) => candidate.enabled)!.id;
+    const model = required(required(SCOUT_RUNTIME_CATALOG.harnesses
+      .find((entry) => entry.id === "devin"))
+      .models.find((candidate) => candidate.enabled)).id;
     const issues = validateScoutRuntimeTuple({ harness: "devin", model });
     expect(issues.some((issue) => issue.code === "unsupported_model_dimension")).toBe(false);
   });
@@ -287,7 +288,7 @@ test("runtime literal grammar preserves a future model and effort for live broke
 
 test("published family alias normalization follows live data and keeps stable Codex aliases", () => {
   const catalog = structuredClone(SCOUT_RUNTIME_CATALOG);
-  const claude = catalog.harnesses.find((harness) => harness.id === "claude")!;
+  const claude = required(catalog.harnesses.find((harness) => harness.id === "claude"));
   claude.models = [{ id: "claude-opus-future", label: "Future Opus", family: "Opus", enabled: true, default: true }];
   expect(normalizeScoutRuntimeModel("claude", "opus", catalog)).toEqual({ ok: true, requested: "opus", resolved: "claude-opus-future" });
   expect(normalizeScoutRuntimeModel("codex", "6", catalog)).toEqual({ ok: true, requested: "6", resolved: "gpt-6-astra" });

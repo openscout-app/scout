@@ -49,8 +49,11 @@ describe("runtime catalog", () => {
     const parsed = parseScoutRuntimeCatalog(SCOUT_RUNTIME_CATALOG);
     expect(parsed.ok).toBe(true);
     if (parsed.ok) expect(parsed.catalog.harnesses.find(entry => entry.id === "pi")?.allowCustomModels).toBe(true);
-    const invalid = structuredClone(SCOUT_RUNTIME_CATALOG) as any;
-    invalid.harnesses.find((entry: any) => entry.id === "pi").allowCustomModels = "yes";
+    const invalid = {
+      ...SCOUT_RUNTIME_CATALOG,
+      harnesses: SCOUT_RUNTIME_CATALOG.harnesses.map(entry =>
+        entry.id === "pi" ? { ...entry, allowCustomModels: "yes" } : entry),
+    };
     expect(parseScoutRuntimeCatalog(invalid).ok).toBe(false);
   });
 

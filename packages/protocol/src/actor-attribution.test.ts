@@ -71,17 +71,11 @@ describe("actor-attribution", () => {
       actingForOperator: true,
     };
 
-    const resolved = resolveActorIdentity(claim, CATALOG);
-    expect(resolved).not.toBeNull();
-    expect(resolved!.kind).toBe("agent");
-    expect(resolved!.label).toBe("openscout-popper");
-    expect(resolved!.roster).toEqual({ number: 42, numberText: "042", projectCode: "OS", code: "OS-042", label: "OS 042" });
-    expect(resolved!.harness).toBe("claude");
-    expect(resolved!.host).toBe("host-b");
-    expect(resolved!.isRemote).toBe(true);
-    expect(resolved!.agentId).toBe("openscout-popper.host-b");
-    expect(resolved!.sessionId).toBe("session-mx3n3m14");
-    expect(resolved!.ownerLabel).toBe("You");
+    expect(resolveActorIdentity(claim, CATALOG)).toMatchObject({
+      kind: "agent", label: "openscout-popper", harness: "claude", host: "host-b",
+      roster: { number: 42, numberText: "042", projectCode: "OS", code: "OS-042", label: "OS 042" },
+      isRemote: true, agentId: "openscout-popper.host-b", sessionId: "session-mx3n3m14", ownerLabel: "You",
+    });
   });
 
   test("resolves flat harness UUID session IDs back to the local agent", () => {

@@ -626,7 +626,7 @@ export function validateMissionLogEntryFields(
 export function parseRolePassAnswer(output: string | undefined): ScoutRoleSlotSentence[] | null {
   if (!output?.trim()) return null;
   const candidates: string[] = [];
-  for (const match of output.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)) candidates.push(match[1]!);
+  for (const match of output.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)) candidates.push(match[1]);
   const start = output.lastIndexOf("{\"sentences\"");
   if (start >= 0) candidates.push(output.slice(start, output.lastIndexOf("}") + 1));
   candidates.push(output);

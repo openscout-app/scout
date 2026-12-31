@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -88,11 +89,10 @@ describe("agent identity grammar", () => {
   });
 
   test("parses 3-segment positional as definitionId.workspaceQualifier.nodeQualifier", () => {
-    const result = parseAgentIdentity("@arc.dev.mini");
-    expect(result).not.toBeNull();
-    expect(result!.definitionId).toBe("arc");
-    expect(result!.workspaceQualifier).toBe("dev");
-    expect(result!.nodeQualifier).toBe("mini");
+    const result = required(parseAgentIdentity("@arc.dev.mini"));
+    expect(result.definitionId).toBe("arc");
+    expect(result.workspaceQualifier).toBe("dev");
+    expect(result.nodeQualifier).toBe("mini");
   });
 
   test("rejects invalid and legacy-shaped identities", () => {
@@ -189,7 +189,7 @@ describe("agent identity grammar", () => {
         profile: "dev-browser",
       },
     });
-    expect(formatAgentAlias(alias!)).toBe("@huddy");
+    expect(formatAgentAlias(required(alias))).toBe("@huddy");
   });
 });
 
@@ -265,49 +265,41 @@ describe("agent identity resolution", () => {
   ];
 
   test("prefers explicit default aliases for bare identities", () => {
-    const identity = parseAgentIdentity("@arc");
-    expect(identity).not.toBeNull();
-    expect(resolveAgentIdentity(identity!, candidates)).toEqual(candidates[0]);
+    const identity = required(parseAgentIdentity("@arc"));
+    expect(resolveAgentIdentity(identity, candidates)).toEqual(candidates[0]);
   });
 
   test("resolves typed qualifiers to the matching concrete agent", () => {
-    const identity = parseAgentIdentity("@arc.main.profile:dev-browser");
-    expect(identity).not.toBeNull();
-    expect(resolveAgentIdentity(identity!, candidates)).toEqual(candidates[1]);
+    const identity = required(parseAgentIdentity("@arc.main.profile:dev-browser"));
+    expect(resolveAgentIdentity(identity, candidates)).toEqual(candidates[1]);
   });
 
   test("resolves fully qualified identities including harness and node", () => {
-    const identity = parseAgentIdentity("@arc.super-refactor.profile:dev-browser.harness:claude.node:mini");
-    expect(identity).not.toBeNull();
-    expect(resolveAgentIdentity(identity!, candidates)).toEqual(candidates[2]);
+    const identity = required(parseAgentIdentity("@arc.super-refactor.profile:dev-browser.harness:claude.node:mini"));
+    expect(resolveAgentIdentity(identity, candidates)).toEqual(candidates[2]);
   });
 
   test("returns null for ambiguous non-default partial identities", () => {
-    const identity = parseAgentIdentity("@arc.profile:dev-browser");
-    expect(identity).not.toBeNull();
-    expect(resolveAgentIdentity(identity!, candidates)).toBeNull();
+    const identity = required(parseAgentIdentity("@arc.profile:dev-browser"));
+    expect(resolveAgentIdentity(identity, candidates)).toBeNull();
   });
 
   test("keeps selector resolution aliases as thin compatibility exports", () => {
-    const identity = parseAgentSelector("@arc.main.profile:dev-browser");
-    expect(identity).not.toBeNull();
-    expect(resolveAgentSelector(identity!, candidates)).toEqual(candidates[1]);
+    const identity = required(parseAgentSelector("@arc.main.profile:dev-browser"));
+    expect(resolveAgentSelector(identity, candidates)).toEqual(candidates[1]);
   });
 
   test("resolves exact human aliases before canonical matching", () => {
-    const identity = parseAgentIdentity("@huddy");
-    expect(identity).not.toBeNull();
-    expect(resolveAgentIdentity(identity!, candidates)).toEqual(candidates[3]);
+    const identity = required(parseAgentIdentity("@huddy"));
+    expect(resolveAgentIdentity(identity, candidates)).toEqual(candidates[3]);
   });
 
   test("resolves shorthand harness and model qualifiers", () => {
-    const codex = parseAgentIdentity("@lattices#codex?5.5");
-    expect(codex).not.toBeNull();
-    expect(resolveAgentIdentity(codex!, candidates)).toEqual(candidates[6]);
+    const codex = required(parseAgentIdentity("@lattices#codex?5.5"));
+    expect(resolveAgentIdentity(codex, candidates)).toEqual(candidates[6]);
 
-    const sonnet = parseAgentIdentity("@lattices#claude?sonnet");
-    expect(sonnet).not.toBeNull();
-    expect(resolveAgentIdentity(sonnet!, candidates)).toEqual(candidates[8]);
+    const sonnet = required(parseAgentIdentity("@lattices#claude?sonnet"));
+    expect(resolveAgentIdentity(sonnet, candidates)).toEqual(candidates[8]);
   });
 
   test("resolves aliases through the explicit alias table", () => {
@@ -363,9 +355,9 @@ describe("agent identity resolution", () => {
       },
     ];
 
-    expect(formatAgentReferenceIdentity(referenceCandidates[0]!, referenceCandidates)).toBe("@hudson.ha12345");
-    expect(formatAgentReferenceIdentity(referenceCandidates[1]!, referenceCandidates)).toBe("@hudson.ta12345");
-    expect(formatAgentReferenceIdentity(referenceCandidates[2]!, referenceCandidates)).toBe("@arc.12345");
+    expect(formatAgentReferenceIdentity(referenceCandidates[0], referenceCandidates)).toBe("@hudson.ha12345");
+    expect(formatAgentReferenceIdentity(referenceCandidates[1], referenceCandidates)).toBe("@hudson.ta12345");
+    expect(formatAgentReferenceIdentity(referenceCandidates[2], referenceCandidates)).toBe("@arc.12345");
   });
 
   test("resolves compact reference identities through generated aliases", () => {
@@ -382,9 +374,8 @@ describe("agent identity resolution", () => {
       },
     ]);
 
-    const identity = parseAgentIdentity("@hudson.ha12345");
-    expect(identity).not.toBeNull();
-    expect(resolveAgentIdentity(identity!, referenceCandidates)?.agentId).toBe("hudson.branch-alpha-12345.mini");
+    const identity = required(parseAgentIdentity("@hudson.ha12345"));
+    expect(resolveAgentIdentity(identity, referenceCandidates)?.agentId).toBe("hudson.branch-alpha-12345.mini");
   });
 });
 
@@ -403,8 +394,7 @@ describe("scout dispatcher reservation", () => {
   });
 
   test("resolves @scout to the stable OpenScout coordinator", () => {
-    const identity = parseAgentIdentity("@scout");
-    expect(identity).not.toBeNull();
+    const identity = required(parseAgentIdentity("@scout"));
     const candidates = [
       {
         agentId: "openscout.main.mini",
@@ -419,12 +409,12 @@ describe("scout dispatcher reservation", () => {
         workspaceQualifier: "main",
       },
     ];
-    const result = diagnoseAgentIdentity(identity!, candidates);
+    const result = diagnoseAgentIdentity(identity, candidates);
     expect(result.kind).toBe("resolved");
     if (result.kind === "resolved") {
       expect(result.match.agentId).toBe("openscout.main.mini");
     }
-    expect(formatMinimalAgentIdentity(candidates[0]!, candidates)).toBe("@scout");
+    expect(formatMinimalAgentIdentity(candidates[0], candidates)).toBe("@scout");
   });
 });
 
@@ -451,9 +441,8 @@ describe("agent identity diagnosis", () => {
   };
 
   test("returns resolved when exactly one candidate matches", () => {
-    const identity = parseAgentIdentity("@arach");
-    expect(identity).not.toBeNull();
-    const result = diagnoseAgentIdentity(identity!, [scoutieMiniMain, arachMini]);
+    const identity = required(parseAgentIdentity("@arach"));
+    const result = diagnoseAgentIdentity(identity, [scoutieMiniMain, arachMini]);
     expect(result.kind).toBe("resolved");
     if (result.kind === "resolved") {
       expect(result.match.agentId).toBe("arach.mini");
@@ -461,9 +450,8 @@ describe("agent identity diagnosis", () => {
   });
 
   test("returns ambiguous when multiple exact alias matches exist", () => {
-    const identity = parseAgentIdentity("@scoutie");
-    expect(identity).not.toBeNull();
-    const result = diagnoseAgentIdentity(identity!, [scoutieMiniMain, scoutieMainMini, arachMini]);
+    const identity = required(parseAgentIdentity("@scoutie"));
+    const result = diagnoseAgentIdentity(identity, [scoutieMiniMain, scoutieMainMini, arachMini]);
     expect(result.kind).toBe("ambiguous");
     if (result.kind === "ambiguous") {
       expect(result.candidates.map((c) => c.agentId).sort()).toEqual([
@@ -474,14 +462,13 @@ describe("agent identity diagnosis", () => {
   });
 
   test("returns unknown when no candidate matches", () => {
-    const identity = parseAgentIdentity("@nonexistent");
-    expect(identity).not.toBeNull();
-    const result = diagnoseAgentIdentity(identity!, [scoutieMiniMain, arachMini]);
+    const identity = required(parseAgentIdentity("@nonexistent"));
+    const result = diagnoseAgentIdentity(identity, [scoutieMiniMain, arachMini]);
     expect(result.kind).toBe("unknown");
   });
 
   test("resolveAgentIdentity returns null on ambiguity (back-compat)", () => {
-    const identity = parseAgentIdentity("@scoutie");
-    expect(resolveAgentIdentity(identity!, [scoutieMiniMain, scoutieMainMini])).toBeNull();
+    const identity = required(parseAgentIdentity("@scoutie"));
+    expect(resolveAgentIdentity(identity, [scoutieMiniMain, scoutieMainMini])).toBeNull();
   });
 });

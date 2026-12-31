@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import { resolveSessionTaskLink, sessionTaskHeadline } from "./session-task.js";
@@ -16,8 +17,8 @@ describe("sessionTaskHeadline", () => {
 
   test("cuts a long line at a word", () => {
     const headline = sessionTaskHeadline(`Carry ${"the work item link ".repeat(20)}`, 40);
-    expect(headline!.length).toBeLessThanOrEqual(40);
-    expect(headline!.endsWith("…")).toBe(true);
+    expect(required(headline).length).toBeLessThanOrEqual(40);
+    expect(required(headline).endsWith("…")).toBe(true);
   });
 });
 

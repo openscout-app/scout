@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -124,7 +125,7 @@ describe("agent notifications", () => {
       body: "Creating an isolated workspace.\ntarget",
     });
     expect(collapseAgentNotification({ ...tool, why: undefined }).body).toBe("target");
-    expect((clampAgentNotification({ ...tool, why: "x".repeat(1000) }) as typeof tool).why!.length).toBeLessThanOrEqual(240);
+    expect(required((clampAgentNotification({ ...tool, why: "x".repeat(1000) }) as typeof tool).why).length).toBeLessThanOrEqual(240);
   });
 
   test("collapses questions, asks, failures, work.done, and text updates with accurate actions", () => {

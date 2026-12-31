@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -54,9 +55,9 @@ describe("401 bodies", () => {
     const revoked = await readBridgeAuthFailure(Response.json({ error: "token_revoked", nextAction: REVOKED_ACTION }, { status: 401 }));
     expect(expired).toEqual({ status: "credential_expired", error: "token_expired", nextAction: EXPIRED_ACTION });
     expect(revoked).toEqual({ status: "credential_revoked", error: "token_revoked", nextAction: REVOKED_ACTION });
-    expect(terminalBridgeCloseFromAuthFailure(expired!).message)
+    expect(terminalBridgeCloseFromAuthFailure(required(expired)).message)
       .toBe(`bridge: credential_expired (HTTP 401); stopping reconnect. ${EXPIRED_ACTION}`);
-    expect(terminalBridgeCloseFromAuthFailure(revoked!).message)
+    expect(terminalBridgeCloseFromAuthFailure(required(revoked)).message)
       .toBe(`bridge: credential_revoked (HTTP 401); stopping reconnect. ${REVOKED_ACTION}`);
   });
 
@@ -68,7 +69,7 @@ describe("401 bodies", () => {
   test("a body that is not JSON falls back to the re-link message", async () => {
     const failure = await readBridgeAuthFailure(new Response("<html>Unauthorized</html>", { status: 401 }));
     expect(failure).toEqual({ status: "credential_revoked", error: null, nextAction: null });
-    expect(terminalBridgeCloseFromAuthFailure(failure!).message)
+    expect(terminalBridgeCloseFromAuthFailure(required(failure)).message)
       .toBe("bridge: credential_revoked (HTTP 401); stopping reconnect. Re-link this host with `scout mesh bridge connect`.");
     expect(parseBridgeAuthFailure(null).status).toBe("credential_revoked");
     expect(parseBridgeAuthFailure("[1]").nextAction).toBeNull();
@@ -88,7 +89,7 @@ describe("401 bodies", () => {
   });
 
   test("a refused upgrade is refined from the relay's 401 body, and survives a failed probe", async () => {
-    const guessed = classifyTerminalBridgeClose(1006, "", "Unexpected server response: 401")!;
+    const guessed = required(classifyTerminalBridgeClose(1006, "", "Unexpected server response: 401"));
     const refined = await refineHandshakeAuthClose(guessed, async () =>
       Response.json({ error: "token_expired", nextAction: EXPIRED_ACTION }, { status: 401 }));
     expect(refined.status).toBe("credential_expired");
@@ -110,7 +111,7 @@ describe("401 bodies", () => {
     expect(await refineHandshakeAuthClose(guessed, async () => Response.json({ bridgeConnected: false }))).toBe(guessed);
 
     // A close code is already exact: no probe.
-    const byCode = classifyTerminalBridgeClose(BRIDGE_CLOSE_CREDENTIAL_REVOKED, "Credential revoked")!;
+    const byCode = required(classifyTerminalBridgeClose(BRIDGE_CLOSE_CREDENTIAL_REVOKED, "Credential revoked"));
     expect(await refineHandshakeAuthClose(byCode, async () => { throw new Error("must not be called"); })).toBe(byCode);
   });
 });
@@ -154,10 +155,10 @@ describe("hostAuth", () => {
   });
 
   test("the refusal record round-trips and skips a replaced connection", () => {
-    const record = hostAuthRefusalRecord(classifyTerminalBridgeClose(4006, "Credential expired")!, NOW);
+    const record = hostAuthRefusalRecord(required(classifyTerminalBridgeClose(4006, "Credential expired")), NOW);
     expect(record).toEqual({ status: "credential_expired", code: 4006, nextAction: null, at: NOW });
     expect(readHostAuthRefusalRecord(JSON.parse(JSON.stringify(record)))).toEqual(record);
-    expect(hostAuthRefusalRecord(classifyTerminalBridgeClose(4001, "Replaced")!, NOW)).toBeNull();
+    expect(hostAuthRefusalRecord(required(classifyTerminalBridgeClose(4001, "Replaced")), NOW)).toBeNull();
     expect(readHostAuthRefusalRecord({ status: "replaced", at: NOW })).toBeNull();
   });
 });

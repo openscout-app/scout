@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -216,7 +217,7 @@ describe("validateClue", () => {
 describe("scope and path helpers", () => {
   test("scope round-trips", () => {
     for (const raw of ["project", "task:inv-4821", "role:eng-overview"]) {
-      expect(formatClueScope(parseClueScope(raw)!)).toBe(raw);
+      expect(formatClueScope(required(parseClueScope(raw)))).toBe(raw);
     }
     expect(parseClueScope("task:has space")).toBeNull();
   });

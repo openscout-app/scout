@@ -341,21 +341,10 @@ export function parseWorkWorkerSpec(rawToken: string): ParsedWorkWorkerSpec {
   let label: string | null = null;
   let body = raw;
 
-  if (body.startsWith("@")) {
-    const target = body.slice(1).trim();
-    if (!target) throw new Error(`Invalid agent worker spec "${raw}".`);
-    return { raw, label: null, kind: "agent", agentTarget: target };
-  }
-
-  if (body.toLowerCase().startsWith("to:")) {
-    const target = body.slice(3).trim();
-    if (!target) throw new Error(`Invalid agent worker spec "${raw}".`);
-    return { raw, label: null, kind: "agent", agentTarget: target };
-  }
-
+  const direct = body.toLowerCase().startsWith("to:");
   // Optional `label:target` prefix (e.g. `architect:codex/gpt-6.2-astra` or `reviewer:opus`).
   const colonIdx = body.indexOf(":");
-  if (colonIdx > 0) {
+  if (!direct && colonIdx > 0) {
     const candidateLabel = body.slice(0, colonIdx).trim();
     const rest = body.slice(colonIdx + 1).trim();
     if (candidateLabel && rest && /^[a-zA-Z0-9._-]+$/.test(candidateLabel)) {
@@ -364,8 +353,8 @@ export function parseWorkWorkerSpec(rawToken: string): ParsedWorkWorkerSpec {
     }
   }
 
-  if (body.startsWith("@")) {
-    const target = body.slice(1).trim();
+  if (direct || body.startsWith("@")) {
+    const target = body.slice(direct ? 3 : 1).trim();
     if (!target) throw new Error(`Invalid agent worker spec "${raw}".`);
     return { raw, label, kind: "agent", agentTarget: target };
   }
@@ -381,6 +370,7 @@ export function parseWorkWorkerSpec(rawToken: string): ParsedWorkWorkerSpec {
     }
   }
 
+  const base = { raw, label, ...(host ? { host } : {}) };
   if (body.includes("/")) {
     const parts = body.split("/").map((part) => part.trim()).filter(Boolean);
     const harness = parts[0]?.toLowerCase();
@@ -393,46 +383,20 @@ export function parseWorkWorkerSpec(rawToken: string): ParsedWorkWorkerSpec {
       throw new Error(`Invalid reasoning effort "${effort}" in worker spec "${raw}".`);
     }
     return {
-      raw,
-      label,
+      ...base,
       kind: "runtime",
       harness,
       ...(model ? { model } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
-      ...(host ? { host } : {}),
     };
   }
 
   const lower = body.toLowerCase();
   // Pure launch profiles that are not also direct harness names (e.g. opus, fable, carbon, neon)
   // vs dual names like kimi/grok/antigravity/opencode/oc where profile resolves model+harness cleanly.
-  if (WORK_PLAN_LAUNCH_PROFILES.has(lower)) {
-    return {
-      raw,
-      label,
-      kind: "profile",
-      profile: lower,
-      ...(host ? { host } : {}),
-    };
-  }
-
-  if (WORK_PLAN_KNOWN_HARNESSES.has(lower)) {
-    return {
-      raw,
-      label,
-      kind: "runtime",
-      harness: lower,
-      ...(host ? { host } : {}),
-    };
-  }
-
-  return {
-    raw,
-    label,
-    kind: "role",
-    role: body,
-    ...(host ? { host } : {}),
-  };
+  if (WORK_PLAN_LAUNCH_PROFILES.has(lower)) return { ...base, kind: "profile", profile: lower };
+  if (WORK_PLAN_KNOWN_HARNESSES.has(lower)) return { ...base, kind: "runtime", harness: lower };
+  return { ...base, kind: "role", role: body };
 }
 
 /** Infer the canonical execution mode when the caller omits `mode`. */

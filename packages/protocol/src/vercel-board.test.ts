@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 import {
   formatVercelBoardPlanLineage,
@@ -27,7 +28,7 @@ describe("vercel-board plan lineage and lead target helpers", () => {
         operator: "op-1",
       },
     });
-    expect(formatVercelBoardPlanLineage(result.lineage!)).toBe(
+    expect(formatVercelBoardPlanLineage(required(result.lineage))).toBe(
       "originSession=sess.0123456789abcdef@origin-host, originConversationId=conv-123, originHarness=antigravity, originHost=origin-host, originWorkspace=/workspace/demo, parentPlanId=env-parent, operator=op-1",
     );
     expect(normalizeVercelBoardPlanLineage({ originHost: "   " })).toEqual({});

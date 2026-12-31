@@ -146,8 +146,8 @@ export function validateTaskDecision(task: ScoutTaskAsk, decisionImages?: number
   // Long fields are clipped where the card is stored, never refused: only structure refuses the ask.
   const decision = normalizeDecisionCard(task.decision);
   const problems = validateDecisionCard(decision, { origin: "agent", pictures: "image", imageCount: decisionImages });
-  if (problems.length) throw new Error(`--decision is not valid:\n- ${problems.join("\n- ")}`);
-  applyDecisionToTask(task, decision!);
+  if (!decision || problems.length) throw new Error(`--decision is not valid:\n- ${problems.join("\n- ")}`);
+  applyDecisionToTask(task, decision);
 }
 export function validateTaskReply(reply: Pick<ScoutTaskReply, "ref" | "to" | "progress" | "failed" | "waitingOn" | "points">): void {
   if (Number(Boolean(reply.ref)) + Number(Boolean(reply.to)) !== 1) throw new Error("reply requires exactly one of --ref <task> or --to <message>");

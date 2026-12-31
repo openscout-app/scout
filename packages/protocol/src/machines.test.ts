@@ -186,9 +186,9 @@ describe("groupMachineEvidence", () => {
     });
     const groups = groupMachineEvidence([arp, lan()]);
     expect(groups).toHaveLength(1);
-    expect(groups[0]!.evidence).toHaveLength(2);
+    expect(groups[0].evidence).toHaveLength(2);
     // The pass ends with durable keys, so the next pass re-joins without the IP.
-    expect(groups[0]!.identityKeys).toEqual(["host:mini", "mac:3c:22:fb:01:02:03"]);
+    expect(groups[0].identityKeys).toEqual(["host:mini", "mac:3c:22:fb:01:02:03"]);
   });
 
   test("chains three sources that share nothing pairwise", () => {
@@ -198,7 +198,7 @@ describe("groupMachineEvidence", () => {
     const arp = lan({ method: "arp", hostName: undefined, instanceName: undefined, serviceType: undefined, macAddress: "3c:22:fb:01:02:03" });
     const groups = groupMachineEvidence([arp, lan(), tailnet()]);
     expect(groups).toHaveLength(1);
-    expect(groups[0]!.evidence.map((item) => item.kind).sort()).toEqual(["lan", "lan", "tailnet"]);
+    expect(groups[0].evidence.map((item) => item.kind).sort()).toEqual(["lan", "lan", "tailnet"]);
   });
 
   test("keeps unrelated machines apart", () => {
@@ -218,7 +218,7 @@ describe("groupMachineEvidence", () => {
 
     const grouped = groupMachineEvidence([arpOnly, tailnetOnly], [seed]);
     expect(grouped).toHaveLength(1);
-    expect(grouped[0]!.seedIndices).toEqual([0]);
+    expect(grouped[0].seedIndices).toEqual([0]);
   });
 
   test("a seed nothing saw this pass yields no group", () => {
@@ -232,7 +232,7 @@ describe("groupMachineEvidence", () => {
     const bridge = lan({ macAddress: "3c:22:fb:01:02:03" });
     const groups = groupMachineEvidence([bridge], [["host:mini"], ["mac:3c:22:fb:01:02:03"]]);
     expect(groups).toHaveLength(1);
-    expect(groups[0]!.seedIndices).toEqual([0, 1]);
+    expect(groups[0].seedIndices).toEqual([0, 1]);
   });
 });
 
@@ -294,8 +294,8 @@ describe("derivations", () => {
 
   test("ranks a reachable route above loopback for this machine", () => {
     const routes = deriveMachineRoutes([scout({ brokerUrl: "http://127.0.0.1:43120" }), lan()], true);
-    expect(routes[0]!.kind).toBe("lan");
-    expect(routes[routes.length - 1]!.kind).toBe("loopback");
+    expect(routes[0].kind).toBe("lan");
+    expect(routes[routes.length - 1].kind).toBe("loopback");
   });
 
   test("platform comes from the tailnet OS when Tailscale reports one", () => {
@@ -331,7 +331,7 @@ describe("derivations", () => {
 
 describe("buildMachineRecord", () => {
   test("assembles the record from a group", () => {
-    const group = groupMachineEvidence([scout(), tailnet(), lan()])[0]!;
+    const group = groupMachineEvidence([scout(), tailnet(), lan()])[0];
     const record = buildMachineRecord(group);
 
     expect(record.name).toBe("mini");
@@ -348,7 +348,7 @@ describe("buildMachineRecord", () => {
   });
 
   test("operator-owned fields survive a rebuild", () => {
-    const group = groupMachineEvidence([scout()])[0]!;
+    const group = groupMachineEvidence([scout()])[0];
     const record = buildMachineRecord(group, {
       id: "mach-fixed",
       displayName: "the workshop mac",
@@ -369,13 +369,13 @@ describe("buildMachineRecord", () => {
   });
 
   test("last-seen never moves backwards on a stale pass", () => {
-    const group = groupMachineEvidence([scout({ observedAt: NOW - 500_000 })])[0]!;
+    const group = groupMachineEvidence([scout({ observedAt: NOW - 500_000 })])[0];
     const record = buildMachineRecord(group, { lastSeenAt: NOW });
     expect(record.lastSeenAt).toBe(NOW);
   });
 
   test("self is carried through from whichever channel reported it", () => {
-    const group = groupMachineEvidence([tailnet({ isSelf: true }), lan()])[0]!;
+    const group = groupMachineEvidence([tailnet({ isSelf: true }), lan()])[0];
     expect(buildMachineRecord(group).isSelf).toBe(true);
   });
 });
@@ -388,7 +388,7 @@ describe("presence and ordering", () => {
   });
 
   test("this machine sorts first, then most recently seen", () => {
-    const base = buildMachineRecord(groupMachineEvidence([scout()])[0]!);
+    const base = buildMachineRecord(groupMachineEvidence([scout()])[0]);
     const self = { ...base, id: "mach-self", isSelf: true };
     const stale = { ...base, id: "mach-stale", lastSeenAt: NOW - 500_000 };
     const fresh = { ...base, id: "mach-fresh", lastSeenAt: NOW };
@@ -401,7 +401,7 @@ describe("ssh config evidence", () => {
   test("folds into the machine its HostName names, aliases and all", () => {
     const groups = groupMachineEvidence([tailnet(), ssh()]);
     expect(groups).toHaveLength(1);
-    const record = buildMachineRecord(groups[0]!);
+    const record = buildMachineRecord(groups[0]);
     expect(record.name).toBe("mini");
     expect(record.sshTargets).toEqual([{
       alias: "art",
@@ -425,14 +425,14 @@ describe("ssh config evidence", () => {
   });
 
   test("reading the config is not seeing the machine", () => {
-    const configured = buildMachineRecord(groupMachineEvidence([ssh({ observedAt: NOW })])[0]!);
+    const configured = buildMachineRecord(groupMachineEvidence([ssh({ observedAt: NOW })])[0]);
     expect(configured.name).toBe("art");
     expect(configured.lastSeenAt).toBe(0);
     expect(configured.firstSeenAt).toBe(NOW);
     expect(machinePresence(configured, NOW)).toBe("offline");
     expect(configured.capabilities).toEqual([]);
 
-    const seen = buildMachineRecord(groupMachineEvidence([tailnet({ observedAt: NOW - 10 * 60_000 }), ssh({ observedAt: NOW })])[0]!);
+    const seen = buildMachineRecord(groupMachineEvidence([tailnet({ observedAt: NOW - 10 * 60_000 }), ssh({ observedAt: NOW })])[0]);
     expect(seen.lastSeenAt).toBe(NOW - 10 * 60_000);
   });
 });

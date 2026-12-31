@@ -53,29 +53,12 @@ export function buildRelayReturnAddress(input: RelayReturnAddress): RelayReturnA
     actorId: input.actorId,
     handle: input.handle.trim(),
   };
-  if (input.displayName?.trim()) {
-    next.displayName = input.displayName.trim();
-  }
-  if (input.selector?.trim()) {
-    next.selector = input.selector.trim();
-  }
-  if (input.defaultSelector?.trim()) {
-    next.defaultSelector = input.defaultSelector.trim();
-  }
-  if (input.conversationId?.trim()) {
-    next.conversationId = input.conversationId.trim();
-  }
-  if (input.replyToMessageId?.trim()) {
-    next.replyToMessageId = input.replyToMessageId.trim();
-  }
-  if (input.nodeId?.trim()) {
-    next.nodeId = input.nodeId.trim();
-  }
-  if (input.projectRoot?.trim()) {
-    next.projectRoot = input.projectRoot.trim();
-  }
-  if (input.sessionId?.trim()) {
-    next.sessionId = input.sessionId.trim();
+  for (const key of [
+    "displayName", "selector", "defaultSelector", "conversationId",
+    "replyToMessageId", "nodeId", "projectRoot", "sessionId",
+  ] as const) {
+    const value = input[key]?.trim();
+    if (value) next[key] = value;
   }
   if (input.metadata && Object.keys(input.metadata).length > 0) {
     next.metadata = input.metadata;

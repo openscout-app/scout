@@ -123,14 +123,11 @@ export function deriveWorkTopology(input: DeriveWorkTopologyInput): WorkTopology
     }
     if (runningNow >= 2) return true;
     const intervals = members
-      .filter((m) => typeof m.startedAt === "number" && m.startedAt > 0)
-      .map((m) => ({
-        start: m.startedAt!,
-        end: m.completedAt ?? Number.MAX_SAFE_INTEGER,
-      }))
+      .flatMap(({ startedAt, completedAt }) => typeof startedAt === "number" && startedAt > 0
+        ? [{ start: startedAt, end: completedAt ?? Number.MAX_SAFE_INTEGER }] : [])
       .sort((a, b) => a.start - b.start);
     for (let i = 1; i < intervals.length; i += 1) {
-      if (intervals[i]!.start < intervals[i - 1]!.end) return true;
+      if (intervals[i].start < intervals[i - 1].end) return true;
     }
     return false;
   })();

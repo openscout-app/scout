@@ -109,7 +109,7 @@ export function resolveCanonicalMcpToolName(
   name: string,
   aliases: Readonly<Record<string, string>> = SCOUT_MCP_TOOL_ALIASES,
 ): string {
-  return Object.hasOwn(aliases, name) ? aliases[name]! : name;
+  return Object.hasOwn(aliases, name) ? aliases[name] : name;
 }
 
 function pluralsOf(noun: string): string[] {
@@ -137,7 +137,7 @@ export function findMcpToolNamingViolations(
     if (rest.length === 0) {
       if (!bareVerbs.has(name)) violations.push(`${name}: one-word tools must be a blessed bare verb`);
     } else {
-      domains.add(domain!);
+      domains.add(domain);
     }
   }
   for (const domain of [...domains].sort()) {

@@ -154,16 +154,16 @@ describe("digestHerdrTopology", () => {
     ]));
 
     expect(digest.groups.map((group) => group.name)).toEqual(["hudson", "openscout", "no directory"]);
-    expect(digest.groups[0]!.counts.blocked).toBe(1);
-    expect(digest.groups[2]!.directory).toBeNull();
+    expect(digest.groups[0].counts.blocked).toBe(1);
+    expect(digest.groups[2].directory).toBeNull();
   });
 
   test("foregroundCwd wins over the pane cwd", () => {
     const digest = digestHerdrTopology(topology([
       pane("w1:p1", { cwd: "/Users/you/dev/openscout", foregroundCwd: "/Users/you/dev/openscout/packages/web" }),
     ]));
-    expect(digest.groups[0]!.directory).toBe("/Users/you/dev/openscout/packages/web");
-    expect(digest.groups[0]!.name).toBe("web");
+    expect(digest.groups[0].directory).toBe("/Users/you/dev/openscout/packages/web");
+    expect(digest.groups[0].name).toBe("web");
   });
 
   test("the pane cap drops the lowest-attention panes and says so", () => {
@@ -176,12 +176,12 @@ describe("digestHerdrTopology", () => {
     const digest = digestHerdrTopology(topology(panes), { paneCap: 2 });
 
     expect(digest.truncated).toBe(true);
-    expect(digest.groups[0]!.panes.map((entry) => entry.paneId)).toEqual(["w1:p1", "w1:p2"]);
-    expect(digest.groups[0]!.omitted).toBe(2);
+    expect(digest.groups[0].panes.map((entry) => entry.paneId)).toEqual(["w1:p1", "w1:p2"]);
+    expect(digest.groups[0].omitted).toBe(2);
     // Counts still describe every pane; only the emitted rows are capped.
-    expect(digest.groups[0]!.counts).toEqual({ blocked: 1, working: 1, idle: 1, done: 0, unknown: 1 });
+    expect(digest.groups[0].counts).toEqual({ blocked: 1, working: 1, idle: 1, done: 0, unknown: 1 });
     // What was dropped, not just how many — the label has to be decidable.
-    expect(digest.groups[0]!.omittedCounts).toEqual({ blocked: 0, working: 0, idle: 1, done: 0, unknown: 1 });
+    expect(digest.groups[0].omittedCounts).toEqual({ blocked: 0, working: 0, idle: 1, done: 0, unknown: 1 });
     // Truncation is carried inline by the group, never as a trailing footnote.
     expect(digest.notes.some((note) => note.includes("omitted"))).toBe(false);
   });
@@ -215,7 +215,7 @@ describe("digestHerdrTopology", () => {
 
   test("shapes describe every tab, carrying zoom and focus", () => {
     const base = topology([pane("w1:p1"), pane("w1:p2")]);
-    base.workspaces[0]!.tabs[0]!.layout = layout(
+    base.workspaces[0].tabs[0].layout = layout(
       [layoutPane("w1:p1", 0, 0), layoutPane("w1:p2", 40, 0)],
       { zoomed: true },
     );
@@ -260,7 +260,7 @@ describe("digestHerdrTopology", () => {
     const digest = digestHerdrTopology(topology([pane("w1:p1")]));
     expect("clients" in digest).toBe(false);
     expect("apps" in digest).toBe(false);
-    expect("gitBranch" in digest.groups[0]!.panes[0]!).toBe(false);
+    expect("gitBranch" in digest.groups[0].panes[0]).toBe(false);
   });
 });
 
@@ -393,8 +393,8 @@ describe("presentation defects the live herdr session surfaced", () => {
         agentStatus: "idle", panes: [pane("w2:p1", { tabId: "w2:t1", workspaceId: "w2" })], layout: null,
       }],
     });
-    base.workspaces[0]!.label = "openscout";
-    base.workspaces[0]!.tabs[0]!.label = "1";
+    base.workspaces[0].label = "openscout";
+    base.workspaces[0].tabs[0].label = "1";
 
     const text = renderHerdrWorkspaceDigest(digestHerdrTopology(base));
     expect(text).toContain("w1:t1  openscout / 1 —");

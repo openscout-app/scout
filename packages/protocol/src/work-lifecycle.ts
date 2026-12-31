@@ -336,7 +336,7 @@ export function validateWorkLifecycle(doc: WorkLifecycle): string[] {
         }
       }
     }
-    if ((station.steps?.length ?? 0) > 0 && hasStepCycle(station.steps!)) {
+    if (station.steps?.length && hasStepCycle(station.steps)) {
       errors.push(`station ${station.id}: steps contain a dependency cycle`);
     }
   }
@@ -421,8 +421,7 @@ function findUnboundedSteppedCycles(stations: Map<WorkStationId, CompiledWorkSta
       parent.set(nextId, start.id);
       queue.push(nextId);
     }
-    while (queue.length) {
-      const id = queue.shift()!;
+    for (const id of queue) {
       const node = stations.get(id);
       if (!node) continue;
       for (const nextId of node.next.keys()) {
@@ -493,8 +492,7 @@ function buildMachine(doc: WorkLifecycle): Map<WorkStationId, CompiledWorkStatio
 function canReachTerminal(stations: Map<WorkStationId, CompiledWorkStation>, start: WorkStationId): boolean {
   const seen = new Set<WorkStationId>();
   const queue = [start];
-  while (queue.length) {
-    const id = queue.shift()!;
+  for (const id of queue) {
     if (seen.has(id)) continue;
     seen.add(id);
     const station = stations.get(id);
@@ -546,7 +544,7 @@ export function compileWorkLifecycle(doc: WorkLifecycle): CompiledWorkLifecycle 
       // A lifecycle without a station for this state: fall back to the first
       // station whose state is terminal-equal, else the first station.
       const fallback = doc.stations.find((s) => isTerminalState(s.state) === isTerminalState(state));
-      return (fallback ?? doc.stations[0]!).id;
+      return (fallback ?? doc.stations[0]).id;
     },
     can(from, to) {
       return stations.get(from)?.next.has(to) ?? false;
@@ -565,7 +563,8 @@ export function compileWorkLifecycle(doc: WorkLifecycle): CompiledWorkLifecycle 
 export function workLifecycleToXState(machine: CompiledWorkLifecycle, initial?: WorkStationId): Record<string, unknown> {
   const states: Record<string, unknown> = {};
   for (const id of machine.order) {
-    const s = machine.stations.get(id)!;
+    const s = machine.stations.get(id);
+    if (!s) throw new Error(`Missing lifecycle station ${id}`);
     const on: Record<string, unknown> = {};
     for (const [to, rules] of s.next) {
       const entry = machine.stations.get(to)?.rules ?? [];
@@ -759,40 +758,21 @@ export function decideWorkMove(machine: CompiledWorkLifecycle, input: WorkMoveIn
     to: input.to,
     facts,
   };
-  if (!target) {
-    return { ...base, verdict: "deny", toState: input.item.state, judges: [], review: "not_needed",
-      reasons: [{ ruleId: "graph", scope: "graph", check: "transition", outcome: "fail", effect: "deny", message: `No station ${input.to} in ${machine.id}.` }] };
-  }
-  if (from === input.to) {
-    return { ...base, verdict: "deny", toState: target.state, judges: [], review: "not_needed",
-      reasons: [{ ruleId: "graph", scope: "graph", check: "transition", outcome: "fail", effect: "deny", message: `Already in ${target.name}.` }] };
-  }
-  if (!machine.can(from, input.to)) {
-    const fromName = machine.stations.get(from)?.name ?? from;
-    return { ...base, verdict: "deny", toState: target.state, judges: [], review: "not_needed",
-      reasons: [{ ruleId: "graph", scope: "graph", check: "transition", outcome: "fail", effect: "deny", message: `${fromName} cannot move to ${target.name}.` }] };
-  }
-  if (
-    machine.doc.maxRounds !== undefined
-    && input.round !== undefined
-    && input.round > machine.doc.maxRounds
-    && (target.steps?.length ?? 0) > 0
-  ) {
-    return {
-      ...base,
-      verdict: "deny",
-      toState: target.state,
-      judges: [],
-      review: "not_needed",
-      reasons: [{
-        ruleId: "max_rounds",
-        scope: "graph",
-        check: "transition",
-        outcome: "fail",
-        effect: "deny",
-        message: `Round ${input.round} exceeds lifecycle maxRounds (${machine.doc.maxRounds}).`,
-      }],
-    };
+  const deny = (message: string, ruleId = "graph"): WorkMoveDecision => ({
+    ...base,
+    verdict: "deny",
+    toState: target?.state ?? input.item.state,
+    judges: [],
+    review: "not_needed",
+    reasons: [{ ruleId, scope: "graph", check: "transition", outcome: "fail", effect: "deny", message }],
+  });
+  if (!target) return deny(`No station ${input.to} in ${machine.id}.`);
+  if (from === input.to) return deny(`Already in ${target.name}.`);
+  const source = machine.stations.get(from);
+  if (!source || !machine.can(from, input.to)) return deny(`${source?.name ?? from} cannot move to ${target.name}.`);
+  const { maxRounds } = machine.doc;
+  if (maxRounds !== undefined && input.round !== undefined && input.round > maxRounds && target.steps?.length) {
+    return deny(`Round ${input.round} exceeds lifecycle maxRounds (${maxRounds}).`, "max_rounds");
   }
   const reasons: WorkMoveReason[] = [];
   let verdict: WorkMoveVerdict = "allow";
@@ -801,11 +781,11 @@ export function decideWorkMove(machine: CompiledWorkLifecycle, input: WorkMoveIn
       const pass = runCheck(rule.check, facts, input.moverId);
       reasons.push({ ruleId: rule.id, scope, check: rule.check.kind, outcome: pass ? "pass" : "fail", effect: rule.effect, message: rule.message, ...(rule.shadow ? { shadow: true } : {}) });
       if (pass || rule.shadow || rule.effect === "advise") continue;
-      const effect = rule.effect as WorkMoveVerdict;
+      const effect = rule.effect;
       if (VERDICT_RANK[effect] > VERDICT_RANK[verdict]) verdict = effect;
     }
   };
-  apply(machine.stations.get(from)!.next.get(input.to) ?? [], "transition");
+  apply(source.next.get(input.to) ?? [], "transition");
   apply(target.rules ?? [], "station");
   const judges = (target.judges ?? []).map((j) => j.id);
   return {

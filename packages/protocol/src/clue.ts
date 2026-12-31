@@ -334,13 +334,13 @@ type FrontMatterValue = string | string[] | Record<string, string>;
 function stripComment(line: string): string {
   let quote: string | null = null;
   for (let i = 0; i < line.length; i += 1) {
-    const char = line[i]!;
+    const char = line[i];
     if (quote) {
       if (char === "\\" && quote === '"') i += 1;
       else if (char === quote) quote = null;
     } else if (char === '"' || char === "'") {
       quote = char;
-    } else if (char === "#" && (i === 0 || /\s/.test(line[i - 1]!))) {
+    } else if (char === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
       return line.slice(0, i);
     }
   }
@@ -375,11 +375,11 @@ function splitFlow(inner: string): string[] {
   let quote: string | null = null;
   let current = "";
   for (let i = 0; i < inner.length; i += 1) {
-    const char = inner[i]!;
+    const char = inner[i];
     if (quote) {
       current += char;
       if (char === "\\" && quote === '"' && i + 1 < inner.length) {
-        current += inner[i + 1]!;
+        current += inner[i + 1];
         i += 1;
       } else if (char === quote) {
         quote = null;
@@ -445,13 +445,13 @@ export function parseClue(text: string): ClueValidationResult {
   const fields: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   let openList: string[] | null = null;
   for (let i = 1; i < end; i += 1) {
-    const line = stripComment(lines[i]!).replace(/\s+$/, "");
+    const line = stripComment(lines[i]).replace(/\s+$/, "");
     if (!line.trim()) continue;
     const where = `front matter line ${i + 1}`;
     const item = /^\s*-\s+(.*)$/.exec(line) ?? (/^\s*-$/.test(line) ? ["", ""] : null);
     if (item) {
       if (!openList) errors.push(`${where}: list item without a key`);
-      else if (item[1]!.trim()) openList.push(parseScalar(item[1]!, errors, where));
+      else if (item[1].trim()) openList.push(parseScalar(item[1], errors, where));
       continue;
     }
     openList = null;
@@ -460,7 +460,7 @@ export function parseClue(text: string): ClueValidationResult {
       errors.push(`${where}: expected key: value`);
       continue;
     }
-    const key = match[1]!;
+    const key = match[1];
     if (key in fields) {
       errors.push(`${where}: duplicate key ${key}`);
       continue;

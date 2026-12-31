@@ -331,9 +331,9 @@ describe("handoff record", () => {
       });
       const [first, second] = pointer.split("\n");
       expect(first).toContain("Title with a break");
-      expect(first!.length).toBeLessThanOrEqual("Wake #17 for work item work-1: ".length + HANDOFF_LIMITS.pointerTitleCharacters);
-      expect(second!.length).toBeLessThanOrEqual("Cause: ".length + HANDOFF_LIMITS.pointerCauseCharacters);
-      expect(second!.endsWith("...")).toBe(true);
+      expect(first.length).toBeLessThanOrEqual("Wake #17 for work item work-1: ".length + HANDOFF_LIMITS.pointerTitleCharacters);
+      expect(second.length).toBeLessThanOrEqual("Cause: ".length + HANDOFF_LIMITS.pointerCauseCharacters);
+      expect(second.endsWith("...")).toBe(true);
     });
 
     test("stays a pointer: bounded far below the record cap", () => {

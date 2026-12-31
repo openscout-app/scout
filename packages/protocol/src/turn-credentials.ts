@@ -69,12 +69,12 @@ const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 export function bytesToBase64Url(bytes: Uint8Array): string {
   let out = "";
   for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]!, b1 = bytes[i + 1], b2 = bytes[i + 2];
-    out += ALPHABET[b0 >> 2]! + ALPHABET[((b0 & 3) << 4) | ((b1 ?? 0) >> 4)]!;
+    const b0 = bytes[i], b1 = bytes[i + 1], b2 = bytes[i + 2];
+    out += ALPHABET[b0 >> 2] + ALPHABET[((b0 & 3) << 4) | ((b1 ?? 0) >> 4)];
     if (b1 === undefined) break;
-    out += ALPHABET[((b1 & 15) << 2) | ((b2 ?? 0) >> 6)]!;
+    out += ALPHABET[((b1 & 15) << 2) | ((b2 ?? 0) >> 6)];
     if (b2 === undefined) break;
-    out += ALPHABET[b2 & 63]!;
+    out += ALPHABET[b2 & 63];
   }
   return out;
 }
@@ -97,8 +97,11 @@ function validId(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,255}$/.test(value);
 }
 
+function fail(message: string): never {
+  throw new TurnCredentialError("malformed_turn_credential", message);
+}
+
 export function validateTurnCredentialClaims(value: unknown): asserts value is TurnCredentialClaims {
-  const fail = (message: string): never => { throw new TurnCredentialError("malformed_turn_credential", message); };
   if (!value || typeof value !== "object" || Array.isArray(value)) fail("claims must be an object");
   const claims = value as Record<string, unknown>;
   const keys = Object.keys(claims);
@@ -131,18 +134,23 @@ export type DecodedTurnCredential = { claims: TurnCredentialClaims; signedBytes:
 
 /** Parse the wire form. Checks shape and canonical encoding, not the signature or time. */
 export function decodeTurnCredential(token: unknown): DecodedTurnCredential {
-  const fail = (message: string): never => { throw new TurnCredentialError("malformed_turn_credential", message); };
   if (typeof token !== "string" || token.length > TURN_CREDENTIAL_MAX_BYTES) fail("turn credential must be a short string");
-  const parts = (token as string).split(".");
+  const parts = token.split(".");
   if (parts.length !== 3 || parts[0] !== TURN_CREDENTIAL_PREFIX) fail("not a scout turn credential");
-  const signedBytes = base64UrlToBytes(parts[1]!);
-  const signature = base64UrlToBytes(parts[2]!);
+  const signedBytes = base64UrlToBytes(parts[1]);
+  const signature = base64UrlToBytes(parts[2]);
   if (!signedBytes || !signature || signature.length !== 64) fail("invalid turn credential encoding");
   let claims: unknown;
-  try { claims = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(signedBytes!)); } catch { fail("invalid turn credential claims"); }
+  let json: string;
+  try {
+    json = new TextDecoder("utf-8", { fatal: true }).decode(signedBytes);
+    claims = JSON.parse(json);
+  } catch {
+    fail("invalid turn credential claims");
+  }
   validateTurnCredentialClaims(claims);
-  if (turnCredentialCanonicalJson(claims) !== new TextDecoder().decode(signedBytes!)) fail("turn credential claims are not canonical");
-  return { claims: claims as TurnCredentialClaims, signedBytes: signedBytes!, signature: signature! };
+  if (turnCredentialCanonicalJson(claims) !== json) fail("turn credential claims are not canonical");
+  return { claims, signedBytes, signature };
 }
 
 export function checkTurnCredentialTime(claims: TurnCredentialClaims, now: number): void {
