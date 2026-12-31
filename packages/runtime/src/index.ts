@@ -212,6 +212,7 @@ export * from "./runtime-session-address.js";
 export { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 export type { NativePermissionDisplay, NativePermissionQuestion } from "./native-permission.js";
 export { NATIVE_PERMISSION_BODY_LIMIT_BYTES, OPERATOR_DENIED_REASON, nativePermissionDisplay } from "./native-permission.js";
+export { CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS } from "./harness-hooks.js";
 export { permissionRefusalMessage, permissionRefusalSpoolPath, spoolPermissionRefusal, type PermissionRefusal } from "./permission-refusals.js";
 export { isOperatorPromptTool, isOperatorQuestionTool } from "./permission-supervisor.js";
 export { conversationIdForSession, conversationIdForAgent } from "./session-conversation.js";
