@@ -29,7 +29,7 @@ import {
   type TailSessionUsage,
   type TailSessionUsageReply,
 } from "./session-usage.js";
-import { CodexSource } from "./codex-source.js";
+import { CodexSource, literalShellWrites } from "./codex-source.js";
 import { CursorSource } from "./cursor-source.js";
 import { DevinSource } from "./devin-source.js";
 import { GrokSource } from "./grok-source.js";
@@ -501,6 +501,14 @@ function compactRawValue(value: unknown, depth = 0): unknown {
 function compactEventRaw(event: TailEvent): unknown {
   if (!event.raw) return event.raw;
   const raw = compactRawValue(event.raw);
+  if (event.source === "codex" && event.kind === "tool-result" &&
+      raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const record = raw as Record<string, unknown>;
+    // This field belongs to Scout. Never forward a transcript-provided hint.
+    delete record.scoutShellWrites;
+    const writes = literalShellWrites(event);
+    if (writes.length) record.scoutShellWrites = writes;
+  }
   if (
     (event.kind === "assistant" || event.kind === "user") &&
     typeof event.raw === "object" && !Array.isArray(event.raw) &&

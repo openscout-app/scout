@@ -38,3 +38,20 @@ test("whole-file redaction preserves the classified shape while scrubbing prompt
   expect(redacted.prompt?.parts).toHaveLength(3);
   expect(redacted.raw).toEqual({ content: "[redacted]" });
 });
+
+test("a redacted shell write never leaves a path or a digest in the compact tail", () => {
+  registerSecretValue(secret, "fixture");
+  const script = [
+    "cat > " + secret + ".ts <<'FILE'", "export const visible = true;", "FILE",
+    "cat >> src/client.ts <<'FILE'", "const key = '" + secret + "';", "FILE",
+  ].join("\n");
+  const redacted = __testing.pushInternalEvent({
+    ...event(), kind: "tool-result",
+    raw: { payload: { type: "item_completed", item: {
+      type: "CommandExecution", status: "completed", exit_code: 0,
+      cwd: "file:///work/project", command: ["/bin/zsh", "-lc", script],
+    } } },
+  });
+  expect(JSON.stringify(redacted)).not.toContain(secret);
+  expect(redacted.raw).not.toHaveProperty("scoutShellWrites");
+});

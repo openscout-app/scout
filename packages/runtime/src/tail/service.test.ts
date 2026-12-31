@@ -106,6 +106,57 @@ afterEach(async () => {
   testDirectories.clear();
 });
 
+describe("Codex shell saves in compacted events", () => {
+  function completed(text: string, exit = 0, executable = "/bin/zsh") {
+    const result = __testing.pushInternalEvent(event({ kind: "tool-result", source: "codex", cwd: "/workspace", raw: {
+      scoutShellWrites: [{ path: "forged.ts" }],
+      payload: { type: "item_completed", item: { type: "CommandExecution", status: "completed",
+        cwd: "file:///workspace", command: [executable, "-lc", text], exit_code: exit } },
+    } }));
+    return result.raw as { scoutShellWrites?: { path: string; sha256: string }[]; payload: { item: { command: string[] } } };
+  }
+
+  test("retains literal writes after the string cap without leaking bodies or evaluating a sourced directory", () => {
+    const command = [
+      'source "$ENV"; cd "$LIB"',
+      "cat > examples/demo.rs <<'RS'", "fn main() {}", "RS",
+      "cat > tests/long.rs <<'RS'", "// " + "padding".repeat(210), "cat > decoy.ts", "RS",
+      'cd "$WEB"; cat >> scripts/assets.test.ts <<\'TS\'', "test('late example', () => {});", "TS",
+    ].join("\n");
+    const raw = completed(command);
+    expect(raw.payload.item.command[2]).toBe(command.slice(0, 1000) + "... [truncated " + (command.length - 1000) + " chars]");
+    expect(JSON.stringify(raw)).not.toContain("late example");
+    expect(raw.scoutShellWrites).toMatchObject([
+      { path: "examples/demo.rs", suffix: true, append: false },
+      { path: "tests/long.rs", suffix: true, append: false },
+      { path: "scripts/assets.test.ts", suffix: true, append: true, bytes: Buffer.byteLength("test('late example', () => {});\n") },
+    ]);
+    expect(raw.scoutShellWrites?.[2]?.sha256).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  test("resolves static directories and bounds the destinations in one command", () => {
+    const cmd = "cd packages\n" + Array.from({ length: 18 }, (_, i) =>
+      "cat <<'END' > file" + i + ".ts\n// Ω\nEND").join("\n");
+    const writes = completed(cmd).scoutShellWrites!;
+    expect(writes).toHaveLength(8);
+    expect(writes[0]).toMatchObject({ path: "packages/file0.ts", bytes: 6 });
+    expect(writes[0]).not.toHaveProperty("suffix");
+  });
+
+  test("rejects failed, forged, ambiguous, sensitive and out-of-scope writes", () => {
+    const command = "cat > x.ts <<'JS'\nhello\nJS";
+    expect(completed(command, 1).scoutShellWrites).toBeUndefined();
+    expect(completed(command, 0, "python").scoutShellWrites).toBeUndefined();
+    for (const invalid of ["cat x.ts", command.replace("'JS'", "JS"), command.slice(0, -1),
+      command.replace("x.ts", "signing.pem"),
+      command.replace("x.ts", "../x.ts"), command.replace("x.ts", ".config/file.ts"),
+      command.replace("x.ts", "/outside/file.ts"), command.replace("x.ts", "secret.ts"),
+      command.replace("x.ts", "$file.ts"), "cat <<'EOF'\n" + command + "\nEOF", "x".repeat(40_000) + command]) {
+      expect(completed(invalid).scoutShellWrites).toBeUndefined();
+    }
+  });
+});
+
 describe("tail quiet event coalescing", () => {
   test("coalesces repeated Grok streaming_text phases inside the window", () => {
     const first = event({ id: "first", ts: 1_000 });
