@@ -181,7 +181,7 @@ function hasForbiddenClusteredShortMode(lowered: string): boolean {
     return false;
   }
   for (let k = 1; k < lowered.length - 1; k += 1) {
-    const ch = lowered[k]!;
+    const ch = lowered[k];
     if (ch < "a" || ch > "z") break;
     if (MODE_FLAG_NAMES.has(`-${ch}`)) {
       const suffix = unquoteArgValue(lowered.slice(k + 1).replace(/^=/u, ""));
@@ -516,12 +516,15 @@ export function wrapHarnessAdapter(
     return result;
   };
 
-  const wrappedObserve: HarnessObservePort | undefined = adapter.observe
+  const { observe, decide } = adapter;
+  const tail = observe?.tail?.bind(observe);
+  const subscribe = decide?.onDecisionRequest?.bind(decide);
+  const wrappedObserve: HarnessObservePort | undefined = observe
     ? {
-        supportsFile: adapter.observe.supportsFile?.bind(adapter.observe),
+        supportsFile: observe.supportsFile?.bind(observe),
         resolveRawRef,
         async observe(target: ObserveTarget): Promise<ObserveResult> {
-          const rawResult = await adapter.observe!.observe(target);
+          const rawResult = await observe.observe(target);
           const localDrift = new DriftMeter();
           const normalizedEvents = rawResult.events.map((event) => {
             const normalized = validateAndNormalizeEvent(adapter.id, event);
@@ -536,10 +539,10 @@ export function wrapHarnessAdapter(
             drift: localDrift.snapshot(),
           };
         },
-        ...(adapter.observe.tail
+        ...(tail
           ? {
               async *tail(target: ObserveTarget): AsyncIterable<ObservedHarnessEvent> {
-                for await (const event of adapter.observe!.tail!(target)) {
+                for await (const event of tail(target)) {
                   const normalized = validateAndNormalizeEvent(adapter.id, event);
                   driftMeter.record(normalized);
                   yield normalized;
@@ -550,10 +553,10 @@ export function wrapHarnessAdapter(
       }
     : undefined;
 
-  const wrappedDecide: HarnessDecidePort | undefined = adapter.decide
+  const wrappedDecide: HarnessDecidePort | undefined = decide
     ? {
         translatePrompt(nativePrompt: unknown): CoreDecisionRequest {
-          const request = adapter.decide!.translatePrompt(nativePrompt);
+          const request = decide.translatePrompt(nativePrompt);
           if (request.adapterId !== adapter.id) {
             throw new HarnessContractError(
               adapter.id,
@@ -567,14 +570,14 @@ export function wrapHarnessAdapter(
           decision: CoreDecision,
         ): Promise<NativeDecisionOutcome> {
           const safeDecision = normalizeDecision(decision, request.allowedDecisions);
-          const outcome = await adapter.decide!.applyDecision(request, safeDecision);
+          const outcome = await decide.applyDecision(request, safeDecision);
           assertOutcomeHonorsDecision(adapter.id, request, safeDecision, outcome);
           return outcome;
         },
-        ...(adapter.decide.onDecisionRequest
+        ...(subscribe
           ? {
               onDecisionRequest(responder: DecisionResponder): () => void {
-                return adapter.decide!.onDecisionRequest!(async (request) => {
+                return subscribe(async (request) => {
                   try {
                     const decision = await responder(request);
                     return normalizeDecision(decision, request.allowedDecisions);

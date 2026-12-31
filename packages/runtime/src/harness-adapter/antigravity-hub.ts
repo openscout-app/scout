@@ -60,9 +60,9 @@ export function splitAntigravityModelLabel(label: string): { model: string; effo
   const trimmed = label.trim();
   const match = /^(.+?)\s*\(([^()]{1,24})\)$/.exec(trimmed);
   if (match) {
-    const normalized = EFFORT_WORDS[match[2]!.trim().toLowerCase()];
+    const normalized = EFFORT_WORDS[match[2].trim().toLowerCase()];
     if (normalized) {
-      return { model: match[1]!.trim(), effort: normalized };
+      return { model: match[1].trim(), effort: normalized };
     }
   }
   return { model: trimmed };

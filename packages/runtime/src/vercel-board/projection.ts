@@ -17,7 +17,7 @@ const STATE: Record<VercelBoardTaskState, WorkItemState> = {
 };
 export const vercelBoardWorkState = (state: VercelBoardTaskState): WorkItemState => STATE[state];
 
-export interface VercelBoardProjectionContext {
+interface VercelBoardProjectionContext {
   connectionId: string;
   /** The Scout operator: the requester of every Board item. A mapped Board actor cannot confirm acceptance. */
   operatorId: string;
@@ -67,9 +67,9 @@ export function vercelBoardTaskWorkItem(message: VercelBoardWireMessage, context
   const { connectionId, now } = context;
   const ownerActor = vercelBoardActorId(connectionId, vercelBoardPrincipalOf(task.owner));
   const state = vercelBoardWorkState(task.state);
-  const scoutHolds = task.state === "claimed" && context.scoutHolder?.epoch === task.epoch;
+  const holder = task.state === "claimed" && context.scoutHolder?.epoch === task.epoch ? context.scoutHolder : undefined;
   const claimActor = task.claim ? vercelBoardActorId(connectionId, vercelBoardPrincipalOf(task.claim.actor)) : ownerActor;
-  const ownerId = scoutHolds ? context.scoutHolder!.agentId : task.state === "claimed" ? claimActor : ownerActor;
+  const ownerId = holder ? holder.agentId : task.state === "claimed" ? claimActor : ownerActor;
   const terminal = state === "done" || state === "cancelled";
   const createdAt = message.createdAt && Number.isFinite(Date.parse(message.createdAt)) ? Date.parse(message.createdAt) : now;
   const deleted = message.deleted;
@@ -107,7 +107,7 @@ export function vercelBoardTaskWorkItem(message: VercelBoardWireMessage, context
       board: {
         channel: message.channel, version: message.version, epoch: task.epoch, state: task.state,
         owner: vercelBoardPrincipalOf(task.owner), ...(task.claim ? { claimActor: task.claim.actor, claimUntil: task.claim.until } : {}),
-        ...(scoutHolds ? { scoutHolder: context.scoutHolder!.agentId, ...(context.scoutHolder!.ownerId ? { scoutHolderOwnerId: context.scoutHolder!.ownerId } : {}) } : {}),
+        ...(holder ? { scoutHolder: holder.agentId, ...(holder.ownerId ? { scoutHolderOwnerId: holder.ownerId } : {}) } : {}),
         ...(deleted ? { deleted: true } : {}),
       },
     },

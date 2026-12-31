@@ -54,7 +54,7 @@ type ClaimInput = {
 /** The detail on a held task the swarm returned to the pool. The dispatcher's history reads it. */
 export const VERCEL_BOARD_RETURNED_DETAIL = "returned to the pool";
 
-export interface VercelBoardCustodyDeps {
+interface VercelBoardCustodyDeps {
   connection: Pick<VercelBoardConnectionConfig, "id" | "principal" | "profile">;
   transport: VercelBoardTransport;
   store: VercelBoardStore;
@@ -103,7 +103,7 @@ function repliedByFinalResponse(flight: CustodyFlight): boolean {
  * without a verb, or a cancel, releases the task; its text stays in Scout and
  * never reads as the task's result.
  */
-export function settlementOf(flight: CustodyFlight): { outcome: VercelBoardSettleOutcome; result?: string; detail?: string } {
+function settlementOf(flight: CustodyFlight): { outcome: VercelBoardSettleOutcome; result?: string; detail?: string } {
   const replied = flight.metadata?.completedByBrokerReply === true || repliedByFinalResponse(flight);
   if (flight.state === "completed" && replied) return { outcome: "completed", result: flight.output ?? flight.summary ?? "Done." };
   if (flight.state === "failed") return { outcome: "failed", result: flight.error ?? flight.output ?? flight.summary ?? "The Scout agent failed." };
@@ -126,6 +126,17 @@ export class VercelBoardCustody {
     this.now = deps.now ?? Date.now;
     this.lease = deps.leaseSeconds ?? VERCEL_BOARD_LEASE_SECONDS;
     this.firstLease = Math.min(deps.firstLeaseSeconds ?? VERCEL_BOARD_FIRST_LEASE_SECONDS, this.lease);
+  }
+
+  private current(attemptId: string) {
+    const row = this.deps.store.custody(this.deps.connection.id, attemptId);
+    if (!row) throw new Error("Board custody attempt missing after write");
+    return row;
+  }
+
+  private grant({ epoch, token }: VercelBoardCustodyRow) {
+    if (epoch === null || token === null) throw new Error("Missing Board claim grant");
+    return { epoch, token };
   }
 
   async claim(input: ClaimInput): Promise<VercelBoardCustodyRow> {
@@ -170,11 +181,11 @@ export class VercelBoardCustody {
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       store.updateCustody(connection.id, attemptId, { detail: `${VERCEL_BOARD_DISPATCH_FAILED_DETAIL}: ${reason}`.slice(0, 1000) });
-      await this.settle(store.custody(connection.id, attemptId)!, "released").catch(() => undefined);
+      await this.settle(this.current(attemptId), "released").catch(() => undefined);
       throw new VercelBoardClaimError("dispatch_failed", `Board claim landed, but the dispatch to ${input.agentId} failed; the claim was released. ${reason}`.trim(), 502,
         error instanceof VercelBoardDeliveryRefusedError ? error.refusal : undefined);
     }
-    return store.custody(connection.id, attemptId)!;
+    return this.current(attemptId);
   }
 
   /** One pass over active custody: renew, settle finished work, and expire unknown claims. */
@@ -215,7 +226,7 @@ export class VercelBoardCustody {
     const elapsed = row.until === null ? 0 : row.leaseSeconds * 1000 - (row.until - now);
     if (elapsed < (row.leaseSeconds * 1000) / 3) return;
     try {
-      const renewed = await this.as(row).renew(row.taskId, { epoch: row.epoch!, token: row.token! }, this.lease);
+      const renewed = await this.as(row).renew(row.taskId, this.grant(row), this.lease);
       store.updateCustody(connection.id, row.attemptId, { until: renewed.until, leaseSeconds: this.lease });
     } catch (error) {
       if (error instanceof VercelBoardHttpError && (error.code === "claim_lost" || error.code === "task_finished")) return this.lost(row, error.code);
@@ -239,13 +250,13 @@ export class VercelBoardCustody {
     const { connection, store } = this.deps;
     const { reason, kind } = blockOf(flight);
     try {
-      await this.as(row).block(row.taskId, { epoch: row.epoch!, token: row.token! }, reason, kind);
+      await this.as(row).block(row.taskId, this.grant(row), reason, kind);
     } catch (error) {
       if (error instanceof VercelBoardHttpError && (error.code === "claim_lost" || error.code === "task_finished")) return this.lost(row, error.code);
       throw error;
     }
     store.updateCustody(connection.id, row.attemptId, { state: "blocked", outcome: "blocked", token: null, until: null, detail: `${kind}: ${reason}`.slice(0, 1000) });
-    await this.deps.notify?.({ kind: "blocked", row: store.custody(connection.id, row.attemptId)!, reason });
+    await this.deps.notify?.({ kind: "blocked", row: this.current(row.attemptId), reason });
   }
 
   private async tickBlocked(row: VercelBoardCustodyRow): Promise<void> {
@@ -286,11 +297,11 @@ export class VercelBoardCustody {
       }
       const code = error instanceof VercelBoardHttpError ? error.code : "error";
       store.updateCustody(connection.id, attemptId, { state: "lost", detail: `claim after the hold refused: ${code}` });
-      await this.lostFlight(store.custody(connection.id, attemptId)!, `claim after the hold refused: ${code}`);
+      await this.lostFlight(this.current(attemptId), `claim after the hold refused: ${code}`);
       return null;
     }
-    const next = store.custody(connection.id, attemptId)!;
-    await this.deps.notify?.({ kind: "resumed", row: next, from: store.custody(connection.id, row.attemptId)! });
+    const next = this.current(attemptId);
+    await this.deps.notify?.({ kind: "resumed", row: next, from: this.current(row.attemptId) });
     return next;
   }
 
@@ -340,13 +351,13 @@ export class VercelBoardCustody {
 
   private async lostBlocked(row: VercelBoardCustodyRow, cause: string): Promise<void> {
     this.deps.store.updateCustody(this.deps.connection.id, row.attemptId, { state: "lost", detail: cause });
-    await this.lostFlight(this.deps.store.custody(this.deps.connection.id, row.attemptId)!, cause);
+    await this.lostFlight(this.current(row.attemptId), cause);
   }
 
   private async lost(row: VercelBoardCustodyRow, cause: string): Promise<void> {
     const { connection, store } = this.deps;
     store.updateCustody(connection.id, row.attemptId, { state: "lost", detail: cause });
-    await this.lostFlight(store.custody(connection.id, row.attemptId)!, cause);
+    await this.lostFlight(this.current(row.attemptId), cause);
   }
 
   private async lostFlight(row: VercelBoardCustodyRow, cause: string): Promise<void> {
@@ -356,21 +367,21 @@ export class VercelBoardCustody {
       const flight = this.deps.flight(row.flightId);
       if (flight && !terminal(flight.state)) await this.deps.cancelFlight(row.flightId, `The Board task moved on: ${cause}.`).catch(() => undefined);
     }
-    await this.deps.notify?.({ kind: "lost", row: store.custody(connection.id, row.attemptId)!, cause });
+    await this.deps.notify?.({ kind: "lost", row: this.current(row.attemptId), cause });
   }
 
   private async settle(row: VercelBoardCustodyRow, outcome: VercelBoardSettleOutcome, result?: string): Promise<void> {
     const { connection, store } = this.deps;
     // Store the result before sending: a lost answer or a restart resumes from here.
     store.updateCustody(connection.id, row.attemptId, { state: "settling", outcome, result: result ?? null });
-    return this.resumeSettle(store.custody(connection.id, row.attemptId)!);
+    return this.resumeSettle(this.current(row.attemptId));
   }
 
   private async resumeSettle(row: VercelBoardCustodyRow): Promise<void> {
     const { connection, store, transport } = this.deps;
     // A settling row never carries `blocked`: that row ends in a new one.
     const outcome: VercelBoardSettleOutcome = !row.outcome || row.outcome === "blocked" ? "released" : row.outcome;
-    const grant = { epoch: row.epoch!, token: row.token! };
+    const grant = this.grant(row);
     const as = this.as(row);
     try {
       if (outcome === "completed") await as.complete(row.taskId, grant, row.result ?? undefined);
@@ -382,7 +393,7 @@ export class VercelBoardCustody {
       return this.resolveAmbiguousSettle(row, outcome);
     }
     store.updateCustody(connection.id, row.attemptId, { state: "settled" });
-    await this.deps.notify?.({ kind: "settled", row: store.custody(connection.id, row.attemptId)!, outcome });
+    await this.deps.notify?.({ kind: "settled", row: this.current(row.attemptId), outcome });
   }
 
   /**
@@ -395,7 +406,7 @@ export class VercelBoardCustody {
     const task = current?.task;
     if (task && task.epoch === row.epoch && task.state === SETTLED_STATE[outcome]) {
       store.updateCustody(connection.id, row.attemptId, { state: "settled" });
-      await this.deps.notify?.({ kind: "settled", row: store.custody(connection.id, row.attemptId)!, outcome });
+      await this.deps.notify?.({ kind: "settled", row: this.current(row.attemptId), outcome });
       return;
     }
     if (outcome === "released") {
@@ -410,18 +421,18 @@ export class VercelBoardCustody {
         if (outcome === "completed") await as.complete(row.taskId, grant.claim, row.result ?? undefined);
         else await as.fail(row.taskId, grant.claim, row.result ?? "failed");
         store.updateCustody(connection.id, row.attemptId, { state: "settled", epoch: grant.claim.epoch, token: grant.claim.token, until: grant.claim.until });
-        await this.deps.notify?.({ kind: "settled", row: store.custody(connection.id, row.attemptId)!, outcome });
+        await this.deps.notify?.({ kind: "settled", row: this.current(row.attemptId), outcome });
         return;
       } catch (error) {
         if (error instanceof VercelBoardUnknownOutcomeError) {
           store.updateCustody(connection.id, row.attemptId, { state: "lost", detail: "finished here; the second claim got no answer" });
-          await this.deps.notify?.({ kind: "finished_claim_lost", row: store.custody(connection.id, row.attemptId)!, result: row.result ?? "" });
+          await this.deps.notify?.({ kind: "finished_claim_lost", row: this.current(row.attemptId), result: row.result ?? "" });
           return;
         }
         if (!(error instanceof VercelBoardHttpError)) throw error;
       }
     }
     store.updateCustody(connection.id, row.attemptId, { state: "lost", detail: "finished here, claim lost" });
-    await this.deps.notify?.({ kind: "finished_claim_lost", row: store.custody(connection.id, row.attemptId)!, result: row.result ?? "" });
+    await this.deps.notify?.({ kind: "finished_claim_lost", row: this.current(row.attemptId), result: row.result ?? "" });
   }
 }

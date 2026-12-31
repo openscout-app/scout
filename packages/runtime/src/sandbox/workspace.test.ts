@@ -43,7 +43,7 @@ async function createHostRepo(): Promise<{ repoDir: string; baseCommit: string }
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 });

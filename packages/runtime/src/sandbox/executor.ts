@@ -632,50 +632,24 @@ export async function executeSandboxedTurn(
       heartbeatTimer = null;
     }
 
+    const execution = {
+      leaseId, provider: input.provider.id, profile: input.profile, declared: handle.declared,
+      ...(handle.image ? { image: handle.image } : {}), exposures,
+    };
+    const failed = (error: string): ExecuteSandboxedTurnResult => ({
+      ok: false, exitCode, stdout, stderr, error,
+      receipt: { ...execution, workspace: finalWorkspace, outcome: "failed" },
+    });
     if (turnAbort.signal.aborted) {
       preserveVolume = true;
       finalCaptureError = abortReasonString(turnAbort.signal);
       await teardownSandbox("aborted");
-      return {
-        ok: false,
-        exitCode,
-        stdout,
-        stderr,
-        receipt: {
-          leaseId,
-          provider: input.provider.id,
-          profile: input.profile,
-          declared: handle.declared,
-          ...(handle.image ? { image: handle.image } : {}),
-          workspace: finalWorkspace,
-          outcome: "failed",
-          exposures,
-        },
-        error: finalCaptureError,
-      };
+      return failed(finalCaptureError);
     }
 
-    if (input.store) {
-      if (!claimLeaseTransition({ state: "capturing", bumpGeneration: true })) {
-        // Reclaim took ownership; do not capture or destroy.
-        return {
-          ok: false,
-          exitCode,
-          stdout,
-          stderr,
-          receipt: {
-            leaseId,
-            provider: input.provider.id,
-            profile: input.profile,
-            declared: handle.declared,
-            ...(handle.image ? { image: handle.image } : {}),
-            workspace: finalWorkspace,
-            outcome: "failed",
-            exposures,
-          },
-          error: `Lost ownership of sandbox lease ${leaseId} before capture.`,
-        };
-      }
+    if (input.store && !claimLeaseTransition({ state: "capturing", bumpGeneration: true })) {
+      // Reclaim took ownership; do not capture or destroy.
+      return failed(`Lost ownership of sandbox lease ${leaseId} before capture.`);
     }
 
     // Attempt bundle capture even if the harness exited non-zero so partial commits
@@ -687,17 +661,10 @@ export async function executeSandboxedTurn(
 
     try {
       throwIfAborted(turnAbort.signal);
-      const captureFn = input.captureBundleInSandbox
-        ? (h: SandboxHandle, arg: { baseCommit: string; branch: string; bundleRemotePath: string }) =>
-            input.captureBundleInSandbox!(h, arg)
-        : (h: SandboxHandle, arg: { baseCommit: string; branch: string; bundleRemotePath: string }) =>
-            defaultCaptureBundleInSandbox(input.provider, h, { ...arg, signal: turnAbort.signal });
-
-      const captured = await captureFn(handle, {
-        baseCommit: seed.baseCommit,
-        branch: sandboxBranch,
-        bundleRemotePath,
-      });
+      const capture = { baseCommit: seed.baseCommit, branch: sandboxBranch, bundleRemotePath };
+      const captured = input.captureBundleInSandbox
+        ? await input.captureBundleInSandbox(handle, capture)
+        : await defaultCaptureBundleInSandbox(input.provider, handle, { ...capture, signal: turnAbort.signal });
 
       throwIfAborted(turnAbort.signal);
 
@@ -783,16 +750,11 @@ export async function executeSandboxedTurn(
     }
 
     const receipt: SandboxReceipt = {
-      leaseId,
-      provider: input.provider.id,
-      profile: input.profile,
+      ...execution,
       ...(input.executionMode ? { executionMode: input.executionMode } : {}),
       ...(input.workload ? { workload: input.workload } : {}),
-      declared: handle.declared,
-      ...(handle.image ? { image: handle.image } : {}),
       workspace: finalWorkspace,
       outcome: receiptOutcome,
-      exposures,
       ...(flaggedPaths ? { flaggedPaths } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     };

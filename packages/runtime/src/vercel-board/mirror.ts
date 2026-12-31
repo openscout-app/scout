@@ -3,7 +3,7 @@ import {
   type VercelBoardActorRef, type VercelBoardHandoff, type VercelBoardHandoffKind, type VercelBoardMirroredMessage, type VercelBoardTaskState,
 } from "@openscout/protocol";
 import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
-import type { VercelBoardWireEvent, VercelBoardWireMessage } from "./wire.js";
+import { boardActor, safeInteger, type VercelBoardWireEvent, type VercelBoardWireMessage } from "./wire.js";
 
 /**
  * Scout's copy of the mirrored channels, in runtime-owned tables. One row per
@@ -58,7 +58,7 @@ const time = (value: string | null | undefined): number | null => {
   return Number.isFinite(at) ? at : null;
 };
 const clip = (value: unknown): string | undefined => typeof value === "string" && value ? value.slice(0, DETAIL_MAX) : undefined;
-const principalOf = (actor: string): string => actor.split("+")[0]!;
+const principalOf = (actor: string): string => actor.split("+")[0];
 /** Whether a write changed a row. Both SQLite adapters answer `changes`. */
 const changed = (result: unknown): boolean => Number((result as { changes?: number } | null)?.changes ?? 0) > 0;
 
@@ -72,13 +72,10 @@ export function vercelBoardOriginOf(message: VercelBoardWireMessage, self: { pri
 export function vercelBoardHandoffOf(connectionId: string, channel: string, event: VercelBoardWireEvent, now: number): VercelBoardTaskEventRow | null {
   const kind0 = HANDOFF_KINDS[event.type];
   if (!kind0) return null;
-  const payload = event.payload as Record<string, any>;
-  const message = event.message;
+  const { payload, message } = event;
   const taskId = typeof payload.id === "string" || typeof payload.id === "number" ? String(payload.id) : message?.id;
   if (!taskId) return null;
-  const by = payload.by && typeof payload.by === "object" && typeof payload.by.actor === "string" && typeof payload.by.principal === "string"
-    ? { actor: String(payload.by.actor), principal: String(payload.by.principal), profile: typeof payload.by.profile === "string" ? payload.by.profile : null }
-    : event.actor ? { actor: event.actor.id, principal: principalOf(event.actor.id), profile: null } : null;
+  const by = boardActor(payload.by) ?? (event.actor ? { actor: event.actor.id, principal: principalOf(event.actor.id), profile: null } : null);
   const task = message?.task;
   const kind: VercelBoardHandoffKind = kind0 === "created" && message?.labels[VERCEL_BOARD_LABELS.plan] ? "planned" : kind0;
   const to = kind0 === "created" || kind0 === "assigned" ? (typeof payload.for === "string" ? payload.for : task?.for ?? null)
@@ -86,7 +83,7 @@ export function vercelBoardHandoffOf(connectionId: string, channel: string, even
     : kind0 === "completed" || kind0 === "failed" ? (task?.owner ?? null)
     : null;
   const detail: VercelBoardTaskEventRow["detail"] = {};
-  if ((kind0 === "created") && message) detail.title = message.text.split("\n")[0]!.slice(0, 200);
+  if ((kind0 === "created") && message) detail.title = message.text.split("\n")[0].slice(0, 200);
   const result = clip(payload.result) ?? (kind0 === "completed" ? clip(task?.result) : undefined);
   const reason = clip(payload.reason) ?? (kind0 === "failed" || kind0 === "blocked" || kind0 === "canceled" ? clip(task?.reason ?? task?.blocked?.reason) : undefined);
   if (result) detail.result = result;
@@ -94,7 +91,7 @@ export function vercelBoardHandoffOf(connectionId: string, channel: string, even
   // task.expired is the server's own: it has no actor.
   return {
     connectionId, cursor: event.cursor, channel, taskId, kind, at: time(event.createdAt) ?? now,
-    actor: kind0 === "expired" ? null : by, to, epoch: Number.isSafeInteger(payload.epoch) ? payload.epoch : task?.epoch ?? null, detail, derived: false,
+    actor: kind0 === "expired" ? null : by, to, epoch: safeInteger(payload.epoch) ? payload.epoch : task?.epoch ?? null, detail, derived: false,
   };
 }
 
@@ -110,7 +107,7 @@ export function vercelBoardDerivedHandoffs(connectionId: string, root: VercelBoa
   const base = { connectionId, channel: root.channel, taskId: root.id, derived: true };
   const rows: VercelBoardTaskEventRow[] = [{
     ...base, cursor: `derived:${root.id}:created`, kind: root.labels[VERCEL_BOARD_LABELS.plan] ? "planned" : "created", at: created,
-    actor: author, to: task.for, epoch: 0, detail: { title: root.text.split("\n")[0]!.slice(0, 200) },
+    actor: author, to: task.for, epoch: 0, detail: { title: root.text.split("\n")[0].slice(0, 200) },
   }];
   const at = Math.max(created, now);
   const claimer = task.claim ? { actor: task.claim.actor, principal: principalOf(task.claim.actor), profile: null } : null;
@@ -279,7 +276,7 @@ export class VercelBoardMirror {
 }
 
 function mirrored(row: MessageSql): VercelBoardMirroredMessage {
-  const task = row.task_json ? JSON.parse(row.task_json) as Record<string, any> : null;
+  const task = row.task_json ? JSON.parse(row.task_json) as VercelBoardWireMessage["task"] : null;
   return {
     connectionId: row.connection_id, id: row.message_id, channel: row.channel, re: row.root_id, replyTo: row.reply_to, version: row.version,
     text: row.text, labels: JSON.parse(row.labels_json), by: row.author_actor && row.author_principal ? { actor: row.author_actor, principal: row.author_principal, profile: row.author_profile } : null,

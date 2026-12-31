@@ -36,7 +36,7 @@ export type VercelBoardNoticeOutcome =
   | { state: "absent" | "refused" | "unknown" }
   | { state: "accepted"; message: MessageRecord };
 
-export interface VercelBoardLeadDeps {
+interface VercelBoardLeadDeps {
   connectionId: string;
   store: VercelBoardStore;
   mirror: VercelBoardMirror;
@@ -138,7 +138,7 @@ export class VercelBoardLead {
       if (done || pending) store.updatePlanAsRead(connectionId, row, { pending: null, ...(done ? { done: true } : {}) });
       return;
     }
-    const through = events.at(-1)!.seq;
+    const through = events[events.length - 1].seq;
     // The last batch of a finished plan closes it; an earlier batch leaves more to read.
     const finished = done && !more;
     let heard = events.filter(event => VERCEL_BOARD_LEAD_KINDS.has(event.kind));
@@ -150,7 +150,7 @@ export class VercelBoardLead {
     // The first request for these events is named by where they start. Take the first name the receipts have not
     // seen, and leave out what an accepted one already told: an older build, or a lost write, kept no notice here.
     let requestId = pending ? nextRequestId(pending.request.requestId)
-      : vercelBoardScopedId("vercel-board-lead", connectionId, planId, String(events[0]!.seq));
+      : vercelBoardScopedId("vercel-board-lead", connectionId, planId, String(events[0].seq));
     let ended = false;
     for (;;) {
       const earlier = await this.deps.outcome(requestId, { close: false });
@@ -234,7 +234,7 @@ function toldBy(message: MessageRecord, heard: VercelBoardPlanEventRow[]): { eve
   let events = 0;
   while (row < lines.length - 2 && (typeof count !== "number" || events < count)) {
     const event = heard[events];
-    if (!event || !lines[row]!.startsWith(`- Task ${event.taskId} "`)) break;
+    if (!event || !lines[row].startsWith(`- Task ${event.taskId} "`)) break;
     row += formatVercelBoardLeadEvent(event).split("\n").length;
     events++;
   }

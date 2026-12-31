@@ -18,7 +18,7 @@ import type { VercelBoardStore } from "./store.js";
 import type { VercelBoardWireMessage } from "./wire.js";
 
 /** Default burst debounce window before waking an agent for a thread. */
-export const VERCEL_BOARD_ROOM_DEBOUNCE_MS = 800;
+const VERCEL_BOARD_ROOM_DEBOUNCE_MS = 800;
 const RECENT_WAKES_MAX = 50;
 
 export interface VercelBoardLocalAgent {
@@ -101,7 +101,7 @@ export function selectVercelBoardPresenceAgents(
   return out;
 }
 
-export interface VercelBoardRoomRouterDeps {
+interface VercelBoardRoomRouterDeps {
   connection: Pick<VercelBoardConnectionConfig, "id" | "url" | "principal" | "profile" | "roles">;
   nodeId: string;
   operatorId: string;
@@ -166,7 +166,7 @@ export function extractVercelBoardMentions(text: string): string[] {
   MENTION_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = MENTION_REGEX.exec(text)) !== null) {
-    const raw = match[1]!.replace(/[./-]+$/g, "").toLowerCase();
+    const raw = match[1].replace(/[./-]+$/g, "").toLowerCase();
     if (!raw || seen.has(raw)) continue;
     seen.add(raw);
     found.push(raw);
@@ -508,7 +508,7 @@ export class VercelBoardRoomRouter {
       // Schedule once on the next macrotask so messages in the same synchronous observe() call coalesce.
       if (!lane.timer) {
         lane.timer = setTimeout(() => {
-          lane!.timer = undefined;
+          lane.timer = undefined;
           void this.flushLane(key);
         }, 0);
       }
@@ -519,7 +519,7 @@ export class VercelBoardRoomRouter {
     const elapsed = Math.max(0, nowMs - lane.firstQueuedAt);
     const delay = Math.min(this.debounceMs, Math.max(0, this.maxDebounceMs - elapsed));
     lane.timer = setTimeout(() => {
-      lane!.timer = undefined;
+      lane.timer = undefined;
       void this.flushLane(key);
     }, delay);
   }
@@ -551,7 +551,7 @@ export class VercelBoardRoomRouter {
 
     lane.inFlight = true;
     lane.inFlightIds = new Set(batch.map(entry => entry.message.id));
-    const latest = batch[batch.length - 1]!;
+    const latest = batch[batch.length - 1];
     const skipped = batch.slice(0, -1);
     const reason: VercelBoardRoomWakeRecord["reason"] = batch.some(entry => entry.reason === "mention")
       ? "mention"

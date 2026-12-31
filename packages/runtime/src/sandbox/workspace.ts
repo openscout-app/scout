@@ -166,7 +166,7 @@ async function assertNoSymlinkComponents(
   const segments = relativePath.split("/").filter(Boolean);
   let cursor = rootDir;
   for (let i = 0; i < segments.length; i++) {
-    cursor = join(cursor, segments[i]!);
+    cursor = join(cursor, segments[i]);
     const isLast = i === segments.length - 1;
     let st: Awaited<ReturnType<typeof lstat>> | null = null;
     try {
@@ -221,7 +221,7 @@ async function copyIncludeFileNoFollow(
   await assertNoSymlinkComponents(stagingDir, relPath, { requireAllExist: false });
   let destCursor = stagingDir;
   for (let i = 0; i < segments.length - 1; i++) {
-    destCursor = join(destCursor, segments[i]!);
+    destCursor = join(destCursor, segments[i]);
     await mkdir(destCursor, { mode: 0o700 }).catch(async (error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
       const st = await lstat(destCursor);
@@ -485,7 +485,7 @@ export async function admitSandboxBundle(input: {
     );
   }
 
-  const [bundleSha, bundleRef] = headLines[0]!.split(/\s+/);
+  const [bundleSha, bundleRef] = headLines[0].split(/\s+/);
   if (!bundleSha || !/^[0-9a-f]{40,64}$/i.test(bundleSha) || !bundleRef || !bundleRef.startsWith("refs/heads/")) {
     throw new SandboxWorkspaceError(
       "bundle_ref_violation",
@@ -828,7 +828,7 @@ export async function readSafeHarnessHomeFile(
 
   let cursor = root;
   for (let i = 0; i < segments.length; i++) {
-    cursor = join(cursor, segments[i]!);
+    cursor = join(cursor, segments[i]);
     const st = await lstat(cursor);
     if (st.isSymbolicLink()) {
       throw new SandboxWorkspaceError(

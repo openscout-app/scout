@@ -68,8 +68,8 @@ function acceptedDelivery(flightId = "flt-1"): ScoutDeliverResponse {
   return {
     kind: "delivery",
     accepted: true,
-    receipt: { requestId: "req", flightId } as any,
-    flight: { id: flightId } as any,
+    receipt: { requestId: "req", flightId },
+    flight: { id: flightId },
   } as ScoutDeliverResponse;
 }
 
@@ -141,15 +141,15 @@ describe("VercelBoardRoomRouter", () => {
     await router.idle();
 
     expect(deliveries).toHaveLength(4);
-    expect(deliveries.map(d => [d.target?.kind === "agent_id" ? d.target.agentId : "", (d.messageMetadata as any)?.vercelBoardMessageId])).toEqual([
+    expect(deliveries.map(d => [d.target?.kind === "agent_id" ? d.target.agentId : "", d.messageMetadata?.vercelBoardMessageId])).toEqual([
       ["astra", "1"],
       ["agent-codex", "2"],
       ["agent-codex", "3"],
       ["astra", "4"],
     ]);
-    expect(deliveries[0]!.body).toContain("untrusted room conversation");
-    expect(deliveries[0]!.body).toContain("board:conn-1:general");
-    expect(deliveries[0]!.body).toContain("replyToMessageId \"1\"");
+    expect(deliveries[0].body).toContain("untrusted room conversation");
+    expect(deliveries[0].body).toContain("board:conn-1:general");
+    expect(deliveries[0].body).toContain("replyToMessageId \"1\"");
   });
 
   test("subscribes mentioned and authoring agents to thread roots in SQLite and wakes on replies", async () => {
@@ -169,8 +169,8 @@ describe("VercelBoardRoomRouter", () => {
     ]);
     await router.idle();
     expect(deliveries).toHaveLength(2);
-    expect((deliveries[1]!.messageMetadata as any)?.vercelBoardWakeReason).toBe("thread_subscription");
-    expect((deliveries[1]!.messageMetadata as any)?.vercelBoardThreadRootId).toBe("10");
+    expect(deliveries[1].messageMetadata?.vercelBoardWakeReason).toBe("thread_subscription");
+    expect(deliveries[1].messageMetadata?.vercelBoardThreadRootId).toBe("10");
 
     // Unrelated root message without mentions wakes nobody.
     router.observe("general", [
@@ -197,7 +197,7 @@ describe("VercelBoardRoomRouter", () => {
     ]);
     await router.idle();
     expect(deliveries).toHaveLength(3);
-    expect(deliveries[2]!.target).toEqual({ kind: "agent_id", agentId: "agent-codex" });
+    expect(deliveries[2].target).toEqual({ kind: "agent_id", agentId: "agent-codex" });
     expect(router.status().subscribedThreads).toBe(2);
   });
 
@@ -214,7 +214,7 @@ describe("VercelBoardRoomRouter", () => {
     await router.idle();
 
     expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]!.target).toEqual({ kind: "agent_id", agentId: "agent-codex" });
+    expect(deliveries[0].target).toEqual({ kind: "agent_id", agentId: "agent-codex" });
   });
 
   test("never wakes on backfill or re-read (delta === false), only on incremental live deltas", async () => {
@@ -272,7 +272,7 @@ describe("VercelBoardRoomRouter", () => {
     await follower.step("general");
     await router.idle();
     expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]!.body).toContain("live follow-up");
+    expect(deliveries[0].body).toContain("live follow-up");
 
     // Step 3: truncated feed triggers re_reading (delta === false) -> MUST NOT WAKE on new historical message during re-read.
     board.replyAs(rootId, "@astra posted while cursor expired");
@@ -309,15 +309,14 @@ describe("VercelBoardRoomRouter", () => {
     ]);
     await second.router.idle();
     expect(second.deliveries).toHaveLength(1);
-    expect((second.deliveries[0]!.messageMetadata as any)?.vercelBoardMessageId).toBe("42");
-    expect((second.deliveries[0]!.messageMetadata as any)?.vercelBoardWakeReason).toBe("thread_subscription");
+    expect(second.deliveries[0].messageMetadata?.vercelBoardMessageId).toBe("42");
+    expect(second.deliveries[0].messageMetadata?.vercelBoardWakeReason).toBe("thread_subscription");
   });
 
   test("coalesces rapid bursts over debounceMs and queues messages arriving while delivery is in flight with skipped context", async () => {
     const deliveries: ScoutDeliverRequest[] = [];
-    let releaseFirstDelivery!: () => void;
-    let firstDeliveryStarted!: () => void;
-    const firstStarted = new Promise<void>(resolve => { firstDeliveryStarted = resolve; });
+    const { promise: firstDelivery, resolve: releaseFirstDelivery } = Promise.withResolvers<void>();
+    const { promise: firstStarted, resolve: firstDeliveryStarted } = Promise.withResolvers<void>();
 
     const { router } = setupRouter({
       debounceMs: 30,
@@ -325,7 +324,7 @@ describe("VercelBoardRoomRouter", () => {
         deliveries.push(req);
         if (deliveries.length === 1) {
           firstDeliveryStarted();
-          await new Promise<void>(resolve => { releaseFirstDelivery = resolve; });
+          await firstDelivery;
         }
         return acceptedDelivery(`flt-${deliveries.length}`);
       },
@@ -338,11 +337,11 @@ describe("VercelBoardRoomRouter", () => {
 
     await firstStarted;
     expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]!.body).toContain("skipped: 1");
-    expect(deliveries[0]!.body).toContain("part one");
-    expect(deliveries[0]!.body).toContain("part two");
-    expect((deliveries[0]!.messageMetadata as any)?.vercelBoardSkippedMessageIds).toEqual(["50"]);
-    expect((deliveries[0]!.messageMetadata as any)?.vercelBoardMessageId).toBe("51");
+    expect(deliveries[0].body).toContain("skipped: 1");
+    expect(deliveries[0].body).toContain("part one");
+    expect(deliveries[0].body).toContain("part two");
+    expect(deliveries[0].messageMetadata?.vercelBoardSkippedMessageIds).toEqual(["50"]);
+    expect(deliveries[0].messageMetadata?.vercelBoardMessageId).toBe("51");
 
     // While Delivery 1 is STILL IN FLIGHT, 2 more messages arrive in the same thread.
     router.observe("general", [makeWireMessage({ id: "52", re: "50", text: "queued while busy 1" })]);
@@ -357,11 +356,11 @@ describe("VercelBoardRoomRouter", () => {
     await router.idle();
 
     expect(deliveries).toHaveLength(2);
-    expect(deliveries[1]!.body).toContain("skipped: 1");
-    expect(deliveries[1]!.body).toContain("queued while busy 1");
-    expect(deliveries[1]!.body).toContain("queued while busy 2");
-    expect((deliveries[1]!.messageMetadata as any)?.vercelBoardSkippedMessageIds).toEqual(["52"]);
-    expect((deliveries[1]!.messageMetadata as any)?.vercelBoardMessageId).toBe("53");
+    expect(deliveries[1].body).toContain("skipped: 1");
+    expect(deliveries[1].body).toContain("queued while busy 1");
+    expect(deliveries[1].body).toContain("queued while busy 2");
+    expect(deliveries[1].messageMetadata?.vercelBoardSkippedMessageIds).toEqual(["52"]);
+    expect(deliveries[1].messageMetadata?.vercelBoardMessageId).toBe("53");
     expect(router.status().pendingBursts).toBe(0);
     expect(router.status().recentWakes).toHaveLength(2);
   });
@@ -427,12 +426,12 @@ function startLongPollBoardServer(mountPrefix = "/t/tenant-live") {
 
   const pushMessage = (input: { channel: string; text: string; re?: string | null; actor?: string; profile?: string | null; labels?: Record<string, string>; clientId?: string }) => {
     if (input.clientId && postsById.has(input.clientId)) {
-      return messages.get(postsById.get(input.clientId)!)!;
+      return messages.get(postsById.get(input.clientId));
     }
     const id = String(++seq);
     const prof = input.profile === undefined ? null : input.profile;
     const actor = input.actor ?? (prof ? `${principal}+${prof}` : "scout:user:teammate");
-    const byPrincipal = actor.split("+")[0]!;
+    const byPrincipal = actor.split("+")[0];
     const msg: LongPollBoardMessage = {
       id,
       channel: input.channel,
@@ -565,8 +564,7 @@ describe("BrokerVercelBoardService real HTTP long-poll room wake integration", (
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
 
     const deliveries: ScoutDeliverRequest[] = [];
-    let onDelivered!: () => void;
-    const deliveredOnce = new Promise<void>(resolve => { onDelivered = resolve; });
+    const { promise: deliveredOnce, resolve: onDelivered } = Promise.withResolvers<void>();
 
     const service = new BrokerVercelBoardService({
       nodeId: "node-live-1",
@@ -608,8 +606,8 @@ describe("BrokerVercelBoardService real HTTP long-poll room wake integration", (
     // Verify presence headers on real HTTP requests.
     const eventReq = server.seenRequests.find(r => r.method === "GET" && r.path === "/events" && r.query.after !== undefined);
     expect(eventReq).toBeDefined();
-    expect(eventReq!.headers["x-scout-listener"]).toBe("node-live-1");
-    expect(eventReq!.headers["x-scout-agents"]).toBe("astra,codex");
+    expect(eventReq.headers["x-scout-listener"]).toBe("node-live-1");
+    expect(eventReq.headers["x-scout-agents"]).toBe("astra,codex");
 
     // Push a live 2-message burst 10ms apart over the real long-poll connection.
     const m1 = server.pushMessage({ channel: "general", text: "@astra first question in burst" });
@@ -621,13 +619,13 @@ describe("BrokerVercelBoardService real HTTP long-poll room wake integration", (
     await service.roomRouterIdle("hosted-1");
 
     expect(deliveries).toHaveLength(1);
-    const wake = deliveries[0]!;
+    const wake = deliveries[0];
     expect(wake.target).toEqual({ kind: "agent_id", agentId: "astra" });
     expect(wake.body).toContain("skipped: 1");
     expect(wake.body).toContain("first question in burst");
     expect(wake.body).toContain("second follow-up in same burst");
-    expect((wake.messageMetadata as any)?.vercelBoardSkippedMessageIds).toEqual([m1.id]);
-    expect((wake.messageMetadata as any)?.vercelBoardMessageId).toBe(m2.id);
+    expect(wake.messageMetadata?.vercelBoardSkippedMessageIds).toEqual([m1.id]);
+    expect(wake.messageMetadata?.vercelBoardMessageId).toBe(m2.id);
 
     const [status] = await service.status("hosted-1");
     expect(status?.roomRouter).toMatchObject({
@@ -653,8 +651,7 @@ describe("BrokerVercelBoardService real HTTP long-poll room wake integration", (
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
 
     const deliveries: ScoutDeliverRequest[] = [];
-    let onDelivered!: () => void;
-    const deliveredOnce = new Promise<void>(resolve => { onDelivered = resolve; });
+    const { promise: deliveredOnce, resolve: onDelivered } = Promise.withResolvers<void>();
 
     const service = new BrokerVercelBoardService({
       nodeId: "node-wide-1",
@@ -699,8 +696,8 @@ describe("BrokerVercelBoardService real HTTP long-poll room wake integration", (
     await service.roomRouterIdle("hosted-wide");
 
     expect(deliveries).toHaveLength(1);
-    expect((deliveries[0]!.messageMetadata as any)?.vercelBoardChannel).toBe("ops");
-    expect(deliveries[0]!.body).toContain("board:hosted-wide:ops");
+    expect(deliveries[0].messageMetadata?.vercelBoardChannel).toBe("ops");
+    expect(deliveries[0].body).toContain("board:hosted-wide:ops");
   });
 });
 
@@ -771,8 +768,8 @@ describe("Board-backed rooms.read and rooms.say", () => {
 
     const postReqs = board.requests.filter(r => r.method === "POST" && r.path === "/messages");
     expect(postReqs).toHaveLength(1);
-    expect(postReqs[0]!.headers["x-board-profile"]).toBe("astra");
-    expect((postReqs[0]!.body as any)?.id).toBeTruthy();
+    expect(postReqs[0].headers["x-board-profile"]).toBe("astra");
+    expect((postReqs[0].body as Record<string, unknown>)?.id).toBeTruthy();
 
     // 2. Retrying rooms.say with the same idempotencyKey returns the same messageId without duplicating on Board.
     const retriedPost = await roomConvene.say({
@@ -793,9 +790,9 @@ describe("Board-backed rooms.read and rooms.say", () => {
       actorId: "operator",
     });
     expect(replyPost.channelId).toBe(vercelBoardRoomId("hosted-room-1", "general"));
-    const secondPostReq = board.requests.filter(r => r.method === "POST" && r.path === "/messages")[1]!;
+    const secondPostReq = board.requests.filter(r => r.method === "POST" && r.path === "/messages")[1];
     expect(secondPostReq.headers["x-board-profile"]).toBe("scout");
-    expect((secondPostReq.body as any)?.re).toBe(rootPost.messageId);
+    expect((secondPostReq.body as Record<string, unknown>)?.re).toBe(rootPost.messageId);
 
     // 4. rooms.read resolves both `board:<connectionId>:<channel>` and `vercelBoardRoomId(...)`, honoring `since` and `limit`.
     const readByRef = await roomConvene.read({ room: "board:hosted-room-1:general", limit: 10 });
@@ -991,6 +988,6 @@ describe("Board presence agent filtering", () => {
     await service.flushRoomRouter("hosted-presence-1");
 
     expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]!.target).toEqual({ kind: "agent_id", agentId: "session-mx13l8oa-5k65y7.node-a" });
+    expect(deliveries[0].target).toEqual({ kind: "agent_id", agentId: "session-mx13l8oa-5k65y7.node-a" });
   });
 });

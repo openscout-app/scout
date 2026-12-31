@@ -43,17 +43,17 @@ export function parseAthenaCliArgs(argv: readonly string[]): AthenaCliFlags {
   let seed: number | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
+    const arg = argv[i];
     if (arg === "--profile" && argv[i + 1]) {
-      const candidate = argv[++i]!;
+      const candidate = argv[++i];
       if (isAthenaSimProfileName(candidate)) profile = candidate;
     } else if (arg === "--pace-ms" && argv[i + 1]) {
       const parsed = Number(argv[++i]);
       if (Number.isFinite(parsed) && parsed >= 0) paceMs = parsed;
     } else if (arg === "--model" && argv[i + 1]) {
-      model = argv[++i]!;
+      model = argv[++i];
     } else if (arg === "--transcript-dir" && argv[i + 1]) {
-      transcriptDir = argv[++i]!;
+      transcriptDir = argv[++i];
     } else if (arg === "--seed" && argv[i + 1]) {
       const parsed = Number(argv[++i]);
       if (Number.isFinite(parsed)) seed = Math.trunc(parsed);
@@ -90,6 +90,8 @@ export async function runAthenaMockCli(
     },
   });
 
+  const { drive } = athena.adapter;
+  if (!drive) throw new Error("Athena requires a drive port");
   athena.adapter.decide?.onDecisionRequest?.(async (request) => {
     emit({ method: "permission/request", params: request });
     return await new Promise<CoreDecision>((resolve) => {
@@ -136,7 +138,7 @@ export async function runAthenaMockCli(
           break;
         }
         case "session/new": {
-          const handle = await athena.adapter.drive!.start({
+          const handle = await drive.start({
             cwd: typeof params.cwd === "string" ? params.cwd : process.cwd(),
             sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined,
             model: typeof params.model === "string" ? params.model : flags.model,
@@ -148,7 +150,7 @@ export async function runAthenaMockCli(
           break;
         }
         case "session/load": {
-          const handle = await athena.adapter.drive!.resume({
+          const handle = await drive.resume({
             cwd: typeof params.cwd === "string" ? params.cwd : process.cwd(),
             nativeSessionId: String(params.nativeSessionId ?? ""),
             sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined,
@@ -165,21 +167,21 @@ export async function runAthenaMockCli(
             : undefined;
           // Run asynchronously so concurrent `permission/respond`, `session/steer`,
           // and `session/cancel` commands can be processed while a turn is active.
-          void athena.adapter.drive!
+          void drive
             .send(sessionId, { prompt, metadata })
             .then((result) => respond(result))
             .catch((error) => fail(error instanceof Error ? error.message : String(error)));
           break;
         }
         case "session/steer": {
-          const res = await athena.adapter.drive!.steer?.(String(params.sessionId ?? ""), {
+          const res = await drive.steer?.(String(params.sessionId ?? ""), {
             instruction: String(params.instruction ?? ""),
           });
           respond(res ?? { ok: true });
           break;
         }
         case "session/cancel": {
-          await athena.adapter.drive!.interrupt?.(String(params.sessionId ?? ""));
+          await drive.interrupt?.(String(params.sessionId ?? ""));
           respond({ ok: true });
           break;
         }
@@ -204,7 +206,7 @@ export async function runAthenaMockCli(
           for (const resolver of pendingPermissions.values()) resolver("deny");
           pendingPermissions.clear();
           for (const s of athena.listSessions()) {
-            await athena.adapter.drive!.stop(s.sessionId);
+            await drive.stop(s.sessionId);
           }
           respond({ ok: true });
           rl.close();

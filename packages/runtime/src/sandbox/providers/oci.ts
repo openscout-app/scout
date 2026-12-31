@@ -99,10 +99,32 @@ export type OciSandboxProviderOptions = {
   sleep?: (ms: number) => Promise<void>;
 };
 
-const defaultRunCommand: OciCommandRunner = async (binary, args, options) => {
+export async function copyContainerFile(
+  provider: Pick<SandboxProvider, "exec">,
+  handle: SandboxHandle,
+  input: { from: string; toHostPath: string; maxBytes: number; signal?: AbortSignal },
+): Promise<SandboxCopyReceipt> {
+  if (input.signal?.aborted) {
+    return { ok: false, bytes: 0, path: input.toHostPath, error: "copyOut aborted" };
+  }
+  const proc = await provider.exec(handle, {
+    command: [
+      "sh",
+      "-c",
+      'test -f "$1" && test ! -L "$1" && exec cat -- "$1"',
+      "--",
+      input.from,
+    ],
+    stdin: "ignore",
+  });
+  return streamCopyOutProcess(proc, input.toHostPath, input.maxBytes, 60_000, input.signal);
+}
+
+export async function runContainerCommand(binary: string, args: readonly string[], options?: { timeoutMs?: number; maxStderrBytes?: number }) {
   try {
     const result = await execSystemFile(binary, args, {
       timeoutMs: options?.timeoutMs ?? 30_000,
+      maxStderrBytes: options?.maxStderrBytes,
     });
     return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
   } catch (error) {
@@ -113,9 +135,9 @@ const defaultRunCommand: OciCommandRunner = async (binary, args, options) => {
       exitCode: typeof err.exitCode === "number" ? err.exitCode : 1,
     };
   }
-};
+}
 
-function sanitizeContainerToken(value: string): string {
+export function sanitizeContainerToken(value: string): string {
   return value.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "lease";
 }
 
@@ -347,7 +369,7 @@ function validateOciEgressSidecarConfig(raw: OciEgressSidecarConfig): Normalized
       !Array.isArray(raw.readyProbeCommand)
       || raw.readyProbeCommand.length === 0
       || !raw.readyProbeCommand.every((arg) => typeof arg === "string" && arg.length > 0 && !arg.includes("\0"))
-      || raw.readyProbeCommand[0]!.startsWith("-")
+      || raw.readyProbeCommand[0].startsWith("-")
     ) {
       throw new Error("Invalid OCI egress sidecar readyProbeCommand: expected non-empty string array.");
     }
@@ -430,7 +452,7 @@ export class OciSandboxProvider implements SandboxProvider {
     this.egressSidecar = options.egressSidecar ? validateOciEgressSidecarConfig(options.egressSidecar) : undefined;
     this.hostPlatform = options.hostPlatform ?? process.platform;
     this.hostArch = options.hostArch ?? process.arch;
-    this.run = options.runCommand ?? defaultRunCommand;
+    this.run = options.runCommand ?? runContainerCommand;
     this.sidecarReadyTimeoutMs = options.sidecarReadyTimeoutMs ?? 10_000;
     this.sidecarReadyPollMs = options.sidecarReadyPollMs ?? 100;
     this.now = options.now ?? (() => Date.now());
@@ -547,7 +569,7 @@ export class OciSandboxProvider implements SandboxProvider {
         for (const line of stderr.split(/\r?\n/)) {
           const match = /^\s*HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+.*)?$/i.exec(line);
           if (match) {
-            status = Number.parseInt(match[1]!, 10);
+            status = Number.parseInt(match[1], 10);
           }
         }
       } else {
@@ -555,7 +577,7 @@ export class OciSandboxProvider implements SandboxProvider {
         if (!markerMatch) {
           return { ok: false, reason: "sidecar /health probe output missing status marker" };
         }
-        status = Number.parseInt(markerMatch[1]!, 10);
+        status = Number.parseInt(markerMatch[1], 10);
         bodyText = stdout.slice(0, markerMatch.index);
       }
       if (status !== 200) {
@@ -609,7 +631,7 @@ export class OciSandboxProvider implements SandboxProvider {
         .map((line) => line.trim())
         .filter(Boolean);
       for (let i = lines.length - 1; i >= 0; i -= 1) {
-        const line = lines[i]!;
+        const line = lines[i];
         if (line.startsWith("{") && line.endsWith("}")) {
           try {
             const parsed = JSON.parse(line) as Record<string, unknown>;
@@ -1264,20 +1286,7 @@ export class OciSandboxProvider implements SandboxProvider {
     handle: SandboxHandle,
     input: { from: string; toHostPath: string; maxBytes: number; signal?: AbortSignal },
   ): Promise<SandboxCopyReceipt> {
-    if (input.signal?.aborted) {
-      return { ok: false, bytes: 0, path: input.toHostPath, error: "copyOut aborted" };
-    }
-    const proc = await this.exec(handle, {
-      command: [
-        "sh",
-        "-c",
-        'test -f "$1" && test ! -L "$1" && exec cat -- "$1"',
-        "--",
-        input.from,
-      ],
-      stdin: "ignore",
-    });
-    return streamCopyOutProcess(proc, input.toHostPath, input.maxBytes, 60_000, input.signal);
+    return copyContainerFile(this, handle, input);
   }
 
   private async closeAuthBridge(leaseId: string, errors: string[]): Promise<void> {

@@ -1,13 +1,8 @@
 import type { AgentEndpoint, AgentHarness, SessionPlacement } from "@openscout/protocol";
 import type { LocalAgentHarness, LocalAgentTransport } from "@openscout/agent-sessions/local";
 
-export type AcpAdapterType =
-  | "grok-acp"
-  | "kimi-acp"
-  | "cursor-acp"
-  | "opencode-acp"
-  | "devin-acp"
-  | "antigravity-acp";
+type AcpHarness = "grok" | "kimi" | "cursor" | "opencode" | "devin" | "antigravity";
+export type AcpAdapterType = `${AcpHarness}-acp`;
 
 export interface AcpAdapterDescriptor {
   readonly adapterType: AcpAdapterType;
@@ -16,47 +11,16 @@ export interface AcpAdapterDescriptor {
   readonly label: string;
 }
 
-export const GROK_ACP_DESCRIPTOR: AcpAdapterDescriptor = {
-  adapterType: "grok-acp",
-  harness: "grok",
-  transport: "grok_acp",
-  label: "Grok ACP",
-};
+function acp(harness: AcpHarness, label: string): AcpAdapterDescriptor {
+  return { adapterType: `${harness}-acp`, harness, transport: `${harness}_acp`, label };
+}
 
-export const KIMI_ACP_DESCRIPTOR: AcpAdapterDescriptor = {
-  adapterType: "kimi-acp",
-  harness: "kimi",
-  transport: "kimi_acp",
-  label: "Kimi Code ACP",
-};
-
-export const CURSOR_ACP_DESCRIPTOR: AcpAdapterDescriptor = {
-  adapterType: "cursor-acp",
-  harness: "cursor",
-  transport: "cursor_acp",
-  label: "Cursor ACP",
-};
-
-export const OPENCODE_ACP_DESCRIPTOR: AcpAdapterDescriptor = {
-  adapterType: "opencode-acp",
-  harness: "opencode",
-  transport: "opencode_acp",
-  label: "OpenCode ACP",
-};
-
-export const DEVIN_ACP_DESCRIPTOR: AcpAdapterDescriptor = {
-  adapterType: "devin-acp",
-  harness: "devin",
-  transport: "devin_acp",
-  label: "Devin ACP",
-};
-
-export const ANTIGRAVITY_ACP_DESCRIPTOR: AcpAdapterDescriptor = {
-  adapterType: "antigravity-acp",
-  harness: "antigravity",
-  transport: "antigravity_acp",
-  label: "Google Antigravity",
-};
+export const GROK_ACP_DESCRIPTOR = acp("grok", "Grok ACP");
+export const KIMI_ACP_DESCRIPTOR = acp("kimi", "Kimi Code ACP");
+export const CURSOR_ACP_DESCRIPTOR = acp("cursor", "Cursor ACP");
+export const OPENCODE_ACP_DESCRIPTOR = acp("opencode", "OpenCode ACP");
+export const DEVIN_ACP_DESCRIPTOR = acp("devin", "Devin ACP");
+export const ANTIGRAVITY_ACP_DESCRIPTOR = acp("antigravity", "Google Antigravity");
 
 export const CODEX_CLI_BINARY_NAME = "codex";
 
@@ -131,9 +95,7 @@ export const DEFAULT_ATTACH_LOCAL_SESSION_TRANSPORT: ManagedLocalSessionTranspor
 export function isManagedLocalSessionTransport(
   transport: string | undefined,
 ): transport is ManagedLocalSessionTransport {
-  return transport === "codex_app_server"
-    || transport === "claude_stream_json"
-    || transport === "antigravity_acp";
+  return typeof transport === "string" && Object.hasOwn(MANAGED_LOCAL_SESSION_TRANSPORT_DESCRIPTORS, transport);
 }
 
 export function managedLocalSessionTransportDescriptor(
@@ -254,9 +216,7 @@ export function harnessSupportsForegroundPlacement(harness: AgentHarness): boole
 }
 
 export function foregroundNativeSurfaceForHarness(harness: AgentHarness): string | null {
-  if (harness === "codex") return "codex_app";
-  if (harness === "antigravity") return "antigravity_app";
-  return null;
+  return harnessSupportsForegroundPlacement(harness) ? `${harness}_app` : null;
 }
 
 export function transportUsesThreadId(transport: string | undefined): boolean {
@@ -290,7 +250,6 @@ export function harnessFailsClosedOnUnboundHeldSession(harness: string | undefin
 }
 
 export const ANTIGRAVITY_HARNESS = "antigravity" as const;
-export const ANTIGRAVITY_ACP_TRANSPORT = "antigravity_acp" as const;
 export const ANTIGRAVITY_ACP_ADAPTER_TYPE = "antigravity-acp" as const;
 
 export function isAntigravityHarness(value: string | null | undefined): value is "antigravity" {

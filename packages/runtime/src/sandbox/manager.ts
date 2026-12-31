@@ -1239,41 +1239,37 @@ export class SandboxManager {
           }
 
           const isTerminalLease =
-            Boolean(liveLease)
-            && (liveLease!.state === "released" || liveLease!.state === "failed" || liveLease!.state === "lost");
+            liveLease !== undefined
+            && (liveLease.state === "released" || liveLease.state === "failed" || liveLease.state === "lost");
 
           // Recover an expired `provisioning` (or stale network-only `reclaiming`) lease that
           // crashed after `network create` and before completing creation or finalization.
           const isRecoverableProvisioningCrash =
-            Boolean(liveLease)
-            && Boolean(preEnumLease)
-            && !liveLease!.resourceId
-            && !preEnumLease!.resourceId
-            && liveLease!.generation === preEnumLease!.generation
-            && liveLease!.revision === preEnumLease!.revision
+            liveLease !== undefined
+            && preEnumLease !== undefined
+            && !liveLease.resourceId
+            && !preEnumLease.resourceId
+            && liveLease.generation === preEnumLease.generation
+            && liveLease.revision === preEnumLease.revision
             && (
               (
-                liveLease!.state === "provisioning"
-                && preEnumLease!.state === "provisioning"
-                && !liveLease!.networkId
-                && !preEnumLease!.networkId
-                && net.generation === liveLease!.generation
-                && now >= Math.max(liveLease!.expiresAt, liveLease!.lastHeartbeatAt + 60_000)
+                liveLease.state === "provisioning"
+                && preEnumLease.state === "provisioning"
+                && !liveLease.networkId
+                && !preEnumLease.networkId
+                && net.generation === liveLease.generation
+                && now >= Math.max(liveLease.expiresAt, liveLease.lastHeartbeatAt + 60_000)
               )
               || (
-                liveLease!.state === "reclaiming"
-                && preEnumLease!.state === "reclaiming"
-                && (!liveLease!.networkId || liveLease!.networkId === net.networkId)
-                && net.generation <= liveLease!.generation
-                && now >= liveLease!.lastHeartbeatAt + 60_000
+                liveLease.state === "reclaiming"
+                && preEnumLease.state === "reclaiming"
+                && (!liveLease.networkId || liveLease.networkId === net.networkId)
+                && net.generation <= liveLease.generation
+                && now >= liveLease.lastHeartbeatAt + 60_000
               )
             );
 
           // Always preserve a network explicitly recorded on any other nonterminal lease.
-          if (liveLease && !isTerminalLease && !isRecoverableProvisioningCrash && liveLease.networkId === net.networkId) {
-            continue;
-          }
-
           if (liveLease && !isTerminalLease && !isRecoverableProvisioningCrash) {
             continue;
           }
@@ -1284,7 +1280,7 @@ export class SandboxManager {
             leaseId: net.leaseId,
             resourceId: net.networkId,
             reason: isRecoverableProvisioningCrash
-              ? `expired ${liveLease!.state} lease has orphaned sandbox network and no live containers`
+              ? `expired ${liveLease.state} lease has orphaned sandbox network and no live containers`
               : liveLease
                 ? `orphaned sandbox network for terminal lease (${liveLease.state})`
                 : "orphaned sandbox network with no matching lease record",

@@ -265,7 +265,7 @@ export function generateAthenaTurnPlan(
   const toolCalls: AthenaToolCallPlan[] = [];
   let totalToolBytes = 0;
   for (let i = 0; i < toolCount; i += 1) {
-    const toolName = TOOL_CYCLE[(turnIndex + i) % TOOL_CYCLE.length]!;
+    const toolName = TOOL_CYCLE[(turnIndex + i) % TOOL_CYCLE.length];
     const filePath = prng.pick(SYNTHETIC_PATHS);
     const isLarge =
       (options.forceLargeBody && i === 0)

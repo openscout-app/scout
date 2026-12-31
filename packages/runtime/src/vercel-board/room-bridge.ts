@@ -47,7 +47,7 @@ export function selectActiveVercelBoardLocalAgents(
   return out;
 }
 
-export interface VercelBoardRoomResolution {
+interface VercelBoardRoomResolution {
   readonly connectionId: string;
   readonly channel: string;
   readonly conversationId: string;

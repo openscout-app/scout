@@ -273,8 +273,8 @@ export function discoverToolUseSessionFiles(
     const stack: string[] = [root];
     const visitedDirs = new Set<string>();
 
-    while (stack.length > 0) {
-      const dir = stack.pop()!;
+    let dir: string | undefined;
+    while ((dir = stack.pop()) !== undefined) {
       const resolvedDir = resolve(dir);
       if (visitedDirs.has(resolvedDir)) continue;
       visitedDirs.add(resolvedDir);
@@ -413,80 +413,36 @@ export function readHarnessSidecarMetadata(
   };
 }
 
-const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "bash",
-  "run_command",
-  "exec_command",
-  "shell_command",
-  "shell",
-  "local_shell_call",
-  "local_shell",
-  "terminal",
-  "run_shell_command",
-  "execute_command",
-  "command_execution",
-  "exec",
-]);
-
-const FILE_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "read",
-  "read_file",
-  "view_file",
-  "view_file_outline",
-  "view_code_item",
-  "glob",
-  "find_by_name",
-  "list_dir",
-  "ls",
-  "read_notebook",
-  "read_resource",
-  "list_resources",
-]);
-
-const FILE_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "edit",
-  "write",
-  "multiedit",
-  "notebookedit",
-  "apply_patch",
-  "edit_file",
-  "write_file",
-  "write_to_file",
-  "replace_file_content",
-  "multi_replace_file_content",
-  "create_file",
-  "delete_file",
-  "patch",
-]);
-
-const SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "grep",
-  "grep_search",
-  "ripgrep",
-  "codebase_search",
-  "search_web",
-  "websearch",
-  "web_search",
-  "webfetch",
-  "web_fetch",
-  "read_url_content",
-  "find_files",
-]);
-
-const AGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "agent",
-  "task",
-  "invoke_subagent",
-  "define_subagent",
-  "manage_subagents",
-  "send_message",
-  "spawn_agent",
-  "wait_agent",
-  "swarm",
-  "skill",
-  "subagent",
-  "run_workflow",
-]);
+const toolCategories = new Map<string, ToolCategory>();
+for (const [category, names] of [
+  ["shell", [
+    "bash", "run_command", "exec_command", "shell_command", "shell",
+    "local_shell_call", "local_shell", "terminal", "run_shell_command", "execute_command",
+    "command_execution", "exec",
+  ]],
+  ["file_read", [
+    "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+    "glob", "find_by_name", "list_dir", "ls", "read_notebook",
+    "read_resource", "list_resources",
+  ]],
+  ["file_write", [
+    "edit", "write", "multiedit", "notebookedit", "apply_patch",
+    "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
+    "create_file", "delete_file", "patch",
+  ]],
+  ["search", [
+    "grep", "grep_search", "ripgrep", "codebase_search", "search_web",
+    "websearch", "web_search", "webfetch", "web_fetch", "read_url_content",
+    "find_files",
+  ]],
+  ["agent", [
+    "agent", "task", "invoke_subagent", "define_subagent", "manage_subagents",
+    "send_message", "spawn_agent", "wait_agent", "swarm", "skill",
+    "subagent", "run_workflow",
+  ]],
+] as const) {
+  for (const name of names) toolCategories.set(name, category);
+}
 
 export function normalizeToolName(
   rawName: string,
@@ -555,19 +511,7 @@ export function classifyToolCategory(
   toolName: string,
   mcpServer: string | null,
 ): ToolCategory {
-  if (mcpServer) return "mcp";
-  const lower = toolName.toLowerCase();
-  if (SHELL_TOOL_NAMES.has(lower)) return "shell";
-  if (FILE_READ_TOOL_NAMES.has(lower)) return "file_read";
-  if (FILE_WRITE_TOOL_NAMES.has(lower)) return "file_write";
-  if (SEARCH_TOOL_NAMES.has(lower)) return "search";
-  if (AGENT_TOOL_NAMES.has(lower)) return "agent";
-  return "other";
-}
-
-function isShellExecutionTool(toolName: string, mcpServer: string | null): boolean {
-  if (mcpServer) return false;
-  return SHELL_TOOL_NAMES.has(toolName.toLowerCase());
+  return mcpServer ? "mcp" : toolCategories.get(toolName.toLowerCase()) ?? "other";
 }
 
 /**
@@ -589,7 +533,7 @@ function tokenizeShellCommand(command: string): string[] {
   };
 
   for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
+    const ch = command[i];
     if (escaped) {
       current += ch;
       escaped = false;
@@ -652,7 +596,7 @@ function extractBinaryFromTokens(tokens: string[], depth = 0): string | null {
 
   let idx = 0;
   while (idx < tokens.length) {
-    const tok = tokens[idx]!;
+    const tok = tokens[idx];
     if (tok === "&&" || tok === "||" || tok === ";" || tok === "|") {
       idx += 1;
       continue;
@@ -680,11 +624,11 @@ function extractBinaryFromTokens(tokens: string[], depth = 0): string | null {
     // Unwrap `sh/bash/zsh -lc "..."` or `-c "..."`
     if (SHELL_WRAPPERS.has(base)) {
       let argIdx = idx + 1;
-      while (argIdx < tokens.length && tokens[argIdx]!.startsWith("-")) {
-        const flag = tokens[argIdx]!;
+      while (argIdx < tokens.length && tokens[argIdx].startsWith("-")) {
+        const flag = tokens[argIdx];
         argIdx += 1;
         if (/^-[a-zA-Z]*c$/u.test(flag) && argIdx < tokens.length) {
-          const inner = extractBinaryFromTokens(tokenizeShellCommand(tokens[argIdx]!), depth + 1);
+          const inner = extractBinaryFromTokens(tokenizeShellCommand(tokens[argIdx]), depth + 1);
           if (inner) return inner;
         }
       }
@@ -695,7 +639,7 @@ function extractBinaryFromTokens(tokens: string[], depth = 0): string | null {
     if (base === "env") {
       idx += 1;
       while (idx < tokens.length) {
-        const next = tokens[idx]!;
+        const next = tokens[idx];
         if (next === "-u" || next === "-C" || next === "-S") {
           idx += 2;
           continue;
@@ -711,15 +655,15 @@ function extractBinaryFromTokens(tokens: string[], depth = 0): string | null {
 
     if (base === "timeout" || base === "gtimeout") {
       idx += 1;
-      while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
-        const flag = tokens[idx]!;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        const flag = tokens[idx];
         idx += 1;
         if (flag === "-k" || flag === "-s" || flag === "--signal" || flag === "--kill-after") {
           idx += 1;
         }
       }
       // Skip duration token (e.g. "30", "30s", "5m")
-      if (idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/u.test(tokens[idx]!)) {
+      if (idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/u.test(tokens[idx])) {
         idx += 1;
       }
       continue;
@@ -727,8 +671,8 @@ function extractBinaryFromTokens(tokens: string[], depth = 0): string | null {
 
     if (base === "sudo" || base === "nohup" || base === "time" || base === "command" || base === "exec" || base === "nice") {
       idx += 1;
-      while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
-        const flag = tokens[idx]!;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        const flag = tokens[idx];
         idx += 1;
         if ((base === "sudo" && (flag === "-u" || flag === "-g")) || (base === "nice" && flag === "-n")) {
           idx += 1;
@@ -808,7 +752,7 @@ export function extractCommandBin(
   mcpServer: string | null,
   rawInput: unknown,
 ): string | null {
-  if (!isShellExecutionTool(toolName, mcpServer)) return null;
+  if (classifyToolCategory(toolName, mcpServer) !== "shell") return null;
   const rawCommand = extractRawShellCommand(toolName, rawInput);
   if (!rawCommand) return null;
 
@@ -1205,44 +1149,23 @@ function extractGenericRecord(
   return { calls, statusUpdates: [] };
 }
 
+const extractors = {
+  claude: extractClaudeRecord,
+  codex: extractCodexRecord,
+  antigravity: extractAntigravityRecord,
+  kimi: extractKimiRecord,
+  grok: extractGrokRecord,
+  pi: extractPiRecord,
+  opencode: extractGenericRecord,
+} satisfies Record<ToolUseHarness, typeof extractGenericRecord>;
+
 export function extractToolUseFromJsonRecord(
   harness: ToolUseHarness,
   obj: Record<string, unknown>,
   ctx: FileExtractionContext,
 ): ExtractedLineResult {
-  let result: ExtractedLineResult;
-  switch (harness) {
-    case "claude":
-      result = extractClaudeRecord(obj, ctx);
-      break;
-    case "codex":
-      result = extractCodexRecord(obj, ctx);
-      break;
-    case "antigravity":
-      result = extractAntigravityRecord(obj, ctx);
-      break;
-    case "kimi":
-      result = extractKimiRecord(obj, ctx);
-      break;
-    case "grok":
-      result = extractGrokRecord(obj, ctx);
-      break;
-    case "pi":
-      result = extractPiRecord(obj, ctx);
-      break;
-    case "opencode":
-      result = extractGenericRecord(obj, ctx);
-      break;
-  }
-
-  if (result.calls.length === 0 && result.statusUpdates.length === 0) {
-    const fallback = extractGenericRecord(obj, ctx);
-    if (fallback.calls.length > 0) {
-      return {
-        ...result,
-        calls: fallback.calls,
-      };
-    }
-  }
-  return result;
+  const extract = extractors[harness];
+  const result = extract(obj, ctx);
+  return extract === extractGenericRecord || result.calls.length || result.statusUpdates.length
+    ? result : extractGenericRecord(obj, ctx);
 }

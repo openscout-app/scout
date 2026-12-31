@@ -26,7 +26,7 @@ type Request = ScoutDeliverRequest & { requestId: string };
 /** Where the runtime dies while it handles a delivery. */
 type Crash = "before the receipt" | "with no trace" | "before the receipt settles" | "after acceptance";
 const never = () => new Promise<never>(() => {});
-const gate = () => { let open!: () => void; const opened = new Promise<void>(resolve => { open = resolve; }); return { open, opened }; };
+const gate = () => { const { promise: opened, resolve: open } = Promise.withResolvers<void>(); return { open, opened }; };
 
 async function runtime(options: { lead?: string; tasks?: number; plans?: string[] } = {}) {
   const dir = testTempDir("scout-board-lead-");
@@ -40,7 +40,7 @@ async function runtime(options: { lead?: string; tasks?: number; plans?: string[
   const resolved: string[] = [];
   const requests: Request[] = [];
   const hooks: { crash?: Crash; crashed?: () => void; beforeSend?: (request: Request) => Promise<void>; afterSend?: () => void; writing?: () => Promise<void> } = {};
-  const die = (at: Crash) => { if (hooks.crash !== at) return; hooks.crash = undefined; hooks.crashed!(); return never(); };
+  const die = (at: Crash) => { if (hooks.crash !== at) return; hooks.crash = undefined; hooks.crashed(); return never(); };
 
   function open() {
     const db = openControlPlaneSqliteDatabase(join(dir, "control.sqlite"), { create: true }) as ControlPlaneSqliteTransactionalDatabase;
@@ -75,7 +75,7 @@ async function runtime(options: { lead?: string; tasks?: number; plans?: string[
       acceptInvocation: async (invocation, message) => {
         await die("with no trace");
         const flight: FlightRecord = { id: `flight-${accepted.length + 1}`, invocationId: invocation.id, requesterId: invocation.requesterId, targetAgentId: invocation.targetAgentId, state: "waking", startedAt: now };
-        accepted.push(structuredClone({ invocation, message: messageWithAcceptedFlight(message!, flight) }));
+        accepted.push(structuredClone({ invocation, message: messageWithAcceptedFlight(message, flight) }));
         await die("before the receipt settles");
         return flight;
       },
@@ -117,9 +117,9 @@ async function runtime(options: { lead?: string; tasks?: number; plans?: string[
   const h = {
     board, reachable, accepted, dispatched, resolved, requests, hooks, tasks, plan, pump,
     get live() { return live; },
-    finish: (index: number, ids = tasks) => board.completeAs(ids[index]!, board.principal, `Result ${index + 1}`),
+    finish: (index: number, ids = tasks) => board.completeAs(ids[index], board.principal, `Result ${index + 1}`),
     setLead: (lead: string | null, planId = "p") => live.service.setLead({ actorId: "operator", connectionId: "c1", planId, lead }),
-    status: async (planId = "p") => (await live.service.dispatcherStatus("c1")).leads.find(plan => plan.planId === planId)!,
+    status: async (planId = "p") => (await live.service.dispatcherStatus("c1")).leads.find(plan => plan.planId === planId),
     /** Kill the runtime at a point in the next delivery: nothing after it runs, and nothing is let go. */
     async crash(at: Crash, whileDown?: () => void) {
       const reached = gate();
@@ -159,7 +159,7 @@ test("results a stale lead was refused go to the lead the operator names next, o
   const h = await runtime({ lead: "agent-stale" });
   h.finish(0);
   await h.pump();
-  expect((await h.live.receipts.get("operator", h.requests[0]!.requestId, "deliver"))!.result).toMatchObject({ accepted: false });
+  expect((await h.live.receipts.get("operator", h.requests[0].requestId, "deliver")).result).toMatchObject({ accepted: false });
   h.finish(1);
   await h.pump();
   await h.restart();
@@ -193,7 +193,7 @@ test("an acceptance whose answer was lost is replayed as sent, and a later resul
   expect(await h.status()).toMatchObject({ lastError: "the answer was lost" });
   h.finish(1);
   await expectSettled(h, [["agent-new", 1], ["agent-new", 2, "end"]]);
-  expect(h.requests[1]).toEqual(h.requests[0]!);
+  expect(h.requests[1]).toEqual(h.requests[0]);
 });
 
 test.each(["before the receipt", "before the receipt settles", "after acceptance"] as const)("a runtime killed %s tells the lead each result once after it restarts", async at => {
@@ -201,7 +201,7 @@ test.each(["before the receipt", "before the receipt settles", "after acceptance
   h.finish(0);
   await h.crash(at, () => h.finish(1));
   await expectSettled(h, [["agent-new", 1], ["agent-new", 2, "end"]]);
-  expect(h.requests[1]).toEqual(h.requests[0]!);
+  expect(h.requests[1]).toEqual(h.requests[0]);
 });
 
 test("a notice that never ran is closed before the replaced lead's results go to the new one", async () => {
@@ -212,7 +212,7 @@ test("a notice that never ran is closed before the replaced lead's results go to
   await h.setLead("agent-new");
   await expectSettled(h, [["agent-new", 1, 2, "end"]]);
   // Even a late copy of the first request cannot reach the lead the operator removed.
-  await expect(h.live.acceptance.accept(h.requests[0]!)).rejects.toThrow();
+  await expect(h.live.acceptance.accept(h.requests[0])).rejects.toThrow();
   expect(h.resolved).toEqual(["agent-new"]);
 });
 
@@ -238,7 +238,7 @@ test.each(["agent-new", "agent-old"])("a notice with an unknown outcome is never
   expect(h.accepted).toEqual([]);
   expect(h.resolved).toEqual(["agent-old"]);
   expect(await h.status()).toMatchObject({ done: false, lastError: expect.stringContaining("request_outcome_unknown") });
-  expect(await h.live.receipts.get("operator", h.requests[0]!.requestId, "deliver")).toMatchObject({ state: "unknown" });
+  expect(await h.live.receipts.get("operator", h.requests[0].requestId, "deliver")).toMatchObject({ state: "unknown" });
 });
 
 test("a lead replaced while its notice is being written gets nothing", async () => {
@@ -290,7 +290,7 @@ test("new work on a finished plan survives a lead pass before the next feed read
   await h.pump();
   expect((await h.status()).done).toBe(false);
   expect((await h.status("other")).done).toBe(true);
-  h.board.completeAs(added[0]!, h.board.principal, "Result 2");
+  h.board.completeAs(added[0], h.board.principal, "Result 2");
   await expectSettled(h, [["agent-new", 1, "end"], ["agent-new", 1, "end"], ["agent-new", 2, "end"]]);
 });
 
@@ -321,11 +321,11 @@ test.each([[25, [25]], [26, [25, 1]], [50, [25, 25]]])("%i results close the pla
 /** Leave what an older build left: `sent` handled under the request ID it derived, and no notice on the plan. */
 async function olderBuild(h: Awaited<ReturnType<typeof runtime>>, sent: (request: Request) => Request = request => request, crash?: Crash) {
   await h.crash("before the receipt");
-  const first = h.live.db.query<{ seq: number }>("SELECT MIN(rowid) AS seq FROM vercel_board_task_events WHERE rowid > ?1 LIMIT 1").get((await h.status()).cursor)!.seq;
-  expect(h.requests[0]!.requestId).toBe(vercelBoardScopedId("vercel-board-lead", "c1", "p", String(first)));
+  const first = h.live.db.query<{ seq: number }>("SELECT MIN(rowid) AS seq FROM vercel_board_task_events WHERE rowid > ?1 LIMIT 1").get((await h.status()).cursor).seq;
+  expect(h.requests[0].requestId).toBe(vercelBoardScopedId("vercel-board-lead", "c1", "p", String(first)));
   const crashed = gate();
   Object.assign(h.hooks, { crash, crashed: crashed.open });
-  await Promise.race([h.live.acceptance.accept(sent(h.requests[0]!)), crashed.opened]);
+  await Promise.race([h.live.acceptance.accept(sent(h.requests[0])), crashed.opened]);
   h.resolved.splice(0);
   await h.restart(db => db.exec(`
     ALTER TABLE vercel_board_leads DROP COLUMN pending_json;
@@ -334,7 +334,7 @@ async function olderBuild(h: Awaited<ReturnType<typeof runtime>>, sent: (request
   `));
 }
 const withoutCount = (request: Request): Request => {
-  const { vercelBoardEventCount: _, vercelBoardEvents: __, ...messageMetadata } = request.messageMetadata!;
+  const { vercelBoardEventCount: _, vercelBoardEvents: __, ...messageMetadata } = request.messageMetadata;
   return { ...request, messageMetadata };
 };
 
@@ -344,7 +344,7 @@ test.each([
   ["never settled, though the runtime committed the notice", undefined, "before the receipt settles"],
 ] as const)("after an upgrade, a result is not told again when the older build's receipt %s", async (_name, sent, crash) => {
   const h = await runtime();
-  h.board.completeAs(h.tasks[0]!, h.board.principal, `Result 1\n- Task ${h.tasks[1]} "related work" is due next.`);
+  h.board.completeAs(h.tasks[0], h.board.principal, `Result 1\n- Task ${h.tasks[1]} "related work" is due next.`);
   await olderBuild(h, sent, crash);
   h.finish(1);
   await expectSettled(h, [["agent-new", 1], ["agent-new", 2, "end"]]);
@@ -352,10 +352,10 @@ test.each([
 
 test.each([["counts its events", undefined], ["is from before events were counted", withoutCount]])("after an upgrade, a task that moves again after the older build told it is told again when the receipt %s", async (_name, sent) => {
   const h = await runtime({ tasks: 1 });
-  h.board.editAsOther(h.tasks[0]!, "p task 1");
+  h.board.editAsOther(h.tasks[0], "p task 1");
   await olderBuild(h, sent);
-  expect(h.accepted[0]!.invocation.task).toContain("waits on the operator");
-  h.board.liftHold(h.tasks[0]!);
+  expect(h.accepted[0].invocation.task).toContain("waits on the operator");
+  h.board.liftHold(h.tasks[0]);
   h.finish(0);
   await expectSettled(h, [["agent-new"], ["agent-new", 1, "end"]]);
 });

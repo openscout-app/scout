@@ -203,7 +203,7 @@ export async function resolveLeaseBindHost(
       `OPENSCOUT_EGRESS_BIND_ALIAS '${config.bindAlias}' must resolve to exactly one local interface address (matched ${matched.length}).`,
     );
   }
-  const resolvedIp = matched[0]!;
+  const resolvedIp = matched[0];
   if (
     config.bindHost
     && !isWildcardBindHost(config.bindHost)

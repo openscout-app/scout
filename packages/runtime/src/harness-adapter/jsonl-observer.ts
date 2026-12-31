@@ -255,7 +255,7 @@ function classifyKind(
   const colonIdx = nativeType.indexOf(":");
   if (colonIdx !== -1) {
     const suffix = nativeType.slice(colonIdx + 1);
-    if (kindMap[suffix]) return kindMap[suffix]!;
+    if (kindMap[suffix]) return kindMap[suffix];
   }
   return "other";
 }

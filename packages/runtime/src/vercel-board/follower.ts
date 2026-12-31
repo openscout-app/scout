@@ -4,7 +4,7 @@ import { VercelBoardMirror, vercelBoardDerivedHandoffs, vercelBoardHandoffOf, ve
 import type { VercelBoardStore } from "./store.js";
 import type { VercelBoardWireMessage } from "./wire.js";
 
-export interface VercelBoardFollowerDeps {
+interface VercelBoardFollowerDeps {
   connection: Pick<VercelBoardConnectionConfig, "id" | "principal" | "profile">;
   transport: VercelBoardTransport;
   store: VercelBoardStore;
@@ -43,7 +43,7 @@ export class VercelBoardBoardChangedError extends Error {
 }
 
 /** A numeric feed cursor that went back: a board's feed only moves forward, so this is another board. */
-export function vercelBoardCursorWentBack(stored: string, answered: string): boolean {
+function vercelBoardCursorWentBack(stored: string, answered: string): boolean {
   if (!/^\d{1,30}$/.test(stored) || !/^\d{1,30}$/.test(answered)) return false;
   return BigInt(answered) < BigInt(stored);
 }
@@ -84,75 +84,39 @@ export class VercelBoardFollower {
   async verifyBoard(channels: readonly string[]): Promise<void> {
     const { connection, transport, mirror } = this.deps;
     const sample = channels.flatMap(channel => mirror.window(connection.id, channel, 2))
-      .filter(message => !message.deleted && typeof message.createdAt === "number")
+      .filter((message): message is typeof message & { createdAt: number } => !message.deleted && typeof message.createdAt === "number")
       .slice(-3);
     for (const known of sample) {
       const current = await transport.message(known.id);
       const createdAt = current?.createdAt ? Date.parse(current.createdAt) : NaN;
       if (current && Number.isFinite(createdAt) && createdAt !== known.createdAt) {
-        throw new VercelBoardBoardChangedError(`message ${known.id} on the board was created at ${current.createdAt}, but the one Scout copied was created at ${new Date(known.createdAt!).toISOString()}`);
+        throw new VercelBoardBoardChangedError(`message ${known.id} on the board was created at ${current.createdAt}, but the one Scout copied was created at ${new Date(known.createdAt).toISOString()}`);
       }
     }
   }
 
   /** One read of the feed. Returns the number of messages it changed. */
-  async step(channel: string, options: { wait?: number; signal?: AbortSignal } = {}): Promise<number> {
-    const { connection, store, transport } = this.deps;
-    const stored = store.cursor(connection.id, channel);
-    if (!stored) return this.backfill(channel, "backfilling");
-    if (this.now() - stored.updatedAt > FEED_RETENTION_MS) return this.backfill(channel, "re_reading");
-    let answer;
-    try {
-      answer = await transport.events({ channel, after: stored.cursor, wait: options.wait, signal: options.signal });
-    } catch (error) {
-      // The feed no longer has our cursor. Read the channel again; do not replay.
-      if (error instanceof VercelBoardHttpError && error.code === "invalid_cursor") {
-        await this.verifyBoard([channel]);
-        return this.backfill(channel, "re_reading");
-      }
-      throw error;
-    }
-    if (vercelBoardCursorWentBack(stored.cursor, answer.cursor)) {
-      throw new VercelBoardBoardChangedError(`the board's feed went back from cursor ${stored.cursor} to ${answer.cursor}`);
-    }
-    const read: Read = { messages: new Map(), deleted: new Map(), events: [] };
-    const fetch = new Set<string>();
-    for (const event of answer.events) {
-      if (event.message) keepNewest(read.messages, event.message);
-      else if (event.type === "message.deleted") {
-        const id = idOf(event.payload);
-        if (id) read.deleted.set(id, channel);
-      } else if (event.type.startsWith("task.") || event.type.startsWith("message.")) {
-        const id = idOf(event.payload);
-        if (id) fetch.add(id);
-      }
-      const handoff = vercelBoardHandoffOf(connection.id, channel, event, this.now());
-      if (handoff) read.events.push(handoff);
-    }
-    for (const id of fetch) {
-      if (read.messages.has(id) || read.deleted.has(id)) continue;
-      const message = await transport.message(id);
-      if (message?.id === id) keepNewest(read.messages, message);
-    }
-    return this.commit(channel, stored.cursor, answer.cursor, read, answer.events.length > 0);
+  step(channel: string, options: { wait?: number; signal?: AbortSignal } = {}) {
+    return this.poll([channel], options, channel);
   }
 
-  /**
-   * One read of the board-wide feed (`GET /events?after=...&wait=...` with no
-   * `channel` filter), used when `followMode` is `"board"`.
-   */
-  async stepBoard(channels: readonly string[], options: { wait?: number; signal?: AbortSignal } = {}): Promise<number> {
+  stepBoard(channels: readonly string[], options: { wait?: number; signal?: AbortSignal } = {}) {
+    return this.poll(channels, options);
+  }
+
+  private async poll(channels: readonly string[], options: { wait?: number; signal?: AbortSignal }, channel?: string): Promise<number> {
+    const cursorKey = channel ?? VERCEL_BOARD_BOARD_CURSOR_CHANNEL;
     const { connection, store, transport } = this.deps;
-    const stored = store.cursor(connection.id, VERCEL_BOARD_BOARD_CURSOR_CHANNEL);
-    if (!stored) return this.backfillBoard(channels, "backfilling");
-    if (this.now() - stored.updatedAt > FEED_RETENTION_MS) return this.backfillBoard(channels, "re_reading");
+    const stored = store.cursor(connection.id, cursorKey);
+    if (!stored) return this.seed(channels, "backfilling", channel);
+    if (this.now() - stored.updatedAt > FEED_RETENTION_MS) return this.seed(channels, "re_reading", channel);
     let answer;
     try {
-      answer = await transport.events({ after: stored.cursor, wait: options.wait, signal: options.signal });
+      answer = await transport.events({ ...(channel === undefined ? {} : { channel }), after: stored.cursor, wait: options.wait, signal: options.signal });
     } catch (error) {
       if (error instanceof VercelBoardHttpError && error.code === "invalid_cursor") {
         await this.verifyBoard(channels);
-        return this.backfillBoard(channels, "re_reading");
+        return this.seed(channels, "re_reading", channel);
       }
       throw error;
     }
@@ -162,7 +126,7 @@ export class VercelBoardFollower {
     const read: Read = { messages: new Map(), deleted: new Map(), events: [] };
     const fetch = new Set<string>();
     for (const event of answer.events) {
-      const eventChannel = event.message?.channel
+      const eventChannel = channel ?? event.message?.channel
         ?? (typeof event.payload.channel === "string" && event.payload.channel ? event.payload.channel : VERCEL_BOARD_BOARD_CURSOR_CHANNEL);
       if (event.message) keepNewest(read.messages, event.message);
       else if (event.type === "message.deleted") {
@@ -180,28 +144,35 @@ export class VercelBoardFollower {
       const message = await transport.message(id);
       if (message?.id === id) keepNewest(read.messages, message);
     }
-    return this.commit(VERCEL_BOARD_BOARD_CURSOR_CHANNEL, stored.cursor, answer.cursor, read, answer.events.length > 0);
+    return this.commit(cursorKey, stored.cursor, answer.cursor, read, answer.events.length > 0);
   }
 
-  /** Bulk backfill across channels before starting board-wide polling. Never fires `messagesCommitted`. */
-  async backfillBoard(channels: readonly string[], state: "backfilling" | "re_reading" = "backfilling"): Promise<number> {
+  backfillBoard(channels: readonly string[], state: "backfilling" | "re_reading" = "backfilling") {
+    return this.seed(channels, state);
+  }
+
+  backfill(channel: string, state: "backfilling" | "re_reading" = "backfilling") {
+    return this.seed([channel], state, channel);
+  }
+
+  // Capture the head before reading the snapshot. Versions drop repeats when
+  // polling resumes there. Backfill never wakes agents.
+  private async seed(channels: readonly string[], state: "backfilling" | "re_reading", filter?: string): Promise<number> {
     const { connection, store, transport, mirror } = this.deps;
-    this.deps.phase?.(VERCEL_BOARD_BOARD_CURSOR_CHANNEL, state);
-    for (const channel of channels) this.deps.phase?.(channel, state);
+    const cursorKey = filter ?? VERCEL_BOARD_BOARD_CURSOR_CHANNEL;
+    const phase = (next: typeof state | "mirrored") => {
+      this.deps.phase?.(cursorKey, next);
+      if (filter === undefined) for (const channel of channels) this.deps.phase?.(channel, next);
+    };
+    phase(state);
     try {
-      const from = store.cursor(connection.id, VERCEL_BOARD_BOARD_CURSOR_CHANNEL)?.cursor ?? null;
-      const head = await transport.events({ wait: 0 });
+      const from = store.cursor(connection.id, cursorKey)?.cursor ?? null;
+      const head = await transport.events({ ...(filter === undefined ? {} : { channel: filter }), wait: 0 });
       const read: Read = { messages: new Map(), deleted: new Map(), events: [] };
       for (const channel of channels) {
         const page = await transport.channelMessages({ channel, limit: BACKFILL_MESSAGES });
         for (const message of page.messages) keepNewest(read.messages, message);
-        let after: string | undefined;
-        for (let pageIndex = 0; pageIndex < TASK_LIST_PAGES; pageIndex++) {
-          const list = await transport.tasks({ channel, after });
-          for (const message of list.tasks) keepNewest(read.messages, message);
-          if (!list.cursor || !list.tasks.length || list.cursor === after) break;
-          after = list.cursor;
-        }
+        await this.readTasks(channel, read.messages);
         for (const id of mirror.openTasks(connection.id, channel)) {
           if (read.messages.has(id)) continue;
           const message = await transport.message(id);
@@ -212,47 +183,19 @@ export class VercelBoardFollower {
       const roots = [...read.messages.values()].filter(message => message.task && message.re === null);
       const known = mirror.tasksWithEvents(connection.id, roots.map(root => root.id));
       for (const root of roots) if (!known.has(root.id)) read.events.push(...vercelBoardDerivedHandoffs(connection.id, root, this.now()));
-      return await this.commit(VERCEL_BOARD_BOARD_CURSOR_CHANNEL, from, head.cursor, read, false);
+      return await this.commit(cursorKey, from, head.cursor, read, false);
     } finally {
-      this.deps.phase?.(VERCEL_BOARD_BOARD_CURSOR_CHANNEL, "mirrored");
-      for (const channel of channels) this.deps.phase?.(channel, "mirrored");
+      phase("mirrored");
     }
   }
 
-  /**
-   * Read the channel in bulk: take the feed's head first, then the newest
-   * messages in one call and the task list, then each open task the copy
-   * holds that both omitted. Following starts at that head, so nothing after
-   * it is missed; versions drop what the head's events repeat.
-   */
-  async backfill(channel: string, state: "backfilling" | "re_reading" = "backfilling"): Promise<number> {
-    const { connection, store, transport, mirror } = this.deps;
-    this.deps.phase?.(channel, state);
-    try {
-      const from = store.cursor(connection.id, channel)?.cursor ?? null;
-      const head = await transport.events({ channel, wait: 0 });
-      const read: Read = { messages: new Map(), deleted: new Map(), events: [] };
-      const page = await transport.channelMessages({ channel, limit: BACKFILL_MESSAGES });
-      for (const message of page.messages) keepNewest(read.messages, message);
-      let after: string | undefined;
-      for (let pageIndex = 0; pageIndex < TASK_LIST_PAGES; pageIndex++) {
-        const list = await transport.tasks({ channel, after });
-        for (const message of list.tasks) keepNewest(read.messages, message);
-        if (!list.cursor || !list.tasks.length || list.cursor === after) break;
-        after = list.cursor;
-      }
-      for (const id of mirror.openTasks(connection.id, channel)) {
-        if (read.messages.has(id)) continue;
-        const message = await transport.message(id);
-        if (message?.id === id) keepNewest(read.messages, message);
-        else if (!message) read.deleted.set(id, channel);
-      }
-      const roots = [...read.messages.values()].filter(message => message.task && message.re === null);
-      const known = mirror.tasksWithEvents(connection.id, roots.map(root => root.id));
-      for (const root of roots) if (!known.has(root.id)) read.events.push(...vercelBoardDerivedHandoffs(connection.id, root, this.now()));
-      return await this.commit(channel, from, head.cursor, read, false);
-    } finally {
-      this.deps.phase?.(channel, "mirrored");
+  private async readTasks(channel: string, roots: Read["messages"]) {
+    let after: string | undefined;
+    for (let pageIndex = 0; pageIndex < TASK_LIST_PAGES; pageIndex++) {
+      const list = await this.deps.transport.tasks({ channel, after });
+      for (const message of list.tasks) keepNewest(roots, message);
+      if (!list.cursor || !list.tasks.length || list.cursor === after) break;
+      after = list.cursor;
     }
   }
 
@@ -262,15 +205,9 @@ export class VercelBoardFollower {
    * what happened in between.
    */
   async refresh(channel: string): Promise<number> {
-    const { connection, transport, mirror } = this.deps;
+    const { connection, mirror } = this.deps;
     const roots = new Map<string, VercelBoardWireMessage>();
-    let after: string | undefined;
-    for (let pageIndex = 0; pageIndex < TASK_LIST_PAGES; pageIndex++) {
-      const list = await transport.tasks({ channel, after });
-      for (const message of list.tasks) keepNewest(roots, message);
-      if (!list.cursor || !list.tasks.length || list.cursor === after) break;
-      after = list.cursor;
-    }
+    await this.readTasks(channel, roots);
     const newer = [...roots.values()].filter(root => root.version > (mirror.version(connection.id, root.id) ?? -1));
     if (!newer.length) return 0;
     await this.deps.apply(newer.filter(root => root.task));

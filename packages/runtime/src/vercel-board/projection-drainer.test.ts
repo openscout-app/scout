@@ -64,9 +64,9 @@ test("one consistent seed precedes feed and reread pages; root, task and cursor 
   expect(queue()).toHaveLength(3);
   expect(drain(1)).toBe(1);
   expect(peer.readAdapterCursor(origin, scope)).toBe("1");
-  const message = peer.list({ coll: "message" })[0]!;
-  const work = peer.list({ coll: "work" })[0]!;
-  const event = peer.list({ workId: work.id, coll: "work_event" })[0]!;
+  const message = peer.list({ coll: "message" })[0];
+  const work = peer.list({ coll: "work" })[0];
+  const event = peer.list({ workId: work.id, coll: "work_event" })[0];
   expect(new Set([message.id, work.id, event.id]).size).toBe(3);
   expect(message.record).toMatchObject({ body: "Review", workId: work.id });
   expect(work.record).toMatchObject({ rootMessageId: message.id, title: "Review", status: "working" });
@@ -155,7 +155,7 @@ test("retirement fences stale writers and restarts, retries cleanup, and isolate
   mirror.upsert("board", root, "board");
   mirror.recordEvents([handoff]);
   drain();
-  const oldId = peer.list({ coll: "work" })[0]!.id;
+  const oldId = peer.list({ coll: "work" })[0].id;
   mirror.upsert("board", { ...root, version: 100 }, "board");
   const other = { connectionId: "other", generation: "other" };
   new ProjectingVercelBoardMirror(db, other).upsert("other", root, "board");
@@ -175,7 +175,7 @@ test("retirement fences stale writers and restarts, retries cleanup, and isolate
   expect(() => mirror.tombstone("board", "42", "dev")).toThrow("retired");
   expect(() => drain()).toThrow("retired");
   expect(drainVercelProjectionQueue(db, fresh, peer)).toBe(1);
-  expect(peer.list({ coll: "work" })[0]!.id).not.toBe(oldId);
+  expect(peer.list({ coll: "work" })[0].id).not.toBe(oldId);
   expect(peer.list({ originNodeId: "vercel:gen2" })).toHaveLength(3);
   expect(drainVercelProjectionQueue(db, other, peer)).toBe(1);
 });

@@ -382,7 +382,7 @@ export async function antigravitySessionLockOwner(
     heldByDesktopApp: desktopPids.length > 0,
     desktopPids,
     cliPids,
-    appDataDir: held ? (matchedDir ?? existingLocks[0]!.appDataDir) : null,
+    appDataDir: held ? (matchedDir ?? existingLocks[0].appDataDir) : null,
   };
 }
 

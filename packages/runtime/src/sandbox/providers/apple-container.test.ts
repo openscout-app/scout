@@ -111,7 +111,7 @@ describe("AppleContainerSandboxProvider", () => {
     expect(handle.declared.network.enforcement.trust).toBe("enforced");
     expect(handle.declared.network.hostLoopbackReachable).toBe(false);
 
-    const createCall = calls[0]!;
+    const createCall = calls[0];
     expect(createCall.timeoutMs).toBe(120_000);
     expect(createCall.args).toContain("--init");
     expect(createCall.args).toContain("--cap-drop");
@@ -125,7 +125,7 @@ describe("AppleContainerSandboxProvider", () => {
     expect(createCall.args).toContain("2");
     expect(createCall.args).toContain("--memory");
     expect(createCall.args).toContain("1024M");
-    expect(calls[1]!.args).toEqual(["start", "scout-sbx-lease-apple-1-g2"]);
+    expect(calls[1].args).toEqual(["start", "scout-sbx-lease-apple-1-g2"]);
 
     // Verify rollback uses `delete --force` when `start` fails.
     const rollbackCalls: string[][] = [];
@@ -294,7 +294,6 @@ describe("AppleContainerSandboxProvider", () => {
 
     // Mid-transfer stdin failure MUST kill the child (SIGKILL) and await exitCode (reap).
     let killedWith: string | undefined;
-    let resolveExit!: (code: number) => void;
     let reaped = false;
     provider.exec = async (): Promise<SandboxProcess> => {
       execCount += 1;
@@ -309,12 +308,7 @@ describe("AppleContainerSandboxProvider", () => {
         end() {},
         destroy() {},
       });
-      const exitCode = new Promise<number>((resolve) => {
-        resolveExit = (code) => {
-          reaped = true;
-          resolve(code);
-        };
-      });
+      const { promise: exitCode, resolve: resolveExit } = Promise.withResolvers<number>();
       return {
         stdin: fakeStdin,
         stdout: null,
@@ -322,6 +316,7 @@ describe("AppleContainerSandboxProvider", () => {
         exitCode,
         kill(signal?: string) {
           killedWith = signal;
+          reaped = true;
           resolveExit(137);
         },
       };
@@ -336,7 +331,7 @@ describe("AppleContainerSandboxProvider", () => {
     let receivedBytes = 0;
     provider.exec = async (): Promise<SandboxProcess> => {
       const stdinEmitter = new EventEmitter();
-      let resolveExitOk!: (code: number) => void;
+      const { promise: exitCode, resolve: resolveExitOk } = Promise.withResolvers<number>();
       const fakeStdin = Object.assign(stdinEmitter, {
         write(chunk: string | Uint8Array) {
           receivedBytes += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
@@ -351,9 +346,7 @@ describe("AppleContainerSandboxProvider", () => {
         stdin: fakeStdin,
         stdout: null,
         stderr: null,
-        exitCode: new Promise<number>((resolve) => {
-          resolveExitOk = resolve;
-        }),
+        exitCode,
         kill() {},
       };
     };

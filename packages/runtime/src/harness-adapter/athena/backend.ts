@@ -549,7 +549,7 @@ export function createAthenaAdapter(options: AthenaAdapterOptions = {}): AthenaA
             nativeSessionId: session.nativeSessionId,
             model: session.model,
             turnIndex,
-            text: plan.thinkingChunks[i]!,
+            text: plan.thinkingChunks[i],
             summary: clampSummaryBytes(`thinking[${i + 1}/${plan.thinkingChunks.length}]`),
           });
           if (options.onTurnStep) {
@@ -563,7 +563,7 @@ export function createAthenaAdapter(options: AthenaAdapterOptions = {}): AthenaA
         let executedToolCalls = 0;
         for (let i = 0; i < plan.toolCalls.length; i += 1) {
           if (inFlight.interrupted) break;
-          const tc = plan.toolCalls[i]!;
+          const tc = plan.toolCalls[i];
           emitAndRecord(session, {
             type: "tool_call",
             ts: Date.now(),
@@ -679,7 +679,7 @@ export function createAthenaAdapter(options: AthenaAdapterOptions = {}): AthenaA
             nativeSessionId: session.nativeSessionId,
             model: session.model,
             turnIndex,
-            text: plan.assistantChunks[i]!,
+            text: plan.assistantChunks[i],
             summary: clampSummaryBytes(`assistant[${i + 1}/${plan.assistantChunks.length}]`),
           });
           if (options.onTurnStep) {

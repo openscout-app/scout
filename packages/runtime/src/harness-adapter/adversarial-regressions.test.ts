@@ -121,14 +121,14 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     expect(report.passed).toBe(true);
 
     // Live ACP stdio wire check: outbound JSON-RPC result MUST be cancelled, never optionId: "go"
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
     try {
-      const turn = await adapter.drive!.send(handle.sessionId, { prompt: "trigger" });
+      const turn = await adapter.drive.send(handle.sessionId, { prompt: "trigger" });
       const wireResult = JSON.parse(readFileSync(logPath, "utf8").trim());
       expect(wireResult).toEqual({ outcome: { outcome: "cancelled" } });
       expect(turn.output).not.toContain('"optionId":"go"');
     } finally {
-      await adapter.drive!.stop(handle.sessionId);
+      await adapter.drive.stop(handle.sessionId);
     }
   });
 
@@ -311,13 +311,13 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
         requestTimeoutMs: 5_000,
       }),
     );
-    adapter.decide!.onDecisionRequest!(() => "allow_once");
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    adapter.decide.onDecisionRequest(() => "allow_once");
+    const handle = await adapter.drive.start({ cwd: workDir });
     try {
-      const turn = await adapter.drive!.send(handle.sessionId, { prompt: "check" });
+      const turn = await adapter.drive.send(handle.sessionId, { prompt: "check" });
       expect(turn.output).toBe("reject-once");
     } finally {
-      await adapter.drive!.stop(handle.sessionId);
+      await adapter.drive.stop(handle.sessionId);
     }
   });
 
@@ -350,7 +350,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
 
     const observed = await observer.observe({ path: allowedFile });
     expect(observed.events).toHaveLength(1);
-    const validRef = observed.events[0]!.rawRef;
+    const validRef = observed.events[0].rawRef;
 
     // 1. Valid ref inside allowed root succeeds and carries dev:ino:mtimeMs:size generation
     const okRes = await observer.resolveRawRef(validRef);
@@ -445,7 +445,7 @@ sleep 2
       requestTimeoutMs: 250,
     });
 
-    await expect(hangAdapter.drive!.start({ cwd: workDir })).rejects.toThrow(/timed out/i);
+    await expect(hangAdapter.drive.start({ cwd: workDir })).rejects.toThrow(/timed out/i);
     const hungPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
     expect(Number.isFinite(hungPid)).toBe(true);
     // Child must ALREADY be dead once start() rejects — zero orphan!
@@ -482,14 +482,14 @@ setInterval(() => {}, 5000);
       requestTimeoutMs: 5_000,
     });
 
-    const handle = await stubbornAdapter.drive!.start({ cwd: workDir, sessionId: "dup-check" });
+    const handle = await stubbornAdapter.drive.start({ cwd: workDir, sessionId: "dup-check" });
     await expect(
-      stubbornAdapter.drive!.start({ cwd: workDir, sessionId: "dup-check" }),
+      stubbornAdapter.drive.start({ cwd: workDir, sessionId: "dup-check" }),
     ).rejects.toThrow(/already active/i);
 
     const stubbornPid = Number.parseInt(readFileSync(stubbornPidFile, "utf8").trim(), 10);
     expect(isPidAlive(stubbornPid)).toBe(true);
-    await stubbornAdapter.drive!.stop(handle.sessionId);
+    await stubbornAdapter.drive.stop(handle.sessionId);
     expect(isPidAlive(stubbornPid)).toBe(false);
 
     // 3. Probe with missing binary handles spawn error cleanly (no TDZ ReferenceError)
@@ -576,19 +576,19 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       requestTimeoutMs: 5_000,
     });
 
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
     try {
-      const turn = await adapter.drive!.send(handle.sessionId, { prompt: "frames" });
+      const turn = await adapter.drive.send(handle.sessionId, { prompt: "frames" });
       expect(turn.output).toBe("ok-🚀-frames");
       expect(turn.output).not.toContain("CONTAMINATED");
 
       // Overlapping turns on the same session must reject cleanly instead of interleaving chunks
-      const first = adapter.drive!.send(handle.sessionId, { prompt: "slow" });
-      await expect(adapter.drive!.send(handle.sessionId, { prompt: "overlap" })).rejects.toThrow(/in-flight turn/i);
+      const first = adapter.drive.send(handle.sessionId, { prompt: "slow" });
+      await expect(adapter.drive.send(handle.sessionId, { prompt: "overlap" })).rejects.toThrow(/in-flight turn/i);
       const firstResult = await first;
       expect(firstResult.output).toBe("ok-🚀-slow");
     } finally {
-      await adapter.drive!.stop(handle.sessionId);
+      await adapter.drive.stop(handle.sessionId);
     }
   });
 
@@ -672,26 +672,26 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       sessionId: "r2-1-sess",
       options: [{ optionId: "go2", kind: "allow_always" }],
     };
-    const translated = adapter.decide!.translatePrompt(onlyAlwaysPrompt);
+    const translated = adapter.decide.translatePrompt(onlyAlwaysPrompt);
     expect(translated.allowedDecisions).not.toContain("allow_once");
     const escalatedRes = await adapter.resolveDecision(onlyAlwaysPrompt, () => "allow_once");
     expect(escalatedRes.outcome.decision).toBe("deny");
     expect(escalatedRes.outcome.payload).toEqual({ outcome: { outcome: "cancelled" } });
 
     // 3. Direct applyDecision with empty options: [] -> cancelled, never selects fallback
-    const emptyReq = adapter.decide!.translatePrompt({ id: 90, sessionId: "r2-1-sess", options: [] });
-    const emptyRes = await adapter.decide!.applyDecision(emptyReq, "allow_once");
+    const emptyReq = adapter.decide.translatePrompt({ id: 90, sessionId: "r2-1-sess", options: [] });
+    const emptyRes = await adapter.decide.applyDecision(emptyReq, "allow_once");
     expect(emptyRes.payload).toEqual({ outcome: { outcome: "cancelled" } });
 
     // 4. Live ACP wire check for both ambiguous deny AND allow_once vs allow_always-only
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
     try {
-      const unsubDeny = adapter.decide!.onDecisionRequest!(() => "deny");
-      await adapter.drive!.send(handle.sessionId, { prompt: "ambiguous" });
+      const unsubDeny = adapter.decide.onDecisionRequest(() => "deny");
+      await adapter.drive.send(handle.sessionId, { prompt: "ambiguous" });
       unsubDeny();
 
-      const unsubOnce = adapter.decide!.onDecisionRequest!(() => "allow_once");
-      await adapter.drive!.send(handle.sessionId, { prompt: "always-only" });
+      const unsubOnce = adapter.decide.onDecisionRequest(() => "allow_once");
+      await adapter.drive.send(handle.sessionId, { prompt: "always-only" });
       unsubOnce();
 
       const wireLines = readFileSync(logPath, "utf8")
@@ -703,7 +703,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
         { outcome: { outcome: "cancelled" } },
       ]);
     } finally {
-      await adapter.drive!.stop(handle.sessionId);
+      await adapter.drive.stop(handle.sessionId);
     }
 
     // 5. Guard blocks custom adapter escalating allow_once to persistent allow_always optionId
@@ -812,12 +812,12 @@ setInterval(() => {}, 5000);
       requestTimeoutMs: 5_000,
     });
 
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
     const floodPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
     expect(isPidAlive(floodPid)).toBe(true);
 
     // Note: intentionally NOT calling drive.stop(); oversized teardown must escalate to SIGKILL itself!
-    await expect(adapter.drive!.send(handle.sessionId, { prompt: "flood" })).rejects.toThrow(/byte limit/i);
+    await expect(adapter.drive.send(handle.sessionId, { prompt: "flood" })).rejects.toThrow(/byte limit/i);
 
     // Wait up to 1.5s for the 500ms SIGTERM->SIGKILL escalation to reap the child.
     const deadline = Date.now() + 1_500;
@@ -873,19 +873,19 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       requestTimeoutMs: 5_000,
     });
 
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
     try {
-      await expect(adapter.drive!.send(handle.sessionId, { prompt: "hostile-error" })).rejects.toThrow(
+      await expect(adapter.drive.send(handle.sessionId, { prompt: "hostile-error" })).rejects.toThrow(
         /ACP RPC error \(-1\)/u,
       );
-      await expect(adapter.drive!.send(handle.sessionId, { prompt: "id-only" })).rejects.toThrow(
+      await expect(adapter.drive.send(handle.sessionId, { prompt: "id-only" })).rejects.toThrow(
         /missing result or error/i,
       );
       // Session remains alive and healthy after malformed responses!
-      const ok = await adapter.drive!.send(handle.sessionId, { prompt: "ok" });
+      const ok = await adapter.drive.send(handle.sessionId, { prompt: "ok" });
       expect(ok.output).toBe("healthy");
     } finally {
-      await adapter.drive!.stop(handle.sessionId);
+      await adapter.drive.stop(handle.sessionId);
     }
   });
 
@@ -975,32 +975,32 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       requestTimeoutMs: 5_000,
     });
 
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
 
     // 1. Update missing sessionId is strictly rejected
-    const sidCheck = await adapter.drive!.send(handle.sessionId, { prompt: "missing-sid" });
+    const sidCheck = await adapter.drive.send(handle.sessionId, { prompt: "missing-sid" });
     expect(sidCheck.output).toBe("VALID_ONLY");
     expect(sidCheck.output).not.toContain("MISSING_SID_LEAK");
 
     // 2. 40ms prompt timeout sends session/cancel and invalidates the tainted session
     await expect(
-      adapter.drive!.send(handle.sessionId, { prompt: "slow-timeout", timeoutMs: 40 }),
+      adapter.drive.send(handle.sessionId, { prompt: "slow-timeout", timeoutMs: 40 }),
     ).rejects.toThrow(/timed out/i);
 
     // Old tainted session must be closed so late chunks cannot leak into another prompt
-    await expect(adapter.drive!.send(handle.sessionId, { prompt: "after-timeout" })).rejects.toThrow(
+    await expect(adapter.drive.send(handle.sessionId, { prompt: "after-timeout" })).rejects.toThrow(
       /No active ACP session/i,
     );
 
     // Wait past the 120ms late-chunk window, then resume cleanly and verify zero contamination
     await Bun.sleep(150);
-    const resumed = await adapter.drive!.resume({ cwd: workDir, nativeSessionId: handle.nativeSessionId });
+    const resumed = await adapter.drive.resume({ cwd: workDir, nativeSessionId: handle.nativeSessionId });
     try {
-      const cleanTurn = await adapter.drive!.send(resumed.sessionId, { prompt: "fresh" });
+      const cleanTurn = await adapter.drive.send(resumed.sessionId, { prompt: "fresh" });
       expect(cleanTurn.output).toBe("CLEAN:fresh");
       expect(cleanTurn.output).not.toContain("LATE_CONTAMINATION");
     } finally {
-      await adapter.drive!.stop(resumed.sessionId);
+      await adapter.drive.stop(resumed.sessionId);
     }
   });
 
@@ -1219,31 +1219,31 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     });
 
     // 1. Blank/whitespace resumeSessionId is rejected BEFORE spawning any child
-    await expect(adapter.drive!.resume({ cwd: workDir, nativeSessionId: "   " })).rejects.toThrow(/non-empty nativeSessionId/i);
+    await expect(adapter.drive.resume({ cwd: workDir, nativeSessionId: "   " })).rejects.toThrow(/non-empty nativeSessionId/i);
     expect(readFileSync(pidLog, "utf8").trim()).toBe("");
 
     // 2. session/new returning {} rejects AND cleans up child immediately
     await expect(
-      adapter.drive!.start({ cwd: workDir, env: { R6_MODE: "empty-new" } }),
+      adapter.drive.start({ cwd: workDir, env: { R6_MODE: "empty-new" } }),
     ).rejects.toThrow(/provider-native sessionId/i);
-    const pidAfterEmptyNew = Number.parseInt(readFileSync(pidLog, "utf8").trim().split("\n").pop()!, 10);
+    const pidAfterEmptyNew = Number.parseInt(readFileSync(pidLog, "utf8").trim().split("\n").pop(), 10);
     expect(isPidAlive(pidAfterEmptyNew)).toBe(false);
 
     // 3. session/load returning "different" rejects AND cleans up child immediately
     await expect(
-      adapter.drive!.resume({ cwd: workDir, nativeSessionId: "expected-123", env: { R6_MODE: "mismatch-load" } }),
+      adapter.drive.resume({ cwd: workDir, nativeSessionId: "expected-123", env: { R6_MODE: "mismatch-load" } }),
     ).rejects.toThrow(/mismatch/i);
-    const pidAfterMismatch = Number.parseInt(readFileSync(pidLog, "utf8").trim().split("\n").pop()!, 10);
+    const pidAfterMismatch = Number.parseInt(readFileSync(pidLog, "utf8").trim().split("\n").pop(), 10);
     expect(isPidAlive(pidAfterMismatch)).toBe(false);
 
     // 4. session/load legitimately omitting sessionId succeeds and preserves requested nativeSessionId
-    const okResumed = await adapter.drive!.resume({
+    const okResumed = await adapter.drive.resume({
       cwd: workDir,
       nativeSessionId: "expected-123",
       env: { R6_MODE: "omit-load" },
     });
     expect(okResumed.nativeSessionId).toBe("expected-123");
-    await adapter.drive!.stop(okResumed.sessionId);
+    await adapter.drive.stop(okResumed.sessionId);
   });
 
   test("R6-2: permission request with missing or unrelated sessionId fails closed to cancelled with 0 responder invocations", async () => {
@@ -1302,15 +1302,15 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     );
 
     let responderCalls = 0;
-    adapter.decide!.onDecisionRequest!(() => {
+    adapter.decide.onDecisionRequest(() => {
       responderCalls += 1;
       return "allow_once";
     });
 
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
     try {
-      await adapter.drive!.send(handle.sessionId, { prompt: "missing" });
-      await adapter.drive!.send(handle.sessionId, { prompt: "unrelated" });
+      await adapter.drive.send(handle.sessionId, { prompt: "missing" });
+      await adapter.drive.send(handle.sessionId, { prompt: "unrelated" });
 
       expect(responderCalls).toBe(0);
       const wireReplies = readFileSync(wireLog, "utf8")
@@ -1322,7 +1322,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
         { outcome: { outcome: "cancelled" } },
       ]);
     } finally {
-      await adapter.drive!.stop(handle.sessionId);
+      await adapter.drive.stop(handle.sessionId);
     }
   });
 
@@ -1370,7 +1370,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       { sessionId: null },
     ]) {
       await expect(
-        adapter.drive!.resume({
+        adapter.drive.resume({
           cwd: workDir,
           nativeSessionId: "expected-r7",
           env: { R7_LOAD_RESULT: JSON.stringify(badResult) },
@@ -1447,13 +1447,13 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     );
 
     let responderCalls = 0;
-    adapter.decide!.onDecisionRequest!(() => {
+    adapter.decide.onDecisionRequest(() => {
       responderCalls += 1;
       return "allow_once";
     });
 
     await expect(
-      adapter.drive!.resume({ cwd: workDir, nativeSessionId: "requested-midload" }),
+      adapter.drive.resume({ cwd: workDir, nativeSessionId: "requested-midload" }),
     ).rejects.toThrow(/invalid or mismatched sessionId/i);
 
     expect(responderCalls).toBe(0);
@@ -1501,14 +1501,14 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     );
 
     let responderCalls = 0;
-    adapter.decide!.onDecisionRequest!(() => {
+    adapter.decide.onDecisionRequest(() => {
       responderCalls += 1;
       return "allow_once";
     });
 
     for (const nonObjectResult of [false, 42, [], "no", null]) {
       await expect(
-        adapter.drive!.resume({
+        adapter.drive.resume({
           cwd: workDir,
           nativeSessionId: "expected-r8",
           env: { R8_LOAD_RESULT: JSON.stringify(nonObjectResult) },
@@ -1572,21 +1572,21 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
 
     // 1. start(): child emits newline-less session/new result and exits -> rejects, sessionId not poisoned
     await expect(
-      adapter.drive!.start({ cwd: workDir, sessionId: "reusable-start", env: { R9_EXIT_ON_INIT: "1" } }),
+      adapter.drive.start({ cwd: workDir, sessionId: "reusable-start", env: { R9_EXIT_ON_INIT: "1" } }),
     ).rejects.toThrow(/exited/i);
 
     // Same sessionId can be immediately reused for a healthy start
-    const liveStart = await adapter.drive!.start({
+    const liveStart = await adapter.drive.start({
       cwd: workDir,
       sessionId: "reusable-start",
       env: { R9_EXIT_ON_INIT: "0" },
     });
     expect(liveStart.nativeSessionId).toBe("live-new-1");
-    await adapter.drive!.stop(liveStart.sessionId);
+    await adapter.drive.stop(liveStart.sessionId);
 
     // 2. resume(): child emits newline-less session/load result and exits -> rejects, sessionId not poisoned
     await expect(
-      adapter.drive!.resume({
+      adapter.drive.resume({
         cwd: workDir,
         sessionId: "reusable-resume",
         nativeSessionId: "nat-r9",
@@ -1595,14 +1595,14 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     ).rejects.toThrow(/exited/i);
 
     // Same sessionId can be immediately reused for a healthy resume
-    const liveResume = await adapter.drive!.resume({
+    const liveResume = await adapter.drive.resume({
       cwd: workDir,
       sessionId: "reusable-resume",
       nativeSessionId: "nat-r9",
       env: { R9_EXIT_ON_INIT: "0" },
     });
     expect(liveResume.nativeSessionId).toBe("nat-r9");
-    await adapter.drive!.stop(liveResume.sessionId);
+    await adapter.drive.stop(liveResume.sessionId);
   });
 
   // -------------------------------------------------------------------------
@@ -1655,20 +1655,20 @@ done
 
     // 1. start(): child exits immediately while grandchild holds pipe & replies 50ms later -> must reject!
     await expect(
-      adapter.drive!.start({ cwd: workDir, sessionId: "r10-start", env: { R10_GRANDCHILD: "1" } }),
+      adapter.drive.start({ cwd: workDir, sessionId: "r10-start", env: { R10_GRANDCHILD: "1" } }),
     ).rejects.toThrow(/exited/i);
 
-    const healthyStart = await adapter.drive!.start({
+    const healthyStart = await adapter.drive.start({
       cwd: workDir,
       sessionId: "r10-start",
       env: { R10_GRANDCHILD: "0" },
     });
     expect(healthyStart.nativeSessionId).toBe("healthy-r10");
-    await adapter.drive!.stop(healthyStart.sessionId);
+    await adapter.drive.stop(healthyStart.sessionId);
 
     // 2. resume(): child exits immediately while grandchild holds pipe & replies 50ms later -> must reject!
     await expect(
-      adapter.drive!.resume({
+      adapter.drive.resume({
         cwd: workDir,
         sessionId: "r10-resume",
         nativeSessionId: "nat-r10",
@@ -1676,14 +1676,14 @@ done
       }),
     ).rejects.toThrow(/exited/i);
 
-    const healthyResume = await adapter.drive!.resume({
+    const healthyResume = await adapter.drive.resume({
       cwd: workDir,
       sessionId: "r10-resume",
       nativeSessionId: "nat-r10",
       env: { R10_GRANDCHILD: "0" },
     });
     expect(healthyResume.nativeSessionId).toBe("nat-r10");
-    await adapter.drive!.stop(healthyResume.sessionId);
+    await adapter.drive.stop(healthyResume.sessionId);
   });
 
   // -------------------------------------------------------------------------
@@ -1728,7 +1728,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
 
     for (const badInit of badInitResults) {
       await expect(
-        adapter.drive!.start({
+        adapter.drive.start({
           cwd: workDir,
           sessionId: "r11-start-reuse",
           env: { R11_INIT_RESULT: JSON.stringify(badInit) },
@@ -1736,7 +1736,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       ).rejects.toThrow(/protocol version|non-object/i);
 
       await expect(
-        adapter.drive!.resume({
+        adapter.drive.resume({
           cwd: workDir,
           sessionId: "r11-resume-reuse",
           nativeSessionId: "nat-r11",
@@ -1755,22 +1755,22 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     }
 
     // Immediate sessionId reuse succeeds once the harness returns protocolVersion: 1
-    const okStart = await adapter.drive!.start({
+    const okStart = await adapter.drive.start({
       cwd: workDir,
       sessionId: "r11-start-reuse",
       env: { R11_INIT_RESULT: JSON.stringify({ protocolVersion: 1 }) },
     });
     expect(okStart.nativeSessionId).toBe("healthy-r11-new");
-    await adapter.drive!.stop(okStart.sessionId);
+    await adapter.drive.stop(okStart.sessionId);
 
-    const okResume = await adapter.drive!.resume({
+    const okResume = await adapter.drive.resume({
       cwd: workDir,
       sessionId: "r11-resume-reuse",
       nativeSessionId: "nat-r11",
       env: { R11_INIT_RESULT: JSON.stringify({ protocolVersion: 1 }) },
     });
     expect(okResume.nativeSessionId).toBe("nat-r11");
-    await adapter.drive!.stop(okResume.sessionId);
+    await adapter.drive.stop(okResume.sessionId);
   });
 
   // -------------------------------------------------------------------------
@@ -1816,7 +1816,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       requestTimeoutMs: 5_000,
     });
 
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
     try {
       const cases: Array<[string, "completed" | "interrupted" | "failed", "steered" | "interrupted" | "failed"]> = [
         ["end_turn", "completed", "steered"],
@@ -1828,14 +1828,14 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       ];
 
       for (const [reason, expectedSendStatus, expectedSteerStatus] of cases) {
-        const sendRes = await adapter.drive!.send(handle.sessionId, { prompt: reason });
+        const sendRes = await adapter.drive.send(handle.sessionId, { prompt: reason });
         expect(sendRes.status).toBe(expectedSendStatus);
 
-        const steerRes = await adapter.drive!.steer!(handle.sessionId, { instruction: reason });
+        const steerRes = await adapter.drive.steer(handle.sessionId, { instruction: reason });
         expect(steerRes?.status).toBe(expectedSteerStatus);
       }
     } finally {
-      await adapter.drive!.stop(handle.sessionId);
+      await adapter.drive.stop(handle.sessionId);
     }
   });
 
@@ -1875,18 +1875,18 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       requestTimeoutMs: 5_000,
     });
 
-    const handle = await adapter.drive!.start({ cwd: workDir });
+    const handle = await adapter.drive.start({ cwd: workDir });
     try {
       for (const badResult of [{ stopReason: null }, null, 42, false, "bad", []]) {
         const serialized = JSON.stringify(badResult);
-        const sendRes = await adapter.drive!.send(handle.sessionId, { prompt: serialized });
+        const sendRes = await adapter.drive.send(handle.sessionId, { prompt: serialized });
         expect(sendRes.status).toBe("failed");
 
-        const steerRes = await adapter.drive!.steer!(handle.sessionId, { instruction: serialized });
+        const steerRes = await adapter.drive.steer(handle.sessionId, { instruction: serialized });
         expect(steerRes?.status).toBe("failed");
       }
     } finally {
-      await adapter.drive!.stop(handle.sessionId);
+      await adapter.drive.stop(handle.sessionId);
     }
   });
 });

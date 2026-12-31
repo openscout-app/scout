@@ -186,40 +186,40 @@ describe("config-driven ACP engine (acp-config-adapter)", () => {
     expect(desc.version).toBe("2.4.1");
     expect(desc.models.map((m) => m.id)).toEqual(["synth-model-alpha", "synth-model-beta"]);
 
-    const handle = await adapter.drive!.start({ cwd: workDir, model: "synth-model-alpha" });
+    const handle = await adapter.drive.start({ cwd: workDir, model: "synth-model-alpha" });
     expect(handle.nativeSessionId).toBe("native-sess-1");
 
-    const basic = await adapter.drive!.send(handle.sessionId, { prompt: "hello" });
+    const basic = await adapter.drive.send(handle.sessionId, { prompt: "hello" });
     expect(basic.output).toBe("echo:hello");
 
-    const steered = await adapter.drive!.steer!(handle.sessionId, { instruction: "focus" });
+    const steered = await adapter.drive.steer(handle.sessionId, { instruction: "focus" });
     expect(steered?.output).toBe("steered:focus");
 
     // Without a DecisionResponder, permission request MUST fail closed to deny (reject-once).
-    const deniedByDefault = await adapter.drive!.send(handle.sessionId, { prompt: "ASK_PERMISSION" });
+    const deniedByDefault = await adapter.drive.send(handle.sessionId, { prompt: "ASK_PERMISSION" });
     expect(deniedByDefault.output).toBe("permission:reject-once");
 
     // With an explicit DecisionResponder returning allow_once -> allow-once.
-    const unsubOnce = adapter.decide!.onDecisionRequest!(() => "allow_once");
-    const allowedOnce = await adapter.drive!.send(handle.sessionId, { prompt: "ASK_PERMISSION" });
+    const unsubOnce = adapter.decide.onDecisionRequest(() => "allow_once");
+    const allowedOnce = await adapter.drive.send(handle.sessionId, { prompt: "ASK_PERMISSION" });
     expect(allowedOnce.output).toBe("permission:allow-once");
     unsubOnce();
 
     // With an explicit DecisionResponder returning allow_scope -> allow-always.
-    const unsubScope = adapter.decide!.onDecisionRequest!(() => "allow_scope");
-    const allowedScope = await adapter.drive!.send(handle.sessionId, { prompt: "ASK_PERMISSION" });
+    const unsubScope = adapter.decide.onDecisionRequest(() => "allow_scope");
+    const allowedScope = await adapter.drive.send(handle.sessionId, { prompt: "ASK_PERMISSION" });
     expect(allowedScope.output).toBe("permission:allow-always");
     unsubScope();
 
-    await adapter.drive!.interrupt!(handle.sessionId);
-    await adapter.drive!.stop(handle.sessionId);
+    await adapter.drive.interrupt(handle.sessionId);
+    await adapter.drive.stop(handle.sessionId);
 
     // Cold resume using nativeSessionId
-    const resumed = await adapter.drive!.resume({ cwd: workDir, nativeSessionId: handle.nativeSessionId });
+    const resumed = await adapter.drive.resume({ cwd: workDir, nativeSessionId: handle.nativeSessionId });
     expect(resumed.nativeSessionId).toBe("native-sess-1");
-    const afterResume = await adapter.drive!.send(resumed.sessionId, { prompt: "after-resume" });
+    const afterResume = await adapter.drive.send(resumed.sessionId, { prompt: "after-resume" });
     expect(afterResume.output).toBe("echo:after-resume");
-    await adapter.drive!.stop(resumed.sessionId);
+    await adapter.drive.stop(resumed.sessionId);
 
     const logText = readFileSync(logPath, "utf8");
     expect(logText).toContain("session/load");
@@ -240,10 +240,10 @@ describe("config-driven ACP engine (acp-config-adapter)", () => {
       requestTimeoutMs: 5_000,
     });
 
-    adapter.decide!.onDecisionRequest!(() => "allow_once");
-    const handle = await adapter.drive!.start({ cwd: workDir });
-    const res = await adapter.drive!.send(handle.sessionId, { prompt: "ASK_PERMISSION" });
+    adapter.decide.onDecisionRequest(() => "allow_once");
+    const handle = await adapter.drive.start({ cwd: workDir });
+    const res = await adapter.drive.send(handle.sessionId, { prompt: "ASK_PERMISSION" });
     expect(res.output).toBe("permission:reject-once");
-    await adapter.drive!.stop(handle.sessionId);
+    await adapter.drive.stop(handle.sessionId);
   });
 });

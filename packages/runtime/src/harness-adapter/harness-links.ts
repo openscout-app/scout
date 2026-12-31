@@ -194,7 +194,7 @@ export function getHarnessSessionLinkProfile(
 export function extractCustomLinkScheme(urlOrTemplate: string): string | null {
   const match = /^([a-z][a-z0-9+.-]{0,31}):\/\//i.exec(urlOrTemplate.trim());
   if (!match) return null;
-  const scheme = match[1]!.toLowerCase();
+  const scheme = match[1].toLowerCase();
   if (FORBIDDEN_LINK_SCHEMES.has(scheme)) return null;
   return scheme;
 }

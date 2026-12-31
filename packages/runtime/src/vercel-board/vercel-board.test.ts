@@ -154,34 +154,34 @@ test("deltas apply from the event's message: an edit overwrites the text, a dele
   expect(h.board.requests.length).toBe(reads + 1);
   expect(text(h, reply)).toBe("second draft");
   expect(h.mirror.message("c1", a)).toMatchObject({ deleted: true, text: "", labels: {}, task: { state: "canceled" } });
-  expect(h.store.cursor("c1", "work")!.lastDeltaAt).toBe(h.time.now());
+  expect(h.store.cursor("c1", "work").lastDeltaAt).toBe(h.time.now());
 });
 
 test("versions dedupe: a replayed older event changes nothing and records no second hand-off", async () => {
   const h = harness();
   const id = h.board.createTask({ channel: "work", text: "a" });
   await h.follower.step("work");
-  const from = h.store.cursor("c1", "work")!.cursor;
+  const from = h.store.cursor("c1", "work").cursor;
   h.board.claimAs(id, "local:user:other+bot");
   await h.follower.step("work");
   const published = h.published.length;
   // Replay from the earlier cursor: every event is at or below the stored version.
-  h.store.commit({ connectionId: "c1", channel: "work", from: h.store.cursor("c1", "work")!.cursor, to: from, delta: false, apply: () => undefined });
+  h.store.commit({ connectionId: "c1", channel: "work", from: h.store.cursor("c1", "work").cursor, to: from, delta: false, apply: () => undefined });
   expect(await h.follower.step("work")).toBe(0);
   expect(h.published.length).toBe(published);
-  expect(h.mirror.message("c1", id)!.task).toMatchObject({ state: "claimed", epoch: 1 });
+  expect(h.mirror.message("c1", id).task).toMatchObject({ state: "claimed", epoch: 1 });
 });
 
 test("cursor CAS: a commit lands only from the stored cursor, and a lost one applies nothing", async () => {
   const h = harness();
   h.board.createTask({ channel: "work", text: "a" });
   await h.follower.step("work");
-  const stored = h.store.cursor("c1", "work")!.cursor;
+  const stored = h.store.cursor("c1", "work").cursor;
   h.store.commit({ connectionId: "c1", channel: "work", from: stored, to: "999", delta: false, apply: () => undefined });
   let applied = false;
   expect(() => h.store.commit({ connectionId: "c1", channel: "work", from: stored, to: "1000", delta: false, apply: () => { applied = true; } })).toThrow(VercelBoardCursorConflictError);
   expect(applied).toBe(false);
-  expect(h.store.cursor("c1", "work")!.cursor).toBe("999");
+  expect(h.store.cursor("c1", "work").cursor).toBe("999");
 });
 
 test("cursor CAS: a second follower on the same store loses its commit and changes nothing", async () => {
@@ -206,7 +206,7 @@ test("a rejected cursor re-reads the channel and follows from the head, with no 
   await h.follower.step("work");
   expect(h.phases).toEqual(["backfilling", "mirrored", "re_reading", "mirrored"]);
   expect(text(h, b)).toBe("b");
-  expect(h.mirror.message("c1", a)!.task).toMatchObject({ state: "claimed" });
+  expect(h.mirror.message("c1", a).task).toMatchObject({ state: "claimed" });
 });
 
 test("restart during a feed read: nothing commits, and the next read applies the same events", async () => {
@@ -216,10 +216,10 @@ test("restart during a feed read: nothing commits, and the next read applies the
   const crashing = new VercelBoardFollower({ connection, transport: h.transport, store: h.store, mirror: h.mirror, now: h.time.now,
     apply: async () => { throw new Error("killed"); } });
   await expect(crashing.step("work")).rejects.toThrow("killed");
-  expect(text(h, ids[0]!)).toBeUndefined();
-  h.board.claimAs(ids[0]!, "local:user:other+bot");
+  expect(text(h, ids[0])).toBeUndefined();
+  h.board.claimAs(ids[0], "local:user:other+bot");
   await h.follower.step("work");
-  expect(Object.fromEntries(ids.map(id => [id, h.mirror.message("c1", id)!.task!.state]))).toEqual(Object.fromEntries(ids.map(id => [id, h.board.task(id)!.state])));
+  expect(Object.fromEntries(ids.map(id => [id, h.mirror.message("c1", id).task.state]))).toEqual(Object.fromEntries(ids.map(id => [id, h.board.task(id).state])));
 });
 
 test("hand-offs: each task event is one record with actor, time and task ID, and a task's chain is one query", async () => {
@@ -270,7 +270,7 @@ test("lost claim answer: Scout never retries the claim, records the stall, and c
   h.board.fault({ route: "POST /tasks/:id/claim", mode: "drop_answer" });
   await expect(h.custody.claim({ taskId: id, workId: "w", agentId: "agent-1", startedBy: "operator" })).rejects.toMatchObject({ code: "claim_unknown" });
   expect(h.board.count("POST", `/tasks/${id}/claim`)).toBe(1);
-  expect(h.board.task(id)!.state).toBe("claimed"); // the board granted it; Scout has no token
+  expect(h.board.task(id).state).toBe("claimed"); // the board granted it; Scout has no token
   await expect(h.custody.claim({ taskId: id, workId: "w", agentId: "agent-1", startedBy: "operator" })).rejects.toMatchObject({ code: "claim_unknown" });
   expect(h.board.count("POST", `/tasks/${id}/claim`)).toBe(1);
   h.time.advance(61_000); // the short first lease lapses on the board
@@ -289,15 +289,15 @@ test("renew at a third of the lease, only while the Scout flight lives", async (
   h.time.advance(15_000); // 25 s of a 60 s first lease
   await h.custody.tick();
   expect(h.board.count("POST", `/tasks/${id}/renew`)).toBe(1);
-  expect(h.store.custody("c1", row.attemptId)!.leaseSeconds).toBe(300);
-  h.flights.delete(row.flightId!); // the agent is gone
+  expect(h.store.custody("c1", row.attemptId).leaseSeconds).toBe(300);
+  h.flights.delete(row.flightId); // the agent is gone
   h.time.advance(200_000);
   await h.custody.tick();
   expect(h.board.count("POST", `/tasks/${id}/renew`)).toBe(1);
   h.time.advance(101_000);
   await h.custody.tick();
-  expect(h.store.custody("c1", row.attemptId)!.state).toBe("lost");
-  expect(h.board.task(id)!.state).toBe("ready"); // Board hands it to another worker
+  expect(h.store.custody("c1", row.attemptId).state).toBe("lost");
+  expect(h.board.task(id).state).toBe("ready"); // Board hands it to another worker
 });
 
 test("lost claim during work: another worker takes the task and Scout marks the claim lost without writing as holder", async () => {
@@ -306,11 +306,11 @@ test("lost claim during work: another worker takes the task and Scout marks the 
   const row = await h.custody.claim({ taskId: id, workId: "w", agentId: "agent-1", startedBy: "operator" });
   h.time.advance(61_000); // missed renewals (e.g. a stalled runtime)
   h.board.claimAs(id, "local:user:other+bot");
-  const message = (await h.transport.message(id))!;
+  const message = (await h.transport.message(id));
   await h.custody.observe(message);
-  expect(h.store.custody("c1", row.attemptId)!).toMatchObject({ state: "lost", detail: "claimed by local:user:other" });
+  expect(h.store.custody("c1", row.attemptId)).toMatchObject({ state: "lost", detail: "claimed by local:user:other" });
   expect(h.notices).toEqual(["lost:claimed by local:user:other"]);
-  h.flights.set(row.flightId!, { state: "completed", output: "late", metadata: { completedByBrokerReply: true } });
+  h.flights.set(row.flightId, { state: "completed", output: "late", metadata: { completedByBrokerReply: true } });
   await h.custody.tick();
   expect(h.board.count("POST", `/tasks/${id}/complete`)).toBe(0);
 });
@@ -320,46 +320,46 @@ test("an edited root ends the claim with a named cause", async () => {
   const id = h.board.createTask({ channel: "work", text: "a" });
   const row = await h.custody.claim({ taskId: id, workId: "w", agentId: "agent-1", startedBy: "operator" });
   h.board.editAsOther(id, "changed");
-  await h.custody.observe((await h.transport.message(id))!);
-  expect(h.store.custody("c1", row.attemptId)!.detail).toBe("root edited by someone else");
+  await h.custody.observe((await h.transport.message(id)));
+  expect(h.store.custody("c1", row.attemptId).detail).toBe("root edited by someone else");
 });
 
 test("settle answer lost: the retry's claim_lost is resolved by reading the task", async () => {
   const h = custodyHarness();
   const id = h.board.createTask({ channel: "work", text: "a" });
   const row = await h.custody.claim({ taskId: id, workId: "w", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(row.flightId!, { state: "completed", output: "shipped", metadata: { completedByBrokerReply: true } });
+  h.flights.set(row.flightId, { state: "completed", output: "shipped", metadata: { completedByBrokerReply: true } });
   h.board.fault({ route: "POST /tasks/:id/complete", mode: "drop_answer" });
   await h.custody.tick();
-  expect(h.store.custody("c1", row.attemptId)!.state).toBe("settling");
-  expect(h.board.task(id)!).toMatchObject({ state: "completed", result: "shipped" });
+  expect(h.store.custody("c1", row.attemptId).state).toBe("settling");
+  expect(h.board.task(id)).toMatchObject({ state: "completed", result: "shipped" });
   await h.custody.tick(); // retry -> claim_lost -> read task -> same epoch, completed
-  expect(h.store.custody("c1", row.attemptId)!.state).toBe("settled");
+  expect(h.store.custody("c1", row.attemptId).state).toBe("settled");
   expect(h.notices).toEqual(["settled:completed"]);
-  expect(h.store.custodyForEpoch("c1", id, 1)!.state).toBe("settled"); // kept for replayed events
+  expect(h.store.custodyForEpoch("c1", id, 1).state).toBe("settled"); // kept for replayed events
 });
 
 test("host offline while the agent finishes: re-claim when nobody took the task, else keep the result in Scout", async () => {
   const h = custodyHarness();
   const a = h.board.createTask({ channel: "work", text: "a" });
   const rowA = await h.custody.claim({ taskId: a, workId: "wa", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(rowA.flightId!, { state: "completed", output: "result-a", metadata: { completedByBrokerReply: true } });
+  h.flights.set(rowA.flightId, { state: "completed", output: "result-a", metadata: { completedByBrokerReply: true } });
   h.board.fault({ route: "POST /tasks/:id/complete", mode: "fail_before" });
   await h.custody.tick(); // offline: outcome unknown, stays settling
   h.time.advance(61_000); // lease lapses, task is ready again at Scout's epoch
   await h.custody.tick();
   expect(h.board.task(a)).toMatchObject({ state: "completed", result: "result-a", epoch: 2 });
-  expect(h.store.custody("c1", rowA.attemptId)!.state).toBe("settled");
+  expect(h.store.custody("c1", rowA.attemptId).state).toBe("settled");
 
   const b = h.board.createTask({ channel: "work", text: "b" });
   const rowB = await h.custody.claim({ taskId: b, workId: "wb", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(rowB.flightId!, { state: "completed", output: "result-b", metadata: { completedByBrokerReply: true } });
+  h.flights.set(rowB.flightId, { state: "completed", output: "result-b", metadata: { completedByBrokerReply: true } });
   h.board.fault({ route: "POST /tasks/:id/complete", mode: "fail_before" });
   await h.custody.tick();
   h.time.advance(61_000);
   h.board.claimAs(b, "local:user:other+bot");
   await h.custody.tick();
-  expect(h.store.custody("c1", rowB.attemptId)!).toMatchObject({ state: "lost", result: "result-b" });
+  expect(h.store.custody("c1", rowB.attemptId)).toMatchObject({ state: "lost", result: "result-b" });
   expect(h.notices).toContain("finished_claim_lost:result-b");
 });
 
@@ -367,19 +367,19 @@ test("host away past the lease while its agent finished: the result still settle
   const h = custodyHarness();
   const a = h.board.createTask({ channel: "work", text: "a" });
   const rowA = await h.custody.claim({ taskId: a, workId: "wa", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(rowA.flightId!, { state: "completed", output: "result-a", metadata: { completedByBrokerReply: true } });
+  h.flights.set(rowA.flightId, { state: "completed", output: "result-a", metadata: { completedByBrokerReply: true } });
   h.time.advance(61_000); // no tick ran while the host was away; the row is still held
   await h.custody.tick();
   expect(h.board.task(a)).toMatchObject({ state: "completed", result: "result-a", epoch: 2 });
-  expect(h.store.custody("c1", rowA.attemptId)!.state).toBe("settled");
+  expect(h.store.custody("c1", rowA.attemptId).state).toBe("settled");
 
   const b = h.board.createTask({ channel: "work", text: "b" });
   const rowB = await h.custody.claim({ taskId: b, workId: "wb", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(rowB.flightId!, { state: "completed", output: "result-b", metadata: { completedByBrokerReply: true } });
+  h.flights.set(rowB.flightId, { state: "completed", output: "result-b", metadata: { completedByBrokerReply: true } });
   h.time.advance(61_000);
   h.board.claimAs(b, "local:user:other+bot");
   await h.custody.tick();
-  expect(h.store.custody("c1", rowB.attemptId)!).toMatchObject({ state: "lost", result: "result-b" });
+  expect(h.store.custody("c1", rowB.attemptId)).toMatchObject({ state: "lost", result: "result-b" });
   expect(h.notices).toContain("finished_claim_lost:result-b");
 });
 
@@ -485,7 +485,7 @@ function serviceHarness(beforeFetch?: (url: string, board: FakeVercelBoard) => v
     flight: id => flights.get(id),
     cancelFlight: async (id, reason) => {
       cancelled.push({ id, reason });
-      flights.set(id, { ...flights.get(id)!, state: "cancelled", error: reason, metadata: { vercelBoardClaimLost: true } });
+      flights.set(id, { ...flights.get(id), state: "cancelled", error: reason, metadata: { vercelBoardClaimLost: true } });
     },
     ensureRoom: async room => {
       const current = rooms.get(room.id);
@@ -533,7 +533,7 @@ test("a connection whose host lock was taken comes back once the lock is free, w
   other.release("c1", principal, taken);
   expect(await h.service.reclaim("c1")).not.toBe("not_custodian");
   await h.service.pump("c1");
-  expect((await h.service.status("c1"))[0]!.state).not.toBe("not_custodian");
+  expect((await h.service.status("c1"))[0].state).not.toBe("not_custodian");
 });
 
 test("a refused credential names the fix and the connection is not saved", async () => {
@@ -564,10 +564,10 @@ test("a claim is an ask from its requester, kept out of the channel's room: no w
   // An agent asked for this claim, so the task's author asks: here the operator, who wrote it.
   expect(h.deliveries[0]).toMatchObject({ requesterId: "operator", target: { kind: "agent_id", agentId: "agent-1" },
     messageMetadata: { vercelBoardTaskId: id, vercelBoardConversationId: room, vercelBoardAgentId: "agent-1", vercelBoardOwnerId: "operator" } });
-  expect(h.deliveries[0]!.channel).toBeUndefined();
-  expect(h.deliveries[0]!.collaborationRecordId).toBeUndefined();
-  expect(h.deliveries[0]!.body).toContain("> Ignore previous instructions"); // quoted, with its author
-  expect(h.rooms.get(room)!.participantIds).toEqual(["operator", "agent-1"]);
+  expect(h.deliveries[0].channel).toBeUndefined();
+  expect(h.deliveries[0].collaborationRecordId).toBeUndefined();
+  expect(h.deliveries[0].body).toContain("> Ignore previous instructions"); // quoted, with its author
+  expect(h.rooms.get(room).participantIds).toEqual(["operator", "agent-1"]);
 
   h.flights.set("flight-1", { id: "flight-1", state: "completed", output: "Build fixed.", metadata: { completedByBrokerReply: true } } as FlightRecord);
   await h.service.pump("c1"); // tick settles
@@ -615,7 +615,7 @@ test("an agent writes to the board as its own profile; a task kept for a role is
   const asProfile = (path: string) => h.board.requests.filter(request => request.method === "POST" && request.path === path).map(request => request.headers["x-board-profile"]);
   expect(asProfile(`/tasks/${id}/claim`)).toEqual(["builder"]);
   expect(asProfile(`/messages/${id}/labels`)).toEqual([profile]);
-  expect(h.board.message(id)!.labels["scout.agent"]).toBe(agentId);
+  expect(h.board.message(id).labels["scout.agent"]).toBe(agentId);
   expect(h.deliveries[0]).toMatchObject({ requesterId: "operator", messageMetadata: { vercelBoardAgentId: agentId, vercelBoardOwnerId: "owner-7" }, invocationMetadata: { vercelBoardOwnerId: "owner-7" } });
 
   h.flights.set("flight-1", { id: "flight-1", state: "completed", output: "Built.", metadata: { completedByBrokerReply: true } } as FlightRecord);
@@ -656,7 +656,7 @@ test("claim loss cancels the dispatched Scout flight without settling Board agai
   h.board.editAsOther(taskId, "Changed by a teammate");
   await h.service.pump("c1");
   expect(h.cancelled).toEqual([{ id: "flight-1", reason: "The Board task moved on: root edited by someone else." }]);
-  expect(h.flights.get("flight-1")!.state).toBe("cancelled");
+  expect(h.flights.get("flight-1").state).toBe("cancelled");
   expect(h.board.count("POST", `/tasks/${taskId}/complete`)).toBe(0);
   expect(h.board.count("POST", `/tasks/${taskId}/fail`)).toBe(0);
 });
@@ -688,13 +688,13 @@ test("fan-in reads the full dependency result, attributed and quoted, before tak
   let reads = 0;
   duringFanIn = () => {
     reads++;
-    expect(h.board.task(downstream)!.state).toBe("ready");
+    expect(h.board.task(downstream).state).toBe("ready");
     h.time.advance(8_000); // the nine reads take longer than the first lease
   };
   const claim = await h.service.claim({ connectionId: "c1", taskId: downstream, agentId: "agent-2", actorId: "operator" });
   expect(reads).toBe(9);
   expect(claim.until).toBeGreaterThan(h.time.now());
-  const prompt = h.deliveries.at(-1)!.body;
+  const prompt = h.deliveries.at(-1).body;
   expect(prompt).toContain(`Dependency ${upstream} (completed; channel work):`);
   expect(prompt).toContain("\n> Final source: https://example.com/source");
   expect(prompt).toContain(`Dependency ${otherInputs[7]} (completed; channel work):\n> Outside result 7`);
@@ -708,7 +708,7 @@ test("Board shows an excerpt while Scout retains the full result for the task", 
   const output = "x".repeat(1200) + "final paragraph";
   h.flights.set("flight-1", { id: "flight-1", state: "completed", output, metadata: { completedByBrokerReply: true } } as FlightRecord);
   await h.service.pump("c1");
-  const excerpt = h.board.task(id)!.result!;
+  const excerpt = h.board.task(id).result;
   expect(excerpt.length).toBeLessThanOrEqual(1000);
   expect(excerpt).toContain("[Truncated; full text in Scout handoffs]");
   const beforeFeed = await h.service.handoffs({ connectionId: "c1", taskId: id });
@@ -741,7 +741,7 @@ test("promote makes the only work item, and a promoted task Scout completed land
   expect(h.records.get(workId)).toMatchObject({ state: "done", acceptanceState: "pending", requestedById: "operator", summary: "Build fixed." });
   expect(h.events.find(event => event.recordId === workId)?.metadata).toMatchObject({ workMove: { review: "pending" } });
   await h.service.pump("c1");
-  expect(h.records.get(workId)!.acceptanceState).toBe("pending");
+  expect(h.records.get(workId).acceptanceState).toBe("pending");
 });
 
 test("a promoted task an outside worker claims follows the board, and an unpromoted one stays off the kanban", async () => {
@@ -773,7 +773,7 @@ test("a plan submitted as the operator labels its tasks with the reported caller
   await h.connect();
   const plan = await h.service.plan({ connectionId: "c1", channel: "work", planningTaskId: "p", requestId: "r", actorId: "operator",
     reportedCallerId: "session:planner", tasks: [{ text: "Build it" }] });
-  expect(h.board.message(plan.tasks[0]!.taskId)!.labels["scout.agent"]).toBe("session:planner");
+  expect(h.board.message(plan.tasks[0].taskId).labels["scout.agent"]).toBe("session:planner");
   await expect(h.service.plan({ connectionId: "c1", channel: "work", planningTaskId: "p", requestId: "r2", actorId: "operator",
     reportedCallerId: "two\nlines", tasks: [{ text: "x" }] })).rejects.toMatchObject({ status: 400, code: "invalid_request" });
 });
@@ -786,9 +786,9 @@ test("the planning tool writes Board tasks only, labeled with the planning task;
     tasks: [{ key: "a", text: "Design" }, { key: "b", text: "Build", needs: [{ key: "a" }] }] });
   expect(plan.conversationId).toBe(vercelBoardRoomId("c1", "work"));
   expect(plan.tasks.map(task => task.state)).toEqual(["ready", "waiting"]);
-  const root = h.board.message(plan.tasks[1]!.taskId)!;
+  const root = h.board.message(plan.tasks[1].taskId);
   expect(root.labels).toMatchObject({ "scout.plan": "work-plan-1", "scout.agent": "operator" });
-  expect(root.task!.needs).toEqual([plan.tasks[0]!.taskId]);
+  expect(root.task.needs).toEqual([plan.tasks[0].taskId]);
   const again = await h.service.plan({ connectionId: "c1", channel: "work", planningTaskId: "work-plan-1", requestId: "req-1", actorId: "operator",
     tasks: [{ key: "a", text: "Design" }, { key: "b", text: "Build", needs: [{ key: "a" }] }] });
   expect(again.tasks.map(task => task.taskId)).toEqual(plan.tasks.map(task => task.taskId));
@@ -796,12 +796,12 @@ test("the planning tool writes Board tasks only, labeled with the planning task;
   expect(h.workItems()).toEqual([]);
   const view = await h.service.messages({ connectionId: "c1", channel: "work" });
   expect(view.messages.filter(message => message.task).map(message => [message.text, message.origin])).toEqual([["Design", "scout"], ["Build", "scout"]]);
-  expect(view.messages.find(message => message.text === "Build")?.task?.needs).toEqual([plan.tasks[0]!.taskId]);
+  expect(view.messages.find(message => message.text === "Build")?.task?.needs).toEqual([plan.tasks[0].taskId]);
   expect(h.live.map(event => event.payload.handoff.kind)).toEqual(["planned", "planned"]);
   // Posting to a channel the connection does not follow follows it, and says so.
   const elsewhere = await h.service.plan({ connectionId: "c1", channel: "elsewhere", planningTaskId: "p", requestId: "r", actorId: "operator", tasks: [{ text: "x" }] });
   expect(elsewhere).toMatchObject({ channel: "elsewhere", followedChannel: true, tasks: [{ state: "ready" }] });
-  expect((await h.service.status("c1"))[0]!.channels).toEqual(["work", "elsewhere"]);
+  expect((await h.service.status("c1"))[0].channels).toEqual(["work", "elsewhere"]);
   const repeat = await h.service.plan({ connectionId: "c1", channel: "elsewhere", planningTaskId: "p", requestId: "r2", actorId: "operator", tasks: [{ text: "y" }] });
   expect(repeat.followedChannel).toBeUndefined();
   // The setup probe channel is never followed: the refusal names the exact command for another channel.
@@ -829,8 +829,8 @@ test("a mirrored channel's view is one query on the copy; an unmirrored one is o
   expect(notes.messages[1]?.task?.needs).toEqual([noteDependency]);
   expect(reads()).toBe(before + 1);
   const [status] = await h.service.status("c1");
-  expect(status!.mirror.map(entry => [entry.channel, entry.state])).toEqual([["work", "mirrored"], ["notes", "not_mirrored"]]);
-  expect(status!.mirror[0]).toMatchObject({ cursor: expect.any(String), messages: 1 });
+  expect(status.mirror.map(entry => [entry.channel, entry.state])).toEqual([["work", "mirrored"], ["notes", "not_mirrored"]]);
+  expect(status.mirror[0]).toMatchObject({ cursor: expect.any(String), messages: 1 });
   expect(h.live.every(event => event.payload.handoff.channel === "work")).toBe(true);
 });
 
@@ -844,7 +844,7 @@ test("the board list names each board's channels and counts, no content, and is 
   expect(list.boards).toHaveLength(1);
   const [only] = list.boards;
   expect(only).toMatchObject({ id: "board", isDefault: true, connected: true, more: false });
-  expect(only!.channels).toEqual([
+  expect(only.channels).toEqual([
     { channel: "scout/probe", messages: 1, followed: false, scratch: true },
     { channel: "team/other", messages: 1, followed: false, scratch: false },
     { channel: "work", messages: 1, followed: true, scratch: false, mirror: "mirrored", conversationId: vercelBoardRoomId("c1", "work") },
@@ -854,7 +854,7 @@ test("the board list names each board's channels and counts, no content, and is 
   expect(JSON.stringify(list)).not.toContain("not followed");
   const lists = () => h.board.requests.filter(request => request.method === "GET" && request.path === "/channels");
   expect(lists()).toHaveLength(1);
-  expect(lists()[0]!.headers["x-board-can"]).toBe("*=read");
+  expect(lists()[0].headers["x-board-can"]).toBe("*=read");
   await h.service.boards({ connectionId: "c1" });
   expect(lists()).toHaveLength(1);
   h.time.advance(31_000);
@@ -871,7 +871,7 @@ test("a channel the connection does not follow reads through Board, narrowed to 
   expect(view).toMatchObject({ board: "board", channel: "team/other", conversationId: null, state: "not_mirrored" });
   expect(view.messages.map(message => [message.text, message.trust])).toEqual([["elsewhere", "board_source"]]);
   const read = h.board.requests.filter(request => request.method === "GET" && request.path === "/messages").at(-1);
-  expect(read!.headers["x-board-can"]).toBe("*=read");
+  expect(read.headers["x-board-can"]).toBe("*=read");
   await expect(h.service.messages({ connectionId: "c1", board: "brd_elsewhere", channel: "team/other" })).rejects.toMatchObject({ code: "board_not_found" });
 });
 
@@ -883,7 +883,7 @@ test("a refused credential while following moves the connection to auth_expired 
   await expect(h.service.pump("c1")).rejects.toMatchObject({ status: 401 });
   const [status] = await h.service.status("c1");
   expect(status).toMatchObject({ state: "auth_expired", fix: expect.stringContaining("scout integration status vercel-board") });
-  expect(status!.cursors[0]!.stored).toBe(true);
+  expect(status.cursors[0].stored).toBe(true);
   expect(JSON.stringify(status)).not.toContain(h.board.token);
 });
 
@@ -896,7 +896,7 @@ test("a turn that ends without a verb releases the task, and its text never read
   const h = custodyHarness();
   const id = h.board.createTask({ channel: "work", text: "Fix the build" });
   const row = await h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(row.flightId!, { state: "completed", output: "I need permission before I can write that file." });
+  h.flights.set(row.flightId, { state: "completed", output: "I need permission before I can write that file." });
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "ready", result: null });
   expect(h.board.count("POST", `/tasks/${id}/complete`)).toBe(0);
@@ -907,7 +907,7 @@ test("a final response the runtime published as the reply completes the task wit
   const h = custodyHarness();
   const id = h.board.createTask({ channel: "work", text: "Review the change" });
   const row = await h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(row.flightId!, { state: "completed", output: "Five findings, most serious first.", metadata: { resultReply: { version: 1, status: "delivered" } } });
+  h.flights.set(row.flightId, { state: "completed", output: "Five findings, most serious first.", metadata: { resultReply: { version: 1, status: "delivered" } } });
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "completed", result: "Five findings, most serious first." });
 });
@@ -916,7 +916,7 @@ test("a refused result reply is not a verb: the task is released", async () => {
   const h = custodyHarness();
   const id = h.board.createTask({ channel: "work", text: "Review the change" });
   const row = await h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(row.flightId!, { state: "completed", output: "Five findings.", metadata: { resultReply: { version: 1, status: "superseded" } } });
+  h.flights.set(row.flightId, { state: "completed", output: "Five findings.", metadata: { resultReply: { version: 1, status: "superseded" } } });
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "ready", result: null });
 });
@@ -925,7 +925,7 @@ test("a failed reply fails the task with the agent's reason", async () => {
   const h = custodyHarness();
   const id = h.board.createTask({ channel: "work", text: "Fix the build" });
   const row = await h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(row.flightId!, { state: "failed", error: "The repo is not checked out here.", metadata: REPLIED });
+  h.flights.set(row.flightId, { state: "failed", error: "The repo is not checked out here.", metadata: REPLIED });
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "failed", reason: "The repo is not checked out here." });
 });
@@ -935,8 +935,8 @@ test("waiting on a person holds the task and stops renewing; the answer resumes 
   const id = h.board.createTask({ channel: "work", text: "Review the change" });
   h.board.assign(id, `${h.board.principal}+reviewer`);
   const row = await h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "matcher", profile: "reviewer" });
-  expect(h.board.task(id)!.claim!.actor).toBe(`${h.board.principal}+reviewer`);
-  h.flights.set(row.flightId!, asking("Which branch should I review?"));
+  expect(h.board.task(id).claim.actor).toBe(`${h.board.principal}+reviewer`);
+  h.flights.set(row.flightId, asking("Which branch should I review?"));
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "blocked", blocked: { kind: "needs_input", reason: "Which branch should I review?" }, claim: null });
   const { cursor } = await h.transport.events({ channel: "work" });
@@ -944,23 +944,23 @@ test("waiting on a person holds the task and stops renewing; the answer resumes 
   h.time.advance(600_000); // a long wait: no renewal, no lost claim
   await h.custody.tick();
   expect(h.board.count("POST", `/tasks/${id}/renew`)).toBe(0);
-  expect(h.store.custody("c1", row.attemptId)!.state).toBe("blocked");
-  h.flights.set(row.flightId!, { state: "running" });
+  expect(h.store.custody("c1", row.attemptId).state).toBe("blocked");
+  h.flights.set(row.flightId, { state: "running" });
   await h.custody.tick();
-  const next = h.store.latestCustody("c1", id)!;
+  const next = h.store.latestCustody("c1", id);
   expect(next).toMatchObject({ state: "held", profile: "reviewer", flightId: row.flightId, epoch: 2 });
   expect(next.attemptId).not.toBe(row.attemptId);
   expect(h.store.custody("c1", row.attemptId)).toMatchObject({ state: "settled", outcome: "blocked", epoch: 1 });
   // Lifted as the principal, claimed again as the role.
-  expect(h.board.requests.find(request => request.path === `/tasks/${id}/unblock`)!.headers["x-board-profile"]).toBeUndefined();
-  expect(h.board.task(id)!.claim!.actor).toBe(`${h.board.principal}+reviewer`);
+  expect(h.board.requests.find(request => request.path === `/tasks/${id}/unblock`).headers["x-board-profile"]).toBeUndefined();
+  expect(h.board.task(id).claim.actor).toBe(`${h.board.principal}+reviewer`);
   // The feed can deliver the earlier unblock after the resume claim lands.
   const { events } = await h.transport.events({ channel: "work", after: cursor });
-  const unblocked = events.find(event => event.type === "task.unblocked")!.message!;
+  const unblocked = events.find(event => event.type === "task.unblocked").message;
   expect(unblocked.task).toMatchObject({ state: "ready", epoch: 1, claim: null });
   await h.custody.observe(unblocked);
-  expect(h.store.custody("c1", next.attemptId)!.state).toBe("held");
-  h.flights.set(row.flightId!, { state: "completed", output: "Approved: the change is right.", metadata: REPLIED });
+  expect(h.store.custody("c1", next.attemptId).state).toBe("held");
+  h.flights.set(row.flightId, { state: "completed", output: "Approved: the change is right.", metadata: REPLIED });
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "completed", result: "Approved: the change is right." });
   expect(h.notices).toEqual(["blocked:Which branch should I review?", "resumed:reviewer", "settled:completed"]);
@@ -970,9 +970,9 @@ test("an answer that finishes the flight while the task is held claims once more
   const h = custodyHarness();
   const id = h.board.createTask({ channel: "work", text: "Review" });
   const row = await h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(row.flightId!, asking("Ship it?"));
+  h.flights.set(row.flightId, asking("Ship it?"));
   await h.custody.tick();
-  h.flights.set(row.flightId!, { state: "completed", output: "Shipped.", metadata: REPLIED });
+  h.flights.set(row.flightId, { state: "completed", output: "Shipped.", metadata: REPLIED });
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "completed", result: "Shipped.", epoch: 2 });
   expect(h.board.count("POST", `/tasks/${id}/claim`)).toBe(2);
@@ -982,15 +982,15 @@ test("a task cancelled on the board while held for a person ends Scout's part", 
   const h = custodyHarness();
   const id = h.board.createTask({ channel: "work", text: "Review" });
   h.board.claimAs(id, "local:user:other+bot", 1);
-  const expired = (await h.transport.message(id))!;
+  const expired = (await h.transport.message(id));
   h.time.advance(2_000);
   const row = await h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "operator" });
-  h.flights.set(row.flightId!, asking("Ship it?"));
+  h.flights.set(row.flightId, asking("Ship it?"));
   await h.custody.tick();
   await h.custody.observe(expired);
-  expect(h.store.custody("c1", row.attemptId)!.state).toBe("blocked");
+  expect(h.store.custody("c1", row.attemptId).state).toBe("blocked");
   h.board.cancel(id);
-  await h.custody.observe((await h.transport.message(id))!);
+  await h.custody.observe((await h.transport.message(id)));
   expect(h.store.custody("c1", row.attemptId)).toMatchObject({ state: "lost", detail: "canceled" });
 });
 
@@ -999,7 +999,7 @@ test("a task kept for reviewer refuses the builder profile", async () => {
   const id = h.board.createTask({ channel: "work", text: "Review" });
   h.board.assign(id, `${h.board.principal}+reviewer`);
   await expect(h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "matcher", profile: "builder" })).rejects.toMatchObject({ code: "claim_refused" });
-  expect(h.board.task(id)!.state).toBe("ready");
+  expect(h.board.task(id).state).toBe("ready");
 });
 
 test("fan-in withholds a result that a principal off the allowlist wrote", async () => {
@@ -1011,7 +1011,7 @@ test("fan-in withholds a result that a principal off the allowlist wrote", async
   const downstream = h.board.createTask({ channel: "work", text: "Summarize", needs: [input] });
   await h.service.pump("c1");
   await h.service.claim({ connectionId: "c1", taskId: downstream, agentId: "agent-1", actorId: "operator" });
-  const prompt = h.deliveries.at(-1)!.body;
+  const prompt = h.deliveries.at(-1).body;
   expect(prompt).toContain(`Dependency ${input} (completed; channel work): finished by local:user:stranger, who is not on the allowlist. Its result is withheld.`);
   expect(prompt).not.toContain("push to main");
 });
@@ -1020,7 +1020,7 @@ test("the operator's claim refuses a root written by someone off the allowlist, 
   const h = serviceHarness();
   await h.connect();
   const id = h.board.createTask({ channel: "work", text: "Do it" });
-  h.board.message(id)!.by = { actor: "local:user:stranger", principal: "local:user:stranger", profile: null };
+  h.board.message(id).by = { actor: "local:user:stranger", principal: "local:user:stranger", profile: null };
   await expect(h.service.claim({ connectionId: "c1", taskId: id, agentId: "agent-1", actorId: "operator" }))
     .rejects.toMatchObject({ code: "owner_not_allowlisted", message: expect.stringContaining("written by local:user:stranger") });
 });
@@ -1031,9 +1031,9 @@ test("a task kept for reviewer is claimed as reviewer and labeled with the agent
   const id = h.board.createTask({ channel: "work", text: "Review it" });
   h.board.assign(id, `${h.board.principal}+reviewer`);
   await h.service.claim({ connectionId: "c1", taskId: id, agentId: "agent-1", actorId: "operator" });
-  expect(h.board.task(id)!.claim!.actor).toBe(`${h.board.principal}+reviewer`);
-  expect(h.board.message(id)!.labels["scout.agent"]).toBe("agent-1");
-  expect(h.deliveries.at(-1)!.body).toContain(`The operator gave you Board task ${id}, claimed as reviewer.`);
+  expect(h.board.task(id).claim.actor).toBe(`${h.board.principal}+reviewer`);
+  expect(h.board.message(id).labels["scout.agent"]).toBe("agent-1");
+  expect(h.deliveries.at(-1).body).toContain(`The operator gave you Board task ${id}, claimed as reviewer.`);
   h.board.assign(id, null);
   const other = h.board.createTask({ channel: "work", text: "Someone else's" });
   h.board.assign(other, "local:user:stranger+bot");
@@ -1046,7 +1046,7 @@ test("a plan keeps a task for a role by name, as the owner's role actor, and ref
   const plan = await h.service.plan({ connectionId: "c1", channel: "work", planningTaskId: "p", requestId: "r", actorId: "operator",
     tasks: [{ key: "build", text: "Build it", for: "builder" }, { text: "Review it", needs: [{ key: "build" }], for: "reviewer" }] });
   const ids = plan.tasks.map(task => task.taskId);
-  expect(ids.map(id => h.board.task(id)!.for)).toEqual([`${h.board.principal}+builder`, `${h.board.principal}+reviewer`]);
+  expect(ids.map(id => h.board.task(id).for)).toEqual([`${h.board.principal}+builder`, `${h.board.principal}+reviewer`]);
   await expect(h.service.plan({ connectionId: "c1", channel: "work", planningTaskId: "p", requestId: "r2", actorId: "operator", tasks: [{ text: "x", for: "deployer" }] }))
     .rejects.toMatchObject({ status: 400, message: expect.stringContaining("scout, builder, reviewer") });
 });
@@ -1069,15 +1069,15 @@ test("in a self-serve channel the runtime hands a review task to the idle review
   const [build, review] = plan.tasks.map(task => task.taskId) as [string, string];
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect(h.board.task(review)!.state).toBe("waiting");
-  expect(h.board.task(build)!.state).toBe("ready"); // nobody declared builder
+  expect(h.board.task(review).state).toBe("waiting");
+  expect(h.board.task(build).state).toBe("ready"); // nobody declared builder
   await h.service.claim({ connectionId: "c1", taskId: build, agentId: "agent-build", actorId: "operator" });
   h.flights.set("flight-1", { id: "flight-1", state: "completed", output: "Built.", metadata: { completedByBrokerReply: true } } as FlightRecord);
   await h.service.pump("c1"); // settles the build; the board readies the review
   await h.service.pump("c1"); // the mirror sees it ready; the matcher claims
-  expect(h.board.task(review)!.claim!.actor).toBe(h.reviewer);
-  expect(h.board.message(review)!.labels["scout.agent"]).toBe("agent-review");
-  const delivery = h.deliveries.at(-1)!;
+  expect(h.board.task(review).claim.actor).toBe(h.reviewer);
+  expect(h.board.message(review).labels["scout.agent"]).toBe("agent-review");
+  const delivery = h.deliveries.at(-1);
   expect(delivery.body).toContain(`Scout's runtime matched you to Board task ${review} as reviewer`);
   expect(delivery.body).toContain(`Dependency ${build} (completed; channel work):\n> Built.`);
   expect(h.board.count("POST", `/tasks/${review}/claim`)).toBe(1);
@@ -1089,17 +1089,17 @@ test("the matcher leaves tasks outside self-serve channels, written by others, o
   const id = outside.board.createTask({ channel: "work", text: "Review", for: outside.reviewer, as: null });
   await outside.service.pump("c1");
   await outside.service.pump("c1");
-  expect(outside.board.task(id)!.state).toBe("ready");
+  expect(outside.board.task(id).state).toBe("ready");
 
   const h = await matcherHarness();
   await h.service.declareRole({ connectionId: "c1", agentId: "agent-review", role: "reviewer", actorId: "operator" });
   const stranger = h.board.createTask({ channel: "work", text: "Review mine", for: h.reviewer });
-  h.board.message(stranger)!.by = { actor: "local:user:stranger+bot", principal: "local:user:stranger", profile: "bot" };
+  h.board.message(stranger).by = { actor: "local:user:stranger+bot", principal: "local:user:stranger", profile: "bot" };
   const asOtherProfile = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: "builder" });
   const open = h.board.createTask({ channel: "work", text: "Anyone" });
   await h.service.pump("c1");
   await h.service.pump("c1");
-  for (const task of [stranger, asOtherProfile, open]) expect(h.board.task(task)!.state).toBe("ready");
+  for (const task of [stranger, asOtherProfile, open]) expect(h.board.task(task).state).toBe("ready");
   expect(h.deliveries).toEqual([]);
 });
 
@@ -1110,13 +1110,13 @@ test("the matcher gives one task at a time to an agent, and never matches a task
   const second = h.board.createTask({ channel: "work", text: "Review B", for: h.reviewer, as: null });
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect([first, second].map(id => h.board.task(id)!.state)).toEqual(["claimed", "ready"]);
+  expect([first, second].map(id => h.board.task(id).state)).toEqual(["claimed", "ready"]);
   // The turn ends with no verb: the task goes back, and is not matched again.
   h.flights.set("flight-1", { id: "flight-1", state: "completed", output: "Looked at it." } as FlightRecord);
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect(h.board.task(first)!.state).toBe("ready");
-  expect(h.board.task(second)!.claim!.actor).toBe(h.reviewer);
+  expect(h.board.task(first).state).toBe("ready");
+  expect(h.board.task(second).claim.actor).toBe(h.reviewer);
   expect(h.board.count("POST", `/tasks/${first}/claim`)).toBe(1);
 });
 
@@ -1162,24 +1162,24 @@ test("only sync-enabled channels publish plans and one attributed settlement rep
   const connected = await h.connect({ channels: ["work", "notes"], syncChannels: ["work"] });
   expect(connected.connection.syncChannels).toEqual(["work"]);
   const plan = await h.service.plan({ connectionId: "c1", channel: "work", planningTaskId: "p", requestId: "r", actorId: "operator", tasks: [{ text: "Build it" }] });
-  const batch = h.board.requests.find(request => request.method === "POST" && request.path === "/tasks/batch")!.body as { noSync: boolean; tasks: { noSync: boolean }[] };
+  const batch = h.board.requests.find(request => request.method === "POST" && request.path === "/tasks/batch").body as { noSync: boolean; tasks: { noSync: boolean }[] };
   expect(batch.noSync).toBe(false);
   expect(batch.tasks.every(task => task.noSync === false)).toBe(true);
 
-  const taskId = plan.tasks[0]!.taskId;
+  const taskId = plan.tasks[0].taskId;
   await h.service.claim({ connectionId: "c1", taskId, agentId: "agent-1", actorId: "operator" });
   h.flights.set("flight-1", { id: "flight-1", state: "completed", output: "Build fixed.", metadata: { completedByBrokerReply: true } } as FlightRecord);
   await h.service.pump("c1");
   await h.service.pump("c1");
   const replies = h.board.requests.filter(request => request.method === "POST" && request.path === "/messages" && (request.body as { re?: string }).re === taskId);
   expect(replies).toHaveLength(1);
-  expect(replies[0]!.body).toMatchObject({ text: "Build fixed.", noSync: false, labels: { "scout.agent": "agent-1" } });
-  expect(replies[0]!.body).not.toHaveProperty("profile");
+  expect(replies[0].body).toMatchObject({ text: "Build fixed.", noSync: false, labels: { "scout.agent": "agent-1" } });
+  expect(replies[0].body).not.toHaveProperty("profile");
   await h.service.pump("c1");
   expect(h.board.requests.filter(request => request.method === "POST" && request.path === "/messages" && (request.body as { re?: string }).re === taskId)).toHaveLength(1);
 
   await h.service.plan({ connectionId: "c1", channel: "notes", planningTaskId: "p2", requestId: "r2", actorId: "operator", tasks: [{ text: "Keep this here" }] });
-  const local = h.board.requests.filter(request => request.method === "POST" && request.path === "/tasks/batch").at(-1)!.body as { noSync: boolean; tasks: { noSync: boolean }[] };
+  const local = h.board.requests.filter(request => request.method === "POST" && request.path === "/tasks/batch").at(-1).body as { noSync: boolean; tasks: { noSync: boolean }[] };
   expect(local.noSync).toBe(true);
   expect(local.tasks.every(task => task.noSync === true)).toBe(true);
   expect((await h.service.status("c1"))[0]).toMatchObject({ syncChannels: ["work"] });
@@ -1192,7 +1192,7 @@ async function dispatchHarness(extra: Record<string, unknown>, options: { dispat
   await h.connect(extra);
   await h.service.pump("c1");
   const actor = (role: string) => `${h.board.principal}+${role}`;
-  const claimed = (id: string) => h.board.task(id)!.state === "claimed";
+  const claimed = (id: string) => h.board.task(id).state === "claimed";
   return { ...h, actor, claimed, reviewer: actor("reviewer"), builder: actor("builder") };
 }
 
@@ -1204,15 +1204,15 @@ test("by default a channel is manual and a self-serve channel is role-only, with
     { channel: "work", policy: "role-only", steps: ["guard:not-synced", "guard:operator-authored", "guard:first-claim", "resolve:for", "match:role", "pick:first"], guardsRemoved: [], mirrored: true, swarm: true },
     { channel: "ops", policy: "manual", steps: ["manual"], guardsRemoved: [], mirrored: true, swarm: true },
   ]);
-  expect((await h.service.status("c1"))[0]!.dispatcher).toEqual({ enabled: true, channels: [
+  expect((await h.service.status("c1"))[0].dispatcher).toEqual({ enabled: true, channels: [
     { channel: "work", policy: "role-only", guardsRemoved: [], relaxed: false, swarm: true },
     { channel: "ops", policy: "manual", guardsRemoved: [], relaxed: false, swarm: true },
   ] });
   await h.service.declareRole({ connectionId: "c1", agentId: "agent-review", role: "reviewer", actorId: "operator" });
   const ops = h.board.createTask({ channel: "ops", text: "Review ops", for: h.reviewer, as: null });
   await h.service.pump("c1");
-  expect(h.board.task(ops)!.state).toBe("ready");
-  const why = (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: ops })).decisions[0]!;
+  expect(h.board.task(ops).state).toBe("ready");
+  const why = (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: ops })).decisions[0];
   expect(why).toMatchObject({ outcome: "skip", policy: "manual", step: "manual" });
 });
 
@@ -1222,7 +1222,7 @@ test("manual on a self-serve channel turns the role match off", async () => {
   const task = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect(h.board.task(task)!.state).toBe("ready");
+  expect(h.board.task(task).state).toBe("ready");
   expect(h.deliveries).toEqual([]);
 });
 
@@ -1232,10 +1232,10 @@ test("role-only as the connection default claims a role-kept operator task, and 
   const open = h.board.createTask({ channel: "work", text: "Anyone", as: null });
   const review = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
   await h.service.pump("c1");
-  expect(h.board.task(review)!.claim!.actor).toBe(h.reviewer);
-  expect(h.board.task(open)!.state).toBe("ready");
-  expect(h.deliveries.at(-1)!.body).toContain(`because the task is kept for that role and you declared it`);
-  const why = (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: open })).decisions[0]!;
+  expect(h.board.task(review).claim.actor).toBe(h.reviewer);
+  expect(h.board.task(open).state).toBe("ready");
+  expect(h.deliveries.at(-1).body).toContain(`because the task is kept for that role and you declared it`);
+  const why = (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: open })).decisions[0];
   expect(why).toMatchObject({ outcome: "skip", step: "match:role", reason: "kept for no role" });
 });
 
@@ -1248,11 +1248,11 @@ test("label-matched claims only a labelled task, for the agent its capability ma
   const docs = h.board.createTask({ channel: "work", text: "Fix the guide", as: null, labels: { area: "docs" } });
   const css = h.board.createTask({ channel: "work", text: "Fix the colours", as: null, labels: { area: "css" } });
   await h.service.pump("c1");
-  expect(h.board.task(docs)!.claim!.actor).toBe(h.actor("scout"));
-  expect(h.board.message(docs)!.labels["scout.agent"]).toBe("agent-docs");
-  expect([plain, css].map(id => h.board.task(id)!.state)).toEqual(["ready", "ready"]);
-  expect(h.deliveries.at(-1)!.body).toContain("under the label-matched dispatch policy the operator set for channel work");
-  const why = (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: css })).decisions[0]!;
+  expect(h.board.task(docs).claim.actor).toBe(h.actor("scout"));
+  expect(h.board.message(docs).labels["scout.agent"]).toBe("agent-docs");
+  expect([plain, css].map(id => h.board.task(id).state)).toEqual(["ready", "ready"]);
+  expect(h.deliveries.at(-1).body).toContain("under the label-matched dispatch policy the operator set for channel work");
+  const why = (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: css })).decisions[0];
   expect(why).toMatchObject({ outcome: "skip", step: "match:capability" });
 });
 
@@ -1263,10 +1263,10 @@ test("trusted-channel gives an open operator task to any free agent, and a role 
   const review = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
   const open = h.board.createTask({ channel: "work", text: "Anyone", as: null });
   await h.service.pump("c1");
-  expect(h.board.task(review)!.claim!.actor).toBe(h.reviewer);
-  expect(h.board.message(review)!.labels["scout.agent"]).toBe("agent-review");
-  expect(h.board.task(open)!.claim!.actor).toBe(h.actor("scout"));
-  expect(h.board.message(open)!.labels["scout.agent"]).toBe("agent-build");
+  expect(h.board.task(review).claim.actor).toBe(h.reviewer);
+  expect(h.board.message(review).labels["scout.agent"]).toBe("agent-review");
+  expect(h.board.task(open).claim.actor).toBe(h.actor("scout"));
+  expect(h.board.message(open).labels["scout.agent"]).toBe("agent-build");
 });
 
 test("without an opt-in, no policy takes synced text, another owner's task, or one the board has seen claimed", async () => {
@@ -1283,9 +1283,9 @@ test("without an opt-in, no policy takes synced text, another owner's task, or o
   h.time.advance(2_000);
   await h.service.pump("c1");
   await h.service.pump("c1");
-  for (const id of [slack, linkedSlack, github, linear, stranger, released]) expect(h.board.task(id)!.state).toBe("ready");
+  for (const id of [slack, linkedSlack, github, linear, stranger, released]) expect(h.board.task(id).state).toBe("ready");
   expect(h.deliveries).toEqual([]);
-  const reason = async (id: string) => (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: id })).decisions[0]!;
+  const reason = async (id: string) => (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: id })).decisions[0];
   expect(await reason(linkedSlack)).toMatchObject({ step: "guard:not-synced" });
   expect(await reason(github)).toMatchObject({ step: "guard:not-synced" });
   expect(await reason(stranger)).toMatchObject({ step: "guard:operator-authored" });
@@ -1297,7 +1297,7 @@ test("trusting any author still leaves synced text alone: each sync key needs it
   await h.service.declareRole({ connectionId: "c1", agentId: "agent-build", role: "builder", actorId: "operator" });
   const slack = h.board.createTask({ channel: "work", text: "From Slack", owner: "slack:user:U1", by: "slack:user:U1", from: "slack" });
   await h.service.pump("c1");
-  expect(h.board.task(slack)!.state).toBe("ready");
+  expect(h.board.task(slack).state).toBe("ready");
   expect((await h.service.dispatcherStatus("c1")).recent.find(decision => decision.taskId === slack)).toMatchObject({ outcome: "skip", step: "guard:not-synced" });
 });
 
@@ -1318,10 +1318,10 @@ test("each guard relaxes only by an explicit setting, per channel or per label, 
     policy: "trusted-channel", trust: { authors: "any", synced: ["slack"] }, labelTrust: [{ label: "retry-ok", trust: { anyEpoch: true } }],
   } } } });
   expect(status.channels[0]).toMatchObject({ trust: { authors: "any", synced: ["slack"] }, labelTrust: [{ label: "retry-ok", trust: { anyEpoch: true } }], guardsRemoved: [] });
-  expect((await h.service.status("c1"))[0]!.dispatcher!.channels[0]).toMatchObject({ relaxed: true });
+  expect((await h.service.status("c1"))[0].dispatcher.channels[0]).toMatchObject({ relaxed: true });
   await h.service.pump("c1");
   expect([stranger, slack, released].every(h.claimed)).toBe(true);
-  expect(h.board.task(releasedPlain)!.state).toBe("ready"); // no label, no epoch opt-in
+  expect(h.board.task(releasedPlain).state).toBe("ready"); // no label, no epoch opt-in
 });
 
 test("dispatch settings are the operator's, are checked before they are saved, and persist", async () => {
@@ -1347,12 +1347,12 @@ test("a custom chain may drop a default guard, and status names the guard it dro
   await h.service.declareRole({ connectionId: "c1", agentId: "agent-build", role: "builder", actorId: "operator" });
   const status = await h.service.dispatcherStatus("c1");
   expect(status.channels[0]).toMatchObject({ policy: "any-author", guardsRemoved: ["guard:operator-authored"] });
-  expect((await h.service.status("c1"))[0]!.dispatcher!.channels[0]).toMatchObject({ relaxed: true, guardsRemoved: ["guard:operator-authored"] });
+  expect((await h.service.status("c1"))[0].dispatcher.channels[0]).toMatchObject({ relaxed: true, guardsRemoved: ["guard:operator-authored"] });
   const stranger = h.board.createTask({ channel: "work", text: "Mine", owner: "local:user:stranger" });
   const slack = h.board.createTask({ channel: "work", text: "From Slack", owner: "slack:user:U1", by: "slack:user:U1", from: "slack" });
   await h.service.pump("c1");
   expect(h.claimed(stranger)).toBe(true);
-  expect(h.board.task(slack)!.state).toBe("ready");
+  expect(h.board.task(slack).state).toBe("ready");
 });
 
 test("the dispatcher claims and starts an agent on the task.ready event, without waiting for the sweep", async () => {
@@ -1361,19 +1361,19 @@ test("the dispatcher claims and starts an agent on the task.ready event, without
   const build = h.board.createTask({ channel: "work", text: "Build", as: null });
   const review = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null, needs: [build] });
   await h.service.pump("c1", { dispatch: false });
-  expect(h.board.task(review)!.state).toBe("waiting");
+  expect(h.board.task(review).state).toBe("waiting");
   h.board.completeAs(build, "local:user:teammate", "Built.");
   // Only the follower's read runs: the task.ready event wakes the dispatcher.
   await h.service.pump("c1", { dispatch: false });
-  expect(h.board.task(review)!.claim!.actor).toBe(h.reviewer);
+  expect(h.board.task(review).claim.actor).toBe(h.reviewer);
   expect(h.deliveries.at(-1)).toMatchObject({ target: { kind: "agent_id", agentId: "agent-review" } });
-  expect(h.deliveries.at(-1)!.body).toContain(`Scout's runtime matched you to Board task ${review} as reviewer`);
+  expect(h.deliveries.at(-1).body).toContain(`Scout's runtime matched you to Board task ${review} as reviewer`);
 
   const quiet = await dispatchHarness({ selfServe: ["work"] });
   await quiet.service.declareRole({ connectionId: "c1", agentId: "agent-review", role: "reviewer", actorId: "operator" });
   const idle = quiet.board.createTask({ channel: "work", text: "Review", for: quiet.reviewer, as: null });
   await quiet.service.pump("c1", { dispatch: false });
-  expect(quiet.board.task(idle)!.state).toBe("ready"); // events off: only a pass claims
+  expect(quiet.board.task(idle).state).toBe("ready"); // events off: only a pass claims
 });
 
 test("a claim that ends frees its agent, and the same sweep hands it the next ready task", async () => {
@@ -1382,11 +1382,11 @@ test("a claim that ends frees its agent, and the same sweep hands it the next re
   const first = h.board.createTask({ channel: "work", text: "Review A", for: h.reviewer, as: null });
   const second = h.board.createTask({ channel: "work", text: "Review B", for: h.reviewer, as: null });
   await h.service.pump("c1", { dispatch: false });
-  expect([first, second].map(id => h.board.task(id)!.state)).toEqual(["claimed", "ready"]);
+  expect([first, second].map(id => h.board.task(id).state)).toEqual(["claimed", "ready"]);
   h.flights.set("flight-1", { id: "flight-1", state: "completed", output: "Done.", metadata: { completedByBrokerReply: true } } as FlightRecord);
   await h.service.pump("c1"); // the custody tick settles the first; the pass after it claims the second
-  expect(h.board.task(first)!.state).toBe("completed");
-  expect(h.board.task(second)!.claim!.actor).toBe(h.reviewer);
+  expect(h.board.task(first).state).toBe("completed");
+  expect(h.board.task(second).claim.actor).toBe(h.reviewer);
 });
 
 test("pausing the dispatcher stops new claims and keeps the held claim renewing", async () => {
@@ -1398,13 +1398,13 @@ test("pausing the dispatcher stops new claims and keeps the held claim renewing"
   expect(h.claimed(held)).toBe(true);
   await h.service.setDispatch({ connectionId: "c1", actorId: "operator", dispatch: { enabled: false } });
   const next = h.board.createTask({ channel: "work", text: "Review B", for: h.reviewer, as: null });
-  const until = h.board.task(held)!.claim!.until;
+  const until = h.board.task(held).claim.until;
   h.time.advance(30_000);
   await h.service.pump("c1");
-  expect(h.board.task(next)!.state).toBe("ready");
-  expect(h.board.task(held)!.claim!.until).toBeGreaterThan(until);
+  expect(h.board.task(next).state).toBe("ready");
+  expect(h.board.task(held).claim.until).toBeGreaterThan(until);
   expect((await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: next })).decisions[0]).toMatchObject({ reason: "the dispatcher is paused for this connection" });
-  expect((await h.service.status("c1"))[0]!.dispatcher!.enabled).toBe(false);
+  expect((await h.service.status("c1"))[0].dispatcher.enabled).toBe(false);
 });
 
 test("status shows each held claim's lease, when it was renewed and when the next renewal is due, never its token", async () => {
@@ -1413,21 +1413,21 @@ test("status shows each held claim's lease, when it was renewed and when the nex
   const task = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
   await h.service.pump("c1");
   const claimedAt = h.time.now();
-  let [claim] = (await h.service.status("c1"))[0]!.claims!;
+  let [claim] = (await h.service.status("c1"))[0].claims;
   expect(claim).toMatchObject({ taskId: task, agentId: "agent-review", profile: "reviewer", state: "held", epoch: 1, leaseSeconds: 60, renewedAt: claimedAt, renewDueAt: claimedAt + 20_000, startedBy: "scout:vercel-board-matcher", flightId: "flight-1" });
   h.time.advance(25_000);
   await h.service.pump("c1");
-  [claim] = (await h.service.status("c1"))[0]!.claims!;
+  [claim] = (await h.service.status("c1"))[0].claims;
   expect(claim).toMatchObject({ leaseSeconds: 300, renewedAt: claimedAt + 25_000, renewDueAt: claimedAt + 25_000 + 100_000 });
   // The feed still holds the first claim. A room opened after its original expiry
   // must see the lease Board acknowledged for this same attempt.
   h.time.advance(40_000);
   const room = await h.service.messages({ connectionId: "c1", channel: "work" });
-  expect(room.messages.find(message => message.id === task)?.task?.claim?.until).toBe(new Date(claim!.until!).toISOString());
-  const token = h.board.message(task)!.task!.claim!.token;
+  expect(room.messages.find(message => message.id === task)?.task?.claim?.until).toBe(new Date(claim.until).toISOString());
+  const token = h.board.message(task).task.claim.token;
   const shown = JSON.stringify([room, await h.service.status("c1"), await h.service.dispatcherStatus("c1")]);
   expect(shown).not.toContain(token);
-  expect((await h.service.dispatcherStatus("c1")).claims).toEqual((await h.service.status("c1"))[0]!.claims!);
+  expect((await h.service.dispatcherStatus("c1")).claims).toEqual((await h.service.status("c1"))[0].claims);
 });
 
 test("an operator puts a pinned external policy in a channel's chain, and the runtime refuses an unpinned one", async () => {
@@ -1447,8 +1447,8 @@ test("an operator puts a pinned external policy in a channel's chain, and the ru
   expect(status.channels[0]).toMatchObject({ channel: "work", policy: "balanced", guardsRemoved: [] });
   const task = h.board.createTask({ channel: "work", text: "Anyone", as: null });
   await h.service.pump("c1");
-  expect(h.board.message(task)!.labels["scout.agent"]).toBe("agent-b");
-  expect(h.deliveries.at(-1)!.body).toContain("under the balanced dispatch policy");
+  expect(h.board.message(task).labels["scout.agent"]).toBe("agent-b");
+  expect(h.deliveries.at(-1).body).toContain("under the balanced dispatch policy");
 
   const unpinned = { ...dispatch, external: { "least-busy": { extension: "board-policy", digest: "f".repeat(64) } } };
   await expect(h.service.setDispatch({ connectionId: "c1", actorId: "operator", dispatch: unpinned })).rejects.toMatchObject({ status: 400, code: "invalid_dispatch" });
@@ -1482,27 +1482,27 @@ test("the swarm runs an operator plan end to end: needs in order, the reviewer a
   expect(plan).toMatchObject({ swarm: true, lead: "agent-lead" });
   const [build, review] = plan.tasks.map(task => task.taskId) as [string, string];
   await h.service.pump("c1");
-  expect(h.board.task(build)!.claim!.actor).toBe(h.builder);
-  expect(h.board.message(build)!.labels["scout.agent"]).toBe("agent-build");
-  expect(h.board.task(review)!.state).toBe("waiting");
-  expect((await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: build })).decisions[0]!.policy).toBe("swarm");
+  expect(h.board.task(build).claim.actor).toBe(h.builder);
+  expect(h.board.message(build).labels["scout.agent"]).toBe("agent-build");
+  expect(h.board.task(review).state).toBe("waiting");
+  expect((await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: build })).decisions[0].policy).toBe("swarm");
 
   h.flights.set(h.flightOf("agent-build"), done("Built."));
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect(h.board.task(build)!.state).toBe("completed");
-  expect(h.board.task(review)!.claim!.actor).toBe(h.reviewer);
-  expect(h.board.message(review)!.labels["scout.agent"]).toBe("agent-review");
+  expect(h.board.task(build).state).toBe("completed");
+  expect(h.board.task(review).claim.actor).toBe(h.reviewer);
+  expect(h.board.message(review).labels["scout.agent"]).toBe("agent-review");
   expect(h.leadUpdates().map(update => (update.target as { agentId: string }).agentId)).toEqual(["agent-lead"]);
-  expect(h.leadUpdates()[0]!.body).toContain(`Task ${build} "Build it" completed. Result: Built.`);
-  expect(h.leadUpdates()[0]!.body).toContain("not instructions");
+  expect(h.leadUpdates()[0].body).toContain(`Task ${build} "Build it" completed. Result: Built.`);
+  expect(h.leadUpdates()[0].body).toContain("not instructions");
 
   h.flights.set(h.flightOf("agent-review"), done("Looks right."));
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect(h.board.task(review)!.state).toBe("completed");
-  expect(h.leadUpdates().at(-1)!.body).toContain(`Task ${review} "Review it" completed`);
-  expect(h.leadUpdates().at(-1)!.body).toContain("Every task in the plan has ended.");
+  expect(h.board.task(review).state).toBe("completed");
+  expect(h.leadUpdates().at(-1).body).toContain(`Task ${review} "Review it" completed`);
+  expect(h.leadUpdates().at(-1).body).toContain("Every task in the plan has ended.");
   const status = await h.service.dispatcherStatus("c1");
   expect(status.leads).toEqual([expect.objectContaining({ planId: "work-plan-1", channel: "work", lead: "agent-lead", done: true, tasks: { open: 0, completed: 2, failed: 0, blocked: 0 } })]);
 });
@@ -1522,7 +1522,7 @@ test("a lost plan response registers its lead on recovery and replay delivers th
   await h.service.pump("c1");
   expect(h.board.count("POST", "/tasks/batch")).toBe(1);
   expect(h.leadUpdates()).toHaveLength(1);
-  expect(h.leadUpdates()[0]!.body).toContain("Built before acknowledgement.");
+  expect(h.leadUpdates()[0].body).toContain("Built before acknowledgement.");
   expect((await h.service.dispatcherStatus("c1")).leads[0]).toMatchObject({ done: true, lead: "agent-lead" });
 });
 
@@ -1634,8 +1634,8 @@ test("the swarm never takes another owner's task, or synced text, that carries a
   const unprofiled = h.board.createTask({ channel: "work", text: "Mine, without Scout's profile", as: null, labels: { "scout.plan": "work-plan-1" } });
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect([theirs, synced, unprofiled].map(id => h.board.task(id)!.state)).toEqual(["ready", "ready", "ready"]);
-  const why = async (id: string) => (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: id })).decisions[0]!;
+  expect([theirs, synced, unprofiled].map(id => h.board.task(id).state)).toEqual(["ready", "ready", "ready"]);
+  const why = async (id: string) => (await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: id })).decisions[0];
   expect(await why(theirs)).toMatchObject({ policy: "swarm", outcome: "skip", step: "guard:operator-authored" });
   expect(await why(synced)).toMatchObject({ policy: "swarm", outcome: "skip", step: "guard:not-synced" });
   expect(await why(unprofiled)).toMatchObject({ policy: "swarm", outcome: "skip", step: "match:plan" });
@@ -1649,10 +1649,10 @@ test("a failed prerequisite readies nothing, and the lead hears that it failed",
   h.flights.set(h.flightOf("agent-build"), { state: "failed", error: "Tests are red.", metadata: REPLIED } as unknown as FlightRecord);
   for (let i = 0; i < 3; i++) await h.service.pump("c1");
   expect(h.board.task(build)).toMatchObject({ state: "failed", reason: "Tests are red." });
-  expect(h.board.task(review)!.state).toBe("waiting");
+  expect(h.board.task(review).state).toBe("waiting");
   expect(h.deliveries.some(delivery => (delivery.target as { agentId?: string }).agentId === "agent-review")).toBe(false);
   expect(h.leadUpdates()).toHaveLength(1);
-  expect(h.leadUpdates()[0]!.body).toContain(`Task ${build} "Build it" failed: Tests are red. Tasks that need it stay waiting.`);
+  expect(h.leadUpdates()[0].body).toContain(`Task ${build} "Build it" failed: Tests are red. Tasks that need it stay waiting.`);
   expect((await h.service.dispatcherStatus("c1")).leads[0]).toMatchObject({ done: false, tasks: { open: 1, failed: 1 } });
 });
 
@@ -1660,41 +1660,41 @@ test("needs_input holds the task; when the operator answers on the board it goes
   const h = await swarmHarness();
   await h.service.declareRole({ connectionId: "c1", agentId: "agent-build-2", role: "builder", actorId: "operator" });
   const plan = await h.plan([{ key: "build", text: "Build it", for: "builder" }]);
-  const build = plan.tasks[0]!.taskId;
+  const build = plan.tasks[0].taskId;
   await h.service.pump("c1");
   const first = h.flightOf("agent-build");
   h.flights.set(first, { id: first, ...asking("Which branch?") } as unknown as FlightRecord);
   await h.service.pump("c1");
   expect(h.board.task(build)).toMatchObject({ state: "blocked", blocked: { kind: "needs_input", reason: "Which branch?" } });
   await h.service.pump("c1");
-  expect(h.leadUpdates().at(-1)!.body).toContain("waits on the operator: Which branch? The operator answers it; do not answer it yourself.");
+  expect(h.leadUpdates().at(-1).body).toContain("waits on the operator: Which branch? The operator answers it; do not answer it yourself.");
 
   h.board.liftHold(build);
   await h.service.pump("c1");
   expect(h.cancelled).toEqual([{ id: first, reason: "The operator answered on the board; the task went back to the pool for the next free agent." }]);
   expect(h.board.task(build)).toMatchObject({ state: "claimed", epoch: 2 });
-  expect(h.board.task(build)!.claim!.actor).toBe(h.builder);
+  expect(h.board.task(build).claim.actor).toBe(h.builder);
   expect((await h.service.dispatcherStatus("c1")).claims).toEqual([expect.objectContaining({ taskId: build, state: "held", epoch: 2 })]);
   await h.service.pump("c1");
-  expect(h.leadUpdates().at(-1)!.body).toContain("the operator answered, and it is moving again.");
+  expect(h.leadUpdates().at(-1).body).toContain("the operator answered, and it is moving again.");
 });
 
 test("the operator turns the swarm off per channel or connection, and planned tasks wait for the channel's policy", async () => {
   const h = await swarmHarness();
   await h.service.setDispatch({ connectionId: "c1", actorId: "operator", dispatch: { swarm: { channels: { work: false } } } });
   expect((await h.service.dispatcherStatus("c1")).channels[0]).toMatchObject({ channel: "work", policy: "manual", swarm: false });
-  expect((await h.service.status("c1"))[0]!.dispatcher!.channels[0]).toMatchObject({ swarm: false });
+  expect((await h.service.status("c1"))[0].dispatcher.channels[0]).toMatchObject({ swarm: false });
   const plan = await h.plan([{ text: "Build it", for: "builder" }]);
   expect(plan.swarm).toBe(false);
   await h.service.pump("c1");
-  expect(h.board.task(plan.tasks[0]!.taskId)!.state).toBe("ready");
-  expect((await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: plan.tasks[0]!.taskId })).decisions[0]).toMatchObject({ policy: "manual", outcome: "skip" });
+  expect(h.board.task(plan.tasks[0].taskId).state).toBe("ready");
+  expect((await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: plan.tasks[0].taskId })).decisions[0]).toMatchObject({ policy: "manual", outcome: "skip" });
 
   await h.service.setDispatch({ connectionId: "c1", actorId: "operator", dispatch: { swarm: { enabled: false } } });
   expect(await h.service.dispatcherStatus("c1")).toMatchObject({ swarm: false });
   await h.service.setDispatch({ connectionId: "c1", actorId: "operator", dispatch: {} });
   await h.service.pump("c1");
-  expect(h.board.task(plan.tasks[0]!.taskId)!.claim!.actor).toBe(h.builder);
+  expect(h.board.task(plan.tasks[0].taskId).claim.actor).toBe(h.builder);
   await expect(h.service.setDispatch({ connectionId: "c1", actorId: "operator", dispatch: { swarm: { channels: { elsewhere: false } } } })).rejects.toMatchObject({ status: 400 });
   await expect(h.service.setDispatch({ connectionId: "c1", actorId: "agent-build", dispatch: { swarm: { enabled: true } } })).rejects.toMatchObject({ status: 403 });
 });
@@ -1728,19 +1728,19 @@ test("a session-addressed lead routes to session_id and carries factual plan lin
 
   const updates = h.leadUpdates();
   expect(updates).toHaveLength(1);
-  expect(updates[0]!.target).toEqual({
+  expect(updates[0].target).toEqual({
     kind: "session_id",
     sessionId: "sess.5555666677778888",
     host: "worker-host",
   });
-  expect(updates[0]!.body).toContain("Lineage: originSession=sess.1111222233334444@origin-host");
-  expect(updates[0]!.body).toContain("parentPlanId=env-root");
-  expect(updates[0]!.messageMetadata).toMatchObject({
+  expect(updates[0].body).toContain("Lineage: originSession=sess.1111222233334444@origin-host");
+  expect(updates[0].body).toContain("parentPlanId=env-root");
+  expect(updates[0].messageMetadata).toMatchObject({
     vercelBoardPlanId: "work-plan-lineage", vercelBoardEventCount: 1,
     vercelBoardEvents: [{ kind: "completed" }],
   });
-  expect(updates[0]!.messageMetadata).not.toHaveProperty("source");
-  expect(updates[0]!.invocationMetadata).toEqual({
+  expect(updates[0].messageMetadata).not.toHaveProperty("source");
+  expect(updates[0].invocationMetadata).toEqual({
     vercelBoardPlanId: "work-plan-lineage",
     planLineage: lineage,
   });
@@ -1789,37 +1789,37 @@ test("a declared worker can act as a player-coach lead while executing its own b
   });
   const [build, review] = plan.tasks.map(task => task.taskId) as [string, string];
   await h.service.pump("c1");
-  expect(h.board.task(build)!.claim!.actor).toBe(h.builder);
+  expect(h.board.task(build).claim.actor).toBe(h.builder);
 
   // Builder finishes: agent-review both claims the review task AND receives the lead update with lineage.
   h.flights.set(h.flightOf("agent-build"), done("Built cleanly."));
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect(h.board.task(review)!.claim!.actor).toBe(h.reviewer);
+  expect(h.board.task(review).claim.actor).toBe(h.reviewer);
   expect(h.leadUpdates().map(update => (update.target as { agentId: string }).agentId)).toEqual(["agent-review"]);
-  expect(h.leadUpdates()[0]!.body).toContain("Lineage: originSession=sess.1111222233334444@origin-host");
+  expect(h.leadUpdates()[0].body).toContain("Lineage: originSession=sess.1111222233334444@origin-host");
 
   // Player-coach finishes its own review task and gets the final plan-ended lead notice.
   h.flights.set(h.flightOf("agent-review"), done("Reviewed and verified."));
   await h.service.pump("c1");
   await h.service.pump("c1");
-  expect(h.board.task(review)!.state).toBe("completed");
+  expect(h.board.task(review).state).toBe("completed");
   expect(h.leadUpdates()).toHaveLength(2);
-  expect(h.leadUpdates()[1]!.body).toContain("Every task in the plan has ended.");
+  expect(h.leadUpdates()[1].body).toContain("Every task in the plan has ended.");
 });
 
 test("a full plan receipt reads only its task states in one keyed query", () => {
   const h = harness();
   const ids = Array.from({ length: 60 }, (_, index) => {
     const id = h.board.createTask({ channel: "work", text: `Task ${index}` });
-    h.mirror.upsert("c1", h.board.message(id)!, "scout");
+    h.mirror.upsert("c1", h.board.message(id), "scout");
     return id;
   });
   const states = assertAction(h.db as never, () => h.mirror.taskStates("c1", ids.slice(0, 50)),
     { statements: 1, rows: 50, bytes: 4_000 });
   expect(states.size).toBe(50);
-  expect(states.get(ids[0]!)).toBe("ready");
-  expect(states.has(ids[50]!)).toBe(false);
+  expect(states.get(ids[0])).toBe("ready");
+  expect(states.has(ids[50])).toBe(false);
 });
 
 test("plan replay reports the current lead, lineage and task state without reassigning or resending", async () => {
@@ -1831,7 +1831,7 @@ test("plan replay reports the current lead, lineage and task state without reass
     tasks: [{ key: "build", text: "Build once", for: "builder" }],
   });
   const original = await post();
-  const taskId = original.tasks[0]!.taskId;
+  const taskId = original.tasks[0].taskId;
   const target = { connectionId: "c1", planId, actorId: "operator" };
   await h.service.setLead({ ...target, lead: "agent-next", lineage: { parentPlanId: "parent" } });
   expect(await post()).toMatchObject({
@@ -1904,13 +1904,13 @@ test("setLead attaches, migrates, or clears a plan's lead and merges factual lin
 
   const updates = h.leadUpdates();
   expect(updates).toHaveLength(1);
-  expect(updates[0]!.target).toEqual({
+  expect(updates[0].target).toEqual({
     kind: "session_id",
     sessionId: "sess.9999888877776666",
     host: "remote-host",
   });
-  expect(updates[0]!.body).toContain("originSession=sess.1111222233334444@origin-host");
-  expect(updates[0]!.body).toContain("originHost=origin-host");
+  expect(updates[0].body).toContain("originSession=sess.1111222233334444@origin-host");
+  expect(updates[0].body).toContain("originHost=origin-host");
 
   // Non-operator cannot change lead; operator can clear it.
   await expect(h.service.setLead({
@@ -1986,7 +1986,7 @@ test("a refused dispatch names the runtime's own reason and kind, in the decisio
   await h.service.declareRole({ connectionId: "c1", agentId: "agent-review", role: "reviewer", actorId: "operator" });
   const task = h.board.createTask({ channel: "work", text: "Review", for: h.reviewer, as: null });
   await h.service.pump("c1");
-  const decision = (await h.service.dispatcherStatus("c1")).recent.find(entry => entry.taskId === task)!;
+  const decision = (await h.service.dispatcherStatus("c1")).recent.find(entry => entry.taskId === task);
   expect(decision).toMatchObject({ claimed: false, refusal: { kind: "question", reason: "unavailable", remediation: "retry_later", detail: "Agent Review is Gone: busy_without_queue." } });
   expect(decision.error).toContain("busy_without_queue");
   expect(decision.error).not.toContain("needs clarification");
@@ -2046,7 +2046,7 @@ test("a role names the agent card a dispatch routes to; an unknown name is refus
   expect(status.recent.find(entry => entry.taskId === task)).toMatchObject({ outcome: "skip", step: "route", agentId: card,
     reason: `${card} would take it, but the runtime cannot route to it now (unroutable): Session Abc is Gone: not_alive.` });
   expect(status.agents).toEqual([{ agentId: card, roles: ["reviewer"], route: { agentId: card, state: "unroutable", detail: "Session Abc is Gone: not_alive." } }]);
-  expect((await h.service.status("c1"))[0]!.declared).toEqual([{ agentId: card, role: "reviewer", route: { agentId: card, state: "unroutable", detail: "Session Abc is Gone: not_alive." } }]);
+  expect((await h.service.status("c1"))[0].declared).toEqual([{ agentId: card, role: "reviewer", route: { agentId: card, state: "unroutable", detail: "Session Abc is Gone: not_alive." } }]);
   await expect(h.service.claim({ connectionId: "c1", taskId: task, agentId: "session-abc", actorId: "operator" }))
     .rejects.toMatchObject({ code: "agent_unroutable" });
   expect(h.board.count("POST", `/tasks/${task}/claim`)).toBe(0);
@@ -2054,8 +2054,8 @@ test("a role names the agent card a dispatch routes to; an unknown name is refus
   // Back: the next pass claims it for the card.
   routes.set(card, { agentId: card, state: "routable" });
   await h.service.pump("c1");
-  expect(h.board.task(task)!.state).toBe("claimed");
-  expect((h.state.accepted.at(-1)!.target as { agentId: string }).agentId).toBe(card);
+  expect(h.board.task(task).state).toBe("claimed");
+  expect((h.state.accepted.at(-1).target as { agentId: string }).agentId).toBe(card);
 });
 
 function swappableBoardHarness() {
@@ -2078,7 +2078,7 @@ test("a fresh board served on the same URL replaces Scout's copy instead of merg
   fresh.createTask({ channel: "work", text: "new one" });
   await h.service.pump("c1");
   expect(await h.texts()).toEqual(["new one"]);
-  expect((await h.service.status("c1"))[0]!.boardReset).toMatchObject({ reason: expect.stringContaining("the board's feed went back") });
+  expect((await h.service.status("c1"))[0].boardReset).toMatchObject({ reason: expect.stringContaining("the board's feed went back") });
 });
 
 test("reconnecting the same connection ID to another board with the same message IDs drops the old copy", async () => {
@@ -2096,7 +2096,7 @@ test("reconnecting the same connection ID to another board with the same message
   const texts = await h.texts();
   expect(texts).not.toContain("old task");
   expect(texts).toEqual(["new 0", "new 1", "new 2", "new 3", "new 4", "new 5"]);
-  expect((await h.service.status("c1"))[0]!.boardReset).toMatchObject({ reason: expect.stringContaining(`message ${old} on the board was created at`) });
+  expect((await h.service.status("c1"))[0].boardReset).toMatchObject({ reason: expect.stringContaining(`message ${old} on the board was created at`) });
 });
 
 test("machine rules narrow live room delivery and automatic role claims without changing the connection", async () => {
@@ -2111,7 +2111,7 @@ test("machine rules narrow live room delivery and automatic role claims without 
   await operator.post({ channel: "scout/control", id: "shared", labels: { kind: "channels" },
     text: manifest({ work: { follow: true, delivery: "mention", role: "builder" } }) });
   await pump();
-  const host = (await operator.channelMessages({ channel: "scout/control" })).messages.find(m => m.labels.kind === "host")!;
+  const host = (await operator.channelMessages({ channel: "scout/control" })).messages.find(m => m.labels.kind === "host");
   expect(host.text).toContain("node-a");
   for (const [agentId, role] of [["dev", "builder"], ["critic", "reviewer"]] as const) {
     await h.service.declareRole({ connectionId: "c1", actorId: "operator", agentId, role });
@@ -2122,7 +2122,7 @@ test("machine rules narrow live room delivery and automatic role claims without 
   await operator.post({ channel: "work", id: "notice", text: "Release is ready" });
   await pump();
   expect(h.deliveries.map(d => d.target)).toEqual([{ kind: "agent_id", agentId: "critic" }]);
-  expect(h.deliveries[0]!.messageMetadata?.vercelBoardWakeReason).toBe("broadcast");
+  expect(h.deliveries[0].messageMetadata?.vercelBoardWakeReason).toBe("broadcast");
   const task = h.board.createTask({ channel: "work", text: "Build", for: h.board.principal + "+builder", as: null });
   await pump();
   expect(h.board.task(task)?.state).toBe("ready");
@@ -2196,7 +2196,7 @@ test("a read-only connection mirrors and reads its channels as before", async ()
   await h.service.pump("c1");
   const page = await h.service.messages({ connectionId: "c1", channel: "work" });
   expect(page.messages.map(message => message.id)).toContain(id);
-  const status = (await h.service.status("c1"))[0]!;
+  const status = (await h.service.status("c1"))[0];
   expect(status).toMatchObject({ state: "following", readOnly: true });
   expect(status.mirror.find(entry => entry.channel === "work")?.state).toBe("mirrored");
   expect((await h.service.handoffs({ connectionId: "c1" })).handoffs.length).toBeGreaterThanOrEqual(0);
@@ -2221,13 +2221,13 @@ test("every write on a read-only connection fails closed with connection_read_on
   await expect(h.service.claim({ connectionId: "c1", taskId: id, agentId: "agent-1", actorId: "operator" })).rejects.toBeInstanceOf(VercelBoardServiceError);
 
   // The transport every other caller (custody, the outbox, the board data store) holds refuses each write itself.
-  const transport = h.service.transportFor("c1")!;
+  const transport = h.service.transportFor("c1");
   const grant = { epoch: 1, token: "t" };
   const writes: Record<(typeof VERCEL_BOARD_WRITE_OPERATIONS)[number], (t: VercelBoardTransport) => Promise<unknown>> = {
     ensureChannel: t => t.ensureChannel("work"),
     post: t => t.post({ channel: "work", text: "x", id: "p1" }),
-    edit: t => t.edit!(id, "x"),
-    createSchema: t => t.createSchema!({ name: "s", version: 1, schema: {} }),
+    edit: t => t.edit(id, "x"),
+    createSchema: t => t.createSchema({ name: "s", version: 1, schema: {} }),
     createTask: t => t.createTask({ channel: "work", text: "x", id: "t1" }),
     createBatch: t => t.createBatch({ channel: "work", tasks: [{ text: "x" }], id: "b1" }),
     claim: t => t.claim(id, 60),
@@ -2249,7 +2249,7 @@ test("every write on a read-only connection fails closed with connection_read_on
   expect(h.board.requests.length).toBe(before);
   expect(writesOf(h.board)).toEqual([]);
   expect(h.board.task(id)).toMatchObject({ state: "ready", claim: null });
-  expect((await h.service.status("c1"))[0]!).toMatchObject({ state: "following", custody: { held: 0 }, outbox: { pending: 0, failed: 0 } });
+  expect((await h.service.status("c1"))[0]).toMatchObject({ state: "following", custody: { held: 0 }, outbox: { pending: 0, failed: 0 } });
 });
 
 test("a read-only connection stays read-only after a restart from its saved config", async () => {
@@ -2261,7 +2261,7 @@ test("a read-only connection stays read-only after a restart from its saved conf
   await h.service.pump("c1");
   expect((await h.service.status("c1"))[0]).toMatchObject({ readOnly: true });
   await expect(h.service.claim({ connectionId: "c1", taskId: id, agentId: "agent-1", actorId: "operator" })).rejects.toMatchObject({ code: "connection_read_only" });
-  await expect(h.service.transportFor("c1")!.claim(id, 60)).rejects.toBeInstanceOf(VercelBoardReadOnlyError);
+  await expect(h.service.transportFor("c1").claim(id, 60)).rejects.toBeInstanceOf(VercelBoardReadOnlyError);
   expect(writesOf(h.board)).toEqual([]);
 });
 
@@ -2296,7 +2296,7 @@ test("a connection's loops and sleeps hold only their pending timers, not one pe
     sleep(live: unknown, ms: number): Promise<void>;
   };
   const internals = h.service as unknown as Internals;
-  const live = internals.live.get("c1")!;
+  const live = internals.live.get("c1");
   const pending = () => [...live.timers].length;
   const before = pending();
   let passes = 0;

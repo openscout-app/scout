@@ -25,7 +25,7 @@ export function parseReplayCliArgs(argv: readonly string[]): ReplayCliArgs {
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
+    const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
       help = true;
     } else if (arg === "--doctor") {

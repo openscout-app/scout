@@ -3,10 +3,10 @@ import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.
 import { VERCEL_BOARD_ROOM_ROUTER_SQL } from "./schema.js";
 
 /** `blocked`: the flight waits on a person, the board holds the task, and the claim has ended. */
-export type VercelBoardCustodyState = "claiming" | "claim_unknown" | "held" | "blocked" | "settling" | "settled" | "lost";
+type VercelBoardCustodyState = "claiming" | "claim_unknown" | "held" | "blocked" | "settling" | "settled" | "lost";
 export type VercelBoardSettleOutcome = "completed" | "failed" | "released";
 /** How a row ended. A blocked claim ends without a settle; the flight carries on in a new row. */
-export type VercelBoardCustodyOutcome = VercelBoardSettleOutcome | "blocked";
+type VercelBoardCustodyOutcome = VercelBoardSettleOutcome | "blocked";
 
 export interface VercelBoardCustodyRow {
   connectionId: string;
@@ -79,7 +79,7 @@ export class VercelBoardCursorConflictError extends Error {
 
 const ACTIVE_CUSTODY: VercelBoardCustodyState[] = ["claiming", "claim_unknown", "held", "blocked", "settling"];
 
-export type VercelBoardDeclaredRole = { agentId: string; role: string; declaredBy: string; declaredAt: number };
+type VercelBoardDeclaredRole = { agentId: string; role: string; declaredBy: string; declaredAt: number };
 
 /** One notice to a plan's lead. It is saved before it is sent, so every retry sends the same request. */
 export interface VercelBoardPendingNotice {
@@ -147,6 +147,11 @@ function leadRow(row: LeadSql): VercelBoardLeadRow {
 }
 
 export class VercelBoardStore {
+  private written<T>(row: T | null): T {
+    if (!row) throw new Error("Board write did not leave a row");
+    return row;
+  }
+
   /*
    * Connections known to have no active custody or no queued writes. The
    * connection's runtime is the only writer of these tables (the host lock
@@ -302,14 +307,14 @@ export class VercelBoardStore {
     const named = input.lead !== undefined;
     const annotated = input.lineage !== undefined;
     if (!existing) {
-      const channel = input.channel!;
+      const channel = input.channel;
       const lead = input.lead ?? null;
       const lineageJson = input.lineage ? JSON.stringify(input.lineage) : null;
       const cursor = input.initialCursor ?? 0;
       this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at, lead_revision, lineage_revision)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7, ?8, ?9)`)
         .run(input.connectionId, input.planId, channel, lead, lineageJson, cursor, at, Number(named), Number(annotated));
-      return this.plan(input.connectionId, input.planId)!;
+      return this.written(this.plan(input.connectionId, input.planId));
     }
     const nextLead = input.lead !== undefined ? input.lead : existing.lead;
     const mergedLineage = input.lineage
@@ -324,7 +329,7 @@ export class VercelBoardStore {
       WHERE connection_id = ?1 AND plan_id = ?2`)
       .run(input.connectionId, input.planId, nextLead, lineageJson, named ? null : existing.lastError,
         pending && JSON.stringify(pending), at, Number(named), Number(annotated));
-    return this.plan(input.connectionId, input.planId)!;
+    return this.written(this.plan(input.connectionId, input.planId));
   }
 
   /** A finished plan can gain tasks. Keep its cursor, and only reopen it for newer events on its own roots. */
@@ -407,7 +412,7 @@ export class VercelBoardStore {
     this.database.query(`INSERT INTO vercel_board_outbox (connection_id, client_id, lane, kind, request, state, attempts, created_at, updated_at)
       VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6) ON CONFLICT (connection_id, client_id) DO NOTHING`).run(
       row.connectionId, row.clientId, row.lane, row.kind, JSON.stringify(row.request), at);
-    return this.outboxRow(row.connectionId, row.clientId)!;
+    return this.written(this.outboxRow(row.connectionId, row.clientId));
   }
 
   outboxRow(connectionId: string, clientId: string): VercelBoardOutboxRow | null {
@@ -433,7 +438,7 @@ export class VercelBoardStore {
     this.database.transaction(() => {
       if (row.kind === "plan") {
         // A legacy replay may have attached the lead while the remote read-back was in flight.
-        const current = this.outboxRow(row.connectionId, row.clientId)!;
+        const current = this.written(this.outboxRow(row.connectionId, row.clientId));
         const { follow } = current.request as { follow?: PlanFollow };
         if (current.state !== "done" && follow) this.followPlan({ connectionId: row.connectionId, ...follow });
       }
@@ -445,7 +450,7 @@ export class VercelBoardStore {
   adoptLegacyPlan(row: VercelBoardOutboxRow, follow: PlanFollow): void {
     if ((row.request as { follow?: PlanFollow }).follow) return;
     this.database.transaction(() => {
-      const current = this.outboxRow(row.connectionId, row.clientId)!;
+      const current = this.written(this.outboxRow(row.connectionId, row.clientId));
       const request = current.request as { channel: string; tasks: { labels?: Record<string, string> }[]; follow?: PlanFollow };
       if (request.follow || request.channel !== follow.channel || request.tasks[0]?.labels?.["scout.plan"] !== follow.planId) return;
       // Start at the beginning of this plan's history. An existing subscription keeps its cursor.
