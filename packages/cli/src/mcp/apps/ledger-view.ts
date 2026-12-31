@@ -30,7 +30,11 @@ function status(r: LedgerRow): string {
 }
 
 function detail(r: LedgerRow, v: LedgerView, now: number): string {
-  const asks = r.questions.map((q) => `<div class="l-q"><p>${esc(q.text)}</p><p class="l-dim">${esc([q.options.join(" / "), q.since && `waiting ${span(q.since, now)}`].filter(Boolean).join(" · "))}</p>${v.web ? ctrl("answer", "Answer in Scout", "l-link l-main", `Answer in Scout ${ARROW}`) : ""}</div>`).join("");
+  const answer = (id?: string) => {
+    const label = id ? "Review in Scout" : "Answer in Scout";
+    return ctrl(id ? `answer:${id}` : "answer", label, "l-link l-main", `${label} ${ARROW}`);
+  };
+  const asks = r.questions.map((q) => `<div class="l-q"><p>${esc(q.text)}</p><p class="l-dim">${esc([q.options.join(" / "), q.since && `waiting ${span(q.since, now)}`].filter(Boolean).join(" · "))}</p>${v.web ? answer(q.permission ? q.id : undefined) : ""}</div>`).join("");
   const sec = (n: string, items: string[]) => (items.length ? `<section><h4>${n}</h4><ul>${items.join("")}</ul></section>` : "");
   const lists = sec("Parts", r.parts.map((p) => `<li><span>${esc(p.label)}</span>${p.waits ? `<b><i class="l-wait"></i>${esc([p.state, span(p.since, now)].filter(Boolean).join(" · "))}</b>` : `<span>${esc(p.state)}</span>`}</li>`))
     + sec("Latest", r.latest.map((s) => `<li><span>${esc(s.text)}</span><time>${span(s.ts, now)}</time></li>`));

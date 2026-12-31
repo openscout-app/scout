@@ -1227,6 +1227,9 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       expect(text).toContain("is waiting on auth. Sign-in needed.");
       expect(text).toContain("scout permissions decide permission-auth-9 --version v-3 --decision <once|deny>");
       expect(text).toContain("`decision_read` with id permission-auth-9");
+      const links = sc.links as Record<string, string>;
+      expect(links.approval).toBe(new URL("/inbox?request=permission%3Apermission-auth-9", links.follow).href);
+      expect(text).toContain(links.approval);
       expect(text).toContain("https://github.com/login/device");
     } finally {
       await close();

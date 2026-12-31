@@ -191,7 +191,7 @@ import { consultLiveDeputy, deputyLedgerEntryForPermission, withSwarmDeputy } fr
 import { DeputyEvaluator } from "./deputy-evaluator.js";
 import { DeputyLedger, deputyLedgerEntryForDefaultAction } from "./deputy-ledger.js";
 import { invocationWorkId } from "./broker-failed-work.js";
-import { BrokerPermissionService, type PermissionDecisionLog } from "./broker-permission-service.js";
+import { BrokerPermissionService, findActivePermissionInvocation, type PermissionDecisionLog } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, configureNativePermissionWaitChecker } from "./managed-permission.js";
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
 import { inspectMeshAccessIngressPosture } from "./mesh-access-ingress-posture.js";
@@ -5394,31 +5394,13 @@ function recordDeputyDecision(build: () => Parameters<DeputyLedger["record"]>[0]
   }
 }
 
-function findActiveInvocationForSession(
-  sessionId: string,
-): { invocationId: string; flightId: string; conversationId?: string } | null {
-  const needle = sessionId.trim();
-  if (!needle) return null;
-  const snapshot = runtime.peek();
-  const candidates = Object.values(snapshot.flights)
-    .filter((flight) => flight && flight.state !== "completed" && flight.state !== "failed" && flight.state !== "cancelled")
-    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
-  for (const flight of candidates) {
-    if (runtime.flightForInvocation(flight.invocationId)?.id !== flight.id) continue;
-    const inv = knownInvocations.get(flight.invocationId);
-    const traceMatch = flightSessionTrace(flight).some((entry) => entry.sessionId === needle);
-    const metaSession = typeof flight.metadata?.sessionId === "string" ? flight.metadata.sessionId : undefined;
-    const targetSession = inv?.execution?.targetSessionId;
-    const endpoint = Object.values(snapshot.endpoints).find((ep) => ep.agentId === flight.targetAgentId);
-    if (traceMatch || metaSession === needle || targetSession === needle || endpoint?.sessionId === needle) {
-      return {
-        invocationId: flight.invocationId,
-        flightId: flight.id,
-        ...(inv?.conversationId ? { conversationId: inv.conversationId } : {}),
-      };
-    }
-  }
-  return null;
+function findActiveInvocationForSession(sessionId: string, harness?: string) {
+  return findActivePermissionInvocation(sessionId, harness, {
+    nodeId,
+    snapshot: runtime.peek(),
+    current: id => runtime.flightForInvocation(id),
+    invocation: id => knownInvocations.get(id),
+  });
 }
 
 const permissionService = new BrokerPermissionService({
@@ -5564,7 +5546,7 @@ const nativePermissions = new NativePermissionRequests({
   // Structured Claude PermissionRequest hooks own Scout-launched Claude sessions too
   // (superseding tmux pane scraping); never skip them as `scout_managed`.
   notify: ({ requestId, prompt, actorId, view }) => {
-    const active = prompt.sessionId ? findActiveInvocationForSession(prompt.sessionId) : null;
+    const active = prompt.sessionId ? findActiveInvocationForSession(prompt.sessionId, prompt.harness) : null;
     if (prompt.sessionId && prompt.harness) mcpEvents?.observeSession({ host: nodeId, harness: prompt.harness,
       sessionId: prompt.sessionId, state: "waiting_for_approval", ...(active?.flightId ? { flightId: active.flightId } : {}) });
     const verdict = runtime.collaborationRecord(requestId)?.metadata?.permissionVerdict as Record<string, unknown> | undefined;

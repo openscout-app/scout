@@ -42,7 +42,7 @@ export type LedgerRow = {
   followUrl: string | null;
 };
 
-export type LedgerQuestion = { id: string; text: string; options: string[]; since: number | null };
+export type LedgerQuestion = { id: string; permission?: true; text: string; options: string[]; since: number | null };
 
 /** What `scout_flight_tail` returns to a card that says which card it is. */
 export type WorkLedger = {

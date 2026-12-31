@@ -4,9 +4,11 @@ import {
   flightSessionTrace,
   recordFlightSessionDispatch,
 } from "./invocations.ts";
+import { createScoutExecutionResolution } from "./runtime-execution.ts";
 
 describe("flight session trace", () => {
   test("projects legacy dispatch metadata as a single session", () => {
+    const executionResolution = createScoutExecutionResolution({ sessionId: "native-session", resolved: { harness: "claude" } });
     expect(flightSessionTrace({
       dispatchAck: {
         sessionId: "session-1",
@@ -14,6 +16,7 @@ describe("flight session trace", () => {
         harness: "claude",
         transport: "tmux",
         strategy: "spawn",
+        executionResolution,
         acknowledgedAt: 100,
       },
     })).toEqual([{
@@ -22,6 +25,7 @@ describe("flight session trace", () => {
       harness: "claude",
       transport: "tmux",
       strategy: "spawn",
+      executionResolution,
       startedAt: 100,
       lastAcknowledgedAt: 100,
     }]);

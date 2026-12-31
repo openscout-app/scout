@@ -5,6 +5,7 @@ import { ledgerHtml, noteHtml, stubHtml } from "./ledger-view.ts";
 import { liveOf, planOf, standingOf, type Live, type Plan } from "./plan.ts";
 import { planHtml, type PlanView } from "./plan-view.ts";
 import { openCardLink, workLink } from "./work-link.ts";
+import { permissionInboxPath } from "./local-card-path.ts";
 
 let rows: LedgerRow[] = [], more = 0, summary: string | null = null, flightId: string | null = null, at: number | undefined;
 let place: "listed" | "folded" | "stub" = "listed", pinned = false, expanded = false, forceRefresh = false, cancelling = false, started = false;
@@ -86,7 +87,8 @@ function act(key: string): void {
   else if (verb === "show") { pinned = true; move("listed"); schedule(0); }
   else if (verb === "start") void start(plan!);
   else {
-    const url = verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work")
+    const url = key.startsWith("answer:") ? card.page(permissionInboxPath(id))
+      : verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work")
       : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});
     if (url) { card.linkFallback = null; void openCardLink(card, url); }
   }
