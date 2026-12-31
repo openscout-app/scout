@@ -44,8 +44,8 @@ export function signLocalAdminRequest(key: string, input: LocalAdminRequestInput
 }
 /**
  * Replay guard for this machine's own signed requests, kept in memory. Every
- * local call makes a claim, and a claim on disk is a write on the runtime's
- * main thread: with memory short, one took seconds and froze everything else.
+ * local call makes a claim, and a claim on disk is a synchronous write on the
+ * runtime's main thread. Under load, single claims have taken seconds.
  * Nothing is lost at a restart, because a proof signed before boot is refused:
  * signer and verifier share a clock, so it needs none of a peer's grace.
  *

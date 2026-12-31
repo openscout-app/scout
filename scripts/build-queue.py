@@ -41,7 +41,7 @@ def memory_pressure():
 
 
 def wait_for_memory(limit, pressure=memory_pressure, sleep=time.sleep, clock=time.monotonic):
-    """Hold a heavy job until memory is free: started short of it, one freezes the Scout runtime."""
+    """Hold the next job while the kernel reports low memory, up to `limit` seconds."""
     start = clock()
     told = False
     while pressure() > 1 and clock() - start < limit:

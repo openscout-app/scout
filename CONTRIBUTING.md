@@ -137,7 +137,7 @@ On macOS and Linux, wrap heavy foreground builds in the same per-user queue.
 Use `--land` for a final local gate. It takes the next free slot ahead of ordinary
 builds. After ten minutes ordinary waiters get the same priority, oldest first.
 On macOS the next job also waits, for up to ten minutes, while the kernel reports
-low memory. A heavy job started then stalls the Scout runtime and everything else.
+low memory.
 
 ```bash
 python3 scripts/build-queue.py -- bun run check
