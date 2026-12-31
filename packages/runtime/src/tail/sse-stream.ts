@@ -23,7 +23,10 @@ function liveTailFrame(event: TailEvent): Uint8Array {
   let frame = liveFrames.get(event);
   if (!frame) {
     frame = encodeSseFrame("tail.event", event, event.id);
-    if (liveFrames.size >= SHARED_TAIL_FRAMES) liveFrames.delete(liveFrames.keys().next().value!);
+    if (liveFrames.size >= SHARED_TAIL_FRAMES) {
+      const oldest = liveFrames.keys().next();
+      if (!oldest.done) liveFrames.delete(oldest.value);
+    }
     liveFrames.set(event, frame);
   }
   return frame;
@@ -161,7 +164,7 @@ export function serveTailSseStream(input: {
 
       for (let i = startIndex; i < capture.image.entries.length; i += 1) {
         if (closed || !capture.check()) return;
-        const event = capture.image.entries[i]!.event;
+        const event = capture.image.entries[i].event;
         if (sourceFilter && !sourceFilter.has(event.source)) continue;
         if (kindFilter && !kindFilter.has(event.kind)) continue;
         if (sessionId && !tailEventMatchesSessionRef(event.sessionId, sessionId)) continue;

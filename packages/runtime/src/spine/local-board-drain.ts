@@ -1,3 +1,4 @@
+import { requireSpineValue } from "./types.js";
 import { workSwarmNodeOf, workSwarmRootOf, validateCollaborationRecord, type CollaborationEvent, type WorkItemRecord } from "@openscout/protocol";
 import type { ControlPlaneSqliteDatabase as Db, ControlPlaneSqliteTransactionalDatabase as Aux } from "../sqlite-adapter.js";
 import type { VercelBoardWireTask as Task } from "../vercel-board/wire.js";
@@ -296,7 +297,7 @@ function writeDrain(connection: Db, plan: Plan, opts: LocalBoardDrainOptions) {
     const current = readWorkRow(db, link.workId);
     if (!current) continue;
     const native = decodeWorkRead(current).record;
-    const record = records.get(link.workId)!;
+    const record = requireSpineValue(records.get(link.workId), "board work");
     // Board state and edges win; retain native creation provenance and
     // extensions, including annotations inside the two imported namespaces.
     const metadata = { ...native.metadata, ...record.metadata };
@@ -326,7 +327,7 @@ function writeDrain(connection: Db, plan: Plan, opts: LocalBoardDrainOptions) {
       throw new Error("Stage contains deleted board content: " + tombstone.oldId);
     }
   }
-  const changes = plan.records.map(record => ({ record, expectedRev: plan.revisions.get(record.id)! }));
+  const changes = plan.records.map(record => ({ record, expectedRev: requireSpineValue(plan.revisions.get(record.id), "board work") }));
   // A single work commit groups events by work. Append contiguous runs
   // separately so interleaved source tasks retain their global log order.
   const revisions = new Map<string, number>();
@@ -337,14 +338,14 @@ function writeDrain(connection: Db, plan: Plan, opts: LocalBoardDrainOptions) {
   const runs: CollaborationEvent[][] = [];
   for (const event of plan.events) {
     const last = runs.at(-1);
-    if (last && last[0]!.recordId === event.recordId) last.push(event);
+    if (last && last[0].recordId === event.recordId) last.push(event);
     else runs.push([event]);
   }
   for (const events of runs) {
-    const { recordId, id } = events[0]!;
+    const { recordId, id } = events[0];
     executeWorkCommit(db, {
       requesterId, idem: id, intent: events, allowPhase: WORK_COMMIT_STAGING_PHASES,
-      changes: [{ record: records.get(recordId)!, expectedRev: revisions.get(recordId)!, events }],
+      changes: [{ record: requireSpineValue(records.get(recordId), "board work"), expectedRev: requireSpineValue(revisions.get(recordId), "board work"), events }],
     });
   }
   for (const mapping of plan.mappings) recordWorkLegacyMapping(db, mapping);

@@ -55,7 +55,7 @@ export function installSessionIndex(db: ControlPlaneSqliteDatabase): void {
     if (!rows.length) return;
     const pairs = rows.flatMap(row => keys(JSON.parse(row.data_json)).map(ref => [ref, row.id]));
     if (pairs.length) db.query(BACKFILL).run(JSON.stringify(pairs));
-    after = rows.at(-1)!.id;
+    after = rows[rows.length - 1].id;
   }
 }
 

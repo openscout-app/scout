@@ -93,7 +93,7 @@ async function run() {
       const { value, done } = await reader.read();
       if (done) break;
       const lines = (buffer + value).split("\n");
-      buffer = lines.pop()!;
+      buffer = lines.pop() ?? "";
       if (buffer.length > 2500000) throw Error("Oversized frame");
       for (const line of lines) {
         if (!line) continue;

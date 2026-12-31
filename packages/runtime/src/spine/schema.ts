@@ -730,7 +730,7 @@ export function initializeRegistryCounts(db: ControlPlaneSqliteDatabase) {
         }
       } else counts[table === "endpoint" ? "endpoints" : "conversations"] += rows.length;
       if (rows.length < 512) break;
-      after = rows.at(-1)!.id;
+      after = rows[rows.length - 1].id;
     }
   }
   db.query("INSERT INTO registry_counts VALUES (1, ?1, ?2, ?3, ?4)")
@@ -773,7 +773,7 @@ function initializeRetiredActors(db: ControlPlaneSqliteDatabase) {
     if (retired.length) db.query("INSERT OR IGNORE INTO retired_actor SELECT value FROM json_each(?1)")
       .run(JSON.stringify(retired.map(r => r.id)));
     if (rows.length < 512) break;
-    after = rows.at(-1)!.id;
+    after = rows[rows.length - 1].id;
   }
   db.exec(`CREATE TRIGGER track_retired_actor AFTER INSERT ON log WHEN NEW.coll='actor' AND NEW.op='del' BEGIN
       INSERT OR IGNORE INTO retired_actor VALUES (NEW.id);

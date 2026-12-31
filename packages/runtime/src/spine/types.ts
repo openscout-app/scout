@@ -31,27 +31,8 @@ export type SpineCollection = (typeof SPINE_COLLECTIONS)[number];
 // legacy plural broker routes (`/v1/messages`, `/v1/flights`, `/v1/endpoints`,
 // `/v1/conversations`, `/v1/deliveries`, `/v1/decisions`, `/v1/invocations`)
 // stay non-colliding with zero header shims.
-const COLLECTION_ALIASES: Record<string, SpineCollection> = {
-  work: "work",
-  work_event: "work_event",
-  node: "node",
-  nodes: "node",
-  actor: "actor",
-  endpoint: "endpoint",
-  conversation: "conversation",
-  member: "member",
-  message: "message",
-  invocation: "invocation",
-  flight: "flight",
-  delivery: "delivery",
-  decision: "decision",
-  grant: "grant",
-  show: "show",
-  quota_observation: "quota_observation",
-};
-
 export function resolveSpineCollection(raw: string): SpineCollection | null {
-  return Object.hasOwn(COLLECTION_ALIASES, raw) ? COLLECTION_ALIASES[raw]! : null;
+  return raw === "nodes" ? "node" : SPINE_COLLECTIONS.find(name => name === raw) ?? null;
 }
 
 export type SpineLogOp = "put" | "del";
@@ -386,6 +367,12 @@ export type SpineErrorCode =
   | "record_too_large"
   | "payload_too_large"
   | "schema_version_unsupported";
+
+/** A missing singleton row or planned record is a broken invariant, never a default. */
+export function requireSpineValue<T>(value: T | null | undefined, name: string): T {
+  if (value == null) throw new Error("Missing Spine " + name);
+  return value;
+}
 
 export class SpineError extends Error {
   constructor(

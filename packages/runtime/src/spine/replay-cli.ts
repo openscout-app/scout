@@ -275,14 +275,14 @@ function inspectLegacyDbIsolatedCopy(
 function computeLatencyStats(samples: number[]): LatencyStatsMs {
   if (samples.length === 0) return { samples: 0, p50: 0, p95: 0, p99: 0, max: 0 };
   const sorted = [...samples].sort((a, b) => a - b);
-  const pick = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * q))]!;
+  const pick = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * q))];
   const round = (v: number) => Number(v.toFixed(3));
   return {
     samples: sorted.length,
     p50: round(pick(0.5)),
     p95: round(pick(0.95)),
     p99: round(pick(0.99)),
-    max: round(sorted[sorted.length - 1]!),
+    max: round(sorted[sorted.length - 1]),
   };
 }
 
@@ -659,14 +659,14 @@ export function formatReplayScorecard(card: SpineReplayScorecard): string {
 function parseCliArgs(argv: string[]): SpineReplayOptions & { json?: boolean; help?: boolean } {
   const out: SpineReplayOptions & { json?: boolean; help?: boolean } = {};
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
+    const arg = argv[i];
     if (arg === "--help" || arg === "-h") out.help = true;
     else if (arg === "--json") out.json = true;
     else if (arg === "--keep") out.keepOutDir = true;
     else if (arg === "--journal" && argv[i + 1]) out.journalPath = argv[++i];
     else if (arg === "--legacy-db" && argv[i + 1]) out.legacyDbPath = argv[++i];
     else if (arg === "--out" && argv[i + 1]) { out.outDir = argv[++i]; out.keepOutDir = true; }
-    else if (arg === "--iterations" && argv[i + 1]) out.benchmarkIterations = Number.parseInt(argv[++i]!, 10);
+    else if (arg === "--iterations" && argv[i + 1]) out.benchmarkIterations = Number.parseInt(argv[++i], 10);
     else throw new Error(`Unknown or incomplete argument: ${arg}`);
   }
   return out;

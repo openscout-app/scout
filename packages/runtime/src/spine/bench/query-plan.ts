@@ -349,7 +349,7 @@ export function detectQueryPlanViolations(
     const indexMatch = /\bUSING\s+(?:COVERING\s+)?INDEX\s+([^\s(]+)/i.exec(trimmed);
     const hasRealIndex =
       indexMatch !== null
-      && (knownIndexNames === undefined || knownIndexNames.has(indexMatch[1]!.toLowerCase()));
+      && (knownIndexNames === undefined || knownIndexNames.has(indexMatch[1].toLowerCase()));
     const usesPrimaryKey = /\bUSING\s+(?:INTEGER\s+)?PRIMARY\s+KEY\b/i.test(trimmed);
     // True scalar `SCAN CONSTANT ROW` opens zero B-tree cursors; if any OpenRead exists,
     // it is a spoofed table alias such as `AS "constant row"`.

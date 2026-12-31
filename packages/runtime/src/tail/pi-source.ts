@@ -2,7 +2,6 @@ import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -15,10 +14,15 @@ import {
 import {
   resolveTailDiscoveryCutoffMs,
   resolveTailDiscoveryLimit,
-  TAIL_METADATA_CACHE_LIMIT,
 } from "./lifecycle-policy.js";
-import { formatToolCall, formatToolResult } from "./tool-format.js";
-import { visitHeadLines, type TranscriptFileStat } from "./transcript-files.js";
+import { clip, formatToolCall, formatToolResult } from "./tool-format.js";
+import {
+  cacheMetadata,
+  parseJsonRecord,
+  discoveryDirectoryEntries,
+  visitHeadLines,
+  type TranscriptFileStat,
+} from "./transcript-files.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -30,31 +34,15 @@ import type {
 } from "./types.js";
 
 const SOURCE_NAME = "pi";
-const MAX_SUMMARY_LEN = 200;
 const HEAD_READ_BYTES = 256 * 1024;
-const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 
 type TranscriptMetadata = { cwd: string | null; sessionId: string | null };
 
 const metadataCache = new Map<string, TranscriptFileStat & TranscriptMetadata>();
 
 function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata): TranscriptMetadata {
-  metadataCache.delete(file.path);
-  metadataCache.set(file.path, { ...file, ...metadata });
-  while (metadataCache.size > METADATA_CACHE_LIMIT) {
-    const oldest = metadataCache.keys().next().value;
-    if (!oldest) break;
-    metadataCache.delete(oldest);
-  }
+  cacheMetadata(metadataCache, { ...file, ...metadata });
   return metadata;
-}
-
-function discoveryCutoffMs(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryCutoffMs(scope);
-}
-
-function discoveryLimit(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryLimit(scope);
 }
 
 function projectsRoot(): string {
@@ -67,17 +55,6 @@ function listJsonlFiles(dir: string): string[] {
   return entries.filter((entry) => entry.endsWith(".jsonl"));
 }
 
-function parseJsonRecord(line: string): Record<string, unknown> | null {
-  try {
-    const value = JSON.parse(line) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 function parseTimestamp(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     return value > 1e12 ? value : value * 1000;
@@ -87,11 +64,6 @@ function parseTimestamp(value: unknown): number | null {
     return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
-}
-
-function clip(text: string, max = MAX_SUMMARY_LEN): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 }
 
 /** Pi encodes cwd as `--Users-art-dev-openscout--` under ~/.pi/agent/sessions/. */
@@ -150,7 +122,7 @@ function listRecentPiProjectTranscripts(
   root: string,
   scope: TailDiscoveryScope,
 ): TranscriptFileStat[] {
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   const found: TranscriptFileStat[] = [];
   const projectDirs = discoveryDirectoryEntries(root);
 
@@ -175,7 +147,7 @@ function listRecentPiProjectTranscripts(
 
   return found
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, discoveryLimit(scope));
+    .slice(0, resolveTailDiscoveryLimit(scope));
 }
 
 function isPiProcess(command: string): boolean {

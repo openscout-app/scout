@@ -11,6 +11,11 @@
 // lines)`). Both Claude and Codex sources share this so the stream is uniform
 // across harnesses.
 
+export function clip(text: string, max = 200): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : flat.slice(0, max - 1) + "…";
+}
+
 const HOME_RE = /\/Users\/[^/\s]+\//g;
 
 /** Collapse whitespace, fold `$HOME` to `~`, and clip to a single line. */
@@ -94,7 +99,7 @@ function codeModeSummary(code: string): string | null {
   const args = code.slice(call.index + call[0].length, call.index + call[0].length + 4096);
   const arg = new RegExp(String.raw`^\s*(?:\{\s*["']?[\w]+["']?\s*:\s*)?${literal}`, "u").exec(args);
   const value = arg?.[1] ? decode(arg[1]) : null;
-  return value ? `${call[1]} ${oneLine(value, 100)}` : call[1]!;
+  return value ? `${call[1]} ${oneLine(value, 100)}` : call[1];
 }
 
 /**
@@ -124,34 +129,18 @@ export function formatToolCall(rawName: string, rawInput: unknown): string {
     return name;
   }
 
-  // Shell / exec tools → just the command, like a shell history line.
-  if (isShellTool(name)) {
-    const cmd = commandString(obj);
-    if (cmd) return oneLine(cmd);
+  const cmd = commandString(obj);
+  if (cmd && isShellTool(name)) return oneLine(cmd);
+
+  // A search pattern matters more than its incidental path.
+  const pattern = firstString(obj, PATTERN_KEYS);
+  const file = firstString(obj, FILE_KEYS);
+  let detail = pattern || (file && shortPath(file)) || cmd || firstString(obj, TEXT_KEYS);
+  if (!detail) {
+    const scalar = Object.values(obj).find(value =>
+      typeof value === "number" || (typeof value === "string" && value.trim()));
+    if (scalar !== undefined) detail = String(scalar);
   }
-
-  const detail =
-    commandString(obj) && isShellTool(name)
-      ? commandString(obj)!
-      : (() => {
-          // Search tools carry both a pattern and an (incidental) path — the
-          // pattern is the salient bit, so it wins over the file key.
-          const pattern = firstString(obj, PATTERN_KEYS);
-          if (pattern) return pattern;
-          const file = firstString(obj, FILE_KEYS);
-          if (file) return shortPath(file);
-          const cmd = commandString(obj);
-          if (cmd) return cmd;
-          const text = firstString(obj, TEXT_KEYS);
-          if (text) return text;
-          // Last resort: first scalar value, so it's never an empty `Tool`.
-          for (const value of Object.values(obj)) {
-            if (typeof value === "string" && value.trim()) return value;
-            if (typeof value === "number") return String(value);
-          }
-          return "";
-        })();
-
   return detail ? `${name} ${oneLine(detail)}` : name;
 }
 

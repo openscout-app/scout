@@ -18,7 +18,7 @@ export type OtlpLimits = { [Key in keyof typeof otlpDefaults]: number };
 
 export function resolveOtlpLimits(overrides: Partial<OtlpLimits> = {}): OtlpLimits {
   for (const [key, value] of Object.entries(overrides)) {
-    if (!Object.hasOwn(otlpDefaults, key) || !Number.isSafeInteger(value) || value! <= 0) {
+    if (!Object.hasOwn(otlpDefaults, key) || !Number.isSafeInteger(value) || value <= 0) {
       throw new Error("Invalid OTLP limit");
     }
   }

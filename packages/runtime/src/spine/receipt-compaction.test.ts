@@ -24,9 +24,9 @@ const kernels: SpineKernel[] = [];
 
 afterEach(() => {
   while (kernels.length) {
-    try { kernels.pop()!.close(); } catch {}
+    try { kernels.pop().close(); } catch {}
   }
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) rmSync(dirs.pop(), { recursive: true, force: true });
 });
 
 function createKernel(): SpineKernel {
@@ -102,11 +102,11 @@ describe("Spine invocation receipt compaction", () => {
 
     const after = kernel.reader.get("invocation", "inv_same");
     expect({ ...after.record, metadata: null }).toEqual({ ...before.record, metadata: null });
-    expect((after.record!.metadata as Record<string, unknown>).keep).toBe("inv_same");
+    expect((after.record.metadata as Record<string, unknown>).keep).toBe("inv_same");
     // Change readers see one `put` at the row's new rev.
-    const row = kernel.writer.db.query<{ rev: number }>("SELECT rev FROM invocation WHERE id = 'inv_same'").get()!;
+    const row = kernel.writer.db.query<{ rev: number }>("SELECT rev FROM invocation WHERE id = 'inv_same'").get();
     const last = kernel.writer.db.query<{ seq: number; coll: string; id: string; rev: number; op: string }>(
-      "SELECT seq, coll, id, rev, op FROM log ORDER BY seq DESC LIMIT 1").get()!;
+      "SELECT seq, coll, id, rev, op FROM log ORDER BY seq DESC LIMIT 1").get();
     expect(last).toEqual({ seq: last.seq, coll: "invocation", id: "inv_same", rev: row.rev, op: "put" });
     expect(row.rev).toBe(2);
     expect(heads).toEqual([last.seq]);

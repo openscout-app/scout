@@ -112,7 +112,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
           .query<{ cnt: number; minSeq: number; maxSeq: number }>(
             "SELECT COUNT(*) AS cnt, MIN(seq) AS minSeq, MAX(seq) AS maxSeq FROM log",
           )
-          .get()!;
+          .get();
         expect(seqStats.minSeq).toBe(1);
         expect(seqStats.maxSeq).toBe(seqStats.cnt);
 
@@ -124,12 +124,12 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
             .query<{ body: string | null; body_bytes: number; body_sha256: string | null; body_ref_only: number }>(
               "SELECT body, body_bytes, body_sha256, body_ref_only FROM message WHERE id = ?",
             )
-            .get(msgId)!;
+            .get(msgId);
           expect(row.body_ref_only).toBe(1);
           expect(row.body).toBeNull();
           expect(row.body_bytes).toBeGreaterThan(INLINE_BODY_MAX_BYTES);
           expect(row.body_sha256).toBeTruthy();
-          const blobPath = join(blobDir, row.body_sha256!.slice(0, 2), row.body_sha256!);
+          const blobPath = join(blobDir, row.body_sha256.slice(0, 2), row.body_sha256);
           expect(existsSync(blobPath)).toBe(true);
           expect(statSync(blobPath).size).toBe(row.body_bytes);
         }
@@ -169,17 +169,17 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
           seed: 42,
         });
         const queries = new SpineBenchQueries(db);
-        const firstReceipt = manifest.samples.receipts[0]!;
+        const firstReceipt = manifest.samples.receipts[0];
 
         // All canonical spine read queries must pass with zero violations.
         const goodReport = assertZeroFullScans(
           db,
           queries.indexedReadQueries({
             conversationId: manifest.hotConversationId,
-            messageId: manifest.samples.messageIds[0]!,
-            actorId: manifest.samples.actorIds[0]!,
-            flightId: manifest.samples.flightIds[0]!,
-            invocationId: manifest.samples.invocationIds[0]!,
+            messageId: manifest.samples.messageIds[0],
+            actorId: manifest.samples.actorIds[0],
+            flightId: manifest.samples.flightIds[0],
+            invocationId: manifest.samples.invocationIds[0],
             requesterId: firstReceipt.requesterId,
             requestId: firstReceipt.requestId,
             idem: firstReceipt.idem,
@@ -233,7 +233,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         });
         expect(unboundedWalk.passed).toBe(false);
         expect(unboundedWalk.violations.map((v) => v.kind)).toEqual(["index_walk"]);
-        expect(unboundedWalk.violations[0]!.detail).toContain("an allowed walk still needs a LIMIT");
+        expect(unboundedWalk.violations[0].detail).toContain("an allowed walk still needs a LIMIT");
 
         // allowWalk does not excuse a bare scan.
         const allowedWalkBareScan = inspectQueryPlan(db, {
@@ -288,8 +288,8 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
     expect(report.metrics.diskToPayloadRatio).toBeLessThanOrEqual(2.5);
     expect(report.metrics.appendDuplicateRowsAdded).toBe(0);
     expect(report.legacyBaseline).not.toBeNull();
-    expect(report.legacyBaseline!.fullSnapshotBytes).toBeGreaterThan(MAX_PAGE_RESPONSE_BYTES);
-    expect(report.legacyBaseline!.window24hSnapshotBytes).toBeGreaterThan(MAX_PAGE_RESPONSE_BYTES);
+    expect(report.legacyBaseline.fullSnapshotBytes).toBeGreaterThan(MAX_PAGE_RESPONSE_BYTES);
+    expect(report.legacyBaseline.window24hSnapshotBytes).toBeGreaterThan(MAX_PAGE_RESPONSE_BYTES);
 
     const formatted = formatSpineGateReport(report);
     expect(formatted).toContain("Verdict: PASS");
@@ -413,7 +413,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         ).toThrow(WireBudgetExceededError);
         const hugeLogSeq = db
           .query<{ seq: number }>("SELECT seq FROM log WHERE id = ?")
-          .get(hugeId)!.seq;
+          .get(hugeId).seq;
         expect(() => queries.readChangesJson(hugeLogSeq - 1, 50, 500_000)).toThrow(
           WireBudgetExceededError,
         );
@@ -489,13 +489,13 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         expect(appended.bodyBytes).toBe(65_537);
         expect(appended.bodySha256).toMatch(/^[0-9a-f]{64}$/);
 
-        const stored = queries.readMessageById("msg-b2-1")!;
+        const stored = queries.readMessageById("msg-b2-1");
         expect(stored.body).toBeNull();
         expect(stored.body_ref_only).toBe(1);
         expect(stored.body_bytes).toBe(65_537);
         expect(stored.body_sha256).toBe(appended.bodySha256);
 
-        const blobPath = join(blobDir, appended.bodySha256!.slice(0, 2), appended.bodySha256!);
+        const blobPath = join(blobDir, appended.bodySha256.slice(0, 2), appended.bodySha256);
         expect(existsSync(blobPath)).toBe(true);
         expect(readFileSync(blobPath, "utf8")).toBe(oversizedUtf8);
 
@@ -503,7 +503,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         const changes = JSON.parse(queries.readChangesJson(0, 50).json) as {
           changes: Array<{ id: string; refOnly: boolean; record?: { bodySha256?: string; bodyBytes?: number } }>;
         };
-        const entry = changes.changes.find((c) => c.id === "msg-b2-1")!;
+        const entry = changes.changes.find((c) => c.id === "msg-b2-1");
         expect(entry.refOnly).toBe(true);
         expect(entry.record?.bodySha256).toBe(appended.bodySha256);
         expect(entry.record?.bodyBytes).toBe(65_537);
@@ -684,7 +684,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         });
         const deepCursorQuery = catalog.find((q) => q.name === "thread_deep_cursor");
         expect(deepCursorQuery).toBeDefined();
-        expect(deepCursorQuery!.sql).toBe(SPINE_READ_SQL.threadDeepCursor);
+        expect(deepCursorQuery.sql).toBe(SPINE_READ_SQL.threadDeepCursor);
         expect(new Set(catalog.map((q) => q.sql))).toEqual(new Set(Object.values(SPINE_READ_SQL)));
 
         const report = assertZeroFullScans(db, catalog);

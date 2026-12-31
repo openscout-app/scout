@@ -185,7 +185,7 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
 
       const filter = createPeerChangeFilter({ reader: k.reader, localNodeId: "A" });
       const changes = k.reader.changes({ after: 0 }).changes;
-      const liveIds = changes.map((c) => filter(c)).filter(Boolean).map((c) => c!.id);
+      const liveIds = changes.map((c) => filter(c)).filter(Boolean).map((c) => c.id);
       const snapIds = [...peerSnapshotEntries(k.reader, "A", k.reader.head().seq)].map((c) => c.id);
 
       expect(liveIds).not.toContain("conv-b");
@@ -213,7 +213,7 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
         mirror,
         listPeers: () => peers,
         peerFetch: (_url, _path, opts) => {
-          capturedSignal = opts.signal!;
+          capturedSignal = opts.signal;
           return new Promise<Response>((resolve) => {
             resolveFetch = resolve;
           });
@@ -237,11 +237,11 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
       links.stop();
 
       // 2. Monotonic syncGen across forgetPeer/re-enrollment blocks stale store/gen writes & finishes.
-      const gOld = mirror.beginSnapshot("P", storeOld, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") })!;
+      const gOld = mirror.beginSnapshot("P", storeOld, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") });
       mirror.forgetPeer("P");
       expect(mirror.beginSnapshot("P", storeOld, { enrollmentToken: 0, previous: null })).toBeNull();
       expect(mirror.readCursor("P")).toBeNull();
-      const gFresh = mirror.beginSnapshot("P", storeNew, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") })!;
+      const gFresh = mirror.beginSnapshot("P", storeNew, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") });
       expect(gFresh).toBeGreaterThan(gOld);
       mirror.finishSnapshot("P", storeNew, 8, { enrollmentToken: mirror.enrollmentToken("P"), syncGen: gFresh });
       mirror.applyEntries("P", storeNew, [entry(9, "m-new")], { enrollmentToken: mirror.enrollmentToken("P"), cursorSeq: 9, syncGen: gFresh });
@@ -268,7 +268,7 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
     try {
       const mirror = new SpinePeerMirror(k.writer);
       const store = { storeId: "S", storeEpoch: 1 };
-      const g = mirror.beginSnapshot("P", store, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") })!;
+      const g = mirror.beginSnapshot("P", store, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") });
       mirror.finishSnapshot("P", store, 42, { enrollmentToken: mirror.enrollmentToken("P"), syncGen: g });
       expect(mirror.readCursor("P")?.replicatedSetHash).toBe(PEER_REPLICATED_SET_HASH);
 

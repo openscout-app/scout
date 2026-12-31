@@ -8,7 +8,7 @@ import protobuf from "protobufjs";
 import { decodeOtlpRequest, encodeOtlpResponse } from "./codec.js";
 import { otlpPaths, resolveOtlpLimits, resolveOtlpPort } from "./config.js";
 import { startOtlpReceiver } from "./receiver.js";
-import { sanitizeOtlpRequest, type OtlpSignal } from "./sanitize.js";
+import { sanitizeOtlpRequest, type OtlpObservation, type OtlpSignal } from "./sanitize.js";
 import { otlpSchema } from "./schema.generated.js";
 import { OtlpObservationStore } from "./store.js";
 import { parseOtlpArguments } from "./standalone.js";
@@ -74,7 +74,7 @@ describe("OTLP wire codec", () => {
     const ids = { traceId: "ABCDEF0123456789ABCDEF0123456789", spanId: "ABCDEF0123456789" };
     const value = { resourceSpans: [{ scopeSpans: [{ spans: [ids] }] }] };
     const decoded = decodeOtlpRequest("traces", Buffer.from(JSON.stringify(value)), "application/json", 32);
-    const span = (decoded as any).resourceSpans[0].scopeSpans[0].spans[0];
+    const span = (decoded as typeof value).resourceSpans[0].scopeSpans[0].spans[0];
     expect(span.traceId).toBe(ids.traceId.toLowerCase());
     expect(span.spanId).toBe(ids.spanId.toLowerCase());
   });
@@ -108,13 +108,13 @@ describe("OTLP receiver", () => {
         const bytes = new Uint8Array(await response.arrayBuffer());
         expect(encoding === "application/json" ? JSON.parse(Buffer.from(bytes).toString()) : type(signal, "Response").toObject(type(signal, "Response").decode(bytes))).toEqual({});
         await server.flush();
-        const records = await (await fetch(new URL(otlpPaths.observations, server.url))).json() as any[];
+        const records = await (await fetch(new URL(otlpPaths.observations, server.url))).json() as OtlpObservation[];
         expect(records.length).toBe(1);
         expect(records[0].signal).toBe(signal);
         expect(JSON.stringify(records)).not.toContain(secret);
         if (signal === "metrics") expect(records[0].data.asInt).toBe("9007199254740993");
         else expect(records[0].data[signal === "traces" ? "startTimeUnixNano" : "timeUnixNano"]).toBe(signal === "traces" ? "1789872335700000000" : "1789872335795123456");
-        const status = await (await fetch(new URL(otlpPaths.health, server.url))).json() as any;
+        const status = await (await fetch(new URL(otlpPaths.health, server.url))).json() as ReturnType<typeof server.status>;
         expect(status.mode).toBe("inspection-only");
         expect(status.accepted[signal]).toBe(1);
         expect(status.store.rows).toBe(1);
@@ -135,7 +135,7 @@ describe("OTLP receiver", () => {
     expect(await (await jsonPost(server, "logs", synthetic("logs", 1, "b"))).json()).toEqual({});
     expect(server.status().queue.items).toBe(2);
     await server.flush();
-    const rows = await (await fetch(new URL(otlpPaths.observations, server.url))).json() as any[];
+    const rows = await (await fetch(new URL(otlpPaths.observations, server.url))).json() as OtlpObservation[];
     expect(rows.map((r) => r.resource["service.name"])).toEqual(["a", "b"]);
   });
   test("rejects byte-full queue, invalid transport, malformed bodies and forbidden browser origins/hosts", async () => {
@@ -266,7 +266,7 @@ describe("OTLP retention and lifecycle", () => {
     for (const bad of ["", "x", "12x", "0", "65536", "1.5"]) expect(() => resolveOtlpPort(bad)).toThrow();
     expect(resolveOtlpPort(0, true)).toBe(0);
     for (const bad of [0, -1, Infinity, 1.5]) expect(() => resolveOtlpLimits({ maxItems: bad })).toThrow();
-    expect(() => resolveOtlpLimits({ unexpected: 1 } as any)).toThrow();
+    expect(() => resolveOtlpLimits({ ...{ unexpected: 1 } })).toThrow();
     expect(() => parseOtlpArguments(["serve"], {})).toThrow();
     expect(parseOtlpArguments(["serve", "--database", "/chosen/path", "--port", "45310"], {})).toMatchObject({ command: "serve", port: 45310 });
     expect(() => parseOtlpArguments(["tail", "--limit", "501"], {})).toThrow();
@@ -289,9 +289,9 @@ describe("OTLP retention and lifecycle", () => {
 
     const started = await startBrokerOtlpReceiver(path, { OPENSCOUT_OTLP_PORT: String(freePort) }, () => warnings++);
     expect(started).toBeDefined();
-    expect(started!.port).toBe(freePort);
-    expect(started!.store).toBeDefined();
-    servers.push(started!);
+    expect(started.port).toBe(freePort);
+    expect(started.store).toBeDefined();
+    servers.push(started);
     expect(warnings).toBe(0);
 
     // Invalid port and port already occupied warn and return undefined without throwing.

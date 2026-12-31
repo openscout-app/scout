@@ -16,6 +16,7 @@ import {
   SPINE_INLINE_BODY_LIMIT_BYTES,
   SPINE_MAX_LIMIT,
   SPINE_MAX_PAGE_BYTES,
+  requireSpineValue,
   SpineError,
   splitMemberCompositeId,
   type SpineBlobRef,
@@ -633,9 +634,9 @@ export class SpineReaderPool {
   }
 
   visibilityEpoch(): number {
-    return this.withReadTx(db => db.query<{ visibility_epoch: number }>(
+    return this.withReadTx(db => requireSpineValue(db.query<{ visibility_epoch: number }>(
       "SELECT visibility_epoch FROM store_meta WHERE singleton = 1",
-    ).get()!.visibility_epoch);
+    ).get(), "store metadata").visibility_epoch);
   }
 
   head(): SpineHead {
@@ -1086,7 +1087,10 @@ export class SpineReaderPool {
         return shared;
       }
       const page = this.readWirePageInTx(db, options, head);
-      if (this.wirePages.size >= MAX_SHARED_WIRE_PAGES) this.wirePages.delete(this.wirePages.keys().next().value!);
+      if (this.wirePages.size >= MAX_SHARED_WIRE_PAGES) {
+        const oldest = this.wirePages.keys().next();
+        if (!oldest.done) this.wirePages.delete(oldest.value);
+      }
       this.wirePages.set(key, page);
       return page;
     });

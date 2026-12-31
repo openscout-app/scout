@@ -4,7 +4,7 @@ import type { InspectionSession, InspectionView } from "./inspection-view.js";
 function escapeHtml(value: unknown): string {
   return String(value).replace(/[&<>"']/g, (char) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  })[char]!);
+  })[char] ?? char);
 }
 
 const numberFormat = new Intl.NumberFormat("en-US");

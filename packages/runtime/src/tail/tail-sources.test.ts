@@ -106,7 +106,7 @@ afterEach(() => {
 
 describe("tail transcript sources", () => {
   test("a saved Claude session stays readable after it ages out of hot discovery", async () => {
-    const root = process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!;
+    const root = process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT;
     const previousMirror = process.env.OPENSCOUT_HUB_CLAUDE_MIRROR_ROOT;
     process.env.OPENSCOUT_HUB_CLAUDE_MIRROR_ROOT = join(tempRoot, "absent-mirror");
     const folder = join(root, "-example");
@@ -138,11 +138,11 @@ describe("tail transcript sources", () => {
 
   test.each([0, 300_000])("refreshes a header-only Claude transcript with a later cwd (header bytes %i)", async (padding) => {
     const cwd = "/example/worktrees/my-project";
-    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, cwd.replace(/\//g, "-"));
+    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, cwd.replace(/\//g, "-"));
     mkdirSync(projectDir, { recursive: true });
     const path = join(projectDir, "late-cwd.jsonl");
     writeFileSync(path, JSON.stringify({ type: "last-prompt", lastPrompt: "x".repeat(padding) }) + "\n");
-    const early = (await ClaudeSource.discoverTranscripts([]))[0]!;
+    const early = (await ClaudeSource.discoverTranscripts([]))[0];
     expect(early.cwd).toBeNull();
 
     const record = { type: "user", cwd, sessionId: "late-cwd", timestamp: "2026-04-27T15:00:00Z", message: { content: "hello" } };
@@ -160,13 +160,13 @@ describe("tail transcript sources", () => {
 
   test("a Claude session keeps its first recorded folder after the agent changes directory", async () => {
     const cwd = "/example/repo";
-    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-example-repo");
+    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-example-repo");
     mkdirSync(projectDir, { recursive: true });
     const path = join(projectDir, "moves.jsonl");
     const record = (dir: string, at: string) =>
       JSON.stringify({ type: "user", cwd: dir, sessionId: "moves", timestamp: at, message: { content: "hello" } });
     writeFileSync(path, record(cwd, "2026-04-27T15:00:00Z") + "\n");
-    const transcript = (await ClaudeSource.discoverTranscripts([]))[0]!;
+    const transcript = (await ClaudeSource.discoverTranscripts([]))[0];
     expect(transcript.cwd).toBe(cwd);
 
     const later = record(`${cwd}/packages/web`, "2026-04-27T15:00:01Z");
@@ -177,7 +177,7 @@ describe("tail transcript sources", () => {
   });
 
   test("a Claude child agent working in a subfolder keeps its parent session's folder", async () => {
-    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-example-app");
+    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-example-app");
     const subagentsDir = join(projectDir, "parent-session", "subagents");
     mkdirSync(subagentsDir, { recursive: true });
     writeFileSync(join(projectDir, "parent-session.jsonl"), JSON.stringify({
@@ -190,13 +190,13 @@ describe("tail transcript sources", () => {
     });
     writeFileSync(join(subagentsDir, "agent-child1.jsonl"), own + "\n");
 
-    const child = (await ClaudeSource.discoverTranscripts([])).find((entry) => entry.subagentId === "child1")!;
+    const child = (await ClaudeSource.discoverTranscripts([])).find((entry) => entry.subagentId === "child1");
     expect([child.parentSessionId, child.cwd, child.project]).toEqual(["parent-session", "/example/app", "app"]);
     expect(ClaudeSource.parseLine(own, makeContext("claude", child))?.cwd).toBe("/example/app");
   });
 
   test("discovers and parses Claude transcript files without process discovery", async () => {
-    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-Users-guest-dev-openscout");
+    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-Users-guest-dev-openscout");
     mkdirSync(projectDir, { recursive: true });
     const transcriptPath = join(projectDir, "claude-session.jsonl");
     writeFileSync(
@@ -230,7 +230,7 @@ describe("tail transcript sources", () => {
         timestamp: "2026-04-27T15:00:01.000Z",
         message: { id: "msg-1", content: [{ type: "text", text: "hello from claude" }] },
       }),
-      makeContext("claude", transcripts[0]!),
+      makeContext("claude", transcripts[0]),
     );
     expect(event?.source).toBe("claude");
     expect(event?.sessionId).toBe("claude-session");
@@ -341,7 +341,7 @@ describe("tail transcript sources", () => {
   });
 
   test("discovers active Claude child-agent transcripts separately from their parent session", async () => {
-    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-Users-guest-dev-openscout");
+    const projectDir = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-Users-guest-dev-openscout");
     const subagentsDir = join(projectDir, "claude-session", "subagents");
     const workflowDir = join(subagentsDir, "workflows", "wf_fixture");
     mkdirSync(workflowDir, { recursive: true });
@@ -388,7 +388,7 @@ describe("tail transcript sources", () => {
 
   test("discovers Kimi main and subagent wire logs and parses their activity", () => {
     const sessionId = "session_c77b8954-a27a-46ff-8470-887dbb81066d";
-    const sessionDir = join(process.env.OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT!, "wd_openscout_bcafead09134", sessionId);
+    const sessionDir = join(process.env.OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT, "wd_openscout_bcafead09134", sessionId);
     const mainDir = join(sessionDir, "agents", "main");
     const subagentDir = join(sessionDir, "agents", "agent-0");
     mkdirSync(mainDir, { recursive: true });
@@ -473,7 +473,7 @@ describe("tail transcript sources", () => {
     }));
     expect(subagent?.sessionId).toBe(`${sessionId}:agent-0`);
 
-    const context = { ...makeContext("kimi", main!), state: {} as Record<string, unknown> };
+    const context = { ...makeContext("kimi", main), state: {} as Record<string, unknown> };
     const lines = readFileSync(mainPath, "utf8").trim().split("\n");
     const events = lines.map((line, index) => KimiSource.parseLine(line, {
       ...context,
@@ -497,7 +497,7 @@ describe("tail transcript sources", () => {
 
   test("reads the working directory from version 2 Kimi state files", () => {
     const sessionId = "session_eafc4bb8-4573-401e-906c-28f1cfc50ff6";
-    const sessionDir = join(process.env.OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT!, "wd_openscout_bcafead09134", sessionId);
+    const sessionDir = join(process.env.OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT, "wd_openscout_bcafead09134", sessionId);
     mkdirSync(join(sessionDir, "agents", "main"), { recursive: true });
     writeFileSync(join(sessionDir, "state.json"), JSON.stringify({
       id: sessionId,
@@ -521,7 +521,7 @@ describe("tail transcript sources", () => {
 
   test("names the Kimi project from the workspace directory when state.json is unreadable", () => {
     const sessionDir = join(
-      process.env.OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT!,
+      process.env.OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT,
       "wd_openscout_bcafead09134",
       "session_2b022738-81f0-4f8f-9024-9f635ca7a5de",
     );
@@ -617,12 +617,12 @@ describe("tail transcript sources", () => {
       ["system", "turn failed"],
       null,
     ]);
-    expect(events[3]!.ts).toBe(T + 2_000);
-    expect(new Set(events.filter(Boolean).map((event) => event!.id)).size).toBe(6);
+    expect(events[3].ts).toBe(T + 2_000);
+    expect(new Set(events.filter(Boolean).map((event) => event.id)).size).toBe(6);
   });
 
   test("discovers and parses Codex rollout files without process discovery", () => {
-    const sessionDir = join(process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!, "2026", "04", "27");
+    const sessionDir = join(process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT, "2026", "04", "27");
     mkdirSync(sessionDir, { recursive: true });
     const transcriptPath = join(sessionDir, "rollout-2026-04-27T11-15-09-019dcf82-3383-71c1-a23d-49947b6b4b04.jsonl");
     writeFileSync(
@@ -664,7 +664,7 @@ describe("tail transcript sources", () => {
           content: [{ type: "output_text", text: "hello from codex" }],
         },
       }),
-      makeContext("codex", transcripts[0]!),
+      makeContext("codex", transcripts[0]),
     );
     expect(event?.source).toBe("codex");
     expect(event?.kind).toBe("assistant");
@@ -715,7 +715,7 @@ describe("tail transcript sources", () => {
     expect(parse("event_msg", { type: "item_completed", item, turn_id: "t" }))
       .toMatchObject({ kind: "assistant", summary: "**Saved**", raw: { payload: { item } } });
     const mirror = parse("response_item", { type: "message", role: "assistant", id: "m", content: text });
-    expect(isTailNoiseEvent(mirror!)).toBe(true);
+    expect(isTailNoiseEvent(mirror)).toBe(true);
   });
 
   test("shows why a Codex task failed", () => {
@@ -864,7 +864,7 @@ describe("tail transcript sources", () => {
   });
 
   test("Grok discovery lets a queued probe run before reaching the last directory", async () => {
-    const root = process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!;
+    const root = process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT;
     const deep = join(root, "d/".repeat(96), "session");
     mkdirSync(deep, { recursive: true });
     const path = join(deep, "events.jsonl");
@@ -879,7 +879,7 @@ describe("tail transcript sources", () => {
 
   test("discovers and parses Grok event logs without process discovery", async () => {
     const projectDir = join(
-      process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
+      process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT,
       encodeURIComponent("/Users/you/dev/openscout"),
     );
     const sessionDir = join(projectDir, "019edd6b-fc26-7a53-a4a0-dd36c5378515");
@@ -930,7 +930,7 @@ describe("tail transcript sources", () => {
         tool_name: "Read",
         outcome: "success",
       }),
-      makeContext("grok", transcripts[0]!),
+      makeContext("grok", transcripts[0]),
     );
     expect(event?.source).toBe("grok");
     expect(event?.kind).toBe("tool-result");
@@ -943,7 +943,7 @@ describe("tail transcript sources", () => {
         session_id: "019edd6b-fc26-7a53-a4a0-dd36c5378515",
         phase: "tool_execution",
       }),
-      makeContext("grok", transcripts[0]!),
+      makeContext("grok", transcripts[0]),
     );
     expect(phaseEvent?.kind).toBe("system");
     expect(phaseEvent?.summary).toBe("phase · tool_execution");
@@ -952,7 +952,7 @@ describe("tail transcript sources", () => {
   test("emits a reply-only Grok turn's prompt and reply from updates.jsonl", async () => {
     const sessionId = "019edd6b-reply-only";
     const sessionDir = join(
-      process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
+      process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT,
       encodeURIComponent("/Users/you/dev/openscout"),
       sessionId,
     );
@@ -990,7 +990,7 @@ describe("tail transcript sources", () => {
 
     const transcript = (await GrokSource.discoverTranscripts([])).find((entry) => entry.sessionId === sessionId);
     expect(transcript).toBeDefined();
-    const ctx = makeContext("grok", transcript!);
+    const ctx = makeContext("grok", transcript);
     const events = lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })));
 
     expect(events.map((event) => [event.kind, event.summary])).toEqual([
@@ -1000,8 +1000,8 @@ describe("tail transcript sources", () => {
       ["system", "turn complete"],
     ]);
     const [reply, ended] = events.slice(2);
-    expect(ended!.id).not.toBe(reply!.id);
-    expect(ended!.ts).toBe(reply!.ts);
+    expect(ended.id).not.toBe(reply.id);
+    expect(ended.ts).toBe(reply.ts);
 
     // The reply streams on: a line cut short, its rest, then another file in its place.
     const updatesPath = join(sessionDir, "updates.jsonl");
@@ -1049,12 +1049,12 @@ describe("tail transcript sources", () => {
       ["system", "turn 2 · grok-4.7"],
       ["system", "turn failed"],
     ]);
-    expect(events[1]!.ts).toBe(Date.parse("2026-04-27T15:00:02.000Z"));
+    expect(events[1].ts).toBe(Date.parse("2026-04-27T15:00:02.000Z"));
   });
 
   test("enriches Grok shell tool events with commands from updates.jsonl", async () => {
     const projectDir = join(
-      process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
+      process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT,
       encodeURIComponent("/Users/you/dev/openscout"),
     );
     const sessionDir = join(projectDir, "019edd6b-shell-enrich");
@@ -1112,7 +1112,7 @@ describe("tail transcript sources", () => {
     const transcript = transcripts.find((entry) => entry.sessionId === "019edd6b-shell-enrich");
     expect(transcript).toBeDefined();
 
-    const ctx = makeContext("grok", transcript!);
+    const ctx = makeContext("grok", transcript);
     const started = GrokSource.parseLine(
       JSON.stringify({
         ts: "2026-04-27T15:00:01.000Z",
@@ -1139,7 +1139,7 @@ describe("tail transcript sources", () => {
 
   test("enriches Grok StrReplace tool events with old/new edit previews", async () => {
     const projectDir = join(
-      process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
+      process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT,
       encodeURIComponent("/Users/you/dev/openscout"),
     );
     const sessionDir = join(projectDir, "019edd6b-strreplace-enrich");
@@ -1201,7 +1201,7 @@ describe("tail transcript sources", () => {
     const transcript = transcripts.find((entry) => entry.sessionId === "019edd6b-strreplace-enrich");
     expect(transcript).toBeDefined();
 
-    const ctx = makeContext("grok", transcript!);
+    const ctx = makeContext("grok", transcript);
     const started = GrokSource.parseLine(
       JSON.stringify({
         ts: "2026-04-27T15:00:01.000Z",
@@ -1231,7 +1231,7 @@ describe("tail transcript sources", () => {
   });
 
   test("discovers and parses OpenCode sessions from message and part storage", () => {
-    const storageRoot = process.env.OPENSCOUT_TAIL_OPENCODE_STORAGE_ROOT!;
+    const storageRoot = process.env.OPENSCOUT_TAIL_OPENCODE_STORAGE_ROOT;
     const sessionPath = join(storageRoot, "session", "global", "ses_fixture.json");
     const messageDir = join(storageRoot, "message", "ses_fixture");
     const userPartDir = join(storageRoot, "part", "msg_user");
@@ -1304,7 +1304,7 @@ describe("tail transcript sources", () => {
 
     const parsed = OpenCodeSource.parseFile?.(
       readFileSync(sessionPath, "utf8"),
-      makeContext("opencode", transcripts[0]!),
+      makeContext("opencode", transcripts[0]),
     );
     const events = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
     expect(events).toHaveLength(2);
@@ -1313,7 +1313,7 @@ describe("tail transcript sources", () => {
     expect(events[1]?.kind).toBe("assistant");
     expect(events[1]?.summary).toBe("Repo is clean enough to proceed");
 
-    const initialFingerprint = transcripts[0]!;
+    const initialFingerprint = transcripts[0];
     const followupPart = join(assistantPartDir, "prt_followup.json");
     writeFileSync(
       followupPart,
@@ -1329,13 +1329,13 @@ describe("tail transcript sources", () => {
     const dependencyTime = new Date(Date.now() + 1_000);
     utimesSync(followupPart, dependencyTime, dependencyTime);
 
-    const rediscovered = OpenCodeSource.discoverTranscripts([])[0]!;
+    const rediscovered = OpenCodeSource.discoverTranscripts([])[0];
     expect(rediscovered.mtimeMs).toBeGreaterThan(initialFingerprint.mtimeMs);
     expect(rediscovered.size).toBeGreaterThan(initialFingerprint.size);
   });
 
   test("discovers and parses Pi transcript files without process discovery", () => {
-    const projectDir = join(process.env.OPENSCOUT_TAIL_PI_SESSIONS_ROOT!, "--Users-you-dev-openscout--");
+    const projectDir = join(process.env.OPENSCOUT_TAIL_PI_SESSIONS_ROOT, "--Users-you-dev-openscout--");
     mkdirSync(projectDir, { recursive: true });
     const transcriptPath = join(
       projectDir,
@@ -1405,7 +1405,7 @@ describe("tail transcript sources", () => {
       timestamp: "2026-06-28T15:50:05.233Z",
       message: { role: "user", content: [{ type: "text", text: "pi update" }] },
     });
-    const userEvent = PiSource.parseLine(userLine, makeContext("pi", transcripts[0]!));
+    const userEvent = PiSource.parseLine(userLine, makeContext("pi", transcripts[0]));
     expect(userEvent?.source).toBe("pi");
     expect(userEvent?.kind).toBe("user");
     expect(userEvent?.summary).toBe("pi update");
@@ -1424,7 +1424,7 @@ describe("tail transcript sources", () => {
         }],
       },
     });
-    const toolEvent = PiSource.parseLine(toolLine, makeContext("pi", transcripts[0]!));
+    const toolEvent = PiSource.parseLine(toolLine, makeContext("pi", transcripts[0]));
     expect(toolEvent?.kind).toBe("tool");
     expect(toolEvent?.summary).toContain("pi update --self");
 
@@ -1438,13 +1438,13 @@ describe("tail transcript sources", () => {
         content: [{ type: "text", text: "Updated packages" }],
       },
     });
-    const resultEvent = PiSource.parseLine(resultLine, makeContext("pi", transcripts[0]!));
+    const resultEvent = PiSource.parseLine(resultLine, makeContext("pi", transcripts[0]));
     expect(resultEvent?.kind).toBe("tool-result");
     expect(resultEvent?.summary).toContain("Updated packages");
   });
 
   test("discovers and parses Cursor process-monitor logs without process discovery", () => {
-    const root = process.env.OPENSCOUT_TAIL_CURSOR_PROCESS_MONITOR_ROOT!;
+    const root = process.env.OPENSCOUT_TAIL_CURSOR_PROCESS_MONITOR_ROOT;
     mkdirSync(root, { recursive: true });
     const transcriptPath = join(root, "1781827200000.log");
     const line = JSON.stringify({
@@ -1468,7 +1468,7 @@ describe("tail transcript sources", () => {
     expect(transcripts[0]?.sessionId).toBe("cursor-session");
     expect(transcripts[0]?.project).toBe("openscout");
 
-    const event = CursorSource.parseLine(line, makeContext("cursor", transcripts[0]!));
+    const event = CursorSource.parseLine(line, makeContext("cursor", transcripts[0]));
     expect(event?.source).toBe("cursor");
     expect(event?.kind).toBe("system");
     expect(event?.summary).toBe("process sample · openscout, vox");
@@ -1479,7 +1479,7 @@ describe("tail transcript sources", () => {
         expect.objectContaining({ processName: expect.stringContaining("vox") }),
       ]),
     }));
-    expect(isTailNoiseEvent(event!)).toBe(true);
+    expect(isTailNoiseEvent(event)).toBe(true);
   });
 });
 
@@ -1490,7 +1490,7 @@ function writeDevinTranscript(
   steps: unknown[],
   options: { extra?: Record<string, unknown> } = {},
 ): string {
-  const transcriptsDir = process.env.OPENSCOUT_TAIL_DEVIN_TRANSCRIPTS_ROOT!;
+  const transcriptsDir = process.env.OPENSCOUT_TAIL_DEVIN_TRANSCRIPTS_ROOT;
   mkdirSync(transcriptsDir, { recursive: true });
   const path = join(transcriptsDir, `${sessionId}.json`);
   writeFileSync(path, JSON.stringify({
@@ -1519,7 +1519,7 @@ function writeDevinTranscript(
 
 function writeDevinSessionsDb(rows: Array<{ id: string; cwd: string }>): void {
   mkdirSync(join(tempRoot, "devin-cli"), { recursive: true });
-  const db = new Database(process.env.OPENSCOUT_TAIL_DEVIN_SESSIONS_DB!);
+  const db = new Database(process.env.OPENSCOUT_TAIL_DEVIN_SESSIONS_DB);
   db.run("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL)");
   const insert = db.prepare("INSERT INTO sessions (id, working_directory) VALUES (?, ?)");
   for (const row of rows) insert.run(row.id, row.cwd);
@@ -1614,7 +1614,7 @@ describe("Devin ATIF transcript source", () => {
     writeDevinSessionsDb([]);
     // Prime the main-file cache before WAL mode starts.
     expect(DevinSource.discoverTranscripts([])[0]?.cwd).toBeNull();
-    const dbPath = process.env.OPENSCOUT_TAIL_DEVIN_SESSIONS_DB!;
+    const dbPath = process.env.OPENSCOUT_TAIL_DEVIN_SESSIONS_DB;
     const db = new Database(dbPath);
     try {
       db.run("PRAGMA journal_mode = WAL");
@@ -1642,7 +1642,7 @@ describe("Devin ATIF transcript source", () => {
     resetTailThinkingModeCache();
     const { reasoning_content: _, ...withoutReasoning } = agentStep;
     writeDevinTranscript("zealous-noun", [userStep, withoutReasoning]);
-    const events = parseDevin(DevinSource.discoverTranscripts([])[0]!);
+    const events = parseDevin(DevinSource.discoverTranscripts([])[0]);
     expect(events.map((event) => event.kind)).toEqual([
       "user", "assistant", "tool", "tool-result",
     ]);
@@ -1650,7 +1650,7 @@ describe("Devin ATIF transcript source", () => {
 
   test("parses user/agent text, correlates tool calls and results, and never emits tool definitions", () => {
     writeDevinTranscript("zealous-noun", [userStep, agentStep]);
-    const transcript = DevinSource.discoverTranscripts([])[0]!;
+    const transcript = DevinSource.discoverTranscripts([])[0];
     const events = parseDevin(transcript);
 
     expect(events.length).toBeGreaterThanOrEqual(4);
@@ -1683,7 +1683,7 @@ describe("Devin ATIF transcript source", () => {
 
   test("does not guess cwd from tool command text", () => {
     writeDevinTranscript("zealous-noun", [agentStep]);
-    const transcript = DevinSource.discoverTranscripts([])[0]!;
+    const transcript = DevinSource.discoverTranscripts([])[0];
     const events = parseDevin(transcript);
     expect(transcript.cwd).toBeNull();
     expect(events.every((event) => event.cwd === "")).toBe(true);
@@ -1692,7 +1692,7 @@ describe("Devin ATIF transcript source", () => {
 
   test("keeps event ids stable across whole-file rewrites and appended steps", () => {
     writeDevinTranscript("zealous-noun", [userStep, agentStep]);
-    const transcript = DevinSource.discoverTranscripts([])[0]!;
+    const transcript = DevinSource.discoverTranscripts([])[0];
     const first = parseDevin(transcript);
     const second = parseDevin(transcript);
     expect(second.map((event) => event.id)).toEqual(first.map((event) => event.id));
@@ -1714,7 +1714,7 @@ describe("Devin ATIF transcript source", () => {
 
   test("recovers from malformed and partial files without throwing", () => {
     const path = writeDevinTranscript("zealous-noun", [userStep]);
-    const transcript = DevinSource.discoverTranscripts([])[0]!;
+    const transcript = DevinSource.discoverTranscripts([])[0];
     expect(() => DevinSource.parseFile?.("{", makeContext("devin", transcript))).not.toThrow();
 
     const recoveredFromTruncation = parseDevin(transcript, '{"schema_version":"ATIF-v1.7"');
@@ -1736,7 +1736,7 @@ describe("Devin ATIF transcript source", () => {
   test("does not parse ATIF documents as JSONL", () => {
     const stepLine = JSON.stringify(userStep);
     writeDevinTranscript("zealous-noun", [userStep]);
-    const transcript = DevinSource.discoverTranscripts([])[0]!;
+    const transcript = DevinSource.discoverTranscripts([])[0];
     expect(DevinSource.parseLine(stepLine, makeContext("devin", transcript))).toBeNull();
   });
 
@@ -1749,7 +1749,7 @@ describe("Devin ATIF transcript source", () => {
       observation: undefined,
     };
     writeDevinTranscript("zealous-noun", [emptyReasoning]);
-    const transcript = DevinSource.discoverTranscripts([])[0]!;
+    const transcript = DevinSource.discoverTranscripts([])[0];
 
     resetTailThinkingModeCache();
     delete process.env.OPENSCOUT_TAIL_THINKING;
@@ -1766,7 +1766,7 @@ describe("Devin ATIF transcript source", () => {
     writeDevinTranscript("zealous-noun", [agentStep]);
     delete process.env.OPENSCOUT_TAIL_THINKING;
     resetTailThinkingModeCache();
-    const withText = parseDevin(DevinSource.discoverTranscripts([])[0]!);
+    const withText = parseDevin(DevinSource.discoverTranscripts([])[0]);
     expect(withText.some((event) => event.summary === "[thinking] Look at the registered sources first.")).toBe(true);
   });
 });
@@ -1837,7 +1837,7 @@ describe("textless thinking blocks", () => {
 
 describe("Harness-native transcript metadata", () => {
   test("captures timestamp-less Claude titles and discovers workflow children of cold parents", async () => {
-    const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-tmp-metadata");
+    const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-tmp-metadata");
     const parent = join(project, "parent.jsonl");
     const workflow = join(project, "parent", "subagents", "workflows", "run-123");
     mkdirSync(workflow, { recursive: true });
@@ -1865,7 +1865,7 @@ describe("Harness-native transcript metadata", () => {
   });
 
   test("Claude title falls back from agent name to AI title and refreshes on append", async () => {
-    const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-tmp-titles");
+    const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-tmp-titles");
     mkdirSync(project, { recursive: true });
     const path = join(project, "titles.jsonl");
     writeFileSync(path, '{"type":"ai-title","aiTitle":"First"}\n');
@@ -1875,7 +1875,7 @@ describe("Harness-native transcript metadata", () => {
   });
 
   const writeClaudeTitles = (sessionId: string, titles: Record<string, unknown>[]) => {
-    const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-tmp-title-parts");
+    const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-tmp-title-parts");
     mkdirSync(project, { recursive: true });
     const records = [
       { type: "user", sessionId, cwd: "/tmp/title-parts", timestamp: new Date().toISOString(), message: { content: "hello" } },
@@ -1941,7 +1941,7 @@ describe("Harness-native transcript metadata", () => {
   });
 
   test("Codex index uses the newest entry and tolerates partial lines", async () => {
-    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!;
+    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, "rollout.jsonl"), JSON.stringify({
       type: "session_meta", payload: { id: "codex-native", cwd: "/tmp/arrivals" },
@@ -1964,7 +1964,7 @@ describe("Harness-native transcript metadata", () => {
   });
 
   test("a grown Codex rollout keeps its header and a replaced one is read again", async () => {
-    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!;
+    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
     mkdirSync(root, { recursive: true });
     const path = join(root, "rollout.jsonl");
     const meta = (id: string, cwd?: string) => `${JSON.stringify({ type: "session_meta", payload: { id, ...(cwd ? { cwd } : {}) } })}\n`;
@@ -1994,8 +1994,8 @@ describe("Harness-native transcript metadata", () => {
     const kinds = ["tool-result", "assistant", "assistant", "tool-result", "tool-result", "system", "system"];
     items.forEach((item, i) => {
       const raw = { type: "event_msg", timestamp: "2026-10-15T12:00:00Z", payload: { type: "item_completed", item } };
-      const event = CodexSource.parseLine(JSON.stringify(raw), ctx)!;
-      expect(event.kind).toBe(kinds[i]!);
+      const event = CodexSource.parseLine(JSON.stringify(raw), ctx);
+      expect(event.kind).toBe(kinds[i]);
       expect(event.raw).toEqual(raw);
       if (i === 0) expect(event.summary).toContain("git status");
       if (i === 4) expect(event.summary).toContain("src/file.ts");
@@ -2005,7 +2005,7 @@ describe("Harness-native transcript metadata", () => {
     } }), ctx)?.kind).toBe("system");
     for (const type of ["task_complete", "turn_aborted"]) {
       const raw = { type: "event_msg", payload: { type, duration_ms: 123, last_agent_message: "recap", reason: "interrupt" } };
-      const event = CodexSource.parseLine(JSON.stringify(raw), ctx)!;
+      const event = CodexSource.parseLine(JSON.stringify(raw), ctx);
       expect(event.raw).toEqual(raw);
       expect(event.summary).toStartWith(type === "task_complete" ? "task complete" : "turn aborted");
     }
@@ -2016,7 +2016,7 @@ describe("Harness-native transcript metadata", () => {
       transcriptPath: "/tmp/agent-child.jsonl", cwd: "/tmp", project: "tmp", harness: "unattributed", mtimeMs: Date.now(), size: 1 });
     for (const subtype of ["turn_duration", "away_summary"]) {
       const raw = { type: "system", subtype, durationMs: 2345, summary: "Work recap", timestamp: "2026-10-15T12:00:00Z" };
-      const event = ClaudeSource.parseLine(JSON.stringify(raw), ctx)!;
+      const event = ClaudeSource.parseLine(JSON.stringify(raw), ctx);
       expect(event.raw).toEqual(raw);
       expect(event.kind).toBe("system");
       expect(event.ts).toBe(Date.parse(raw.timestamp));
@@ -2029,7 +2029,7 @@ describe("Harness-native transcript metadata", () => {
 });
 
 test("title metadata reads the bounded tail and retains titles as appends push them out of that tail", async () => {
-  const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-tmp-tail-titles");
+  const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-tmp-tail-titles");
   mkdirSync(project, { recursive: true });
   const path = join(project, "tail-title.jsonl");
   writeFileSync(path, [
@@ -2043,7 +2043,7 @@ test("title metadata reads the bounded tail and retains titles as appends push t
 });
 
 test("a growing Claude transcript is discovered from what it gained", async () => {
-  const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-tmp-growing");
+  const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-tmp-growing");
   mkdirSync(project, { recursive: true });
   const path = join(project, "growing.jsonl");
   const turn = (timestamp: string) => `${JSON.stringify({ type: "user", sessionId: "growing", cwd: "/tmp", timestamp })}\n`;

@@ -23,9 +23,9 @@ const kernels: SpineKernel[] = [];
 
 afterEach(() => {
   while (kernels.length) {
-    try { kernels.pop()!.close(); } catch {}
+    try { kernels.pop().close(); } catch {}
   }
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) rmSync(dirs.pop(), { recursive: true, force: true });
 });
 
 function createKernel(): SpineKernel {
@@ -111,7 +111,7 @@ describe("Spine log keys", () => {
     // An older build passed the same row but left its full key.
     kernel.writer.db.exec("UPDATE log SET idem = '[\"old\"]' WHERE coll = 'member'");
     expect(kernel.writer.compactLogKeys()).toEqual({ examined: 1, deleted: 1, cycleComplete: true });
-    expect(keys(kernel)).toEqual([null, young!]);
+    expect(keys(kernel)).toEqual([null, young]);
   });
 
   test("shortens keys in bounded steps without a cursor, and logs nothing", () => {

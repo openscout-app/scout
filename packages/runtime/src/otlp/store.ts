@@ -18,6 +18,12 @@ export class OtlpObservationStore {
   private retentionEvicted = 0;
   private closed = false;
 
+  private scalar(sql: string, column: string): number {
+    const row = this.db.query<Record<string, number>>(sql).get();
+    if (!row) throw new Error("Missing OTLP store " + column);
+    return row[column];
+  }
+
   constructor(path: string, private readonly limits: OtlpLimits, private readonly now: () => number = Date.now) {
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -27,15 +33,15 @@ export class OtlpObservationStore {
     this.db = openRuntimeSqliteDatabase(path, { create: true });
     try {
       this.db.exec("PRAGMA busy_timeout = 100; PRAGMA locking_mode = EXCLUSIVE;");
-      const appId = this.db.query<{ application_id: number }>("PRAGMA application_id").get()!.application_id;
-      const objects = this.db.query<{ count: number }>("SELECT count(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").get()!.count;
-      const version = this.db.query<{ user_version: number }>("PRAGMA user_version").get()!.user_version;
+      const appId = this.scalar("PRAGMA application_id", "application_id");
+      const objects = this.scalar("SELECT count(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'", "count");
+      const version = this.scalar("PRAGMA user_version", "user_version");
       if ((appId !== 0x534f544c && (objects > 0 || appId !== 0)) || (version !== 0 && version !== 1)) throw new Error("Not a supported OTLP observation database");
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 128; PRAGMA journal_size_limit = 1048576;");
-      const pageSize = this.db.query<{ page_size: number }>("PRAGMA page_size").get()!.page_size;
+      const pageSize = this.scalar("PRAGMA page_size", "page_size");
       const pageLimit = Math.floor(limits.maxDatabaseBytes / pageSize);
       if (pageLimit < 1) throw new Error("OTLP database limit too small");
-      const pageCount = this.db.query<{ page_count: number }>("PRAGMA page_count").get()!.page_count;
+      const pageCount = this.scalar("PRAGMA page_count", "page_count");
       if (pageCount > pageLimit) throw new Error("OTLP database exceeds configured limit");
       this.db.exec(`PRAGMA max_page_count = ${pageLimit};`);
       this.transaction(() => {
@@ -64,7 +70,7 @@ export class OtlpObservationStore {
     let evicted = 0;
     const remove = (sql: string, ...args: unknown[]) => {
       this.db.query(sql).run(...args);
-      evicted += this.db.query<{ count: number }>("SELECT changes() AS count").get()!.count;
+      evicted += this.scalar("SELECT changes() AS count", "count");
     };
     remove("DELETE FROM otlp_observations WHERE received_at <= ?", this.now() - this.limits.ttlMs);
     remove(`DELETE FROM otlp_observations WHERE seq IN (
@@ -125,7 +131,8 @@ export class OtlpObservationStore {
   }
 
   status(): { rows: number; bytes: number; retentionEvicted: number } {
-    const row = this.db.query<{ rows: number; bytes: number }>("SELECT count(*) AS rows, coalesce(sum(bytes), 0) AS bytes FROM otlp_observations").get()!;
+    const row = this.db.query<{ rows: number; bytes: number }>("SELECT count(*) AS rows, coalesce(sum(bytes), 0) AS bytes FROM otlp_observations").get();
+    if (!row) throw new Error("Missing OTLP store statistics");
     return { ...row, retentionEvicted: this.retentionEvicted };
   }
 

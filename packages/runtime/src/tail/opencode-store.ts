@@ -4,7 +4,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
+import { discoveryDirectoryEntries } from "./transcript-files.js";
 
 /**
  * Read-only access to OpenCode's SQLite store (`opencode.db`).

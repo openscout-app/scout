@@ -8,7 +8,7 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
@@ -134,11 +134,11 @@ writer.close();
             "SELECT seq, id FROM log WHERE seq = ?1",
           ).get(ack.seq);
           expect(logRow).not.toBeNull();
-          expect(logRow!.id).toBe(ack.id);
+          expect(logRow.id).toBe(ack.id);
 
           const msg = recovered.reader.get("message", ack.id).record;
           expect(msg).not.toBeNull();
-          expect(msg!.body).toBe(ack.body);
+          expect(msg.body).toBe(ack.body);
         }
       } finally {
         recovered.close();
@@ -179,7 +179,7 @@ writer.close();
       // Verify log sequences are strictly increasing with zero duplicates.
       const seqs = finalKernel.writer.db.query<{ seq: number }>("SELECT seq FROM log ORDER BY seq ASC").all().map((r) => r.seq);
       for (let i = 1; i < seqs.length; i += 1) {
-        expect(seqs[i]!).toBeGreaterThan(seqs[i - 1]!);
+        expect(seqs[i]).toBeGreaterThan(seqs[i - 1]);
       }
     } finally {
       finalKernel.close();

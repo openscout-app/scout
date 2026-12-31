@@ -39,7 +39,7 @@ import { ManagedAgentsSource } from "./managed-agents-source.js";
 import { CodexCloudSource } from "./codex-cloud-source.js";
 import { PiSource } from "./pi-source.js";
 import { compareTailTimes, normalizedFilterSet, tailEventMatchesSessionRef, tailLineKey } from "./recent-filter.js";
-import { sessionRegistryKey } from "./registry.js";
+import { sessionRegistryKey } from "./transcript-files.js";
 import { replayTranscript, type KeptReplay, type TranscriptReplay } from "./transcript-replay.js";
 import { parsedEventsToArray } from "./types.js";
 import { joinSessionModels, withSessionModels } from "./session-model.js";
@@ -933,7 +933,8 @@ async function wholeFileText(
 
 async function parseWholeFile(source: TranscriptSource, text: string, ctx: TailContext, store: boolean) {
   if (store && source.parseStore) return source.parseStore(ctx);
-  return source.parseFile!(text, ctx);
+  if (!source.parseFile) throw new Error("Missing whole-file transcript parser");
+  return source.parseFile(text, ctx);
 }
 
 async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<void> {

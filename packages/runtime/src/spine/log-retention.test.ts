@@ -25,9 +25,9 @@ const kernels: SpineKernel[] = [];
 
 afterEach(() => {
   while (kernels.length) {
-    try { kernels.pop()!.close(); } catch {}
+    try { kernels.pop().close(); } catch {}
   }
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) rmSync(dirs.pop(), { recursive: true, force: true });
 });
 
 function createKernel(): { kernel: SpineKernel; path: string } {

@@ -15,6 +15,7 @@
  * target is a loop target too, but it never erases a forward `needs` edge to
  * the same work: that prerequisite still blocks until it is `done`.
  */
+import { requireSpineValue } from "./types.js";
 import {
   WORK_REVISION_METADATA_KEY,
   workRevisionOf,
@@ -137,14 +138,14 @@ export function computeWorkBackEdges(
     const stack: Array<{ id: string; next: number }> = [{ id: start, next: 0 }];
     state.set(start, "visiting");
     while (stack.length > 0) {
-      const frame = stack[stack.length - 1]!;
-      const targets = outgoing.get(frame.id)!;
+      const frame = stack[stack.length - 1];
+      const targets = requireSpineValue(outgoing.get(frame.id), "adjacency list");
       if (frame.next >= targets.length) {
         state.set(frame.id, "visited");
         stack.pop();
         continue;
       }
-      const target = targets[frame.next++]!;
+      const target = targets[frame.next++];
       const targetState = state.get(target);
       if (targetState === "visiting") {
         backEdges.add(`${frame.id}->${target}`);
@@ -188,7 +189,7 @@ export function classifyWorkGraph(
   }
   const classified = new Map<string, WorkNodeClassification>();
   for (const id of order) {
-    const node = byId.get(id)!;
+    const node = requireSpineValue(byId.get(id), "graph node");
     const unmetNeeds: string[] = [];
     const loopTargets = new Set(node.feedsBackTo);
     for (const dep of node.needs) {
@@ -209,7 +210,7 @@ export function renderWorkGraph(nodes: readonly WorkGraphNode[], classification:
   const arrows: WorkGraphArrow[] = [];
   const byId = new Map(nodes.map((node) => [node.id, node]));
   for (const id of classification.order) {
-    const node = byId.get(id)!;
+    const node = requireSpineValue(byId.get(id), "graph node");
     for (const dep of node.needs) {
       const loop = classification.backEdges.has(`${dep}->${id}`);
       arrows.push({ from: dep, to: id, kind: "needs", blocking: !loop, loop });

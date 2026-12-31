@@ -142,9 +142,10 @@ function projectExpectedActorFields(
   actor: RuntimeActorIdentity | undefined,
   agent: AgentDefinition | undefined,
 ): Record<string, unknown> {
-  const id = (agent ?? actor)!.id;
-  const kind = (actor ?? agent)!.kind;
-  const displayName = (actor ?? agent)!.displayName;
+  const identity = actor ?? agent;
+  if (!identity) throw new Error("Missing actor identity");
+  const id = agent?.id ?? identity.id;
+  const { kind, displayName } = identity;
   const handle = actor?.handle ?? agent?.handle ?? null;
   const createdAt = actor?.createdAt ?? (agent as (AgentDefinition & { createdAt?: number }) | undefined)?.createdAt ?? null;
   return {
@@ -952,12 +953,12 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
   private buildOverlayAccessors(overlay: SpineShadowBatchOverlay) {
     const readActor = (id: string): SpineRecordObject | null => {
-      if (overlay.actors.has(id)) return overlay.actors.get(id)!;
+      if (overlay.actors.has(id)) return overlay.actors.get(id) ?? null;
       return this.reader.get("actor", id).record;
     };
 
     const readDelivery = (id: string): SpineDeliveryRecord | null => {
-      if (overlay.deliveries.has(id)) return overlay.deliveries.get(id)!;
+      if (overlay.deliveries.has(id)) return overlay.deliveries.get(id) ?? null;
       return this.reader.get("delivery", id).record as SpineDeliveryRecord | null;
     };
 
@@ -989,7 +990,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     const readMember = (conversationId: string, actorId: string): SpineMemberRecord | null => {
       const convOverlay = overlay.membersByConversation.get(conversationId);
       if (convOverlay?.has(actorId)) {
-        return convOverlay.get(actorId)!;
+        return convOverlay.get(actorId) ?? null;
       }
       return this.reader.get("member", memberCompositeId(conversationId, actorId)).record as SpineMemberRecord | null;
     };
@@ -1049,7 +1050,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       listMemberActorIdsForConversation,
       readConversation: (conversationId: string): SpineConversationRecord | null => {
         if (overlay.conversationsById.has(conversationId)) {
-          return overlay.conversationsById.get(conversationId)!;
+          return overlay.conversationsById.get(conversationId) ?? null;
         }
         return this.reader.get("conversation", conversationId).record as SpineConversationRecord | null;
       },
@@ -1795,8 +1796,9 @@ function projectSpineMemberFields(
 
 function normalizeSpineMessage(record: SpineRecordObject, reader: SpineReaderPool): Record<string, unknown> {
   const { seq: _s, bodyBytes: _bb, bodyRef, ...rest } = record;
-  if (bodyRef && typeof bodyRef === "object" && (bodyRef as SpineBlobRef).refOnly && (bodyRef as SpineBlobRef).sha256) {
-    const hydrated = reader.readBlob((bodyRef as SpineBlobRef).sha256!);
+  const ref = bodyRef as SpineBlobRef | undefined;
+  if (ref?.refOnly && ref.sha256) {
+    const hydrated = reader.readBlob(ref.sha256);
     return { ...rest, body: hydrated };
   }
   return rest;

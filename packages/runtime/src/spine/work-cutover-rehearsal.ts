@@ -24,6 +24,7 @@
  * because migrating that row would silently drop data. The tests check the
  * decode against `SQLiteControlPlaneStore` itself.
  */
+import { requireSpineValue } from "./types.js";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -796,12 +797,12 @@ function findParentCycleMembers(index: ReadonlyMap<string, GraphEntry>): Set<str
     let current: string | null = start;
     while (current && index.has(current) && !done.has(current)) {
       if (onPath.has(current)) {
-        for (const id of path.slice(onPath.get(current)!)) members.add(id);
+        for (const id of path.slice(onPath.get(current))) members.add(id);
         break;
       }
       onPath.set(current, path.length);
       path.push(current);
-      current = index.get(current)!.parentId;
+      current = requireSpineValue(index.get(current), "parent entry").parentId;
     }
     for (const id of path) done.add(id);
   }
@@ -946,7 +947,7 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
       id,
       staged: false,
       message: `Work ${id} is on a parent cycle; work.commit would refuse it. Break the cycle in the broker first.`,
-      details: { parentId: fullSourceIndex.get(id)!.parentId },
+      details: { parentId: requireSpineValue(fullSourceIndex.get(id), "source entry").parentId },
     });
   }
 
@@ -954,10 +955,10 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
   const missingParents = [...sourceIndex.entries()].filter(([, entry]) => entry.parentId && !fullSourceIndex.has(entry.parentId));
   for (let offset = 0; offset < missingParents.length; offset += batchSize) {
     const slice = missingParents.slice(offset, offset + batchSize);
-    const parentIds = [...new Set(slice.map(([, entry]) => entry.parentId!))];
+    const parentIds = [...new Set(slice.map(([, entry]) => entry.parentId))];
     const found = new Set(aux.query<{ id: string }>(`SELECT id FROM collaboration_records WHERE id IN (${placeholders(parentIds.length)})`).all(...parentIds).map((row) => row.id));
     for (const [id, entry] of slice) {
-      if (found.has(entry.parentId!)) continue;
+      if (!entry.parentId || found.has(entry.parentId)) continue;
       quarantine.add({
         reason: "dangling_parent",
         scope: "work",
@@ -1032,7 +1033,7 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
       const ids = [...batch.keys()];
       for (const row of spine.query<{ id: string }>(`SELECT id FROM work WHERE id IN (${placeholders(ids.length)}) ORDER BY id`).all(...ids)) {
         const preview = readWorkRow(spine, row.id);
-        const source = batch.get(row.id)!;
+        const source = requireSpineValue(batch.get(row.id), "source row");
         let previewHash: string | null = null;
         try { previewHash = preview ? normalizedWorkRecordHash(decodeWorkRead(preview).record) : null; } catch {}
         const sameAuthority = preview?.authorityNodeId === inventory.spine.nodeId;
@@ -1166,7 +1167,7 @@ export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsal
       }
       if (byWork.size > 0) {
         const changes = [...byWork.entries()].map(([id, events]) => ({
-          record: batch.get(id)!.record,
+          record: requireSpineValue(batch.get(id), "batch record").record,
           expectedRev: revs.get(id) ?? 1,
           events,
         }));

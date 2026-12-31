@@ -46,7 +46,7 @@ function createTempKernel(opts: { inlineBodyLimitBytes?: number; synchronous?: "
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
@@ -573,7 +573,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(reqAReplay.record?.displayName).toBe("Original Name");
 
       // Conversation head counters were incremented exactly once for msg_idem_1!
-      const conv = kernel.reader.get("conversation", "conv_idem").record!;
+      const conv = kernel.reader.get("conversation", "conv_idem").record;
       expect(conv.messageCount).toBe(1);
       expect(conv.lastSeq).toBe(first.seq);
       expect(conv.lastMessageId).toBe("msg_idem_1");
@@ -771,7 +771,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       });
       const metaChanges = kernel.reader.changes({ after: metaBig.seq - 1, limit: 10 });
       expect(metaChanges.changes).toHaveLength(1);
-      const refRec = metaChanges.changes[0]!.record as { refOnly: boolean; bytes: number; sha256?: string };
+      const refRec = metaChanges.changes[0].record as { refOnly: boolean; bytes: number; sha256?: string };
       expect(refRec.refOnly).toBe(true);
       expect(refRec.bytes).toBeGreaterThanOrEqual(70_000);
       expect(refRec.sha256).toBeUndefined();
@@ -869,7 +869,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         },
       });
 
-      const stored = kernel.reader.get("message", "msg_large").record!;
+      const stored = kernel.reader.get("message", "msg_large").record;
       expect(stored.body).toBeNull();
       const bodyRef = stored.bodyRef as { refOnly: true; bytes: number; sha256: string };
       expect(bodyRef.refOnly).toBe(true);
@@ -877,13 +877,13 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(kernel.blobs.has(bodyRef.sha256)).toBe(true);
 
       // Hydrated point read returns the full original body.
-      const hydrated = kernel.reader.get("message", "msg_large", { hydrateBlob: true }).record!;
+      const hydrated = kernel.reader.get("message", "msg_large", { hydrateBlob: true }).record;
       expect(hydrated.body).toBe(largeBody);
 
       // changes() emits refOnly instead of inlining > 64 KiB payload.
       const delta = kernel.reader.changes({ after: committed.seq - 1, limit: 10 });
       expect(delta.changes).toHaveLength(1);
-      expect(delta.changes[0]!.record).toEqual({
+      expect(delta.changes[0].record).toEqual({
         refOnly: true,
         bytes: Buffer.byteLength(largeBody, "utf8"),
         sha256: bodyRef.sha256,
@@ -943,12 +943,12 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
 
       const flights = kernel.reader.list("flight", { invocationId: "inv_imm" });
       expect(flights.items.map((f) => f.id)).toEqual(["flt_b", "flt_a"]);
-      expect(flights.items[0]!.state).toBe("completed");
+      expect(flights.items[0].state).toBe("completed");
 
       const collapsed = kernel.reader.changes({ after: 0, limit: 100 });
       const fltBChanges = collapsed.changes.filter((c) => c.coll === "flight" && c.id === "flt_b");
       expect(fltBChanges).toHaveLength(1);
-      expect(fltBChanges[0]!.rev).toBe(2);
+      expect(fltBChanges[0].rev).toBe(2);
 
       // 2. Generation-fenced delivery claim & settle.
       kernel.writer.commit({

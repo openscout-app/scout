@@ -198,8 +198,7 @@ function extractRecordTokens(record: OtlpObservation): Partial<Omit<OtlpTokenTot
   };
 }
 
-function resolveSessionIdentity(record: OtlpObservation): { id: string; nativeSessionId?: string } {
-  const ids = nativeSessionIds(record);
+function resolveSessionIdentity(record: OtlpObservation, ids = nativeSessionIds(record)) {
   const nativeSessionId = ids.size === 1 ? [...ids][0] : undefined;
   return {
     id: nativeSessionId ?? `otel:${record.resourceKey.slice(0, 16)}`,
@@ -300,7 +299,6 @@ export function listObservedSessions(observations: readonly OtlpObservation[]): 
     if (model && !acc.models.includes(model)) acc.models.push(model);
 
     const eventName = asText(record.attributes["event.name"]) ?? asText(record.data.eventName);
-    const isErr = isErrorObservation(record);
 
     if (record.signal === "traces" && record.data.statusCode === 2) {
       acc.errorSpans += 1;
@@ -310,13 +308,8 @@ export function listObservedSessions(observations: readonly OtlpObservation[]): 
       const tokens = extractRecordTokens(record);
       if (tokens) addTokens(acc.tokens, tokens);
 
-      const isTool = isToolObservation(record, eventName);
-      if (isTool) {
-        acc.logToolCalls += 1;
-        if (isErr) acc.toolErrors += 1;
-      } else if (isErr) {
-        acc.toolErrors += 1;
-      }
+      if (isToolObservation(record, eventName)) acc.logToolCalls += 1;
+      if (isErrorObservation(record)) acc.toolErrors += 1;
     } else {
       const metricName = asText(record.data.metricName)?.toLowerCase() ?? "";
       const value = metricNumericValue(record);
@@ -332,7 +325,7 @@ export function listObservedSessions(observations: readonly OtlpObservation[]): 
       } else if (
         value !== undefined
         && isDelta
-        && (metricName === "codex.tool.call" || metricName === "claude_code.tool.call" || metricName.endsWith(".tool.call"))
+        && metricName.endsWith(".tool.call")
       ) {
         acc.metricToolCalls += Math.floor(value);
       }
@@ -340,30 +333,12 @@ export function listObservedSessions(observations: readonly OtlpObservation[]): 
   }
 
   const out: OtlpObservedSessionSummary[] = [];
-  for (const acc of sessions.values()) {
+  for (const { cumulativeCostByMetric, deltaCostUsd, logToolCalls, metricToolCalls, ...session } of sessions.values()) {
     let cumulativeCost = 0;
-    for (const value of acc.cumulativeCostByMetric.values()) cumulativeCost += value;
-    acc.costUsd = roundUsd(acc.deltaCostUsd + cumulativeCost);
-    acc.toolCalls = acc.logToolCalls > 0 ? acc.logToolCalls : acc.metricToolCalls;
-    out.push({
-      id: acc.id,
-      ...(acc.nativeSessionId ? { nativeSessionId: acc.nativeSessionId } : {}),
-      resourceKey: acc.resourceKey,
-      service: acc.service,
-      ...(acc.serviceVersion ? { serviceVersion: acc.serviceVersion } : {}),
-      harness: acc.harness,
-      ...(acc.pid ? { pid: acc.pid } : {}),
-      models: acc.models,
-      startedAt: acc.startedAt,
-      updatedAt: acc.updatedAt,
-      eventCount: acc.eventCount,
-      counts: acc.counts,
-      tokens: acc.tokens,
-      costUsd: acc.costUsd,
-      toolCalls: acc.toolCalls,
-      toolErrors: acc.toolErrors,
-      errorSpans: acc.errorSpans,
-    });
+    for (const value of cumulativeCostByMetric.values()) cumulativeCost += value;
+    session.costUsd = roundUsd(deltaCostUsd + cumulativeCost);
+    session.toolCalls = logToolCalls || metricToolCalls;
+    out.push(session);
   }
 
   return out.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
@@ -421,8 +396,9 @@ export function querySessionEvents(
   const target = sessionId.trim();
   if (!target) return [];
 
-  const limit = Number.isFinite(options.limit)
-    ? Math.max(1, Math.min(500, Math.floor(options.limit!)))
+  const { limit: requested = 100 } = options;
+  const limit = Number.isFinite(requested)
+    ? Math.max(1, Math.min(500, Math.floor(requested)))
     : 100;
   const signalFilter = options.signals?.length ? new Set(options.signals) : null;
 
@@ -430,8 +406,8 @@ export function querySessionEvents(
 
   for (const record of observations) {
     if (signalFilter && !signalFilter.has(record.signal)) continue;
-    const identity = resolveSessionIdentity(record);
     const ids = nativeSessionIds(record);
+    const identity = resolveSessionIdentity(record, ids);
     const matched = identity.id === target
       || ids.has(target)
       || record.resourceKey === target;

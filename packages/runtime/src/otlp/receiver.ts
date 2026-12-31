@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { gunzip } from "node:zlib";
 import { closeServer, listenTcp } from "../broker-server-lifecycle.js";
-import { decodeOtlpRequest, encodeOtlpResponse, OtlpDecodeError, type OtlpEncoding } from "./codec.js";
+import { decodeOtlpRequest, encodeOtlpResponse, OtlpDecodeError } from "./codec.js";
 import { OTLP_HOST, otlpBaseUrl, otlpPaths, resolveOtlpLimits, resolveOtlpPort, type OtlpLimits } from "./config.js";
 import { renderInspectionPage } from "./inspection-page.js";
 import { buildInspectionView } from "./inspection-view.js";
@@ -79,9 +79,10 @@ async function decompress(body: Buffer, encoding: string | undefined, limit: num
 }
 
 export async function startOtlpReceiver(options: OtlpReceiverOptions) {
+  const { hubBridge } = options;
   // A native Codex exit flush can send >512 items from one resource in a burst.
   // Keep the same global byte/item caps, with room for multiple fleet emitters.
-  const limits = resolveOtlpLimits({ ...(options.hubBridge && { maxResourceQueueItems: 1024 }), ...options.limits });
+  const limits = resolveOtlpLimits({ ...(hubBridge && { maxResourceQueueItems: 1024 }), ...options.limits });
   const port = resolveOtlpPort(options.port, true);
   if (!options.databasePath) throw new Error("OTLP database path required");
   const now = options.now ?? Date.now;
@@ -101,18 +102,18 @@ export async function startOtlpReceiver(options: OtlpReceiverOptions) {
     if (!batch.length) return;
     for (const item of batch) {
       queuedBytes -= item.bytes;
-      const left = perResource.get(item.record.resourceKey)! - 1;
+      const left = (perResource.get(item.record.resourceKey) ?? 1) - 1;
       if (left === 0) perResource.delete(item.record.resourceKey);
       else perResource.set(item.record.resourceKey, left);
     }
     try { store.append(batch.map((item) => item.record)); }
     catch { counters.persistenceFailures += 1; counters.persistenceLost += batch.length; return; }
-    if (options.hubBridge) for (const { record } of batch) options.hubBridge.observe(record);
+    if (hubBridge) for (const { record } of batch) hubBridge.observe(record);
   };
   const flush = async () => { while (queue.length) drain(limits.flushBatchSize); };
   const status = () => ({
-    mode: options.hubBridge ? "hub-summaries" : "inspection-only",
-    ...(options.hubBridge && { hub: options.hubBridge.status() }), durableAcknowledgement: false, closing,
+    mode: hubBridge ? "hub-summaries" : "inspection-only",
+    ...(hubBridge && { hub: hubBridge.status() }), durableAcknowledgement: false, closing,
     ...structuredClone(counters), queue: { items: queue.length, bytes: queuedBytes, resources: perResource.size },
     inFlightRequests: active, store: store.status(),
   });
@@ -186,7 +187,7 @@ export async function startOtlpReceiver(options: OtlpReceiverOptions) {
       counters.accepted[signal] += sanitized.total - rejected;
       counters.rejected[signal] += rejected;
       response.writeHead(200, { "Content-Type": encoding, "Cache-Control": "no-store" });
-      response.end(encodeOtlpResponse(signal, encoding as OtlpEncoding, rejected));
+      response.end(encodeOtlpResponse(signal, encoding, rejected));
     } finally { active -= 1; }
   }
 
@@ -196,7 +197,7 @@ export async function startOtlpReceiver(options: OtlpReceiverOptions) {
   if (!address || typeof address === "string") { await closeServer(server); store.close(); throw new Error("Missing OTLP listener address"); }
   const flushTimer = setInterval(() => drain(limits.flushBatchSize), limits.flushIntervalMs);
   flushTimer.unref();
-  const hubTimer = options.hubBridge && setInterval(() => { void options.hubBridge!.flush(); }, 10_000);
+  const hubTimer = hubBridge && setInterval(() => { void hubBridge.flush(); }, 10_000);
   hubTimer?.unref();
   const cleanupTimer = setInterval(() => {
     try { store.cleanup(); } catch { counters.cleanupFailures += 1; }
@@ -220,8 +221,8 @@ export async function startOtlpReceiver(options: OtlpReceiverOptions) {
         await flush();
         store.close();
         // Finish any in-flight window, then send rows persisted during shutdown.
-        await options.hubBridge?.flush();
-        await options.hubBridge?.flush();
+        await hubBridge?.flush();
+        await hubBridge?.flush();
       })();
       return closePromise;
     },

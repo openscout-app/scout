@@ -170,7 +170,7 @@ export function hydrateSpineThreadEventRows(
     : new Map<string, CollaborationEvent>();
 
   return rows.map((row, index) => {
-    const raw = parsedPayloads[index]!;
+    const raw = parsedPayloads[index];
     let payload: ThreadEventEnvelope["payload"];
     const ref = raw.$ref;
     if (ref === "message") {
@@ -216,7 +216,7 @@ function appendSpineThreadEvent(
     "SELECT id, conversation_id, authority_node_id, seq, kind, actor_id, ts, payload_json, notification_json FROM thread_event WHERE id = ?1 LIMIT 1",
   ).get(input.id);
   if (existing) {
-    return hydrateSpineThreadEventRows([existing], hydrators)[0]!;
+    return hydrateSpineThreadEventRows([existing], hydrators)[0];
   }
 
   const maxRow = db.query<{ max_seq: number | null }>(

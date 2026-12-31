@@ -41,7 +41,7 @@ test("a replay larger than the socket buffer arrives whole and live events follo
   const session = "tail-sse-large";
   const ids = Array.from({ length: 150 }, () => emit(session, "x".repeat(4_000)));
   const server = createServer((request, response) => serveTailSseStream({ request: request as IncomingMessage as RuntimeHttpRequestLike,
-    response: response as unknown as RuntimeHttpResponseLike, url: new URL(request.url!, "http://x") }));
+    response: response as unknown as RuntimeHttpResponseLike, url: new URL(request.url, "http://x") }));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const socket = connect((server.address() as AddressInfo).port, "127.0.0.1");
   try {
@@ -52,7 +52,7 @@ test("a replay larger than the socket buffer arrives whole and live events follo
     const until = async (id: string) => {
       for (let i = 0; i < 200 && !text.includes(`id: ${id}\n`); i++) await Bun.sleep(10);
     };
-    await until(ids.at(-1)!);
+    await until(ids.at(-1));
     const live = emit(session);
     await until(live);
     expect([...text.matchAll(/^id: (.+)$/gm)].map((match) => match[1])).toEqual([...ids, live]);
@@ -83,7 +83,7 @@ test("subscribers share one encoded frame per live event", async () => {
   await Bun.sleep(5);
   const frames = streams.map(({ response }) => response.chunks.at(-1));
   expect(new Set(frames).size).toBe(1);
-  expect(Buffer.from(frames[0]!).toString("utf8")).toStartWith(`id: ${event.id}\nevent: tail.event\ndata: {"id":"${event.id}",`);
+  expect(Buffer.from(frames[0]).toString("utf8")).toStartWith(`id: ${event.id}\nevent: tail.event\ndata: {"id":"${event.id}",`);
   for (const stream of streams) stream.close();
 });
 
@@ -106,7 +106,7 @@ test("a subscriber too far behind is told to resync instead of queueing without 
   for (let i = 0; i < 400; i++) emit(session);
   response.drain();
   await Bun.sleep(5);
-  const last = Buffer.from(response.chunks.at(-1)!).toString("utf8");
+  const last = Buffer.from(response.chunks.at(-1)).toString("utf8");
   expect(last).toStartWith("event: resync\n");
   expect(last).toContain(`"lastDeliveredId":"${first}"`);
   expect(response.writableEnded).toBe(true);

@@ -2,7 +2,6 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, statSync, type 
 import { open as openFile, readdir, stat, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
 
-import { emptyIfMissing } from "./discovery-directory.js";
 import { isProgressNote } from "@openscout/agent-sessions/adapters/claude-code/progress-notes";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
@@ -13,10 +12,13 @@ import { discoverClaudeProcesses } from "./discover.js";
 import {
   resolveTailDiscoveryCutoffMs,
   resolveTailDiscoveryLimit,
-  TAIL_METADATA_CACHE_LIMIT,
 } from "./lifecycle-policy.js";
-import { formatToolCall, formatToolResult } from "./tool-format.js";
+import { clip, formatToolCall, formatToolResult } from "./tool-format.js";
 import {
+  cacheMetadata,
+  parseJsonRecord,
+  readHeadBytes,
+  emptyIfMissing,
   offsetPastLastNewline,
   readAppended,
   readRange,
@@ -36,10 +38,8 @@ import type {
 } from "./types.js";
 
 const SOURCE_NAME = "claude";
-const MAX_SUMMARY_LEN = 200;
 const HEAD_READ_BYTES = 256 * 1024;
 const TAIL_READ_BYTES = 512 * 1024;
-const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 
 type TranscriptMetadata = {
   cwd: string | null;
@@ -71,13 +71,7 @@ function rememberMetadata(
   file: TranscriptFileStat,
   metadata: Omit<CachedMetadata, keyof TranscriptFileStat>,
 ): TranscriptMetadata {
-  metadataCache.delete(file.path);
-  metadataCache.set(file.path, { path: file.path, mtimeMs: file.mtimeMs, size: file.size, ...metadata });
-  while (metadataCache.size > METADATA_CACHE_LIMIT) {
-    const oldest = metadataCache.keys().next().value;
-    if (!oldest) break;
-    metadataCache.delete(oldest);
-  }
+  cacheMetadata(metadataCache, { path: file.path, mtimeMs: file.mtimeMs, size: file.size, ...metadata });
   return metadata;
 }
 
@@ -112,34 +106,6 @@ function pickMostRecentJsonl(dir: string): string | null {
     }
   }
   return best ? join(dir, best.name) : null;
-}
-
-function discoveryCutoffMs(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryCutoffMs(scope);
-}
-
-function discoveryLimit(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryLimit(scope);
-}
-
-function readFileHead(filePath: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, "r");
-    const buffer = new Uint8Array(HEAD_READ_BYTES);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-    return Buffer.from(buffer.subarray(0, bytesRead)).toString("utf8");
-  } catch {
-    return "";
-  } finally {
-    if (fd != null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
 }
 
 /** The file's last bytes and where they start. */
@@ -185,17 +151,6 @@ async function readHeadAndTail(file: TranscriptFileStat): Promise<{ head: string
   }
 }
 
-function parseJsonRecord(line: string): Record<string, unknown> | null {
-  try {
-    const value = JSON.parse(line) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 function cachedClaudeMetadata(file: TranscriptFileStat): TranscriptMetadata | null {
   const cached = metadataCache.get(file.path);
   return cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size ? cached : null;
@@ -203,7 +158,7 @@ function cachedClaudeMetadata(file: TranscriptFileStat): TranscriptMetadata | nu
 
 function readClaudeMetadata(file: TranscriptFileStat): TranscriptMetadata {
   return cachedClaudeMetadata(file)
-    ?? buildClaudeMetadata(file, readFileHead(file.path), readFileTail(file));
+    ?? buildClaudeMetadata(file, (readHeadBytes(file.path, HEAD_READ_BYTES)?.toString("utf8") ?? ""), readFileTail(file));
 }
 
 /**
@@ -380,7 +335,7 @@ async function listRecentClaudeProjectTranscripts(
   root: string,
   scope: TailDiscoveryScope,
 ): Promise<ClaudeTranscriptFile[]> {
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   const found: ClaudeTranscriptFile[] = [];
   const projectDirs = await readdir(root).catch(emptyIfMissing);
 
@@ -458,7 +413,7 @@ async function listRecentClaudeProjectTranscripts(
 
   return found
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, discoveryLimit(scope));
+    .slice(0, resolveTailDiscoveryLimit(scope));
 }
 
 export function resolveClaudeTranscriptPath(p: DiscoveredProcess): string | null {
@@ -466,11 +421,6 @@ export function resolveClaudeTranscriptPath(p: DiscoveredProcess): string | null
   const dir = join(claudeProjectsRoot(), encodeProjectDir(p.cwd));
   if (!existsSync(dir)) return null;
   return pickMostRecentJsonl(dir);
-}
-
-function clip(text: string, max = MAX_SUMMARY_LEN): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : flat.slice(0, max - 1) + "…";
 }
 
 function summarizeBlocks(content: unknown, model?: unknown): string {
@@ -714,7 +664,7 @@ export const ClaudeSource: TranscriptSource = {
     const scans = await Promise.all(claudeProjectRoots().map(({ root }) => listRecentClaudeProjectTranscripts(root, scope)));
     const files = scans.flat()
       .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, discoveryLimit(scope));
+      .slice(0, resolveTailDiscoveryLimit(scope));
     const out: DiscoveredTranscript[] = [];
     for (const file of files) out.push(await claudeTranscriptForFileAsync(file));
     return out;

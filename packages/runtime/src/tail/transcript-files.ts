@@ -1,8 +1,56 @@
-import { closeSync, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
+import { resolveTailDiscoveryCutoffMs, resolveTailDiscoveryLimit, TAIL_SHALLOW_DISCOVERY_WINDOW_MS, TAIL_METADATA_CACHE_LIMIT } from "./lifecycle-policy.js";
+import type { DiscoveredTranscript, TranscriptSource } from "./types.js";
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, type Dirent, readSync, statSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
-import { discoveryDirectoryDirents } from "./discovery-directory.js";
+/** Optional harness stores need not exist. A present but unreadable store is a failed scan. */
+export function emptyIfMissing(error: unknown): [] {
+  if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+  throw error;
+}
+
+export function discoveryDirectoryEntries(path: string): string[] {
+  try { return readdirSync(path); }
+  catch (error) { return emptyIfMissing(error); }
+}
+
+/** As discoveryDirectoryEntries, with each entry's type, so a scan need not stat every name. */
+function discoveryDirectoryDirents(path: string): Dirent[] {
+  try { return readdirSync(path, { withFileTypes: true }); }
+  catch (error) { return emptyIfMissing(error); }
+}
+
+export function cacheMetadata<T extends TranscriptFileStat>(cache: Map<string, T>, entry: T): void {
+  cache.delete(entry.path);
+  cache.set(entry.path, entry);
+  if (cache.size > TAIL_METADATA_CACHE_LIMIT) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
+}
+
+export function parseTimestamp(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+  const parsed = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function metadataRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+export function parseJsonRecord(text: string): Record<string, unknown> | null {
+  try { return metadataRecord(JSON.parse(text)); }
+  catch { return null; }
+}
+
+export function nestedRecord(record: Record<string, unknown> | null | undefined, key: string) {
+  return metadataRecord(record?.[key]);
+}
+
 
 /** Enough of the last line read to tell an appended file from a rewritten one. */
 const ANCHOR_BYTES = 256;
@@ -259,9 +307,8 @@ function* recentFileBatches(
   let work = 0;
   const found: TranscriptFileStat[] = [];
   const stack = [root];
-  while (stack.length > 0) {
+  for (let dir; (dir = stack.pop()) !== undefined;) {
     if (++work % batchSize === 0) yield;
-    const dir = stack.pop()!;
     for (const entry of discoveryDirectoryDirents(dir)) {
       if (++work % batchSize === 0) yield;
       const path = join(dir, entry.name);
@@ -288,4 +335,58 @@ function* recentFileBatches(
     }
   }
   return found;
+}
+
+// Cursor rotates several process logs under one app session; key those by path.
+export function sessionRegistryKey({ source, sessionId, transcriptPath }: DiscoveredTranscript): string {
+  return source + ":" + (source === "cursor" ? transcriptPath : sessionId?.trim() || transcriptPath);
+}
+
+function listMirrorFiles(root: string): TranscriptFileStat[] {
+  const found: TranscriptFileStat[] = [];
+  const labels = discoveryDirectoryEntries(root);
+  for (const label of labels) {
+    let names: string[] = [];
+    try { names = discoveryDirectoryEntries(join(root, label)); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOTDIR") continue;
+      throw error;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".jsonl")) continue;
+      const path = join(root, label, name);
+      try {
+        const stats = statSync(path);
+        if (stats.isFile()) found.push({ path, mtimeMs: stats.mtimeMs, size: stats.size });
+      } catch { /* removed while listing */ }
+    }
+  }
+  return found;
+}
+
+/** Cloud sources share the same label/session.jsonl layout, not their event formats. */
+export function mirrorDiscovery(
+  rootForScan: () => string | null,
+  transcriptFor: (path: string, mtimeMs: number, size: number) => DiscoveredTranscript,
+): Pick<TranscriptSource, "discoverProcesses" | "discoverTranscripts" | "findTranscript"> {
+  return {
+    discoverProcesses: () => [],
+    discoverTranscripts(_, scope = "shallow") {
+      const root = rootForScan();
+      if (!root) return [];
+      const cutoff = resolveTailDiscoveryCutoffMs(scope, { defaults: { deep: 7 * TAIL_SHALLOW_DISCOVERY_WINDOW_MS } });
+      return listMirrorFiles(root)
+        .filter(file => file.mtimeMs >= cutoff)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, resolveTailDiscoveryLimit(scope))
+        .map(file => transcriptFor(file.path, file.mtimeMs, file.size));
+    },
+    findTranscript(sessionRef) {
+      const root = rootForScan();
+      const ref = sessionRef.trim();
+      if (!root || !ref || ref.includes("/") || ref.includes("..")) return null;
+      const file = listMirrorFiles(root).find(file => basename(file.path, ".jsonl") === ref);
+      return file ? transcriptFor(file.path, file.mtimeMs, file.size) : null;
+    },
+  };
 }

@@ -1,8 +1,8 @@
+import { clip } from "./tool-format.js";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -12,6 +12,12 @@ import {
   readCwd,
   type RawProcess,
 } from "./discover.js";
+import {
+  parseJsonRecord,
+  discoveryDirectoryEntries,
+  visitHeadLines,
+  type TranscriptFileStat,
+} from "./transcript-files.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -24,19 +30,9 @@ import {
   resolveTailDiscoveryCutoffMs,
   resolveTailDiscoveryLimit,
 } from "./lifecycle-policy.js";
-import { visitHeadLines, type TranscriptFileStat } from "./transcript-files.js";
 
 const SOURCE_NAME = "cursor";
-const MAX_SUMMARY_LEN = 200;
 const HEAD_READ_BYTES = 512 * 1024;
-
-function discoveryCutoffMs(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryCutoffMs(scope);
-}
-
-function discoveryLimit(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryLimit(scope);
-}
 
 function cursorProcessMonitorRoots(): string[] {
   const explicit = process.env.OPENSCOUT_TAIL_CURSOR_PROCESS_MONITOR_ROOT;
@@ -80,17 +76,6 @@ export async function discoverCursorProcesses(): Promise<DiscoveredProcess[]> {
   return out;
 }
 
-function parseJsonRecord(line: string): Record<string, unknown> | null {
-  try {
-    const value = JSON.parse(line) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 function cursorWorkspaceNames(record: Record<string, unknown>): string[] {
   const rows = Array.isArray(record.rows) ? record.rows : [];
   const names = new Set<string>();
@@ -114,7 +99,7 @@ function firstCursorMonitorRecord(filePath: string): Record<string, unknown> | n
 }
 
 function walkRecentMonitorLogs(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   const found: TranscriptFileStat[] = [];
   const entries = discoveryDirectoryEntries(root);
   for (const entry of entries) {
@@ -138,7 +123,7 @@ function discoverCursorTranscripts(scope: TailDiscoveryScope): DiscoveredTranscr
   }
   return files
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, discoveryLimit(scope))
+    .slice(0, resolveTailDiscoveryLimit(scope))
     .map((file) => {
       const record = firstCursorMonitorRecord(file.path);
       const sessionId = typeof record?.sessionId === "string" && record.sessionId.trim()
@@ -156,11 +141,6 @@ function discoverCursorTranscripts(scope: TailDiscoveryScope): DiscoveredTranscr
         size: file.size,
       };
     });
-}
-
-function clip(text: string, max = MAX_SUMMARY_LEN): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 }
 
 function parseCursorLine(line: string, ctx: TailContext): TailEvent | null {

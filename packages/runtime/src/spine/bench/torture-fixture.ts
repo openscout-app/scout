@@ -330,7 +330,7 @@ export function seedTortureFixture(
     for (let i = 0; i < preset.actors; i += 1) {
       const actorId = i === 0 ? "actor-operator" : `actor-${String(i).padStart(5, "0")}`;
       const kind = i === 0 ? "person" : i % 25 === 0 ? "bridge" : "agent";
-      const nodeId = nodeIds[i % nodeIds.length]!;
+      const nodeId = nodeIds[i % nodeIds.length];
       const createdAt = historyStartMs + rng.int(0, HISTORY_SPAN_MS - DAY_MS);
       const updatedAt = createdAt + rng.int(0, DAY_MS);
       const meta = JSON.stringify({ role: kind === "agent" ? "worker" : kind, slot: i % 16 });
@@ -360,7 +360,7 @@ export function seedTortureFixture(
       const endpointId = `ep-${String(i).padStart(5, "0")}`;
       const actorIdx = 1 + (i % Math.max(1, preset.actors - 1));
       const actorId = `actor-${String(actorIdx).padStart(5, "0")}`;
-      const nodeId = nodeIds[i % nodeIds.length]!;
+      const nodeId = nodeIds[i % nodeIds.length];
       const isExpired = i < expiredTarget;
       const leaseUntil = isExpired
         ? BENCH_ANCHOR_NOW_MS - rng.int(60_000, HISTORY_SPAN_MS)
@@ -373,8 +373,8 @@ export function seedTortureFixture(
           activeEndpointActorSet.add(actorId);
         }
       }
-      const harness = HARNESS_NAMES[i % HARNESS_NAMES.length]!;
-      const transport = TRANSPORTS[i % TRANSPORTS.length]!;
+      const harness = HARNESS_NAMES[i % HARNESS_NAMES.length];
+      const transport = TRANSPORTS[i % TRANSPORTS.length];
       const state = isExpired ? "offline" : i % 5 === 0 ? "active" : "idle";
       const caps = JSON.stringify(["drive.steer", "resume.exact", "observe.tail"]);
       const updatedAt = isExpired ? leaseUntil - 30_000 : BENCH_ANCHOR_NOW_MS - rng.int(0, 300_000);
@@ -399,7 +399,7 @@ export function seedTortureFixture(
       const convId = i === 0 ? hotConversationId : `conv-${String(i).padStart(5, "0")}`;
       const kind = i === 0 ? "channel" : i % 10 === 0 ? "channel" : "direct";
       const createdAt = historyStartMs + rng.int(0, 3 * DAY_MS);
-      const nodeId = nodeIds[i % nodeIds.length]!;
+      const nodeId = nodeIds[i % nodeIds.length];
       insConversation.run(
         convId,
         kind,
@@ -439,12 +439,12 @@ export function seedTortureFixture(
   const olderOversized = oversizedCount - preset.oversizedIn24hCount;
   for (let i = 0; i < olderOversized; i += 1) {
     const idx = Math.floor(((i + 1) * olderCount) / (olderOversized + 1));
-    oversizedMap.set(idx, preset.oversizedSizesBytes[oversizedCount - 1 - i]!);
+    oversizedMap.set(idx, preset.oversizedSizesBytes[oversizedCount - 1 - i]);
   }
   for (let i = 0; i < preset.oversizedIn24hCount; i += 1) {
     // Spread oversized messages across the 24h burst including hot thread & Zipf threads.
     const idx = olderCount + Math.floor(((i + 1) * recent24hCount) / (preset.oversizedIn24hCount + 1));
-    oversizedMap.set(idx, preset.oversizedSizesBytes[i]!);
+    oversizedMap.set(idx, preset.oversizedSizesBytes[i]);
   }
 
   // Track conversation head state in compact arrays so we update `conversation` cleanly in one pass.
@@ -504,8 +504,8 @@ export function seedTortureFixture(
         const msgId = `msg-${String(i).padStart(7, "0")}`;
         const actorIdx = rng.zipfIndex(preset.actors, 1.5);
         const actorId = actorIdx === 0 ? "actor-operator" : `actor-${String(actorIdx).padStart(5, "0")}`;
-        const nodeId = nodeIds[i % nodeIds.length]!;
-        const msgClass = MESSAGE_CLASSES[i % MESSAGE_CLASSES.length]!;
+        const nodeId = nodeIds[i % nodeIds.length];
+        const msgClass = MESSAGE_CLASSES[i % MESSAGE_CLASSES.length];
 
         // Monotonic commit timestamp within the appropriate era.
         const commitTs = inRecent24h
@@ -596,7 +596,7 @@ export function seedTortureFixture(
           }
         }
 
-        if (seq > convLastSeq[convIdx]!) {
+        if (seq > convLastSeq[convIdx]) {
           convLastSeq[convIdx] = seq;
           convLastMsgAt[convIdx] = commitTs;
           convLastMsgId[convIdx] = msgId;
@@ -620,14 +620,14 @@ export function seedTortureFixture(
        WHERE id = ?`,
     );
     for (let i = 0; i < preset.conversations; i += 1) {
-      if (convMsgCount[i]! > 0) {
+      if (convMsgCount[i] > 0) {
         const convId = i === 0 ? hotConversationId : `conv-${String(i).padStart(5, "0")}`;
         stmt.run(
-          convLastSeq[i]!,
-          convLastMsgId[i]!,
-          convLastMsgAt[i]!,
-          convMsgCount[i]!,
-          convPreview[i]!,
+          convLastSeq[i],
+          convLastMsgId[i],
+          convLastMsgAt[i],
+          convMsgCount[i],
+          convPreview[i],
           convId,
         );
       }
@@ -654,7 +654,7 @@ export function seedTortureFixture(
         invId,
         parentId,
         "actor-operator",
-        nodeIds[0]!,
+        nodeIds[0],
         targetActorId,
         convId,
         sampleMessageIds[i % Math.max(1, sampleMessageIds.length)] ?? null,
@@ -673,7 +673,7 @@ export function seedTortureFixture(
       for (let gen = 1; gen <= attempts; gen += 1) {
         const flightId = `flt-${String(i).padStart(6, "0")}-g${gen}`;
         const isLast = gen === attempts;
-        const state = isLast ? FLIGHT_STATES[i % FLIGHT_STATES.length]! : "failed";
+        const state = isLast ? FLIGHT_STATES[i % FLIGHT_STATES.length] : "failed";
         const startedAt = createdAt + gen * 2_000;
         const updatedAt = startedAt + rng.int(500, 30_000);
         const completedAt = state === "completed" || state === "failed" ? updatedAt : null;
@@ -719,9 +719,9 @@ export function seedTortureFixture(
         targetActorId,
         sampleMessageIds[i % Math.max(1, sampleMessageIds.length)] ?? null,
         sampleInvocationIds[i % Math.max(1, sampleInvocationIds.length)] ?? null,
-        TRANSPORTS[i % TRANSPORTS.length]!,
+        TRANSPORTS[i % TRANSPORTS.length],
         state,
-        state === "leased" ? nodeIds[0]! : null,
+        state === "leased" ? nodeIds[0] : null,
         1 + (i % 3),
         leaseUntil,
         1 + (i % 3),
@@ -734,14 +734,14 @@ export function seedTortureFixture(
 
     for (let i = 0; i < preset.decisions; i += 1) {
       const decId = `dec-${String(i).padStart(5, "0")}`;
-      const status = DECISION_STATUSES[i % DECISION_STATUSES.length]!;
+      const status = DECISION_STATUSES[i % DECISION_STATUSES.length];
       const createdAt = recent24hStartMs + rng.int(0, DAY_MS - 1_000);
       const optionsJson = JSON.stringify(["allow_once", "allow_scope", "deny"]);
       insDecision.run(
         decId,
         sampleFlightIds[i % Math.max(1, sampleFlightIds.length)] ?? null,
         "actor-operator",
-        DECISION_KINDS[i % DECISION_KINDS.length]!,
+        DECISION_KINDS[i % DECISION_KINDS.length],
         `Decision prompt ${i}`,
         optionsJson,
         "deny",
@@ -773,14 +773,14 @@ export function seedTortureFixture(
   const logCountBefore = (db.query<{ c: number }>("SELECT COUNT(*) AS c FROM log").get()?.c) ?? 0;
   let duplicateReplaysChecked = 0;
   for (let i = 0; i < sampleReceipts.length; i += 1) {
-    const sample = sampleReceipts[i]!;
+    const sample = sampleReceipts[i];
     const res = queries.appendMessageImmediate({
       requesterId: sample.requesterId,
       requestId: sample.requestId,
       conversationId: hotConversationId,
       messageId: `dup-ignored-${i}`,
       actorId: sample.requesterId,
-      originNodeId: nodeIds[0]!,
+      originNodeId: nodeIds[0],
       messageClass: "agent",
       body: "duplicate retry payload",
       createdAt: BENCH_ANCHOR_NOW_MS,
@@ -966,12 +966,12 @@ export function buildLegacySmokeRuntime(seed = DEFAULT_BENCH_SEED): LegacySmokeF
     const idx = olderCount + Math.floor(((i + 1) * recent24hCount) / (preset.oversizedIn24hCount + 1));
     // Cap individual inline legacy smoke strings at 512 KiB so smoke completes quickly while
     // still demonstrating the multi-megabyte 24h snapshot explosion.
-    oversizedMap.set(idx, Math.min(preset.oversizedSizesBytes[i]!, 512 * KIB));
+    oversizedMap.set(idx, Math.min(preset.oversizedSizesBytes[i], 512 * KIB));
   }
   const olderOversized = oversizedCount - preset.oversizedIn24hCount;
   for (let i = 0; i < olderOversized; i += 1) {
     const idx = Math.floor(((i + 1) * olderCount) / (olderOversized + 1));
-    oversizedMap.set(idx, Math.min(preset.oversizedSizesBytes[oversizedCount - 1 - i]!, 256 * KIB));
+    oversizedMap.set(idx, Math.min(preset.oversizedSizesBytes[oversizedCount - 1 - i], 256 * KIB));
   }
 
   const sampleMessageIds: string[] = [];

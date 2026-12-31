@@ -400,7 +400,7 @@ describe("rehearseWorkCutover", () => {
     // The claim token is a live grant and never leaves the store.
     const token = (() => {
       const db = openRuntimeSqliteDatabase(fixture.auxPath, { readonly: true });
-      try { return db.query<{ token: string }>("SELECT token FROM local_board_claims").get()!.token; } finally { db.close?.(); }
+      try { return db.query<{ token: string }>("SELECT token FROM local_board_claims").get().token; } finally { db.close?.(); }
     })();
     expect(JSON.stringify(report)).not.toContain(token);
 

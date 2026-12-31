@@ -26,14 +26,14 @@ export type StoredBlobInfo = {
  * Writes are performed strictly outside SQLite transactions via temp-file + fsync + atomic rename.
  */
 export class SpineBlobStore {
-  private readonly memoryFallback: Map<string, string> | null;
+  private readonly storage: string | Map<string, string>;
 
-  constructor(private readonly blobsDir: string | null) {
-    this.memoryFallback = blobsDir === null ? new Map<string, string>() : null;
+  constructor(blobsDir: string | null) {
+    this.storage = blobsDir ?? new Map();
   }
 
   get directory(): string | null {
-    return this.blobsDir;
+    return typeof this.storage === "string" ? this.storage : null;
   }
 
   writeUtf8(content: string): StoredBlobInfo {
@@ -41,15 +41,15 @@ export class SpineBlobStore {
     const sha256 = createHash("sha256").update(buffer).digest("hex");
     const bytes = buffer.byteLength;
 
-    if (this.memoryFallback) {
-      const existed = this.memoryFallback.has(sha256);
+    if (typeof this.storage !== "string") {
+      const existed = this.storage.has(sha256);
       if (!existed) {
-        this.memoryFallback.set(sha256, content);
+        this.storage.set(sha256, content);
       }
       return { sha256, bytes, created: !existed };
     }
 
-    const dir = this.blobsDir!;
+    const dir = this.storage;
     const targetPath = join(dir, sha256);
     if (existsSync(targetPath)) {
       return { sha256, bytes, created: false };
@@ -83,11 +83,11 @@ export class SpineBlobStore {
 
   delete(sha256: string): void {
     if (!SHA256_HEX_RE.test(sha256)) return;
-    if (this.memoryFallback) {
-      this.memoryFallback.delete(sha256);
+    if (typeof this.storage !== "string") {
+      this.storage.delete(sha256);
       return;
     }
-    const targetPath = join(this.blobsDir!, sha256);
+    const targetPath = join(this.storage, sha256);
     try { unlinkSync(targetPath); } catch {}
   }
 
@@ -95,10 +95,10 @@ export class SpineBlobStore {
     if (!SHA256_HEX_RE.test(sha256)) {
       return null;
     }
-    if (this.memoryFallback) {
-      return this.memoryFallback.get(sha256) ?? null;
+    if (typeof this.storage !== "string") {
+      return this.storage.get(sha256) ?? null;
     }
-    const targetPath = join(this.blobsDir!, sha256);
+    const targetPath = join(this.storage, sha256);
     if (!existsSync(targetPath)) {
       return null;
     }
@@ -113,11 +113,11 @@ export class SpineBlobStore {
     if (!SHA256_HEX_RE.test(sha256)) {
       return null;
     }
-    if (this.memoryFallback) {
-      const value = this.memoryFallback.get(sha256);
+    if (typeof this.storage !== "string") {
+      const value = this.storage.get(sha256);
       return value === undefined ? null : Buffer.byteLength(value, "utf8");
     }
-    const targetPath = join(this.blobsDir!, sha256);
+    const targetPath = join(this.storage, sha256);
     if (!existsSync(targetPath)) {
       return null;
     }

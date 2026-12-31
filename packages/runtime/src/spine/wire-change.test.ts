@@ -71,12 +71,12 @@ describe("Spine changes in wire form", () => {
     // The reference joins each record through the point read, parses it and serializes it again.
     const log = ctx.kernel.writer.db.query<SpineChangeEntry>("SELECT seq, ts, coll, id, rev, op FROM log ORDER BY seq").all();
     for (const change of page.changes) {
-      const row = log.find((entry) => entry.seq === change.seq)!;
-      const record = row.op === "put" ? reader.get(row.coll, row.id).record! : undefined;
+      const row = log.find((entry) => entry.seq === change.seq);
+      const record = row.op === "put" ? reader.get(row.coll, row.id).record : undefined;
       const expected: SpineChangeEntry = { ...row, ...(record ? { record } : {}) };
       if (row.id === "blob" || row.id === "fat" || row.id === "fat-actor") {
         expect(change.entry.record).toMatchObject({ refOnly: true });
-        expected.record = change.entry.record!;
+        expected.record = change.entry.record;
       }
       expect(change.json).toBe(JSON.stringify(expected));
       expect(Buffer.from(change.frame).toString("utf8")).toBe(formatSseChangeFrame(page.head.storeEpoch, expected));
@@ -93,8 +93,8 @@ describe("Spine changes in wire form", () => {
     commit("node.put", node("n"));
     kernel.writer.db.query("UPDATE node SET data_json = ?1 WHERE id = 'n'").run(JSON.stringify(node("n"), null, 2));
     const [change] = kernel.reader.changesWire({ after: 0 }).changes;
-    expect(change!.json).not.toContain("\n");
-    expect(change!.entry.record).toEqual(node("n"));
+    expect(change.json).not.toContain("\n");
+    expect(change.entry.record).toEqual(node("n"));
   });
 
   test("readers at one cursor share a page until the head moves, and cursor errors still apply", () => {
@@ -106,7 +106,7 @@ describe("Spine changes in wire form", () => {
     expect(kernel.reader.changesWire({ after: 0, collections: ["actor"] }).changes).toEqual([]);
     expect(() => kernel.reader.changesWire({ after: 0, storeEpoch: 99 })).toThrow("epoch mismatch");
     // In-process callers get entries of their own.
-    expect(kernel.reader.changes({ after: 0 }).changes[0]).not.toBe(first.changes[0]!.entry);
+    expect(kernel.reader.changes({ after: 0 }).changes[0]).not.toBe(first.changes[0].entry);
 
     commit("node.put", node("n1", "renamed"));
     const second = kernel.reader.changesWire({ after: 0 });
@@ -163,10 +163,10 @@ describe("Spine change stream fan-out", () => {
     const [a, b, kept] = await Promise.all(plain.map(({ stream }) => frames(stream, 2)));
     const own = await frames(rewritten.stream, 2);
     // The live frame of each subscriber is the same object.
-    expect(b![1]).toBe(a![1]!);
-    expect(kept![1]).toBe(a![1]!);
-    expect(Buffer.from(own[1]!).toString()).toContain('"record":{"id":"n2"}}');
-    expect(Buffer.from(a![1]!).toString()).toContain('"name":"n2"');
+    expect(b[1]).toBe(a[1]);
+    expect(kept[1]).toBe(a[1]);
+    expect(Buffer.from(own[1]).toString()).toContain('"record":{"id":"n2"}}');
+    expect(Buffer.from(a[1]).toString()).toContain('"name":"n2"');
     for (const handle of [...plain, rewritten]) handle.close();
   });
 
@@ -192,7 +192,7 @@ describe("Spine change stream fan-out", () => {
       await Bun.sleep(0);
     }
     for (const received of await Promise.all(reads)) {
-      expect(received.slice(1).map((frame) => Buffer.from(frame).toString().match(/^id: 1:(\d+)/)![1]))
+      expect(received.slice(1).map((frame) => Buffer.from(frame).toString().match(/^id: 1:(\d+)/)[1]))
         .toEqual(Array.from({ length: 40 }, (_, i) => String(i + 1)));
     }
     expect(shed).toEqual(["backpressure_limit_exceeded"]);

@@ -60,14 +60,14 @@ async function mountOnNodeHttp(
 
 afterEach(async () => {
   while (openServers.length > 0) {
-    const srv = openServers.pop()!;
+    const srv = openServers.pop();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
   while (openBridges.length > 0) {
-    openBridges.pop()!.close();
+    openBridges.pop().close();
   }
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {}
@@ -947,10 +947,10 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
 
     const ctx = await loadScoutBrokerContext(baseUrl);
     expect(ctx).not.toBeNull();
-    expect(ctx!.node.id).toBe("node_ctx");
-    expect(ctx!.snapshot.agents.agent_ctx?.displayName).toBe("Agent Ctx");
-    expect(ctx!.snapshot.conversations.conv_ctx?.title).toBe("Ctx");
-    expect(ctx!.snapshot.messages.msg_ctx_1?.body).toBe("hello ctx");
+    expect(ctx.node.id).toBe("node_ctx");
+    expect(ctx.snapshot.agents.agent_ctx?.displayName).toBe("Agent Ctx");
+    expect(ctx.snapshot.conversations.conv_ctx?.title).toBe("Ctx");
+    expect(ctx.snapshot.messages.msg_ctx_1?.body).toBe("hello ctx");
     expect(fallbackHits.some((h) => h.includes("/v1/snapshot"))).toBe(false);
   });
 
