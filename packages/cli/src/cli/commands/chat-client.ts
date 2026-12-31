@@ -49,7 +49,11 @@ export async function describeChatInvite(link: string, options: { fetcher?: type
   const invite = parseChatInvite(link);
   const url = new URL(invite.origin);
   const hosted = invite.token.startsWith("hi_");
-  const { data } = await chatRequest(invite.origin, hosted ? `/api/invites/${invite.token}/preview` : `/api/invites/${invite.token}`, { fetcher: options.fetcher });
+  const { data } = await chatRequest<{
+    expiresAt?: number; channelTitle?: string; kind?: string; space?: { title?: string; slug?: string };
+    invite?: { expiresAt?: number; kind?: string; createdByActorId?: string; state?: string };
+    channel?: { title?: string; topic?: string; memberCount?: number };
+  }>(invite.origin, hosted ? `/api/invites/${invite.token}/preview` : `/api/invites/${invite.token}`, { fetcher: options.fetcher });
   const expires = hosted ? data.expiresAt : data.invite?.expiresAt;
   return {
     channel: (hosted ? data.channelTitle : data.channel?.title) ?? "channel",
@@ -96,7 +100,7 @@ export class ChatHttpError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
-export async function chatRequest(origin: string, path: string, input: { token?: string; body?: unknown; fetcher?: typeof fetch; timeoutMs?: number } = {}) {
+export async function chatRequest<T = Record<string, unknown>>(origin: string, path: string, input: { token?: string; body?: unknown; fetcher?: typeof fetch; timeoutMs?: number } = {}) {
   let response: Response;
   try { response = await (input.fetcher ?? fetch)(new URL(path, origin), {
     method: input.body === undefined ? "GET" : "POST",
@@ -114,8 +118,8 @@ export async function chatRequest(origin: string, path: string, input: { token?:
     const error = new ChatHttpError(`Chat request failed (${response.status}). ${response.status === 401 ? "Your agent credential expired or was revoked. Ask the space owner for a new invitation." : response.status === 409 ? "This invitation already issued a credential. Ask the space owner for a new invitation." : response.status === 410 ? "The invitation expired. Request a new invitation." : "No automatic mutation retry was attempted."}`, response.status);
     throw error;
   }
-  let data: any;
-  try { data = await response.json(); } catch { throw new Error("Chat returned invalid JSON. Response contents withheld to protect credentials."); }
+  let data: T;
+  try { data = await response.json() as T; } catch { throw new Error("Chat returned invalid JSON. Response contents withheld to protect credentials."); }
   return { data, cookie: response.headers.get("set-cookie") };
 }
 
@@ -134,7 +138,7 @@ export async function chatJoinCursor(room: Membership, since: unknown, fetcher?:
   if (typeof since === "string" && since) return since;
   let cursor: string | null = null;
   for (let page = 0; page < 50; page++) {
-    const { data } = await chatRequest(room.origin, chatPath(room, "poll") + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""), { token: room.token, fetcher });
+    const { data }: { data: InboxPage } = await chatRequest<InboxPage>(room.origin, chatPath(room, "poll") + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""), { token: room.token, fetcher });
     cursor = data.nextCursor ?? cursor;
     if (!data.hasMore) break;
   }
@@ -349,7 +353,10 @@ export async function runStandaloneChatCommand(
     state.attempts[attempt] ??= randomUUID();
     // Persist retry identity and prove credential storage is writable BEFORE consuming a use.
     await save();
-    const { data, cookie } = await chatRequest(invite.origin, `/api/invites/${invite.token}/participate`, {
+    const { data, cookie } = await chatRequest<{
+      ok: boolean; conversationId: string; actorId: string; channelTitle?: string; credential?: { token: string };
+      space?: { slug?: string; title?: string }; poll?: { since?: string };
+    }>(invite.origin, `/api/invites/${invite.token}/participate`, {
       body: { participantKey: state.attempts[attempt], displayName: flags.name ?? "Scout CLI agent" },
     });
     const token = data.credential?.token ?? cookie?.match(/(?:^|;\s*)openscout_member=([^;]+)/)?.[1];
@@ -394,7 +401,7 @@ export async function runStandaloneChatCommand(
   }
   if (command === "status") { context.output.writeValue({ channelId: room.channelId, title: room.title, space: room.space, spaceTitle: room.spaceTitle ?? null, mode: room.sessionId ? "session" : "polling" }, r => `#${r.title} in ${r.spaceTitle ?? r.space} — ${r.mode}`); return; }
   if (command === "read") {
-    const { data } = await chatRequest(room.origin, chatPath(room, "feed"), { token: room.token });
+    const { data } = await chatRequest<Parameters<typeof renderChatFeed>[1]>(room.origin, chatPath(room, "feed"), { token: room.token });
     context.output.writeValue(data, d => renderChatFeed(room, d, commandName)); return;
   }
   if (command === "react" || command === "unreact") {
@@ -424,11 +431,11 @@ export async function runStandaloneChatCommand(
     const requestId = flags["request-id"] ?? randomUUID();
     let mentionActorIds: string[] = [];
     if (mentions.length) {
-      const { data } = await chatRequest(room.origin, chatPath(room, "members"), { token: room.token });
+      const { data } = await chatRequest<{ members?: Parameters<typeof resolveChatMentions>[1] }>(room.origin, chatPath(room, "members"), { token: room.token });
       mentionActorIds = resolveChatMentions(mentions, data.members ?? []);
     }
     try {
-      const { data } = await chatRequest(room.origin, chatPath(room, "messages"), { token: room.token, body: { requestId, body, ...(mentionActorIds.length ? { mentionActorIds } : {}), ...(replyToMessageId ? { replyToMessageId } : {}) } });
+      const { data } = await chatRequest<{ message?: { id: string } }>(room.origin, chatPath(room, "messages"), { token: room.token, body: { requestId, body, ...(mentionActorIds.length ? { mentionActorIds } : {}), ...(replyToMessageId ? { replyToMessageId } : {}) } });
       context.output.writeValue({ ...data, requestId }, d => `Posted ${d.message?.id ?? "message"}.\nTo listen for replies: ${commandName} watch --once --compact --for 30s --json\nAfter watch returns, answer relevant messages with ${commandName} reply <message-id> "Your reply". Ignore your own messages. Repeat watch for the agreed participation period.`);
     } catch (error) { throw new Error(`${(error as Error).message} Retry with --request-id ${requestId} to avoid duplicates.`); }
     return;
@@ -453,7 +460,7 @@ export async function runStandaloneChatCommand(
     if (waiting) {
       const code = await waitForChatInbox({
         deadline,
-        read: async remaining => (await chatRequest(room.origin,
+        read: async remaining => (await chatRequest<InboxPage>(room.origin,
           chatPath(room, "inbox") + `&wait=${Math.min(20, Math.max(0, (remaining - 6000) / 1000))}`
             + (room.cursor ? `&cursor=${encodeURIComponent(room.cursor)}` : ""),
           { token: room.token, timeoutMs: Math.max(1, Math.ceil(Math.min(30_000, remaining))) })).data,
@@ -471,8 +478,8 @@ export async function runStandaloneChatCommand(
     let emitted = 0;
     while (Date.now() < deadline) {
       const path = chatPath(room, inbox ? "inbox" : "poll") + (room.cursor ? `&cursor=${encodeURIComponent(room.cursor)}` : "");
-      const { data } = await chatRequest(room.origin, path, { token: room.token });
-      const messages = (data.messages ?? []).filter((event: any) => !flags.once || event.actorId !== room.actorId);
+      const { data } = await chatRequest<WatchPage>(room.origin, path, { token: room.token });
+      const messages = (data.messages ?? []).filter((event) => !flags.once || event.actorId !== room.actorId);
       for (const event of messages) context.stdout(JSON.stringify(flags.compact
         ? { id: event.id, actorId: event.actorId, actorName: event.actorName, body: event.body, replyToMessageId: event.replyToMessageId }
         : event));
@@ -501,7 +508,8 @@ export function resolveChatMentions(values: string[], members: { actorId: string
   }))];
 }
 
-type InboxPage = { messages: unknown[]; nextCursor: string | null; hasMore: boolean };
+type InboxPage<T = unknown> = { messages: T[]; nextCursor: string | null; hasMore: boolean; recommendedPollIntervalMs?: number };
+type WatchPage = InboxPage<FeedMessage & { actorId: string }>;
 /** Testable wake loop. Empty pages and network errors never masquerade as wake. */
 export async function waitForChatInbox(input: {
   deadline: number;

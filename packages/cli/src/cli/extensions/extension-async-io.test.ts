@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 /** Whole corrected witness around the dormant production I/O candidate. */
 import { expect, test } from "bun:test";
 import { join } from "node:path";
@@ -89,7 +90,7 @@ for (const retain of [false, true]) measured(`compiled helper collection ${retai
     expect(() => releaseExtensionChannelCodeForWitness(() => {})).toThrow("endpoints still open");
     const former = [channel.parent.fd, channel.child.fd];
     channel.parent.close(); channel.child.close();
-    releaseExtensionChannelCodeForWitness(library => { seen.registry!.register(library, 1); if (retain) seen.held = library; });
+    releaseExtensionChannelCodeForWitness(library => { required(seen.registry, "seen.registry").register(library, 1); if (retain) seen.held = library; });
     return former;
   }
   try {

@@ -41,11 +41,11 @@ describe("unknown flag teaching", () => {
 
 describe("flag table matches the parsers", () => {
   const tableFlags = (command: string) =>
-    SCOUT_COMMAND_GRAMMAR[command]!.flags.split(/\s+/).filter(Boolean).map((flag) => ({ flag: flag.replace(/=$/, ""), takesValue: flag.endsWith("=") }));
+    SCOUT_COMMAND_GRAMMAR[command].flags.split(/\s+/).filter(Boolean).map((flag) => ({ flag: flag.replace(/=$/, ""), takesValue: flag.endsWith("=") }));
   // Every `"--flag"` literal in a parser's own source. A flag the parser accepts but the table lacks shows up here.
   // `--context-root` is stripped by a shared prefix helper, outside parseAskCommandOptions' own source.
   const sourceFlags = (parser: Function, extra: string[] = []) =>
-    [...new Set([...parser.toString().matchAll(/"(--[a-z][a-z0-9-]*)"/g)].map((match) => match[1]!).concat(extra))];
+    [...new Set([...parser.toString().matchAll(/"(--[a-z][a-z0-9-]*)"/g)].map((match) => match[1]).concat(extra))];
   const isUnknownFlag = (parse: () => unknown) => {
     try { parse(); return false; } catch (error) { return /^unknown flag /.test((error as Error).message); }
   };

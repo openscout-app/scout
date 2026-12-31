@@ -119,7 +119,7 @@ describe("peek --interpret", () => {
       createScoutCommandContext({ env: { HOME: "/nonexistent" }, stdout: (text) => { out.push(text); }, stderr: () => {} }),
       args,
       {
-        readBrief: async () => frames[Math.min(reads++, frames.length - 1)]!,
+        readBrief: async () => frames[Math.min(reads++, frames.length - 1)],
         sleep: async () => {},
         interpret: async (_context, request) => { requests.push(request); return { ...answer, question: request.question }; },
       },
@@ -134,8 +134,8 @@ describe("peek --interpret", () => {
 
   test("the role gets the brief, with the default or the given question", async () => {
     const plain = await peek(["sess-alpha", "--interpret", "lead"]);
-    expect(plain.requests[0]!.facts).toEqual(brief);
-    expect(plain.requests[0]!.question).toContain("on track");
+    expect(plain.requests[0].facts).toEqual(brief);
+    expect(plain.requests[0].question).toContain("on track");
     expect(plain.text.indexOf("Ship it")).toBeLessThan(plain.text.indexOf("All quiet."));
     const asked = await peek(["sess-alpha", "--interpret", "lead", "--question", "ready to merge?", "--runtime", "claude"]);
     expect(asked.requests[0]).toMatchObject({ question: "ready to merge?", runtime: "claude" });

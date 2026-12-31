@@ -191,7 +191,7 @@ export function indent(text: string, columns = process.stdout.columns ?? 80): st
   const out: string[] = [];
   for (const raw of text.trim().split("\n")) {
     if (!raw.trim()) { out.push(""); continue; }
-    const lead = raw.match(/^\s*(?:[-*] |\d+\. )?/)![0];
+    const lead = raw.match(/^\s*(?:[-*] |\d+\. )?/)?.[0] ?? "";
     const hang = " ".repeat(lead.length);
     if (lead.length >= 2 && !/[-*\d]/.test(lead)) { out.push(`  ${raw}`); continue; } // commands stay whole
     let line = lead;

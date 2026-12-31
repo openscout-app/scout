@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { expect, test } from "bun:test";
 import { mkdtempSync, openSync, closeSync, fstatSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,7 +25,7 @@ for (const form of ["context", "credential"] as DescriptorForm[]) {
     expect(events.filter(event => event.event === "reclaim-check")).toHaveLength(64);
     expect(events.filter(event => event.event === "second-spawn-reuse")).toHaveLength(1);
     const spawns=events.filter(event=>event.event==="spawn");
-    expect(events.find(event=>event.event==="second-spawn-reuse")).toMatchObject({construction:"identified-reservation-dup2",reused:spawns[0]!.ports});
+    expect(events.find(event=>event.event==="second-spawn-reuse")).toMatchObject({construction:"identified-reservation-dup2",reused:spawns[0].ports});
     expect(events.filter(event=>event.event==="reaped"&&event.code===0)).toHaveLength(8);
     expect(events.filter(event=>event.event==="reclaim-check").every(event=>Array.isArray(event.losses)&&event.losses.length===0)).toBe(true);
     expect(events.every(event => event.target === (form === "context" ? 5 : 6))).toBe(true);
@@ -34,7 +35,7 @@ for (const form of ["context", "credential"] as DescriptorForm[]) {
     await runDescriptorReclaimWitness({form,mechanism:"standard-control",controlChurn:true,emit:e=>events.push(e)});
     const spawns=events.filter(e=>e.event==="spawn");
     expect(spawns).toHaveLength(8);
-    expect(spawns.every(e=>JSON.stringify(e.ports)===JSON.stringify(spawns[0]!.ports))).toBe(true);
+    expect(spawns.every(e=>JSON.stringify(e.ports)===JSON.stringify(spawns[0].ports))).toBe(true);
     expect(events.filter(e=>e.event==="reclaim-check")).toHaveLength(64);
     expect(events.filter(e=>e.event==="reaped"&&e.code===0)).toHaveLength(8);
   },30_000);
@@ -61,7 +62,7 @@ test("reclaim handoff follows observed collection, never bypassed by early succe
   try {
     await checkReclaimedDescriptors({former: [old], directory: root, collected: () => true,
       reserveFormer(fd) { const stat = fstatSync(fd); reserved = {fd, dev: stat.dev, ino: stat.ino}; }});
-    expect(reserved?.fd).toBe(old); expect(fstatSync(reserved!.fd).isFile()).toBe(true);
+    expect(reserved?.fd).toBe(old); expect(fstatSync(required(reserved, "reserved").fd).isFile()).toBe(true);
   } finally {
     if (reserved) {const stat = fstatSync(reserved.fd); if (stat.dev === reserved.dev && stat.ino === reserved.ino) closeSync(reserved.fd);}
     rmSync(root, {recursive: true, force: true});

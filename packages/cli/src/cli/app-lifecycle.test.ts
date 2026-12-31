@@ -109,10 +109,10 @@ describe("parseProcessTable", () => {
     const [record] = parseProcessTable(line(42, 1, `${executable} --hud`, 900));
     // Splitting on whitespace truncates to "/Users/First", which is how a user
     // whose home has a space silently lost the ability to stop their own app.
-    expect(record!.executable).toBe("/Users/First");
-    expect(argvZeroIs(record!, executable)).toBe(true);
+    expect(record.executable).toBe("/Users/First");
+    expect(argvZeroIs(record, executable)).toBe(true);
     // A different bundle at a similar path is still not a match.
-    expect(argvZeroIs(record!, "/Users/First Last/dev/other/Scout.app/Contents/MacOS/Scout")).toBe(false);
+    expect(argvZeroIs(record, "/Users/First Last/dev/other/Scout.app/Contents/MacOS/Scout")).toBe(false);
   });
 
   test("classifies an app under a spacey path as ours, not foreign", () => {
@@ -143,19 +143,19 @@ describe("isSuperseded", () => {
     writeFileSync(binary, "#!/bin/sh\n");
     const now = Date.now();
     // Started ten minutes ago; the binary was written just now.
-    const record = { ...parseProcessTable(line(1, 1, binary, 600))[0]! };
+    const record = { ...parseProcessTable(line(1, 1, binary, 600))[0] };
     expect(isSuperseded(record, binary, now)).toBe(true);
   });
 
   test("does not flag a process started after its binary was written", () => {
     writeFileSync(binary, "#!/bin/sh\n");
     const now = Date.now() + 600_000;
-    const record = { ...parseProcessTable(line(1, 1, binary, 60))[0]! };
+    const record = { ...parseProcessTable(line(1, 1, binary, 60))[0] };
     expect(isSuperseded(record, binary, now)).toBe(false);
   });
 
   test("does not flag a binary it cannot stat", () => {
-    const record = { ...parseProcessTable(line(1, 1, "/nope/Scout", 600))[0]! };
+    const record = { ...parseProcessTable(line(1, 1, "/nope/Scout", 600))[0] };
     expect(isSuperseded(record, "/nope/Scout", Date.now())).toBe(false);
   });
 
@@ -165,7 +165,7 @@ describe("isSuperseded", () => {
   // service root is the file that actually changes on a rebuild.
   test("targets the runtime entrypoint for a process-title service", () => {
     const runtime = `${OURS.root}/packages/runtime/bin/openscout-runtime.mjs`;
-    const record = parseProcessTable(line(300, 200, `scout-broker run ${runtime} broker`))[0]!;
+    const record = parseProcessTable(line(300, 200, `scout-broker run ${runtime} broker`))[0];
     expect(record.executable).toBe("scout-broker");
     expect(supersessionTarget(record, null, OURS.root)).toBe(runtime);
   });
@@ -173,7 +173,7 @@ describe("isSuperseded", () => {
   test("claims nothing for a service that names no file it owns", () => {
     const record = parseProcessTable(
       line(301, 200, "scout-edge run --config /Users/dev/.scout/local-edge/Caddyfile"),
-    )[0]!;
+    )[0];
     // The Caddyfile is not the edge binary; treating a config edit as a stale
     // build would be worse than reporting nothing.
     expect(supersessionTarget(record, null, OURS.root)).toBeNull();

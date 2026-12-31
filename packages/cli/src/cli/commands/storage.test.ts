@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +24,7 @@ function writeSizedFile(path: string, bytes: number, mtimeMs: number): void {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = required(tempDirs.pop(), "tempDirs.pop");
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -122,15 +123,15 @@ describe("scout storage command", () => {
       ["control-plane.sqlite", false],
     ]);
 
-    const spinePath = missing.databases[0]!.path;
+    const spinePath = missing.databases[0].path;
     mkdirSync(dirname(spinePath), { recursive: true });
     const db = new Database(spinePath);
     db.exec("CREATE TABLE log (seq INTEGER PRIMARY KEY, body TEXT)");
     db.query("INSERT INTO log (body) VALUES ('x')").run();
     db.close();
     const measured = await read(["tables", "--json"]);
-    expect(measured.databases[0]!.exists).toBe(true);
-    expect(measured.databases[0]!.tables.map((table) => table.table)).toContain("log");
+    expect(measured.databases[0].exists).toBe(true);
+    expect(measured.databases[0].tables.map((table) => table.table)).toContain("log");
     expect(measured.databases[0]).toMatchObject({ autoVacuum: "none", freelistBytes: 0, withinTarget: true });
 
     const plain: string[] = [];

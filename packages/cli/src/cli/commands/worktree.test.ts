@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -74,7 +75,7 @@ test("reports local live sessions in JSON and previews offline without mutating 
     });
     const run = await loadScoutCommandHandler("worktree");
     await run(context, ["gc", "--dry-run", "--json"]);
-    const report = JSON.parse(stdout.pop()!);
+    const report = JSON.parse(required(stdout.pop(), "stdout.pop()"));
     expect(report).toMatchObject({ dryRun: true, projectRoot: root });
     expect(report.worktrees).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: active, action: "skipped", skipReason: "active" }),

@@ -541,6 +541,8 @@ export async function runAskWithOptions(
     outcomeUncertain,
     explicitRequestId: Boolean(options.requestId?.trim()),
   });
+  const requesterSessionId = resolveExplicitSessionId(context.env);
+  const replyToSessionHarness = claimedSessionHarness(callerSessionId, context.env);
   const askCommand: ScoutAskCommand = {
     ...(runContract ? { runContract } : {}),
     requestId,
@@ -569,9 +571,9 @@ export async function runAskWithOptions(
     labels: options.labels,
     // The project agent's home endpoint can belong to a different harness.
     // Preserve the calling session instead of letting that endpoint answer for it.
-    ...(resolveExplicitSessionId(context.env) ? { requesterSessionId: resolveExplicitSessionId(context.env)! } : {}),
+    ...(requesterSessionId ? { requesterSessionId } : {}),
     replyToSessionId: callerSessionId,
-    ...(claimedSessionHarness(callerSessionId, context.env) ? { replyToSessionHarness: claimedSessionHarness(callerSessionId, context.env) } : {}),
+    ...(replyToSessionHarness ? { replyToSessionHarness } : {}),
     ...(context.env.TRACEPARENT ? { traceparent: context.env.TRACEPARENT } : {}),
     replyMode,
     currentDirectory,
@@ -584,8 +586,9 @@ export async function runAskWithOptions(
   };
   const effectiveBrokerUrl = deps.brokerUrl ?? resolveScoutBrokerUrl();
   const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(effectiveBrokerUrl, askCommand);
-  const reconcileReceipt = deps.reconcileRequestReceipt
-    ? () => deps.reconcileRequestReceipt!(requestId, resolveReconcileRequesterId())
+  const { reconcileRequestReceipt } = deps;
+  const reconcileReceipt = reconcileRequestReceipt
+    ? () => reconcileRequestReceipt.call(deps, requestId, resolveReconcileRequesterId())
     : deps.askHandler
       ? undefined
       : () => recoverScoutAskRequestReceipt(effectiveBrokerUrl, {
@@ -641,7 +644,8 @@ export async function runAskWithOptions(
     }
   }
 
-  const receipt = contextSplice ? { ...rawReceipt!, contextSplice: contextSplice.summary } : rawReceipt!;
+  if (!rawReceipt) throw new Error("Missing ask receipt");
+  const receipt = contextSplice ? { ...rawReceipt, contextSplice: contextSplice.summary } : rawReceipt;
 
   if (!receipt.ok) {
     throw new Error(formatScoutAskReceiptError(

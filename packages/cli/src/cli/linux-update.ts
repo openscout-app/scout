@@ -63,12 +63,13 @@ export function planLinuxUpdate(host: HostInventory, deps: Dependencies, engine?
     if (result.status !== 0) throw new Error(`systemctl --user ${args.join(" ")} failed: ${result.stderr.trim() || result.error || result.status}`);
     return result.stdout;
   }
+  const servicePath = service.path;
   function inspect() {
     const output = systemctl("show", unit, "--property=ActiveState,FragmentPath,DropInPaths,NeedDaemonReload");
     const fields = new Map(output.trim().split("\n").map(line => [line.split("=")[0], line.slice(line.indexOf("=") + 1)]));
     const state = fields.get("ActiveState");
-    if (fields.get("FragmentPath") !== service!.path || fields.get("DropInPaths") !== "" || fields.get("NeedDaemonReload") !== "no"
-        || (state !== "active" && state !== "inactive") || deps.readFile(service!.path) !== text) {
+    if (fields.get("FragmentPath") !== servicePath || fields.get("DropInPaths") !== "" || fields.get("NeedDaemonReload") !== "no"
+        || (state !== "active" && state !== "inactive") || deps.readFile(servicePath) !== text) {
       throw new Error(`Review systemctl --user status ${unit} and its overrides before updating.`);
     }
     return state === "active";

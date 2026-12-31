@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { describe, expect, test } from "bun:test";
 import type { ScoutComputerClient, ScoutComputerOptions } from "@openscout/runtime";
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
@@ -107,7 +108,7 @@ describe("scout computer CLI", () => {
     const { client } = stubClient();
     const jsonRun = makeContext("json");
     await runComputerCommand(jsonRun.context, ["status", "--json"], client);
-    expect(JSON.parse(jsonRun.lines[0]!).agentConnected).toBe(true);
+    expect(JSON.parse(jsonRun.lines[0]).agentConnected).toBe(true);
 
     const plainRun = makeContext("plain");
     await runComputerCommand(plainRun.context, ["status"], client);
@@ -123,7 +124,7 @@ describe("scout computer CLI", () => {
     };
     const offlineJson = makeContext("json");
     await runComputerCommand(offlineJson.context, ["status", "--json"], offlineClient);
-    expect(JSON.parse(offlineJson.lines[0]!).startHint).toContain("scout computer start");
+    expect(JSON.parse(offlineJson.lines[0]).startHint).toContain("scout computer start");
     const offlinePlain = makeContext("plain");
     await runComputerCommand(offlinePlain.context, ["status"], offlineClient);
     expect(offlinePlain.lines[0]).toContain("next: Run `scout computer start`");
@@ -344,7 +345,7 @@ describe("scout computer CLI", () => {
     );
     const json = makeContext("json");
     await runComputerCommand(json.context, ["drive", "begin", "--task", "t", "--targets", "com.apple.mail"], issuing);
-    expect(JSON.parse(json.lines.at(-1)!)).toMatchObject({ leaseId: "lease-3", data: { driveToken: token } });
+    expect(JSON.parse(required(json.lines.at(-1), "json.lines.at(-1)"))).toMatchObject({ leaseId: "lease-3", data: { driveToken: token } });
 
     // The flag wins over the environment; neither is sent without --lease-id.
     const run = makeContext("plain");
@@ -406,8 +407,8 @@ describe("scout computer CLI", () => {
     expect(calls.at(-1)).toMatchObject({ method: "driveBegin", args: { joinScreen: "screen-9", joinRole: "act" } });
     // A begin with no join passes neither field.
     await runComputerCommand(run.context, ["drive", "begin", "--task", "t", "--targets", "agent-screen"], client);
-    expect(Object.keys((calls.at(-1)!.args as object))).not.toContain("joinScreen");
-    expect(Object.keys((calls.at(-1)!.args as object))).not.toContain("joinRole");
+    expect(Object.keys((required(calls.at(-1), "calls.at(-1)").args as object))).not.toContain("joinScreen");
+    expect(Object.keys((required(calls.at(-1), "calls.at(-1)").args as object))).not.toContain("joinRole");
     const before = calls.length;
     const refused: Array<[string[], string]> = [
       [["--targets", "agent-screen", "--join-screen", "screen-9"], "go together"],
@@ -428,7 +429,7 @@ describe("scout computer CLI", () => {
     await runComputerCommand(run.context, ["layer", "open", "--sharing", "watch", ...lease], client);
     expect(calls.at(-1)).toMatchObject({ method: "layerOpen", args: { sharing: "watch", leaseId: "lease-3", driveToken: "tok" } });
     await runComputerCommand(run.context, ["layer", "open", ...lease], client);
-    expect(Object.keys((calls.at(-1)!.args as object))).not.toContain("sharing");
+    expect(Object.keys((required(calls.at(-1), "calls.at(-1)").args as object))).not.toContain("sharing");
     for (const sharing of ["private", "watch", "act"]) {
       await runComputerCommand(run.context, ["layer", "share", "--sharing", sharing, ...lease, "--screen-id", "screen-1"], client);
       expect(calls.at(-1)).toEqual({ method: "layerShare", args: { sharing, leaseId: "lease-3", driveToken: "tok", screenId: "screen-1" } });
@@ -549,7 +550,7 @@ describe("scout computer CLI", () => {
     });
     const startRun = makeContext("json");
     await runComputerCommand(startRun.context, ["start", "--on", "remote-mac", "--json"], undefined, offlineRemoteFactory);
-    expect(JSON.parse(startRun.lines[0]!)).toMatchObject({ ok: true, started: true, agentConnected: true });
+    expect(JSON.parse(startRun.lines[0])).toMatchObject({ ok: true, started: true, agentConnected: true });
 
     const failingRemoteFactory = (options?: ScoutComputerOptions): ScoutComputerClient => ({
       ...offlineRemoteFactory(options),

@@ -74,7 +74,7 @@ describe("scout permissions decide", () => {
   test("without a version it answers the prompt open now, within what the harness offers", async () => {
     const { calls } = await run(["decide", "permission-1", "--decision=deny"]);
     expect(calls.map((call) => call.path)).toEqual(["/v1/permissions/pending?id=permission-1", "/v1/permissions/decide"]);
-    expect(calls[1]!.body).toMatchObject({ version: "v-1", decision: "deny" });
+    expect(calls[1].body).toMatchObject({ version: "v-1", decision: "deny" });
 
     const outside = await run(["decide", "permission-1", "--decision", "project"]);
     expect(outside.error?.message).toContain("the harness offers once, deny, not project");

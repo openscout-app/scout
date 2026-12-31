@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { formatVercelBoardPlanLineage, normalizeVercelBoardPlanLineage, scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardLeadSetRequest, type VercelBoardLeadSetResponse, type VercelBoardMessagesResponse, type VercelBoardPlanLineage, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse, type VercelBoardAgentRoute } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.ts";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
@@ -269,7 +269,7 @@ export function parseVercelBoardPlanFile(
   });
   if (mode === "sequential") {
     for (let i = 1; i < parsed.length; i++) {
-      const prevKey = parsed[i - 1].key!;
+      const prevKey = required(parsed[i - 1].key, "parsed[i - 1].key");
       const current = parsed[i];
       const existing = current.needs ?? [];
       const alreadyDepends = existing.some(need => typeof need === "object" && need !== null && need.key === prevKey);
@@ -432,12 +432,12 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
   };
   if (command === "messages") {
     for (const flag of ["--connection", "--channel"]) if (!flags[flag]) throw new ScoutCliError(`scout integration messages vercel-board requires ${flag}.`);
-    const query = new URLSearchParams({ connection: flags["--connection"], channel: flags["--channel"], ...(limit() ? { limit: limit()! } : {}) });
+    const query = new URLSearchParams({ connection: flags["--connection"], channel: flags["--channel"], ...(limit() ? { limit: limit() } : {}) });
     return { kind: "messages", method: "GET", path: `${scoutBrokerPaths.v1.vercelBoardMessages}?${query}` };
   }
   if (command === "handoffs") {
     if (!flags["--connection"]) throw new ScoutCliError("scout integration handoffs vercel-board requires --connection.");
-    const query = new URLSearchParams({ connection: flags["--connection"], ...(flags["--task"] ? { task: flags["--task"] } : {}), ...(limit() ? { limit: limit()! } : {}) });
+    const query = new URLSearchParams({ connection: flags["--connection"], ...(flags["--task"] ? { task: flags["--task"] } : {}), ...(limit() ? { limit: limit() } : {}) });
     return { kind: "handoffs", method: "GET", path: `${scoutBrokerPaths.v1.vercelBoardHandoffs}?${query}` };
   }
   const isLocalPreset = switches.has("--local");

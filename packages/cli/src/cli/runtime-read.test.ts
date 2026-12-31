@@ -47,17 +47,17 @@ describe("runtime read consumers without web", () => {
   test("worktree diff uses only the public route and retains file/raw/JSON modes", async () => {
     await fixture(async ({ context, lines, paths }) => {
       await runDiffCommand(context, ["worktree", ".", "--file", "src/a.ts"]);
-      expect(paths).toHaveLength(1); expect(paths[0]!.pathname).toBe("/v1/repo-diff/worktree");
-      expect(paths[0]!.searchParams.get("path")).toBe("/repo"); expect(paths[0]!.searchParams.getAll("file")).toEqual(["src/a.ts"]);
-      expect(JSON.parse(lines[0]!)).toEqual(diff);
+      expect(paths).toHaveLength(1); expect(paths[0].pathname).toBe("/v1/repo-diff/worktree");
+      expect(paths[0].searchParams.get("path")).toBe("/repo"); expect(paths[0].searchParams.getAll("file")).toEqual(["src/a.ts"]);
+      expect(JSON.parse(lines[0])).toEqual(diff);
     });
     await fixture(async ({ context, lines }) => { await runDiffCommand(context, ["worktree", "--raw"]); expect(lines).toEqual(["branch patch\nunstaged patch\nstaged patch"]); }, undefined, "plain");
   });
   test("session touched uses the exact materials tuple, preserving identity and coverage", async () => {
     await fixture(async ({ context, lines, paths }) => {
       await runSessionCommand(context, ["touched", ...tuple]);
-      expect(paths).toHaveLength(1); expect(paths[0]!.pathname).toBe("/v1/observed-sessions/materials");
-      expect(Object.fromEntries(paths[0]!.searchParams)).toEqual(identity); expect(JSON.parse(lines[0]!)).toEqual(materials);
+      expect(paths).toHaveLength(1); expect(paths[0].pathname).toBe("/v1/observed-sessions/materials");
+      expect(Object.fromEntries(paths[0].searchParams)).toEqual(identity); expect(JSON.parse(lines[0])).toEqual(materials);
     });
   });
   test("touched text labels bounded observations rather than claiming full history", async () => {
@@ -66,20 +66,20 @@ describe("runtime read consumers without web", () => {
   test("session diff filters changed files by default and keeps authoritative worktree/coverage", async () => {
     await fixture(async ({ context, lines, paths }) => {
       await runDiffCommand(context, ["session", ...tuple]); expect(paths.map(p => p.pathname)).toEqual(["/v1/observed-sessions/materials", "/v1/repo-diff/worktree"]);
-      expect(paths[1]!.searchParams.getAll("file")).toEqual(["src/a.ts"]);
-      expect(JSON.parse(lines[0]!)).toMatchObject({ identity, coverage: materials.coverage, scope: { kind: "session", touchedFiles: 2, changedFiles: 1, filteredPaths: ["src/a.ts"] } });
+      expect(paths[1].searchParams.getAll("file")).toEqual(["src/a.ts"]);
+      expect(JSON.parse(lines[0])).toMatchObject({ identity, coverage: materials.coverage, scope: { kind: "session", touchedFiles: 2, changedFiles: 1, filteredPaths: ["src/a.ts"] } });
     });
   });
   test("--all and --touched include read paths; --changed keeps only modifications", async () => {
     for (const flag of ["--all", "--touched", "--changed"]) await fixture(async ({ context, paths }) => {
-      await runDiffCommand(context, ["session", ...tuple, flag]); expect(paths[1]!.searchParams.getAll("file")).toEqual(flag === "--changed" ? ["src/a.ts"] : ["src/a.ts", "read.txt"]);
+      await runDiffCommand(context, ["session", ...tuple, flag]); expect(paths[1].searchParams.getAll("file")).toEqual(flag === "--changed" ? ["src/a.ts"] : ["src/a.ts", "read.txt"]);
     });
   });
   test("empty touched sets never request an unfiltered worktree", async () => {
-    await fixture(async ({ context, lines, paths }) => { await runDiffCommand(context, ["session", ...tuple]); expect(paths).toHaveLength(1); expect(JSON.parse(lines[0]!)).toMatchObject({ layers: [], scope: { filteredPaths: [] } }); }, () => Response.json({ ...materials, files: [], counts: { files: 0, changedFiles: 0, readFiles: 0 } }));
+    await fixture(async ({ context, lines, paths }) => { await runDiffCommand(context, ["session", ...tuple]); expect(paths).toHaveLength(1); expect(JSON.parse(lines[0])).toMatchObject({ layers: [], scope: { filteredPaths: [] } }); }, () => Response.json({ ...materials, files: [], counts: { files: 0, changedFiles: 0, readFiles: 0 } }));
   });
   test("incomplete materials and too many paths refuse before diff", async () => {
-    for (const result of [{ ...materials, coverage: { ...materials.coverage, complete: false } }, { ...materials, files: Array.from({ length: 201 }, (_, i) => ({ ...materials.files[0]!, path: `${i}.ts` })) }]) await fixture(async ({ context, paths, lines }) => {
+    for (const result of [{ ...materials, coverage: { ...materials.coverage, complete: false } }, { ...materials, files: Array.from({ length: 201 }, (_, i) => ({ ...materials.files[0], path: `${i}.ts` })) }]) await fixture(async ({ context, paths, lines }) => {
       await expect(runDiffCommand(context, ["session", ...tuple])).rejects.toThrow(result.coverage.complete ? "too_many_files" : "incomplete"); expect(paths).toHaveLength(1); expect(lines).toEqual([]);
     }, () => Response.json(result));
   });
@@ -124,7 +124,7 @@ describe("runtime read consumers without web", () => {
     expect(await runScoutDiscovery(["diff", "worktree", "--file", "-h", "--json"], "test", {}, (s) => discoveryWrites.push(s))).toBe(false);
     expect(discoveryWrites).toEqual([]);
     expect(await runScoutDiscovery(["diff", "worktree", "--help", "--json"], "test", {}, (s) => discoveryWrites.push(s))).toBe(true);
-    expect(JSON.parse(discoveryWrites[0]!)).toMatchObject({ path: ["diff", "worktree"] });
+    expect(JSON.parse(discoveryWrites[0])).toMatchObject({ path: ["diff", "worktree"] });
     // Unrelated flags alongside a real --help --json must remain in discovery (rejecting invalid help path) rather than falling through to execution.
     await expect(runScoutDiscovery(["diff", "worktree", "--help", "--json", "--verbose"], "test", {}, () => {})).rejects.toThrow("unknown subcommand");
     await expect(runScoutDiscovery(["unknown-ext", "--help", "--json", "--verbose"], "test", {}, () => {})).rejects.toThrow();
@@ -147,16 +147,16 @@ describe("runtime read consumers without web", () => {
       await runDiffCommand(context, ["worktree", "--", "--"]);
       await runDiffCommand(context, ["worktree", "--file", "--help", "--file", "-h"]);
       expect(paths).toHaveLength(3);
-      expect(paths[0]!.searchParams.get("path")).toContain("--help");
-      expect(paths[1]!.searchParams.get("path")).toMatch(/\/--$/);
-      expect(paths[2]!.searchParams.getAll("file")).toEqual(["--help", "-h"]);
+      expect(paths[0].searchParams.get("path")).toContain("--help");
+      expect(paths[1].searchParams.get("path")).toMatch(/\/--$/);
+      expect(paths[2].searchParams.getAll("file")).toEqual(["--help", "-h"]);
       await expect(runDiffCommand(context, ["worktree", "--file", "--", "--raw"])).rejects.toThrow("--file needs a path");
       await expect(runDiffCommand(context, ["worktree", "--", "", "another"])).rejects.toThrow("unexpected extra path");
     }, () => Response.json({ worktreePath: "/repo/--help", layers: [] }));
     await fixture(async ({ context, paths }) => {
       await runDiffCommand(context, ["session", "--node", "node-a", "--harness", "codex", "--", "--help"]);
       expect(paths).toHaveLength(1);
-      expect(paths[0]!.searchParams.get("nativeSessionId")).toBe("--help");
+      expect(paths[0].searchParams.get("nativeSessionId")).toBe("--help");
     }, () => Response.json({
       ...materials,
       identity: { nodeId: "node-a", harness: "codex", nativeSessionId: "--help" },

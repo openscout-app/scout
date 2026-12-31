@@ -13,7 +13,7 @@ import {
 } from "@openscout/runtime";
 import { openMemoryStore } from "@openscout/runtime/memory";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 
   const SCOPE_USAGE_LINES = `Usage:
   scout scope validate <expr> [--json]
@@ -222,7 +222,7 @@ export async function runScopeCommand(context: ScoutCommandContext, rawArgs: str
         );
         return;
       }
-      const counts = sliced.live.counts!;
+      const counts = required(sliced.live.counts, "sliced.live.counts");
       const lines = [
         `Scope: ${sliced.normalizedScope}  (stateHash: ${sliced.stateHash})`,
         `Matched: ${counts.prs} PR(s), ${counts.issues} issue(s), ${counts.memories} memor${counts.memories === 1 ? "y" : "ies"}`,

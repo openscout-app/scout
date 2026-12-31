@@ -86,8 +86,9 @@ async function runInstall(context: ScoutCommandContext, args: string[], deps: Sc
     return;
   }
 
-  const timeoutMs = Number.isFinite(deps.downloadTimeoutMs)
-    ? Math.max(1, Math.min(DOWNLOAD_TIMEOUT_MS, deps.downloadTimeoutMs!)) : DOWNLOAD_TIMEOUT_MS;
+  const { downloadTimeoutMs = DOWNLOAD_TIMEOUT_MS } = deps;
+  const timeoutMs = Number.isFinite(downloadTimeoutMs)
+    ? Math.max(1, Math.min(DOWNLOAD_TIMEOUT_MS, downloadTimeoutMs)) : DOWNLOAD_TIMEOUT_MS;
   // One budget covers headers, body consumption AND the file writer. Passing
   // a signal only to fetch leaves a stalled stream/pipeline without a deadline.
   const downloadSignal = AbortSignal.timeout(timeoutMs);

@@ -8,7 +8,7 @@ import {
 } from "@openscout/protocol";
 
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 
 export const SESSION_RENAME_HELP = `scout session rename — name a session for what it is doing now
 
@@ -78,7 +78,7 @@ export function parseSessionRenameArgs(args: string[], env: NodeJS.ProcessEnv): 
     if (!found) {
       throw new ScoutCliError("--self needs a harness session in the environment (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, or ANTIGRAVITY_CONVERSATION_ID); name the session instead");
     }
-    nativeSessionId = env[found[0]]!.trim();
+    nativeSessionId = required(env[found[0]], "env[found[0]]").trim();
     harness ??= found[1];
   } else {
     selector = positional.shift();

@@ -99,8 +99,8 @@ describe("parseAskCommandOptions", () => {
     expect(parsed[0]).toMatchObject({ runtimeProfile: "fable", reasoningEffort: "max", message: "review this" });
     expect(parsed[1]).toMatchObject({ harness: "codex", model: "gpt-5.6-sol", reasoningEffort: "xhigh", message: "review this" });
     expect(parsed[2]).toMatchObject({ harness: "opencode", model: "opencode-go/glm-5.2", message: "review this" });
-    expect(renderOrchestrationAskCommand(routes[0]!)).toBe("scout ask --profile Fable --effort max '<request>'");
-    expect(renderOrchestrationAskCommand(routes[2]!)).toBe("scout ask --harness opencode --model opencode-go/glm-5.2 '<request>'");
+    expect(renderOrchestrationAskCommand(routes[0])).toBe("scout ask --profile Fable --effort max '<request>'");
+    expect(renderOrchestrationAskCommand(routes[2])).toBe("scout ask --harness opencode --model opencode-go/glm-5.2 '<request>'");
     expect(new Set(routes.map(orchestrationRuntimeRouteKey)).size).toBe(routes.length);
 
     const openCodeVariants = ["glm-5.2", "minimax-m3", "deepseek-v4-pro"].map((model) => ({

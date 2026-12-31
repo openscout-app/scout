@@ -30,7 +30,7 @@ import {
 } from "@openscout/runtime/storage";
 
 import type { ScoutCommandContext } from "./context.ts";
-import { ScoutCliError } from "./errors.ts";
+import { required, ScoutCliError } from "./errors.ts";
 
 export const WORK_CUTOVER_HELP = [
   "Usage:",
@@ -360,7 +360,7 @@ export async function executeWorkCutover(context: ScoutCommandContext, parsed: P
     try {
       applied = applyWorkCutover({
         spinePath: spine,
-        auxPath: aux!,
+        auxPath: required(aux, "aux"),
         nodeId,
         confirm: true,
         ...(parsed.batchSize !== undefined ? { batchSize: parsed.batchSize } : {}),
@@ -393,7 +393,7 @@ export async function executeWorkCutover(context: ScoutCommandContext, parsed: P
   }
 
   // A preview, or a limited run that can only be BLOCKED.
-  result.rehearsal = await rehearse(parsed, { spine, aux: aux! }, status);
+  result.rehearsal = await rehearse(parsed, { spine, aux: required(aux, "aux") }, status);
   result.verdict = result.rehearsal.report.ready ? "READY" : "BLOCKED";
   if (parsed.mode === "dry_run") return { ...result, exitCode: result.rehearsal.report.ready ? 0 : 1 };
 
@@ -430,7 +430,7 @@ function ratio(matched: number, checked: number): string {
 }
 
 function renderRehearsalLines(result: WorkCutoverResult): string[] {
-  const rehearsal = result.rehearsal!;
+  const rehearsal = required(result.rehearsal, "result.rehearsal");
   const { report } = rehearsal;
   const { parity, staged, source } = report;
   const quarantineReasons = Object.entries(report.quarantineCounts)

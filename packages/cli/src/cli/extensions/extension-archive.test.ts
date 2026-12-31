@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -69,7 +70,7 @@ function makeTarHeader(input: {
   header.write("ustar\0", 257, 6, "ascii");
   header.write("00", 263, 2, "ascii");
   let sum = 0;
-  for (let i = 0; i < 512; i += 1) sum += header[i]!;
+  for (let i = 0; i < 512; i += 1) sum += required(header[i], "header");
   const checksum = sum.toString(8).padStart(6, "0");
   header.write(checksum, 148, 6, "ascii");
   header[154] = 0;
@@ -222,7 +223,7 @@ describe("scout extension archive & release install", () => {
     });
     expect(installed.treeDigest).toMatch(/^sha256:scout-extension-tree-v1:[a-f0-9]{64}$/);
     expect(readScoutExtensionInstallReceipt("vercel-board", env)).toEqual(installed);
-    const ext = findScoutExtension("vercel-board", env)!;
+    const ext = required(findScoutExtension("vercel-board", env), "findScoutExtension");
     expect(ext.refused).toBeUndefined();
     expect(ext.mcp).toEqual({ args: ["mcp"] });
 
@@ -563,10 +564,10 @@ describe("scout extension archive & release install", () => {
     expect(found?.refused).toBeUndefined();
 
     // Verify bin/callback-sandbox --help and worker subcommands.
-    const helpRun = await runSubprocess(found!.command, ["--help"], root);
+    const helpRun = await runSubprocess(required(found, "found").command, ["--help"], root);
     expect(helpRun.code).toBe(0);
     expect(helpRun.stdout).toContain("scout callback-sandbox");
-    const workerCmd = await runSubprocess(found!.command, ["worker"], root);
+    const workerCmd = await runSubprocess(required(found, "found").command, ["worker"], root);
     expect(workerCmd.code).toBe(0);
     expect(realpathSync(workerCmd.stdout.trim())).toBe(
       realpathSync(join(home, "callback-sandbox", "task-callback-sandbox-worker-entry.js")),

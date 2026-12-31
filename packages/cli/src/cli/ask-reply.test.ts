@@ -1,3 +1,4 @@
+import { required } from "./errors.ts";
 import { expect, test } from "bun:test";
 import { parseAskCommandOptions } from "./options.ts";
 import { parseReplyCommandOptions } from "./commands/reply.ts";
@@ -8,27 +9,27 @@ import { loadScoutCommandHandler } from "./commands/index.ts";
 test.each([...REMOVED_SCOUT_VERBS])("removed %s is reserved and never reaches implicit ask", async verb => {
   expect(findScoutCommandRegistration(verb)).toBeDefined();
   const args = ["--to", "worker", "body with 'quotes' and $HOME; echo bad"];
-  const error = removedScoutVerbError(verb, args)!;
+  const error = required(removedScoutVerbError(verb, args), "removedScoutVerbError");
   expect(error.message).toContain("Nothing was sent");
   expect(error.message).toMatch(/scout (ask|notify)/);
   expect(error.message).toContain("$HOME; echo bad");
   const handler = await loadScoutCommandHandler(verb);
-  await expect(handler({} as any, args)).rejects.toThrow("was removed");
+  await expect(handler({} as Parameters<typeof handler>[0], args)).rejects.toThrow("was removed");
 });
 
 test("tell ref prints every interpretation without guessing or changing the payload", () => {
-  const error = removedScoutVerbError("tell", ["--ref=inv-1", "result and spaces"])!;
+  const error = required(removedScoutVerbError("tell", ["--ref=inv-1", "result and spaces"]), "removedScoutVerbError");
   expect(error.message).toContain("scout reply --ref=inv-1 'result and spaces'");
   expect(error.message).toContain("scout reply --progress --ref=inv-1 'result and spaces'");
   expect(error.message).toContain("scout ask --ref=inv-1 'result and spaces'");
 });
 test("removed commands rewrite flags and preserve image/options", () => {
   expect(removedScoutVerbError("notify", ["--message", "down"])).toBeNull();
-  expect(removedScoutVerbError("speak", ["--message", "down", "--speak"])!.message)
+  expect(required(removedScoutVerbError("speak", ["--message", "down", "--speak"]), "removedScoutVerbError").message)
     .toContain("scout notify down");
-  expect(removedScoutVerbError("operator", ["--question", "Deploy?", "--option", "yes"])!.message)
+  expect(required(removedScoutVerbError("operator", ["--question", "Deploy?", "--option", "yes"]), "removedScoutVerbError").message)
     .toContain("scout ask --operator 'Deploy?' --option yes");
-  expect(removedScoutVerbError("send", ["--tracked", "--to", "worker", "review"])!.message)
+  expect(required(removedScoutVerbError("send", ["--tracked", "--to", "worker", "review"]), "removedScoutVerbError").message)
     .toContain("scout ask --to worker review");
 });
 test("strict parsing rejects unknown flags and accepts a literal flag after --", () => {
@@ -111,5 +112,5 @@ test("successors on another host require an explicit project on that host", () =
 
 
 test("speak tombstone explains that speech is controlled by the recipient device", () => {
-  expect(removedScoutVerbError("speak", ["hello"])!.message).toContain("Sender-controlled speech was removed");
+  expect(required(removedScoutVerbError("speak", ["hello"]), "removedScoutVerbError").message).toContain("Sender-controlled speech was removed");
 });

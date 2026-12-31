@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { createScoutCommandContext } from "../context.ts";
 import { runFeedbackCommand, runReportCommand } from "../commands/report.ts";
 import type { WorkStatus } from "../commands/status.ts";
@@ -145,7 +146,7 @@ const commandIO = (over: Partial<GuideIO> = {}): GuideIO => ({
 });
 
 async function commandText(name: string, over: Partial<GuideIO> = {}) {
-  const out = plain(await findGuideCommand(name)!.run(commandIO(over)));
+  const out = plain(await required(findGuideCommand(name), "findGuideCommand(name)").run(commandIO(over)));
   expect(out.split("\n").every(row => Bun.stringWidth(row) <= 78)).toBe(true);
   return out;
 }
@@ -281,7 +282,7 @@ describe("guide command answers", () => {
     const received: Array<{ message: string; project?: string }> = [];
     let cli = "";
     const out = await commandText("ask", {
-      args: "Draft task", print: rows => previews.push(plain(rows)), key: async () => keys.shift()!,
+      args: "Draft task", print: rows => previews.push(plain(rows)), key: async () => required(keys.shift(), "keys.shift()"),
       read: async () => "--literal task's text", setCli: value => { cli = value; },
       deps: { ask: async (ctx, options) => {
         received.push({ message: options.message, project: options.projectPath });
@@ -317,7 +318,7 @@ describe("guide command answers", () => {
       return { status: "saved", id: "test", localPath: "/local/report" };
     } };
     const out = await commandText("f", { args: "Mesh failed", last, deps,
-      print: rows => previews.push(plain(rows)), key: async () => keys.shift()!,
+      print: rows => previews.push(plain(rows)), key: async () => required(keys.shift(), "keys.shift()"),
     });
     expect(previews[0]).toContain("No diagnostics or sender details");
     expect(previews[1]).toContain("Also includes Scout diagnostic data");

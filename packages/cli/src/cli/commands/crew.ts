@@ -24,7 +24,7 @@ import {
 import { createCliCrewReachabilityChecker } from "../../lib/core/crew.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { formatWatch } from "../../lib/watch-flags.ts";
 import { assignWatcher, requestRoleJson, type WatcherAssignment } from "../role-requests.ts";
 
@@ -371,7 +371,7 @@ async function checkWatchers(state: LoadedCrewState, checker: CrewReachabilityCh
   const { bindWatch } = await import("@openscout/runtime/setup");
   const checks: WatcherCheck[] = [];
   for (const watcher of state.watchers) {
-    checks.push(await bindWatch({ request: watcher, scope: "project", projectRoot: state.projectRoot!, state, checker }).then(
+    checks.push(await bindWatch({ request: watcher, scope: "project", projectRoot: required(state.projectRoot, "state.projectRoot"), state, checker }).then(
       (binding) => ({ setup: watcher.setup, ok: true, detail: formatWatch(binding).replace(/^watcher\s+/, "") }),
       (error) => ({ setup: watcher.setup, ok: false, detail: error instanceof Error ? error.message : String(error) }),
     ));

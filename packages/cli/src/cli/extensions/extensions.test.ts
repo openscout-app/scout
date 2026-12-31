@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -57,7 +58,7 @@ describe("scout extensions", () => {
   });
 
   test("an extension gets the argv and the environment contract, and its exit status comes back", async () => {
-    const extension = findScoutExtension("mesh", env)!;
+    const extension = required(findScoutExtension("mesh", env), "findScoutExtension");
     const status = await runScoutExtension(extension, ["ping", "example"], scoutExtensionEnv({
       env, extension, cliVersion: "0.3.9", outputMode: "json", brokerUrl: "http://127.0.0.1:43110", runtimeDir: "/opt/bun/bin",
     }));
@@ -125,7 +126,7 @@ describe("scout extensions", () => {
   });
 
   test("Scout's own variables reach an extension only through the contract", () => {
-    const extension = findScoutExtension("mesh", env)!;
+    const extension = required(findScoutExtension("mesh", env), "findScoutExtension");
     const childEnv = scoutExtensionEnv({
       env: { ...env, HOME: "/home/u", LANG: "C", SCOUT_HOME: "/isolated", OPENSCOUT_RUNTIME_SECRET: "synthetic-test-secret", SCOUT_TUNING: "1" },
       extension, cliVersion: "0.3.9", outputMode: "plain", brokerUrl: "http://127.0.0.1:43110",

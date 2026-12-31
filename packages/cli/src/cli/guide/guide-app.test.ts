@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { describe, expect, test } from "bun:test";
 import { createTestApp, type AppOptions } from "tui";
 
@@ -10,7 +11,7 @@ const commands: GuideCommand[] = [
   {
     id: "model", group: "sees", summary: "pick the model that answers here", cli: "scout --model <name>",
     run: async io => {
-      const index = await io.choose!("Model", [
+      const index = await required(io.choose, "io.choose")("Model", [
         { label: "claude-opus-5-5", group: "claude" },
         { label: "sonnet", group: "claude", current: true },
         { label: "gpt-6-luna", group: "codex" },

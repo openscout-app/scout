@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,14 +21,14 @@ function fixture() {
 test("installs a detached copy, sets executable mode, and does not flip built-in mesh", () => {
   const f = fixture(); const before = readFileSync(join(f.source, "bin/scout-mesh"));
   expect(f.change("install")).toMatchObject({ status: "installed", version: "1.0.0" });
-  const extension = findScoutExtension("mesh", f.env)!;
+  const extension = required(findScoutExtension("mesh", f.env), "findScoutExtension");
   expect(extension.refused).toBeUndefined(); expect(lstatSync(join(f.home, "mesh")).isSymbolicLink()).toBe(true);
   rmSync(f.source, { recursive: true });
   expect(readFileSync(extension.command)).toEqual(before);
   expect(findScoutCommandRegistration("mesh")?.name).toBe("mesh");
 });
 test("atomic update preserves the prior artifact for explicit rollback", () => {
-  const f = fixture();f.change("install");const first = scoutExtensionDigest(findScoutExtension("mesh", f.env)!);
+  const f = fixture();f.change("install");const first = scoutExtensionDigest(required(findScoutExtension("mesh", f.env), "findScoutExtension"));
   const old = realpathSync(join(f.home, "mesh")); f.manifest({ version: "2.0.0" });
   const result = f.change("update"); expect(result.previousArtifact).toBe(old); expect(result.digest).not.toBe(first);
   expect(existsSync(old)).toBe(true);
@@ -104,14 +105,14 @@ test("conditional update refuses a changed generation even when its digest is id
   expect(replacement.publishedGeneration).not.toBe(inspected.publishedGeneration);
   const before = readdirSync(join(f.home, ".installed", "mesh"));
   conditionFailure(() => mutateScoutExtension("update", "mesh", f.source, f.env, {
-    expected: { generation: inspected.publishedGeneration, treeDigest: inspected.treeDigest! }, operationId: "update-race",
+    expected: { generation: inspected.publishedGeneration, treeDigest: required(inspected.treeDigest, "inspected.treeDigest") }, operationId: "update-race",
   }));
   expect(realpathSync(join(f.home, "mesh"))).toBe(replacement.publishedGeneration);
   expect(readdirSync(join(f.home, ".installed", "mesh"))).toEqual(before);
 });
 test("conditional update requires the digest too, and cannot repair unknown or removed state", () => {
   const f = fixture(), installed = f.change("install");
-  const options = { expected: { generation: installed.publishedGeneration, treeDigest: installed.treeDigest! }, operationId: "checked-update" };
+  const options = { expected: { generation: installed.publishedGeneration, treeDigest: required(installed.treeDigest, "installed.treeDigest") }, operationId: "checked-update" };
   writeFileSync(join(f.home, "mesh", "bin/scout-mesh"), "#!/bin/sh\nexit 2\n");
   conditionFailure(() => mutateScoutExtension("update", "mesh", f.source, f.env, options));
   writeFileSync(join(f.home, "mesh", "extension.json"), "not JSON");
@@ -137,12 +138,12 @@ test("conditional successes persist a receipt before stdout and support the next
   expect(readScoutExtensionInstallReceipt("mesh", f.env)).toEqual(first);
   f.manifest({ version: "2.0.0" });
   const next = mutateScoutExtension("update", "mesh", f.source, f.env, {
-    expected: { generation: first.publishedGeneration, treeDigest: first.treeDigest! }, operationId: "update:2",
+    expected: { generation: first.publishedGeneration, treeDigest: required(first.treeDigest, "first.treeDigest") }, operationId: "update:2",
   });
   expect(next.previousArtifact).toBe(first.publishedGeneration);
   expect(readScoutExtensionInstallReceipt("mesh", f.env)).toEqual(next);
   const rollback = mutateScoutExtension("update", "mesh", first.publishedGeneration, f.env, {
-    expected: { generation: next.publishedGeneration, treeDigest: next.treeDigest! }, operationId: "rollback:3",
+    expected: { generation: next.publishedGeneration, treeDigest: required(next.treeDigest, "next.treeDigest") }, operationId: "rollback:3",
   });
   expect(rollback.digest).toBe(first.digest);
   expect(rollback.publishedGeneration).not.toBe(first.publishedGeneration);
@@ -208,10 +209,10 @@ test("full-tree conditions and receipts detect auxiliary mode, bytes, additions 
     if (mutation === "bytes") writeFileSync(join(artifact, "asset"), "other");
     if (mutation === "add") writeFileSync(join(artifact, "extra"), "extra");
     if (mutation === "rename") renameSync(join(artifact, "asset"), join(artifact, "renamed"));
-    expect(scoutExtensionDigest(findScoutExtension("mesh", f.env)!)).toBe(receipt.digest!);
-    expect(scoutExtensionTreeDigest(artifact)).not.toBe(receipt.treeDigest!);
+    expect(scoutExtensionDigest(required(findScoutExtension("mesh", f.env), "findScoutExtension"))).toBe(required(receipt.digest, "receipt.digest"));
+    expect(scoutExtensionTreeDigest(artifact)).not.toBe(required(receipt.treeDigest, "receipt.treeDigest"));
     conditionFailure(() => mutateScoutExtension("update", "mesh", f.source, f.env, {
-      expected: { generation: artifact, treeDigest: receipt.treeDigest! }, operationId: `changed-${mutation}`,
+      expected: { generation: artifact, treeDigest: required(receipt.treeDigest, "receipt.treeDigest") }, operationId: `changed-${mutation}`,
     }));
     conditionFailure(() => readScoutExtensionInstallReceipt("mesh", f.env), "EXTENSION_RECEIPT_UNAVAILABLE");
     expect(realpathSync(join(f.home, "mesh"))).toBe(artifact);
@@ -221,9 +222,9 @@ test("installed normalization and relocation reuse the same tree identity, not r
   const f = fixture(); chmodSync(join(f.source, "bin/scout-mesh"), 0o755);
   const source = scoutExtensionTreeDigest(f.source), installed = f.change("install");
   expect(installed.treeDigest).toBe(source);
-  expect(scoutExtensionTreeDigest(installed.publishedGeneration)).toBe(installed.treeDigest!);
+  expect(scoutExtensionTreeDigest(installed.publishedGeneration)).toBe(required(installed.treeDigest, "installed.treeDigest"));
   const updated = mutateScoutExtension("update", "mesh", f.source, f.env, {
-    expected: { generation: installed.publishedGeneration, treeDigest: installed.treeDigest! }, operationId: "new-correlation",
+    expected: { generation: installed.publishedGeneration, treeDigest: required(installed.treeDigest, "installed.treeDigest") }, operationId: "new-correlation",
   });
   expect(updated.treeDigest).toBe(installed.treeDigest);
   expect(updated.publishedGeneration).not.toBe(installed.publishedGeneration);

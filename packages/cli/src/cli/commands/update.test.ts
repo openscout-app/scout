@@ -68,7 +68,7 @@ function localHost(input: { failBun?: boolean; registry?: Record<string, unknown
         commands.push(`${command} ${args.join(" ")}`);
         if (args[0] === "add") {
           if (input.failBun) return { status: 1, stdout: "", stderr: "network down" };
-          const version = args[2]!.split("@").at(-1)!;
+          const version = args[2].split("@").at(-1);
           files.set(`${pkg}/package.json`, JSON.stringify({ name: "@openscout/scout", version, bin: { scout: "./bin/scout" } }));
           files.set(`/h/.bun/bin/scout`, "");
           return { status: 0, stdout: "", stderr: "" };
@@ -435,7 +435,7 @@ describe("coordinated updates", () => {
     const apply = harness();
     await runUpdateCommand(apply.context, ["--json"], {
       ...host.deps,
-      readContinuity: async () => snapshots[probeIndex++] ?? snapshots[1]!,
+      readContinuity: async () => snapshots[probeIndex++] ?? snapshots[1],
       writeReceipt: (receipt) => {
         receipts.push(receipt);
         return "/h/.openscout/state/update-receipts/failed.json";

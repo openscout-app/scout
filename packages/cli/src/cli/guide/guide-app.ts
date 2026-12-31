@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 /**
  * The guide, full screen, on tui (github.com/vercel-labs/tui).
  *
@@ -142,7 +143,7 @@ export function startGuideApp(options: GuideAppOptions) {
   let reading: { label: string; resolve: (value: string | null) => void } | null = null;
   let choosing: { title: string; rows: GuideChoice[]; at: number; resolve: (index: number | null) => void } | null = null;
   const endChoice = (index: number | null) => {
-    const { resolve } = choosing!;
+    const { resolve } = required(choosing, "choosing");
     choosing = null;
     app.redraw();
     resolve(index);
@@ -366,7 +367,7 @@ export function startGuideApp(options: GuideAppOptions) {
         text(frame, 2, y, on ? "›" : " ", style(frame, "ember", bg));
         text(frame, 4, y, c.usage ?? `/${c.id}`, style(frame, "ember", { ...bg, bold: on }));
         text(frame, 22, y, c.summary, style(frame, on ? "bone" : "smoke", bg));
-        const label = GUIDE_GROUPS.find(g => g.id === c.group)!.label;
+        const label = required(GUIDE_GROUPS.find(g => g.id === c.group), "result").label;
         if (label !== group && frame.rect.columns >= 80) text(frame, frame.rect.columns - label.length - 3, y, label, style(frame, "ash", bg));
         group = label;
         y++;

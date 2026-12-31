@@ -26,7 +26,7 @@ import { resolve, join } from "node:path";
 import { nodeFingerprint, verifySignedNodeCard, type SignedNodeCard, type NodeIdentity } from "@openscout/runtime";
 import { createPinnedHttpsClient, type PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
 export const MESH_ACCESS_HELP = `scout mesh access — scoped person and service access (v1)
@@ -292,10 +292,11 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
     const opts = parseMeshAccessFlags(tail, device ? ["directory"] : ["directory", "kind", "label"], device ? ["directory"] : ["directory", "kind", "label"]);
     if (!device && (!["person", "service"].includes(opts.kind) || opts.label.length > 100)) throw new ScoutCliError("Identity requires kind person|service and a label of 1–100 characters.");
     const identity = freshIdentity();
-    const principal: AccessPrincipal = { id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey, kind: opts.kind as "person" | "service", label: opts.label };
+    const publicKeys = { id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, pqPublicKey: required(identity.pqSigning, "identity.pqSigning").publicKey };
+    const principal: AccessPrincipal = { ...publicKeys, kind: opts.kind as "person" | "service", label: opts.label };
     const directory = path(opts.directory);
     try { mkdirSync(directory, { mode: 0o700 }); } catch { throw new ScoutCliError("Identity directory must be new and its parent must exist."); }
-    const publicValue = device ? { protocol: ACCESS_PROTOCOL, kind: "device", id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey } : principal;
+    const publicValue = device ? { protocol: ACCESS_PROTOCOL, kind: "device", ...publicKeys } : principal;
     save(join(directory, device ? "device.json" : "identity.json"), { protocol: ACCESS_PROTOCOL, kind: device ? "private-device" : "private-identity", ...(device ? {} : { principal }), identity });
     save(join(directory, "public.json"), publicValue);
     emit({ ...publicValue, fingerprint: nodeFingerprint(identity.publicKey) }); return;
@@ -303,9 +304,9 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
   if (verb === "network create") {
     const opts = parseMeshAccessFlags(tail, ["identity", "label", "out"], ["identity", "label", "out"]);
     const { identity, principal } = readIdentity(path(opts.identity));
-    if (principal!.kind !== "person") throw new ScoutCliError("Only a person identity can create a network.");
+    if (principal?.kind !== "person") throw new ScoutCliError("Only a person identity can create a network.");
     const now = Date.now();
-    const policy = signAccessArtifact<AccessPolicy>(identity, { protocol: ACCESS_PROTOCOL, kind: "policy", networkId: principal!.id, root: principal!, label: opts.label, revision: 1, issuedAt: now, expiresAt: now + ACCESS_POLICY_TTL_MS, members: [], revokedGrantIds: [], revokedDelegationIds: [], revokedDeviceIds: [], revokedPrincipalIds: [] });
+    const policy = signAccessArtifact<AccessPolicy>(identity, { protocol: ACCESS_PROTOCOL, kind: "policy", networkId: principal.id, root: principal, label: opts.label, revision: 1, issuedAt: now, expiresAt: now + ACCESS_POLICY_TTL_MS, members: [], revokedGrantIds: [], revokedDelegationIds: [], revokedDeviceIds: [], revokedPrincipalIds: [] });
     validateAccessPolicy(policy); save(path(opts.out), policy);
     context.stderr(JSON.stringify({ warning: "root-key-custody", message: "The root key is stored in a local 0600 file and must sign policy renewals at least every 30 days. Key loss or compromise has no supported recovery or ownership transfer. Consider separately managed OS Keychain or secret storage; this CLI does not integrate with those stores." }));
     emit(policy); return;
@@ -317,7 +318,7 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
     if (unsigned.kind !== kind || Object.hasOwn(unsigned, "signature")) throw new ScoutCliError("Signing requires an unsigned artifact of the requested kind; remove its signature first.");
     const { identity, principal } = readIdentity(path(opts.identity));
     const signerId = unsigned.kind === "policy" ? unsigned.root.id : (unsigned.kind === "grant" || unsigned.kind === "revocation") ? unsigned.issuerId : unsigned.principalId;
-    if (signerId !== principal!.id) throw new ScoutCliError("Artifact signer does not match --identity.");
+    if (!principal || signerId !== principal.id) throw new ScoutCliError("Artifact signer does not match --identity.");
     const signed = signAccessArtifact<Artifact>(identity, unsigned);
     verify(signed, opts.policy ? readPolicy(path(opts.policy)) : undefined);
     save(path(opts.out), signed);
@@ -362,7 +363,7 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
     let headers: Record<string, string> = {};
     if (opts["admin-key"]) {
       let key: string;
-      try { key = readLocalAdminKey(path(opts["admin-key"]))!; }
+      try { key = required(readLocalAdminKey(path(opts["admin-key"])), "result"); }
       catch { throw new ScoutCliError("Cannot read protected local administration key; require an owner-only regular file."); }
       const destinationKeyId = await localBrokerAudience(url, fetchImpl);
       headers = signLocalAdminRequest(key, { method: "POST", path: url.pathname, body: JSON.stringify(payload), destinationKeyId });

@@ -513,12 +513,12 @@ export async function runDeliverCommand(
     const recycledMcpPids = new Set(
       sweepResult.items
         .filter((item) => item.action === "recycle-mcp-stdio" && item.status === "applied" && typeof item.pid === "number")
-        .map((item) => item.pid!),
+        .map((item) => item.pid),
     );
     const failedMcpPids = new Set(
       sweepResult.items
         .filter((item) => item.action === "recycle-mcp-stdio" && item.status === "failed" && typeof item.pid === "number")
-        .map((item) => item.pid!),
+        .map((item) => item.pid),
     );
     for (const step of steps) {
       if (step.surface === "mcp-stdio" && step.status === "requires-operator") {

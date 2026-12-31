@@ -73,7 +73,7 @@ function mutationOptions(args: string[]): ScoutExtensionInstallOptions {
   }
   const generation = values.get("--expect-generation"), treeDigest = values.get("--expect-tree-digest");
   if ((absent && (generation !== undefined || treeDigest !== undefined)) || (generation === undefined) !== (treeDigest === undefined)) throw invalid();
-  return { operationId: values.get("--operation-id"), expected: absent ? { absent: true } : generation !== undefined ? { generation, treeDigest: treeDigest! } : undefined };
+  return { operationId: values.get("--operation-id"), expected: absent ? { absent: true } : generation && treeDigest ? { generation, treeDigest } : undefined };
 }
 
 type ParsedMutationArgs = {

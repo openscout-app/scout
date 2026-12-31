@@ -1,1 +1,1 @@
-export { ScoutCliError } from "../lib/shared/errors.ts";
+export { ScoutCliError, required } from "../lib/shared/errors.ts";

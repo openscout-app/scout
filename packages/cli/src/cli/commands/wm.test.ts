@@ -65,7 +65,7 @@ test("code mode runs against the same commands and prints what it returns", asyn
   expect(h.sent).toEqual([["/wm/stage", { placements: [
     { windowId: 2, x: expect.closeTo(2 / 3), y: 0, w: expect.closeTo(1 / 3), h: 0.5 }, { windowId: 1, x: 0, y: 0, w: 0.5, h: 1 },
   ] }]]);
-  expect(JSON.parse(h.lines[0]!)).toEqual([2]);
+  expect(JSON.parse(h.lines[0])).toEqual([2]);
   await expect(h.run("run", "--eval", "wm.grid(3, 2).cell(9)")).rejects.toThrow("cells 1 to 6");
   for (const args of [["run"], ["run", "a.js", "b.js"], ["run", "a.js", "--eval", "1"], ["list", "--eval", "1"]]) await expect(h.run(...args)).rejects.toThrow();
 });

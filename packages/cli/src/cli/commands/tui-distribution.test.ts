@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { spawnSync as realSpawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -197,7 +198,7 @@ describe("scout tui first-run download", () => {
     const { context, deps, calls } = harness({
       fetchImpl: async (url, init) => {
         if (url.endsWith(".tar.gz") && failures-- > 0) return new Response("busy", { status: 503 });
-        return release!(url, init);
+        return required(release, "release")(url, init);
       },
     });
     await runTuiCommand(context, [], deps);

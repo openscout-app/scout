@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterAll, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -20,8 +21,8 @@ function fixture(invocation: unknown = declaration) {
   const env: NodeJS.ProcessEnv = { HOME: home, PATH: process.env.PATH, OPENSCOUT_INSTANCE: "prod", SCOUT_HOME: join(home, "scout"),
     OPENSCOUT_EXTENSIONS_HOME: join(base, "extensions"), SCOUT_DIST_KEY: "synthetic-credential-never-serialize", FORCE_COLOR: "3" };
   mutateScoutExtension("install", "input-fixture", source, env);
-  const selection = { uid: process.getuid!(), home, instance: "prod", instanceRoot: null, scoutHome: env.SCOUT_HOME!, endpoint: env.OPENSCOUT_DIST_URL };
-  const binding = () => scoutExtensionInputBinding(findScoutExtension("input-fixture", env)!, env, selection);
+  const selection = { uid: required(process.getuid, "process.getuid")(), home, instance: "prod", instanceRoot: null, scoutHome: required(env.SCOUT_HOME, "env.SCOUT_HOME"), endpoint: env.OPENSCOUT_DIST_URL };
+  const binding = () => scoutExtensionInputBinding(required(findScoutExtension("input-fixture", env), "findScoutExtension"), env, selection);
   return { base, source, home, env, selection, binding };
 }
 async function cli(f: ReturnType<typeof fixture>, args: string[]) {
@@ -46,7 +47,7 @@ test("credential declarations negotiate closed schemas, source and destinations 
     { ...declaration, credentialInputs: [declaration.credentialInputs[0], declaration.credentialInputs[0]] },
     { ...declaration, credentialInputs: [{ ...declaration.credentialInputs[0], purpose: "bad\npurpose" }] }, { ...declaration, unexpected: "value" } ];
   for (const invocation of cases) {
-    const f = fixture(); writeFileSync(join(f.env.OPENSCOUT_EXTENSIONS_HOME!, "input-fixture", "extension.json"), JSON.stringify({ api: 2, command: "run", invocation }));
+    const f = fixture(); writeFileSync(join(required(f.env.OPENSCOUT_EXTENSIONS_HOME, "f.env.OPENSCOUT_EXTENSIONS_HOME"), "input-fixture", "extension.json"), JSON.stringify({ api: 2, command: "run", invocation }));
     expect(findScoutExtension("input-fixture", f.env)?.refusalReason).toBe("incompatible");
     expect(() => mutateScoutExtension("update", "input-fixture", f.source, f.env)).not.toThrow();
   }
@@ -60,10 +61,10 @@ test("explicit grants bind every identity axis independently, and declaration ch
     { treeDigest: "sha256:scout-extension-tree-v1:" + "b".repeat(64) }, { declarationDigest: "sha256:scout-extension-declaration-v1:" + "c".repeat(64) },
     { destination: { ...binding.destination, origin: "https://other.example.test" } }, { destination: { ...binding.destination, basePath: "/other" } }];
   for (const change of changes) expect(() => assertScoutExtensionInputGrant(f.env, { ...binding, ...change })).toThrow("input_not_authorized");
-  expect(scoutExtensionDeclarationDigest({ ...findScoutExtension("input-fixture", f.env)!.invocation!, requires: ["selection/v1"] })).not.toBe(binding.declarationDigest);
+  expect(scoutExtensionDeclarationDigest({ ...required(findScoutExtension("input-fixture", f.env)?.invocation, "invocation"), requires: ["selection/v1"] })).not.toBe(binding.declarationDigest);
   expect(revokeScoutExtensionInputGrant(f.env, grant.id).revoked).toBe(true); expect(() => assertScoutExtensionInputGrant(f.env, binding)).toThrow("input_not_authorized");
   const policy = listScoutExtensionInputGrants(f.env); expect(policy.audit.map(item => item.event)).toEqual(["grant", "revoke"]); expect(policy.revision).toBe(2);
-  expect(readFileSync(scoutExtensionGrantStore(f.env), "utf8")).not.toContain(f.env.SCOUT_DIST_KEY!);
+  expect(readFileSync(scoutExtensionGrantStore(f.env), "utf8")).not.toContain(required(f.env.SCOUT_DIST_KEY, "f.env.SCOUT_DIST_KEY"));
 });
 test("policy refuses corruption, unsafe modes, symlinks and busy locks; atomic mutations retain audit", () => {
   for (const mode of ["corrupt", "permissions", "symlink", "busy", "audit"] as const) {
@@ -75,13 +76,13 @@ test("policy refuses corruption, unsafe modes, symlinks and busy locks; atomic m
     if (mode === "busy") mkdirSync(join(dirname(path), ".lock"), { mode: 0o700 });
     expect(() => listScoutExtensionInputGrants(f.env)).toThrow(mode === "busy" ? "input_policy_busy" : "input_policy_invalid");
   }
-  const f = fixture(); f.env.SCOUT_HOME = join(f.env.OPENSCOUT_EXTENSIONS_HOME!, "input-fixture");
+  const f = fixture(); f.env.SCOUT_HOME = join(required(f.env.OPENSCOUT_EXTENSIONS_HOME, "f.env.OPENSCOUT_EXTENSIONS_HOME"), "input-fixture");
   expect(() => grantScoutExtensionInput(f.env, f.binding())).toThrow("input_policy_invalid");
 });
 test("management uses names and pinned digests only; install/update never issue grants and continuity refuses", async () => {
   const f = fixture(), binding = f.binding();
   const inspect = await cli(f, ["inspect", "input-fixture"]); expect(inspect.code).toBe(0); expect(JSON.parse(inspect.stdout).originEvidence).toBe("unknown-local");
-  expect(inspect.stdout).not.toContain(f.env.SCOUT_DIST_KEY!);
+  expect(inspect.stdout).not.toContain(required(f.env.SCOUT_DIST_KEY, "f.env.SCOUT_DIST_KEY"));
   refused(await cli(f, grantArgs(binding).filter(value => value !== "--acknowledge-unknown-origin")), "input_policy_invalid");
   refused(await cli(f, [...grantArgs(binding), "--continuity"]), "input_provenance_unverified");
   const result = await cli(f, grantArgs(binding)); expect(result.code).toBe(0); const grant = JSON.parse(result.stdout); expect(grant.binding).toEqual(binding);
@@ -105,11 +106,11 @@ import { prepareScoutExtensionContext } from "./extension-context-runner.ts";
 import { prepareScoutExtensionInputSession, encodeScoutExtensionInputResponse, EXTENSION_INPUT_REQUEST_SCHEMA } from "./extension-input-session.ts";
 import { scoutExtensionContextBackend } from "./extension-context-host.ts";
 function sessionFor(f: ReturnType<typeof fixture>) {
-  const extension = findScoutExtension("input-fixture", f.env)!;
+  const extension = required(findScoutExtension("input-fixture", f.env), "findScoutExtension");
   const layout = deriveOpenScoutInstanceLayout({ env: f.env, home: f.home, name: "prod" });
-  const frame = prepareScoutExtensionContext({ extension, env: f.env, selection: captureScoutExtensionSelection({ layout, env: f.env, home: f.home, uid: process.getuid!(), cwd: f.base }),
+  const frame = prepareScoutExtensionContext({ extension, env: f.env, selection: captureScoutExtensionSelection({ layout, env: f.env, home: f.home, uid: required(process.getuid, "process.getuid")(), cwd: f.base }),
     cli: { version: "1.2.3", executable: join(import.meta.dir, "../main.ts"), runtimeExecutable: process.execPath, cwd: f.base, output: "json" }, brokerUrl: "http://127.0.0.1:43110" });
-  const session = prepareScoutExtensionInputSession(extension, frame, f.env)!;
+  const session = required(prepareScoutExtensionInputSession(extension, frame, f.env), "prepareScoutExtensionInputSession");
   return { session, request: { schema: EXTENSION_INPUT_REQUEST_SCHEMA, id: session.metadata.id, treeDigest: session.metadata.treeDigest } };
 }
 test("dormant input metadata freezes presence without exposing a value or reading policy", () => {

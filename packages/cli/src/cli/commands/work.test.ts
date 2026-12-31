@@ -604,13 +604,13 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "scout-work-watch-")));
     const specPath = join(dir, "plan.json");
     writeFileSync(specPath, JSON.stringify({ brief: "Ship the inbox", watch: { setup: "design", every: "4h", anchors: ["STORY.md"] } }));
-    const bodies: any[] = [];
+    const bodies: { brief: string; watch: { setup: string; every?: string; anchors: string[]; paths?: string[] } }[] = [];
     let capabilities: string[] = [];
     const server = Bun.serve({
       port: 0, hostname: "127.0.0.1",
       fetch: async (request) => {
         if (new URL(request.url).pathname === "/v1/node") return Response.json({ id: "node", capabilities });
-        const body = await request.json() as any;
+        const body = await request.json() as typeof bodies[number];
         bodies.push(body);
         return Response.json({
           dryRun: true, workId: "work-run-1", runId: "run-1", mode: "panel", title: "t", brief: body.brief, projectPath: dir, state: "planned",

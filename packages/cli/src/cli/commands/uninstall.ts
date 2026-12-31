@@ -371,8 +371,7 @@ export function scoutSkillTargets(home: string): string[] {
 
 function skillSteps(home: string, ledger: ManagedInstallRecord[]): UninstallStep[] {
   const fromLedger = ledger
-    .filter((entry) => entry.owner === "openscout" && entry.kind === "skill" && typeof entry.targetPath === "string")
-    .map((entry) => entry.targetPath!);
+    .flatMap(entry => entry.owner === "openscout" && entry.kind === "skill" && typeof entry.targetPath === "string" ? [entry.targetPath] : []);
   const targets = [...new Set([...scoutSkillTargets(home), ...fromLedger])];
   return targets.map((target) => {
     const base = { id: `integration:skill:${target}`, category: "integration" as const, title: "Scout skill", path: target };
@@ -594,7 +593,8 @@ function credentialsStep(deps: UninstallDependencies): UninstallStep {
     category: "config" as const,
     title: "Saved Scout Keychain & host credentials",
   };
-  if (!deps.logoutCredentials) {
+  const { logoutCredentials } = deps;
+  if (!logoutCredentials) {
     return { ...base, state: "missing" };
   }
   return {
@@ -602,7 +602,7 @@ function credentialsStep(deps: UninstallDependencies): UninstallStep {
     state: "present",
     detail: "scout auth logout --all",
     run: async () => {
-      const result = await deps.logoutCredentials!();
+      const result = await logoutCredentials.call(deps);
       return { status: result.removed ? "removed" : "skipped", detail: result.detail };
     },
   };
@@ -662,20 +662,21 @@ function otherLedgerSteps(ledger: ManagedInstallRecord[]): UninstallStep[] {
   return ledger
     .filter((entry) => entry.owner === "openscout" && !isStatuslineLedgerEntry(entry) && !["skill", "hook"].includes(entry.kind))
     .map((entry): UninstallStep => {
-      const base = { id: `integration:ledger:${entry.id}`, category: "integration" as const, title: entry.title || entry.name, path: entry.targetPath };
+      const { targetPath, backupPath } = entry;
+      const base = { id: `integration:ledger:${entry.id}`, category: "integration" as const, title: entry.title || entry.name, path: targetPath };
       const strategy = entry.uninstall?.strategy;
-      if (strategy === "delete-target" && entry.targetPath) {
-        if (!existsSync(entry.targetPath)) return { ...base, state: "missing" };
-        return { ...base, state: "present", run: () => { rmSync(entry.targetPath!, { recursive: true, force: true }); return { status: "removed" }; } };
+      if (strategy === "delete-target" && targetPath) {
+        if (!existsSync(targetPath)) return { ...base, state: "missing" };
+        return { ...base, state: "present", run: () => { rmSync(targetPath, { recursive: true, force: true }); return { status: "removed" }; } };
       }
-      if (strategy === "restore-backup" && entry.targetPath && entry.backupPath) {
-        if (!existsSync(entry.backupPath)) return { ...base, state: "missing", detail: `No backup at ${entry.backupPath}.` };
+      if (strategy === "restore-backup" && targetPath && backupPath) {
+        if (!existsSync(backupPath)) return { ...base, state: "missing", detail: `No backup at ${backupPath}.` };
         return {
           ...base,
           state: "present",
           run: () => {
-            writeFileSync(entry.targetPath!, readFileSync(entry.backupPath!));
-            rmSync(entry.backupPath!, { force: true });
+            writeFileSync(targetPath, readFileSync(backupPath));
+            rmSync(backupPath, { force: true });
             return { status: "restored" };
           },
         };

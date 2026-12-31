@@ -150,15 +150,15 @@ test("setup installs one shared entry point and never registers or exposes indiv
       expect(await realpath(join(root, "scout-skills", "SKILL.md"))).toBe(await realpath(entry));
     }
     expect((await listSkills(home)).map(s => s.name)).toEqual(["notes"]);
-    await rm(join(native[0]!, "scout-skills"));
-    await mkdir(join(native[0]!, "scout-skills"));
+    await rm(join(native[0], "scout-skills"));
+    await mkdir(join(native[0], "scout-skills"));
     await expect(runSkillsCommand(ctx, ["setup"])).rejects.toThrow("not replaced");
-    expect(await readdir(join(native[0]!, "scout-skills"))).toEqual([]);
-    await rm(native[0]!, { recursive: true });
-    await symlink(join(home, ".openscout", "skills"), native[0]!);
+    expect(await readdir(join(native[0], "scout-skills"))).toEqual([]);
+    await rm(native[0], { recursive: true });
+    await symlink(join(home, ".openscout", "skills"), native[0]);
     await expect(runSkillsCommand(ctx, ["setup"])).rejects.toThrow("separate");
     expect(await readdir(join(home, ".openscout", "skills"))).toEqual(["notes"]);
-    await rm(native[0]!);
+    await rm(native[0]);
     await writeFile(entry, installed + "\nMy instructions.\n");
     await expect(runSkillsCommand(ctx, ["setup"])).rejects.toThrow("Compare it");
     expect(await readFile(entry, "utf8")).toEndWith("My instructions.\n");
@@ -173,7 +173,7 @@ test("skills setup refreshes just the unchanged catalog entry and protects other
     await runSkillsCommand(ctx, ["setup"]);
     const current = await readFile(entry, "utf8");
     expect(current).toContain("scout feedback --note-only");
-    const legacy = current.split("\n## Report Scout issues\n")[0]!;
+    const legacy = current.split("\n## Report Scout issues\n")[0];
     await writeFile(entry, legacy);
     const linked = join(home, "custom.md");
     await link(entry, linked);

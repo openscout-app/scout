@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -88,8 +89,8 @@ function currentHost(): Host {
   const host = airHost();
   host.files.set(`${PKG}/package.json`, packageJson(TARGET));
   host.links.set(`${BIN}/scout`, `${PKG}/bin/scout`);
-  host.service!.WorkingDirectory = PKG;
-  host.service!.EnvironmentVariables.OPENSCOUT_RUNTIME_PACKAGE_DIR = PKG;
+  required(host.service, "host.service").WorkingDirectory = PKG;
+  required(host.service, "host.service").EnvironmentVariables.OPENSCOUT_RUNTIME_PACKAGE_DIR = PKG;
   host.app = TARGET;
   host.web = { installedVersions: [TARGET], installed: true, key: "keychain" };
   host.bunFails = null;
@@ -135,8 +136,8 @@ function dependencies(host: Host): InstallAllDependencies {
       if (args.includes("service") && args.includes("start")) {
         const env = options?.env ?? {};
         host.service = {
-          WorkingDirectory: env.OPENSCOUT_RUNTIME_PACKAGE_DIR!,
-          ProgramArguments: [env.OPENSCOUT_SCOUTD_BIN!, "supervise"],
+          WorkingDirectory: required(env.OPENSCOUT_RUNTIME_PACKAGE_DIR, "env.OPENSCOUT_RUNTIME_PACKAGE_DIR"),
+          ProgramArguments: [required(env.OPENSCOUT_SCOUTD_BIN, "env.OPENSCOUT_SCOUTD_BIN"), "supervise"],
           EnvironmentVariables: Object.fromEntries(
             Object.entries(env).filter((entry): entry is [string, string] => entry[0].startsWith("OPENSCOUT_") && typeof entry[1] === "string"),
           ),
@@ -186,7 +187,7 @@ describe("scout install --all", () => {
     expect(statuses(result)).toEqual({ cli: "updated", runtime: "moved", app: "updated", web: "skipped" });
     expect(host.links.get(`${BIN}/scout`)).toBe(`${PKG}/bin/scout`);
 
-    const start = host.calls.find((call) => call.args.includes("start"))!;
+    const start = required(host.calls.find((call) => call.args.includes("start")), "host.calls.find");
     expect(start.cwd).toBe(PKG);
     expect(start.args[0]).toBe(`${PKG}/bin/openscout-runtime.mjs`);
     expect(start.env?.OPENSCOUT_RUNTIME_PACKAGE_DIR).toBe(PKG);
@@ -198,9 +199,9 @@ describe("scout install --all", () => {
     expect(start.env?.PATH).toBe("/usr/bin");
 
     expect(result.backup).toBe("/h/.openscout/backup/app.openscout.plist.20261122-200000");
-    expect(host.copies).toEqual([[PLIST, result.backup!]]);
+    expect(host.copies).toEqual([[PLIST, required(result.backup, "result.backup")]]);
 
-    const app = host.calls.find((call) => call.args[0] === "install" && !call.args.includes("--check"))!;
+    const app = required(host.calls.find((call) => call.args[0] === "install" && !call.args.includes("--check")), "host.calls.find");
     expect(app.command).toBe(`${PKG}/bin/scout`);
     expect(app.args).toEqual(["install", "--version", `v${TARGET}`, "--json", "--force"]);
 
@@ -219,7 +220,7 @@ describe("scout install --all", () => {
     expect(host.links.get(`${BIN}/scout`)).toBe(`${CHECKOUT}/packages/cli/bin/scout`);
     expect(host.calls.some((call) => call.args.includes("start"))).toBe(false);
     expect(host.copies).toEqual([]);
-    expect(result.parts.find((part) => part.part === "runtime")!.message).toContain(`${CHECKOUT}/packages/runtime`);
+    expect(required(result.parts.find((part) => part.part === "runtime"), "result.parts.find").message).toContain(`${CHECKOUT}/packages/runtime`);
   });
 
   test("a host already on the release changes nothing", async () => {
@@ -238,11 +239,11 @@ describe("scout install --all", () => {
     const result = await runInstallAll(context, options({ force: true }), dependencies(host));
 
     expect(statuses(result)).toEqual({ cli: "updated", runtime: "updated", app: "updated", web: "updated" });
-    expect(result.parts.find((part) => part.part === "cli")!.message).toBe("@openscout/scout 0.5.3 reinstalled");
-    expect(result.parts.find((part) => part.part === "app")!.message).toBe("Scout.app 0.5.3 reinstalled");
-    const start = host.calls.find((call) => call.args.includes("start"))!;
+    expect(required(result.parts.find((part) => part.part === "cli"), "result.parts.find").message).toBe("@openscout/scout 0.5.3 reinstalled");
+    expect(required(result.parts.find((part) => part.part === "app"), "result.parts.find").message).toBe("Scout.app 0.5.3 reinstalled");
+    const start = required(host.calls.find((call) => call.args.includes("start")), "host.calls.find");
     expect(start.env?.OPENSCOUT_ALLOW_SHARED_SERVICE_REPOINT).toBeUndefined();
-    const web = host.calls.find((call) => call.args[0] === "web" && call.args[1] === "install")!;
+    const web = required(host.calls.find((call) => call.args[0] === "web" && call.args[1] === "install"), "host.calls.find");
     expect(web.args).toEqual(["web", "install", "--version", TARGET, "--no-browser", "--force"]);
   });
 
@@ -301,7 +302,7 @@ describe("scout install --all", () => {
     const { context } = quietContext();
     const held = await runInstallAll(context, options(), dependencies(host));
     expect(statuses(held).app).toBe("held");
-    expect(held.parts.find((part) => part.part === "app")!.message).toContain(`${CHECKOUT}-apps/apps/macos/dist/Scout.app`);
+    expect(required(held.parts.find((part) => part.part === "app"), "held.parts.find").message).toContain(`${CHECKOUT}-apps/apps/macos/dist/Scout.app`);
     expect(host.calls.some((call) => call.args[0] === "install" && !call.args.includes("--check"))).toBe(false);
 
     const forced = await runInstallAll(context, options({ force: true }), dependencies(host));
@@ -313,7 +314,7 @@ describe("scout install --all", () => {
     host.app = "0.5.1";
     host.ps = `${CHECKOUT}-apps/apps/macos/dist/Scout.app/Contents/MacOS/Scout\n`;
     const deps = dependencies(host);
-    const run = deps.run!;
+    const run = required(deps.run, "deps.run");
     deps.run = (command, args, runOptions) => {
       const result = run(command, args, runOptions);
       if (args[0] === "install" && args.includes("--check")) {
@@ -361,7 +362,7 @@ describe("scout install --all", () => {
     const { context } = quietContext();
     const result = await runInstallAll(context, options({ force: true }), dependencies(host));
     expect(statuses(result).runtime).toBe("skipped");
-    expect(result.parts.find((part) => part.part === "runtime")!.message).toContain("scout setup");
+    expect(required(result.parts.find((part) => part.part === "runtime"), "result.parts.find").message).toContain("scout setup");
   });
 
   test("an installed web app without a sign-in key is held", async () => {

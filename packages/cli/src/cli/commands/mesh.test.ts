@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -231,7 +232,7 @@ describe("mesh peer trust fingerprint mismatch diagnostics", () => {
     });
 
     const report = baseDoctorReport({
-      nodes: { "node-local": baseDoctorReport().localNode!, "node-build-box": remoteNode },
+      nodes: { "node-local": required(baseDoctorReport().localNode, "baseDoctorReport().localNode"), "node-build-box": remoteNode },
       trust: {
         ...baseDoctorReport().trust,
         peerCount: 1,

@@ -43,13 +43,10 @@ const ANSWER_KINDS: Record<string, OperatorCardAnswer["kind"]> = {
   allow: "allow_once", allow_once: "allow_once", always: "allow_always", allow_always: "allow_always", deny: "deny",
 };
 
-type Options = {
-  command: "list" | "show" | "answer";
-  id?: string;
-  answer?: OperatorCardAnswer;
-  all: boolean;
-  requestId?: string;
-};
+type Options =
+  | { command: "list"; all: boolean }
+  | { command: "show"; id: string; all: boolean }
+  | { command: "answer"; id: string; answer: OperatorCardAnswer; all: boolean; requestId?: string };
 
 function parse(args: string[]): Options | "help" {
   if (!args.length || args.includes("--help") || args.includes("-h")) return "help";
@@ -101,7 +98,7 @@ export async function runDecisionCommand(context: ScoutCommandContext, args: str
       return;
     }
     if (options.command === "show") {
-      const result = await requestScoutBrokerJson<{ decision: OperatorCardView }>(baseUrl, `/v1/decisions/${encodeURIComponent(options.id!)}`, { method: "GET", socketPath, signal });
+      const result = await requestScoutBrokerJson<{ decision: OperatorCardView }>(baseUrl, `/v1/decisions/${encodeURIComponent(options.id)}`, { method: "GET", socketPath, signal });
       context.output.writeValue(result, (value) => renderDecisionView(value.decision));
       return;
     }

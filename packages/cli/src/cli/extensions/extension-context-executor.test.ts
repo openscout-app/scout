@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import {expect,test} from "bun:test";
 import {spawn,type ChildProcess} from "node:child_process";
 import {EventEmitter} from "node:events";
@@ -60,42 +61,42 @@ const measured=currentExtensionChannelCoordinate()?test:test.skip;
 measured("real runner maps slot 5 numerically, delivers EOF and owns no extra stream",async()=>{
  let channel:ReturnType<typeof allocateExtensionChannel>|undefined;let output="";
  const code=await executeScoutExtensionContext({...input,args:["-e",`import{readFileSync}from'node:fs';if(readFileSync(5,'utf8')!=='{}\\n')process.exit(91);console.log('eof');`]},()=>channel=allocateExtensionChannel("context"),((cmd,args,options)=>{
-   const stdio=[...options!.stdio as any[]];expect(stdio[5]).toBe(channel!.source.fd);stdio[1]="pipe";const child=spawn(cmd,args!,{...options,stdio});
-   expect((child.stdio as unknown[])[5]).toBeNull();child.stdout!.on("data",chunk=>output+=chunk);return child;
+   const stdio=[...required(options, "options").stdio as Exclude<import("node:child_process").StdioOptions, string>];expect(stdio[5]).toBe(required(channel, "channel").source.fd);stdio[1]="pipe";const child=spawn(cmd,required(args, "args"),{...options,stdio});
+   expect((child.stdio as unknown[])[5]).toBeNull();required(child.stdout, "child.stdout").on("data",chunk=>output+=chunk);return child;
  }) as typeof spawn);
- expect(code).toBe(0);expect(output.trim()).toBe("eof");expect(channel!.source.stats.closeCalls).toBe(1);expect(channel!.parent.stats.closeCalls).toBe(1);
+ expect(code).toBe(0);expect(output.trim()).toBe("eof");expect(required(channel, "channel").source.stats.closeCalls).toBe(1);expect(required(channel, "channel").parent.stats.closeCalls).toBe(1);
 });
 for(const mode of ["timeout","cancel"] as const) measured(`real runner ${mode} proves kernel EAGAIN and exact partial frame at product deadline`,async()=>{
- let channel:ReturnType<typeof allocateExtensionChannel>,child:ChildProcess,output="",errors="",primer=0,held=false;
+ let channel:ReturnType<typeof allocateExtensionChannel>|undefined,child:ChildProcess|undefined,output="",errors="",primer=0,held=false;
  const abort=new AbortController();let closeTime=0,start=0;
  const allocate=()=>{
-   channel=allocateExtensionChannel("context");primer=prefillForWriteAbort(bytes=>writeSync(channel.parent.fd,bytes)).bytes;
+   const { parent } = channel=allocateExtensionChannel("context");primer=prefillForWriteAbort(bytes=>writeSync(parent.fd,bytes)).bytes;
    const write=channel.parent.write.bind(channel.parent),close=channel.parent.close.bind(channel.parent);
    channel.parent.write=async(bytes,options)=>{while(!held)await Bun.sleep(1);start=Date.now();if(mode==="cancel")setTimeout(()=>abort.abort(),10);return await write(bytes,options);};
-   channel.parent.close=(reason)=>{if(!channel.parent.closed){closeTime=Date.now();child?.stdin?.write('d');}close(reason);};
+   channel.parent.close=(reason)=>{if(!parent.closed){closeTime=Date.now();child?.stdin?.write('d');}close(reason);};
    return channel;
  };
  const script=`process.on('SIGTERM',()=>{});import{readSync}from'node:fs';const b=Buffer.alloc(4096),c=Buffer.alloc(1);let all='';while(all.length<4096){const n=readSync(5,b,0,4096-all.length,null);if(!n)process.exit(91);all+=b.subarray(0,n);}console.log('held');if(readSync(0,c,0,1,null)!==1)process.exit(92);for(;;){const n=readSync(5,b);if(!n)break;all+=b.subarray(0,n);}if(!all.startsWith('p'.repeat(${"${PRIMER}"}))||all.slice(${"${PRIMER}"})!=='r'.repeat(4096))process.exit(93);console.log('eof');`;
  const pending=executeScoutExtensionContext({...input,wire:Buffer.from('r'.repeat(65535)+'\n'),signal:abort.signal,args:["-e",script]},allocate,((cmd,args,options)=>{
    // Primer is known only after allocation; substitute in the bounded fixture.
-   const actual=args!.map(arg=>arg.replaceAll('${PRIMER}',String(primer)));const stdio=[...options!.stdio as any[]];stdio[0]="pipe";stdio[1]="pipe";stdio[2]="pipe";
-   child=spawn(cmd,actual,{...options,stdio});child.stdin!.on("error",()=>{});child.stdout!.on("data",chunk=>{output+=chunk;held=output.includes('held\n');});child.stderr!.on("data",chunk=>errors+=chunk);return child;
+   const actual=required(args, "args").map(arg=>arg.replaceAll('${PRIMER}',String(primer)));const stdio=[...required(options, "options").stdio as Exclude<import("node:child_process").StdioOptions, string>];stdio[0]="pipe";stdio[1]="pipe";stdio[2]="pipe";
+   child=spawn(cmd,actual,{...options,stdio});required(child.stdin, "child.stdin").on("error",()=>{});required(child.stdout, "child.stdout").on("data",chunk=>{output+=chunk;held=output.includes('held\n');});required(child.stderr, "child.stderr").on("data",chunk=>errors+=chunk);return child;
  }) as typeof spawn);
  await expect(pending).rejects.toThrow();
- expect(channel!.parent.stats.writeBytes).toBe(4096);expect(channel!.parent.stats.writeWouldBlock).toBeGreaterThan(0);expect(channel!.parent.stats.closeCalls).toBe(1);expect(channel!.source.stats.closeCalls).toBe(1);
+ expect(required(channel, "channel").parent.stats.writeBytes).toBe(4096);expect(required(channel, "channel").parent.stats.writeWouldBlock).toBeGreaterThan(0);expect(required(channel, "channel").parent.stats.closeCalls).toBe(1);expect(required(channel, "channel").source.stats.closeCalls).toBe(1);
  if(mode==="timeout")expect(closeTime-start).toBeGreaterThanOrEqual(EXTENSION_CONTEXT_DELIVERY_TIMEOUT_MS-50);
- expect(errors).toBe("");expect(output).toContain("eof\n");expect(child!.exitCode).toBe(0);
+ expect(errors).toBe("");expect(output).toContain("eof\n");expect(required(child, "child").exitCode).toBe(0);
 },10000);
 measured("child crash cancels a genuinely blocked delivery and reaps the invocation",async()=>{
- let channel:ReturnType<typeof allocateExtensionChannel>;
- await expect(executeScoutExtensionContext({...input,args:["-e","process.exit(7)"]},()=>{channel=allocateExtensionChannel("context");prefillForWriteAbort(bytes=>writeSync(channel.parent.fd,bytes));return channel;})).rejects.toThrow();
- expect(channel!.source.stats.closeCalls).toBe(1);expect(channel!.parent.stats.closeCalls).toBe(1);expect(channel!.parent.stats.writeWouldBlock).toBeGreaterThan(0);
+ let channel:ReturnType<typeof allocateExtensionChannel>|undefined;
+ await expect(executeScoutExtensionContext({...input,args:["-e","process.exit(7)"]},()=>{const { parent } = channel=allocateExtensionChannel("context");prefillForWriteAbort(bytes=>writeSync(parent.fd,bytes));return channel;})).rejects.toThrow();
+ expect(required(channel, "channel").source.stats.closeCalls).toBe(1);expect(required(channel, "channel").parent.stats.closeCalls).toBe(1);expect(required(channel, "channel").parent.stats.writeWouldBlock).toBeGreaterThan(0);
 });
 for(const signal of ["SIGTERM","SIGHUP"] as const) measured(`foreground ${signal} forwards only to its child after EOF and retains status`,async()=>{
- let child:ChildProcess,ready=false,channel:ReturnType<typeof allocateExtensionChannel>;
+ let child:ChildProcess|undefined,ready=false,channel:ReturnType<typeof allocateExtensionChannel>|undefined;
  const script=`import{readFileSync}from'node:fs';readFileSync(5);process.on('${signal}',()=>process.exit(19));console.log('ready');setInterval(()=>{},1000);`;
- const pending=executeScoutExtensionContext({...input,args:["-e",script]},()=>channel=allocateExtensionChannel("context"),((cmd,args,options)=>{const stdio=[...options!.stdio as any[]];stdio[1]="pipe";child=spawn(cmd,args!,{...options,stdio});child.stdout!.on("data",()=>ready=true);return child;}) as typeof spawn);
- const deadline=Date.now()+2000;while(!ready&&Date.now()<deadline)await Bun.sleep(2);expect(ready).toBe(true);process.emit(signal,signal);expect(await pending).toBe(19);expect(child!.exitCode).toBe(19);expect(channel!.parent.stats.closeCalls).toBe(1);expect(channel!.source.stats.closeCalls).toBe(1);
+ const pending=executeScoutExtensionContext({...input,args:["-e",script]},()=>channel=allocateExtensionChannel("context"),((cmd,args,options)=>{const stdio=[...required(options, "options").stdio as Exclude<import("node:child_process").StdioOptions, string>];stdio[1]="pipe";child=spawn(cmd,required(args, "args"),{...options,stdio});required(child.stdout, "child.stdout").on("data",()=>ready=true);return child;}) as typeof spawn);
+ const deadline=Date.now()+2000;while(!ready&&Date.now()<deadline)await Bun.sleep(2);expect(ready).toBe(true);process.emit(signal,signal);expect(await pending).toBe(19);expect(required(child, "child").exitCode).toBe(19);expect(required(channel, "channel").parent.stats.closeCalls).toBe(1);expect(required(channel, "channel").source.stats.closeCalls).toBe(1);
 });
 
 test("child close during final yield preserves complete kernel delivery, not a false cancellation",async()=>{
@@ -109,9 +110,9 @@ test("child close with partial kernel progress cancels remaining bytes before an
 });
 
 measured("real missing executable closes both native adapters on spawn failure",async()=>{
- let channel:ReturnType<typeof allocateExtensionChannel>;
+ let channel:ReturnType<typeof allocateExtensionChannel>|undefined;
  await expect(executeScoutExtensionContext({...input,command:"/nonexistent-scout-extension-context-fixture"},()=>channel=allocateExtensionChannel("context"))).rejects.toThrow();
- expect(channel!.parent.stats.closeCalls).toBe(1);expect(channel!.source.stats.closeCalls).toBe(1);
+ expect(required(channel, "channel").parent.stats.closeCalls).toBe(1);expect(required(channel, "channel").source.stats.closeCalls).toBe(1);
 });
 test("five-second delivery bound is not a command lifetime",async()=>{
  const f=doubles(),child=fakeChild();let settled=false;

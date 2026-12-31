@@ -12,7 +12,7 @@ import { findNearestProjectRoot } from "@openscout/runtime/setup";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { matchScoutRendezvous } from "../../lib/core/broker/transport.ts";
 import { sendScoutMessage, type ScoutMessagePostResult } from "../../lib/core/broker/service.ts";
 import { resolveScoutMatchParticipantId, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
@@ -195,7 +195,7 @@ export async function runMatchCommand(
   if (options.action === "join") {
     const response = await dependencies.matchRendezvous({
       action: "join",
-      codename: options.codename!,
+      codename: required(options.codename, "options.codename"),
       projectRoot,
       participantId,
       waitMs: options.waitMs,

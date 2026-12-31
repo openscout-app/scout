@@ -7,7 +7,7 @@ test("CLI source plan runs every discovered test exactly once and isolates reuse
   const groups = sourceTestPlan(files);
   expect(groups.flat().sort()).toEqual(files);
   expect(new Set(groups.flat()).size).toBe(files.length);
-  expect(groups[0]!.length).toBeGreaterThan(0);
+  expect(groups[0].length).toBeGreaterThan(0);
   for (const file of QUIET_PROCESS_FILES) {
     expect(groups.filter(group => group.includes(file))).toEqual([[file]]);
   }

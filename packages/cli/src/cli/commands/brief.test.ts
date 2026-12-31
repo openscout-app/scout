@@ -137,7 +137,7 @@ describe("scout brief command", () => {
     );
 
     expect(requestedPaths).toHaveLength(1);
-    const parsedUrl = new URL(`http://local${requestedPaths[0]!}`);
+    const parsedUrl = new URL(`http://local${requestedPaths[0]}`);
     expect(parsedUrl.pathname).toBe("/v1/brief");
     expect(parsedUrl.searchParams.get("budgetMs")).toBe("900");
     expect(parsedUrl.searchParams.get("agentLimit")).toBe("6");
@@ -237,7 +237,7 @@ describe("scout brief command", () => {
 
   test("normalizes legacy unscoped flights coverage and excludes Herdr agent contexts from TTY fallback", async () => {
     const requestedPaths: string[] = [];
-    let writtenValue: any = null;
+    let writtenValue: unknown;
     let writtenText = "";
 
     const legacyUnscopedPayload: BrokerBriefPayload = {
@@ -303,8 +303,7 @@ describe("scout brief command", () => {
       expect(parsedUrl.searchParams.get("requesterId")).toBeNull();
       expect(parsedUrl.searchParams.get("requesterSessionId")).toBeNull();
     }
-    expect(writtenValue.coverage.sections.flights).toBe("unscoped");
-    expect(writtenValue.coverage.status).toBe("partial");
+    expect(writtenValue).toMatchObject({ coverage: { sections: { flights: "unscoped" }, status: "partial" } });
     expect(writtenText).toContain("unscoped: flights");
     expect(writtenText).toContain("Flights: unscoped");
   });

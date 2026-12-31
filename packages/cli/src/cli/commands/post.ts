@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { resolveCallerSessionEnv } from "../../lib/session-env.ts";
@@ -37,7 +37,7 @@ export function parsePostArgs(args: string[]): { text?: string; textFile?: strin
 export async function runPostCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) { context.output.writeText(POST_HELP); return; }
   const parsed = parsePostArgs(args);
-  const text = parsed.text ?? await readFile(resolve(context.cwd, parsed.textFile!), "utf8");
+  const text = parsed.text ?? await readFile(resolve(context.cwd, required(parsed.textFile, "parsed.textFile")), "utf8");
   const agentId = await resolveScoutSenderId(null, context.cwd, context.env);
   const { sessionId, harness } = resolveCallerSessionEnv(context.env);
   const baseUrl = resolveScoutBrokerUrl();

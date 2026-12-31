@@ -282,7 +282,7 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
   const { node, snapshot } = broker.context;
   const endpoints = Object.values(snapshot.endpoints);
 
-  const selector = positional[0]?.trim() || null;
+  const selector = positional[0]?.trim() ?? "";
   if (!all && !selector) {
     context.output.writeValue(await resolveSelfSessionAddress(context, snapshot, node.id, limit), renderSessionAddresses);
     return;
@@ -295,7 +295,7 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
   } else {
     scope = "selector";
     selected = endpoints.filter((endpoint) =>
-      endpoint.agentId === selector || endpointMatchesTargetSessionAddress(snapshot, endpoint, selector!)
+      endpoint.agentId === selector || endpointMatchesTargetSessionAddress(snapshot, endpoint, selector)
     );
   }
 

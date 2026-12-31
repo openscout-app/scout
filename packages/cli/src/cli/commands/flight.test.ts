@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 
 import { createScoutCommandContext } from "../context.ts";
@@ -88,8 +89,8 @@ describe("task sharing links", () => {
     const links = buildFlightLinks({ workId: "work/a b", flightId: "flt-1", sessionId: "session-1" }, env);
     expect(links.follow).toBe("https://scout.test/work/work%2Fa%20b");
     expect(links.work).toBe(links.follow);
-    expect(new URL(links.tail!).searchParams.get("view")).toBe("tail");
-    expect(new URL(links.tail!).searchParams.get("workId")).toBe("work/a b");
+    expect(new URL(required(links.tail, "links.tail")).searchParams.get("view")).toBe("tail");
+    expect(new URL(required(links.tail, "links.tail")).searchParams.get("workId")).toBe("work/a b");
   });
   test("a cardless session does not get an agent-card link", () => {
     const links = buildFlightLinks({ flightId: "flt-1", sessionId: "session-1", targetAgentId: "session-1" }, env);

@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 
 import { createScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { SCOUT_DESKTOP_RELEASE_FEED_URL } from "../../lib/host/app-identity.ts";
 import type { ManagedInstallInput } from "@openscout/runtime/managed-installs";
 import {
@@ -104,7 +104,7 @@ function captureContext(mode: "json" | "plain" = "json") {
 
 function parseJsonOutput(stdout: string[]): ScoutInstallResult {
   expect(stdout).toHaveLength(1);
-  return JSON.parse(stdout[0]!) as ScoutInstallResult;
+  return JSON.parse(stdout[0]) as ScoutInstallResult;
 }
 
 function codesignDetails(overrides: { teamId?: string; identifier?: string; authority?: string } = {}) {
@@ -246,12 +246,12 @@ function createHarness(
       }
       if (command === "/usr/bin/shlock") {
         if (input.lock) return input.lock;
-        writeFileSync(args[1]!, `${process.pid}\n`);
+        writeFileSync(args[1], `${process.pid}\n`);
         return ok();
       }
       if (command === "hdiutil" && args[0] === "attach") {
         expect(args).not.toContain("-noverify");
-        const mountPoint = args[args.indexOf("-mountpoint") + 1]!;
+        const mountPoint = required(args[args.indexOf("-mountpoint") + 1], "args");
         const appName = input.attachAppName ?? OPENSCOUT_APP_NAME;
         mkdirSync(join(mountPoint, appName, "Contents"), { recursive: true });
         writeFileSync(
@@ -263,8 +263,8 @@ function createHarness(
       if (command === "hdiutil" && args[0] === "detach") return ok();
       if (command === "ditto") {
         dittoCount += 1;
-        if (input.ditto) return input.ditto(args[0]!, args[1]!, dittoCount);
-        cpSync(args[0]!, args[1]!, { recursive: true });
+        if (input.ditto) return input.ditto(args[0], args[1], dittoCount);
+        cpSync(args[0], args[1], { recursive: true });
         return ok();
       }
       if (command === "codesign" && args[0] === "--verify") {
@@ -273,7 +273,7 @@ function createHarness(
           if (input.failNthDeepVerify === deepVerifyCount) {
             return failed("signature invalid");
           }
-          if (input.invalidBundlePaths?.includes(args.at(-1)!)) {
+          if (input.invalidBundlePaths?.includes(required(args.at(-1), "args.at"))) {
             return failed("signature invalid");
           }
           return input.codesignVerify ?? ok();
@@ -285,7 +285,7 @@ function createHarness(
       }
       if (command === "plutil" && args[0] === "-extract") {
         const key = args[1];
-        const plistPath = args[5]!;
+        const plistPath = args[5];
         if (!existsSync(plistPath)) return failed("missing plist");
         if (key === "CFBundleIdentifier") return ok(`${OPENSCOUT_APP_BUNDLE_ID}\n`);
         if (key === "CFBundleShortVersionString") {
@@ -1488,7 +1488,7 @@ function desktopHarness(
         world.fetched.push(href);
         return new Response(Uint8Array.from(input.downloadBody ?? world.body), { status: 200 });
       }
-      return base.fetch!(url, init);
+      return required(base.fetch, "base.fetch")(url, init);
     },
     run: (command, args) => {
       const target = args.at(-1) ?? "";
@@ -1501,7 +1501,7 @@ function desktopHarness(
         ? idFor(bundle)
         : null;
       if (id && command === "plutil") {
-        if (!existsSync(target)) return base.run!(command, args);
+        if (!existsSync(target)) return required(base.run, "base.run")(command, args);
         world.calls.push({ command, args: [...args] });
         return ok(`${id}\n`);
       }
@@ -1509,7 +1509,7 @@ function desktopHarness(
         world.calls.push({ command, args: [...args] });
         return { status: 0, stdout: "", stderr: codesignDetails({ identifier: id }) };
       }
-      return base.run!(command, args);
+      return required(base.run, "base.run")(command, args);
     },
   };
 }
@@ -1517,7 +1517,7 @@ function desktopHarness(
 function downloaded(world: World): string[] {
   return world.calls
     .filter((call) => call.command === "hdiutil" && call.args[0] === "attach")
-    .map((call) => call.args[1]!.split("/").at(-1)!);
+    .map((call) => required(call.args[1].split("/").at(-1), "call.args"));
 }
 
 describe("Desktop helper handoff during CLI installation", () => {
@@ -1535,7 +1535,7 @@ describe("Desktop helper handoff during CLI installation", () => {
       const path = previous ? world.legacyDesktopPath : world.desktopPath;
       installDesktop(world, "old", path);
       const deps = desktopHarness(world);
-      const run = deps.run!;
+      const run = required(deps.run, "deps.run");
       const signals: string[] = [];
       deps.run = (command, args) => {
         if (command === "ps") return ok(signals.length ? "" : `  701 ${path}/Contents/Library/LoginItems/${relative}\n`);
@@ -1556,7 +1556,7 @@ describe("Desktop helper handoff during CLI installation", () => {
     const world = desktopWorld();
     installDesktop(world);
     const deps = desktopHarness(world);
-    const run = deps.run!;
+    const run = required(deps.run, "deps.run");
     const signals: string[] = [];
     deps.run = (command, args) => {
       if (command === "ps" && downloaded(world).length) {
@@ -1574,7 +1574,7 @@ describe("Desktop helper handoff during CLI installation", () => {
     const world = desktopWorld();
     installDesktop(world);
     const deps = desktopHarness(world);
-    const run = deps.run!;
+    const run = required(deps.run, "deps.run");
     const signals: string[] = [];
     deps.run = (command, args) => {
       if (command === "ps") {
@@ -1596,7 +1596,7 @@ describe("Desktop helper handoff during CLI installation", () => {
     installDesktop(world);
     installDesktop(world, "old", backup);
     const deps = desktopHarness(world);
-    const run = deps.run!;
+    const run = required(deps.run, "deps.run");
     deps.run = (command, args) => command === "ps"
       ? ok(`  704 ${backup}/Contents/Library/LoginItems/${computer}\n`)
       : run(command, args);
@@ -1616,7 +1616,7 @@ describe("Desktop helper handoff during CLI installation", () => {
       const backup = world.desktopPath + ".openscout-previous";
       installDesktop(world);
       const deps = desktopHarness(world);
-      const run = deps.run!;
+      const run = required(deps.run, "deps.run");
       let verifying = false;
       deps.run = (command, args) => {
         if (command === "codesign" && args.includes("--deep") && args.at(-1) === world.desktopPath) {
@@ -1678,7 +1678,7 @@ describe("Desktop helper handoff during CLI installation", () => {
     const world = desktopWorld();
     installDesktop(world, "id:com.example.other", world.legacyDesktopPath);
     const deps = desktopHarness(world);
-    const run = deps.run!;
+    const run = required(deps.run, "deps.run");
     deps.run = (command, args) => command === "ps"
       ? ok(`  705 ${world.legacyDesktopPath}/Contents/Library/LoginItems/${desk}\n`)
       : run(command, args);
@@ -1691,7 +1691,7 @@ describe("Desktop helper handoff during CLI installation", () => {
   test("an unrelated helper in a different bundle does not block installation", async () => {
     const world = desktopWorld();
     const deps = desktopHarness(world);
-    const run = deps.run!;
+    const run = required(deps.run, "deps.run");
     deps.run = (command, args) => command === "ps"
       ? ok(`  703 ${world.root}/Other/Scout.app/Contents/Library/LoginItems/${desk}\n`)
       : run(command, args);
@@ -1921,7 +1921,7 @@ describe("Scout Desktop release feed", () => {
       ...harness,
       fetch: async (url, init) => String(url).endsWith("/releases/latest")
         ? new Response(JSON.stringify(newerLatest), { status: 200 })
-        : harness.fetch!(url, init),
+        : required(harness.fetch, "harness.fetch")(url, init),
     });
     expect(parseJsonOutput(stdout)).toMatchObject({ status: "up-to-date", target: "0.2.70" });
   });
@@ -2059,7 +2059,7 @@ describe("scout app update", () => {
     expect(existsSync(world.desktopPath)).toBe(false);
     // The Swift app's release comes from GitHub, not the Desktop feed.
     expect(world.fetched).not.toContain(SCOUT_DESKTOP_RELEASE_FEED_URL);
-    expect(JSON.parse(stdout[0]!).action).toBe("app-update");
+    expect(JSON.parse(stdout[0]).action).toBe("app-update");
   });
 
   test("updates Scout Desktop when only it is installed, from the Desktop feed", async () => {
@@ -2135,7 +2135,7 @@ describe("scout app update", () => {
     expect(result.message).toContain("Run `scout desktop install` to install Scout Desktop.");
     expect(world.calls).toEqual([]);
     expect(world.fetched).toEqual([]);
-    expect(JSON.parse(stdout[0]!)).toMatchObject({ action: "app-update", apps: [] });
+    expect(JSON.parse(stdout[0])).toMatchObject({ action: "app-update", apps: [] });
   });
 
   test("--check reports each installed app and installs nothing", async () => {

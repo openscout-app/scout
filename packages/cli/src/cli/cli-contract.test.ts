@@ -206,7 +206,7 @@ function tokenizeShellExample(input: string): string[] {
   let current = "";
   let quote: '"' | "'" | null = null;
   for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]!;
+    const ch = input[i];
     if (quote) {
       if (ch === quote) quote = null;
       else current += ch;

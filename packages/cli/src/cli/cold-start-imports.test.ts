@@ -31,11 +31,11 @@ async function staticClosure(entry: string): Promise<{ modules: string[]; bytes:
   const { outputs } = (result as unknown as { metafile: Metafile }).metafile;
   const names = Object.keys(outputs);
   const byPath = (path: string) => names.find((name) => resolve("/", name) === resolve("/", path));
-  const first = names.find((name) => outputs[name]!.entryPoint && resolve(outputs[name]!.entryPoint!) === entrypoint);
+  const first = names.find((name) => outputs[name].entryPoint && resolve(outputs[name].entryPoint) === entrypoint);
   if (!first) throw new Error(`no output for ${entry}`);
   const reached = new Set([first]);
   for (const name of reached) {
-    for (const edge of outputs[name]!.imports) {
+    for (const edge of outputs[name].imports) {
       const next = edge.kind === "dynamic-import" ? undefined : byPath(edge.path);
       if (next) reached.add(next);
     }
@@ -43,7 +43,7 @@ async function staticClosure(entry: string): Promise<{ modules: string[]; bytes:
   const modules: string[] = [];
   let bytes = 0;
   for (const name of reached) {
-    for (const [path, input] of Object.entries(outputs[name]!.inputs)) {
+    for (const [path, input] of Object.entries(outputs[name].inputs)) {
       if (input.bytesInOutput === 0) continue;
       modules.push(path);
       bytes += input.bytesInOutput;

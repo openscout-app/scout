@@ -23,12 +23,12 @@ export class ScoutCommandUnavailableError extends ScoutCliError {
 /** Read-only resolution. The caller must do this before automatic maintenance. */
 export function resolveReservedScoutExtension(registration: ScoutCommandRegistration, env: NodeJS.ProcessEnv): ScoutExtension {
   const extension = findScoutExtension(registration.name, env);
-  const reason = !extension ? "missing" : extension.removed ? "tombstoned" : extension.refused ? extension.refusalReason ?? "refused" : undefined;
-  if (reason) {
+  if (!extension || extension.removed || extension.refused) {
+    const reason = !extension ? "missing" : extension.removed ? "tombstoned" : extension.refusalReason ?? "refused";
     throw new ScoutCommandUnavailableError(registration.name, reason,
       [extension?.refused, registration.install ?? "Install or repair the matching extension for the selected Scout instance."].filter(Boolean).join(" "));
   }
-  return extension!;
+  return extension;
 }
 
 /** One JSON object on stderr; prose remains guidance, not a machine interface. */

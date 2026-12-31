@@ -60,7 +60,7 @@ test("retired quarantine list returns 0 open records without calling deleted /v1
   const jsonOut = context(true);
   await runQuarantineCommand(jsonOut.value, ["list", "--json"]);
   expect(calls).toBe(0);
-  expect(JSON.parse(jsonOut.output[0]!)).toMatchObject({
+  expect(JSON.parse(jsonOut.output[0])).toMatchObject({
     retired: true,
     records: [],
     status: { openCount: 0, acknowledgedCount: 0, deferredCount: 0, resolvedCount: 0, samples: [] },

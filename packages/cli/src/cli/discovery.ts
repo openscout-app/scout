@@ -1,3 +1,4 @@
+import { required } from "./errors.ts";
 import { extractInstanceFlag } from "../../bin/lifecycle-preflight.mjs";
 import { scoutDiscoveryEnv } from "./discovery-env.ts";
 import { scoutBuiltinValueFlags, scoutCommandHelp } from "./command-help.ts";
@@ -82,7 +83,7 @@ export async function runScoutDiscovery(argv: string[], version: string, env = p
       write(renderScoutHelp(version, detail, detail ? listScoutExtensions(env) : undefined));
     } else {
       const help = scoutCommandHelp(path, version, env);
-      write(json ? JSON.stringify(help) : help.markdown!);
+      write(json ? JSON.stringify(help) : required(help.markdown, "help.markdown"));
     }
     return true;
   }

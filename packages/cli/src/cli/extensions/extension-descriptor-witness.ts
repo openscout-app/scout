@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 /** Test apparatus, not a transport or a qualification predicate. Never imported by the runner. */
 import { spawn } from "node:child_process";
 import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, rmSync } from "node:fs";
@@ -31,13 +32,13 @@ export async function checkReclaimedDescriptors(input: {
     const target = Math.max(0, ...input.former);
     for (let n = 0; n < 256; n++) {
       const fd = openSync(join(input.directory, `probe-${n}`), "wx");
-      files.push({ fd, identity: identity(fd)! });
+      files.push({ fd, identity: required(identity(fd), "identity(fd)") });
       // A sentinel with no qualified backend samples fresh numbers, not a pre-opened bystander.
       if (input.former.length ? fd > target + 8 : files.length >= 128) break;
     }
     if (input.former.some(fd => !files.some(file => file.fd === fd))) throw Error("former pipe number was not reclaimed");
     input.emit?.({ event: "reclaimed", former: input.former, files });
-    if (input.staleClose) closeSync(files.find(file => input.former.includes(file.fd))!.fd);
+    if (input.staleClose) closeSync(required(files.find(file => input.former.includes(file.fd)), "result").fd);
     let collectionObserved = false;
     for (let round = 0; round < (input.collected ? 64 : 8); round++) {
       Bun.gc(true); await Bun.sleep(5);
@@ -86,7 +87,7 @@ export async function runDescriptorReclaimWitness(input: {
       const script = `import{createReadStream,writeSync}from'node:fs';${duplex ? `writeSync(${writeSlot},'request\\n');` : ""}let wire='';for await(const part of createReadStream(null,{fd:${readSlot},autoClose:true}))wire+=part;if(wire!=='response\\n')process.exit(91);`;
       let child: ReturnType<typeof spawn> | null = spawn(process.execPath, ["-e", script], { stdio, env: { HOME: home, PATH: process.env.PATH } });
       const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done, reject) => {
-        child!.once("exit", (code, signal) => done({ code, signal })); child!.once("error", reject);
+        required(child, "child").once("exit", (code, signal) => done({ code, signal })); required(child, "child").once("error", reject);
       });
       let channel = (child.stdio as unknown[])[slot] as Writable | null;
       let reader = duplex ? (child.stdio as unknown[])[slot] as Duplex | null : null;
@@ -108,11 +109,11 @@ export async function runDescriptorReclaimWitness(input: {
         // Exercise stale ownership while the replacement child is still using the same number.
         Bun.gc(true); await Bun.sleep(5); Bun.gc(true);
         if (active.some(port => !same(port.identity, identity(port.fd)))) throw Error("replacement spawn descriptor lost");
-        if (duplex) reader!.on("data", chunk => {
+        if (duplex) required(reader, "reader").on("data", chunk => {
           request += chunk;
-          if (request === "request\n") channel!.end("response\n", () => channel!.destroy());
+          if (request === "request\n") required(channel, "channel").end("response\n", () => required(channel, "channel").destroy());
         });
-        else channel.end("response\n", () => channel!.destroy());
+        else channel.end("response\n", () => required(channel, "channel").destroy());
         const status = await Promise.race([exited, deadline]);
         emit({ event: "reaped", iteration, ...status, request });
         if (status.code !== 0 || duplex && request !== "request\n") throw Error(`exchange failed: ${JSON.stringify(status)}`);

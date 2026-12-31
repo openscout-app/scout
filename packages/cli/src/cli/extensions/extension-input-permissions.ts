@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { selectedScoutExtensionInvocation } from "./extension-context.ts";
 import { normalizeScoutExtensionDestination } from "@openscout/runtime/extensions";
 import { resolveScoutHome } from "@openscout/runtime/config";
@@ -23,7 +24,7 @@ export function runExtensionInputPermissions(context: ScoutCommandContext, args:
   const { binding, extension } = selectedScoutExtensionInput(name, context.env, selection);
   if (action === "inspect") {
     if (args.length !== 2) invalid();
-    context.output.writeValue({ binding, declaration: extension.invocation, originEvidence: "unknown-local", store: scoutExtensionGrantStore(context.env) }, value => `${value.binding.verb}: SCOUT_DIST_KEY; UID ${value.binding.uid}; instance ${value.binding.instance}; root ${value.binding.extensionRoot.path}; unknown/local origin; purpose: ${value.declaration!.credentialInputs![0].purpose}; exact tree ${value.binding.treeDigest}; declaration ${value.binding.declarationDigest}; ${value.binding.destination.origin}${value.binding.destination.basePath}`); return;
+    context.output.writeValue({ binding, declaration: extension.invocation, originEvidence: "unknown-local", store: scoutExtensionGrantStore(context.env) }, value => `${value.binding.verb}: SCOUT_DIST_KEY; UID ${value.binding.uid}; instance ${value.binding.instance}; root ${value.binding.extensionRoot.path}; unknown/local origin; purpose: ${required(value.declaration?.credentialInputs?.[0], "credential input").purpose}; exact tree ${value.binding.treeDigest}; declaration ${value.binding.declarationDigest}; ${value.binding.destination.origin}${value.binding.destination.basePath}`); return;
   }
   if (args.includes("--continuity")) inputRefusal(name, "input_provenance_unverified");
   const flags = new Map<string, string>(); let acknowledged = false;

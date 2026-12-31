@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { openInBrowser } from "./auth.ts";
 
 export function parseLogin([harness, ...args]: string[]) {
@@ -16,7 +16,7 @@ export function parseLogin([harness, ...args]: string[]) {
   let force = false;
   let noOpen = false;
   while (args.length) {
-    const flag = args.shift()!;
+    const flag = required(args.shift(), "args.shift()");
     if (flag === "--no-open") noOpen = true;
     else if (flag === "--force") force = true;
     else if (flag === "--json") continue;
@@ -105,7 +105,7 @@ export async function runLogin(context: ScoutCommandContext, options: ReturnType
     while (["starting", "awaiting_user", "verifying"].includes(login.status)) {
       deadline.throwIfAborted();
       if (!shown && login.status === "awaiting_user") {
-        const url = new URL(login.verificationUrl!);
+        const url = new URL(required(login.verificationUrl, "login.verificationUrl"));
         if (harness === "codex" ? url.href !== "https://auth.openai.com/codex/device" || !/^[A-Z0-9]{4,5}-[A-Z0-9]{4,5}$/.test(login.userCode ?? "")
           : !/^https:\/\/(claude\.ai|console\.anthropic\.com|platform\.claude\.com)\/oauth\/authorize\?/.test(url.href)) {
           throw new ScoutCliError("Invalid login challenge");

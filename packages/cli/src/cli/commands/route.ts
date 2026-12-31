@@ -4,7 +4,7 @@ import { RoutingStore, readRoutingBrokerSource, refreshRoutingIndex, resolveRout
 import type { ObservedSessionRadarRow } from "@openscout/protocol";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
 
 export const ROUTE_HELP = `scout where — advisory local topic routing (does not dispatch or report live status)
@@ -148,7 +148,7 @@ export async function runRouteCommand(context: ScoutCommandContext, args: string
     } else if (command === "status") {
       context.output.writeValue(routingStatus(store), (r) => JSON.stringify(r, null, 2));
     } else if (command === "feedback") {
-      store.feedback({ query, outcome: options.outcome!, chosenTarget: options.target, correctedTo: options.correctedTo });
+      store.feedback({ query, outcome: required(options.outcome, "options.outcome"), chosenTarget: options.target, correctedTo: options.correctedTo });
       context.output.writeValue({ recorded: true }, () => "Where feedback recorded.");
     } else {
       const resolved = resolveRoute(store, query, options);

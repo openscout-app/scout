@@ -1,3 +1,4 @@
+import { required } from "./errors.ts";
 import { ALL_AUTO_MCP_HOSTS } from "./commands/host-setup.ts";
 import { resolveHostPath, type ScoutMcpInstallHost } from "./commands/mcp-install.ts";
 import { directScoutServers, inspectScoutPlugins } from "./mcp-install-wiring.ts";
@@ -213,7 +214,7 @@ export function doctorMeshVersionsCheck(overview: ScoutMeshOverview | null, erro
   const matching = peers.filter((machine) => machine.drift === "match").length;
   const unknown = peers.length - drifted.length - matching;
   const list = drifted.slice(0, 4).map((machine) =>
-    `${machine.host} ${machine.drift} (${formatScoutNodeBuild(machine.build!, { commit: machine.drift === "different" })})`).join(", ");
+    `${machine.host} ${machine.drift} (${formatScoutNodeBuild(required(machine.build, "machine.build"), { commit: machine.drift === "different" })})`).join(", ");
   const update = [
     drifted.some((machine) => machine.drift === "ahead") ? "here" : "",
     drifted.some((machine) => machine.drift === "behind") ? "on each machine that is behind" : "",

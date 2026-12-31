@@ -1,5 +1,5 @@
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { resolve } from "node:path";
 import { SCOUT_WATCHER_ROLE_ID, type WatchStatus } from "@openscout/protocol";
 import { formatWatch, watchRequestFromFlags, type WatchFlags } from "../../lib/watch-flags.ts";
@@ -95,7 +95,10 @@ export function renderRoleCommandHelp(): string {
 
 function takeFlag(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
-  if (idx < 0) return undefined;
+  return idx < 0 ? undefined : flagValue(args, idx, name);
+}
+
+function flagValue(args: string[], idx: number, name: string): string {
   const value = args[idx + 1];
   if (!value || value.startsWith("--")) {
     throw new ScoutCliError(`${name} requires a value`);
@@ -104,7 +107,7 @@ function takeFlag(args: string[], name: string): string | undefined {
 }
 
 function takeFlags(args: string[], name: string): string[] {
-  return args.flatMap((arg, index) => arg === name ? [takeFlag(args.slice(index), name)!] : []);
+  return args.flatMap((arg, index) => arg === name ? [flagValue(args, index, name)] : []);
 }
 
 function hasFlag(args: string[], name: string): boolean {
@@ -302,7 +305,7 @@ export async function runRoleCommand(
     if (options.scope === "agent") throw new ScoutCliError("a watcher needs --mission <workId> or --project <root>");
     const assignment = await assignWatcher(context, {
       watch: watchRequestFromFlags(options.watch, projectRoot ?? context.cwd),
-      scope: options.scope === "mission" ? { kind: "mission", missionId: options.missionId! } : { kind: "project", projectRoot: projectRoot! },
+      scope: options.scope === "mission" ? { kind: "mission", missionId: required(options.missionId, "options.missionId") } : { kind: "project", projectRoot: required(projectRoot, "projectRoot") },
       ...(options.scope === "mission" && projectRoot ? { projectRoot } : {}),
       ...(options.agentId ? { agentId: options.agentId } : {}),
       assignedById: options.assignedById,
@@ -357,9 +360,9 @@ export async function runRoleCommand(
   if (options.command === "assign") {
     const scope =
       options.scope === "mission"
-        ? { kind: "mission" as const, missionId: options.missionId! }
+        ? { kind: "mission" as const, missionId: options.missionId }
         : options.scope === "project"
-          ? { kind: "project" as const, projectRoot: options.projectRoot! }
+          ? { kind: "project" as const, projectRoot: options.projectRoot }
           : { kind: "agent" as const };
     const data = await requestRoleJson<{ assignment: Record<string, unknown> }>(
       context,

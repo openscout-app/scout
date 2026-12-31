@@ -428,7 +428,7 @@ describe("providers command", () => {
       role: "implementation",
     });
 
-    const assignment = map.assignments[0]!;
+    const assignment = map.assignments[0];
     expect(assignment).toMatchObject({
       modelLabel: "Sonnet 5.5",
       route: { providerId: "claude" },
@@ -489,7 +489,7 @@ describe("providers command", () => {
       bias: "capability",
     });
 
-    const assignment = map.assignments[0]!;
+    const assignment = map.assignments[0];
     expect(assignment).toMatchObject({ modelLabel: "GPT-6 Luna", quotaRisk: true });
     expect(assignment.alternatives[0]).toMatchObject({
       label: "Haiku 5.5",
@@ -541,7 +541,7 @@ describe("providers command", () => {
     });
 
     expect(paths).toEqual(["/v1/provider-quotas?limit=200&refresh=1"]);
-    expect(JSON.parse(stdout[0]!).refresh).toBe("unsupported");
+    expect(JSON.parse(stdout[0]).refresh).toBe("unsupported");
     const report = JSON.parse(stdout.join("\n"));
     expect(report).toMatchObject({
       generatedAt: GENERATED_AT,

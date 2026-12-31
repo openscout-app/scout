@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -178,7 +179,7 @@ describe("scout uninstall", () => {
     expect(serviceCalls).toBe(1);
     expect(existsSync(join(home, "Applications", "Scout.app"))).toBe(false);
     expect(calls).toContainEqual(["/fake/bin/bun", "remove", "-g", "@openscout/scout"]);
-    expect(results.filter((row) => row.status !== "missing").at(-1)!.id).toBe("package");
+    expect(required(results.filter((row) => row.status !== "missing").at(-1), "result").id).toBe("package");
 
     // code and config
     for (const gone of [
@@ -335,11 +336,11 @@ describe("scout uninstall", () => {
         run: (command, args) => {
           calls.push([command, ...args]);
           if (command === "plutil" && args[1] === "Label") {
-            const label = /label:(\S+)/.exec(readFileSync(args.at(-1)!, "utf8"))?.[1];
+            const label = /label:(\S+)/.exec(readFileSync(required(args.at(-1), "args.at(-1)"), "utf8"))?.[1];
             return label ? { status: 0, stdout: `${label}\n`, stderr: "" } : { status: 1, stdout: "", stderr: "Could not extract value" };
           }
           if (command === "plutil") {
-            const id = /id:(\S+)/.exec(readFileSync(args.at(-1)!, "utf8"))?.[1] ?? "";
+            const id = /id:(\S+)/.exec(readFileSync(required(args.at(-1), "args.at(-1)"), "utf8"))?.[1] ?? "";
             return { status: 0, stdout: `${id}\n`, stderr: "" };
           }
           if (command === "launchctl" && args[1]?.endsWith("/dev.openscout")) {

@@ -31,7 +31,7 @@ describe("scout scope CLI", () => {
     // Simulates parseScoutArgv stripping --json and setting context.outputMode = "json"
     const jsonCtx = makeTestContext("json");
     await runScopeCommand(jsonCtx.context, ["validate", "repo.* & platform.ios"]);
-    const parsed = JSON.parse(jsonCtx.out[0]!);
+    const parsed = JSON.parse(jsonCtx.out[0]);
     expect(parsed.ok).toBe(true);
     expect(parsed.normalized).toBe("repo.* & platform.ios");
   });
@@ -94,13 +94,13 @@ describe("scout scope CLI", () => {
 
       const matchCtx = makeTestContext();
       await runScopeCommand(matchCtx.context, ["match", "repo.* & platform.ios & lang.typescript & kind.bug", "--json"]);
-      const matched = JSON.parse(matchCtx.out[0]!);
+      const matched = JSON.parse(matchCtx.out[0]);
       expect(matched.live.prs).toHaveLength(1);
       expect(matched.live.prs[0].number).toBe(7);
 
       const matCtx = makeTestContext();
       await runScopeCommand(matCtx.context, ["materialize", "ios-ts-bugs", "--preview", "--json"]);
-      const mat = JSON.parse(matCtx.out[0]!);
+      const mat = JSON.parse(matCtx.out[0]);
       expect(mat.preview).toBe(true);
       expect(mat.published).toBe(false);
       expect(mat.ran).toBe(true);

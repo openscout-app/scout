@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -45,7 +46,7 @@ describe("the last conversation", () => {
     const turns = Array.from({ length: 25 }, (_, i) => ({ question: `q${i}`, answer: `a${i}` }));
     saveGuideConversation(turns, process.env, 1_000);
     expect(guideHistoryPath()).toBe(join(home, "guide", "last.json"));
-    const saved = readGuideConversation()!;
+    const saved = required(readGuideConversation(), "readGuideConversation");
     expect(saved.savedAt).toBe(1_000);
     expect(saved.turns.map(turn => turn.question)).toEqual(turns.slice(5).map(turn => turn.question));
   });
@@ -91,8 +92,8 @@ describe("your commands", () => {
       calls.push([run, args, options.cwd]);
       return { code: 0, output: "hi there\n", timedOut: false };
     });
-    let cli = command!.cli;
-    const out = await command!.run({ ...io("there now"), setCli: value => { cli = value; } });
+    let cli = required(command, "command").cli;
+    const out = await required(command, "command").run({ ...io("there now"), setCli: value => { cli = value; } });
     expect(calls).toEqual([["echo hi", ["there", "now"], "/tmp"]]);
     expect(cli).toBe("echo hi there now");
     expect(out.map(row => row.map(([text]) => text).join(""))).toEqual(["hi there"]);
@@ -100,10 +101,10 @@ describe("your commands", () => {
 
   test("a real shell gets $@, and colour and failures read plainly", async () => {
     const [command] = quickGuideCommands({ hello: 'printf "\\033[31mred\\033[0m %s\\n" "$1"; exit 3' }, []);
-    const out = await command!.run(io("world"));
+    const out = await required(command, "command").run(io("world"));
     expect(out.map(row => row.map(([text]) => text).join(""))).toEqual(["red world", "Exited with 3."]);
-    expect(quickLines({ code: 0, output: "", timedOut: false })[0]![0]![0]).toBe("Done, no output.");
-    expect(quickLines({ code: null, output: "x", timedOut: true }).at(-1)![0]![0]).toContain("Stopped after");
+    expect(quickLines({ code: 0, output: "", timedOut: false })[0][0][0]).toBe("Done, no output.");
+    expect(required(quickLines({ code: null, output: "x", timedOut: true }).at(-1), "quickLines")[0][0]).toContain("Stopped after");
   });
 
   test("picking a model keeps them in user.json", () => {
@@ -115,7 +116,7 @@ describe("your commands", () => {
 });
 
 describe("the full-screen guide opens on what it was given", () => {
-  const commands: GuideCommand[] = [findGuideCommand("resume")!];
+  const commands: GuideCommand[] = [required(findGuideCommand("resume"), "findGuideCommand")];
 
   function guide(opening: Parameters<typeof startGuideApp>[0]["opening"], resume: (show: (turns: { question: string; answer: string }[]) => void) => string | null = () => null) {
     let app!: ReturnType<typeof createTestApp>;

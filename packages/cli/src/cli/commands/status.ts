@@ -248,10 +248,11 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
   try {
     work = await readWorkStatuses(options);
   } catch (error) {
-    const canFallbackToRemote = Boolean(options.ref) && !hasLocalFilters
+    const { ref } = options;
+    const canFallbackToRemote = ref && !hasLocalFilters
       && error instanceof ScoutCliError
       && error.message.startsWith("no work found for ");
-    if (canFallbackToRemote && await tryRemoteTask(context, options.ref!)) return;
+    if (canFallbackToRemote && await tryRemoteTask(context, ref)) return;
     throw error;
   }
   const result = {

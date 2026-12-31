@@ -11,7 +11,7 @@ import { SQLiteControlPlaneStore } from "../../../runtime/src/sqlite-store.ts";
 import { applyWorkMigrationPreflight } from "../../../runtime/src/spine/work-commit.ts";
 
 import { createScoutCommandContext } from "./context.ts";
-import { ScoutCliError } from "./errors.ts";
+import { required, ScoutCliError } from "./errors.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "./uptodate.ts";
 import { parseWorkCommandArgs } from "./commands/work.ts";
 import {
@@ -308,7 +308,7 @@ describe("scout work cutover --apply and --rollback", () => {
 
     const rolled = await run(fixture, ["--rollback", "--confirm"]);
     expect(rolled).toMatchObject({ changed: true, exitCode: 0, refusal: null, rollback: { outcome: "rolled_back" } });
-    const reverse = rolled.status.migration!.reverseWatermark;
+    const reverse = required(rolled.status.migration, "rolled.status.migration").reverseWatermark;
     expect(rolled.status.migration).toEqual({ phase: "rolled_back", sourceWatermark: 3_000, reverseWatermark: reverse });
     expect(reverse).toBeGreaterThan(0);
     const rolledText = renderWorkCutoverResult(rolled);

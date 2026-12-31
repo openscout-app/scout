@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(required(tempDirs.pop(), "tempDirs.pop()"), { recursive: true, force: true });
   }
 });
 
@@ -185,7 +186,7 @@ describe("scout crew CLI", () => {
     const declare = (watchers: unknown[]) => writeFileSync(projectCrew, JSON.stringify({ version: 1, watchers }));
     declare(["design-watcher"]);
 
-    const requests: Array<{ path: string; body?: any }> = [];
+    const requests: Array<{ path: string; body?: Record<string, unknown> }> = [];
     let assigned: Array<Record<string, unknown>> = [];
     const server = Bun.serve({
       port: 0, hostname: "127.0.0.1",
@@ -218,7 +219,7 @@ describe("scout crew CLI", () => {
       expect(requests).toEqual([]);
 
       expect((await run(["arm"])).armed).toHaveLength(1);
-      expect(requests.find((entry) => entry.path === "/v1/roles/assignments" && entry.body)!.body).toMatchObject({
+      expect(required(requests.find((entry) => entry.path === "/v1/roles/assignments" && entry.body), "result").body).toMatchObject({
         roleId: "watcher", watch: { setup: "design-watcher" }, scope: { kind: "project", projectRoot: repo }, source: "crew",
       });
 

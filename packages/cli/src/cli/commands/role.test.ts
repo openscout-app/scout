@@ -48,14 +48,14 @@ describe("scout role for watchers", () => {
       const text = await role("assign", "--role", "watcher", "--setup", "design", "--project", ".", "--every", "4h",
         "--anchor", "/repo/STORY.md", "--anchor", "https://example.com/take", "--path", "src/ui", "--path", "docs");
       expect(text).toContain("Watching /repo (role-1)");
-      expect(requests[0]!.body).toMatchObject({
+      expect(requests[0].body).toMatchObject({
         roleId: "watcher", scope: { kind: "project", projectRoot: "/repo" }, enforceSingleHolder: true,
         watch: { setup: "design", every: "4h", anchors: ["STORY.md", "https://example.com/take"], paths: ["src/ui", "docs"] },
       });
-      expect(requests[0]!.body).not.toHaveProperty("agentId");
+      expect(requests[0].body).not.toHaveProperty("agentId");
 
       await role("assign", "--role", "watcher", "--mission", "work-1", "--project", "/other", "--session", "warm", "--execution-mode", "workload", "--allow-multiple");
-      expect(requests[1]!.body).toMatchObject({
+      expect(requests[1].body).toMatchObject({
         scope: { kind: "mission", missionId: "work-1" }, projectRoot: "/other", watch: { session: "warm", executionMode: "workload" }, enforceSingleHolder: false,
       });
     });

@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 /**
  * The guide's user commands: `guide.commands` in user.json, each a slash
  * command that runs a shell command in the current folder without asking the
@@ -60,7 +61,7 @@ export function quickGuideCommands(config: QuickCommands, builtins: GuideCommand
 
 export function quickLines(result: { code: number | null; output: string; timedOut: boolean }): Line[] {
   const rows = plainOutput(result.output).split("\n");
-  while (rows.length && !rows.at(-1)!.trim()) rows.pop();
+  while (rows.length && !rows[rows.length - 1].trim()) rows.pop();
   const out: Line[] = rows.slice(0, MAX_LINES).map(row => [t(row, "smoke")]);
   if (rows.length > MAX_LINES) out.push(line(`… ${rows.length - MAX_LINES} more lines`, "ash"));
   if (result.timedOut) out.push(line(`Stopped after ${TIMEOUT_MS / 1000} s.`, "fault"));
@@ -90,7 +91,7 @@ const runShell: QuickRun = (run, args, { cwd, env }) => new Promise(resolve => {
   child.stderr.on("data", take);
   const timer = setTimeout(() => {
     timedOut = true;
-    try { process.kill(-child.pid!, "SIGTERM"); } catch { child.kill("SIGTERM"); }
+    try { process.kill(-required(child.pid, "child.pid"), "SIGTERM"); } catch { child.kill("SIGTERM"); }
   }, TIMEOUT_MS);
   child.on("error", error => { clearTimeout(timer); resolve({ code: 127, output: `${output}${error.message}\n`, timedOut }); });
   child.on("close", code => { clearTimeout(timer); resolve({ code, output, timedOut }); });

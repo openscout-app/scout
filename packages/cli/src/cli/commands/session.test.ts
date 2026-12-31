@@ -30,7 +30,7 @@ async function runSessionJson(args: string[], cwd = "/Users/test/dev/openscout")
   await runSessionCommand(context, args);
 
   expect(lines).toHaveLength(1);
-  return JSON.parse(lines[0]!) as Record<string, unknown>;
+  return JSON.parse(lines[0]) as Record<string, unknown>;
 }
 
 describe("runSessionCommand intake", () => {
@@ -185,7 +185,7 @@ describe("runSessionCommand intake", () => {
 
       await runSessionCommand(context, ["list", "--backend", "zellij"]);
 
-      const payload = JSON.parse(lines[0]!) as { count: number; sessions: Array<{ sourceSessionId: string }> };
+      const payload = JSON.parse(lines[0]) as { count: number; sessions: Array<{ sourceSessionId: string }> };
       expect(payload.count).toBe(1);
       expect(payload.sessions[0]?.sourceSessionId).toBe("claude-session-123");
     } finally {

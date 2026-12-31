@@ -76,7 +76,7 @@ async function runCommandJson(
   await handler(context, input.args ?? []);
 
   expect(lines).toHaveLength(1);
-  return JSON.parse(lines[0]!);
+  return JSON.parse(lines[0]);
 }
 
 describe("runEnvCommand", () => {

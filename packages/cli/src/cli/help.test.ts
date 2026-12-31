@@ -110,7 +110,7 @@ test("runScoutDiscovery handles top-level --help/-h/--detail directly without sw
       expect(out[0]).toContain("Coordinate & Swarms:");
     } else {
       expect(out[0]).toContain("scout test — coordinate local AI agents");
-      expect(out[0]!.split("\n").length).toBeLessThan(36);
+      expect(out[0].split("\n").length).toBeLessThan(36);
     }
   }
 

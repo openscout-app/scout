@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 /**
  * The guide's slash commands: one registry, grouped by the question each
  * answers. A command reads what Scout already knows and returns toned lines;
@@ -140,8 +141,9 @@ export function guideCatalog(harnesses: GuideHarness[]): GuideCatalog {
 }
 
 function pick(io: GuideIO, next: GuideAgentChoice, note?: string): Line[] {
-  const before = io.agent!.get();
-  io.agent!.set(next);
+  const agent = required(io.agent, "io.agent");
+  const before = agent.get();
+  agent.set(next);
   (io.deps.saveChoice ?? saveGuideChoice)(next);
   io.setCli?.(["scout", `--model ${next.model}`, ...(next.effort ? [`--effort ${next.effort}`] : [])].join(" "));
   const out: Line[] = [[t("Next answers come from "), t(guideChoiceLabel(next), "ember"), t(".")]];
@@ -200,14 +202,15 @@ async function chooseModel(io: GuideIO, harnesses: GuideHarness[], catalog: Guid
     label: o.model, group: o.harness,
     current: o.harness === current.harness && o.model === current.model,
   }));
-  const index = await io.choose!("Model", rows, Math.max(0, rows.findIndex(row => row.current)));
+  const choose = required(io.choose, "io.choose").bind(io);
+  const index = await choose("Model", rows, Math.max(0, rows.findIndex(row => row.current)));
   if (index === null) return kept();
   const chosen = options[index];
   const levels = catalog[chosen.harness]?.efforts ?? [];
   let effort: string | undefined;
   if (levels.length) {
     const { rows: levelRows, initial } = effortRows({ ...chosen }, levels, current);
-    const level = await io.choose!(`Effort for ${chosen.model}`, levelRows, initial);
+    const level = await choose(`Effort for ${chosen.model}`, levelRows, initial);
     if (level === null) return kept();
     effort = level === 0 ? undefined : levels[level - 1];
   }

@@ -60,7 +60,7 @@ export function projectScoutExtensionContext(input: {
   if (!Number.isSafeInteger(s.uid) || s.uid < 0 || !isAbsolute(s.home) || !isAbsolute(s.cwd)
     || cli.cwd !== s.cwd || !layout.name || (layout.isProd !== (layout.name === "prod"))) fail();
   const raw = (keys: string[], fallback?: string) => keys.map(key => env[key]?.trim()).find(Boolean) ?? fallback;
-  const path = (keys: string[], fallback: string) => resolve(s.cwd, raw(keys, fallback)!);
+  const path = (keys: string[], fallback: string) => resolve(s.cwd, raw(keys) ?? fallback);
   const controlHome = path(["OPENSCOUT_CONTROL_HOME"], layout.controlHome);
   const configuration: Record<string, Record<string, { present: boolean; source: string | null; value: string | null }>> = {};
   for (const id of invocation.requires) {
@@ -68,7 +68,7 @@ export function projectScoutExtensionContext(input: {
     const fields = CONFIG[id]; if (!fields) fail();
     const entries: typeof configuration[string] = {};
     for (const [field, keys] of Object.entries(fields)) {
-      const source = (keys as readonly string[]).find((key: string) => env[key]?.trim()); const value = source ? env[source]!.trim() : null;
+      const source = (keys as readonly string[]).find((key: string) => env[key]?.trim()); const value = source ? env[source]?.trim() ?? null : null;
       if (value !== null && (!safeText(value)
         || (["endpoint", "relayUrl", "mobileRelayUrl", "viteUrl", "publicOrigin"].includes(field) && !safeUrl(value))
         || (field === "trustedOrigins" && !value.split(",").every(item => safeUrl(item.trim()))))) fail();
@@ -76,6 +76,7 @@ export function projectScoutExtensionContext(input: {
     }
     configuration[id] = entries;
   }
+  const scoutHome = raw(["OPENSCOUT_SCOUT_HOME"]);
   const internalUrl = raw(["OPENSCOUT_BROKER_INTERNAL_URL"]) ?? null;
   if (!safeUrl(input.brokerUrl) || (internalUrl !== null && !safeUrl(internalUrl))) fail();
   const ports = { ...layout.ports, broker: input.ports?.broker ?? layout.ports.broker, web: input.ports?.web ?? layout.ports.web, pairingBridge: input.ports?.pairing ?? layout.ports.pairingBridge };
@@ -91,12 +92,12 @@ export function projectScoutExtensionContext(input: {
       scoutHome: resolve(s.cwd, resolveScoutHome({ env, home: s.home })), runtimeScoutHome: path(["OPENSCOUT_SCOUT_HOME"], layout.scoutHome), openScoutHome: path(["OPENSCOUT_HOME"], layout.openscoutHome),
       supportDirectory: path(["OPENSCOUT_SUPPORT_DIRECTORY"], layout.supportDirectory), controlHome,
       controlPlaneDb: path(["OPENSCOUT_CONTROL_PLANE_DB"], join(controlHome, "control-plane.sqlite")),
-      pairingHome: path(["OPENSCOUT_PAIRING_HOME", "SCOUT_PAIRING_HOME", "OPENSCOUT_PAIRING_DIR"], raw(["OPENSCOUT_SCOUT_HOME"]) ? join(raw(["OPENSCOUT_SCOUT_HOME"])!, "pairing") : layout.pairingHome),
+      pairingHome: path(["OPENSCOUT_PAIRING_HOME", "SCOUT_PAIRING_HOME", "OPENSCOUT_PAIRING_DIR"], scoutHome ? join(scoutHome, "pairing") : layout.pairingHome),
       relayHub: path(["OPENSCOUT_RELAY_HUB"], layout.relayHub), setupCwd: path(["OPENSCOUT_SETUP_CWD"], s.cwd),
     }, extensions: { ...extension, readRoots: [...extension.readRoots] },
     broker: { controlUrl: input.brokerUrl, internalUrl, socketPath: path(["OPENSCOUT_BROKER_SOCKET_PATH"], layout.brokerSocketPath) },
     services: { appSocket: path(["OPENSCOUT_APP_SOCKET"], layout.appSocketPath), probesSocket: path(["OPENSCOUT_PROBES_SOCKET"], layout.probesSocketPath),
-      label: raw(["OPENSCOUT_SERVICE_LABEL", "OPENSCOUT_BROKER_SERVICE_LABEL"], layout.isProd && raw(["OPENSCOUT_BROKER_SERVICE_MODE"])?.toLowerCase() === "custom" ? "app.openscout.custom" : layout.serviceLabel)!, systemdUnit,
+      label: raw(["OPENSCOUT_SERVICE_LABEL", "OPENSCOUT_BROKER_SERVICE_LABEL"], layout.isProd && raw(["OPENSCOUT_BROKER_SERVICE_MODE"])?.toLowerCase() === "custom" ? "app.openscout.custom" : layout.serviceLabel), systemdUnit,
       mode, ports }, configuration, credentialInputs: [] as ExtensionInputMetadata[],
   };
   const stringsSafe = (value: unknown): boolean => typeof value === "string" ? safeText(value)

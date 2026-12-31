@@ -56,7 +56,7 @@ test("exact and reference handles resolve and ambiguous bindings fail closed", (
   expect(() => selectWorkStatuses(rows, parseStatusCommandOptions(["missing"]))).toThrow("no work found");
   // A miss says where a handle comes from and how to list what is known.
   expect(() => selectWorkStatuses(rows, parseStatusCommandOptions(["missing"]))).toThrow("scout status --all");
-  expect(() => selectWorkStatuses([...rows, { ...rows[0]!, id: "another" }], parseStatusCommandOptions(["ref:binding"]))).toThrow("ambiguous");
+  expect(() => selectWorkStatuses([...rows, { ...rows[0], id: "another" }], parseStatusCommandOptions(["ref:binding"]))).toThrow("ambiguous");
 });
 
 test("a Spine read failure reports the failure and unknown work status", async () => {
@@ -128,7 +128,7 @@ test("flight status exposes observed assignee and broker-captured final answer",
     flights: { flt: { id: "flt", invocationId: "inv", requesterId: "parent", targetAgentId: "child", state: "completed",
       output: "Done: https://github.com/openscout-app/scout/pull/123" } },
   });
-  const row = buildWorkStatuses(snapshot)[0]!;
+  const row = buildWorkStatuses(snapshot)[0];
   expect(row.assignee).toEqual({ harness: "codex", model: "gpt-test", cwd: "/work/project", pid: 123, sessionId: "native" });
   expect(row.answer).toContain("/pull/123");
 });

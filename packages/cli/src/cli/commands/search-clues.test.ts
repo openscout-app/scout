@@ -137,7 +137,7 @@ test("a fresh clue is returned with its provenance and verdict", async () => {
     source: ["task:inv-4821"],
     body: "**Cut:** the return transport needle.",
   });
-  expect(Date.parse(result.hits[0]!.expires) - Date.parse(result.hits[0]!.written)).toBe(7 * DAY);
+  expect(Date.parse(result.hits[0].expires) - Date.parse(result.hits[0].written)).toBe(7 * DAY);
 
   const text = await run(["needle", "--source=clues"], { json: false });
   expect(text).toContain('1 clue(s) for "needle"');
