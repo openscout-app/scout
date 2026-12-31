@@ -31,7 +31,7 @@ def signed_card(endpoints=("https://mini.tail.ts.net:43111", "http://127.0.0.1:4
 
 def bootstrap_claim(card=None):
     card = card or signed_card()
-    return {"mode": "direct", "allowed_targets": ["scout.main"], "expires_at": "2026-10-28T00:00:00.000Z",
+    return {"mode": "direct", "allowed_targets": ["scout.main"], "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 86400)),
             "bootstrap": {"protocol": "scout-guest/1", "grantId": "grant-1", "nodeId": "mini", "nodeKeyId": key_id(NODE_KEY), "card": card}}
 
 
