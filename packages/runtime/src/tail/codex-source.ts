@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { readdirSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
+import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import { CodexRealtime, decodeRealtimeItem, codexTaskCompleteError, compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
@@ -47,6 +50,70 @@ const TOOL_CALL_STATE_KEY = "codexToolCallsById";
 const TOOL_CALL_STATE_LIMIT = TAIL_TOOL_CALL_STATE_LIMIT;
 const HEAD_READ_BYTES = 512 * 1024;
 const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
+
+type ShellWrite = { path: string; suffix?: true; append: boolean; bytes: number; sha256: string };
+type ShellCompletion = { type?: string; item?: {
+  type?: string; status?: string; exit_code?: number; command?: unknown; cwd?: unknown;
+} };
+const shellSourceFile = /\.(?:[cm]?[jt]sx?|sh|swift|mm?|[ch](?:pp|xx)?|cc|go|rs|py|css|html|kt|java|rb|vue|svelte)$/;
+
+// Preserve evidence beyond the raw string cap without forwarding a script,
+// file contents, stdout or environment. Only a quoted delimiter gives us
+// literal bytes. An unresolved cd supplies a suffix, never a directory guess.
+export function literalShellWrites(event: TailEvent): ShellWrite[] {
+  const p = (event.raw as { payload?: ShellCompletion } | undefined)?.payload;
+  const item = p?.item;
+  if (p?.type !== "item_completed" || item?.type !== "CommandExecution" ||
+      item.status !== "completed" || item.exit_code !== 0 || typeof item.cwd !== "string" ||
+      typeof event.cwd !== "string" || !isAbsolute(event.cwd)) return [];
+  const argv = item.command;
+  const text = Array.isArray(argv) && argv.length === 3 && typeof argv[0] === "string" &&
+    /(?:^|\/)(?:sh|bash|zsh)$/.test(argv[0]) && typeof argv[1] === "string" && /^-[a-z]*c$/.test(argv[1])
+    ? argv[2] : argv;
+  if (typeof text !== "string" || text.length > 40_000 || !text.includes("<<") || !text.includes("cat")) return [];
+  let cwd: string | undefined;
+  try { cwd = item.cwd.startsWith("file:") ? fileURLToPath(item.cwd) : item.cwd; } catch { return []; }
+  if (!isAbsolute(cwd)) return [];
+
+  const writes: ShellWrite[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length && writes.length < 8; i++) {
+    const line = lines[i]!;
+    // Ignore the contents of *all* here-documents, even on other verbs.
+    // Stop at unsupported syntax instead of parsing a partial body as shell.
+    let step = line;
+    let body: string | undefined;
+    if (line.includes("<<")) {
+      const delimiter = /<<\s*(['"]?)(\w+)\1(?=\s|$)/u.exec(line);
+      if (!delimiter || line.indexOf("<<") !== line.lastIndexOf("<<")) break;
+      const end = lines.indexOf(delimiter[2]!, i + 1);
+      if (end < 0) break;
+      if (delimiter[1] && end > i + 1) body = lines.slice(i + 1, end).join("\n") + "\n";
+      i = end;
+      step = line.replace(delimiter[0], " ");
+    }
+    // No shell evaluation. Only literal cd arguments preserve a known base.
+    const parts = step.split(/&&|;/u);
+    for (const part of parts) {
+      if (!/^\s*(?:cd|pushd|popd|source|\.)(?:\s|$)/u.test(part)) continue;
+      const to = /^\s*cd\s+(?:--\s+)?(['"]?)([\w@.+/-]+)\1\s*$/u.exec(part)?.[2];
+      cwd = to && (cwd || isAbsolute(to)) ? resolve(cwd ?? "/", to) : undefined;
+    }
+    if (!body) continue;
+    const redirect = /^\s*(?:\/bin\/)?cat\s*(>>?)\s*(['"]?)([\w@.+/-]+)\2\s*$/u.exec(parts.at(-1)!);
+    if (!redirect) continue;
+    const token = redirect[3]!;
+    if (token.split("/").includes("..")) continue;
+    const suffix = !cwd && !isAbsolute(token);
+    const path = suffix ? token.replace(/^\.\//, "") : relative(event.cwd, resolve(cwd ?? "/", token));
+    if (!path || path.length > 256 || !shellSourceFile.test(path) || !/^[\w@.+/-]+$/.test(path) ||
+        path.split("/").some(s => !s || s.startsWith(".") || /^(?:credentials?|secrets?|tokens?|passwords?|private[-_]?key)(?:[.-]|$)/i.test(s)) ||
+        redactSecrets(path) !== path || redactSecrets(body) !== body) continue;
+    writes.push({ path, ...(suffix ? { suffix: true as const } : {}), append: redirect[1] === ">>",
+      bytes: Buffer.byteLength(body), sha256: createHash("sha256").update(body).digest("hex") });
+  }
+  return writes;
+}
 
 type TranscriptMetadata = { cwd: string | null; sessionId: string | null; parentSessionId?: string | null; agentNickname?: string | null };
 
