@@ -3,14 +3,14 @@ language: TypeScript
 severity: error
 message: "Do not cast to any -- narrow at the boundary or use a discriminated union."
 rule:
-  pattern: $EXPR as any
+  pattern: "$EXPR as any"
 ---
 id: no-empty-catch
 language: TypeScript
 severity: error
 message: "Do not swallow errors in an empty catch block."
 rule:
-  pattern: catch ($ERR) {}
+  pattern: "catch ($ERR) {}"
 ---
 id: no-non-null-assertion
 language: TypeScript
@@ -24,4 +24,4 @@ language: TypeScript
 severity: warning
 message: "Avoid 3+ boolean parameters; use a discriminated union instead."
 rule:
-  pattern: function $NAME($A: boolean, $B: boolean, $C: boolean, $$$) { $$$ }
+  pattern: "function $NAME($A: boolean, $B: boolean, $C: boolean, $$$) { $$$ }"
