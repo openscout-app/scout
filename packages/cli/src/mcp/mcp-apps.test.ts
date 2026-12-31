@@ -1,5 +1,7 @@
 import { planOf } from "./apps/plan.ts";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { getScoutdProbeClient, ScoutdExecResponseError, setExecSystemSpawnForTests } from "@openscout/runtime/system-probes";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -471,6 +473,55 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       }
       expect(opened).toHaveLength(count);
     } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test.skipIf(process.platform !== "darwin" && process.platform !== "linux")("Radar hands the Sessions URL to the browser even when the file service is running", async () => {
+    const origin = "http://127.0.0.1:24410";
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: tmpdir(),
+      env: { ...offlineBroker, OPENSCOUT_WEB_PUBLIC_ORIGIN: origin, DISPLAY: ":1" },
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([server.connect(b), client.connect(a)]);
+    const card = await openCardPage("radar.html", {
+      name: "Codex", manualTimers: true, callTool: input => client.callTool(input),
+    });
+    // Keep the default MCP opener. Only replace the process and daemon boundaries.
+    const daemon = spyOn(getScoutdProbeClient(), "requestExecVerb")
+      .mockRejectedValue(new ScoutdExecResponseError("targetPath must be absolute", { code: "invalid_request" }));
+    const launches: string[][] = [];
+    let exitCode = 0;
+    setExecSystemSpawnForTests((file, args = []) => {
+      launches.push([file, ...args]);
+      const child = Object.assign(new EventEmitter(), { exitCode, kill: () => true, unref() {} });
+      queueMicrotask(() => child.emit("close", exitCode, null));
+      return child;
+    });
+    try {
+      await card.result({ _meta: { "openscout/web": origin }, structuredContent: { sessions: [], total: 0 } });
+      expect(launches).toHaveLength(0);
+      await card.row("open:/sessions");
+      const url = origin + "/sessions";
+      const argv = process.platform === "darwin" ? ["/usr/bin/open", "-u", url] : ["xdg-open", url];
+      expect(launches).toEqual([argv]);
+      expect(card.text()).not.toContain("Copy link");
+
+      exitCode = 1;
+      await card.row("open:/sessions");
+      expect(launches).toEqual([argv, argv]);
+      expect(card.text()).toContain("Copy link");
+      await card.press("copy-link");
+      expect(card.clipboard).toEqual([url]);
+      expect(card.links).toEqual([]);
+      expect(daemon).not.toHaveBeenCalled();
+    } finally {
+      setExecSystemSpawnForTests(null);
+      daemon.mockRestore();
+      card.close();
       await client.close();
       await server.close();
     }
