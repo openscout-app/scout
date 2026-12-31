@@ -312,7 +312,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
             ? 502
             : result.code === "invalid_prompt"
               ? 400
-              : result.code === "ui_policy_denied"
+              : result.code === "ui_policy_denied" || result.code === "external_cloud_approval_required"
                 ? 403
                 : 409;
       json(response, status, result);
@@ -449,7 +449,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
             ? 502
             : result.code === "invalid_prompt"
               ? 400
-              : result.code === "ui_policy_denied"
+              : result.code === "ui_policy_denied" || result.code === "external_cloud_approval_required"
                 ? 403
                 : 409;
       json(response, status, result);
@@ -639,7 +639,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
             ? 502
             : result.code === "invalid_prompt" || result.code === "invalid_intent"
               ? 400
-              : result.code === "ui_policy_denied" || result.code === "forbidden"
+              : result.code === "ui_policy_denied" || result.code === "external_cloud_approval_required" || result.code === "forbidden"
                 ? 403
                 : 409;
       json(response, status, result);

@@ -1,8 +1,9 @@
 /**
  * Delivery failed for a reason that says nothing bad about the endpoint's
  * process: the harness is alive but cannot work (logged out), Scout refused
- * to type into a live session that is not the one the ask named, or an ask
- * could not be delivered into the place a session is open. The flight fails
+ * to type into a live session that is not the one the ask named, an ask
+ * could not be delivered into the place a session is open, or the operator has
+ * not approved it. The flight fails
  * with the reason; the endpoint keeps its pre-invocation state so later asks
  * still route to it.
  */
@@ -24,7 +25,9 @@ export type DeliveryBlockedStage =
   /** The session was closed after the ask was typed and before it answered. */
   | "in_place_session_closed"
   /** The ask names the session that sent it. */
-  | "in_place_self";
+  | "in_place_self"
+  /** The cloud session was started outside Scout and the operator has not approved this turn. */
+  | "external_cloud_approval_required";
 
 export class DeliveryBlockedError extends Error {
   readonly code = "DELIVERY_BLOCKED";

@@ -39,6 +39,7 @@ import {
   pendingPermissionsView,
 } from "./broker-permission-service.js";
 import { parsePermissionDesktopReport } from "./permission-alerts.js";
+import { CloudSteerApprovalError } from "./cloud-steer-approvals.js";
 import { DecisionAnswerError } from "./broker-decision-cards.js";
 import { radarQuery } from "./memory/radar-service.js";
 import {
@@ -904,6 +905,25 @@ export async function handlePermissionRoute(ctx: BrokerRouteContext): Promise<bo
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended", sessionOpen: error.sessionOpen });
       else json(response, error instanceof PermissionDeliveryUnconfirmedError ? 502 : 409, { error: message, outcome: error instanceof PermissionDeliveryUnconfirmedError ? "unconfirmed" : "refused" });
+    }
+    return true;
+  }
+  if (method === "POST" && url.pathname === "/v1/cloud-steer-approvals") {
+    if (ctx.localCallerRefused()) { json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return true; }
+    if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return true; }
+    if (!deps.cloudSteerApprovals) { json(response, 503, { error: "cloud_steer_approvals_unavailable" }); return true; }
+    try {
+      const body = await readRequestBody<{ requesterId?: unknown; sessionId?: unknown; prompt?: unknown; ttlMs?: unknown }>(request);
+      if (typeof body.requesterId !== "string" || typeof body.sessionId !== "string" || typeof body.prompt !== "string"
+        || (body.ttlMs !== undefined && typeof body.ttlMs !== "number")) {
+        throw new CloudSteerApprovalError("requesterId, sessionId and prompt are required; ttlMs is a number of milliseconds.");
+      }
+      const attribution = brokerAttributionFor({ claimedActorId: "operator", context: request.transportContext,
+        personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+      json(response, 201, { approval: deps.cloudSteerApprovals.mint(
+        { requesterId: body.requesterId, sessionId: body.sessionId, prompt: body.prompt }, attribution, body.ttlMs) });
+    } catch (error) {
+      badRequest(response, error);
     }
     return true;
   }

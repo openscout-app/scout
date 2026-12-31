@@ -1107,7 +1107,8 @@ test("a refused steer tells the asker how to go on and records no follow-up", as
 
 test("ask with ref + steer routes to the mid-turn steer handler without loosening non-steer followupAudience", async () => {
   const { h } = await taskFixture("running");
-  const steered: Array<{ flightId: string; prompt: string }> = [];
+  const steered: Array<{ flightId: string; prompt: string; requester: unknown }> = [];
+  const attribution = { actorId: "operator", rootActorId: "operator", source: "unverified" };
   const tasks = new BrokerTaskService({
     nodeId: "node",
     operatorActorId: "operator",
@@ -1119,8 +1120,8 @@ test("ask with ref + steer routes to the mid-turn steer handler without loosenin
     postMessage: (message) => h.messages.postConversationMessage(message),
     recordFlight: (flight, eligible) => h.lifecycle.recordFlight(flight, eligible),
     accept: async () => { throw new Error("unexpected accept"); },
-    steer: async (_invocation, flight, prompt) => {
-      steered.push({ flightId: flight.id, prompt });
+    steer: async (_invocation, flight, prompt, requester) => {
+      steered.push({ flightId: flight.id, prompt, requester });
       return {
         ok: true,
         steered: true,
@@ -1144,9 +1145,10 @@ test("ask with ref + steer routes to the mid-turn steer handler without loosenin
     senderId: "operator",
     body: "Prioritize the regression test",
     task: { version: 1, ref: "parent", steer: true },
+    invocationMetadata: { attribution },
   });
   expect(receipt.accepted).toBe(true);
-  expect(steered).toEqual([{ flightId: "flight-parent", prompt: "Prioritize the regression test" }]);
+  expect(steered).toEqual([{ flightId: "flight-parent", prompt: "Prioritize the regression test", requester: attribution }]);
   const msg = h.runtime.peek().messages[taskMessageId("operator", "req-steer-1")];
   expect(msg?.metadata?.taskFollowup).toMatchObject({ steer: true, flightId: "flight-parent" });
   expect(msg?.metadata?.workerSteered).toBe(true);
