@@ -124,7 +124,14 @@
   "devDependencies": {
     "@arach/arc": "^0.4.1",
     "@arach/dewey": "^0.2.0",
+    "@ast-grep/cli": "^0.51.4",
+    "@biomejs/biome": "^2.6.12",
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "eslint-plugin-sonarjs": "^4.2.3",
+    "knip": "^6.59.0",
     "sharp": "^0.34.5",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "typescript-eslint": "^8.79.0"
   }
 }
