@@ -643,7 +643,8 @@ export class NativePermissionRequests {
       live.ended.resolve("Decision delivery timed out before the hook polled.");
       this.forget(live);
     }
-    throw new Error("The session's hook did not take the decision. Answer it in the session.");
+    // With no dialog there is nothing to answer in the session; a hook that is still there opens the request again.
+    throw new Error(`The session's hook did not take the decision. ${live.held ? "If the session still waits, Scout asks again." : "Answer it in the session."}`);
   }
 
   /**
