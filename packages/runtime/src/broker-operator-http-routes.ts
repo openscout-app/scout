@@ -98,6 +98,7 @@ import type { PermissionList } from "./continuation/rules.js";
 import { isHookHarness, type HookHarness } from "./harness-adapter/request-harness.js";
 import type { BrokerRouteContext } from "./broker-http-route-context.js";
 import { badRequest, isLocalReviewOperator } from "./broker-http-route-helpers.js";
+import { expectResponseWait } from "./slow-log.js";
 
 export async function handleOperatorHubRoute(ctx: BrokerRouteContext): Promise<boolean> {
   const { request, response, url, method, access } = ctx;
@@ -954,6 +955,7 @@ export async function handlePermissionRoute(ctx: BrokerRouteContext): Promise<bo
         const body = await readRequestBody<{ requestId?: unknown; waitMs?: unknown }>(request, { maxBytes: 1024 });
         if (typeof body.requestId !== "string" || !body.requestId) throw new NativePermissionAskError("requestId is required");
         const waitMs = typeof body.waitMs === "number" && Number.isFinite(body.waitMs) ? body.waitMs : 0;
+        expectResponseWait(response, waitMs);
         json(response, 200, await native.wait(body.requestId, waitMs));
       } else {
         const body = await readRequestBody<NativePermissionAsk>(request, { maxBytes: 64 * 1024 });

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { recordSlowEvent } from "./slow-log.js";
 
 export type SlowSqliteEvent = {
   event: "slow_sqlite";
@@ -19,13 +20,21 @@ type Options = {
   emit?: (event: SlowSqliteEvent) => void;
 };
 
+function logSlowSqlite(event: SlowSqliteEvent): void {
+  console.warn("[scout-db]", JSON.stringify(event));
+  recordSlowEvent({
+    source: event.database, kind: "query", name: event.caller[0] ?? event.queryId, ms: event.durationMs, pid: event.pid,
+    detail: `${event.operation} ${event.queryId} ${event.outcome}${event.suppressed ? `, ${event.suppressed} more not logged` : ""}`,
+  });
+}
+
 /** No SQL text, bindings, results, database paths, or exception messages leave this wrapper. */
 export function observeSqliteDatabase<T extends object>(database: T, options: Options): T {
   const configured = options.thresholdMs ?? Number(process.env.OPENSCOUT_SLOW_DB_MS ?? 100);
   const threshold = Number.isFinite(configured) && configured >= 0 ? configured : 100;
   if (threshold === 0) return database;
   const now = options.now ?? (() => performance.now());
-  const emit = options.emit ?? ((event) => console.warn("[scout-db]", JSON.stringify(event)));
+  const emit = options.emit ?? logSlowSqlite;
   const statements = new WeakMap<object, object>();
   let windowStart = -Infinity;
   let emitted = 0;

@@ -225,6 +225,7 @@ import {
 } from "./state-storage-budget.js";
 import { rotateLogsInDirectory } from "./log-rotation.js";
 import { AvailabilityTracker } from "./availability-log.js";
+import { observeSlowRequest } from "./slow-log.js";
 import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
 import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -9431,6 +9432,7 @@ function openRolesControlPlaneDb() {
 
 function createBrokerHttpServer(listener: LocalListenerKind): ReturnType<typeof createServer> {
   return createServer((request, response) => {
+    observeSlowRequest(request, response, { source: "runtime" });
     if (listener === "unix" || isRuntimeLoopbackTcpSocket(request.socket, port)) localIngressSockets.set(request.socket, listener);
     // Mesh trust cone ingress gate: classifies the transport, and for remote
     // peers verifies the signed request before the router sees it (default
