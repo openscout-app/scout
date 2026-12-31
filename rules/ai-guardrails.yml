@@ -10,7 +10,10 @@ language: TypeScript
 severity: error
 message: "Do not swallow errors in an empty catch block."
 rule:
-  pattern: "catch ($ERR) {}"
+  kind: catch_clause
+  has:
+    kind: statement_block
+    regex: "^\\{\\s*\\}$"
 ---
 id: no-non-null-assertion
 language: TypeScript
