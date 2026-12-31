@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -35,7 +36,7 @@ const binding = { id: "tickets", eventName: "ticket.updated", topic: "builds" };
 const termination = { type: "terminated", error: { code: -32024, message: "Access revoked" } };
 
 const cleanup: Array<() => void> = [];
-afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+afterEach(() => { while (cleanup.length) cleanup.pop()?.(); });
 
 type Received = { id: string; body: string; headers: Record<string, string> };
 
@@ -60,9 +61,9 @@ function receiver() {
     const payload = JSON.parse(body);
     // Synthetic challenge: echo it to confirm the destination.
     if (payload.type === "verification") return { status: 200, body: JSON.stringify({ challenge: payload.challenge }) };
-    deliveries.push({ id: headers["webhook-id"]!, body, headers });
-    if (!seen.has(headers["webhook-id"]!)) {
-      seen.add(headers["webhook-id"]!);
+    deliveries.push({ id: headers["webhook-id"], body, headers });
+    if (!seen.has(headers["webhook-id"])) {
+      seen.add(headers["webhook-id"]);
       if (payload.type === "terminated") ended = true;
       else applied.push(payload);
     }
@@ -135,7 +136,7 @@ test("a Hub MCP Event update reaches the MCP client once across a lost success r
 
   // Attempt 1: the receiver accepts and applies, but the response is lost.
   f.client.loseNext();
-  const first = (await f.tick())!;
+  const first = await f.tick(); assert(first);
   expect(first.result).toEqual({ status: 503, revoked: false });
   expect(f.client.applied).toHaveLength(1);
   expect(f.outbox()).toEqual([{ id: first.job.id, attempts: 1 }]);
@@ -143,7 +144,7 @@ test("a Hub MCP Event update reaches the MCP client once across a lost success r
 
   // Attempt 2: the normal retry redelivers the same event; the receiver deduplicates it.
   f.advance(1001);
-  const second = (await f.tick())!;
+  const second = await f.tick(); assert(second);
   expect(second.result).toEqual({ status: 200, revoked: false });
   expect(second.job.id).toBe(first.job.id);
   expect(second.job.lease).not.toBe(first.job.lease);
@@ -186,7 +187,7 @@ for (const loss of ["channel access", "bridge grant", "principal policy"] as con
     await subscribe(f);
     await f.consume("hub_evt_1");
     f.client.loseNext();
-    expect((await f.tick())!.result.status).toBe(503);
+    expect((await f.tick())?.result.status).toBe(503);
     const applied = JSON.stringify(f.client.applied);
     expect(f.client.applied).toHaveLength(1); // the first attempt already reached the receiver
 
@@ -202,11 +203,12 @@ for (const loss of ["channel access", "bridge grant", "principal policy"] as con
       expect(f.client.ended).toBe(false);
     } else {
       // A final data-free envelope goes only to the already verified destination.
-      expect(retry!.result.revoked).toBe(false);
-      const last = f.client.deliveries.at(-1)!;
+      assert(retry);
+      expect(retry.result.revoked).toBe(false);
+      const last = f.client.deliveries.at(-1); assert(last);
       expect(JSON.parse(last.body)).toEqual(termination);
       expect(last.id).toStartWith("msg_terminated_");
-      expect(last.id).not.toBe(retry!.job.id);
+      expect(last.id).not.toBe(retry.job.id);
       expect(f.client.verify(last.body, last.headers)).toBe(true);
       expect(f.client.ended).toBe(true);
     }

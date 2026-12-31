@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -6,7 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SCOUT_MCP_CORE_TOOL_NAMES, SCOUT_TASKS_CAPABILITY, type FlightRecord, type InvocationRequest, type McpEventPrincipal, type TracedInvocationRequest } from '@openscout/protocol';
+import { SCOUT_MCP_CORE_TOOL_NAMES, SCOUT_TASKS_CAPABILITY, type FlightRecord, type InvocationRequest, type McpEventPrincipal, type ConversationDefinition } from '@openscout/protocol';
 import { CoreHttpAdapter, selectCoreTools } from './core-http-mcp.ts';
 import { RuntimeHttpClient } from './http-client.ts';
 import { localAdminProof } from './local-admin-proof.ts';
@@ -21,16 +22,19 @@ import { BrokerMessageService } from '../../runtime/src/broker-message-service.t
 import { BrokerTaskService } from '../../runtime/src/broker-tasks.ts';
 import { createBrokerHttpRouter } from '../../runtime/src/broker-http-router.ts';
 const principal: McpEventPrincipal = { kind:'oauth', id:'identity', ownerKey:'owner', node:'node', agentId:'sender' };
+type Fields = Record<string, unknown>;
+type Snapshot = Record<'agents' | 'actors' | 'endpoints' | 'nodes' | 'messages' | 'conversations' | 'invocations' | 'flights' | 'collaborationRecords', Record<string, Fields>> & { radar?: Fields; omitContract?: boolean };
+type Body = Fields & Partial<Record<'caller' | 'target' | 'task' | 'execution' | 'invocationMetadata', Fields>>;
 function fixture(capabilities = ['ask-reply/1']) {
-  const calls: { url: URL; body: any; headers: Headers }[] = [];
-  const snap: any = { agents: { target: { id:'target', kind:'agent', definitionId:'target', displayName:'Target' } }, actors:{}, endpoints:{}, nodes:{}, conversations:{ c:{id:'c',kind:'direct',visibility:'private',participantIds:['sender','target']} }, messages: { m: {id:'m',conversationId:'c',actorId:'target',body:'question'} }, invocations:{}, flights:{f:{id:'f',invocationId:'i',state:'completed',requesterId:'sender',targetAgentId:'target',labels:['label']}}, collaborationRecords:{w:{id:'w',kind:'work_item',title:'Work',state:'open',labels:['label'],updatedAt:1}} };
-  const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input:any, init:any) => {
-    const url = new URL(input);const body = init.body ? JSON.parse(init.body) : undefined;calls.push({url,body,headers:new Headers(init.headers)});
+  const calls: { url: URL; body: Body; headers: Headers }[] = [];
+  const snap: Snapshot = { agents: { target: { id:'target', kind:'agent', definitionId:'target', displayName:'Target' } }, actors:{}, endpoints:{}, nodes:{}, conversations:{ c:{id:'c',kind:'direct',visibility:'private',participantIds:['sender','target']} }, messages: { m: {id:'m',conversationId:'c',actorId:'target',body:'question'} }, invocations:{}, flights:{f:{id:'f',invocationId:'i',state:'completed',requesterId:'sender',targetAgentId:'target',labels:['label']}}, collaborationRecords:{w:{id:'w',kind:'work_item',title:'Work',state:'open',labels:['label'],updatedAt:1}} };
+  const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input: URL, init:RequestInit = {}) => {
+    const url = new URL(input);const body = init.body ? JSON.parse(String(init.body)) : undefined;calls.push({url,body,headers:new Headers(init.headers)});
     const path = url.pathname;
     if (path === '/v1/deliver' && body.runContract && !snap.omitContract) {
       return Response.json({ kind: 'delivery', workItem: { runContract: body.runContract }, flight: { id: 'f' } });
     }
-    const result = path === '/v1/actor' ? { items: [...Object.values(snap.actors ?? {}), ...Object.values(snap.agents ?? {}).map((a: any) => ({ kind: 'agent', ...a }))], hasMore: false }
+    const result = path === '/v1/actor' ? { items: [...Object.values(snap.actors ?? {}), ...Object.values(snap.agents ?? {}).map(a => ({ kind: 'agent', ...a }))], hasMore: false }
       : path === '/v1/endpoint' ? { items: Object.values(snap.endpoints ?? {}), hasMore: false }
       : path === '/v1/nodes' ? { items: Object.values(snap.nodes ?? {}), hasMore: false }
       : path === '/v1/observed-sessions/radar' ? (snap.radar ?? { availability: 'available', truncated: false, sessions: [] })
@@ -47,11 +51,11 @@ test('all default tools have SDK discovery and real HTTP-backed handlers', async
   const f=fixture();const server=f.adapter.server(), client=new Client({name:'test',version:'1'});const[a,b]=InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a),client.connect(b)]);
   try {expect((await client.listTools()).tools.map(t=>t.name).sort()).toEqual([...SCOUT_MCP_CORE_TOOL_NAMES].sort());} finally {await client.close();await server.close();}
-  const cases: Record<string,any> = {session_attach:{nativeSessionId:'native'},session_get:{sessionId:'s'},session_poll:{sessionId:'s'},session_ack:{sessionId:'s',deliveryId:'d'},whoami:{},feedback_send:{note:'feedback'},message_inbox:{},message_channel:{channel:'room'},broker_feed:{},tail_events:{},current_reply_context:{},reply:{body:'answer',to:'m'},agent_search:{query:'Target'},agent_resolve:{label:'target'},ask:{to:'id:target',body:'work',requestId:'request',workItem:{title:'task'}},flight_get:{flightId:'f'},wait:{flightId:'f',timeoutSeconds:1},label_brief:{label:'label'},label_feed:{label:'label'},work_update:{work:{workId:'w',state:'working'}},work_move:{workId:'w',to:'doing'},work_review:{workId:'w',moveId:'mv',revision:1,verdict:'confirm'},work_retry:{workId:'w',attempt:1},work_lifecycle:{workId:'w'}};
+  const cases: Record<string, Fields> = {session_attach:{nativeSessionId:'native'},session_get:{sessionId:'s'},session_poll:{sessionId:'s'},session_ack:{sessionId:'s',deliveryId:'d'},whoami:{},feedback_send:{note:'feedback'},message_inbox:{},message_channel:{channel:'room'},broker_feed:{},tail_events:{},current_reply_context:{},reply:{body:'answer',to:'m'},agent_search:{query:'Target'},agent_resolve:{label:'target'},ask:{to:'id:target',body:'work',requestId:'request',workItem:{title:'task'}},flight_get:{flightId:'f'},wait:{flightId:'f',timeoutSeconds:1},label_brief:{label:'label'},label_feed:{label:'label'},work_update:{work:{workId:'w',state:'working'}},work_move:{workId:'w',to:'doing'},work_review:{workId:'w',moveId:'mv',revision:1,verdict:'confirm'},work_retry:{workId:'w',attempt:1},work_lifecycle:{workId:'w'}};
   for(const name of SCOUT_MCP_CORE_TOOL_NAMES) {const result=await f.adapter.call(name,cases[name]);expect(result).toBeDefined();}
   expect(f.calls.every(c=>c.url.origin==='http://127.0.0.1:1234')).toBe(true);
   expect(f.calls.find(c=>c.url.pathname==='/v1/external-sessions/attach')?.body.ownerId).toBe('sender');
-  expect(f.calls.filter(c=>c.url.pathname==='/v1/deliver').every(c=>c.body.caller.actorId==='sender')).toBe(true);
+  expect(f.calls.filter(c=>c.url.pathname==='/v1/deliver').every(c=>c.body.caller?.actorId==='sender')).toBe(true);
   expect(f.calls.find(c=>c.url.pathname==='/v1/work/update')?.body).toMatchObject({workId:'w',state:'working',actorId:'sender'});
   expect(f.calls.filter(c=>c.url.pathname==='/v1/work/move'||c.url.pathname==='/v1/work/review').map(c=>c.body.actorId)).toEqual(['sender','sender']);
   expect(f.calls.find(c=>c.url.pathname==='/v1/work/moves')?.url.searchParams.get('workId')).toBe('w');
@@ -84,7 +88,7 @@ test('feedback uses only bridge collect/upload and never rescues failures via lo
   // Older or incompatible collectors must not trigger an unverified upload.
   for (const diagnosticsIncluded of [undefined, true]) {
     const paths: string[] = [];
-    const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input: any) => {
+    const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input: URL) => {
       paths.push(new URL(input).pathname);
       return Response.json({id:'report', status:'saved', diagnosticsIncluded});
     }) as unknown as typeof fetch});
@@ -98,13 +102,13 @@ test('feedback uses only bridge collect/upload and never rescues failures via lo
 });
 test('tail arguments survive HTTP encoding including repeated sources and all filters',async()=>{
   const f=fixture();await f.adapter.call('tail_events',{sources:['Codex','Claude'],kinds:['assistant'],sessionId:'s',project:'Project',cwd:'/repo',query:'hello world',transcripts:true,limit:3});
-  const q=f.calls[0]!.url.searchParams;expect(q.getAll('sources')).toEqual(['Codex','Claude']);expect(q.getAll('kinds')).toEqual(['assistant']);
+  const q=f.calls[0].url.searchParams;expect(q.getAll('sources')).toEqual(['Codex','Claude']);expect(q.getAll('kinds')).toEqual(['assistant']);
   for(const [key,value] of Object.entries({sessionId:'s',project:'Project',cwd:'/repo',query:'hello world',transcripts:'1',limit:'3'}))expect(q.get(key)).toBe(value);
 });
 test('reply uses canonical typed completion endpoint and pinned sender',async()=>{
   const f=fixture();await f.adapter.call('reply',{body:'answer',ref:'i',progress:true,requestId:'stable'});
-  expect(f.calls.at(-1)!.url.pathname).toBe('/v1/messages/reply');
-  expect(f.calls.at(-1)!.body).toMatchObject({senderId:'sender',ref:'i',progress:true,requestId:'stable'});
+  expect(f.calls.at(-1)?.url.pathname).toBe('/v1/messages/reply');
+  expect(f.calls.at(-1)?.body).toMatchObject({senderId:'sender',ref:'i',progress:true,requestId:'stable'});
 });
 test('portable task replies carry waiting, progress, failure and final modes to the runtime unchanged',async()=>{
   // The runtime owns the transitions (broker-tasks.test.ts); the adapter must forward each mode as typed.
@@ -179,16 +183,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
   };
   const records = new BrokerDurableRecordStore({
     localNodeId: 'node',
-    runtime: {
-      peek: () => runtime.peek(),
-      planInvocation: (request: TracedInvocationRequest) => runtime.planInvocation(request),
-      commitInvocation: (request: InvocationRequest, result: any) => runtime.commitInvocation(request, result),
-      upsertFlight: (value: FlightRecord, options?: any) => runtime.upsertFlight(value, options),
-      flightForInvocation: (id: string) => runtime.flightForInvocation(id),
-      planMessage: (message: any, options?: any) => runtime.planMessage(message, options),
-      commitMessage: (message: any, deliveries: any) => runtime.commitMessage(message, deliveries),
-      collaborationRecord: (id: string) => runtime.collaborationRecord(id),
-    } as any,
+    runtime,
     durableStore,
     completionCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
     completionFlight: id => journal.getFlight(id),
@@ -213,7 +208,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     mesh: {
       authorityNodeForConversation: () => null,
       forwardConversationMessageToAuthority: async () => { throw new Error('unexpected mesh'); },
-      forwardPeerBrokerDeliveries: async () => ({}) as any,
+      forwardPeerBrokerDeliveries: async () => ({ forwarded: [], failed: [] }),
     },
     recordMessage: (message, options) => records.recordMessage(message, options),
     applyProjectedEntries: async () => {},
@@ -239,10 +234,10 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     now: () => ++now,
   });
 
-  const conversation = {
+  const conversation: ConversationDefinition = {
     id: 'conversation', title: 'Work', kind: 'direct',
-    participantIds: ['operator', 'worker'], authorityNodeId: 'node', visibility: 'private', shareMode: 'private',
-  } as any;
+    participantIds: ['operator', 'worker'], authorityNodeId: 'node', visibility: 'private', shareMode: 'local',
+  };
   await runtime.upsertConversation(conversation);
   await journal.commitEntries({ kind: 'conversation.upsert', conversation }, async () => {});
 
@@ -268,7 +263,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     createdById: 'worker', askedById: 'worker',
     ownerId: 'operator', nextMoveOwnerId: 'operator',
     conversationId: 'conversation', createdAt: 1, updatedAt: 1,
-  } as any);
+  });
   await seedTask('task-4', {
     state: 'waiting',
     summary: 'Waiting on permission',
@@ -290,11 +285,11 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       readInvocationLifecycle: async ({ invocationId }: { invocationId: string }) => ({
         invocationId, flight: runtime.flightForInvocation(invocationId) ?? null,
       }),
-      postConversationMessage: (message: any) => messages.postConversationMessage(message),
+      postConversationMessage: messages.postConversationMessage.bind(messages),
     },
-  } as any);
+  } as unknown as Parameters<typeof createBrokerHttpRouter>[0]);
 
-  const requests: { method: string; path: string; body: any; status: number }[] = [];
+  const requests: { method: string; path: string; body: unknown; status: number }[] = [];
   let dropNextFinal1Response = false;
 
   class MockRes extends EventEmitter {
@@ -310,7 +305,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
 
   const httpClient = new RuntimeHttpClient({
     brokerUrl: 'http://127.0.0.1:1234',
-    fetch: (async (input: any, init: any = {}) => {
+    fetch: (async (input: URL, init: RequestInit = {}) => {
       const url = new URL(String(input));
       const method = init.method ?? 'GET';
       const rawBody = typeof init.body === 'string' ? init.body : '';
@@ -322,7 +317,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
         transportContext: { transport: 'loopback', operator: true },
       });
       const res = new MockRes();
-      const pending = router(req as any, res as any);
+      const pending = router(req as unknown as Parameters<typeof router>[0], res as unknown as Parameters<typeof router>[1]);
       req.end(rawBody);
       await pending;
       requests.push({ method, path: url.pathname, body: parsedBody, status: res.status });
@@ -348,6 +343,10 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
   ]);
 
   try {
+    async function readFlight(flightId: string) {
+      const { structuredContent } = await workerClient.callTool({ name: 'flight_get', arguments: { flightId } });
+      return structuredContent as { terminal: boolean; flight: FlightRecord; output?: string };
+    }
     // 1. Waiting -> turn end stays waiting -> progress resumes -> lost final response -> idempotent retry recovers without second terminal outcome.
     const waitingOn = { kind: 'question', summary: 'Which branch?', requestRef: 'q-1' };
     const waitResult = await workerClient.callTool({
@@ -360,7 +359,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       body: { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1', waitingOn, senderId: 'worker' },
     });
 
-    const waitState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const waitState = await readFlight('flight-task-1');
     expect(waitState.terminal).toBe(false);
     expect(waitState.flight).toMatchObject({
       state: 'waiting',
@@ -369,10 +368,12 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     });
 
     // Harness turn ending while waiting must not complete the flight.
+    const waiting = runtime.flightForInvocation('task-1');
+    assert(waiting);
     await lifecycle.recordFlight({
-      ...runtime.flightForInvocation('task-1')!, state: 'completed', output: 'Which branch?', completedAt: 500,
+      ...waiting, state: 'completed', output: 'Which branch?', completedAt: 500,
     });
-    const stillWaiting = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const stillWaiting = await readFlight('flight-task-1');
     expect(stillWaiting.terminal).toBe(false);
     expect(stillWaiting.flight).toMatchObject({ state: 'waiting', waitingOn: { kind: 'question', summary: 'Which branch?', requestRef: 'q-1' } });
 
@@ -394,7 +395,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400 });
     }
     expect(frames.length).toBe(framesWhileWaiting);
-    const waitingUnchanged = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const waitingUnchanged = await readFlight('flight-task-1');
     expect(waitingUnchanged.terminal).toBe(false);
     expect(waitingUnchanged.flight).toMatchObject({ state: 'waiting', waitingOn: { kind: 'question', summary: 'Which branch?', requestRef: 'q-1' } });
 
@@ -406,7 +407,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(requests.at(-1)?.body).toEqual({
       ref: 'task-1', body: 'Targeting main', requestId: 'progress-1', progress: true, senderId: 'worker',
     });
-    const runningState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const runningState = await readFlight('flight-task-1');
     expect(runningState.terminal).toBe(false);
     expect(runningState.flight.state).toBe('running');
     expect(runningState.flight.waitingOn).toBeUndefined();
@@ -426,8 +427,8 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(runtime.flightForInvocation('task-1')?.state).toBe('completed');
     const framesAfterCommit = frames.length;
     const task1MessagesAfterCommit = Object.values(runtime.peek().messages).filter(m => m.replyToMessageId === 'ask-task-1');
-    const originalFinal = task1MessagesAfterCommit.find(m => m.body === 'Merged')!;
-    expect(originalFinal).toBeDefined();
+    const originalFinal = task1MessagesAfterCommit.find(m => m.body === 'Merged');
+    assert(originalFinal);
 
     // Retry identical arguments with the same explicit requestId: original message returned, no second delivery or completion.
     const recoveredFinal = await workerClient.callTool({
@@ -447,7 +448,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     });
     expect(frames.length).toBe(framesAfterCommit);
     expect(Object.values(runtime.peek().messages).filter(m => m.replyToMessageId === 'ask-task-1')).toHaveLength(task1MessagesAfterCommit.length);
-    const doneState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const doneState = await readFlight('flight-task-1');
     expect(doneState.terminal).toBe(true);
     expect(doneState.output).toBe('Merged');
     expect(doneState.flight.state).toBe('completed');
@@ -465,7 +466,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400 });
     }
     expect(frames.length).toBe(framesAfterCommit);
-    const doneUnchanged = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const doneUnchanged = await readFlight('flight-task-1');
     expect(doneUnchanged.flight.state).toBe('completed');
     expect(doneUnchanged.output).toBe('Merged');
 
@@ -488,7 +489,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(requests.at(-1)?.body).toEqual({
       ref: 'task-2', body: 'Cannot continue', requestId: 'failed-1', failed: true, senderId: 'worker',
     });
-    const failedState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-2' } })).structuredContent as any;
+    const failedState = await readFlight('flight-task-2');
     expect(failedState.terminal).toBe(true);
     expect(failedState.flight.state).toBe('failed');
     const framesAfterFail = frames.length;
@@ -537,7 +538,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(deniedFailed.isError).toBe(true);
     expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400, body: { senderId: 'stranger', requestId: 'denied-fail', failed: true } });
 
-    const task3StillRunning = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-3' } })).structuredContent as any;
+    const task3StillRunning = await readFlight('flight-task-3');
     expect(task3StillRunning.terminal).toBe(false);
     expect(task3StillRunning.flight.state).toBe('running');
     expect(task3StillRunning.flight.waitingOn).toBeUndefined();
@@ -556,7 +557,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       arguments: { ref: 'task-4', body: 'Waiting on operator', requestId: 'held-final-1' },
     });
     expect(heldFinal.isError).toBeFalsy();
-    const heldState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-4' } })).structuredContent as any;
+    const heldState = await readFlight('flight-task-4');
     expect(heldState.terminal).toBe(false);
     expect(heldState.flight).toMatchObject({
       state: 'waiting',
@@ -618,20 +619,20 @@ test('HTTP asks keep the exact session, host, path hint and fork choice together
     { to: `session:claude:${id}@build-host` },
   ]) {
     await f.adapter.call('ask', { ...input, body: 'continue in a fork', session: 'fork' });
-    expect(f.calls.at(-1)!.body).toMatchObject({
+    expect(f.calls.at(-1)?.body).toMatchObject({
       target: { kind: 'session_id', sessionId: id, host: 'build-host', harness: 'claude', forkIfLive: true },
       targetSessionId: id, execution: { session: 'existing' },
     });
   }
   await f.adapter.call('ask', { to: id, on: 'build-host', projectPath: '~/project', body: 'continue' });
-  expect(f.calls.at(-1)!.body).toMatchObject({
+  expect(f.calls.at(-1)?.body).toMatchObject({
     target: { kind: 'session_id', sessionId: id, host: 'build-host', projectPath: '~/project' },
     targetSessionId: id, execution: { session: 'existing' },
   });
   await f.adapter.call('ask', { targetSessionId: 'session:tmux@pane', body: 'follow up', fyi: true });
-  expect(f.calls.at(-1)!.body.target).toMatchObject({ kind: 'session_id', sessionId: 'tmux@pane' });
-  expect(f.calls.at(-1)!.body.target.host).toBeUndefined();
-  expect(f.calls.at(-1)!.body.execution).toBeUndefined();
+  expect(f.calls.at(-1)?.body.target).toMatchObject({ kind: 'session_id', sessionId: 'tmux@pane' });
+  expect(f.calls.at(-1)?.body.target?.host).toBeUndefined();
+  expect(f.calls.at(-1)?.body.execution).toBeUndefined();
 });
 test('HTTP rejects conflicting hosts and ambiguous forks before contacting the runtime', async () => {
   const f = fixture();
@@ -650,11 +651,11 @@ test('HTTP rejects conflicting hosts and ambiguous forks before contacting the r
 
 test('session targets remain exact continuations and work metadata is requester scoped',async()=>{
   const f=fixture();await f.adapter.call('ask',{to:'session:sess.exact',body:'continue',requestId:'same',workspace:'same',workItem:{title:'Task'}});
-  const a=f.calls.at(-1)!.body;expect(a.targetSessionId).toBe('sess.exact');expect(a.execution.session).toBe('existing');
-  expect(a.invocationMetadata.askWorkspace).toBe('same');expect(a.invocationMetadata.workId).toBe(a.collaborationRecordId);
+  const a=f.calls.at(-1)?.body;expect(a?.targetSessionId).toBe('sess.exact');expect(a?.execution?.session).toBe('existing');
+  expect(a?.invocationMetadata?.askWorkspace).toBe('same');expect(a?.invocationMetadata?.workId).toBe(a?.collaborationRecordId);
   const other=new CoreHttpAdapter({client:f.client,principal:{...principal,agentId:'another'}});
   await other.call('ask',{to:'id:target',body:'work',requestId:'same',workItem:{title:'Task'}});
-  expect(f.calls.at(-1)!.body.collaborationRecordId).not.toBe(a.collaborationRecordId);
+  expect(f.calls.at(-1)?.body.collaborationRecordId).not.toBe(a?.collaborationRecordId);
   await expect(f.adapter.call('ask',{to:'id:target',body:'work',workItem:{title:'Task',id:'forged'}})).rejects.toThrow('invalid arguments');
 });
 
@@ -662,8 +663,8 @@ test('external HTTP replies derive stable delivery keys and keep progress separa
   const f=fixture(), args={ref:'task',sessionId:'session',deliveryId:'delivery',body:'done'};
   await f.adapter.call('reply',args);await f.adapter.call('reply',args);
   await f.adapter.call('reply',{...args,progress:true});
-  expect(f.calls[0]!.body.requestId).toBe(f.calls[1]!.body.requestId);
-  expect(f.calls[2]!.body.requestId).not.toBe(f.calls[0]!.body.requestId);
+  expect(f.calls[0].body.requestId).toBe(f.calls[1].body.requestId);
+  expect(f.calls[2].body.requestId).not.toBe(f.calls[0].body.requestId);
 });
 
 test('a reply with points is refused when the runtime lacks reply-points/1, on both reply paths', async () => {
@@ -722,7 +723,7 @@ test('HTTP asks route Antigravity aliases to the requested project or profile wi
   await expect(f.adapter.call('ask', { body: 'work', role: 'worker' })).rejects.toThrow('crew.json role bindings are host-local');
   await expect(f.adapter.call('ask', { body: 'work', role: 'worker', projectPath: '/chosen' })).rejects.toThrow('crew.json role bindings are host-local');
   await f.adapter.call('ask', { body: 'work', role: 'worker', runtime: 'agy', skill: 'review' });
-  expect(f.calls.at(-1)?.body.task.skill).toBe('review');
+  expect(f.calls.at(-1)?.body.task?.skill).toBe('review');
   expect(f.calls.filter(call => call.url.pathname === '/v1/deliver')).toHaveLength(3);
 });
 
@@ -764,10 +765,10 @@ test('HTTP ask preserves the caller traceparent without asserting origin authori
   const f = fixture();
   const traceparent = '00-11111111111111111111111111111111-2222222222222222-01';
   await f.adapter.call('ask', { to: 'id:target', body: 'work', traceparent });
-  const request = f.calls.at(-1)!.body;
-  expect(request.traceparent).toBe(traceparent);
-  expect(request.origin).toBeUndefined();
-  expect(request.invocationMetadata.completionRelation).toBeUndefined();
+  const request = f.calls.at(-1)?.body;
+  expect(request?.traceparent).toBe(traceparent);
+  expect(request?.origin).toBeUndefined();
+  expect(request?.invocationMetadata?.completionRelation).toBeUndefined();
 });
 
 test('HTTP ask refuses a callback file path, which is host-local', async () => {
@@ -790,7 +791,7 @@ test('message_channel treats #general and general as the same conversation', asy
   const f = fixture();
   await f.adapter.call('message_channel', { channel: 'general' });
   await f.adapter.call('message_channel', { channel: '#general' });
-  expect(f.calls[0]!.url.searchParams.get('conversationId')).toBe(f.calls[1]!.url.searchParams.get('conversationId'));
+  expect(f.calls[0].url.searchParams.get('conversationId')).toBe(f.calls[1].url.searchParams.get('conversationId'));
 });
 
 test('discovery follows the runtime nextCursor wire key for both tools', async () => {
@@ -822,17 +823,17 @@ test('agent_search strips prompt fields and surfaces endpoint reachability', asy
   const text = JSON.stringify(res);
   expect(text).not.toContain('SECRET SYSTEM PROMPT');
   expect(text).not.toContain('NESTED PROMPT');
-  const scoutbot = res.candidates.find((c: any) => c.agentId === 'scoutbot');
-  const target = res.candidates.find((c: any) => c.agentId === 'target');
-  expect(scoutbot.reachable).toBe(false);
-  expect(scoutbot.endpointState).toBe('offline');
-  expect(target.reachable).toBe(true);
+  const scoutbot = res.candidates.find(c => c.agentId === 'scoutbot');
+  const target = res.candidates.find(c => c.agentId === 'target');
+  expect(scoutbot?.reachable).toBe(false);
+  expect(scoutbot?.endpointState).toBe('offline');
+  expect(target?.reachable).toBe(true);
 });
 
 test('MCP server surfaces safe caller-facing diagnostics while keeping untyped 500s redacted', async () => {
   const http = new RuntimeHttpClient({
     brokerUrl: 'http://runtime.test',
-    fetch: (async (input: any) => {
+    fetch: (async (input: URL) => {
       const path = new URL(input).pathname;
       if (path === '/v1/node') return Response.json({ capabilities: ['ask-reply/1'] });
       if (path === '/v1/deliver') {
@@ -868,15 +869,15 @@ test('MCP server surfaces safe caller-facing diagnostics while keeping untyped 5
 test('invocation lookups carry a flight output once, at the top level',async()=>{
   const f=fixture();f.snap.flights.f.output='the answer';
   for(const [tool,args] of [['flight_get',{flightId:'f'}],['wait',{flightId:'f',timeoutSeconds:1}]] as const){
-    const r:any=await f.adapter.call(tool,args);
-    expect(r.output).toBe('the answer');expect(r.flight.output).toBeUndefined();
+    const r=await f.adapter.call(tool,args);
+    expect(r.output).toBe('the answer');expect(r.flight?.output).toBeUndefined();
     expect(r.flight).toMatchObject({id:'f',state:'completed'});expect(r.terminal).toBe(true);
     expect(r.waitStatus).toBe(tool==='flight_get'?'not_requested':'completed');
   }
   expect(f.snap.flights.f.output).toBe('the answer');
   f.snap.flights.f.output='';
-  const empty:any=await f.adapter.call('flight_get',{flightId:'f'});
-  expect(empty.output).toBe('');expect(empty.flight.output).toBe('');
+  const empty=await f.adapter.call('flight_get',{flightId:'f'});
+  expect(empty.output).toBe('');expect(empty.flight?.output).toBe('');
 });
 
 test('search returns typed agent and host hits with matchedOn and honest scope coverage', async () => {
@@ -885,15 +886,15 @@ test('search returns typed agent and host hits with matchedOn and honest scope c
   f.snap.endpoints['ep1'] = { id: 'ep1', agentId: 'a1', state: 'active' };
   f.snap.nodes['n1'] = { id: 'air-local', name: 'air.local', capabilities: ['tasks'] };
 
-  const res: any = await f.adapter.call('search', { scope: ['agent', 'host'], query: 'talkie' });
+  const res = await f.adapter.call('search', { scope: ['agent', 'host'], query: 'talkie' });
   expect(res.scopes).toEqual(['agents', 'hosts']);
   expect(res.results.length).toBe(1);
   expect(res.results[0]).toMatchObject({ kind: 'agent', handle: 'talkie', address: 'id:a1', source: 'host', state: 'active' });
   expect(res.results[0].matchedOn).toContain('handle');
   expect(res.coverage.scopes).toEqual({ agents: 'checked', sessions: 'not_requested', hosts: 'checked', rooms: 'not_requested' });
 
-  const hostRes: any = await f.adapter.call('search', { scope: 'hosts', query: 'air' });
-  expect(hostRes.results.map((r: any) => r.id)).toEqual(['air-local']);
+  const hostRes = await f.adapter.call('search', { scope: 'hosts', query: 'air' });
+  expect(hostRes.results.map(r => r.id)).toEqual(['air-local']);
 });
 
 test('default search returns unregistered live observed sessions with narrow metadata and honest coverage', async () => {
@@ -936,7 +937,7 @@ test('default search returns unregistered live observed sessions with narrow met
     ],
   };
 
-  const res: any = await f.adapter.call('search', {});
+  const res = await f.adapter.call('search', {});
   expect(res.currentDirectory).toBeUndefined();
   expect(res.scopes).toEqual(['agents', 'hosts', 'sessions']);
   expect(res.coverage.host).toBe('checked');
@@ -946,7 +947,7 @@ test('default search returns unregistered live observed sessions with narrow met
     hosts: 'checked',
     rooms: 'not_requested',
   });
-  const agy = res.results.find((r: any) => r.kind === 'session' && r.harness === 'antigravity');
+  const agy = res.results.find(r => r.kind === 'session' && r.harness === 'antigravity');
   expect(agy).toMatchObject({
     kind: 'session',
     source: 'host',
@@ -966,26 +967,26 @@ test('default search returns unregistered live observed sessions with narrow met
   expect(serialized).not.toContain('/Users/example');
 
   // Online verified agent link uses unambiguous host-pinned id:<agentId>.
-  const linked = res.results.find((r: any) => r.kind === 'session' && r.harness === 'claude');
+  const linked = res.results.find(r => r.kind === 'session' && r.harness === 'claude');
   expect(linked).toMatchObject({ handle: 'reviewer.workstation-1', address: 'id:reviewer.workstation-1', routable: true });
-  expect(agy.detail).toContain('projectPath');
-  expect(linked.detail).toContain('id:reviewer.workstation-1');
+  expect(agy?.detail).toContain('projectPath');
+  expect(linked?.detail).toContain('id:reviewer.workstation-1');
 
   // Offline linked agent stays non-routable with null address.
-  const offlineLinked = res.results.find((r: any) => r.kind === 'session' && r.harness === 'codex');
+  const offlineLinked = res.results.find(r => r.kind === 'session' && r.harness === 'codex');
   expect(offlineLinked).toMatchObject({ address: null, routable: false });
 
   // Unavailable, not_scanned, and unknown radar states report sessions: unavailable and host: unverified.
   for (const availability of ['unavailable', 'not_scanned', 'unknown']) {
     f.snap.radar = { availability, truncated: false, sessions: [] };
-    const degraded: any = await f.adapter.call('search', { scope: 'sessions' });
+    const degraded = await f.adapter.call('search', { scope: 'sessions' });
     expect(degraded.coverage.scopes.sessions).toBe('unavailable');
     expect(degraded.coverage.host).toBe('unverified');
   }
 
   // Partial radar marks coverage.truncated: true.
   f.snap.radar = { availability: 'partial', truncated: false, sessions: [] };
-  const partial: any = await f.adapter.call('search', { scope: 'sessions' });
+  const partial = await f.adapter.call('search', { scope: 'sessions' });
   expect(partial.coverage.scopes.sessions).toBe('checked');
   expect(partial.coverage.truncated).toBe(true);
 });
@@ -1033,8 +1034,9 @@ test('wait shares the polling cutoff with a stalled lifecycle read', async () =>
       expect(ms).toBeLessThanOrEqual(55_000);
       return budget.signal;
     };
-    adapter.options.client.request = async (path, _, signal) => {
-      reads.push(signal!);
+    const request: (path: string, body?: unknown, signal?: AbortSignal) => Promise<unknown> = async (path, _, signal) => {
+      assert(signal);
+      reads.push(signal);
       if (path.endsWith('/lifecycle')) {
         budget.abort();
         signal?.throwIfAborted();
@@ -1043,6 +1045,7 @@ test('wait shares the polling cutoff with a stalled lifecycle read', async () =>
       time += 50_000;
       return { flight: { state: 'running', invocationId: 'i' } };
     };
+    adapter.options.client.request = request as RuntimeHttpClient["request"];
     expect(await adapter.call('wait', { flightId: 'f', timeoutSeconds: 65 })).toMatchObject({
       found: true, lifecycle: null, waitStatus: 'timed_out', nextAction: expect.stringContaining('scout wait f'),
     });
@@ -1062,7 +1065,7 @@ test('inline ask charges delayed delivery to the polling and lifecycle budget', 
       expect(elapsed + ms).toBe(55_000);
       return budget.signal;
     };
-    adapter.options.client.request = async (path, body, signal) => {
+    const request: (path: string, body?: unknown, signal?: AbortSignal) => Promise<unknown> = async (path, body, signal) => {
       expect(signal).toBe(budget.signal);
       if (path === '/v1/node') { elapsed += 19_000; return { nodeId: "node", capabilities: ["ask-reply/1"] }; }
       if (path === '/v1/deliver') { elapsed += 19_000; return { flight: { id: "f" } }; }
@@ -1074,6 +1077,7 @@ test('inline ask charges delayed delivery to the polling and lifecycle budget', 
       }
       throw new Error(path);
     };
+    adapter.options.client.request = request as RuntimeHttpClient["request"];
     expect(await adapter.call('ask', { to: 'id:target', body: 'work', wait: true, timeoutSeconds: 65 })).toMatchObject({
       flightId: 'f', waitStatus: 'timed_out', waitHint: expect.stringContaining('scout wait f'),
     });

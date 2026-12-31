@@ -1,3 +1,4 @@
+import type { AgentIdentityCandidate, CollaborationRecord, CollaborationEvent, FlightRecord, InvocationRequest, MessageRecord, WorkMoveResponse, WorkMoveRecord, WorkLifecycleSummary } from '@openscout/protocol';
 import { nativeSessionUuid, qualifyScoutSessionTarget, type ScoutRouteTarget } from '@openscout/protocol';
 import { RUN_CONTRACT_SCHEMA, parseRunContractInput, TaskClosedError, validateTaskAsk, validateTaskReply, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY } from "@openscout/protocol";
 import { principalSchema } from "./identity.ts";
@@ -14,15 +15,38 @@ import { RuntimeHttpClient, RuntimeHttpError } from './http-client.ts';
 
 const tools = definitions as unknown as Tool[];
 const validators = new AjvJsonSchemaValidator();
-const values = (input: any): any[] => Array.isArray(input) ? input : Object.values(input ?? {});
-const pick = (input: Record<string, any>, names: string[]) => Object.fromEntries(names.filter(k => input[k] !== undefined).map(k => [k, input[k]]));
+type Fields = Record<string, unknown>;
+type Profile = Pick<AgentIdentityCandidate, 'profile' | 'model' | 'harness'>;
+type Agent = Fields & Profile & { id: string; definitionId?: string; metadata?: Fields & Profile };
+type RadarSession = Fields & { identity?: Fields; activity?: Fields; links?: Fields[] };
+type Collections = { actor: Agent; endpoint: Fields; node: Fields; flight: FlightRecord; invocation: InvocationRequest; message: MessageRecord };
+// Only the fields consumed after validation against the selected tool's JSON schema.
+type AskArgs = Partial<Record<'to' | 'targetAgentId' | 'targetSessionId' | 'targetLabel' | 'projectPath' | 'on' | 'profile' | 'runtime' | 'harness' | 'ref' | 'continue', string>> & { workItem?: Fields };
+type ToolInputs = {
+  ask: AskArgs;
+  reply: Parameters<typeof validateTaskReply>[0];
+  feedback_send: { images?: unknown[] };
+  agent_resolve: { label: string };
+  label_feed: { label: string };
+  label_brief: { label: string };
+  flight_get: { flightId: string };
+  wait: { flightId: string };
+  work_update: { work: Fields };
+};
+type CommonArgs = Fields & { limit?: number; since?: number; timeoutSeconds?: number; channel?: string; currentDirectory?: string };
+type CoreName = typeof SCOUT_MCP_CORE_TOOL_NAMES[number];
+type CheckedCall = { [N in CoreName]: [N, CommonArgs & (N extends keyof ToolInputs ? ToolInputs[N] : unknown)] }[CoreName];
+const values = <T>(input?: T[] | Record<string, T>): T[] => Array.isArray(input) ? input : Object.values(input ?? {});
+const byId = <T extends { id: string }>(rows: T[]) => Object.fromEntries(rows.filter(r => r?.id).map(r => [r.id, r]));
+
+const pick = (input: Fields, names: string[]) => Object.fromEntries(names.filter(k => input[k] !== undefined).map(k => [k, input[k]]));
 /** Safe caller-facing diagnostic error surfaced directly through MCP tool responses. */
 export class CoreToolUserError extends Error {
   constructor(message: string) { super(message); this.name = 'CoreToolUserError'; }
 }
 
 /** Exact session input must never fall through to a project launch or a new profile. */
-function exactAskSession(a: Record<string, any>) {
+function exactAskSession(a: AskArgs & CommonArgs) {
   const id = a.targetSessionId?.trim().replace(/^session:/i, '') || nativeSessionUuid(a.to);
   const parsed = parseScoutComposerRouteTarget(id ? `session:${id}` : a.to ?? '');
   if (parsed?.kind !== 'session_id') {
@@ -45,8 +69,8 @@ function exactAskSession(a: Record<string, any>) {
 
 const PROMPT_FIELDS = new Set(['systemPrompt', 'system_prompt', 'prompt', 'instructions', 'persona', 'system']);
 
-function sanitizeAgentRecord(agent: Record<string, any>, endpointsByAgent: Map<string, any[]>): Record<string, any> {
-  const clean: Record<string, any> = { agentId: agent.id };
+function sanitizeAgentRecord(agent: Agent, endpointsByAgent: Map<string, Fields[]>): Agent {
+  const clean: Fields = { agentId: agent.id };
   for (const [key, value] of Object.entries(agent)) {
     if (PROMPT_FIELDS.has(key)) continue;
     if (key === 'metadata' && value && typeof value === 'object' && !Array.isArray(value)) {
@@ -68,16 +92,36 @@ function sanitizeAgentRecord(agent: Record<string, any>, endpointsByAgent: Map<s
     else if (allUnreachable) clean.reachable = false;
     if (states.length > 0) clean.endpointState = states[0];
   }
-  return clean;
+  return clean as Agent;
 }
 
-function channelIdentity(name: string) {
+function inventory(rawActors: Agent[], rawEndpoints: Fields[]) {
+  const endpointsByAgent = new Map<string, Fields[]>();
+  for (const ep of rawEndpoints) {
+    const owner = typeof ep?.agentId === 'string' ? ep.agentId : (typeof ep?.actorId === 'string' ? ep.actorId : undefined);
+    if (!owner) continue;
+    const list = endpointsByAgent.get(owner) ?? [];
+    list.push(ep);
+    endpointsByAgent.set(owner, list);
+  }
+  const agents = rawActors
+    .filter(actor => actor && actor.kind === 'agent')
+    .map(agent => sanitizeAgentRecord(agent, endpointsByAgent));
+  return { agents, endpointsByAgent };
+}
+
+function waitGuidance(flightId: string) {
+  const waitCommand = `scout wait ${flightId} --timeout 1800`;
+  return { waitCommand, waitHint: `For waits >50s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.` };
+}
+
+function channelId(name: string) {
   const normalized = name.trim().replace(/^#+/, '').toLowerCase().replace(/^channel\./, '').replace(/[^a-z0-9_.-]+/g, '-');
   const channel = normalized === 'shared' ? 'broadcast' : normalized;
   const naturalKey = channel === 'system' ? systemChannelNaturalKey(channel) : namedChannelNaturalKey(channel);
-  return { channel, naturalKey, id: stableChannelId(naturalKey) };
+  return stableChannelId(naturalKey);
 }
-const query = (path: string, input: Record<string, any>) => {
+const query = (path: string, input: Fields) => {
   const q = new URLSearchParams(); for (const [k,v] of Object.entries(input)) if (v !== undefined && v !== null) {
     for (const item of Array.isArray(v) ? v : [v]) q.append(k, String(item));
   }
@@ -88,7 +132,11 @@ export function selectCoreTools(selection: 'core' | readonly string[] = 'core'):
   const names = selection === 'core' ? [...SCOUT_MCP_CORE_TOOL_NAMES] : selection.map(name => resolveCanonicalMcpToolName(name));
   const unsupported = names.filter(name => !SCOUT_MCP_CORE_TOOL_NAMES.includes(name as never));
   if (!names.length || unsupported.length) throw new Error(`unsupported bridge tools: ${unsupported.join(', ') || '(empty list)'}`);
-  return [...new Set(names)].map(name => tools.find(t => t.name === name)!);
+  return [...new Set(names)].map(name => {
+    const tool = tools.find(t => t.name === name);
+    if (!tool) throw new Error(`missing bridge tool: ${name}`);
+    return tool;
+  });
 }
 export class CoreHttpAdapter {
   readonly tools: Tool[];
@@ -96,13 +144,21 @@ export class CoreHttpAdapter {
     this.tools = selectCoreTools(options.tools);
     principalSchema.parse(options.principal);
   }
-  async call(requestedName: string, input: unknown = {}, signal?: AbortSignal, inlineBudget?: { cutoff: number; signal: AbortSignal }): Promise<any> {
+  call(name: 'agent_resolve', input: unknown): Promise<Fields & { candidate: AgentIdentityCandidate | null }>;
+  call(name: 'agent_search', input: unknown): Promise<Fields & { candidates: Agent[] }>;
+  call(name: 'search', input: unknown): Promise<Fields & { results: ScoutSearchResultItem[]; coverage: Fields & { scopes: Record<ScoutSearchScope, ScoutSearchScopeStatus> } }>;
+  call(name: 'flight_get' | 'wait', input: unknown): Promise<Fields & { flight: FlightRecord | null }>;
+  call(name: 'ask', input: unknown): Promise<Fields & { ids: { invocationId?: string; messageId?: string } }>;
+  call(name: 'work_update', input: unknown): Promise<Fields & { workItem?: CollaborationRecord }>;
+  call(name: string, input?: unknown, signal?: AbortSignal, inlineBudget?: { cutoff: number; signal: AbortSignal }): Promise<Fields>;
+  async call(requestedName: string, input: unknown = {}, signal?: AbortSignal, inlineBudget?: { cutoff: number; signal: AbortSignal }): Promise<Fields> {
     // A legacy tool name (SCOUT_MCP_TOOL_ALIASES) runs its canonical tool, only when this adapter serves it.
-    const name = resolveCanonicalMcpToolName(requestedName);
-    const tool = this.tools.find(t => t.name === name); if (!tool) throw new CoreToolUserError(`unsupported bridge tool: ${name}`);
-    const checked = validators.getValidator<Record<string, any>>(tool.inputSchema as never)(input);
-    if (!checked.valid) throw new CoreToolUserError(`invalid arguments for ${name}${checked.errorMessage ? `: ${checked.errorMessage}` : ''}`);
-    const a = { ...checked.data };const p = this.options.principal; const senderId = p.agentId;
+    const canonical = resolveCanonicalMcpToolName(requestedName);
+    const tool = this.tools.find(t => t.name === canonical); if (!tool) throw new CoreToolUserError(`unsupported bridge tool: ${canonical}`);
+    const checked = validators.getValidator<Fields>(tool.inputSchema as never)(input);
+    if (!checked.valid) throw new CoreToolUserError(`invalid arguments for ${canonical}${checked.errorMessage ? `: ${checked.errorMessage}` : ''}`);
+    const [name, a] = [canonical, { ...checked.data }] as CheckedCall;
+    const p = this.options.principal; const senderId = p.agentId;
     if (a.senderId !== undefined && a.senderId !== senderId) throw new CoreToolUserError(`sender identity is pinned to the relay principal (@${senderId}); use identity_rename to change your Scout handle`);
     const currentDirectory = a.currentDirectory ?? this.options.currentDirectory ?? '/';
     // Start the relay clock before node lookup and delivery, not at the first poll.
@@ -112,10 +168,10 @@ export class CoreHttpAdapter {
     const requestSignal = inlineBudget && name === 'ask'
       ? signal ? AbortSignal.any([signal, inlineBudget.signal]) : inlineBudget.signal
       : signal;
-    const request = (path: string, body?: unknown) => this.options.client.request(path, body, requestSignal);
-    const listSpine = async (collection: string, params: Record<string, string> = {}): Promise<any[]> => {
+    const request = <T = Fields>(path: string, body?: unknown) => this.options.client.request<T>(path, body, requestSignal);
+    const listSpine = async <K extends keyof Collections>(collection: K, params: Record<string, string> = {}): Promise<Collections[K][]> => {
       const segment = collection === 'node' ? 'nodes' : collection;
-      const items: any[] = [];
+      const items: Collections[K][] = [];
       let before: string | undefined;
       const seenCursors = new Set<string>();
       for (let pageIndex = 0; pageIndex < 200; pageIndex += 1) {
@@ -159,7 +215,7 @@ export class CoreHttpAdapter {
     if (name === 'tail_events') return { ...context, ...await request(query('/v1/tail/recent', { limit: a.limit ?? 80, ...pick(a, ['sources','kinds','sessionId','project','cwd','query']), transcripts: a.transcripts ? '1' : '0' })) };
     if (name === 'broker_feed') return { ...context, ...await request(query('/v1/broker/messages', { agentId: a.agentId ?? senderId, ...pick(a,['since','limit']), includeAcknowledged: a.includeAcknowledged ? '1' : undefined })) };
     if (name === 'message_inbox' || name === 'message_channel') {
-      const filter = name === 'message_inbox' ? { participantId: senderId, inboxOnly: '1' } : { conversationId: channelIdentity(a.channel ?? 'shared').id };
+      const filter = name === 'message_inbox' ? { participantId: senderId, inboxOnly: '1' } : { conversationId: channelId(a.channel ?? 'shared') };
       const messages = await request(query('/v1/messages', { ...filter, limit: a.limit ?? 20, since: a.since }));
       return { ...context, ...filter, limit: a.limit ?? 20, since: a.since ?? null, messages };
     }
@@ -181,28 +237,23 @@ export class CoreHttpAdapter {
       // Also load agent/endpoint inventory when sessions are requested so linked-session
       // routability is verified against live endpoint reachability rather than assumed.
       const needAgentInventory = scopeSet.has('agents') || scopeSet.has('sessions');
-      let agentInventoryLoaded = false;
       const loadAgents = needAgentInventory
         ? Promise.all([listSpine('actor', { kind: 'agent' }), listSpine('endpoint')])
-            .then((pair) => {
-              agentInventoryLoaded = true;
-              return pair;
-            })
             .catch(() => {
               if (scopeSet.has('agents')) scopeStatus.agents = 'error';
-              return [[], []] as [any[], any[]];
+              return [[], []] as [Agent[], Fields[]];
             })
-        : Promise.resolve([[], []] as [any[], any[]]);
+        : Promise.resolve([[], []] as [Agent[], Fields[]]);
 
       const loadNodes = scopeSet.has('hosts')
         ? listSpine('node').catch(() => {
             scopeStatus.hosts = 'error';
-            return [] as any[];
+            return [];
           })
-        : Promise.resolve([] as any[]);
+        : Promise.resolve([]);
 
       const loadSessions = scopeSet.has('sessions')
-        ? (async (): Promise<any[]> => {
+        ? (async (): Promise<RadarSession[]> => {
             try {
               const cutoffMs = parseScoutSearchSinceMs(filters.since, now);
               const maxAgeSeconds = cutoffMs !== undefined
@@ -227,7 +278,7 @@ export class CoreHttpAdapter {
               return [];
             }
           })()
-        : Promise.resolve([] as any[]);
+        : Promise.resolve([]);
 
       const [[rawActors, rawEndpoints], nodes, radarSessions] = await Promise.all([
         loadAgents,
@@ -237,29 +288,12 @@ export class CoreHttpAdapter {
       const results: ScoutSearchResultItem[] = [];
       const totalByScope: Partial<Record<ScoutSearchScope, number>> = {};
 
-      const endpointsByAgent = new Map<string, any[]>();
-      const verifiedAgentsById = new Map<string, { agentId: string; reachable: boolean }>();
-      if (agentInventoryLoaded) {
-        for (const ep of rawEndpoints) {
-          const owner = typeof ep?.agentId === 'string' ? ep.agentId : (typeof ep?.actorId === 'string' ? ep.actorId : undefined);
-          if (!owner) continue;
-          const list = endpointsByAgent.get(owner) ?? [];
-          list.push(ep);
-          endpointsByAgent.set(owner, list);
-        }
-        for (const actor of rawActors) {
-          if (!actor || actor.kind !== 'agent') continue;
-          const agent = sanitizeAgentRecord(actor, endpointsByAgent);
-          const id = String(agent.id ?? '').trim();
-          if (id) verifiedAgentsById.set(id, { agentId: id, reachable: agent.reachable === true });
-        }
-      }
+      const { agents, endpointsByAgent } = inventory(rawActors, rawEndpoints);
+      const reachable = new Map(agents.map(agent => [String(agent.id ?? '').trim(), agent.reachable === true]));
 
       if (scopeSet.has('agents') && scopeStatus.agents === 'checked') {
         let agentTotal = 0;
-        for (const actor of rawActors) {
-          if (!actor || actor.kind !== 'agent') continue;
-          const agent = sanitizeAgentRecord(actor, endpointsByAgent);
+        for (const agent of agents) {
           const epState = typeof agent.endpointState === 'string' ? agent.endpointState.toLowerCase() : '';
           const state: ScoutSearchResultItem['state'] =
             epState === 'working' || epState === 'running' ? 'working'
@@ -267,7 +301,7 @@ export class CoreHttpAdapter {
                 : epState === 'idle' || epState === 'waiting' ? 'idle'
                   : agent.reachable === false || epState === 'offline' || epState === 'stopped' ? 'offline'
                     : 'unknown';
-          const meta = (agent.metadata && typeof agent.metadata === 'object' ? agent.metadata : {}) as Record<string, any>;
+          const meta = (agent.metadata && typeof agent.metadata === 'object' ? agent.metadata : {}) as Fields;
           const handle = typeof agent.handle === 'string' ? agent.handle : String(agent.id ?? '');
           const selector = typeof agent.selector === 'string' ? agent.selector : (handle ? `@${handle}` : null);
           const endpoints = endpointsByAgent.get(String(agent.id ?? '')) ?? [];
@@ -324,7 +358,7 @@ export class CoreHttpAdapter {
 
       if (scopeSet.has('hosts') && scopeStatus.hosts === 'checked') {
         let hostTotal = 0;
-        for (const n of values(nodes)) {
+        for (const n of nodes) {
           if (!n || typeof n.id !== 'string') continue;
           const name = String(n.name ?? n.hostName ?? n.id);
           const supportsTasks = Array.isArray(n.capabilities) && n.capabilities.includes(SCOUT_TASKS_CAPABILITY);
@@ -378,13 +412,11 @@ export class CoreHttpAdapter {
                   : 'unknown';
           const links = Array.isArray(row?.links) ? row.links : [];
           const agentLinks = links
-            .filter((link: any) => link?.kind === 'agent' && typeof link?.id === 'string' && link.id.trim())
-            .map((link: any) => String(link.id).trim());
+            .filter((link) => link?.kind === 'agent' && typeof link?.id === 'string' && link.id.trim())
+            .map((link) => String(link.id).trim());
           // Require an exact, verified, reachable host agent link before advertising routability;
           // use unambiguous host-pinned `id:<agentId>` so a same-named cloud peer cannot intercept.
-          const reachableLinks = agentLinks
-            .map((id: string) => verifiedAgentsById.get(id))
-            .filter((entry: { agentId: string; reachable: boolean } | undefined): entry is { agentId: string; reachable: boolean } => Boolean(entry && entry.reachable));
+          const reachableLinks = agentLinks.filter(id => reachable.get(id));
           const verifiedLink = reachableLinks.length === 1 ? reachableLinks[0] : undefined;
           // Keep hosted session projection deliberately narrow: safe routing metadata only
           // (no raw prompts, headlines, goals, file lists, blockers, or home paths).
@@ -392,14 +424,14 @@ export class CoreHttpAdapter {
           const rawCwd = typeof row?.cwd === 'string' ? row.cwd.trim() : '';
           const project = rawRepo || (rawCwd ? basename(rawCwd) : null);
           const nickname = typeof row?.agentNickname === 'string' && row.agentNickname.trim() ? row.agentNickname.trim() : null;
-          const handle = verifiedLink?.agentId ?? agentLinks[0] ?? nickname ?? nativeSessionId;
+          const handle = verifiedLink ?? agentLinks[0] ?? nickname ?? nativeSessionId;
           const displayName = project ? `${harness} · ${project}` : `${harness} · ${nativeSessionId.slice(0, 12)}`;
           const model = typeof row?.model === 'string' && row.model.trim() ? row.model.trim() : null;
           const lastSeenAt = typeof row?.activity?.lastActivityAt === 'number'
             ? new Date(row.activity.lastActivityAt).toISOString()
             : null;
           const routable = Boolean(verifiedLink) && state !== 'offline';
-          const address = routable && verifiedLink ? `id:${verifiedLink.agentId}` : null;
+          const address = routable && verifiedLink ? `id:${verifiedLink}` : null;
           const detail = routable && address
             ? `Live ${harness} session linked to host agent ${address}. Ask directly with ask({ to: "${address}", body: "..." }).`
             : `Live observed ${harness} session (not directly askable). Start work on this host with ask({ projectPath: "<abs-path-on-host>", harness: "${harness}", body: "..." }).`;
@@ -467,25 +499,15 @@ export class CoreHttpAdapter {
         listSpine('endpoint'),
         name === 'agent_search' ? listSpine('node') : Promise.resolve([]),
       ]);
-      const endpointsByAgent = new Map<string, any[]>();
-      for (const ep of rawEndpoints) {
-        const owner = typeof ep?.agentId === 'string' ? ep.agentId : (typeof ep?.actorId === 'string' ? ep.actorId : undefined);
-        if (!owner) continue;
-        const list = endpointsByAgent.get(owner) ?? [];
-        list.push(ep);
-        endpointsByAgent.set(owner, list);
-      }
-      const agents = rawActors
-        .filter(actor => actor && actor.kind === 'agent')
-        .map(agent => sanitizeAgentRecord(agent, endpointsByAgent));
+      const { agents } = inventory(rawActors, rawEndpoints);
       const term = String(a.query ?? a.label ?? '').trim().replace(/^@/, '').toLowerCase();
-      let candidates = agents.filter(v => [v.id,v.name,v.label,v.displayName,v.handle,v.selector].some(s => typeof s === 'string' && (name === 'agent_resolve' ? s.replace(/^@/,'').toLowerCase() === term : s.toLowerCase().includes(term))));
+      let candidates: (Agent | AgentIdentityCandidate)[] = agents.filter(v => [v.id,v.name,v.label,v.displayName,v.handle,v.selector].some(s => typeof s === 'string' && (name === 'agent_resolve' ? s.replace(/^@/,'').toLowerCase() === term : s.toLowerCase().includes(term))));
       let kind = candidates.length === 1 ? 'resolved' : candidates.length ? 'ambiguous' : 'unresolved';
       if (name === 'agent_resolve') {
         const identity = parseAgentIdentity(a.label);
         if (identity) {
           const identities = agents.map(agent => ({ ...agent, agentId: agent.id, definitionId: agent.definitionId ?? agent.id,
-            aliases: [agent.name,agent.displayName,agent.selector,agent.handle].filter(Boolean),
+            aliases: [agent.name,agent.displayName,agent.selector,agent.handle].filter((v): v is string => typeof v === "string" && !!v),
             profile: agent.metadata?.profile ?? agent.profile, model: agent.metadata?.model ?? agent.model, harness: agent.metadata?.harness ?? agent.harness }));
           const diagnosis = diagnoseAgentIdentity(identity, identities);
           if (diagnosis.kind === 'resolved') { candidates = [diagnosis.match];kind = 'resolved'; }
@@ -494,7 +516,7 @@ export class CoreHttpAdapter {
       }
       const total = candidates.length, limit = a.limit ?? 50;
       candidates = candidates.slice(0, limit);
-      const machines = values(nodes).filter(n => n && typeof n.id === 'string')
+      const machines = nodes.filter(n => n && typeof n.id === 'string')
         .filter(n => !term || [n.id,n.name,n.hostName].some(v => typeof v === 'string' && v.toLowerCase().includes(term)))
         .map(n => ({ nodeId: n.id, name: n.name ?? n.hostName ?? n.id, lastSeenAt: n.lastSeenAt ?? null,
           supportsTasks: Array.isArray(n.capabilities) && n.capabilities.includes(SCOUT_TASKS_CAPABILITY) }));
@@ -507,16 +529,16 @@ export class CoreHttpAdapter {
       // Poll for at most 50s. All reads share one cutoff, leaving 5s for relay delivery.
       const budget = inlineBudget?.signal ?? AbortSignal.timeout(55_000);
       const readSignal = signal ? AbortSignal.any([signal, budget]) : budget;
-      const read = (path: string) => this.options.client.request(path, undefined, readSignal);
+      const read = <T = unknown>(path: string) => this.options.client.request<T>(path, undefined, readSignal);
       const deadline = Math.min(
         Date.now() + (name === 'wait' ? Math.min(a.timeoutSeconds ?? 30, 50) * 1000 : 0),
         inlineBudget ? inlineBudget.cutoff - 5_000 : Infinity,
       );
-      let flight: any, lifecycle: any;
+      let flight: FlightRecord | undefined, lifecycle: unknown;
       try {
         do {
           readSignal.throwIfAborted();
-          try { flight = (await read(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
+          try { flight = (await read<{ flight?: FlightRecord }>(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
           catch (error) { if (error instanceof RuntimeHttpError && error.status === 404) flight = undefined; else throw error; }
           if (!flight || ['completed','failed','cancelled'].includes(flight.state) || Date.now() >= deadline) break;
           await delay(Math.min(500, deadline - Date.now()), undefined, { signal: readSignal });
@@ -533,37 +555,29 @@ export class CoreHttpAdapter {
       if (returned && typeof returned.output === 'string' && returned.output.length > 0 && returned.output === output) {
         const { output: _duplicate, ...rest } = returned; returned = rest;
       }
-      const waitCommand = !terminal ? `scout wait ${a.flightId} --timeout 1800` : undefined;
-      const waitHint = waitCommand
-        ? `For waits >50s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
-        : undefined;
+      const guidance = terminal ? undefined : waitGuidance(a.flightId);
       return { ...context, flightId: a.flightId, found: !!flight, flight: returned, lifecycle: lifecycle ?? null,
         terminal, output, error: flight?.error ?? null,
         waitStatus: name === 'flight_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out',
-        ...(waitCommand ? { waitCommand, waitHint, nextAction: waitHint } : {}) };
+        ...(guidance && { ...guidance, nextAction: guidance.waitHint }) };
     }
     if (name === 'label_brief' || name === 'label_feed') {
       const [collaborationRecords, flights, invocations, messages] = await Promise.all([
-        request('/v1/collaboration/records'),
+        request<CollaborationRecord[]>('/v1/collaboration/records'),
         listSpine('flight'),
         listSpine('invocation'),
         name === 'label_feed' ? listSpine('message') : Promise.resolve([]),
       ]);
-      const s = {
-        collaborationRecords,
-        flights: Object.fromEntries(flights.filter(f => f?.id).map(f => [f.id, f])),
-        invocations: Object.fromEntries(invocations.filter(i => i?.id).map(i => [i.id, i])),
-        messages: Object.fromEntries(messages.filter(m => m?.id).map(m => [m.id, m])),
-      };
+      const s = { collaborationRecords, flights: byId(flights), invocations: byId(invocations), messages: byId(messages) };
       if (name === 'label_brief') return { ...context, ...labelBrief(s,a.label) };
       const ids = matchingLabelWorks(s,a.label).map(v => v.id).slice(0,128);
       const events = [];
-      for (const recordId of ids) events.push(...values(await request(query('/v1/collaboration/events', { recordId, limit: a.limit ?? 100 }))));
+      for (const recordId of ids) events.push(...values(await request<CollaborationEvent[]>(query('/v1/collaboration/events', { recordId, limit: a.limit ?? 100 }))));
       return { ...context, ...labelFeed(s,a.label,events,a.since,a.limit) };
     }
 
     if (name === 'work_update') {
-      const result = await request('/v1/work/update', {
+      const result = await request<Fields & { record?: CollaborationRecord }>('/v1/work/update', {
         ...pick(a.work, ['workId','title','summary','state','acceptanceState','ownerId','nextMoveOwnerId','priority','labels','waitingOn','progress','metadata','eventSummary','expectedRevision','requestId']),
         actorId: senderId,
         source: 'scout-mesh-http',
@@ -573,7 +587,7 @@ export class CoreHttpAdapter {
     // The runtime decides every move; the relay principal is always the mover or reviewer.
     if (name === 'work_retry') return request('/v1/work/retry', pick(a, ['workId','attempt']));
     if (name === 'work_move') {
-      const result = await request('/v1/work/move', { ...pick(a, ['workId','to','note','waitingOn','evidence','claim','dryRun']), actorId: senderId });
+      const result = await request<WorkMoveResponse>('/v1/work/move', { ...pick(a, ['workId','to','note','waitingOn','evidence','claim','dryRun']), actorId: senderId });
       return { senderId, applied: result.applied, verdict: result.decision.verdict, from: result.decision.from, to: result.decision.to,
         state: result.decision.toState, review: result.decision.review,
         reasons: values(result.decision.reasons).filter(r => r.outcome === 'fail').map(r => `${r.shadow ? 'shadow ' : ''}${r.effect}: ${r.message}`),
@@ -585,8 +599,8 @@ export class CoreHttpAdapter {
     }
     if (name === 'work_lifecycle') {
       const workId = typeof a.workId === 'string' && a.workId.trim() ? a.workId.trim() : undefined;
-      const read = await request(query('/v1/work/lifecycles', { workId }));
-      const moves = workId ? values((await request(query('/v1/work/moves', { workId, limit: 20 }))).moves) : [];
+      const read = await request<{ lifecycles: WorkLifecycleSummary[]; position?: Fields }>(query('/v1/work/lifecycles', { workId }));
+      const moves = workId ? values((await request<{ moves: WorkMoveRecord[] }>(query('/v1/work/moves', { workId, limit: 20 }))).moves) : [];
       return {
         lifecycles: values(read.lifecycles).map(({ lifecycle }) => ({ id: lifecycle.id, name: lifecycle.name, version: lifecycle.version,
           stations: values(lifecycle.stations).map(s => ({ id: s.id, name: s.name, state: s.state,
@@ -605,11 +619,11 @@ export class CoreHttpAdapter {
         if (a.waitingOn) throw new CoreToolUserError('waitingOn is not available on external mailbox replies');
         if (!a.ref || !a.sessionId || !a.deliveryId || a.image)
           throw new Error('external reply requires its exact task and correlated return address');
-        if (a.points?.length && !(await request('/v1/node')).capabilities?.includes(REPLY_POINTS_CAPABILITY))
+        if (a.points?.length && !(await request<{ capabilities?: string[] }>('/v1/node')).capabilities?.includes(REPLY_POINTS_CAPABILITY))
           throw new Error(`runtime requires ${REPLY_POINTS_CAPABILITY} for reply points`);
         return request('/v1/external-sessions/reply', { ...pick(a, ['sessionId','deliveryId','replyToken','body','ref','progress','failed','points','attachments']), requestId: a.requestId ?? `external-${createHash("sha256").update(JSON.stringify([a.deliveryId, a.progress ? ["progress", a.body] : ["final"]])).digest("hex")}`, ownerId: senderId });
       }
-      const node = await request('/v1/node');
+      const node = await request<{ capabilities?: string[] }>('/v1/node');
       if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`runtime requires ${SCOUT_TASKS_CAPABILITY}`);
       if (a.points?.length && !node.capabilities.includes(REPLY_POINTS_CAPABILITY)) throw new Error(`runtime requires ${REPLY_POINTS_CAPABILITY} for reply points`);
       if (a.image) throw new Error('image paths are host-local; submit inline evidence through a local Scout client');
@@ -643,7 +657,7 @@ export class CoreHttpAdapter {
           ? a.session === 'fork' || a.session === 'new' || a.workspace === 'new_worktree'
           : a.harness || a.on || a.projectPath)),
       });
-      const node = await request('/v1/node');
+      const node = await request<{ capabilities?: string[] }>('/v1/node');
       if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`runtime requires ${SCOUT_TASKS_CAPABILITY}`);
       if (a.image) throw new Error('image paths are host-local; submit inline evidence through a local Scout client');
       if (a.runContract !== undefined) {
@@ -665,7 +679,7 @@ export class CoreHttpAdapter {
       if (!session && a.on && !a.continue && (!a.projectPath || a.to || a.targetSessionId || a.profile)) throw new Error('on requires projectPath and cannot combine with an exact target or profile');
       if (a.continue && (a.on || a.projectPath)) task.successor = { host: a.on, projectPath: a.projectPath };
       let target: ScoutRouteTarget | null;
-      if (a.ref || a.continue) target = { kind: 'binding_ref', ref: a.ref ?? a.continue };
+      if (a.ref || a.continue) target = { kind: 'binding_ref', ref: a.ref ?? a.continue ?? '' };
       else if (operator) target = { kind: 'agent_id', agentId: 'operator' };
       else if (a.targetAgentId) target = { kind: 'agent_id', agentId: a.targetAgentId };
       else if (session) target = session;
@@ -678,7 +692,7 @@ export class CoreHttpAdapter {
       if (a.harness) execution.harness = normalizeScoutLaunchableHarness(a.harness);
       if (a.runtime) {
         const spec = parseScoutRuntimeSpec(a.runtime);if (!spec.ok) throw new Error(`invalid runtime specification: ${spec.error}`);
-        for (const [key,value] of Object.entries(spec.value)) if (execution[key] !== undefined && execution[key].toLowerCase() !== value.toLowerCase()) throw new Error(`conflicting runtime field ${key}`);
+        for (const [key,value] of Object.entries(spec.value)) if (execution[key] !== undefined && String(execution[key]).toLowerCase() !== value.toLowerCase()) throw new Error(`conflicting runtime field ${key}`);
         execution = { ...spec.value, ...execution };
       }
       if (target.kind === 'session_id') a.targetSessionId = target.sessionId;
@@ -690,7 +704,7 @@ export class CoreHttpAdapter {
         ...(workRecordId ? { collaborationRecordId: workRecordId, workId: workRecordId } : {}),
         ...(a.labels ? { labels: a.labels } : {}), ...(a.replyToSessionId ? { replyToSessionId: a.replyToSessionId } : {}),
         replyMode: a.wait ? 'inline' : a.replyMode ?? 'notify', senderContext: { agentId: senderId, cwd: currentDirectory } };
-      let result: any;
+      let result: Fields & { flight?: FlightRecord; message?: MessageRecord; conversation?: Fields; workItem?: Fields };
       try {
         result = await request('/v1/deliver', { caller: { actorId: senderId, currentDirectory, metadata: { source: 'scout-mesh-http' } }, target, body, intent, task,
           ...pick(a,['requestId','runContract','completion','relation','targetSessionId','replyToSessionId','traceparent','labels','channel']),
@@ -711,15 +725,11 @@ export class CoreHttpAdapter {
       }
       const flightId = result.flight?.id ?? result.flightId;
       const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal, inlineBudget) : undefined;
-      const waitCommand = isAsk && flightId && (!inline || !inline.terminal) ? `scout wait ${flightId} --timeout 1800` : undefined;
-      const waitHint = waitCommand
-        ? `For waits >50s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
-        : undefined;
       return { ...context, ...result, ...(inline ? { flight: inline.flight, waitStatus: inline.waitStatus } : {}), flightId,
-        ...(waitCommand ? { waitCommand, waitHint } : {}),
+        ...(isAsk && flightId && !inline?.terminal ? waitGuidance(String(flightId)) : {}),
         ids: { flightId, invocationId: result.flight?.invocationId ?? result.invocationId, messageId: result.message?.id ?? result.messageId, conversationId: result.conversation?.id ?? result.conversationId }, usedBroker: true };
     }
-    throw new Error(`unsupported bridge tool: ${name}`);
+    throw new Error(`unsupported bridge tool: ${canonical}`);
   }
   server() {
     const server = new Server({ name: 'scout-mesh', version: '0.3.9' }, { capabilities: { tools: {} } });

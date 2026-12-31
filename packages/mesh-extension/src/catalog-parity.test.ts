@@ -7,7 +7,7 @@ import { selectCoreTools } from './core-http-mcp.ts';
 // Zod's stdio validator strips undeclared object keys; the portable HTTP
 // adapter rejects them. Normalize that documented stronger HTTP policy
 // plus annotations, retaining every actual type/enum/bound/required keyword.
-function wire(value:any, stdio=false):any {
+function wire(value:unknown, stdio=false):unknown {
   if(Array.isArray(value))return value.map(item=>wire(item,stdio));
   if(value && typeof value==='object') {
     const result=Object.fromEntries(Object.entries(value).filter(([key])=>!['description','title'].includes(key)).map(([key,v])=>[key,wire(v,stdio)]));
@@ -29,6 +29,10 @@ test('all core HTTP tool argument schemas retain the existing public core wire t
     await Promise.all([server.connect(a),client.connect(b)]);const current=(await client.listTools()).tools;
     expect(current.map(t=>t.name).sort()).toEqual([...SCOUT_MCP_CORE_TOOL_NAMES].sort());
     expect(selectCoreTools()).toHaveLength(SCOUT_MCP_CORE_TOOL_NAMES.length);
-    for(const tool of selectCoreTools())expect({name:tool.name,schema:wire(tool.inputSchema),annotations:tool.annotations}).toEqual({name:tool.name,schema:wire(current.find(v=>v.name===tool.name)!.inputSchema,true),annotations:current.find(v=>v.name===tool.name)!.annotations});
+    for (const tool of selectCoreTools()) {
+      const stdio = current.find(v => v.name === tool.name);
+      expect({name:tool.name,schema:wire(tool.inputSchema),annotations:tool.annotations})
+        .toEqual({name:tool.name,schema:wire(stdio?.inputSchema,true),annotations:stdio?.annotations});
+    }
   } finally {await client.close();await server.close();}
 });

@@ -26,7 +26,7 @@ import subprocess
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable
+from typing import Callable
 
 from .core import (
     PROFILE_ORIGIN,
@@ -116,7 +116,7 @@ def _merge_directory(store: Store, body: dict, clock: Callable[[], float]) -> di
             "truncated": bool(body.get("live_truncated") or body.get("history_truncated"))}
 
 
-def tailnet_peers(run: Callable[..., Any] = subprocess.run) -> dict:
+def tailnet_peers(run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> dict:
     """Tailnet devices from the local Tailscale CLI, as hints. `$SCOUT_TAILSCALE_TAILSCALE`
     overrides the command (e.g. `tailscale --socket=/tmp/tailscaled.sock`)."""
     command = os.environ.get("SCOUT_TAILSCALE_TAILSCALE")
@@ -158,7 +158,7 @@ def usable(entry: dict, target: str | None = None) -> bool:
             and (target is None or target in (grant.get("allowedTargets") or [])))
 
 
-def probe(store: Store, machine_id: str, endpoint_factory: Callable[..., Any] = PinnedEndpoint) -> dict:
+def probe(store: Store, machine_id: str, endpoint_factory: Callable[..., PinnedEndpoint] = PinnedEndpoint) -> dict:
     """What the node itself says about this key right now."""
     entry = machines(store.state())[machine_id]
     if entry.get("state") != "active":
@@ -177,7 +177,7 @@ def probe(store: Store, machine_id: str, endpoint_factory: Callable[..., Any] = 
         return {"status": "unreachable", "detail": str(error)}
 
 
-def probe_all(store: Store, ids: list[str], endpoint_factory: Callable[..., Any] = PinnedEndpoint) -> dict[str, dict]:
+def probe_all(store: Store, ids: list[str], endpoint_factory: Callable[..., PinnedEndpoint] = PinnedEndpoint) -> dict[str, dict]:
     if not ids:
         return {}
     with ThreadPoolExecutor(max_workers=min(8, len(ids))) as pool:
@@ -185,7 +185,7 @@ def probe_all(store: Store, ids: list[str], endpoint_factory: Callable[..., Any]
 
 
 def choose_machine(store: Store, target: str, explicit: str | None = None,
-                   endpoint_factory: Callable[..., Any] = PinnedEndpoint) -> tuple[str, str]:
+                   endpoint_factory: Callable[..., PinnedEndpoint] = PinnedEndpoint) -> tuple[str, str]:
     """Where a FRESH ask goes. Returns (machine id, reason).
 
     An explicit or remembered machine is used as given: if it is unreachable the

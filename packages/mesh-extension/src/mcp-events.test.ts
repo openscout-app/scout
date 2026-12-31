@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createModernScoutHandler, deliverMcpEvent } from "./mcp-events.ts";
@@ -85,7 +86,7 @@ test("event lifecycle crosses the SDK facade, durable broker and signed delivery
     const accepted = await (await handler.fetch(modernRequest("events/subscribe", params))).json() as { result: { id: string } };
     expect(accepted.result.id).toStartWith("sub_");
     service.capture([{ kind: "message.record", message: { id: "msg_1", conversationId: channel.id, actorId: "writer", body: "hello café", visibility: "workspace", createdAt: Date.now() } } as never]);
-    const job = service.claim(principal.ownerKey, principal.node)!;
+    const job = service.claim(principal.ownerKey, principal.node); assert(job);
     const result = await deliverMcpEvent(job, async () => true, async (_url, body, headers) => {
       expect(verify(body, headers)).toMatchObject({ eventId: JSON.parse(job.body).eventId, name: params.name, data: { text: "hello café" } });
       expect(headers["X-MCP-Subscription-Id"]).toBe(accepted.result.id);

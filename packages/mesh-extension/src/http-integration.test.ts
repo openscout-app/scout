@@ -18,8 +18,9 @@ test('core HTTP adapter reaches a protected isolated broker and records real ope
   const h = await broker.startBroker({protectedLocal:true,controlHome,preload,startupTimeoutMs:15_000,env:{OPENSCOUT_MCP_EVENTS:"1"}});
   expect(readFileSync(versionFile,'utf8')).toBe(Bun.version);
   const bare = new RuntimeHttpClient({brokerUrl:h.baseUrl});
-  const card = await bare.request('/v1/node');
-  const client = new RuntimeHttpClient({brokerUrl:h.baseUrl,proof:localAdminProof(h.localAdminKey!,card.card.keyId)});
+  const card = await bare.request<{card:{keyId:string}}>('/v1/node');
+  if (!h.localAdminKey) throw new Error('missing admin key');
+  const client = new RuntimeHttpClient({brokerUrl:h.baseUrl,proof:localAdminProof(h.localAdminKey,card.card.keyId)});
   await expect(bare.request('/v1/head')).rejects.toThrow('refused');
   const p = {kind:'oauth' as const,id:'test',ownerKey:'test-owner',node:'test-node',agentId:'test-sender'};
   const eventsPath = "/v1/mcp-events", listEvents = { operation: "rpc", principal: p, method: "events/list", params: {} };
@@ -33,23 +34,25 @@ test('core HTTP adapter reaches a protected isolated broker and records real ope
   const adapter = new CoreHttpAdapter({client,principal:p});
   const signal = await adapter.call('ask',{operator:true,fyi:true,body:'isolated test signal'});
   expect(signal.kind).toBe('delivery');
-  const readSnapshot = () => readTestSnapshot<any>(h.baseUrl, (path) => client.request(path));
+  const readSnapshot = () => readTestSnapshot(h.baseUrl, (path) => client.request(path));
   const snapshot = await readSnapshot();
-  const message = Object.values(snapshot.messages).find((m:any)=>m.body==='isolated test signal') as any;
+  const message = Object.values(snapshot.messages).find(m=>m.body==='isolated test signal');
   expect(message?.actorId).toBe(p.agentId);
-  const reply = await adapter.call('reply',{body:'isolated follow-up',to:message.id});
+  const reply = await adapter.call('reply',{body:'isolated follow-up',to:message?.id});
   expect(reply).toBeDefined();
   const task = await adapter.call('ask',{operator:true,body:'Choose a deployment target',options:['staging','prod'],requestId:'operator-task'});
+  if (!task.ids.invocationId) throw new Error('missing invocation id');
   const accepted = await readSnapshot();
-  expect(accepted.invocations[task.ids.invocationId].metadata.humanOwned).toBe(true);
+  expect(accepted.invocations[task.ids.invocationId].metadata?.humanOwned).toBe(true);
   expect(task.flightId).toBeDefined();
   await client.request('/v1/messages/reply',{ref:task.ids.invocationId,senderId:'operator',requestId:'operator-answer',body:'staging'});
   const finished = await adapter.call('wait',{flightId:task.flightId,timeoutSeconds:1});
-  expect(finished.flight.state).toBe('completed');
+  expect(finished.flight?.state).toBe('completed');
   await broker.seedBasicConversation(h);
   const seeded = await readSnapshot();
   await client.request('/v1/agents',{...seeded.agents.fabric,id:'other-target',displayName:'Other target'});
   const group = await adapter.call('ask',{body:'one group message',channel:'explicit-test-group',fyi:true});
+  if (!group.ids.messageId) throw new Error('missing group message id');
   const grouped = await readSnapshot();
   const groupMessage = grouped.messages[group.ids.messageId];
   expect(groupMessage.body).toBe('one group message');
@@ -58,9 +61,9 @@ test('core HTTP adapter reaches a protected isolated broker and records real ope
   const now=Date.now();
   await client.request('/v1/collaboration/records',{id:'test-work',kind:'work_item',title:'Test work',state:'open',acceptanceState:'none',ownerId:p.agentId,nextMoveOwnerId:p.agentId,createdById:p.agentId,createdAt:now,updatedAt:now});
   const updated = await adapter.call('work_update',{work:{workId:'test-work',state:'working'}});
-  expect(updated.workItem.state).toBe('working');
-  const events = await client.request('/v1/collaboration/events?recordId=test-work');
-  expect(events.some((e:any)=>e.kind==='claimed' && e.actorId===p.agentId)).toBe(true);
+  expect(updated.workItem?.state).toBe('working');
+  const events = await client.request<import('@openscout/protocol').CollaborationEvent[]>('/v1/collaboration/events?recordId=test-work');
+  expect(events.some(e=>e.kind==='claimed' && e.actorId===p.agentId)).toBe(true);
 }, 30_000);
 
 test('only a boot-authenticated local bridge can submit gateway event identities', async () => {

@@ -80,19 +80,20 @@ export async function run(args: string[], env: NodeJS.ProcessEnv = process.env) 
     return;
   }
   selectRuntimeClient(configFile?loadLaunchConfig(configFile).client:env.OPENSCOUT_BROKER_URL?new RuntimeHttpClient({brokerUrl:env.OPENSCOUT_BROKER_URL}):undefined);
-  const client={request:(path:string,body?:unknown)=>runtimeClient().request(path,body)},write=(v:unknown)=>context.output.writeValue(v);
+  const request = <T = Record<string, unknown>>(path: string, body?: unknown) => runtimeClient().request<T>(path, body);
+  const write=(v:unknown)=>context.output.writeValue(v);
   switch(command){
     case 'status':case 'doctor': {
-      const [health,node,nodes,diagnostics]=await Promise.all([client.request('/health'),client.request('/v1/node'),client.request('/v1/mesh/nodes'),client.request('/v1/mesh/diagnostics')]);
+      const [health,node,nodes,diagnostics]=await Promise.all([request('/health'),request<{ id: string }>('/v1/node'),request<Parameters<typeof visibleMeshNodes>[0]>('/v1/mesh/nodes'),request('/v1/mesh/diagnostics')]);
       write({health,node,nodes:visibleMeshNodes(nodes,{localNodeId:node.id,all:rest.includes('--all')}),diagnostics});break;
     }
-    case 'nodes': {const nodes=await client.request('/v1/mesh/nodes');const node=await client.request('/v1/node');write(visibleMeshNodes(nodes,{localNodeId:node.id,all:rest.includes('--all')}));break;}
-    case 'discover':write(await client.request('/v1/mesh/discover',{}));break;
-    case 'ping':if(rest.length!==1)throw new Error('ping needs one target');write(await client.request('/v1/mesh/ping',{target:rest[0]}));break;
+    case 'nodes': {const nodes=await request<Parameters<typeof visibleMeshNodes>[0]>('/v1/mesh/nodes');const node=await request<{ id: string }>('/v1/node');write(visibleMeshNodes(nodes,{localNodeId:node.id,all:rest.includes('--all')}));break;}
+    case 'discover':write(await request('/v1/mesh/discover',{}));break;
+    case 'ping':if(rest.length!==1)throw new Error('ping needs one target');write(await request('/v1/mesh/ping',{target:rest[0]}));break;
     case 'join':case 'announce':case 'leave':case 'bind': {
       const scope=command==='bind'?rest[0]:command==='leave'?'local':'mesh';if(!['local','mesh'].includes(scope??''))throw new Error('bind needs mesh or local');
-      const bind=await client.request('/v1/mesh/bind',{scope});
-      let discovery:unknown=null;if(scope==='mesh'){try{discovery=await client.request('/v1/mesh/discover',{});}catch{discovery={unavailable:true};}}
+      const bind=await request('/v1/mesh/bind',{scope});
+      let discovery:unknown=null;if(scope==='mesh'){try{discovery=await request('/v1/mesh/discover',{});}catch{discovery={unavailable:true};}}
       write({...bind,discovery});break;
     }
     case 'approvals':await runMeshApprovalsCommand(context,rest);break;
@@ -100,17 +101,16 @@ export async function run(args: string[], env: NodeJS.ProcessEnv = process.env) 
     case 'access':await runMeshAccessCommand(context,rest);break;
     case 'peers':await trust.runMeshPeersCommand(context,rest);break;
     case 'grant':await trust.runMeshGrantCommand(context,rest);break;
-    case 'revoke':await trust.runMeshRevokeCommand(context,rest);break;
-    case 'restore':await trust.runMeshRestoreCommand(context,rest);break;
+    case 'revoke':case 'restore':await trust.runMeshKeyCommand(context,command,rest);break;
     case 'card':await trust.runMeshCardCommand(context,rest);break;
     case 'enroll':await trust.runMeshEnrollCommand(context,rest);break;
     case 'trust':await trust.runMeshTrustCommand(context,rest);break;
     case 'bridge': {
-      if(rest[0]==='status')write(await client.request('/v1/mesh/bridge'));
+      if(rest[0]==='status')write(await request('/v1/mesh/bridge'));
       else if(rest[0]==='configure'){
         if(!rest[1]||rest.length!==2)throw new Error('configure needs one JSON file');
-        const {readSecretFile}=await import('./bridge-config.ts');write(await client.request('/v1/mesh/bridge/config',JSON.parse(readSecretFile(rest[1],64*1024))));
-      }else write(await client.request('/v1/mesh/bridge/control',{action:rest[0]}));break;
+        const {readSecretFile}=await import('./bridge-config.ts');write(await request('/v1/mesh/bridge/config',JSON.parse(readSecretFile(rest[1],64*1024))));
+      }else write(await request('/v1/mesh/bridge/control',{action:rest[0]}));break;
     }
     default:throw new Error('unknown mesh command; use --help');
   }

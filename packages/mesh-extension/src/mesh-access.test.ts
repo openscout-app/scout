@@ -163,7 +163,7 @@ describe("mesh access CLI", () => {
     for (const card of cards) {
       const methods: string[] = [];
       const fetchImpl = (async (_url: unknown, init: RequestInit) => {
-        methods.push(init.method!); expect(init.redirect).toBe("error");
+        methods.push(init.method ?? ""); expect(init.redirect).toBe("error");
         expect(init.body).toBeUndefined();
         expect(new Headers(init.headers).has(PEER_AUTH_HEADERS.signature)).toBe(false);
         return Response.json({ card });
@@ -181,7 +181,7 @@ describe("mesh access CLI", () => {
       await s.run(["revocation", "sign", "--identity", `${directory}/identity.json`, "--file", `${directory}-revocation-input.json`, "--out", `${directory}-revocation.json`]);
       validateAccessRevocation(s.read(`${directory}-revocation.json`));
       await s.run(["verify", "--file", `${directory}-revocation.json`]);
-      const verified = JSON.parse(s.output.at(-1)!);
+      const verified = JSON.parse(s.output.at(-1) ?? "");
       expect(verified.valid).toBe(true);
       expect(verified.verification).toBe("signature-only");
       expect(verified.receiverStateChecked).toBe(false);
@@ -347,7 +347,7 @@ describe("mesh access CLI", () => {
     const key = readFileSync(join(s.cwd, "admin.key"), "utf8").trim();
     const methods: string[] = [];
     const fetchImpl = (async (_url: unknown, init: RequestInit) => {
-      methods.push(init.method!);
+      methods.push(init.method ?? "");
       expect(JSON.stringify(init)).not.toContain(key);
       return Response.json({ card: { ...s.card, signature: "invalid" } });
     }) as typeof fetch;

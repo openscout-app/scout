@@ -29,7 +29,7 @@ export function resolveTrustedPeer(peers: TrustedPeerRecord[], reference: string
       ? `"${reference}" matches ${matches.length} trusted peers; use the key id`
       : `no trusted peer matches "${reference}" (see scout mesh peers)`);
   }
-  return matches[0]!;
+  return matches[0];
 }
 
 function render(view: ApprovalsView): string {
@@ -58,15 +58,14 @@ export async function runMeshApprovalsCommand(context: ScoutCommandContext, args
     config.share = action === "share"
       ? [...new Set([...config.share, peer.keyId])]
       : config.share.filter((keyId) => keyId !== peer.keyId);
-    config = await client.request("/v1/mesh/approvals/config", config);
   } else if (action === "watch") {
     if (target !== "on" && target !== "off") throw new ScoutCliError("usage: scout mesh approvals watch on|off");
     config.watch = target === "on";
-    config = await client.request("/v1/mesh/approvals/config", config);
   } else if (action !== "" && action !== "status") {
     throw new ScoutCliError(`unknown mesh approvals action: ${action}`);
   }
 
+  if (action === "share" || action === "unshare" || action === "watch") config = await client.request("/v1/mesh/approvals/config", config);
   const view: ApprovalsView = {
     ...config,
     sharedWith: config.share.map((keyId) => ({ keyId, label: peers.find((peer) => peer.keyId === keyId)?.label ?? null })),

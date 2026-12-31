@@ -97,8 +97,10 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect(collected).toHaveLength(12);
     // Descending seq order without duplicates or gaps.
     expect(new Set(collected.map((r) => r.id)).size).toBe(12);
-    for (let i = 1; i < collected.length; i += 1) {
-      expect(collected[i]!.seq).toBeLessThan(collected[i - 1]!.seq);
+    let previous = Infinity;
+    for (const { seq } of collected) {
+      expect(seq).toBeLessThan(previous);
+      previous = seq;
     }
 
     // Unindexed filter must throw typed UnindexedFilterError (HTTP 400).
@@ -249,8 +251,8 @@ describe("@openscout/client transport & six wire shapes", () => {
         expect(received).toHaveLength(totalEvents);
         // Strictly gapless [1..120], zero duplicates, exact storeEpoch:seq eventIds.
         expect(received.map((e) => e.seq)).toEqual(Array.from({ length: totalEvents }, (_, i) => i + 1));
-        expect(received[0]!.eventId).toBe(`epoch-${mode}:1`);
-        expect(received[totalEvents - 1]!.eventId).toBe(`epoch-${mode}:${totalEvents}`);
+        expect(received[0]?.eventId).toBe(`epoch-${mode}:1`);
+        expect(received[totalEvents - 1]?.eventId).toBe(`epoch-${mode}:${totalEvents}`);
         // Initial connect + 50 reconnects all sent Last-Event-ID with `<storeEpoch>:<seq>`.
         expect(srv.lastEventIds.length).toBeGreaterThanOrEqual(targetDisconnects + 1);
         for (const id of srv.lastEventIds) {
@@ -313,9 +315,9 @@ describe("@openscout/client transport & six wire shapes", () => {
     }
 
     expect(got).toBeDefined();
-    expect(got!.refOnly).toBe(true);
-    expect(got!.record).toBeUndefined();
-    expect(got!.id).toBe("big-1");
+    expect(got?.refOnly).toBe(true);
+    expect(got?.record).toBeUndefined();
+    expect(got?.id).toBe("big-1");
 
     const hydrated = await client.get<MockRecord>("messages", "big-1");
     expect(hydrated.record.body).toBe(hugeBody);
@@ -635,8 +637,8 @@ describe("@openscout/client transport & six wire shapes", () => {
       acW1.abort();
     }
     expect(w1Events).toHaveLength(1);
-    expect(w1Events[0]!.storeEpoch).toBe("store-1:1");
-    expect(w1Events[0]!.seq).toBe(9);
+    expect(w1Events[0]?.storeEpoch).toBe("store-1:1");
+    expect(w1Events[0]?.seq).toBe(9);
 
     // Valid top-level seq with `"seq": 1.5` inside nested record string body must NOT false-positive.
     const ac = new AbortController();
@@ -648,7 +650,7 @@ describe("@openscout/client transport & six wire shapes", () => {
       ac.abort();
     }
     expect(okEvents).toHaveLength(1);
-    expect(okEvents[0]!.seq).toBe(1);
+    expect(okEvents[0]?.seq).toBe(1);
   });
 
   test("B10: command() fails fast on local JSON.stringify errors and freezes payload bytes across retries", async () => {

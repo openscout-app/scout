@@ -28,18 +28,14 @@ export interface McpBridgeBoundEnvelope {
   payload?: string;
 }
 
-export interface McpWorkerBoundEnvelope {
-  v: 1;
-  kind: "mcp_response" | "mcp_accepted" | "mcp_error" | "mcp_notify" | "bridge_ping" | "bridge_hello";
-  id: string;
-  agent?: string;
-  payload?: string;
-  status?: number;
-  message?: string;
-  cliVersion?: string;
-  catalogDigest?: string;
-  toolCount?: number;
-}
+export type McpWorkerBoundEnvelope = { v: 1; id: string } & (
+  | { kind: "mcp_response"; payload: string; status?: number }
+  | { kind: "mcp_accepted"; payload?: string; status?: number }
+  | { kind: "mcp_error"; status: number; message: string }
+  | { kind: "mcp_notify"; payload: string; agent?: string }
+  | { kind: "bridge_ping" }
+  | { kind: "bridge_hello"; cliVersion?: string; catalogDigest: string; toolCount: number }
+);
 
 export const SCOUT_MCP_CORE_TOOLS = SCOUT_MCP_CORE_TOOL_NAMES;
 
@@ -112,13 +108,13 @@ export class MeshRelayServerTransport implements Transport {
     }
 
     const record = message as { id?: string | number; method?: string };
-    const isRequest = record.method !== undefined && record.id !== undefined;
-    if (isRequest && record.id !== undefined) {
-      if (this.envelopeIdByRequestId.has(record.id)) {
+    const requestId = record.method === undefined ? undefined : record.id;
+    if (requestId !== undefined) {
+      if (this.envelopeIdByRequestId.has(requestId)) {
         this.emitEnvelope({ v: 1, kind: "mcp_error", id: envelope.id, status: 409, message: "request ID already active" });
         return;
       }
-      this.envelopeIdByRequestId.set(record.id, envelope.id);
+      this.envelopeIdByRequestId.set(requestId, envelope.id);
     } else {
       this.emitEnvelope({ v: 1, kind: "mcp_accepted", id: envelope.id });
     }
@@ -126,8 +122,8 @@ export class MeshRelayServerTransport implements Transport {
     try {
       this.onmessage?.(message);
     } catch (error) {
-      if (isRequest && record.id !== undefined) {
-        this.envelopeIdByRequestId.delete(record.id);
+      if (requestId !== undefined) {
+        this.envelopeIdByRequestId.delete(requestId);
       }
       this.emitEnvelope({
         v: 1,
@@ -493,8 +489,8 @@ export async function startScoutMeshMcpBridge(
         });
         return;
       }
-      if (envelope.kind === "mcp_cancel" && modernRequests.has(envelope.id)) {
-        const pending = modernRequests.get(envelope.id)!;
+      const pending = envelope.kind === "mcp_cancel" && modernRequests.get(envelope.id);
+      if (pending) {
         if (pending.principal === principalKey(envelope.principal)) pending.abort.abort(); return;
       }
       const protocol = envelope.headers?.["mcp-protocol-version"];
@@ -502,31 +498,14 @@ export async function startScoutMeshMcpBridge(
         void deliverModern(envelope, agent).catch(() => sendRaw({ v: 1, kind: "mcp_error", id: envelope.id, status: 503, message: "MCP event gateway unavailable" }));
         return;
       }
-      void getOrCreateInstance(envelope.principal).then((instance) => {
-        if (!instance) {
-          if (envelope.kind === "mcp_request") {
-            sendRaw({
-              v: 1,
-              kind: "mcp_error",
-              id: envelope.id,
-              status: 503,
-              message: "bridge identity capacity reached",
-            });
-          }
-          return;
-        }
+      const refuse = (status: number, message: string) => {
+        if (envelope.kind === "mcp_request") sendRaw({ v: 1, kind: "mcp_error", id: envelope.id, status, message });
+      };
+      void getOrCreateInstance(envelope.principal).then(instance => {
+        if (!instance) return refuse(503, "bridge identity capacity reached");
         instance.transport.deliver(envelope);
-      }).catch((error) => {
-        if (envelope.kind === "mcp_request") {
-          sendRaw({
-            v: 1,
-            kind: "mcp_error",
-            id: envelope.id,
-            status: 500,
-            message: "instance failure",
-          });
-        }
-      });
+      }).catch(() => refuse(500, "instance failure"));
+
     });
     ws.addEventListener("close", (event) => {
       clearInterval(heartbeat); heartbeatTimers.delete(heartbeat);
