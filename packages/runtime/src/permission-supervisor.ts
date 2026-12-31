@@ -59,6 +59,8 @@ export type PermissionSupervisorVerdict = {
   signalSource?: string;
   /** True when the signal turned an automatic approval into this ask. */
   held?: boolean;
+  /** What held the call when no rule or signal did: the reviewer, the flap breaker, or a call too long to review. */
+  heldBy?: "reviewer" | "breaker" | "size";
   /** The chain grant that let a `continue` through: the operator answers for it. */
   chain?: { id: string; grantedBy: string; path: string[] };
 };

@@ -138,7 +138,25 @@ export type PendingBrokerPermission = {
   auth: boolean;
   actionUrl: string | null;
   createdAt: number;
+  /** What held the call: a rule, a signal, the mode, a guard, the reviewer, the breaker, its size, or nothing that assessed it. */
+  heldBy: PermissionHeldBy;
+  /** Why it waits, in one line. */
+  reason: string;
 };
+
+export type PermissionHeldBy = "rule" | "signal" | "mode" | "guard" | "reviewer" | "breaker" | "size" | "unassessed";
+
+/** Says what held a call, from its verdict or from the parts of it a record keeps. */
+export function permissionHold(verdict: Record<string, unknown> | null | undefined): { heldBy: PermissionHeldBy; reason: string } {
+  const reason = typeof verdict?.reason === "string" && verdict.reason.trim() ? verdict.reason.trim() : null;
+  if (!verdict || !reason) return { heldBy: "unassessed", reason: "No permission rule or reviewer assessed this call." };
+  if (verdict.heldBy === "reviewer" || verdict.heldBy === "breaker" || verdict.heldBy === "size") return { heldBy: verdict.heldBy, reason };
+  if (verdict.signal && (verdict.held === true || verdict.held === "true")) {
+    return { heldBy: "signal", reason: typeof verdict.signalLine === "string" && verdict.signalLine ? verdict.signalLine : reason };
+  }
+  if (verdict.list === "allow" || verdict.list === "ask" || verdict.list === "deny") return { heldBy: "rule", reason };
+  return { heldBy: verdict.list === "mode" ? "mode" : "guard", reason };
+}
 
 /** What `GET /v1/permissions/pending` serves: open requests, without the secrets their commands carry. */
 export function pendingPermissionsView(
@@ -153,6 +171,7 @@ export function pendingPermissionsView(
       text: redactPromptText(item.text),
       title: redactPromptText(item.title),
       detail: item.detail === null ? null : redactPromptText(item.detail),
+      reason: redactPromptText(item.reason),
     }));
 }
 
@@ -292,6 +311,7 @@ export class BrokerPermissionService {
         auth: blocker.auth,
         actionUrl: blocker.actionUrl ?? null,
         createdAt: record.createdAt,
+        ...permissionHold((record.metadata?.permissionVerdict ?? prompt?.supervisorVerdict) as Record<string, unknown> | null | undefined),
       };
     };
 
@@ -534,6 +554,10 @@ export class BrokerPermissionService {
    * it through `prompt.answer`, as any other request. Resolves its id.
    */
   async raise(input: {
+    /** The id the caller already gave its hook. Default: a new one. */
+    id?: string;
+    /** Raise even while the flap breaker is open: the session has no dialog, so nothing else would show the call. */
+    duringCooldown?: boolean;
     prompt: ManagedPermissionPrompt;
     actorId: string;
     native: Record<string, unknown>;
@@ -548,10 +572,10 @@ export class BrokerPermissionService {
     const { prompt } = input;
     const existing = this.findOpenPending(prompt.sessionId, prompt.version);
     if (existing) return existing.id;
-    this.assertNotFlapping(prompt.sessionId);
+    if (!input.duringCooldown) this.assertNotFlapping(prompt.sessionId);
     const activeInvocation = this.deps.invocationForSession?.(prompt.sessionId) ?? null;
     const conversationId = activeInvocation?.conversationId ?? this.deps.conversationForSession?.(prompt.sessionId) ?? null;
-    const id = this.deps.createId();
+    const id = input.id ?? this.deps.createId();
     const delayMs = typeof input.autoApplyDelayMs === "number" && Number.isFinite(input.autoApplyDelayMs) && input.autoApplyDelayMs > 0
       && input.autoApplyVerdict && prompt.decisions.includes("once")
       ? Math.round(input.autoApplyDelayMs)
@@ -1113,6 +1137,7 @@ export function verdictSummary(verdict: PermissionSupervisorVerdict): Record<str
     ...(verdict.signalLine ? { signalLine: verdict.signalLine } : {}),
     ...(verdict.signalSource ? { signalSource: verdict.signalSource } : {}),
     ...(verdict.held ? { held: "true" } : {}),
+    ...(verdict.heldBy ? { heldBy: verdict.heldBy } : {}),
     ...(verdict.chain ? { grantedBy: verdict.chain.grantedBy, chain: verdict.chain.path.join(" > ") } : {}),
   };
 }
