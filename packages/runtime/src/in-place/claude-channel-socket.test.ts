@@ -18,7 +18,7 @@ import {
 const SESSION = "7d4f98dc-a46e-4759-b118-ee15960643fc";
 const OTHER = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000";
 
-let folder: string | null = null;
+let folder = "";
 const servers: ClaudeChannelSocketServer[] = [];
 const raw: Server[] = [];
 
@@ -26,7 +26,7 @@ afterEach(async () => {
   for (const server of servers.splice(0)) await server.close();
   for (const server of raw.splice(0)) await new Promise((resolve) => server.close(resolve));
   if (folder) await rm(folder, { recursive: true, force: true });
-  folder = null;
+  folder = "";
 });
 
 async function channelEnv(): Promise<NodeJS.ProcessEnv> {
@@ -56,7 +56,7 @@ test("session ids are checked, and the socket is named by a short hash that fits
     expect(isClaudeChannelSessionId(bad)).toBe(false);
     expect(claudeChannelSocketPath(bad, { OPENSCOUT_CLAUDE_CHANNEL_DIR: "/tmp/x" })).toBeNull();
   }
-  const path = claudeChannelSocketPath(SESSION, { OPENSCOUT_CLAUDE_CHANNEL_DIR: "/tmp/x" })!;
+  const path = claudeChannelSocketPath(SESSION, { OPENSCOUT_CLAUDE_CHANNEL_DIR: "/tmp/x" });
   expect(path).toMatch(/^\/tmp\/x\/[0-9a-f]{16}\.sock$/u);
   expect(claudeChannelSocketPath(OTHER, { OPENSCOUT_CLAUDE_CHANNEL_DIR: "/tmp/x" })).not.toBe(path);
   // Pin the instance root so a long runner home cannot change the socket budget.
@@ -65,7 +65,8 @@ test("session ids are checked, and the socket is named by a short hash that fits
   const long = claudeChannelSocketPath(SESSION, {
     OPENSCOUT_INSTANCE: instance,
     OPENSCOUT_INSTANCE_ROOT: root,
-  })!;
+  });
+  if (!long) throw new Error("Expected a socket path");
   expect(long).toStartWith(join(root, "run", "cc") + "/");
   expect(Buffer.byteLength(long)).toBeLessThanOrEqual(103);
 });
@@ -120,7 +121,8 @@ test("a live listener is never unlinked: not a second channel, not a slow one, n
   expect(await askClaudeChannel({ op: "ping", sessionId: SESSION }, { env })).toMatchObject({ ok: true });
   for (const server of servers.splice(0)) await server.close();
 
-  const path = claudeChannelSocketPath(SESSION, env)!;
+  const path = claudeChannelSocketPath(SESSION, env);
+  if (!path) throw new Error("Expected a socket path");
   for (const reply of [null, JSON.stringify({ ok: false, code: "channel_refused", message: "Unknown request schema." })]) {
     await foreignListener(path, reply);
     expect(await askClaudeChannel({ op: "ping", sessionId: SESSION }, { env, timeoutMs: 100 }))
@@ -135,7 +137,7 @@ test("a live listener is never unlinked: not a second channel, not a slow one, n
 test.each(["bad JSON", JSON.stringify({ ok: true, sessionId: SESSION, hostPid: 999 })])(
   "an invalid acknowledgement after writing is uncertain (%s)", async response => {
     const env = await channelEnv();
-    const path = join(folder!, "other.sock");
+    const path = join(folder, "other.sock");
     await foreignListener(path, response);
     expect(await askClaudeChannel({ op: "deliver", sessionId: SESSION, expectedHostPid: 42, body: "x" }, { env, socketPath: path }))
       .toMatchObject({ ok: false, code: "channel_no_answer" });

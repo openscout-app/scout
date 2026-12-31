@@ -91,81 +91,28 @@ export function createBrowserUseAdapter(options: BrowserUseAdapterOptions = {}):
     async execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt> {
       const at = Date.now();
       const bin = await resolveBinary();
-      if (!bin) {
-        return {
-          ok: false,
-          action: request.action,
-          adapter: "browser-use",
-          mode: "managed",
-          leaseId: lease?.leaseId,
-          url: request.url,
-          controlAvailable: false,
-          error: "browser-use CLI is not installed.",
-          at,
-        };
-      }
+      const base = {
+        action: request.action, adapter: "browser-use", mode: "managed",
+        leaseId: lease?.leaseId, url: request.url, at,
+      } as const;
+      const fail = (error: string, controlAvailable = false): BrowserReceipt =>
+        ({ ...base, ok: false, controlAvailable, error });
+      if (!bin) return fail("browser-use CLI is not installed.");
 
-      const args: string[] = [];
-      if (request.action === "open" && request.url) {
-        args.push("open", request.url);
-      } else if (request.action === "goal" && request.goal) {
-        args.push("run", request.goal);
-      } else if (request.action === "snapshot") {
-        args.push("state");
-      } else if (request.action === "screenshot") {
-        args.push("screenshot");
-      } else {
-        return {
-          ok: false,
-          action: request.action,
-          adapter: "browser-use",
-          mode: "managed",
-          leaseId: lease?.leaseId,
-          url: request.url,
-          controlAvailable: true,
-          error: `Unsupported browser-use action: ${request.action}`,
-          at,
-        };
-      }
-
+      const commands: Partial<Record<BrowserActionRequest["action"], string[]>> = {
+        open: request.url ? ["open", request.url] : undefined,
+        goal: request.goal ? ["run", request.goal] : undefined,
+        snapshot: ["state"],
+        screenshot: ["screenshot"],
+      };
+      const args = commands[request.action];
+      if (!Array.isArray(args)) return fail(`Unsupported browser-use action: ${request.action}`, true);
       try {
-        const result = await runImpl(bin, args);
-        if (result.code !== 0) {
-          return {
-            ok: false,
-            action: request.action,
-            adapter: "browser-use",
-            mode: "managed",
-            leaseId: lease?.leaseId,
-            url: request.url,
-            controlAvailable: true,
-            error: (result.stderr || result.stdout).trim().slice(0, 300) || `browser-use exited with code ${result.code}`,
-            at,
-          };
-        }
-        return {
-          ok: true,
-          action: request.action,
-          adapter: "browser-use",
-          mode: "managed",
-          leaseId: lease?.leaseId,
-          url: request.url,
-          controlAvailable: true,
-          data: { output: result.stdout.trim() },
-          at,
-        };
+        const { code, stderr, stdout } = await runImpl(bin, args);
+        if (code !== 0) return fail((stderr || stdout).trim().slice(0, 300) || `browser-use exited with code ${code}`, true);
+        return { ...base, ok: true, controlAvailable: true, data: { output: stdout.trim() } };
       } catch (error) {
-        return {
-          ok: false,
-          action: request.action,
-          adapter: "browser-use",
-          mode: "managed",
-          leaseId: lease?.leaseId,
-          url: request.url,
-          controlAvailable: false,
-          error: error instanceof Error ? error.message : "browser-use execution failed.",
-          at,
-        };
+        return fail(error instanceof Error ? error.message : "browser-use execution failed.");
       }
     },
   };

@@ -1,6 +1,5 @@
 import type { RuntimeEnv } from "../portable-types.js";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { Socket } from "node:net";
 
@@ -67,18 +66,8 @@ type ScoutdSnapshotResponse<T> = {
   daemonVersion: string;
 };
 
-type ScoutdProbeOutcome<T> =
-  | {
-      state: "scoutd";
-      value: T;
-      generatedAt: number;
-      daemonVersion: string;
-    }
-  | {
-      state: "local";
-      fallbackSince?: number;
-      fallbackReason?: string;
-    };
+type LocalOutcome = { state: "local"; fallbackSince?: number; fallbackReason?: string };
+type ScoutdProbeOutcome<T> = LocalOutcome | { state: "scoutd"; value: T; generatedAt: number; daemonVersion: string };
 
 type ScoutdExecResponse<T> = {
   schema: typeof EXEC_RESPONSE_SCHEMA;
@@ -89,22 +78,7 @@ type ScoutdExecResponse<T> = {
   daemonVersion: string;
 };
 
-type ScoutdExecOutcome<T> =
-  | {
-      state: "scoutd";
-      value: T;
-      daemonVersion: string;
-    }
-  | {
-      state: "local";
-      fallbackSince?: number;
-      fallbackReason?: string;
-    };
-
-type FallbackState = {
-  since: number;
-  reason: string;
-};
+type ScoutdExecOutcome<T> = LocalOutcome | { state: "scoutd"; value: T; daemonVersion: string };
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -167,10 +141,37 @@ export class ScoutdProbeClient {
   private lastCapabilityCheckAt: number | null = null;
   private lastError: string | null = null;
   private daemonObserved = false;
-  private readonly fallbackByProbe = new Map<string, FallbackState>();
-  private readonly fallbackByExec = new Map<string, FallbackState>();
+  private readonly fallbacks = new Map<string, LocalOutcome>();
 
   constructor(private readonly env: RuntimeEnv = process.env) {}
+
+  private fallback(key: string, reason: string): LocalOutcome {
+    const held = this.fallbacks.get(key);
+    if (held?.fallbackReason === reason) return { ...held };
+    const local: LocalOutcome = { state: "local", fallbackSince: Date.now(), fallbackReason: reason };
+    this.fallbacks.set(key, local);
+    return { ...local };
+  }
+
+  private async negotiate(kind: "probe" | "exec", id: string, key: string, timeoutMs: number) {
+    const socketPath = resolveScoutdProbesSocketPath(this.env);
+    if (!existsSync(socketPath)) {
+      this.capabilities = null;
+      this.lastError = null;
+      return this.daemonObserved ? this.fallback(key, `probe socket is missing: ${socketPath}`) : { state: "local" } as const;
+    }
+    this.daemonObserved = true;
+    const capabilities = await this.ensureCapabilities(socketPath, timeoutMs);
+    if (!capabilities) return this.fallback(key, this.lastError ?? "probe capabilities unavailable");
+    const served = (kind === "probe" ? capabilities.families : capabilities.verbs).get(id);
+    if (!served) return this.fallback(key, `scoutd does not serve ${id}`);
+    const schemaVersion = kind === "probe" ? expectedScoutHostProbeSchemaVersion(id) : expectedScoutHostExecVerbSchemaVersion(id);
+    if (schemaVersion === null) return this.fallback(key, `client has no compiled schema version for ${id}`);
+    if (served.schemaVersion !== schemaVersion) {
+      return this.fallback(key, `scoutd serves ${id} schema v${served.schemaVersion}, expected v${schemaVersion}`);
+    }
+    return { state: "ready", socketPath, schemaVersion, daemonVersion: capabilities.daemonVersion } as const;
+  }
 
   async requestProbe<T>(input: {
     probeId: string;
@@ -178,42 +179,15 @@ export class ScoutdProbeClient {
     maxAgeMs?: number;
     timeoutMs?: number;
   }): Promise<ScoutdProbeOutcome<T>> {
-    const socketPath = resolveScoutdProbesSocketPath(this.env);
+    const key = `probe:${input.probeId}\u0000${input.key ?? ""}`;
     const socketTimeoutMs = probeSocketTimeoutMs(input.timeoutMs);
-    const socketExists = existsSync(socketPath);
-    if (!socketExists) {
-      this.capabilities = null;
-      this.lastError = null;
-      return this.daemonObserved
-        ? this.fallback(input.probeId, input.key, `probe socket is missing: ${socketPath}`)
-        : { state: "local" };
-    }
-    this.daemonObserved = true;
-
-    const capabilities = await this.ensureCapabilities(socketPath, socketTimeoutMs);
-    if (!capabilities) {
-      return this.fallback(input.probeId, input.key, this.lastError ?? "probe capabilities unavailable");
-    }
-    const capability = capabilities.families.get(input.probeId);
-    if (!capability) {
-      return this.fallback(input.probeId, input.key, `scoutd does not serve ${input.probeId}`);
-    }
-    const expectedSchemaVersion = expectedScoutHostProbeSchemaVersion(input.probeId);
-    if (expectedSchemaVersion === null) {
-      return this.fallback(input.probeId, input.key, `client has no compiled schema version for ${input.probeId}`);
-    }
-    if (capability.schemaVersion !== expectedSchemaVersion) {
-      return this.fallback(
-        input.probeId,
-        input.key,
-        `scoutd serves ${input.probeId} schema v${capability.schemaVersion}, expected v${expectedSchemaVersion}`,
-      );
-    }
-
+    const route = await this.negotiate("probe", input.probeId, key, socketTimeoutMs);
+    if (route.state === "local") return route;
+    const { socketPath, schemaVersion } = route;
     try {
       const response = await requestJson<ScoutdSnapshotResponse<T>>(socketPath, {
         schema: REQUEST_SCHEMA,
-        schemaVersion: expectedSchemaVersion,
+        schemaVersion,
         probeId: input.probeId,
         key: input.key ?? null,
         maxAgeMs: input.maxAgeMs,
@@ -229,13 +203,13 @@ export class ScoutdProbeClient {
         const timedOut = error.timedOut === true || error.timed_out === true;
         throw new ScoutdProbeResponseError(message, { code, timedOut });
       }
-      this.fallbackByProbe.delete(fallbackKey(input.probeId, input.key));
+      this.fallbacks.delete(key);
       this.lastError = null;
       return {
         state: "scoutd",
         value: response.value,
         generatedAt: readNumber(response.generatedAt) ?? Date.now(),
-        daemonVersion: readString(response.daemonVersion) ?? capabilities.daemonVersion,
+        daemonVersion: readString(response.daemonVersion) ?? route.daemonVersion,
       };
     } catch (error) {
       if (!(error instanceof ScoutdProbeResponseError)) {
@@ -243,7 +217,7 @@ export class ScoutdProbeClient {
         this.lastCapabilityCheckAt = null;
       }
       this.lastError = fallbackMessage(error);
-      return this.fallback(input.probeId, input.key, this.lastError);
+      return this.fallback(key, this.lastError);
     }
   }
 
@@ -251,41 +225,15 @@ export class ScoutdProbeClient {
     verb: string;
     args: Record<string, unknown>;
   }): Promise<ScoutdExecOutcome<T>> {
-    const socketPath = resolveScoutdProbesSocketPath(this.env);
+    const key = `exec:${input.verb}`;
     const socketTimeoutMs = execSocketTimeoutMs(input.args);
-    const socketExists = existsSync(socketPath);
-    if (!socketExists) {
-      this.capabilities = null;
-      this.lastError = null;
-      return this.daemonObserved
-        ? this.execFallback(input.verb, `probe socket is missing: ${socketPath}`)
-        : { state: "local" };
-    }
-    this.daemonObserved = true;
-
-    const capabilities = await this.ensureCapabilities(socketPath, socketTimeoutMs);
-    if (!capabilities) {
-      return this.execFallback(input.verb, this.lastError ?? "probe capabilities unavailable");
-    }
-    const capability = capabilities.verbs.get(input.verb);
-    if (!capability) {
-      return this.execFallback(input.verb, `scoutd does not serve ${input.verb}`);
-    }
-    const expectedSchemaVersion = expectedScoutHostExecVerbSchemaVersion(input.verb);
-    if (expectedSchemaVersion === null) {
-      return this.execFallback(input.verb, `client has no compiled schema version for ${input.verb}`);
-    }
-    if (capability.schemaVersion !== expectedSchemaVersion) {
-      return this.execFallback(
-        input.verb,
-        `scoutd serves ${input.verb} schema v${capability.schemaVersion}, expected v${expectedSchemaVersion}`,
-      );
-    }
-
+    const route = await this.negotiate("exec", input.verb, key, socketTimeoutMs);
+    if (route.state === "local") return route;
+    const { socketPath, schemaVersion } = route;
     try {
       const response = await requestJson<ScoutdExecResponse<T>>(socketPath, {
         schema: EXEC_REQUEST_SCHEMA,
-        schemaVersion: expectedSchemaVersion,
+        schemaVersion,
         verb: input.verb,
         args: input.args,
       }, { timeoutMs: socketTimeoutMs });
@@ -299,12 +247,12 @@ export class ScoutdProbeClient {
         const timedOut = error.timedOut === true || error.timed_out === true;
         throw new ScoutdExecResponseError(message, { code, timedOut });
       }
-      this.fallbackByExec.delete(input.verb);
+      this.fallbacks.delete(key);
       this.lastError = null;
       return {
         state: "scoutd",
         value: response.value as T,
-        daemonVersion: readString(response.daemonVersion) ?? capabilities.daemonVersion,
+        daemonVersion: readString(response.daemonVersion) ?? route.daemonVersion,
       };
     } catch (error) {
       if (error instanceof ScoutdExecResponseError) {
@@ -313,7 +261,7 @@ export class ScoutdProbeClient {
       this.capabilities = null;
       this.lastCapabilityCheckAt = null;
       this.lastError = fallbackMessage(error);
-      return this.execFallback(input.verb, this.lastError);
+      return this.fallback(key, this.lastError);
     }
   }
 
@@ -336,8 +284,7 @@ export class ScoutdProbeClient {
     this.lastCapabilityCheckAt = null;
     this.lastError = null;
     this.daemonObserved = false;
-    this.fallbackByProbe.clear();
-    this.fallbackByExec.clear();
+    this.fallbacks.clear();
   }
 
   private async ensureCapabilities(socketPath: string, timeoutMs = SOCKET_TIMEOUT_MS): Promise<Capabilities | null> {
@@ -387,32 +334,6 @@ export class ScoutdProbeClient {
     }
   }
 
-  private fallback(probeId: string, key: string | undefined, reason: string): ScoutdProbeOutcome<never> {
-    const id = fallbackKey(probeId, key);
-    let state = this.fallbackByProbe.get(id);
-    if (!state || state.reason !== reason) {
-      state = { since: Date.now(), reason };
-      this.fallbackByProbe.set(id, state);
-    }
-    return {
-      state: "local",
-      fallbackSince: state.since,
-      fallbackReason: state.reason,
-    };
-  }
-
-  private execFallback(verb: string, reason: string): ScoutdExecOutcome<never> {
-    let state = this.fallbackByExec.get(verb);
-    if (!state || state.reason !== reason) {
-      state = { since: Date.now(), reason };
-      this.fallbackByExec.set(verb, state);
-    }
-    return {
-      state: "local",
-      fallbackSince: state.since,
-      fallbackReason: state.reason,
-    };
-  }
 }
 
 let singletonClient: ScoutdProbeClient | null = null;
@@ -489,178 +410,80 @@ function execSocketTimeoutMs(args: Record<string, unknown>): number {
   return Math.max(SOCKET_TIMEOUT_MS, Math.min(timeoutMs + 1_000, 31_000));
 }
 
-async function requestJson<T>(
+function requestJson<T>(
   socketPath: string,
   payload: unknown,
-  options: { timeoutMs?: number } = {},
+  { timeoutMs = SOCKET_TIMEOUT_MS }: { timeoutMs?: number } = {},
 ): Promise<T> {
-  const bun = (globalThis as typeof globalThis & {
-    Bun?: {
-      connect?: (options: {
-        unix: string;
-        socket: {
-          open?: (socket: { write: (data: string) => unknown; end?: () => unknown }) => void;
-          data?: (socket: unknown, data: Uint8Array) => void;
-          close?: () => void;
-          error?: (socket: unknown, error: Error) => void;
-        };
-      }) => Promise<{ end?: () => unknown }>;
-    };
-  }).Bun;
-  if (bun?.connect) {
-    return await requestJsonWithBun<T>(bun.connect, socketPath, payload, options);
-  }
-
-  return await new Promise<T>((resolve, reject) => {
-    const socket = new Socket();
+  return new Promise<T>((resolve, reject) => {
+    const request = `${JSON.stringify(payload)}\n`;
     let response = "";
     let settled = false;
+    let close: () => void;
+    const timer = setTimeout(() => finish(new Error(`scoutd probe socket timed out after ${timeoutMs}ms`)), timeoutMs);
+    timer.unref?.();
 
-    const finish = (error: Error | null, value?: T): void => {
+    function finish(error?: Error) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      socket.removeAllListeners();
-      socket.destroy();
-      if (error) {
-        reject(error);
-      } else {
-        resolve(value as T);
-      }
-    };
-
-    const timeoutMs = options.timeoutMs ?? SOCKET_TIMEOUT_MS;
-    const timer = setTimeout(() => {
-      finish(new Error(`scoutd probe socket timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    timer.unref?.();
-
-    const finishFromResponse = (): void => {
-      if (settled) return;
+      try { close(); } catch { /* best-effort close */ }
+      if (error) return reject(error);
       try {
-        const parsed = JSON.parse(response) as unknown;
+        const parsed: unknown = JSON.parse(response);
         if (isRecord(parsed) && parsed.schema === ERROR_SCHEMA) {
-          const error = isRecord(parsed.error) ? parsed.error : {};
-          const message = readString(error.message) ?? readString(error.code) ?? "scoutd probe request failed";
-          finish(new Error(message));
-          return;
+          const detail = isRecord(parsed.error) ? parsed.error : {};
+          return reject(new Error(readString(detail.message) ?? readString(detail.code) ?? "scoutd probe request failed"));
         }
-        finish(null, parsed as T);
-      } catch (error) {
-        finish(new Error(`scoutd probe response was not JSON: ${fallbackMessage(error)}`));
+        resolve(parsed as T);
+      } catch (cause) {
+        reject(new Error(`scoutd probe response was not JSON: ${fallbackMessage(cause)}`));
       }
-    };
+    }
 
-    socket.setEncoding("utf8");
-    socket.on("connect", () => {
-      socket.write(`${JSON.stringify(payload)}\n`);
-    });
-    socket.on("data", (chunk) => {
+    function append(chunk: string) {
       response += chunk;
       if (Buffer.byteLength(response, "utf8") > MAX_RESPONSE_BYTES) {
         finish(new Error("scoutd probe response exceeded output limit"));
       }
-    });
-    socket.on("error", (error) => finish(error));
-    socket.on("end", finishFromResponse);
-    socket.on("close", () => {
-      if (!settled) {
-        if (response.length === 0) {
-          finish(new Error("scoutd probe socket closed without a response"));
-        } else {
-          finishFromResponse();
-        }
-      }
-    });
+    }
+
+    function closed(decoder?: TextDecoder) {
+      if (!response) return finish(new Error("scoutd probe socket closed without a response"));
+      if (decoder) response += decoder.decode();
+      finish();
+    }
+
+    if (typeof Bun !== "undefined" && Bun.connect) {
+      const decoder = new TextDecoder();
+      let socketRef: { end(): unknown } | undefined;
+      close = () => socketRef?.end();
+      void Bun.connect({
+        unix: socketPath,
+        socket: {
+          open(socket) {
+            socketRef = socket;
+            socket.write(request);
+          },
+          data(_socket, data) { append(decoder.decode(data, { stream: true })); },
+          close() { closed(decoder); },
+          error(_socket, error) { finish(error); },
+        },
+      }).then(socket => { socketRef = socket; }, error => finish(error instanceof Error ? error : new Error(String(error))));
+      return;
+    }
+
+    const socket = new Socket();
+    close = () => {
+      socket.removeAllListeners();
+      socket.destroy();
+    };
+    socket.setEncoding("utf8");
+    socket.on("connect", () => socket.write(request));
+    socket.on("data", append);
+    socket.on("error", finish);
+    socket.on("end", () => finish());
+    socket.on("close", () => closed());
     socket.connect(socketPath);
   });
-}
-
-async function requestJsonWithBun<T>(
-  connect: NonNullable<NonNullable<(typeof globalThis & {
-    Bun?: { connect?: unknown };
-  })["Bun"]>["connect"]> extends (...args: infer A) => infer R ? (...args: A) => R : never,
-  socketPath: string,
-  payload: unknown,
-  options: { timeoutMs?: number } = {},
-): Promise<T> {
-  return await new Promise<T>((resolve, reject) => {
-    let response = "";
-    let settled = false;
-    let socketRef: { end?: () => unknown } | null = null;
-    const decoder = new TextDecoder();
-
-    const finish = (error: Error | null, value?: T): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        socketRef?.end?.();
-      } catch {
-        // Best-effort close only.
-      }
-      if (error) {
-        reject(error);
-      } else {
-        resolve(value as T);
-      }
-    };
-
-    const finishFromResponse = (): void => {
-      if (settled) return;
-      try {
-        const parsed = JSON.parse(response) as unknown;
-        if (isRecord(parsed) && parsed.schema === ERROR_SCHEMA) {
-          const error = isRecord(parsed.error) ? parsed.error : {};
-          const message = readString(error.message) ?? readString(error.code) ?? "scoutd probe request failed";
-          finish(new Error(message));
-          return;
-        }
-        finish(null, parsed as T);
-      } catch (error) {
-        finish(new Error(`scoutd probe response was not JSON: ${fallbackMessage(error)}`));
-      }
-    };
-
-    const timeoutMs = options.timeoutMs ?? SOCKET_TIMEOUT_MS;
-    const timer = setTimeout(() => {
-      finish(new Error(`scoutd probe socket timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    timer.unref?.();
-
-    void connect({
-      unix: socketPath,
-      socket: {
-        open(socket) {
-          socketRef = socket;
-          socket.write(`${JSON.stringify(payload)}\n`);
-        },
-        data(_socket, data) {
-          response += decoder.decode(data, { stream: true });
-          if (Buffer.byteLength(response, "utf8") > MAX_RESPONSE_BYTES) {
-            finish(new Error("scoutd probe response exceeded output limit"));
-          }
-        },
-        close() {
-          if (response.length === 0) {
-            finish(new Error("scoutd probe socket closed without a response"));
-          } else {
-            response += decoder.decode();
-            finishFromResponse();
-          }
-        },
-        error(_socket, error) {
-          finish(error);
-        },
-      },
-    }).then((socket) => {
-      socketRef = socket;
-    }, (error) => {
-      finish(error instanceof Error ? error : new Error(String(error)));
-    });
-  });
-}
-
-function fallbackKey(probeId: string, key: string | undefined): string {
-  return `${probeId}\u0000${key ?? ""}`;
 }

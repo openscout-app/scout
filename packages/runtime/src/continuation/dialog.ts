@@ -234,13 +234,13 @@ function commandNear(
       if (action === "bash") {
         const fenceIndexes: number[] = [];
         for (let idx = 0; idx < rawBlock.length; idx++) {
-          if (COMMAND_FENCE_RULE.test(rawBlock[idx]!)) fenceIndexes.push(idx);
+          if (COMMAND_FENCE_RULE.test(rawBlock[idx])) fenceIndexes.push(idx);
         }
         if (fenceIndexes.length === 2) {
-          const afterClose = rawBlock.slice(fenceIndexes[1]! + 1);
+          const afterClose = rawBlock.slice(fenceIndexes[1] + 1);
           const trailingOnlyNotices = stripTrailingDialogNotices(afterClose).length === 0;
           if (trailingOnlyNotices) {
-            const rawInner = rawBlock.slice(fenceIndexes[0]! + 1, fenceIndexes[1]!);
+            const rawInner = rawBlock.slice(fenceIndexes[0] + 1, fenceIndexes[1]);
             const inner = stripUniformBoxGutter(rawInner);
             if (inner.length > 0) {
               const full = inner.join("\n");
@@ -333,7 +333,7 @@ function isDialogNoticeLine(line: string): boolean {
 function stripTrailingDialogNotices(trimmedLines: readonly string[]): string[] {
   let end = trimmedLines.length;
   while (end > 0) {
-    if (isDialogNoticeLine(trimmedLines[end - 1]!)) {
+    if (isDialogNoticeLine(trimmedLines[end - 1])) {
       end -= 1;
       continue;
     }
@@ -373,7 +373,7 @@ function findTrailingApprovalNoticeStart(
   let end = entries.length;
   let approvalStart = -1;
   while (end > 0) {
-    const last = entries[end - 1]!;
+    const last = entries[end - 1];
     if (REQUIRES_APPROVAL.test(last.text)) {
       approvalStart = last.index;
       end -= 1;
@@ -394,7 +394,7 @@ function findTrailingApprovalNoticeStart(
       }
     }
     if (matchedSpan > 0) {
-      approvalStart = entries[end - matchedSpan]!.index;
+      approvalStart = entries[end - matchedSpan].index;
       end -= matchedSpan;
       continue;
     }
@@ -408,7 +408,7 @@ function findClosingFence(lines: readonly string[], start: number, end: number):
   for (let idx = start; idx < end; idx++) {
     if (COMMAND_FENCE_RULE.test(lines[idx]?.trim() ?? "")) fences.push(idx);
   }
-  return fences.length === 2 ? fences[1]! : -1;
+  return fences.length === 2 ? fences[1] : -1;
 }
 
 function stripUniformBoxGutter(lines: readonly string[]): string[] {

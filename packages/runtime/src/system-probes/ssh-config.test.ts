@@ -56,7 +56,7 @@ Match exec "true"
   User matched
 ` }) });
     expect(snapshot.hosts.map((host) => host.alias)).toEqual(["box"]);
-    expect(snapshot.hosts[0]!.user).toBeUndefined();
+    expect(snapshot.hosts[0].user).toBeUndefined();
   });
 
   test("Include is followed, relative to ~/.ssh, globs in name order", async () => {
@@ -66,7 +66,7 @@ Match exec "true"
       "config.d/a": "Host a\n  HostName a.example\n  Port 22\n",
     }) });
     expect(snapshot.hosts.map((host) => host.alias)).toEqual(["a", "b", "later"]);
-    expect(snapshot.hosts[0]!.port).toBeUndefined();
+    expect(snapshot.hosts[0].port).toBeUndefined();
     expect(snapshot.files).toHaveLength(3);
   });
 
@@ -158,8 +158,8 @@ Host gitea
     const snapshot = await readSshConfig({ path: config });
     expect(existsSync(marker)).toBe(false);
     expect(snapshot.hosts[0]).toMatchObject({ alias: "box", hostName: "actual.example" });
-    expect(snapshot.hosts[0]!.user).toBeUndefined();
-    expect(snapshot.hosts[0]!.port).toBeUndefined();
+    expect(snapshot.hosts[0].user).toBeUndefined();
+    expect(snapshot.hosts[0].port).toBeUndefined();
   });
 
   test("Match host and user read off the config", async () => {
@@ -172,7 +172,7 @@ Host gitea
       "  Port 2222",
     ].join("\n") }) });
     expect(snapshot.hosts[0]).toMatchObject({ hostName: "box.lan", user: "arach" });
-    expect(snapshot.hosts[0]!.port).toBeUndefined();
+    expect(snapshot.hosts[0].port).toBeUndefined();
   });
 
   test("no config is an empty snapshot", async () => {

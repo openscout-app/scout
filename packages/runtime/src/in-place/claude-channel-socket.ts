@@ -328,12 +328,12 @@ function closeServer(server: Server): Promise<void> {
  */
 export function launchFlagsLoadScoutChannel(flags: readonly string[]): boolean {
   for (let index = 0; index < flags.length; index += 1) {
-    const flag = flags[index]!;
+    const flag = flags[index];
     const [name, inline] = flag.split("=", 2) as [string, string | undefined];
     if (name !== "--channels" && name !== "--dangerously-load-development-channels") continue;
     const values = inline !== undefined ? [inline] : [];
-    for (let next = index + 1; inline === undefined && next < flags.length && !flags[next]!.startsWith("-"); next += 1) {
-      values.push(flags[next]!);
+    for (let next = index + 1; inline === undefined && next < flags.length && !flags[next].startsWith("-"); next += 1) {
+      values.push(flags[next]);
     }
     if (values.flatMap((value) => value.split(",")).some((value) => /(^|[:@/])scout([@:]|$)/u.test(value.trim()))) return true;
   }

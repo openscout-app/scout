@@ -95,7 +95,7 @@ function fakeComputer(options: {
           return { ok: false, error: "Unsupported method composer.inspect" };
         }
         const count = options.composerCounts
-          ? options.composerCounts[Math.min(inspectReads++, options.composerCounts.length - 1)]!
+          ? options.composerCounts[Math.min(inspectReads++, options.composerCounts.length - 1)]
           : 1;
         return {
           ok: true,
@@ -244,8 +244,8 @@ describe("deliverToClaudeDesktop", () => {
     const path = await transcript();
     const cases: Array<[string, (computer: ReturnType<typeof fakeComputer>) => void, RegExp]> = [
       ["no record", (c) => { c.sessions.splice(0, 1); }, /no record of session/],
-      ["archived", (c) => { c.sessions[0]!.archived = true; }, /archived/],
-      ["shared title", (c) => { c.sessions[1]!.title = TITLE; }, /also titled/],
+      ["archived", (c) => { c.sessions[0].archived = true; }, /archived/],
+      ["shared title", (c) => { c.sessions[1].title = TITLE; }, /also titled/],
     ];
     for (const [, mutate, message] of cases) {
       const computer = fakeComputer({ path });

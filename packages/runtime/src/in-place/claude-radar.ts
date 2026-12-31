@@ -29,7 +29,7 @@ async function backgroundAgentsSince(record: ClaudeSessionRecord): Promise<unkno
   const handle = backgroundAgentsProbe.for(resolveClaudeExecutable()?.path ?? "claude");
   const movedAt = Math.max(record.startedAt ?? 0, record.status === "idle" ? record.statusUpdatedAt ?? 0 : 0);
   let held = handle.snapshot();
-  if (held.value && held.at! >= movedAt) return handle.read().value!;
+  if (held.value && held.at !== null && held.at >= movedAt) return handle.read().value ?? held.value;
   if (held.value) handle.invalidate("background job moved");
   held = await handle.fresh();
   if (!held.value) throw new Error(held.error?.message ?? "No Claude agent list");
@@ -45,7 +45,7 @@ export function claudeRadarReader() {
     const matches = (await (records ??= readClaudeSessionRecords())).filter(row => row.sessionId === sessionId);
     if (!matches.length) return;
     if (matches.length !== 1) return { via: null, state: "conflict" };
-    const record = matches[0]!;
+    const record = matches[0];
     if (record.tmux?.session.startsWith("flat-")) return;
     const reply = await askClaudeChannel({ op: "ping", sessionId }, { timeoutMs: 300 });
     const channel = claudeChannelState(reply, sessionId, record.pid);

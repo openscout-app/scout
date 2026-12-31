@@ -85,9 +85,10 @@ function endpointCarriesSession(endpoint: { sessionId?: string; metadata?: Recor
 /** Why a grant no longer applies, or null while it does. */
 export function chainGrantEndedReason(grant: ChainGrant, view: Pick<ChainView, "endpoints">, now: number): string | null {
   if (grant.expiresAt !== undefined && now >= grant.expiresAt) return "expired";
-  if (grant.sessionId) {
+  const { sessionId } = grant;
+  if (sessionId) {
     const live = [...view.endpoints].some((endpoint) => endpoint.agentId === grant.agentId
-      && endpoint.state !== "offline" && endpointCarriesSession(endpoint, grant.sessionId!));
+      && endpoint.state !== "offline" && endpointCarriesSession(endpoint, sessionId));
     if (!live) return "the orchestrator's session ended";
   }
   return null;
@@ -118,7 +119,7 @@ export function findChainGrant(grants: readonly ChainGrant[], view: ChainView, a
   for (let depth = 0; depth <= CHAIN_GRANT_MAX_DEPTH && frontier.length; depth += 1) {
     const next: string[][] = [];
     for (const path of frontier) {
-      const head = path[path.length - 1]!;
+      const head = path[path.length - 1];
       const grant = active.get(head);
       if (grant) return { grant, path: [...path].reverse() };
       for (const requester of [...(requesters.get(head) ?? [])].sort()) {
@@ -152,7 +153,7 @@ export function chainMembers(grant: ChainGrant, view: Pick<ChainView, "flights">
   const members = [grant.agentId];
   const seen = new Set(members);
   for (let index = 0; index < members.length; index += 1) {
-    for (const target of asked.get(members[index]!) ?? []) {
+    for (const target of asked.get(members[index]) ?? []) {
       if (!seen.has(target)) { seen.add(target); members.push(target); }
     }
   }

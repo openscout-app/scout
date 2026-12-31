@@ -103,9 +103,8 @@ function tmuxSocketArgs(socketPath: string | null | undefined): string[] {
 }
 
 function timeoutMs(options: { timeoutMs?: number } | undefined, fallback: number): number {
-  return Number.isFinite(options?.timeoutMs) && (options?.timeoutMs ?? 0) > 0
-    ? options!.timeoutMs!
-    : fallback;
+  const value = options?.timeoutMs ?? 0;
+  return value > 0 && Number.isFinite(value) ? value : fallback;
 }
 
 function repoTimeoutMs(options: ScoutHostRepoOptions | undefined): number {

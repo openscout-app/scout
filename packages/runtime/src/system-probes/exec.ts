@@ -82,10 +82,6 @@ function attachExecTransportMetadata<T extends ExecProbeFileResult>(
   return output;
 }
 
-function bufferByteLength(chunks: Buffer[]): number {
-  return chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
-}
-
 function abortMessage(ctx: ProbeCtx): string {
   const reason = ctx.signal.reason;
   if (typeof reason === "object" && reason !== null && "message" in reason) {
@@ -163,31 +159,20 @@ export async function execProbeFile(
       child.stdin?.end(options.input);
     }
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (settled) {
-        return;
-      }
-      stdoutChunks.push(chunk);
-      if (bufferByteLength(stdoutChunks) > maxStdoutBytes) {
-        fail(new ProbeCommandError(
-          `Probe ${ctx.probeId} stdout exceeded ${maxStdoutBytes} bytes`,
-          { code: "output_cap" },
-        ));
-      }
-    });
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (settled) {
-        return;
-      }
-      stderrChunks.push(chunk);
-      if (bufferByteLength(stderrChunks) > maxStderrBytes) {
-        fail(new ProbeCommandError(
-          `Probe ${ctx.probeId} stderr exceeded ${maxStderrBytes} bytes`,
-          { code: "output_cap" },
-        ));
-      }
-    });
+    function collect(stream: "stdout" | "stderr", chunks: Buffer[], limit: number) {
+      let bytes = 0;
+      child[stream]?.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        bytes += chunk.byteLength;
+        if (bytes > limit) {
+          fail(new ProbeCommandError(`Probe ${ctx.probeId} ${stream} exceeded ${limit} bytes`, { code: "output_cap" }));
+          return;
+        }
+        chunks.push(chunk);
+      });
+    }
+    collect("stdout", stdoutChunks, maxStdoutBytes);
+    collect("stderr", stderrChunks, maxStderrBytes);
 
     child.once("error", (error) => {
       if (settled) {
@@ -373,14 +358,11 @@ function mapTmuxVerb(rawArgs: readonly string[], options: ExecSystemFileOptions)
   if (command === "load-buffer") {
     const bufferName = optionValue(args.slice(1), "-b");
     if (!bufferName || args[args.length - 1] !== "-" || options.input === undefined) return null;
-    return {
-      verb: "tmux.loadBuffer",
-      args: {
-        ...base,
-        bufferName,
-        content: typeof options.input === "string" ? options.input : Buffer.from(options.input as any).toString("utf8"),
-      },
-    };
+    const { input } = options;
+    const content = typeof input === "string" ? input
+      : input instanceof ArrayBuffer ? Buffer.from(input).toString("utf8")
+      : Buffer.from(input as ArrayLike<number>).toString("utf8");
+    return { verb: "tmux.loadBuffer", args: { ...base, bufferName, content } };
   }
   if (command === "paste-buffer") {
     const flags = args[1];

@@ -75,11 +75,14 @@ export function permissionHistory(files: Files, lookup: Lookup, id?: string, aft
       createHash("sha256").update(JSON.stringify([row.requestId, row.at, row.tool, row.command, project])).digest("hex");
     const customLabels = object(request.decisionLabels ?? row.choiceLabels);
     const choices = (Array.isArray(request.decisions) ? request.decisions : row.choices ?? []).flatMap(value => {
-      if (typeof value !== "string" || !labels.has(value)) return [];
-      return [{ value, label: typeof customLabels[value] === "string" ? customLabels[value] as string : labels.get(value)! }];
+      if (typeof value !== "string") return [];
+      const label = labels.get(value);
+      if (label === undefined) return [];
+      const custom = customLabels[value];
+      return [{ value, label: typeof custom === "string" ? custom : label }];
     });
-    const answer = record?.kind === "question" && record.state === "closed" && labels.has(record.answer ?? "")
-      ? record.answer! : row.outcome === "sent" && row.answer && labels.has(row.answer) ? row.answer : null;
+    const answer = record?.kind === "question" && record.state === "closed" && record.answer && labels.has(record.answer)
+      ? record.answer : row.outcome === "sent" && row.answer && labels.has(row.answer) ? row.answer : null;
     const title = redactSecrets(typeof display.command === "string" ? display.command : typeof display.target === "string" ? display.target : row.command || record?.summary || row.tool || "Permission request");
     const rules = ruleCandidates(native, row, project, choices, policy);
     const savedRules = rules.filter(rule => (project && policy.projectAllows?.[resolve(project)]?.includes(rule)) || policy.grants.some(grant => grant.scope === "project" && grant.path === project && grant.permissions?.allow?.includes(rule)));
@@ -89,7 +92,7 @@ export function permissionHistory(files: Files, lookup: Lookup, id?: string, aft
     if (id || result.length === 61) break;
   }
   const requests = result.slice(0, 60);
-  return { requests, next: result.length > 60 ? requests[59]!.id : null };
+  return { requests, next: result.length > 60 ? requests[59].id : null };
 }
 
 export function saveHistoricalRule(input: { id: string; project: string; version: string; rule: string }, files: Files, lookup: Lookup) {

@@ -299,8 +299,8 @@ describe("herdr pane branches", () => {
         { workspace_id: "w1", tab_id: "t1", pane_id: "p3", cwd: "/unread" },
       ] } }),
     });
-    const panes = withHerdrPaneBranches(workspaces, new Map([["/repo/sub", "feature"], ["/plain", null]]))[0]!.tabs[0]!.panes;
+    const panes = withHerdrPaneBranches(workspaces, new Map([["/repo/sub", "feature"], ["/plain", null]]))[0].tabs[0].panes;
     expect(panes.map((pane) => [pane.paneId, pane.gitBranch])).toEqual([["p1", "feature"], ["p2", null], ["p3", undefined]]);
-    expect("gitBranch" in panes[2]!).toBe(false);
+    expect("gitBranch" in panes[2]).toBe(false);
   });
 });

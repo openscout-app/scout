@@ -708,7 +708,7 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
         "/Applications/Brave Browser.app/Contents/Info.plist": plistFor("com.brave.Browser"),
       };
       const readDistinctPlist = (p: string) => {
-        if (p in distinctPlists) return distinctPlists[p]!;
+        if (p in distinctPlists) return distinctPlists[p];
         throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
       };
       expect(isPersonalGoogleChromeBundle(personalChrome, "darwin")).toBe(true);

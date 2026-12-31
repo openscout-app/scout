@@ -48,7 +48,7 @@ async function readNetListenerLocal(key: string, ctx: ProbeCtx): Promise<NetList
       maxStderrBytes: 64 * 1024,
     });
     const match = stdout.match(/^p(\d+)/m);
-    const pid = match ? Number.parseInt(match[1]!, 10) : null;
+    const pid = match ? Number.parseInt(match[1], 10) : null;
     return { port, pid: Number.isFinite(pid) ? pid : null };
   } catch (error) {
     if (isUnavailable(error)) return { port, pid: null };

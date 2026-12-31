@@ -69,7 +69,8 @@ test.skipIf(!Bun.which("tmux"))("background delivery revalidates identity and th
   try {
     const sessionId = "4cc36bba-a893-461f-a5b1-79c1f6b7e088";
     const job = { sessionId, id: "abcdef01", pid: 7045, cwd: "/current", kind: "background", state: "done", status: "idle" };
-    const record = parseClaudeSessionRecord(JSON.stringify({ ...job, jobId: job.id, kind: "bg" }), "fixture")!;
+    const record = parseClaudeSessionRecord(JSON.stringify({ ...job, jobId: job.id, kind: "bg" }), "fixture");
+    if (!record) throw new Error("Invalid Claude fixture");
     const bin = join(root, "claude");
     const transcript = join(root, "projects", "-start", sessionId + ".jsonl");
     await mkdir(join(root, "projects", "-start"), { recursive: true });

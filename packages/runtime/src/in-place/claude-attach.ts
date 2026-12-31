@@ -55,7 +55,7 @@ async function lastTurnFinished(path: string, sessionId: string) {
     const { size } = await file.stat();
     const bytes = Buffer.alloc(Math.min(size, 65536));
     await file.read(bytes, 0, bytes.length, size - bytes.length);
-    const last = JSON.parse(bytes.toString("utf8").trimEnd().split("\n").at(-1)!);
+    const last = JSON.parse(bytes.toString("utf8").trimEnd().split("\n").at(-1) ?? "");
     return last.sessionId === sessionId && last.type === "system" && last.subtype === "turn_duration";
   } finally {
     await file.close();
@@ -75,7 +75,7 @@ async function anotherClient(jobId: string, ownPid?: number) {
   const { stdout } = await execSystemFile("ps", ["-axww", "-o", "pid=,args="], { timeoutMs: 2000, maxStdoutBytes: 8 * 1024 * 1024 });
   return stdout.split("\n").some(line => {
     const match = /^\s*(\d+)\s+(?:\S*\/)?claude\s+attach\s+(.+?)\s*$/u.exec(line);
-    return match && Number(match[1]) !== ownPid && (match[2] === jobId || !/^[a-f0-9]{8}$/u.test(match[2]!));
+    return match && Number(match[1]) !== ownPid && (match[2] === jobId || !/^[a-f0-9]{8}$/u.test(match[2]));
   });
 }
 
@@ -125,11 +125,11 @@ export async function findClaudeBackground(record: ClaudeSessionRecord, env = pr
         return fail("The message cannot be safely pasted into Claude.");
       }
       attaching.add(sessionId);
-      let dir: string | undefined;
+      let dir = "";
       // Private server, no user tmux config, no shell interpolation. The body
       // travels only on stdin. Closing this PTY drops the client, not the job.
       const run = async (args: string[], input?: string) => (await execSystemFile(tmux,
-        ["-S", join(dir!, "s"), "-f", "/dev/null", ...args], { env, input, timeoutMs: 2500 })).stdout;
+        ["-S", join(dir, "s"), "-f", "/dev/null", ...args], { env, input, timeoutMs: 2500 })).stdout;
       try {
         if (await anotherClient(jobId)) return fail("Another Claude client may already be attached. Nothing was typed.");
         dir = await mkdtemp(join(tmpdir(), "sc-"));
@@ -220,7 +220,7 @@ async function confirmTurn(tail: ReturnType<typeof openLineTail>, sessionId: str
 // an invisible cursor, or a menu with a selection arrow is not a composer.
 function readComposer(capture: string): string | null | undefined {
   const [cursor, ...lines] = capture.split("\n");
-  const [visible, x, y] = cursor!.trim().split(" ").map(Number);
+  const [visible, x, y] = cursor.trim().split(" ").map(Number);
   if (visible !== 1 || y === undefined || tmuxPaneTailBlockingHarnessDialog(capture)) return undefined;
   const plain = lines.map(stripVTControlCharacters);
   if (!/^─{10}/u.test(plain[y + 1] ?? "")) return undefined;
@@ -229,7 +229,7 @@ function readComposer(capture: string): string | null | undefined {
   let start = y;
   while (start > 0 && !/^─{10}/u.test(plain[start - 1] ?? "")) start--;
   if (start === 0 || !/^❯\s/u.test(plain[start] ?? "")) return undefined;
-  const first = stripVTControlCharacters(stripDimTerminalRuns(lines[start]!)).slice(2);
+  const first = stripVTControlCharacters(stripDimTerminalRuns(lines[start])).slice(2);
   if (start === y && !first) return x === 2 ? null : undefined;
   const rest = plain.slice(start + 1, y + 1);
   if (rest.some(line => line && !line.startsWith("  "))) return undefined;

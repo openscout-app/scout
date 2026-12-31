@@ -213,8 +213,8 @@ export function parseHerdrClientSession(command: string, executable?: string | n
   if (!bin || basename(bin) !== "herdr") return null;
   let session = HERDR_DEFAULT_SESSION;
   let index = 0;
-  while (index < rest.length && rest[index]!.startsWith("-")) {
-    const flag = rest[index]!;
+  while (index < rest.length && rest[index].startsWith("-")) {
+    const flag = rest[index];
     if (flag === "--session" || flag === "-s") {
       const value = rest[index + 1];
       if (!value || value.startsWith("-")) return null;
@@ -231,7 +231,7 @@ export function parseHerdrClientSession(command: string, executable?: string | n
   }
   const positional = rest.slice(index);
   if (positional.length === 0) return session;
-  if (positional.length === 3 && positional[0] === "session" && positional[1] === "attach") return positional[2]!;
+  if (positional.length === 3 && positional[0] === "session" && positional[1] === "attach") return positional[2];
   return null;
 }
 
@@ -486,12 +486,15 @@ function herdrLayoutRect(value: unknown): HerdrLayoutRect | null {
  * reason to drop a tab.
  */
 export function parseHerdrSnapshotLayouts(snapshot: string): Map<string, HerdrTabLayout> {
-  const result = unwrapHerdrResult(snapshot);
-  const snapshotRaw = result && typeof result.snapshot === "object" && result.snapshot !== null
-    ? (result.snapshot as Record<string, unknown>)
-    : null;
-  const layoutsRaw = Array.isArray(snapshotRaw?.layouts) ? (snapshotRaw.layouts as unknown[]) : [];
+  return projectLayouts(snapshotLayouts(snapshot) ?? []);
+}
 
+function snapshotLayouts(snapshot?: string): unknown[] | null {
+  const raw = snapshot && unwrapHerdrResult(snapshot)?.snapshot;
+  return raw && typeof raw === "object" && "layouts" in raw && Array.isArray(raw.layouts) ? raw.layouts : null;
+}
+
+function projectLayouts(layoutsRaw: unknown[]): Map<string, HerdrTabLayout> {
   const layouts = new Map<string, HerdrTabLayout>();
   for (const entry of layoutsRaw) {
     if (!entry || typeof entry !== "object") continue;
@@ -547,11 +550,23 @@ export function parseHerdrTopology(inputs: {
   agentList?: string;
   snapshot?: string;
 }): HerdrWorkspaceProjection[] {
-  const workspaceResult = inputs.workspaceList ? unwrapHerdrResult(inputs.workspaceList) : null;
-  const tabResult = inputs.tabList ? unwrapHerdrResult(inputs.tabList) : null;
-  const paneResult = inputs.paneList ? unwrapHerdrResult(inputs.paneList) : null;
-  const agentResult = inputs.agentList ? unwrapHerdrResult(inputs.agentList) : null;
-  const agentsRaw = Array.isArray(agentResult?.agents) ? agentResult.agents : [];
+  return projectTopology(
+    inventory(inputs.workspaceList, "workspaces") ?? [],
+    inventory(inputs.tabList, "tabs") ?? [],
+    inventory(inputs.paneList, "panes") ?? [],
+    inventory(inputs.agentList, "agents") ?? [],
+    snapshotLayouts(inputs.snapshot) ?? [],
+  );
+}
+
+function inventory(output: string | undefined, field: string): unknown[] | null {
+  const rows = output && unwrapHerdrResult(output)?.[field];
+  return Array.isArray(rows) ? rows : null;
+}
+
+function projectTopology(
+  workspacesRaw: unknown[], tabsRaw: unknown[], panesRaw: unknown[], agentsRaw: unknown[], layouts: unknown[],
+): HerdrWorkspaceProjection[] {
   const namesByTerminal = new Map<string, { paneId: string; name: string }>();
   const duplicateTerminals = new Set<string>();
   for (const entry of agentsRaw) {
@@ -564,14 +579,7 @@ export function parseHerdrTopology(inputs: {
     if (namesByTerminal.has(terminalId)) duplicateTerminals.add(terminalId);
     namesByTerminal.set(terminalId, { paneId, name });
   }
-  const layoutsByTab = inputs.snapshot ? parseHerdrSnapshotLayouts(inputs.snapshot) : new Map<string, HerdrTabLayout>();
-
-  const workspacesRaw = Array.isArray(workspaceResult?.workspaces)
-    ? (workspaceResult.workspaces as unknown[])
-    : [];
-  const tabsRaw = Array.isArray(tabResult?.tabs) ? (tabResult.tabs as unknown[]) : [];
-  const panesRaw = Array.isArray(paneResult?.panes) ? (paneResult.panes as unknown[]) : [];
-
+  const layoutsByTab = projectLayouts(layouts);
   const panesByTab = new Map<string, HerdrPaneProjection[]>();
   for (const entry of panesRaw) {
     if (!entry || typeof entry !== "object") continue;
@@ -857,9 +865,7 @@ function herdrPaneDirectory(pane: { foregroundCwd: string | null; cwd: string | 
  * minute. A detached HEAD or a directory outside git maps to null; a failed
  * read is left out, so the pane's branch stays absent rather than null.
  */
-async function readHerdrPaneBranches(paneList: string): Promise<Map<string, string | null>> {
-  const panes = unwrapHerdrResult(paneList)?.panes;
-  if (!Array.isArray(panes)) return new Map();
+async function readHerdrPaneBranches(panes: unknown[]): Promise<Map<string, string | null>> {
   const directories = [...new Set(panes.flatMap((entry) => {
     if (!entry || typeof entry !== "object") return [];
     const record = entry as Record<string, unknown>;
@@ -908,14 +914,16 @@ async function readHerdrTopologyUncached(sessionName: string, env: RuntimeEnv): 
     const [workspaceList, tabList, paneList] = await Promise.all(
       (["workspace", "tab", "pane"] as const).map(async (noun) => (await exec([noun, "list"])).stdout),
     );
-    // Geometry is additive: an older herdr without `api snapshot` (or a busy
-    // one timing out) must not take the whole projection down with it.
-    for (const [output, field, ids] of [[workspaceList, "workspaces", ["workspace_id"]], [tabList, "tabs", ["workspace_id", "tab_id"]], [paneList, "panes", ["workspace_id", "tab_id", "pane_id"]]] as const) {
-      const entries = unwrapHerdrResult(output)?.[field];
-      if (!Array.isArray(entries) || entries.some(entry => !entry || typeof entry !== "object" || ids.some(id => !herdrString(entry[id])))) {
+    function requiredRows(output: string, field: string, ...ids: string[]) {
+      const rows = inventory(output, field);
+      if (!rows || rows.some(row => !row || typeof row !== "object" || ids.some(id => !herdrString((row as Record<string, unknown>)[id])))) {
         throw new Error("Invalid Herdr topology inventory");
       }
+      return rows;
     }
+    const spaces = requiredRows(workspaceList, "workspaces", "workspace_id");
+    const tabs = requiredRows(tabList, "tabs", "workspace_id", "tab_id");
+    const panes = requiredRows(paneList, "panes", "workspace_id", "tab_id", "pane_id");
     // Clients and branches are host facts herdr does not report. Like the
     // geometry, they are additive: failing to read them leaves them absent and
     // does not change the projection's availability.
@@ -923,15 +931,14 @@ async function readHerdrTopologyUncached(sessionName: string, env: RuntimeEnv): 
       exec(["api", "snapshot"]).then((r) => r.stdout).catch(() => undefined),
       exec(["agent", "list"]).then((r) => r.stdout).catch(() => undefined),
       readHerdrSessionClients(sessionName).catch(() => null),
-      readHerdrPaneBranches(paneList).catch(() => new Map<string, string | null>()),
+      readHerdrPaneBranches(panes).catch(() => new Map<string, string | null>()),
     ]);
-    const snapshotRoot = snapshot ? unwrapHerdrResult(snapshot)?.snapshot : null;
-    const workspaces = withHerdrPaneBranches(parseHerdrTopology({ workspaceList, tabList, paneList, agentList, snapshot }), branches);
-    const completeTree = workspaces.length === (unwrapHerdrResult(workspaceList)!.workspaces as unknown[]).length
-      && workspaces.reduce((n, w) => n + w.tabs.length, 0) === (unwrapHerdrResult(tabList)!.tabs as unknown[]).length
-      && workspaces.reduce((n, w) => n + w.tabs.reduce((n, t) => n + t.panes.length, 0), 0) === (unwrapHerdrResult(paneList)!.panes as unknown[]).length;
-    const complete = completeTree && snapshotRoot && typeof snapshotRoot === "object" && Array.isArray((snapshotRoot as Record<string, unknown>).layouts)
-      && agentList && Array.isArray(unwrapHerdrResult(agentList)?.agents);
+    const layouts = snapshotLayouts(snapshot);
+    const agents = inventory(agentList, "agents");
+    const workspaces = withHerdrPaneBranches(projectTopology(spaces, tabs, panes, agents ?? [], layouts ?? []), branches);
+    const complete = layouts && agents && workspaces.length === spaces.length
+      && workspaces.reduce((n, w) => n + w.tabs.length, 0) === tabs.length
+      && workspaces.reduce((n, w) => n + w.tabs.reduce((n, t) => n + t.panes.length, 0), 0) === panes.length;
     return { availability: complete ? "available" : "partial", topology: {
       session: sessionName,
       running: true,

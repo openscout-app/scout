@@ -14,7 +14,6 @@ export const COMPOSER_METHODS = ["composer.focus", "composer.submit"] as const;
 /** What a thread-bound Codex delivery needs: read the composer, then submit exact text. */
 export const COMPOSER_BOUND_METHODS = ["composer.inspect", ...COMPOSER_METHODS] as const;
 const SEND_METHODS = ["composer.inspect", "composer.send"] as const;
-export const COMPOSER_V2_METHODS = [...SEND_METHODS, "composer.interrupt"] as const;
 
 interface ComputerAgentCapabilities {
   methods: ReadonlySet<string>;

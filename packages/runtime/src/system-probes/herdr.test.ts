@@ -279,7 +279,7 @@ describe("parseHerdrTopology", () => {
     const agentList = JSON.stringify({ result: { agents: [
       { terminal_id: first.terminal_id, pane_id: first.pane_id, name: "devon-2-openscout" },
     ] } });
-    const parse = (agentList: string) => parseHerdrTopology({ workspaceList, tabList, paneList, agentList })[0]!.tabs[0]!.panes[0]!;
+    const parse = (agentList: string) => parseHerdrTopology({ workspaceList, tabList, paneList, agentList })[0].tabs[0].panes[0];
     expect(parse(agentList).name).toBe("devon-2-openscout");
     for (const mismatch of [
       { terminal_id: "replaced", pane_id: first.pane_id },
@@ -449,42 +449,42 @@ describe("parseHerdrPersistedTopology", () => {
   };
 
   test("projects workspaces, tabs, and panes in the live topology shape", () => {
-    const workspaces = parseHerdrPersistedTopology(persisted);
+    const workspaces = parseHerdrPersistedTopology(persisted) ?? [];
     expect(workspaces).toHaveLength(1);
-    const workspace = workspaces![0]!;
+    const workspace = workspaces[0];
     expect(workspace.workspaceId).toBe("w1");
     expect(workspace.focused).toBe(true);
     expect(workspace.tabs).toHaveLength(2);
-    expect(workspace.activeTabId).toBe(workspace.tabs[0]!.tabId);
+    expect(workspace.activeTabId).toBe(workspace.tabs[0].tabId);
 
     const [main, second] = workspace.tabs;
-    expect(main!.label).toBe("main");
-    expect(main!.number).toBe(1);
-    expect(main!.panes).toHaveLength(2);
-    expect(second!.label).toBeNull();
-    expect(second!.number).toBe(2);
+    expect(main.label).toBe("main");
+    expect(main.number).toBe(1);
+    expect(main.panes).toHaveLength(2);
+    expect(second.label).toBeNull();
+    expect(second.number).toBe(2);
 
-    const [claude, shell] = main!.panes;
-    expect(claude!.agent).toBe("claude");
-    expect(claude!.agentSession).toEqual({ source: "herdr:claude", agent: "claude", kind: "id", value: "sess-1" });
-    expect(claude!.cwd).toBe("/Users/you/dev/talkie");
-    expect(claude!.focused).toBe(true);
-    expect(shell!.agent).toBeNull();
-    expect(shell!.focused).toBe(false);
+    const [claude, shell] = main.panes;
+    expect(claude.agent).toBe("claude");
+    expect(claude.agentSession).toEqual({ source: "herdr:claude", agent: "claude", kind: "id", value: "sess-1" });
+    expect(claude.cwd).toBe("/Users/you/dev/talkie");
+    expect(claude.focused).toBe(true);
+    expect(shell.agent).toBeNull();
+    expect(shell.focused).toBe(false);
   });
 
   test("marks everything unknown and geometry-less: a stopped session has no live truth", () => {
-    const workspaces = parseHerdrPersistedTopology(persisted)!;
-    const pane = workspaces[0]!.tabs[0]!.panes[0]!;
+    const workspaces = parseHerdrPersistedTopology(persisted) ?? [];
+    const pane = workspaces[0].tabs[0].panes[0];
     expect(pane.agentStatus).toBe("unknown");
     expect(pane.terminalId).toBeNull();
     expect(pane.scroll).toBeNull();
-    expect(workspaces[0]!.tabs[0]!.layout).toBeNull();
+    expect(workspaces[0].tabs[0].layout).toBeNull();
   });
 
   test("falls back to the workspace identity cwd when a pane did not record one", () => {
-    const workspaces = parseHerdrPersistedTopology(persisted)!;
-    expect(workspaces[0]!.tabs[1]!.panes[0]!.cwd).toBe("/Users/you/dev/talkie");
+    const workspaces = parseHerdrPersistedTopology(persisted) ?? [];
+    expect(workspaces[0].tabs[1].panes[0].cwd).toBe("/Users/you/dev/talkie");
   });
 
   test("returns null for values that are not a session state", () => {
