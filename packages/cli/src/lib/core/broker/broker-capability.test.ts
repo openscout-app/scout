@@ -42,6 +42,15 @@ describe("a flight another machine refused", () => {
   });
 });
 
+test("an MCP flight lookup names the calls the agent was refused, beside its answer", () => {
+  const refusals = { permissionRefusals: [{ tool: "WebSearch", reason: "Nobody could decide it.", refusedBy: "scout", at: 1, count: 1 }] };
+  const lookup = (state: string, metadata: Record<string, unknown>) => ({ flightId: "flt-1", found: true, output: "All done.", error: null,
+    flight: { ...flight(metadata, ""), state, error: undefined } });
+  expect(renderInvocationLookupSummary(lookup("completed", refusals))).toBe("All done.\n\nRefused call: WebSearch. Nobody could decide it.");
+  expect(renderInvocationLookupSummary(lookup("completed", {}))).toBe("All done.");
+  expect(renderInvocationLookupSummary(lookup("running", refusals))).toContain("Refused call: WebSearch. Nobody could decide it.");
+});
+
 test("a peer_rejected answer from the runtime keeps the peer's origin", () => {
   const answer = (body: unknown) => new ScoutBrokerHttpError(400, "/v1/messages", JSON.stringify(body), "peer_rejected");
   expect(classifyErrorOrigin(answer({ error: "peer_rejected", peerRejection: rejection }))).toEqual({ errorOrigin: "scout_version", retryable: false });
