@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flightPermissionRefusals, type FlightRecord } from "@openscout/protocol";
 
+import { keepFlightRefusals } from "./broker-blocked-reply.js";
 import {
   drainPermissionRefusals,
-  keepFlightRefusals,
   permissionRefusalMessage,
   permissionRefusalNotice,
   spoolPermissionRefusal,

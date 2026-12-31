@@ -13,8 +13,7 @@ import {
 } from "@openscout/protocol";
 import { explicitReplyMatchesFlight } from "./broker-explicit-completion.js";
 import { isFinalReplyForInvocation } from "./broker-conversation-helpers.js";
-import { holdBlockedFlight } from "./broker-blocked-reply.js";
-import { keepFlightRefusals } from "./permission-refusals.js";
+import { holdBlockedFlight, keepFlightRefusals } from "./broker-blocked-reply.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { isDeepStrictEqual } from "node:util";
 

@@ -7,7 +7,7 @@ import { basename, join, relative, isAbsolute, sep } from "node:path";
 
 import type { AgentNotificationView } from "@openscout/protocol";
 
-import { permissionHold, type BrokerPermissionService } from "./broker-permission-service.js";
+import type { BrokerPermissionService } from "./broker-permission-service.js";
 import {
   claudeTranscriptPathForSession,
   parseClaudeSessionRecord,
@@ -19,7 +19,7 @@ import {
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
 import type { PermissionRefusal } from "./permission-refusals.js";
-import { isOperatorPromptTool, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
+import { isOperatorPromptTool, permissionHold, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /**
  * Permission requests from native Claude Code sessions: ones the operator
@@ -362,7 +362,7 @@ export class NativePermissionRequests {
       if (inFlight) return inFlight;
     }
 
-    if (ask.harness === "claude" && ask.dialog === "none") return this.openHeld(ask, requestKey);
+    if (ask.dialog === "none") return this.openHeld(ask, requestKey);
 
     const execute = async (): Promise<NativePermissionOpened> => {
       if (ask.harness === "antigravity") {

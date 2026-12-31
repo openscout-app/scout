@@ -717,3 +717,17 @@ function codexCommand(text: string): { command: string; cwd?: string } | { inval
   }
   return { command: request.command, ...(typeof request.cwd === "string" ? { cwd: request.cwd } : {}) };
 }
+
+export type PermissionHeldBy = "rule" | "signal" | "mode" | "guard" | "reviewer" | "breaker" | "size" | "unassessed";
+
+/** Says what held a call, from its verdict or from the parts of it a record keeps. */
+export function permissionHold(verdict: Record<string, unknown> | null | undefined): { heldBy: PermissionHeldBy; reason: string } {
+  const reason = typeof verdict?.reason === "string" && verdict.reason.trim() ? verdict.reason.trim() : null;
+  if (!verdict || !reason) return { heldBy: "unassessed", reason: "No permission rule or reviewer assessed this call." };
+  if (verdict.heldBy === "reviewer" || verdict.heldBy === "breaker" || verdict.heldBy === "size") return { heldBy: verdict.heldBy, reason };
+  if (verdict.signal && (verdict.held === true || verdict.held === "true")) {
+    return { heldBy: "signal", reason: typeof verdict.signalLine === "string" && verdict.signalLine ? verdict.signalLine : reason };
+  }
+  if (verdict.list === "allow" || verdict.list === "ask" || verdict.list === "deny") return { heldBy: "rule", reason };
+  return { heldBy: verdict.list === "mode" ? "mode" : "guard", reason };
+}

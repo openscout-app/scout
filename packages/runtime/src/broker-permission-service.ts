@@ -4,7 +4,7 @@ import { summarizePermissionBlocker, type PermissionWaitDetail } from "./broker-
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
 import { redactPromptText } from "./permission-sign-in.js";
-import { PERMISSION_SUPERVISOR_ACTOR_ID, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
+import { PERMISSION_SUPERVISOR_ACTOR_ID, permissionHold, type PermissionHeldBy, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /** The surface that answered a permission request: the phone, the Mac Companion, the web app, the CLI, the watcher, or a deputized orchestrator. */
 export const PERMISSION_ANSWER_VIAS = ["ios", "mac-companion", "web", "cli", "watcher", "deputy"] as const;
@@ -143,20 +143,6 @@ export type PendingBrokerPermission = {
   /** Why it waits, in one line. */
   reason: string;
 };
-
-export type PermissionHeldBy = "rule" | "signal" | "mode" | "guard" | "reviewer" | "breaker" | "size" | "unassessed";
-
-/** Says what held a call, from its verdict or from the parts of it a record keeps. */
-export function permissionHold(verdict: Record<string, unknown> | null | undefined): { heldBy: PermissionHeldBy; reason: string } {
-  const reason = typeof verdict?.reason === "string" && verdict.reason.trim() ? verdict.reason.trim() : null;
-  if (!verdict || !reason) return { heldBy: "unassessed", reason: "No permission rule or reviewer assessed this call." };
-  if (verdict.heldBy === "reviewer" || verdict.heldBy === "breaker" || verdict.heldBy === "size") return { heldBy: verdict.heldBy, reason };
-  if (verdict.signal && (verdict.held === true || verdict.held === "true")) {
-    return { heldBy: "signal", reason: typeof verdict.signalLine === "string" && verdict.signalLine ? verdict.signalLine : reason };
-  }
-  if (verdict.list === "allow" || verdict.list === "ask" || verdict.list === "deny") return { heldBy: "rule", reason };
-  return { heldBy: verdict.list === "mode" ? "mode" : "guard", reason };
-}
 
 /** What `GET /v1/permissions/pending` serves: open requests, without the secrets their commands carry. */
 export function pendingPermissionsView(

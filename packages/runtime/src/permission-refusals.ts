@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import { join } from "node:path";
 import { flightPermissionRefusals, type FlightPermissionRefusal, type FlightRecord } from "@openscout/protocol";
 
+import { sameFlightRefusal } from "./broker-blocked-reply.js";
 import { redactPromptText } from "./permission-sign-in.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 
@@ -41,29 +42,13 @@ export function permissionRefusalNotice(refusal: PermissionRefusal, agentName: s
   return redactPromptText(`${agentName} was refused ${what}. ${refusal.reason}${detail}`);
 }
 
-const sameRefusal = (a: FlightPermissionRefusal, b: FlightPermissionRefusal) =>
-  a.tool === b.tool && a.refusedBy === b.refusedBy && a.reason === b.reason;
-
 /** Repeats of one refusal are counted on one entry, so an agent that retries cannot grow the record. */
 export function withFlightRefusal(flight: FlightRecord, refusal: PermissionRefusal): FlightPermissionRefusal[] {
   const next: FlightPermissionRefusal = { tool: refusal.tool, reason: refusal.reason, refusedBy: refusal.refusedBy, at: refusal.at, count: 1 };
   const kept = flightPermissionRefusals(flight);
-  const index = kept.findIndex((entry) => sameRefusal(entry, next));
+  const index = kept.findIndex((entry) => sameFlightRefusal(entry, next));
   if (index < 0) return [...kept, next];
   return kept.map((entry, at) => at === index ? { ...entry, at: Math.max(entry.at, next.at), count: entry.count + 1 } : entry);
-}
-
-/** A status update built from an older copy of the flight must not erase a refusal recorded meanwhile. */
-export function keepFlightRefusals(previous: FlightRecord | undefined, next: FlightRecord): FlightRecord {
-  const before = flightPermissionRefusals(previous);
-  if (!before.length || next.metadata?.permissionRefusals === previous?.metadata?.permissionRefusals) return next;
-  const merged = flightPermissionRefusals(next);
-  for (const entry of before) {
-    const index = merged.findIndex((other) => sameRefusal(entry, other));
-    if (index < 0) merged.push(entry);
-    else if (entry.count > merged[index]!.count) merged[index] = entry;
-  }
-  return { ...next, metadata: { ...next.metadata, permissionRefusals: merged } };
 }
 
 /**
