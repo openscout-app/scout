@@ -61,7 +61,9 @@ Profiles:
   \`scout browser profiles\` lists normal Chrome profiles (scout-scoped vs personal) alongside any isolated managed Chrome profiles.
 
 Screen / direct mode:
-  Managed Chrome defaults to Scout Computer's off-screen Virtual Agent Space (\`--screen agent\`) when connected, and degrades to direct CDP when Scout Computer is offline.
+  Managed Chrome uses Scout Computer's off-screen agent screen by default. With Scout Computer offline it runs directly instead, and says so.
+  \`--screen agent\` requires the agent screen: the action runs there or not at all.
+  If the operator refuses, has not answered, or has the screen, the action is not run in either case.
   Pass \`--direct\` (alias for \`--screen live\`) or set \`SCOUT_BROWSER_SCREEN=live\` to drive Chrome directly over CDP without Scout Computer.`;
 
 function isAdapterId(value: string): value is BrowserAdapterId {
@@ -419,7 +421,9 @@ export async function runBrowserCommand(
   } else if (receipt.ok) {
     const detail = [receipt.adapter, receipt.url, receipt.title, receipt.artifactPath].filter(Boolean).join(" · ");
     const next = receipt.readiness && renderReadiness(receipt.readiness);
-    context.output.writeText(`${receipt.action}: ok${detail ? ` (${detail})` : ""}${next ? "\n" + next : ""}`);
+    const { delivery, requestedScreen, reason } = receipt.supervision ?? {};
+    const elsewhere = delivery === "direct" && requestedScreen === "agent" && reason ? `\n${reason}` : "";
+    context.output.writeText(`${receipt.action}: ok${detail ? ` (${detail})` : ""}${elsewhere}${next ? "\n" + next : ""}`);
   } else {
     throw new ScoutCliError([receipt.error ?? `browser ${subcommand} failed`, receipt.readiness && renderReadiness(receipt.readiness)].filter(Boolean).join("\n"));
   }

@@ -17,9 +17,10 @@ import {
   type BrowserLease,
   type BrowserProfileScope,
   type BrowserReceipt,
+  type BrowserScreenSpace,
   type BrowserSurfaceMode,
 } from "@openscout/protocol";
-import type { BrowserSupervisionController } from "./supervision.js";
+import { isAgentScreenRequired, type BrowserSupervisionController } from "./supervision.js";
 import { isDedicatedScoutDirectoryName, validateChromeProfileDirectory } from "./scout-native.js";
 
 export interface BrowserAdapter {
@@ -54,6 +55,15 @@ function normalizeProfileDirectoryKey(
   return platform === "darwin" || platform === "win32" ? trimmed.toLowerCase() : trimmed;
 }
 
+/** True when a request names a browser that only runs on the operator's screen, or that Scout does not place. */
+function namesAnotherSurface(request: BrowserActionRequest): boolean {
+  return (request.mode !== undefined && request.mode !== "managed")
+    || (request.adapter !== undefined && request.adapter !== "scout-native")
+    || request.profileScope === "scout-scoped"
+    || request.profileScope === "personal"
+    || Boolean(request.profile && isDedicatedScoutDirectoryName(request.profile));
+}
+
 export class BrowserRouter {
   private readonly adapters: Map<BrowserAdapterId, BrowserAdapter>;
   private readonly order: readonly BrowserAdapterId[];
@@ -62,6 +72,8 @@ export class BrowserRouter {
   private readonly supervision?: BrowserSupervisionController;
   private readonly defaultToScoutProfile: boolean;
   private lease: BrowserLease | null = null;
+  /** The screen each driver chose by name, per profile. Only an open names it, so later actions follow it. */
+  private readonly chosenScreens = new Map<string, Map<string, BrowserScreenSpace>>();
 
   constructor(
     adapters: readonly BrowserAdapter[],
@@ -286,8 +298,33 @@ export class BrowserRouter {
     if (active.driverId !== driverId) return false;
     if (leaseId && active.leaseId !== leaseId) return false;
     this.lease = null;
+    this.chosenScreens.delete(driverId);
     void this.supervision?.release(driverId, "done");
     return true;
+  }
+
+  /**
+   * Remembers a screen the driver names, and applies it to its later actions on
+   * the same browser. Without this a click after `open` on the agent screen, or
+   * after a chosen direct `open`, would fall back to the default.
+   */
+  private followChosenScreen(request: BrowserActionRequest): BrowserActionRequest {
+    const profile = request.profile?.trim() || "";
+    const chosen = this.chosenScreens.get(request.driverId);
+    if (request.screen) {
+      if (chosen) chosen.set(profile, request.screen);
+      else this.chosenScreens.set(request.driverId, new Map([[profile, request.screen]]));
+      return request;
+    }
+    if (namesAnotherSurface(request)) {
+      // Opening another browser on purpose is a new choice.
+      if (request.action === "open") chosen?.delete(profile);
+      return request;
+    }
+    if (!chosen) return request;
+    // An action with no profile goes to whichever browser is running, so any agent-screen choice covers it.
+    const screen = chosen.get(profile) ?? (profile ? chosen.get("") : [...chosen.values()].sort()[0]);
+    return screen ? { ...request, screen } : request;
   }
 
   /** Execute a browser action through the selected adapter with origin, secret-cutoff, and lease checks. */
@@ -397,6 +434,13 @@ export class BrowserRouter {
         data: { code: "incompatible_adapter_mode" },
         at,
       };
+    }
+
+    const usesScreen = request.action !== "profiles" && request.action !== "companion_status";
+    if (usesScreen) request = this.followChosenScreen(request);
+    // Only managed Chrome can be put on the agent screen, so that choice also picks the browser.
+    if (usesScreen && !active && !request.adapter && !namesAnotherSurface(request) && this.adapters.has("scout-native") && isAgentScreenRequired(request)) {
+      request = { ...request, adapter: "scout-native" };
     }
 
     // Keep default actions on the same profile, including when a disconnected
@@ -564,17 +608,49 @@ export class BrowserRouter {
       ...(effectiveProfileScope && request.profileScope === undefined ? { profileScope: effectiveProfileScope } : {}),
     };
 
+    const mode = effectiveMode ?? (adapter.id === "scout-native" ? "managed" : SUPPORTED_MODES_BY_ADAPTER[adapter.id][0]!);
     if (!this.supervision) {
+      if (request.screen === "agent" && request.action !== "close") {
+        const error = "This browser runs without Scout Computer, so there is no agent screen to use. The browser action was not run.";
+        return {
+          ok: false, action: request.action, adapter: adapter.id, mode, screen: "agent", leaseId: active?.leaseId, url: request.url, controlAvailable: false, error,
+          supervision: { screen: "agent", delivery: "none", active: false, reason: error },
+          data: { code: "agent_screen_unsupported", retryable: false }, at,
+        };
+      }
       return adapter.execute(normalizedRequest, active ?? undefined);
     }
 
     const prepared = await this.supervision.prepare(normalizedRequest, adapter.id);
+    if (prepared.stop) {
+      const { error, ...stop } = prepared.stop;
+      return {
+        ok: false,
+        action: request.action,
+        adapter: adapter.id,
+        mode,
+        screen: prepared.screen,
+        leaseId: active?.leaseId,
+        url: request.url,
+        controlAvailable: false,
+        supervision: prepared.supervision,
+        error,
+        data: stop,
+        at,
+      };
+    }
     const enrichedRequest: BrowserActionRequest = {
       ...normalizedRequest,
       screen: prepared.screen,
+      ...(prepared.background !== undefined && normalizedRequest.background === undefined ? { background: prepared.background } : {}),
       ...(prepared.windowBounds ? { windowBounds: prepared.windowBounds } : {}),
+      ...(prepared.requireAgentScreen ? { requireAgentScreen: true } : {}),
     };
     const receipt = await adapter.execute(enrichedRequest, active ?? undefined);
-    return this.supervision.record(enrichedRequest, receipt, prepared);
+    const recorded = await this.supervision.record(enrichedRequest, receipt, prepared);
+    if (request.action === "close" && request.scope === "browser" && receipt.ok) {
+      this.chosenScreens.get(request.driverId)?.delete(request.profile?.trim() || "");
+    }
+    return recorded;
   }
 }

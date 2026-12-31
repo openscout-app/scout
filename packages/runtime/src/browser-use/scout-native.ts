@@ -2458,6 +2458,50 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     }
   }
 
+  /**
+   * Whether the tab's window is on the agent screen, moving it there when it is
+   * not. The answer is read back from the browser: a move that was asked for is
+   * not a move that happened.
+   */
+  async function placeOnAgentScreen(session: CdpSessionLike, targetId: string, screen: BrowserWindowBounds, fill = false): Promise<boolean> {
+    type WindowReading = { windowId?: number; bounds?: { left?: number; top?: number; width?: number; height?: number; windowState?: string } };
+    const read = () => session.call<WindowReading>("Browser.getWindowForTarget", { targetId }).catch(() => null);
+    const onScreen = (reading: WindowReading | null): boolean => {
+      const { left, top, width, height, windowState } = reading?.bounds ?? {};
+      if (left === undefined || top === undefined || !width || !height || windowState === "minimized") return false;
+      // The host may nudge a window for its menu bar, so the middle of the window decides.
+      const x = left + width / 2;
+      const y = top + height / 2;
+      return x >= screen.x && x < screen.x + screen.width && y >= screen.y && y < screen.y + screen.height;
+    };
+    const before = await read();
+    if (typeof before?.windowId !== "number") return false;
+    if (!fill && onScreen(before)) return true;
+    await session.call("Browser.setWindowBounds", {
+      windowId: before.windowId,
+      bounds: { left: screen.x, top: screen.y, width: screen.width, height: screen.height, windowState: "normal" },
+    }).catch(() => {});
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (onScreen(await read())) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  }
+
+  const notPlacedReceipt = (request: BrowserActionRequest, lease: BrowserLease | undefined, at: number): BrowserReceipt => ({
+    ok: false,
+    action: request.action,
+    adapter: "scout-native",
+    mode: "managed",
+    leaseId: lease?.leaseId,
+    url: request.url,
+    controlAvailable: true,
+    windowPlacement: "elsewhere",
+    error: "The browser window could not be put on the agent screen. The browser action was not run.",
+    data: { code: "agent_screen_not_placed", retryable: true, next: "Check the agent screen with scua_layer_status, then open the page again." },
+    at,
+  });
+
   async function defaultOpenRegularUrl(
     url: string,
     regularOptions?: {
@@ -2779,7 +2823,25 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     }
 
     const target = await pickTarget(cdp.port, request);
+    if (!request.windowBounds) return executePageAction(target, mode, profileMeta, request, lease, at);
+    const screen = request.windowBounds;
+    const placed = await withPage(target, (session) => placeOnAgentScreen(session, target.id, screen));
+    if (!placed && request.requireAgentScreen) return notPlacedReceipt(request, lease, at);
+    return {
+      ...await executePageAction(target, mode, profileMeta, request, lease, at),
+      windowPlacement: placed ? "agent_screen" : "elsewhere",
+    };
+  }
 
+  /** The actions that read or change one page. */
+  async function executePageAction(
+    target: CdpTarget,
+    mode: "managed" | "regular",
+    profileMeta: { profileScope?: "scout-scoped" | "personal" | "managed" },
+    request: BrowserActionRequest,
+    lease: BrowserLease | undefined,
+    at: number,
+  ): Promise<BrowserReceipt> {
     if (request.action === "snapshot") {
       const snapshot = await withPage(target, (session) =>
         session.evaluate<{
@@ -3476,18 +3538,40 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           }
           const safeUrl = validatedUrl.url;
           const wasRunning = Boolean(await findLiveCdpPort(profileName, explicitProfile));
-          const isAgentSpace = request.screen !== "live";
-          const keepBackground = request.background ?? isAgentSpace;
-          const cdp = await ensureCdpReady(profileName, explicitProfile, safeUrl, keepBackground, request.windowBounds);
+          const keepBackground = request.background ?? request.screen !== "live";
+          const agentScreen = request.windowBounds;
+          // The page is loaded only once its window is known to be on the agent screen.
+          const firstUrl = agentScreen ? "about:blank" : safeUrl;
+          const cdp = await ensureCdpReady(profileName, explicitProfile, firstUrl, keepBackground, agentScreen);
           let target: CdpTarget;
+          let openedTab = false;
           if (!wasRunning) {
-            target = await pickTarget(cdp.port, { ...request, url: safeUrl }, { allowFallbackToFirst: true });
-          } else if (request.newTab) {
-            target = await openNewTab(cdp.port, safeUrl);
+            target = await pickTarget(cdp.port, { ...request, url: firstUrl }, { allowFallbackToFirst: true });
           } else {
             const targets = await listPageTargets(cdp.port);
-            target = targets[0] ?? await openNewTab(cdp.port, safeUrl);
+            target = (request.newTab ? undefined : targets[0]) ?? await openNewTab(cdp.port, firstUrl);
+            openedTab = !targets.some((existing) => existing.id === target.id);
           }
+          let windowPlacement: BrowserReceipt["windowPlacement"];
+          if (agentScreen) {
+            const placed = await withPage(target, (session) => placeOnAgentScreen(session, target.id, agentScreen, true));
+            windowPlacement = placed ? "agent_screen" : "elsewhere";
+            if (!placed && request.requireAgentScreen) {
+              // Nothing was loaded. Leave no blank window or tab behind on the operator's screen.
+              if (!wasRunning && cdp.wsUrl) {
+                const browserSession = await connectCdp(cdp.wsUrl).catch(() => null);
+                await browserSession?.call("Browser.close").catch(() => {});
+                browserSession?.close();
+                verifiedManagedPorts.delete(cdp.port);
+              } else if (openedTab) {
+                await fetchImpl(`http://127.0.0.1:${cdp.port}/json/close/${encodeURIComponent(target.id)}`, {
+                  signal: AbortSignal.timeout(3_000),
+                }).catch(() => {});
+              }
+              return notPlacedReceipt(request, lease, at);
+            }
+          }
+          const isAgentSpace = agentScreen ? windowPlacement === "agent_screen" : request.screen !== "live";
           const pageInfo = await withPage(target, async (session) => {
             await session.call("Page.enable");
             const localOrigin = localScoutBrowserContextOrigin(safeUrl);
@@ -3509,29 +3593,10 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                 .catch(() => {});
               await session.evaluate(contextScript).catch(() => {});
             }
-            if (request.windowBounds) {
-              const win = await session
-                .call<{ windowId?: number }>("Browser.getWindowForTarget", { targetId: target.id })
-                .catch(() => null);
-              if (typeof win?.windowId === "number") {
-                await session
-                  .call("Browser.setWindowBounds", {
-                    windowId: win.windowId,
-                    bounds: {
-                      left: request.windowBounds.x,
-                      top: request.windowBounds.y,
-                      width: request.windowBounds.width,
-                      height: request.windowBounds.height,
-                      windowState: "normal",
-                    },
-                  })
-                  .catch(() => {});
-              }
-            }
             if (!keepBackground) {
               await session.call("Page.bringToFront").catch(() => {});
             }
-            if (wasRunning && !request.newTab && target.url !== safeUrl) {
+            if ((agentScreen || (wasRunning && !request.newTab)) && target.url !== safeUrl) {
               try {
                 await session.call("Page.navigate", { url: safeUrl });
               } catch (navError) {
@@ -3571,6 +3636,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             url: pageInfo.url || safeUrl,
             title: pageInfo.title,
             controlAvailable: true,
+            ...(windowPlacement ? { windowPlacement } : {}),
             data: {
               tabId: target.id,
               cdpPort: cdp.port,

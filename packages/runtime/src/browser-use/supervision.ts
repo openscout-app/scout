@@ -8,8 +8,11 @@
  *   monitors, and pointer untouched), and streams activity notes to the HUD.
  * - Explicit exception (`screen: "live"`, `mode: "regular"`, or `scout-companion`):
  *   runs in user space without moving windows to the virtual display.
- * - Graceful degradation: if Scout Computer is offline, unsupported, or waiting
- *   for consent, browser actions still succeed without blocking.
+ * - Three cases, kept apart. Direct browsing the caller chose (`screen: "live"`)
+ *   always runs. A required agent screen (`screen: "agent"`) runs there or not at
+ *   all. The default is optional supervision: with Scout Computer offline or full
+ *   the action runs directly and the receipt says so. A refusal, an unanswered
+ *   request or a pause is the operator's answer, so it stops the action in both.
  */
 import type {
   BrowserActionRequest,
@@ -19,9 +22,25 @@ import type {
   BrowserSupervisionReceipt,
   BrowserWindowBounds,
 } from "@openscout/protocol";
-import { createScoutComputerClient, type ScoutComputerClient } from "../computer-use/index.js";
+import { createScoutComputerClient, readComputerLease, type ScoutComputerClient } from "../computer-use/index.js";
+
+/** Why an action was not sent to the browser. */
+export type BrowserSupervisionStop = {
+  code: `agent_screen_${AgentScreenProblemKind}`;
+  error: string;
+  next: string;
+  retryable: boolean;
+  /** The host's or the runtime's own code, when it gave one. */
+  cause?: string;
+};
 
 export type BrowserSupervisionPreparation = {
+  /** Set when the action must not run. The adapter is then never called. */
+  stop?: BrowserSupervisionStop;
+  /** The action must not run unless the window is on the agent screen. */
+  requireAgentScreen?: boolean;
+  /** Keep the browser in the background unless the request says otherwise. */
+  background?: boolean;
   screen: BrowserScreenSpace;
   windowBounds?: BrowserWindowBounds;
   supervision: BrowserSupervisionReceipt;
@@ -68,6 +87,54 @@ export function resolveBrowserScreenSpace(
   }
   return "live";
 }
+
+/** The caller, or the host's settings, asked for the agent screen by name rather than getting it by default. */
+export function isAgentScreenRequired(
+  request: BrowserActionRequest,
+  adapterId: BrowserAdapterId = "scout-native",
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return resolveBrowserScreenSpace(request, adapterId, env) === "agent"
+    && (request.screen === "agent" || env.SCOUT_BROWSER_SCREEN?.trim().toLowerCase() === "agent");
+}
+
+type AgentScreenProblemKind = "refused" | "pending" | "paused" | "unavailable" | "unsupported" | "not_placed";
+
+type AgentScreenProblem = {
+  kind: AgentScreenProblemKind;
+  reason: string;
+  next?: string;
+  /** The runtime's own word on whether the same request may be sent again. */
+  retryable?: boolean;
+  cause?: string;
+  leaseId?: string;
+  consent?: string;
+};
+
+/** Codes that say the agent screen cannot be offered now. None of them is an answer from the operator or policy. */
+const UNAVAILABLE_CODES = new Set([
+  "host_agent_unavailable", "host_agent_unsupported", "host_agent_starting", "host_agent_not_installed", "host_agent_busy", "host_agent_closed",
+  "helper_failed", "helper_limit", "agent_screen_not_ready", "browser_lease_limit",
+]);
+/** The operator has not answered, or whether they were asked is not known. */
+const PENDING_CODES = new Set(["consent_pending", "lease_pending", "prompt_limit", "nobody_present", "runtime_timeout", "host_agent_timeout"]);
+
+/** An unknown code counts as a refusal: something the host would not do is not permission to do it another way. */
+function problemKind(code: string | undefined, reason: string): AgentScreenProblemKind {
+  if (code === "screen_paused") return "paused";
+  if (code && PENDING_CODES.has(code)) return "pending";
+  if (code) return UNAVAILABLE_CODES.has(code) ? "unavailable" : "refused";
+  return /not reachable|not running|offline|ECONNREFUSED/i.test(reason) ? "unavailable" : "refused";
+}
+
+const PROBLEM_NEXT: Readonly<Record<AgentScreenProblemKind, string>> = {
+  refused: "Do not reach the page another way. Tell the operator what was refused and let them decide.",
+  pending: "Wait for the operator. Do not reach the page another way while they have not answered.",
+  paused: "The operator has the screen. Wait until they hand it back, then look at the page again before acting.",
+  unavailable: "Run 'scout computer start' and try again. Direct browsing is a separate choice: pass screen='live' (direct=true) only if the task allows it.",
+  unsupported: "Use managed Chrome (adapter 'scout-native', mode 'managed') for the agent screen. Direct browsing is a separate choice: pass screen='live' (direct=true) only if the task allows it.",
+  not_placed: "Check the agent screen with scua_layer_status, then open the page again.",
+};
 
 function hostLabelForUrl(url: string | undefined): string | null {
   if (!url) return null;
@@ -199,8 +266,7 @@ export function createComputerBrowserSupervision(
   const maxConcurrent = options.maxConcurrent ?? FALLBACK_MAX_CONCURRENT;
   const now = options.now ?? (() => Date.now());
   let unavailableUntilMs = 0;
-  let lastUnavailableReason =
-    "Scout Computer is not running; browser ran directly over CDP. Run 'scout computer start' for Virtual Agent Space, or pass screen='live' (direct=true) to skip this check.";
+  let lastUnavailableReason = "Scout Computer is not reachable.";
 
   const leaseKey = (driverId: string, profile?: string): string =>
     `${driverId.trim() || "scout-cli"}::${profile?.trim() || "default"}`;
@@ -295,6 +361,7 @@ export function createComputerBrowserSupervision(
       const pip = request.pip ?? (screen === "agent");
       const note = formatBrowserSupervisionNote(request);
       const key = leaseKey(request.driverId, request.profile);
+      const required = isAgentScreenRequired(request, adapterId);
 
       if (READ_ONLY_NO_HUD_ACTIONS.has(request.action)) {
         return {
@@ -319,6 +386,7 @@ export function createComputerBrowserSupervision(
             screen,
             supervision: {
               screen,
+              delivery: "direct",
               active: true,
               pip: false,
               note: `${note} (live)`,
@@ -333,6 +401,7 @@ export function createComputerBrowserSupervision(
             screen,
             supervision: {
               screen,
+              delivery: "direct",
               active: true,
               leaseId: existing.leaseId,
               pip: false,
@@ -342,22 +411,105 @@ export function createComputerBrowserSupervision(
         }
         return {
           screen,
-          supervision: { screen, active: false, note },
+          supervision: { screen, delivery: "direct", active: false, note },
         };
       }
 
-      if (unavailableBackoffMs > 0 && now() < unavailableUntilMs) {
+      /** The agent screen cannot be used. Stops the action, or lets optional supervision go without it. */
+      const without = (problem: AgentScreenProblem): BrowserSupervisionPreparation => {
+        const { kind, cause } = problem;
+        const answered = kind === "refused" || kind === "pending" || kind === "paused";
+        const supervision = {
+          active: false,
+          ...(problem.leaseId ? { leaseId: problem.leaseId } : {}),
+          ...(problem.consent ? { consent: problem.consent } : {}),
+          note,
+        };
+        if (answered || required) {
+          const error = `${problem.reason} The browser action was not run.`;
+          return {
+            screen: "agent",
+            stop: {
+              code: `agent_screen_${kind}`,
+              error,
+              next: problem.next ?? PROBLEM_NEXT[kind],
+              retryable: problem.retryable ?? (kind !== "refused" && kind !== "unsupported"),
+              ...(cause ? { cause } : {}),
+            },
+            supervision: { screen: "agent", delivery: "none", ...supervision, reason: error },
+          };
+        }
         return {
-          screen,
+          screen: "live",
+          // Optional supervision went missing; that is no reason to take the operator's focus.
+          background: true,
           supervision: {
-            screen,
-            active: false,
-            pip,
-            note,
-            reason: lastUnavailableReason,
+            screen: "live",
+            requestedScreen: "agent",
+            delivery: "direct",
+            ...supervision,
+            reason: `${problem.reason} The browser ran directly, not on the agent screen. Run 'scout computer start' for the agent screen, or pass screen='live' (direct=true) to skip this check.`,
           },
         };
+      };
+
+      /** The lease is held. Only a screen with known bounds can have a window put on it. */
+      const onAgentScreen = async (lease: {
+        leaseId: string; screenId?: string; pip: boolean; windowBounds?: BrowserWindowBounds;
+      }): Promise<BrowserSupervisionPreparation> => {
+        if (!lease.windowBounds) {
+          const problem = { kind: "unavailable" as const, cause: "missing_bounds", reason: "Scout Computer opened an agent screen but did not say where it is." };
+          if (required) await releaseDriver(request.driverId, "failed", request.profile ?? "default");
+          const prepared = without(problem);
+          return required ? prepared : {
+            ...prepared,
+            supervision: { ...prepared.supervision, active: true, leaseId: lease.leaseId, screenId: lease.screenId, pip: lease.pip },
+          };
+        }
+        return {
+          screen: "agent",
+          windowBounds: lease.windowBounds,
+          ...(required ? { requireAgentScreen: true } : {}),
+          supervision: {
+            screen: "agent",
+            active: true,
+            leaseId: lease.leaseId,
+            screenId: lease.screenId,
+            pip: lease.pip,
+            note,
+            windowBounds: lease.windowBounds,
+          },
+        };
+      };
+
+      // Closing puts nothing in front of the operator, so it never asks for a screen.
+      if (request.action === "close") {
+        return { screen, supervision: { screen, active: runtimeManagedKeys.has(key) || heldByKey.has(key), note } };
       }
+
+      if (adapterId !== "scout-native" || request.mode === "regular") {
+        return without({
+          kind: "unsupported",
+          reason: request.mode === "regular"
+            ? "Normal Chrome runs on the operator's screen and cannot be put on the agent screen."
+            : `The ${adapterId} adapter cannot run on the agent screen.`,
+        });
+      }
+
+      // A recent outage may be reused only where running directly is allowed anyway.
+      if (!required && unavailableBackoffMs > 0 && now() < unavailableUntilMs) {
+        return without({ kind: "unavailable", reason: lastUnavailableReason });
+      }
+      const refusedBy = (code: string | undefined, reason: string, more: Omit<Partial<AgentScreenProblem>, "kind" | "reason" | "cause"> = {}) => {
+        const kind = problemKind(code, reason);
+        // Only an outage is remembered. A full host may have room again at once.
+        const offline = kind === "unavailable" && (!code || code.startsWith("host_agent_"));
+        if (offline && unavailableBackoffMs > 0) {
+          unavailableUntilMs = now() + unavailableBackoffMs;
+          lastUnavailableReason = reason;
+        }
+        return without({ kind, reason, ...(code ? { cause: code } : {}), ...more });
+      };
 
       const browserBundleId = targetBundleIdForBrowser(adapterId);
 
@@ -379,45 +531,23 @@ export function createComputerBrowserSupervision(
           runtimeBrowserLeaseSupported = true;
           unavailableUntilMs = 0;
           runtimeManagedKeys.add(key);
-          return {
-            screen: "agent",
+          return onAgentScreen({
+            leaseId: acquired.leaseId,
+            screenId: acquired.screenId,
+            pip: acquired.pip ?? pip,
             windowBounds: acquired.windowBounds,
-            supervision: {
-              screen: "agent",
-              active: true,
-              leaseId: acquired.leaseId,
-              screenId: acquired.screenId,
-              pip: acquired.pip ?? pip,
-              note,
-              ...(acquired.windowBounds ? { windowBounds: acquired.windowBounds } : {}),
-            },
-          };
+          });
         } else {
-          const rawReason = acquired?.error ?? "";
-          const errorCode = acquired?.code;
-          const unreachable = !acquired
-            || errorCode === "host_agent_unavailable"
-            || errorCode === "host_agent_unsupported"
-            || /host_agent_unavailable|not reachable|not running|offline|ECONNREFUSED/i.test(rawReason);
-          const reason = unreachable
-            ? "Scout Computer is not running; browser ran directly over CDP. Run 'scout computer start' for Virtual Agent Space, or pass screen='live' (direct=true) to skip this check."
-            : (rawReason || lastUnavailableReason);
-          if (unreachable && unavailableBackoffMs > 0) {
-            unavailableUntilMs = now() + unavailableBackoffMs;
-            lastUnavailableReason = reason;
-          }
-          return {
-            screen,
-            supervision: {
-              screen,
-              active: false,
+          return refusedBy(
+            acquired ? acquired.code : "host_agent_unavailable",
+            acquired ? acquired.error ?? "Scout Computer refused the agent screen without a reason." : "Scout Computer is not reachable.",
+            {
               ...(acquired?.leaseId ? { leaseId: acquired.leaseId } : {}),
               ...(acquired?.consent ? { consent: acquired.consent } : {}),
-              pip,
-              note,
-              reason,
+              ...(acquired?.next ? { next: acquired.next } : {}),
+              ...(acquired?.retryable === false ? { retryable: false } : {}),
             },
-          };
+          );
         }
       }
 
@@ -427,16 +557,7 @@ export function createComputerBrowserSupervision(
 
       if (!held) {
         if (heldByKey.size >= maxConcurrent) {
-          return {
-            screen,
-            supervision: {
-              screen,
-              active: false,
-              pip,
-              note,
-              reason: `At parallel browser supervision lease limit (${heldByKey.size}/${maxConcurrent}). Close an open browser session before starting another.`,
-            },
-          };
+          return refusedBy("browser_lease_limit", `${heldByKey.size} browser sessions already hold an agent screen, which is the limit here (${maxConcurrent}). Close one before starting another.`);
         }
         const targets = browserBundleId ? [browserBundleId, "agent-screen"] : ["agent-screen"];
         const begin = await client.driveBegin({
@@ -449,70 +570,50 @@ export function createComputerBrowserSupervision(
         }).catch(() => null);
 
         if (!begin?.ok || !begin.leaseId) {
-          const rawReason = begin?.error ?? "";
-          const errorCode = (begin?.data as { code?: unknown } | undefined)?.code;
-          const unreachable = !begin
-            || errorCode === "host_agent_unavailable"
-            || errorCode === "host_agent_unsupported"
-            || /host_agent_unavailable|not reachable|not running|offline|ECONNREFUSED/i.test(rawReason);
-          const reason = unreachable
-            ? "Scout Computer is not running; browser ran directly over CDP. Run 'scout computer start' for Virtual Agent Space, or pass screen='live' (direct=true) to skip this check."
-            : (rawReason || lastUnavailableReason);
-          if (unreachable && unavailableBackoffMs > 0) {
-            unavailableUntilMs = now() + unavailableBackoffMs;
-            lastUnavailableReason = reason;
-          }
-          return {
-            screen,
-            supervision: {
-              screen,
-              active: false,
-              pip,
-              note,
-              reason,
-            },
-          };
+          const data = begin?.data as { code?: unknown; next?: unknown } | undefined;
+          return refusedBy(
+            begin ? (typeof data?.code === "string" ? data.code : undefined) : "host_agent_unavailable",
+            begin ? begin.error ?? "Scout Computer refused the agent screen without a reason." : "Scout Computer is not reachable.",
+            typeof data?.next === "string" ? { next: data.next } : {},
+          );
         }
         unavailableUntilMs = 0;
 
         let consent = typeof (begin.data as { consent?: unknown } | undefined)?.consent === "string"
           ? (begin.data as { consent: string }).consent
           : "active";
+        let ended: { reason: string; next?: string } | undefined;
         if (consent === "pending" && consentWaitMs > 0) {
           const deadline = Date.now() + consentWaitMs;
           while (Date.now() < deadline) {
             await new Promise((resolve) => setTimeout(resolve, consentPollMs));
             const status = await client.driveStatus().catch(() => null);
-            const match = status?.leases?.find((entry) => entry.leaseId === begin.leaseId);
-            if (!match) {
-              consent = "denied";
-              break;
-            }
-            if (match.status === "driving") {
+            // A failed or partial read says nothing about the operator's answer.
+            if (!status?.connected) continue;
+            const match = status.leases.find((entry) => entry.leaseId === begin.leaseId)
+              ?? status.recentlyEnded?.find((entry) => entry.leaseId === begin.leaseId);
+            if (!match && status.incomplete) continue;
+            const reading = match ? readComputerLease(match) : undefined;
+            if (reading?.state === "pending") continue;
+            if (reading?.state === "live") {
               consent = "active";
               break;
             }
-            if (match.status !== "pending") {
-              consent = match.status ?? "ended";
-              break;
-            }
+            consent = "ended";
+            ended = reading?.state === "ended"
+              ? { reason: reading.detail, next: reading.next }
+              : { reason: reading?.detail ?? "The request for an agent screen ended, and how is not known." };
+            break;
           }
         }
         if (consent !== "active") {
-          return {
-            screen,
-            supervision: {
-              screen,
-              active: false,
-              leaseId: begin.leaseId,
-              pip,
-              consent,
-              note,
-              reason: consent === "denied"
-                ? "Operator declined the virtual agent screen request."
-                : "Waiting for operator approval to open the virtual agent screen.",
-            },
-          };
+          return without({
+            kind: ended ? "refused" : "pending",
+            reason: ended?.reason ?? "The operator has not answered the request for an agent screen.",
+            ...(ended?.next ? { next: ended.next } : {}),
+            leaseId: begin.leaseId,
+            consent,
+          });
         }
 
         const opened = await client.layerOpen({
@@ -527,16 +628,13 @@ export function createComputerBrowserSupervision(
             outcome: "failed",
             summary: "layer_open_failed",
           }).catch(() => {});
-          return {
-            screen,
-            supervision: {
-              screen,
-              active: false,
-              pip,
-              note,
-              reason: opened?.error ?? "Could not open the virtual agent screen; released the browser lease.",
-            },
-          };
+          const code = (opened?.data as { code?: unknown } | undefined)?.code;
+          const kind = typeof code === "string" ? problemKind(code, "") : "unavailable";
+          return without({
+            kind,
+            reason: opened?.error ?? "Could not open the agent screen; released the browser lease.",
+            ...(typeof code === "string" ? { cause: code } : {}),
+          });
         }
 
         const openData = opened.data && typeof opened.data === "object"
@@ -565,19 +663,7 @@ export function createComputerBrowserSupervision(
         await client.driveNote({ leaseId: held.leaseId, line: note }).catch(() => {});
       }
 
-      return {
-        screen: "agent",
-        windowBounds: held.windowBounds,
-        supervision: {
-          screen: "agent",
-          active: true,
-          leaseId: held.leaseId,
-          screenId: held.screenId,
-          pip: held.pip,
-          note,
-          ...(held.windowBounds ? { windowBounds: held.windowBounds } : {}),
-        },
-      };
+      return onAgentScreen(held);
     },
 
     async record(
@@ -606,14 +692,17 @@ export function createComputerBrowserSupervision(
       if (request.action === "close" && request.scope === "browser") {
         await releaseDriver(request.driverId, receipt.ok ? "done" : "failed", request.profile);
       }
-      return {
-        ...receipt,
-        screen: prepared.screen,
-        supervision: {
-          ...prepared.supervision,
-          note,
-        },
-      };
+      const { windowPlacement, ...shown } = receipt;
+      const supervision = { ...prepared.supervision, note };
+      if (prepared.screen !== "agent" || !windowPlacement) return { ...shown, screen: prepared.screen, supervision };
+      if (windowPlacement === "agent_screen") {
+        return { ...shown, screen: "agent", supervision: { ...supervision, delivery: "agent_screen" } };
+      }
+      // The adapter looked, and the window is not on the agent screen.
+      const reason = "The browser window could not be put on the agent screen.";
+      return prepared.requireAgentScreen
+        ? { ...shown, screen: "agent", supervision: { ...supervision, delivery: "none", reason: `${reason} The browser action was not run.` } }
+        : { ...shown, screen: "live", supervision: { ...supervision, screen: "live", requestedScreen: "agent", delivery: "direct", reason: `${reason} It ran where the window is.` } };
     },
 
     release: releaseDriver,

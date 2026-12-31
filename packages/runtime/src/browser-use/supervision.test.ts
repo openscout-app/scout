@@ -222,9 +222,9 @@ describe("Browser Use virtual agent space & supervision", () => {
     expect(calls).toEqual([]);
   });
 
-  test("degrades gracefully when Scout Computer is offline or consent is pending", async () => {
+  test("optional supervision runs directly when Scout Computer is offline, and says so", async () => {
     const { client } = makeFakeComputerClient({ available: false });
-    const { adapter } = makeRecordingAdapter("scout-native");
+    const { adapter, requests } = makeRecordingAdapter("scout-native");
     const router = new BrowserRouter([adapter], {
       supervision: createComputerBrowserSupervision({ client }),
     });
@@ -235,8 +235,10 @@ describe("Browser Use virtual agent space & supervision", () => {
       url: "https://openscout.app",
     });
     expect(receipt.ok).toBe(true);
-    expect(receipt.screen).toBe("agent");
-    expect(receipt.supervision?.active).toBe(false);
+    expect(receipt.screen).toBe("live");
+    expect(receipt.supervision).toMatchObject({ active: false, screen: "live", requestedScreen: "agent", delivery: "direct" });
+    // Losing optional supervision is no reason to take the operator's focus.
+    expect(requests).toMatchObject([{ screen: "live", background: true }]);
     expect(receipt.supervision?.reason).toContain("scout computer start");
     expect(receipt.supervision?.reason).toContain("direct=true");
   });
@@ -434,5 +436,171 @@ describe("Browser Use virtual agent space & supervision", () => {
     expect(receipt.ok).toBe(true);
     expect(receipt.supervision?.active).toBe(false);
     expect(calls.map((c) => c.method)).toEqual(["driveBegin", "layerOpen", "driveRelease"]);
+  });
+});
+
+type Acquired = Awaited<ReturnType<NonNullable<ScoutComputerClient["browserLeaseAcquire"]>>>;
+const BOUNDS = { x: 2560, y: 0, width: 1440, height: 900 };
+
+/** A router over a spy adapter, with the runtime's answer to the agent-screen request injected. */
+function routerAnswering(acquired: Acquired | (() => Acquired), placement: "agent_screen" | "elsewhere" = "agent_screen", options: { unavailableBackoffMs?: number } = {}) {
+  const { client, calls } = makeFakeComputerClient();
+  let asked = 0;
+  client.browserLeaseAcquire = async () => { asked += 1; return typeof acquired === "function" ? acquired() : acquired; };
+  client.browserLeaseNote = async () => ({ ok: true });
+  client.browserLeaseRelease = async (args) => { calls.push({ method: "browserLeaseRelease", args }); return { ok: true }; };
+  const { adapter, requests } = makeRecordingAdapter("scout-native");
+  const placing: BrowserAdapter = {
+    ...adapter,
+    async execute(request) {
+      const receipt = await adapter.execute(request);
+      return request.windowBounds ? { ...receipt, windowPlacement: placement } : receipt;
+    },
+  };
+  const companion = makeRecordingAdapter("scout-companion");
+  // The macOS default sends an unnamed browser to normal Chrome, which is where a silent swap would land.
+  const router = new BrowserRouter([companion.adapter, placing], { supervision: createComputerBrowserSupervision({ client, ...options }), defaultToScoutProfile: true });
+  return { router, calls, asked: () => asked, ran: () => [...requests, ...companion.requests] };
+}
+
+const MANAGED = { driverId: "agent-1", mode: "managed" as const };
+const URL_ = "https://openscout.app";
+
+describe("the operator's answer decides whether a browser action runs", () => {
+  const answered: Array<[string, Acquired, string]> = [
+    ["the operator refused", { ok: false, code: "consent_denied", consent: "denied", error: "The operator refused this lease." }, "agent_screen_refused"],
+    ["the operator stopped the lease", { ok: false, code: "lease_stopped", error: "The operator stopped this lease." }, "agent_screen_refused"],
+    ["policy refused", { ok: false, code: "computer_policy_denied", error: "Not allowed by policy." }, "agent_screen_refused"],
+    ["the refusal is one this version does not know", { ok: false, code: "made_up_code", error: "Scout Computer is offline for you." }, "agent_screen_refused"],
+    ["the operator has not answered", { ok: false, code: "consent_pending", consent: "pending", error: "No answer yet." }, "agent_screen_pending"],
+    ["it is not known whether they were asked", { ok: false, code: "runtime_timeout", error: "No answer in time." }, "agent_screen_pending"],
+    ["the operator has the screen", { ok: false, code: "screen_paused", error: "The operator paused this screen." }, "agent_screen_paused"],
+  ];
+  for (const [name, acquired, code] of answered) {
+    test(`when ${name}, nothing runs, with or without screen='agent'`, async () => {
+      for (const screen of ["agent", undefined] as const) {
+        const { router, ran } = routerAnswering(acquired);
+        for (const request of [
+          { ...MANAGED, action: "open" as const, url: URL_, screen },
+          { ...MANAGED, action: "click" as const, label: "Pay" },
+          { ...MANAGED, action: "fill" as const, label: "Card", text: "1" },
+        ]) {
+          const receipt = await router.execute(request);
+          expect(receipt).toMatchObject({ ok: false, controlAvailable: false, data: { code, cause: acquired.code }, supervision: { active: false, delivery: "none" } });
+          expect((receipt.data as { next: string }).next).not.toMatch(/direct=true|screen='live'/);
+        }
+        expect(ran()).toEqual([]);
+      }
+    });
+  }
+
+  const unavailable: Array<[string, Acquired]> = [
+    ["the host is unavailable", { ok: false, code: "host_agent_unavailable", error: "Scout Computer is not running." }],
+    ["every agent screen is in use", { ok: false, code: "browser_lease_limit", error: "At the limit." }],
+    ["the screen has no bounds", { ok: true, leaseId: "lease-1", screenId: "screen-1", pip: true }],
+  ];
+  for (const [name, acquired] of unavailable) {
+    test(`when ${name}, a required agent screen stops the action and optional supervision reports running directly`, async () => {
+      const required = routerAnswering(acquired);
+      for (const request of [
+        { driverId: "agent-1", action: "open" as const, url: URL_, screen: "agent" as const },
+        // Neither names a screen or a browser. They must not drift to normal Chrome either.
+        { driverId: "agent-1", action: "click" as const, label: "Pay" },
+        { driverId: "agent-1", action: "snapshot" as const },
+      ]) {
+        expect(await required.router.execute(request)).toMatchObject({ ok: false, data: { code: "agent_screen_unavailable", retryable: true }, supervision: { delivery: "none" } });
+      }
+      expect(required.ran()).toEqual([]);
+
+      const optional = routerAnswering(acquired);
+      const receipt = await optional.router.execute({ ...MANAGED, action: "open", url: URL_ });
+      expect(receipt).toMatchObject({ ok: true, screen: "live", supervision: { screen: "live", requestedScreen: "agent", delivery: "direct" } });
+      expect(receipt.supervision?.reason).toContain("ran directly");
+      expect(optional.ran()).toHaveLength(1);
+      expect(optional.ran()[0]).not.toHaveProperty("windowBounds");
+    });
+  }
+
+  test("a screen with no bounds is given back when it was required", async () => {
+    const { router, calls } = routerAnswering({ ok: true, leaseId: "lease-1", screenId: "screen-1" });
+    await router.execute({ ...MANAGED, action: "open", url: URL_, screen: "agent" });
+    expect(calls).toContainEqual({ method: "browserLeaseRelease", args: { driverId: "agent-1", outcome: "failed" } });
+  });
+
+  test("a remembered outage never answers for a required agent screen", async () => {
+    let up = false;
+    const { router, asked, ran } = routerAnswering(() => up
+      ? { ok: true, leaseId: "lease-1", screenId: "screen-1", windowBounds: BOUNDS }
+      : { ok: false, code: "host_agent_unavailable", error: "Scout Computer is not running." }, "agent_screen", { unavailableBackoffMs: 20_000 });
+    await router.execute({ ...MANAGED, action: "open", url: URL_ });
+    await router.execute({ ...MANAGED, action: "click", label: "Docs" });
+    expect(asked()).toBe(1);
+    up = true;
+    const receipt = await router.execute({ ...MANAGED, action: "open", url: URL_, screen: "agent" });
+    expect(asked()).toBe(2);
+    expect(receipt).toMatchObject({ ok: true, screen: "agent", supervision: { delivery: "agent_screen" } });
+    expect(ran().at(-1)).toMatchObject({ windowBounds: BOUNDS, requireAgentScreen: true });
+  });
+
+  test("the receipt reports where the window was found, not where it was asked to be", async () => {
+    const acquired: Acquired = { ok: true, leaseId: "lease-1", screenId: "screen-1", windowBounds: BOUNDS };
+    const placed = await routerAnswering(acquired).router.execute({ ...MANAGED, action: "open", url: URL_ });
+    expect(placed).toMatchObject({ screen: "agent", supervision: { delivery: "agent_screen" } });
+    expect(placed).not.toHaveProperty("windowPlacement");
+    const missed = await routerAnswering(acquired, "elsewhere").router.execute({ ...MANAGED, action: "open", url: URL_ });
+    expect(missed).toMatchObject({ screen: "live", supervision: { requestedScreen: "agent", delivery: "direct" } });
+  });
+
+  test("direct browsing chosen on purpose keeps working whatever the agent screen would answer", async () => {
+    const { router, asked, ran } = routerAnswering({ ok: false, code: "consent_denied", error: "The operator refused this lease." });
+    expect(await router.execute({ ...MANAGED, action: "open", url: URL_, screen: "live" })).toMatchObject({ ok: true, screen: "live", supervision: { delivery: "direct" } });
+    // Later actions on that browser follow the choice.
+    expect(await router.execute({ ...MANAGED, action: "click", label: "Docs" })).toMatchObject({ ok: true, screen: "live" });
+    // Normal Chrome is chosen by name, or by default.
+    expect((await router.execute({ driverId: "agent-2", action: "open", url: URL_, mode: "regular" })).ok).toBe(true);
+    expect((await router.execute({ driverId: "agent-3", action: "open", url: URL_ })).ok).toBe(true);
+    expect(asked()).toBe(0);
+    expect(ran()).toHaveLength(4);
+  });
+
+  test("opening another browser on purpose replaces an earlier agent-screen choice", async () => {
+    const { router } = routerAnswering({ ok: false, code: "host_agent_unavailable", error: "Scout Computer is not running." });
+    await router.execute({ driverId: "agent-1", action: "open", url: URL_, screen: "agent" });
+    expect((await router.execute({ driverId: "agent-1", action: "click", label: "Docs" })).ok).toBe(false);
+    await router.execute({ driverId: "agent-1", action: "open", url: URL_, mode: "regular" });
+    expect((await router.execute({ driverId: "agent-1", action: "click", label: "Docs" })).ok).toBe(true);
+  });
+
+  test("a browser that cannot be put on the agent screen refuses it, and one can always be closed", async () => {
+    const { router, asked, ran } = routerAnswering({ ok: false, code: "consent_denied", error: "The operator refused this lease." });
+    for (const request of [
+      { driverId: "a", action: "open" as const, url: URL_, screen: "agent" as const, mode: "regular" as const },
+      { driverId: "b", action: "open" as const, url: URL_, screen: "agent" as const, adapter: "scout-companion" as const },
+    ]) {
+      expect(await router.execute(request)).toMatchObject({ ok: false, data: { code: "agent_screen_unsupported" } });
+    }
+    expect(ran()).toEqual([]);
+    expect((await router.execute({ ...MANAGED, action: "close", scope: "browser" })).ok).toBe(true);
+    expect(asked()).toBe(0);
+
+    const { adapter, requests } = makeRecordingAdapter("scout-native");
+    expect(await new BrowserRouter([adapter]).execute({ ...MANAGED, action: "open", url: URL_, screen: "agent" })).toMatchObject({ ok: false, data: { code: "agent_screen_unsupported" } });
+    expect(requests).toEqual([]);
+  });
+
+  test("the in-process path stops on the same answers", async () => {
+    for (const [status, consent, endReason, code] of [
+      ["cancelled", "refused", "consent_refused", "agent_screen_refused"],
+      ["cancelled", "active", "operator_stop", "agent_screen_refused"],
+      ["pending", "pending", undefined, "agent_screen_pending"],
+    ] as const) {
+      const { client, calls } = makeFakeComputerClient({ consent: "pending" });
+      client.driveStatus = async () => ({ connected: true, state: "idle", leases: [{ leaseId: "lease-browser-1", status, consent, endReason }] });
+      const { adapter, requests } = makeRecordingAdapter("scout-native");
+      const router = new BrowserRouter([adapter], { supervision: createComputerBrowserSupervision({ client, consentWaitMs: 30, consentPollMs: 5 }) });
+      expect(await router.execute({ ...MANAGED, action: "open", url: URL_ })).toMatchObject({ ok: false, data: { code } });
+      expect(requests).toEqual([]);
+      expect(calls.some((call) => call.method === "layerOpen")).toBe(false);
+    }
   });
 });

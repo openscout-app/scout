@@ -24,7 +24,7 @@ function host(rows: () => Row[]) {
   let polls = 0;
   let begins = 0;
   const runtime = createHostAgentComputer({
-    call: async (method, params = {}) => {
+    call: async (method, params = {}): Promise<{ ok: boolean; result?: Record<string, string>; error?: string }> => {
       if (method === "ping") return { ok: true, result: { methods: [...LEASED_COMPUTER_METHODS, "drive.begin", "drive.status", "drive.touch", "drive.release"].join(",") } };
       if (method === "drive.begin") {
         begins += 1;
