@@ -54,7 +54,7 @@ export async function checkReclaimedDescriptors(input: {
     if (input.reserveFormer) {
       const index = files.findIndex(file => input.former.includes(file.fd));
       if (index < 0) throw Error("no reclaimed former descriptor to reserve");
-      input.reserveFormer(files[index]!.fd); files.splice(index, 1);
+      input.reserveFormer(files[index].fd); files.splice(index, 1);
     }
   } finally {
     for (const file of files) if (same(file.identity, identity(file.fd))) closeSync(file.fd);
@@ -103,7 +103,7 @@ export async function runDescriptorReclaimWitness(input: {
         if (iteration === 1 && reused.length === 0) throw Error("second spawn did not reuse a former descriptor number");
         if (iteration === 1) {
           reuse = true; emit({ event: "second-spawn-reuse", iteration, reused });
-          if (input.fault === "second-spawn-close") closeSync(reused[0]!);
+          if (input.fault === "second-spawn-close") closeSync(reused[0]);
         }
         // Exercise stale ownership while the replacement child is still using the same number.
         Bun.gc(true); await Bun.sleep(5); Bun.gc(true);

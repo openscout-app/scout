@@ -48,7 +48,7 @@ export async function runVoiceCommand(context: ScoutCommandContext, args: string
     case "status": {
       const threadIds: string[] = [];
       for (let i = 0; i < rest.length; i += 1) {
-        if (rest[i] === "--thread" && rest[i + 1]) threadIds.push(rest[(i += 1)]!);
+        if (rest[i] === "--thread" && rest[i + 1]) threadIds.push(rest[(i += 1)]);
       }
       const state = await call({ op: "voice.state", threadIds });
       context.output.writeValue(state, renderState);

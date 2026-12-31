@@ -626,8 +626,8 @@ export async function loadSpineScopedContext(
   let localNode = head.nodeId ? nodes[head.nodeId] : undefined;
   if (!localNode) {
     const nodeList = Object.values(nodes);
-    if (nodeList.length === 1 && (!head.nodeId || nodeList[0]!.id === head.nodeId)) {
-      localNode = nodeList[0]!;
+    if (nodeList.length === 1 && (!head.nodeId || nodeList[0].id === head.nodeId)) {
+      localNode = nodeList[0];
     } else if (head.nodeId) {
       localNode = {
         id: head.nodeId,
@@ -1546,7 +1546,7 @@ export async function waitForSpineFlight(
   const sleepSnapshotExhaustionBackoff = async (): Promise<void> => {
     const delayMs = SNAPSHOT_EXHAUSTION_BACKOFF_MS[
       Math.min(consecutiveSnapshotExhaustions, SNAPSHOT_EXHAUSTION_BACKOFF_MS.length - 1)
-    ]!;
+    ];
     consecutiveSnapshotExhaustions += 1;
     await sleepWithDeadline(delayMs, options.signal, deadline, makeTimeoutError);
   };
@@ -1964,8 +1964,8 @@ export async function waitForSpineFlight(
           return left.index - right.index;
         });
         return {
-          flight: candidates[0]!.flight,
-          generation: candidates[0]!.generation,
+          flight: candidates[0].flight,
+          generation: candidates[0].generation,
           sawSuperseded,
           snapshotExhausted: false,
           meta: snapshotMeta,
@@ -2197,7 +2197,7 @@ export async function waitForSpineFlight(
 
     const reconciled = fetchedFlight
       ? await runWithBudget((signal) =>
-        reconcileInvocationFlight(fetchedFlight!, fetchedGeneration, signal, fetchedFromList),
+        reconcileInvocationFlight(fetchedFlight, fetchedGeneration, signal, fetchedFromList),
       )
       : { flight: null, generation: 0, snapshotExhausted: stepSnapshotExhausted };
     if (reconciled.snapshotExhausted) {
@@ -2430,7 +2430,7 @@ export async function waitForSpineFlight(
       const attempt = consecutiveResyncs + 1;
       const delayMs = SPINE_RESYNC_BACKOFF_MS[
         Math.min(consecutiveResyncs, SPINE_RESYNC_BACKOFF_MS.length - 1)
-      ]!;
+      ];
       consecutiveResyncs += 1;
       options.onResyncBackoff?.({ attempt, delayMs, reason: resyncReason });
       await sleepWithDeadline(delayMs, options.signal, deadline, makeTimeoutError);

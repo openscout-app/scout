@@ -77,7 +77,7 @@ export async function runDeputyCommand(context: ScoutCommandContext, args: strin
   // Preserve a literal help flag as data, including after the option terminator.
   const valueFlags = scoutBuiltinValueFlags(["deputy", command]);
   for (let i = 0; i < rest.length && rest[i] !== "--"; i++) {
-    if (!valueFlags.has(rest[i]!)) continue;
+    if (!valueFlags.has(rest[i])) continue;
     if (rest[i + 1] === "--help" || rest[i + 1] === "-h") {
       rest.splice(i, 2, `${rest[i]}=${rest[i + 1]}`);
     } else if (rest[i + 1] !== "--") i++;

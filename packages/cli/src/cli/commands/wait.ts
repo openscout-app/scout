@@ -194,7 +194,7 @@ export async function runWaitCommand(
       );
       let receiptLookup = await lookupScoutAskRequestReceipt(brokerUrl, {
         requestId: options.ref,
-        requesterId: requesterCandidates[0]!,
+        requesterId: requesterCandidates[0],
         operation: "deliver",
       });
       for (const candidate of requesterCandidates.slice(1)) {

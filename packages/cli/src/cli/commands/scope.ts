@@ -57,7 +57,7 @@ function takeFlags(rawArgs: string[]): {
   let limit: number | undefined;
 
   for (let i = 0; i < args.length; i += 1) {
-    const token = args[i]!;
+    const token = args[i];
     if (token === "--json") {
       json = true;
     } else if (token === "--force") {
@@ -184,7 +184,7 @@ export async function runScopeCommand(context: ScoutCommandContext, rawArgs: str
     if (!expr) throw new ScoutCliError("Usage: scout scope match <expr> [--limit <n>] [--json]");
     const parsed = parseScope(expr, loadedTax.taxonomy);
     if (!parsed.ok) {
-      const first = parsed.errors[0]!;
+      const first = parsed.errors[0];
       throw new ScoutCliError(first.suggestion ? `${first.message} Did you mean "${first.suggestion}"?` : first.message);
     }
     const ghMirror = openGitHubMirrorStore();

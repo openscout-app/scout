@@ -235,8 +235,8 @@ export function parseCrewCommandOptions(
 
     return {
       command: "set",
-      role: positionals[0]!,
-      runtime: positionals[1]!,
+      role: positionals[0],
+      runtime: positionals[1],
       ...(pool !== undefined ? { pool } : {}),
       ...(fallback ? { fallback } : {}),
       ...(host ? { host } : {}),
@@ -264,7 +264,7 @@ export function parseCrewCommandOptions(
     }
     return {
       command: "unset",
-      role: positionals[0]!,
+      role: positionals[0],
       scope,
       currentDirectory,
     };
@@ -304,7 +304,7 @@ export function parseCrewCommandOptions(
       }
       return {
         command: "preset-save",
-        name: positionals[0]!,
+        name: positionals[0],
         ...(note ? { note } : {}),
         scope,
         currentDirectory,
@@ -328,7 +328,7 @@ export function parseCrewCommandOptions(
       }
       return {
         command: "preset-use",
-        name: positionals[0]!,
+        name: positionals[0],
         scope,
         currentDirectory,
       };

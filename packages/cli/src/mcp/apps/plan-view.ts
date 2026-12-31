@@ -54,7 +54,7 @@ function detail({ plan, live, web, build }: PlanView, stage: Stage): string {
 
 function row(v: PlanView, stage: Stage, drawn: boolean): string {
   const { plan, live } = v, { n } = stage;
-  const phase = live.phases[n - 1]!, open = v.open === n, words = stateWords(plan, stage, live);
+  const phase = live.phases[n - 1], open = v.open === n, words = stateWords(plan, stage, live);
   const mark = coin({ harness: stage.harness ?? stage.target, name: null, mark: MARKS[phase] });
   const place = placeWords(stage, plan);
   const label = [`${n}. ${stage.name}`, stage.target, place, words].filter(Boolean).join(", ");

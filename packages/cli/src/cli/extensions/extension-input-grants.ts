@@ -44,7 +44,7 @@ export function scoutExtensionInputBinding(extension: ScoutExtension, env: NodeJ
   const path = realpathSync(extension.root), info = lstatSync(path, { bigint: true });
   if (selection.uid !== process.getuid?.() || !info.isDirectory()) inputRefusal(extension.name, "selection_changed");
   let destination: ExtensionInputBinding["destination"];
-  try { destination = normalizeScoutExtensionDestination(selection.endpoint?.trim() || invocation.destinations[0]!.defaultUrl); }
+  try { destination = normalizeScoutExtensionDestination(selection.endpoint?.trim() || invocation.destinations[0].defaultUrl); }
   catch { inputRefusal(extension.name, "context_invalid"); }
   return { uid: selection.uid, home: selection.home, instance: selection.instance, instanceRoot: selection.instanceRoot,
     extensionRoot: { path, device: String(info.dev), inode: String(info.ino) }, verb: extension.name, treeDigest: receipt.treeDigest,

@@ -930,7 +930,7 @@ export function parseEvalRunnerArgs(argv: readonly string[]): EvalRunnerCliOptio
   };
 
   for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]!;
+    const token = argv[i];
     if (token === "--help" || token === "-h") {
       options.help = true;
     } else if (token === "--list") {

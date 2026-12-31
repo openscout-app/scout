@@ -32,7 +32,7 @@ export async function completeScoutExtension(extension: ScoutExtension, words: s
       finished = true; clearTimeout(timer); stop(); child.stdout?.destroy(); resolve(result);
     };
     const timer = setTimeout(() => finish([]), SCOUT_COMPLETION_TIMEOUT_MS);
-    child.stdout!.on("data", (chunk: Buffer) => {
+    child.stdout.on("data", (chunk: Buffer) => {
       if (output.length + chunk.length > MAX_OUTPUT) finish([]);
       else output = Buffer.concat([output, chunk]);
     });

@@ -98,7 +98,7 @@ export async function runWmCommand(
   let code: string | undefined;
   let help = !args.length;
   for (let at = 0; at < args.length; at += 1) {
-    const arg = args[at]!;
+    const arg = args[at];
     if (arg === "--help" || arg === "-h" || (arg === "help" && at === 0)) help = true;
     else if (arg === "--json") continue;
     else if (arg === "--no-raise") raise = false;
@@ -145,7 +145,7 @@ export async function runWmCommand(
       finish(await manager.place(query, named ? last! : "bottom-right", flags.display));
     } else if (action === "tile") {
       if (rest.length !== 1) throw new ScoutCliError("scout wm tile needs one slot");
-      finish(await manager.place(undefined, rest[0]!.toLowerCase(), flags.display));
+      finish(await manager.place(undefined, rest[0].toLowerCase(), flags.display));
     } else if (action === "stage") {
       const grid = rest[0] && parseGrid(rest[0]) ? rest.shift() : undefined;
       if (!rest.length) throw new ScoutCliError("scout wm stage needs windows: scout wm stage [grid] <window[=slot]>...");
@@ -160,7 +160,7 @@ export async function runWmCommand(
       }));
     } else if (action === "run") {
       if ((code === undefined) === (rest.length !== 1)) throw new ScoutCliError("scout wm run needs a file, - for standard input, or --eval <code>");
-      const source = code ?? readFileSync(rest[0] === "-" ? 0 : resolve(context.cwd, rest[0]!), "utf8");
+      const source = code ?? readFileSync(rest[0] === "-" ? 0 : resolve(context.cwd, rest[0]), "utf8");
       // The caller's own code, in the caller's own process.
       const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (wm: ScoutWindowManager) => Promise<unknown>;
       const value = await new AsyncFunction("wm", source)(manager);

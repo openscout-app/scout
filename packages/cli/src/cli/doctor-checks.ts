@@ -348,10 +348,10 @@ export function doctorPostQuantumCheck(
     peersWithoutPqKey: listing.peers.filter((peer) => !peer.revokedAt && peer.postQuantum === false).map((peer) => peer.label),
   });
   if (!pq.strict) {
-    return { name, state: "impaired", detail: brief(missing[0]!), next: `unset ${pq.classicalAllowedBy?.split("=")[0] ?? "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO"} and restart Scout once every peer runs a post-quantum Scout release` };
+    return { name, state: "impaired", detail: brief(missing[0]), next: `unset ${pq.classicalAllowedBy?.split("=")[0] ?? "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO"} and restart Scout once every peer runs a post-quantum Scout release` };
   }
   if (pq.refusals.length > 0) {
-    return { name, state: "impaired", detail: brief(pq.refusals[0]!.message + (pq.refusals.length > 1 ? ` (+${pq.refusals.length - 1} more)` : "")), next: "scout mesh doctor" };
+    return { name, state: "impaired", detail: brief(pq.refusals[0].message + (pq.refusals.length > 1 ? ` (+${pq.refusals.length - 1} more)` : "")), next: "scout mesh doctor" };
   }
   return {
     name, state: "working",
@@ -518,7 +518,7 @@ export async function runDoctorCheck(
 ): Promise<DoctorCheck> {
   const command = input.command ?? [...doctorWorkerCommand(), "__doctor-check", name];
   return new Promise(resolve => {
-    const child = spawn(command[0]!, command.slice(1), {
+    const child = spawn(command[0], command.slice(1), {
       cwd: input.cwd, env: input.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32",
     });
     let stdout = "";

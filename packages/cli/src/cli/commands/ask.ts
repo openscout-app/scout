@@ -43,7 +43,6 @@ import type {
 } from "../../lib/core/broker/ask-types.ts";
 import {
   DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
-  MAX_INLINE_ASK_TIMEOUT_SECONDS,
   waitInlineForAskReceipt,
 } from "../../lib/core/broker/ask-inline.ts";
 import { loadScoutFlight, waitForScoutFlight } from "../../lib/core/broker/flights.ts";
@@ -52,8 +51,6 @@ import type { ScoutAskResult } from "../../lib/core/broker/service.ts";
 import { resolveHumanAskSenderName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { type ScoutFlightRecord, reportFallbackRun } from "../../lib/core/broker/transport.ts";
-
-const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_ASK_DISPATCH_SETTLE_MS = 4_000;
 
 function buildAskLinks(receipt: ScoutAskReceipt, env: NodeJS.ProcessEnv) {
@@ -247,7 +244,7 @@ export function formatScoutAskReceiptError(
       .map((candidate) => candidate.selector)
       .filter((selector) => selector.length > 0);
     if (selectors.length > 0) {
-      const example = selectors[0]!;
+      const example = selectors[0];
       return `target ${renderedTarget} matches multiple agents; nothing was sent. Retry with one of: ${selectors.join(", ")} (e.g. \`scout ask --to ${example} ...\`).`;
     }
     return receipt.next?.reason
@@ -282,7 +279,7 @@ export function formatScoutAskRoutingError(
       )
       .filter((label) => label.length > 0);
     if (rendered.length > 0) {
-      return `target ${renderedTarget} matches multiple agents: ${rendered.join(", ")}. Re-run with the fully qualified form (e.g. \`scout ask --to ${rendered[0]!.replace(/^@/, "")} ...\`).`;
+      return `target ${renderedTarget} matches multiple agents: ${rendered.join(", ")}. Re-run with the fully qualified form (e.g. \`scout ask --to ${rendered[0].replace(/^@/, "")} ...\`).`;
     }
     if (diagnostic.detail) {
       return `${diagnostic.detail} Nothing was sent.`;

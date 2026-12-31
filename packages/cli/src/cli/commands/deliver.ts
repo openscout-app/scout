@@ -523,7 +523,7 @@ export async function runDeliverCommand(
     for (const step of steps) {
       if (step.surface === "mcp-stdio" && step.status === "requires-operator") {
         const pidMatch = /^mcp-stdio-(\d+)$/.exec(step.id);
-        const stepPid = pidMatch ? Number.parseInt(pidMatch[1]!, 10) : null;
+        const stepPid = pidMatch ? Number.parseInt(pidMatch[1], 10) : null;
         if (stepPid !== null && recycledMcpPids.has(stepPid)) {
           step.status = "applied";
           step.requiresOperator = false;

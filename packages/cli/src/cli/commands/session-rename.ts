@@ -49,7 +49,7 @@ export function parseSessionRenameArgs(args: string[], env: NodeJS.ProcessEnv): 
   let self = false;
   const positional: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--harness") {
       const value = args[index + 1];
       if (!value || value.startsWith("--")) throw new ScoutCliError("--harness needs a value");

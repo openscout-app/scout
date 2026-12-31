@@ -440,7 +440,7 @@ export async function runComputerVerify(
     let snapshotCounter = 0;
 
     for (let index = 0; index < plan.steps.length; index += 1) {
-      const step = plan.steps[index]!;
+      const step = plan.steps[index];
       const stepStart = now();
 
       try {

@@ -28,7 +28,7 @@ export function parseHostedBoardSpaceRef(value: string, fallbackOrigin = DEFAULT
   if (!match) {
     throw new Error("Could not find a 32-character space ID in the space URL.");
   }
-  return { origin: url.origin, spaceId: match[1]! };
+  return { origin: url.origin, spaceId: match[1] };
 }
 
 /** Derive a stable default connection ID for a hosted board tenant URL or space ID. */
@@ -39,7 +39,7 @@ export function defaultHostedBoardConnectionId(boardUrl: string, spaceId?: strin
   try {
     const parsed = new URL(boardUrl);
     const match = parsed.pathname.match(/\/t\/([a-z0-9][a-z0-9_-]{0,63})(?:\/|$)/i);
-    if (match) return `hosted-chat-${match[1]!.toLowerCase()}`;
+    if (match) return `hosted-chat-${match[1].toLowerCase()}`;
   } catch { /* fall through */ }
   return "hosted-chat";
 }
@@ -88,9 +88,9 @@ export async function exchangeHostedBoardToken(input: {
       response.status,
     );
   }
-  let data: any;
+  let data: Record<string, unknown>;
   try {
-    data = await response.json();
+    data = await response.json() as Record<string, unknown>;
   } catch {
     throw new Error("Hosted chat returned invalid JSON during board token exchange.");
   }

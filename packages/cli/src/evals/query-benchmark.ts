@@ -125,8 +125,8 @@ function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0
-    ? (sorted[mid - 1]! + sorted[mid]!) / 2
-    : sorted[mid]!;
+    ? (sorted[mid - 1] + sorted[mid]) / 2
+    : sorted[mid];
 }
 
 function makeFixtureUsageReport(): ProviderUsageReport {
@@ -495,6 +495,20 @@ async function callToolTimed(
   };
 }
 
+type BenchmarkSession = {
+  links?: { kind: string; id: string }[];
+  repoName?: string;
+  activity?: { state?: string };
+  state?: string;
+};
+type BenchmarkCandidate = { routable?: boolean; agentId: string };
+type BenchmarkProvider = { providerId: string; posture?: unknown };
+
+function benchmarkProviders(parsed: unknown): BenchmarkProvider[] {
+  const status = (parsed as { status?: { self?: BenchmarkProvider; peers?: BenchmarkProvider[] } } | null)?.status;
+  return [...(status?.self ? [status.self] : []), ...(Array.isArray(status?.peers) ? status.peers : [])];
+}
+
 function assertTypedOk(toolName: string, call: { isError: boolean; text: string }): void {
   if (call.isError) {
     throw new Error(`Typed tool '${toolName}' returned error: ${call.text.slice(0, 240)}`);
@@ -587,21 +601,21 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       assertTypedOk("providers", advise);
       assertTypedOk("agent_search", agents);
       assertTypedOk("session_radar", radar);
-      const adviseObj = (advise.parsed ?? {}) as Record<string, any>;
-      const agentsObj = (agents.parsed ?? {}) as Record<string, any>;
-      const radarObj = (radar.parsed ?? {}) as Record<string, any>;
+      const adviseObj = (advise.parsed ?? {}) as { advice?: { recommendation?: unknown; bestAlternative?: { route?: { providerId?: string } } } };
+      const agentsObj = (agents.parsed ?? {}) as { candidates?: BenchmarkCandidate[] };
+      const radarObj = (radar.parsed ?? {}) as { sessions?: BenchmarkSession[] };
       const sessions = Array.isArray(radarObj.sessions) ? radarObj.sessions : [];
       const busy = new Set<string>(
-        sessions.flatMap((s: any) =>
+        sessions.flatMap((s) =>
           Array.isArray(s?.links)
-            ? s.links.filter((l: any) => l?.kind === "agent").map((l: any) => String(l.id))
+            ? s.links.filter((l) => l?.kind === "agent").map((l) => String(l.id))
             : [],
         ),
       );
       const candidates = Array.isArray(agentsObj.candidates) ? agentsObj.candidates : [];
       const ready = candidates
-        .filter((a: any) => Boolean(a?.routable) && !busy.has(a.agentId))
-        .map((a: any) => String(a.agentId))
+        .filter((a) => Boolean(a?.routable) && !busy.has(a.agentId))
+        .map((a) => String(a.agentId))
         .sort();
       return {
         answer: {
@@ -655,24 +669,20 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       assertTypedOk("whoami", me);
       assertTypedOk("session_radar", radar);
       assertTypedOk("providers", quota);
-      const meObj = (me.parsed ?? {}) as Record<string, any>;
-      const radarObj = (radar.parsed ?? {}) as Record<string, any>;
-      const quotaStatus = ((quota.parsed ?? {}) as Record<string, any>).status ?? {};
+      const meObj = (me.parsed ?? {}) as { defaultSenderId?: string };
+      const radarObj = (radar.parsed ?? {}) as { sessions?: BenchmarkSession[] };
       const sessions = Array.isArray(radarObj.sessions) ? radarObj.sessions : [];
-      const rawProviders = [
-        ...(quotaStatus.self ? [quotaStatus.self] : []),
-        ...(Array.isArray(quotaStatus.peers) ? quotaStatus.peers : []),
-      ];
+      const rawProviders = benchmarkProviders(quota.parsed);
       const providers = rawProviders
-        .map((p: any) => ({
+        .map((p) => ({
           id: String(p.providerId),
           posture: p.posture ?? null,
         }))
-        .sort((a: any, b: any) => a.id.localeCompare(b.id));
+        .sort((a, b) => a.id.localeCompare(b.id));
       return {
         answer: {
           senderId: typeof meObj.defaultSenderId === "string" ? meObj.defaultSenderId : null,
-          activeRepos: [...new Set(sessions.map((s: any) => s?.repoName).filter(Boolean))].sort(),
+          activeRepos: [...new Set(sessions.map((s) => s?.repoName).filter(Boolean))].sort(),
           providers,
         },
         toolCalls: 3,
@@ -719,23 +729,19 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       assertTypedOk("agent_search", agents);
       assertTypedOk("session_radar", radar);
       assertTypedOk("providers", quota);
-      const meObj = (me.parsed ?? {}) as Record<string, any>;
-      const agentsObj = (agents.parsed ?? {}) as Record<string, any>;
-      const radarObj = (radar.parsed ?? {}) as Record<string, any>;
-      const quotaStatus = ((quota.parsed ?? {}) as Record<string, any>).status ?? {};
+      const meObj = (me.parsed ?? {}) as { defaultSenderId?: string };
+      const agentsObj = (agents.parsed ?? {}) as { candidates?: BenchmarkCandidate[] };
+      const radarObj = (radar.parsed ?? {}) as { sessions?: BenchmarkSession[] };
       const candidates = Array.isArray(agentsObj.candidates) ? agentsObj.candidates : [];
       const sessions = Array.isArray(radarObj.sessions) ? radarObj.sessions : [];
-      const rawProviders = [
-        ...(quotaStatus.self ? [quotaStatus.self] : []),
-        ...(Array.isArray(quotaStatus.peers) ? quotaStatus.peers : []),
-      ];
+      const rawProviders = benchmarkProviders(quota.parsed);
       return {
         answer: {
           senderId: typeof meObj.defaultSenderId === "string" ? meObj.defaultSenderId : null,
-          routableAgents: candidates.filter((a: any) => Boolean(a?.routable)).length,
+          routableAgents: candidates.filter((a) => Boolean(a?.routable)).length,
           totalSessions: sessions.length,
-          workingSessions: sessions.filter((s: any) => (s?.activity?.state ?? s?.state) === "working").length,
-          providerIds: rawProviders.map((p: any) => String(p.providerId)).sort(),
+          workingSessions: sessions.filter((s) => (s?.activity?.state ?? s?.state) === "working").length,
+          providerIds: rawProviders.map((p) => String(p.providerId)).sort(),
         },
         toolCalls: 4,
         responseBytes: me.bytes + agents.bytes + radar.bytes + quota.bytes,
@@ -830,9 +836,9 @@ export function evaluateScoutQueryKillCriterion(input: {
     },
   ];
 
-  const correctnessPassed = rules[0]!.passed;
-  const callsPassed = rules[1]!.passed;
-  const payloadPassed = rules[2]!.passed;
+  const correctnessPassed = rules[0].passed;
+  const callsPassed = rules[1].passed;
+  const payloadPassed = rules[2].passed;
   const allPassed = rules.every((rule) => rule.passed);
 
   let verdict: KillCriterionVerdict;

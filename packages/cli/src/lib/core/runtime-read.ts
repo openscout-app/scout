@@ -107,7 +107,7 @@ export function parseObservedSessionSelector(args: string[]): ObservedSessionIde
   let nativeSessionId: string | undefined, nodeId: string | undefined, harness: string | undefined;
   let literal = false;
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (!literal && arg === "--") {
       literal = true;
       continue;

@@ -1,16 +1,7 @@
 import { requireRunContracts } from "./contract-capability.ts";
 import {
   CHANNEL_ID_PREFIX,
-  EMPTY_SESSION_TASK_LINK,
-  REPLY_POINTS_CAPABILITY,
   SCOUT_TASKS_CAPABILITY,
-  agentRosterTag,
-  resolveSessionTaskLink,
-  type SessionTaskLink,
-  flightSessionTrace,
-  type AgentRosterListResult,
-  type AgentRosterTag,
-  type ScoutTaskReply,
   type AttachmentUpload,
 } from "@openscout/protocol";
 import {
@@ -49,36 +40,26 @@ export {
   type ScoutErrorOrigin,
 };
 import { assertLocalAttachmentBroker, postOperatorAttachment } from "./notify-attachment-runtime.ts";
-import { setTimeout as delay } from "node:timers/promises";
-import { resolveScoutMachines } from "../mesh/machine-selector.ts";
 import type {
   LiveTerminalSession,
   inferLocalAgentBinding,
-  LocalAgentBinding,
 } from "@openscout/runtime/harnesses";
-import { basename, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
   buildScoutReturnAddress as buildScoutReturnAddressRecord,
   type AgentDefinition,
-  type AgentEndpoint,
   diagnoseAgentIdentity,
   extractAgentMentions,
   extractAgentSelectors,
   formatMinimalAgentIdentity,
-  type FlightRecord,
-  type InvocationRequest,
   type AgentHarness,
-  type AgentSelector,
   type AgentSelectorCandidate,
   type AgentState,
   conversationNaturalKey,
   conversationsWithNaturalKey,
-  BUILT_IN_AGENT_DEFINITION_IDS,
   type CollaborationEvent,
   type CollaborationRecord,
-  type ControlEvent,
   type MessageAttachment,
   type MessageRecord,
   type ScoutDeliverResponse,
@@ -91,60 +72,30 @@ import {
   type ScoutProjectAgentSpec,
   stableChannelId,
   type WakePolicy,
-  type WorkItemRecord,
   type ScoutReturnAddress,
   type ScoutRouteTarget,
-  type ScoutRendezvousRequest,
-  type ScoutRendezvousResponse,
-  SCOUT_RENDEZVOUS_MAX_WAIT_MS,
-  isScoutRendezvousFailureResponse,
-  type RouteAliasBinding,
   type RouteAliasScope,
-  epochMs,
   parseScoutComposerRouteTarget,
 } from "@openscout/protocol";
 import {
   ensureRelayAgentConfigured,
-  findNearestProjectRoot,
   loadResolvedRelayAgents,
-  readRelayAgentOverrides,
   resolveRelayAgentConfig,
   SCOUT_AGENT_ID,
   type ResolvedRelayAgentConfig,
 } from "@openscout/runtime/setup";
 import {
   formatScoutBrokerUnreachableMessage,
-  isScoutFlightWaitTimeoutError,
-  openScoutBrokerEventStream,
   ScoutBrokerHttpError,
-  ScoutFlightWaitError,
-  type ScoutFlightHandoffEvent,
-  type ScoutFlightWaitErrorKind,
 } from "@openscout/runtime/client";
 import {
-  resolveScoutBrokerControlUrl,
   resolveBrokerSocketPathForBaseUrl,
 } from "@openscout/runtime/daemon";
-import {
-  SUPPORTED_LOCAL_AGENT_HARNESSES,
-  SUPPORTED_SCOUT_HARNESSES,
-} from "@openscout/runtime/harnesses";
-import {
-  createRuntimeRegistrySnapshot,
-} from "@openscout/runtime/routing";
 import { resolveOperatorName } from "@openscout/runtime/config";
 
 import {
-  scoutBrokerInvocationLifecyclePath,
-  scoutBrokerInvocationStreamPath,
   scoutBrokerPaths,
 } from "./paths.ts";
-import {
-  createCliSpineClient,
-  loadSpineScopedContext,
-  loadSpineTargetedWorkSnapshot,
-  waitForSpineFlight,
-} from "./spine-client.ts";
 import { buildScoutAskMetadata } from "./ask-metadata.ts";
 import type {
   ScoutAskReplyMode,
@@ -157,14 +108,11 @@ import {
   type ScoutWorkItemInput,
 } from "./board.ts";
 import {
-  whoEntryState,
-  whoStateRank,
   type ScoutWhoRegistrationKind,
 } from "./directory.ts";
 import {
   scoutChannelName,
   scoutChannelNaturalKey,
-  scoutConversationIdForChannel,
 } from "./messages.ts";
 import { isOperatorSenderId } from "./sender.ts";
 import {
@@ -172,11 +120,6 @@ import {
   brokerReadJson,
   loadScoutBrokerContext,
   loadScoutBrokerContextResult,
-  loadScoutInvocationSnapshot,
-  readScoutBrokerHealth,
-  readScoutBrokerNode,
-  readScoutBrokerSnapshot,
-  readScoutBrokerSnapshotResult,
   requireScoutBrokerContext,
   requireScoutBrokerNode,
   type ScoutBrokerActorRecord,
@@ -193,7 +136,6 @@ import {
   type ScoutBrokerReadFailureReason,
   type ScoutBrokerSnapshot,
   type ScoutFlightRecord,
-  type ScoutInvocationSnapshot,
 } from "./transport.ts";
 import { resolveScoutBrokerUrl } from "./url.ts";
 import {
@@ -205,16 +147,11 @@ import {
   type ScoutMentionAmbiguity,
   type ScoutMentionTarget,
   type ScoutPeerSessionResult,
-  type ScoutSingleTargetResolution,
-  brokerAgentPreferredState as agentPreferredState,
-  brokerAgentProjectRoot as agentProjectRoot,
   brokerClientMessageMetadata as clientMessageMetadata,
   firstBrokerEndpointForActor as firstEndpointForActor,
   isSupersededBrokerAgent,
-  matchesObviousProjectLocalAlias,
   brokerMetadataBoolean as metadataBoolean,
   brokerMetadataString as metadataString,
-  normalizeProjectLocalResolutionValue,
   renderedScoutAskTarget,
   resolveConversationShareMode,
   titleCaseBrokerName as titleCaseName,
@@ -446,17 +383,6 @@ function deliveryRequestId(
   return `deliver-client-${digest}`;
 }
 
-function isBuiltInBrokerAgent(
-  snapshot: ScoutBrokerSnapshot,
-  agentId: string,
-): boolean {
-  const agent = snapshot.agents[agentId];
-  const definitionId = agent?.definitionId
-    ?? metadataString(agent?.metadata, "definitionId")
-    ?? agentId;
-  return BUILT_IN_AGENT_DEFINITION_IDS.has(definitionId);
-}
-
 function isScoutDeliverResponse(value: unknown): value is ScoutDeliverResponse {
   if (!value || typeof value !== "object") {
     return false;
@@ -626,92 +552,6 @@ function formatBrokerTargetLabel(
   return formatMinimalAgentIdentity(candidate, candidates);
 }
 
-function scoreProjectLocalBrokerAgent(
-  snapshot: ScoutBrokerSnapshot,
-  agentId: string,
-  currentProjectRoot: string,
-  query: string,
-): number {
-  const projectRoot = agentProjectRoot(snapshot, agentId);
-  if (!projectRoot || resolve(projectRoot) !== resolve(currentProjectRoot)) {
-    return -1;
-  }
-
-  const agent = snapshot.agents[agentId];
-  const formattedLabel = formatBrokerTargetLabel(snapshot, agentId);
-  const values = [
-    formattedLabel,
-    agent?.defaultSelector,
-    agent?.selector,
-    agent?.handle,
-    agent?.displayName,
-    agent?.definitionId,
-    agentId,
-  ];
-  const matches = values.filter((value) =>
-    matchesObviousProjectLocalAlias(value, query),
-  );
-  if (matches.length === 0) {
-    return -1;
-  }
-
-  return 1000 + whoStateRank(agentPreferredState(snapshot, agentId)) * 20;
-}
-
-async function findPreferredProjectLocalBrokerTarget(
-  snapshot: ScoutBrokerSnapshot,
-  label: string,
-  currentDirectory: string,
-): Promise<ScoutMentionTarget | null> {
-  const query = normalizeProjectLocalResolutionValue(label);
-  if (!query) {
-    return null;
-  }
-
-  const currentProjectRoot =
-    await findNearestProjectRoot(currentDirectory) ?? currentDirectory;
-  const scored = Object.values(snapshot.agents)
-    .filter((agent) => agent.id !== OPERATOR_ID)
-    .filter((agent) => !isSupersededBrokerAgent(snapshot, agent.id))
-    .map((agent) => ({
-      agentId: agent.id,
-      score: scoreProjectLocalBrokerAgent(
-        snapshot,
-        agent.id,
-        currentProjectRoot,
-        query,
-      ),
-    }))
-    .filter((entry) => entry.score >= 0)
-    .sort((left, right) => {
-      const scoreDelta = right.score - left.score;
-      if (scoreDelta !== 0) return scoreDelta;
-      return left.agentId.localeCompare(right.agentId);
-    });
-
-  if (scored.length === 0) {
-    return null;
-  }
-  if (scored.length > 1 && scored[0]?.score === scored[1]?.score) {
-    return null;
-  }
-
-  const agentId = scored[0]?.agentId;
-  if (!agentId) {
-    return null;
-  }
-  const resolvedLabel = formatBrokerTargetLabel(snapshot, agentId);
-  const selector = extractAgentSelectors(resolvedLabel)[0];
-  if (!selector) {
-    return null;
-  }
-  return {
-    agentId,
-    label: resolvedLabel,
-    selector,
-  };
-}
-
 async function resolveMentionTargets(
   snapshot: ScoutBrokerSnapshot,
   text: string,
@@ -807,82 +647,6 @@ async function resolveMentionTargets(
     ),
     unresolved: Array.from(new Set(unresolved)).sort(),
     ambiguous,
-  };
-}
-
-async function resolveSingleBrokerTarget(
-  snapshot: ScoutBrokerSnapshot,
-  label: string,
-  currentDirectory: string,
-): Promise<ScoutSingleTargetResolution> {
-  const normalized = label.trim();
-  if (!normalized) {
-    return { kind: "unresolved" };
-  }
-  const resolution = await resolveMentionTargets(
-    snapshot,
-    normalized.startsWith("@") ? normalized : `@${normalized}`,
-    currentDirectory,
-  );
-  const preferredProjectLocalTarget =
-    await findPreferredProjectLocalBrokerTarget(
-      snapshot,
-      normalized,
-      currentDirectory,
-    );
-  if (preferredProjectLocalTarget) {
-    return { kind: "resolved", target: preferredProjectLocalTarget };
-  }
-  const firstAmbiguous = resolution.ambiguous[0];
-  if (firstAmbiguous) {
-    return { kind: "ambiguous", candidates: firstAmbiguous.candidates };
-  }
-  const first = resolution.resolved[0];
-  if (first) {
-    return { kind: "resolved", target: first };
-  }
-  return { kind: "unresolved" };
-}
-
-async function describeScoutTargetAvailability(
-  snapshot: ScoutBrokerSnapshot,
-  target: ScoutMentionTarget,
-  currentDirectory: string,
-): Promise<ScoutAskTargetDiagnostic> {
-  const resolvedConfig = await resolveRelayAgentConfig(target.selector, {
-    currentDirectory,
-  });
-  const registrationKind = resolvedConfig?.registrationKind ?? null;
-  const endpoints = Object.values(snapshot.endpoints ?? {}).filter(
-    (endpoint) => endpoint.agentId === target.agentId,
-  );
-
-  if (endpoints.length > 0) {
-    return {
-      agentId: target.agentId,
-      state: whoEntryState(endpoints, registrationKind ?? "broker"),
-      registrationKind,
-      projectRoot: resolvedConfig?.projectRoot ?? null,
-    };
-  }
-
-  if (registrationKind === "discovered") {
-    return {
-      agentId: target.agentId,
-      state: "discovered",
-      registrationKind,
-      projectRoot: resolvedConfig?.projectRoot ?? null,
-    };
-  }
-
-  return {
-    agentId: target.agentId,
-    state:
-      snapshot.agents[target.agentId] || registrationKind === "configured"
-        ? "offline"
-        : "unknown",
-    registrationKind,
-    projectRoot: resolvedConfig?.projectRoot ?? null,
   };
 }
 
@@ -1795,7 +1559,7 @@ export async function sendScoutMessage(input: {
     selectors.length === 1
     && mentionResolution.resolved.length + mentionResolution.unresolved.length + mentionResolution.ambiguous.length === 1
   ) {
-    const targetLabel = selectors[0]!.label;
+    const targetLabel = selectors[0].label;
     const delivery = await brokerPostDeliver(broker.baseUrl, {
       ...(input.requestId ? { requestId: input.requestId } : {}),
       caller: {
@@ -2212,7 +1976,7 @@ export async function sendScoutMessageToAgentIds(input: {
   }
 
   if (availableTargets.length === 1 && !input.channel) {
-    const targetAgentId = availableTargets[0]!;
+    const targetAgentId = availableTargets[0];
     const delivery = await brokerPostDeliver(broker.baseUrl, {
       caller: {
         actorId: senderId,

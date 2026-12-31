@@ -7,14 +7,11 @@ import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import * as z from "zod/v4";
 
 import { loadScoutBrokerContext, type ScoutBrokerContext } from "../../lib/core/broker/transport.ts";
 import {
   replyToScoutMessage,
-  sendScoutMessage,
   sendScoutMessageToAgentIds,
-  askScoutAgentById,
 } from "../../lib/core/broker/service.ts";
 import { resolveBrokerRequestSocketPath } from "../../lib/core/broker/request.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";

@@ -47,7 +47,7 @@ async function run(context: ScoutCommandContext, args: string[], diagnostics: bo
   let file: string | null = null;
   let fromStdin = false;
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--file" || arg === "--message-file") {
       file = args[i + 1] ?? null;
       if (!file) throw new ScoutCliError(`${arg} needs a path.`);

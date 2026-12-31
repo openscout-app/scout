@@ -646,7 +646,8 @@ export function registerScoutMcpAppSurfaces(
             invocationId: flight.invocationId,
             targetAgentId: flight.targetAgentId,
             conversationId: runtimeMeta.conversationId,
-            workItem: workId ? { id: workId } as any : null,
+            workItem: null,
+            workId,
           }, ctx.call().env);
           return {
             id: flight.id,
@@ -716,7 +717,7 @@ export function registerScoutMcpAppSurfaces(
         return {
           mode: "fleet",
           ...(fleet ? (fleet as unknown as Record<string, unknown>) : {}),
-          ...(hosts ? { machines: (hosts as any).machines ?? [] } : {}),
+          ...(hosts ? { machines: hosts.machines ?? [] } : {}),
         };
       }
       const radar = await (ctx.deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env: ctx.call().env }, input)))({
@@ -727,7 +728,7 @@ export function registerScoutMcpAppSurfaces(
       return {
         mode: "local",
         ...(radar ? (radar as unknown as Record<string, unknown>) : { sessions: [] }),
-        ...(hosts ? { machines: (hosts as any).machines ?? [] } : {}),
+        ...(hosts ? { machines: hosts.machines ?? [] } : {}),
       };
     },
     peekSession: async ({ ref, on }) => {
@@ -836,8 +837,8 @@ export function registerScoutMcpAppSurfaces(
         kind: "viewport_snapshot",
         status,
         driveStatus,
-        windows: (desktop as any).windows ?? [],
-        displays: (desktop as any).displays ?? [],
+        windows: desktop.windows ?? [],
+        displays: desktop.displays ?? [],
       };
     },
     controlViewport: async ({ action, leaseId, screenId, summary }) => {
@@ -856,8 +857,12 @@ export function registerScoutMcpAppSurfaces(
       if (action === "release") {
         let targetLeaseId = leaseId;
         if (!targetLeaseId) {
-          const ds = await computerClient.driveStatus().catch(() => null) as any;
-          targetLeaseId = ds?.active?.leaseId ?? ds?.activeLease?.id ?? ds?.leases?.find((l: any) => l.active || l.state === "active")?.leaseId;
+          const ds = await computerClient.driveStatus().catch(() => null) as {
+            active?: { leaseId?: string };
+            activeLease?: { id?: string };
+            leases?: { active?: boolean; state?: string; leaseId?: string }[];
+          } | null;
+          targetLeaseId = ds?.active?.leaseId ?? ds?.activeLease?.id ?? ds?.leases?.find((l) => l.active || l.state === "active")?.leaseId;
         }
         if (!targetLeaseId) {
           return { ok: false, action, detail: "No active drive lease to release." };

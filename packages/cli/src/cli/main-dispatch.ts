@@ -121,7 +121,7 @@ async function main() {
   const frame = dispatchExtension?.api === 2
     ? (await import("./extensions/extension-context-runner.ts")).prepareScoutExtensionContext({ extension: dispatchExtension, env: context.env,
       selection: selectedScoutExtensionInvocation(), brokerUrl, ports: resolveEffectiveLocalConfig().ports,
-      cli: { version: SCOUT_APP_VERSION, executable: process.argv[1]!, runtimeExecutable: process.execPath,
+      cli: { version: SCOUT_APP_VERSION, executable: process.argv[1], runtimeExecutable: process.execPath,
         output: input.outputMode === "json" ? "json" : "plain", cwd: context.cwd } })
     : undefined;
 
@@ -177,7 +177,7 @@ async function main() {
       "--role", "--harness", "--runtime", "--profile", "--model", "--effort", "--reasoning-effort", "--session", "--new", "--on", "--host"];
     const literal = implicitPromptArgs.indexOf("--");
     const routeArgs = literal < 0 ? implicitPromptArgs : implicitPromptArgs.slice(0, literal);
-    if (!command.startsWith("@") && !routeArgs.some(arg => routeFlags.includes(arg.split("=")[0]!))) {
+    if (!command.startsWith("@") && !routeArgs.some(arg => routeFlags.includes(arg.split("=")[0]))) {
       throw new ScoutCliError(unknownScoutCommandMessage(command, SCOUT_APP_VERSION));
     }
     const { parseImplicitAskCommandOptions } = await import("./options.ts");

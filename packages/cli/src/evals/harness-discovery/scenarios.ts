@@ -544,7 +544,7 @@ export function scoreDiscoveryTranscript(
     };
   }
 
-  const lastCall = observedCalls[observedCalls.length - 1]!;
+  const lastCall = observedCalls[observedCalls.length - 1];
   const chosenTool = lastCall.source === "mcp"
     ? normalizeScoutToolName(lastCall.rawTool ?? lastCall.tool).tool
     : lastCall.tool || "shell";

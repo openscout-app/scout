@@ -125,7 +125,7 @@ export function parseMatchCommandOptions(args: string[]): MatchCommandOptions {
   if (positionals.length < 1 || positionals.length > 2) {
     throw new ScoutCliError(renderMatchCommandHelp());
   }
-  const value = positionals[0]!.trim();
+  const value = positionals[0].trim();
   if (value.toLocaleLowerCase("en-US") === "new") {
     if (waitProvided) {
       throw new ScoutCliError(

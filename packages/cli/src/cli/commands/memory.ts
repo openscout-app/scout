@@ -94,7 +94,7 @@ type ParsedArgs = {
 function parseArgs(args: string[], values = VALUE_FLAGS, booleans = BOOLEAN_FLAGS): ParsedArgs {
   const parsed: ParsedArgs = { positionals: [], values: new Map(), booleans: new Set() };
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (!arg.startsWith("--")) {
       parsed.positionals.push(arg);
       continue;
@@ -153,7 +153,7 @@ function scopesOf(parsed: ParsedArgs): string[] {
 
 function onePositional(parsed: ParsedArgs, usage: string): string {
   if (parsed.positionals.length !== 1) throw new ScoutCliError(`usage: ${usage}`);
-  return parsed.positionals[0]!;
+  return parsed.positionals[0];
 }
 
 function noPositionals(parsed: ParsedArgs, usage: string): void {

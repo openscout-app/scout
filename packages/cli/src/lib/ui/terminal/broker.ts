@@ -105,25 +105,6 @@ export function renderScoutMessagePostResult(result: {
   return lines.join("\n");
 }
 
-export function renderScoutBroadcastResult(result: {
-  message: string;
-  invokedTargets: string[];
-  unresolvedTargets: string[];
-  routeKind?: "dm" | "channel" | "broadcast";
-}): string {
-  const lines = [`Broadcast: ${result.message}`];
-  if (result.routeKind) {
-    lines.push(`Route: ${result.routeKind}`);
-  }
-  if (result.invokedTargets.length > 0) {
-    lines.push(`Routed to ${result.invokedTargets.length} agents`);
-  }
-  if (result.unresolvedTargets.length > 0) {
-    lines.push(`Unresolved: ${result.unresolvedTargets.join(", ")}`);
-  }
-  return lines.join("\n");
-}
-
 function renderScoutActivityKind(kind: ScoutActivityItem["kind"]): string {
   switch (kind) {
     case "ask_opened":

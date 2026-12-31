@@ -136,7 +136,7 @@ function parseArgs(args: string[]) {
     const arg = args[i] ?? "";
     if (arg === "--help" || arg === "-h") { help = true; continue; }
     if (arg === "--json") continue;
-    const removed = arg.startsWith("--") ? REMOVED_FLAGS[arg.slice(2).split("=")[0]!] : undefined;
+    const removed = arg.startsWith("--") ? REMOVED_FLAGS[arg.slice(2).split("=")[0]] : undefined;
     if (removed) throw new ScoutCliError(removed);
     if (arg.startsWith("--") && BOOLEAN_FLAGS.has(arg.slice(2))) {
       flags[arg.slice(2)] = true;

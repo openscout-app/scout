@@ -85,7 +85,7 @@ const EMPTY_IDENTITY: ProviderExecutionIdentity = {
 
 function resolveSingleMachine(nodes: readonly NodeDefinition[], reference: string): NodeDefinition {
   const matches = resolveScoutMachines(nodes, reference);
-  if (matches.length === 1) return matches[0]!;
+  if (matches.length === 1) return matches[0];
   throw new Error(
     `Machine "${reference}" matches ${matches.length} nodes; use an exact node id: ${matches.map((node) => node.id).join(", ")}.`,
   );

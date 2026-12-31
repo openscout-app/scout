@@ -230,7 +230,7 @@ export function parseUpdateArgs(args: string[]): ScoutUpdateOptions {
     help: false,
   };
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--help" || arg === "-h" || arg === "help") {
       options.help = true;
     } else if (arg === "--all") {

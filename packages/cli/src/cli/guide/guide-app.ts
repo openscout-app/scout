@@ -59,7 +59,7 @@ const THEME: Theme = {
 type Rgb = readonly [number, number, number];
 const RGB = { ash: [138, 125, 111], bone: [240, 230, 216], ember: [255, 133, 51], hot: [255, 214, 168], fault: [232, 96, 80] } satisfies Record<string, Rgb>;
 const mix = (a: Rgb, b: Rgb, t: number): Hex =>
-  `#${[0, 1, 2].map(i => Math.round(a[i]! + (b[i]! - a[i]!) * t).toString(16).padStart(2, "0")).join("")}`;
+  `#${[0, 1, 2].map(i => Math.round(a[i] + (b[i] - a[i]) * t).toString(16).padStart(2, "0")).join("")}`;
 
 type MarkCell = { ch: string; core: boolean } | null;
 
@@ -74,7 +74,7 @@ export function buildMark(cells = 20, lines = 9): MarkCell[][] {
     const t = Math.min(1, Math.max(0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)));
     return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
   };
-  const outline = (x: number, y: number) => Math.min(...corners.map((v, i) => toSegment(x, y, ...v, ...corners[(i + 1) % 6]!)));
+  const outline = (x: number, y: number) => Math.min(...corners.map((v, i) => toSegment(x, y, ...v, ...corners[(i + 1) % 6])));
   const inside = (x: number, y: number, r: number) => Math.abs(x) <= r * 0.8660254 && Math.abs(y) <= r - Math.abs(x) / 1.7320508;
   const BITS = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
   return Array.from({ length: lines }, (_, cy) => Array.from({ length: cells }, (_, cx) => {
@@ -84,7 +84,7 @@ export function buildMark(cells = 20, lines = 9): MarkCell[][] {
       const ringness = Math.exp(-((outline(x, y) / 0.06) ** 2));
       const inCore = inside(x, y, 0.34);
       if (ringness * 0.92 + (inCore ? 0.34 : 0) < 0.2) continue;
-      v |= BITS[dy]![dx]!;
+      v |= BITS[dy][dx];
       if (inCore && ringness < 0.3) core++; else ring++;
     }
     return v ? { ch: String.fromCodePoint(0x2800 + v), core: core > ring } : null;
@@ -228,7 +228,7 @@ export function startGuideApp(options: GuideAppOptions) {
     if (busy) return;
     const open = menu();
     const typed = value.trim();
-    const raw = open.length && !findGuideCommand(typed.slice(1), commands) ? `/${open[Math.min(pick, open.length - 1)]!.id}` : typed;
+    const raw = open.length && !findGuideCommand(typed.slice(1), commands) ? `/${open[Math.min(pick, open.length - 1)].id}` : typed;
     draft = "";
     pick = 0;
     recall = -1;
@@ -242,9 +242,9 @@ export function startGuideApp(options: GuideAppOptions) {
     }
     const slash = raw.match(/^\/([a-z][\w-]*)(?:\s+([\s\S]*))?$/i);
     if (slash) {
-      const command = findGuideCommand(slash[1]!, commands);
+      const command = findGuideCommand(slash[1], commands);
       if (!command) {
-        const near = suggestGuideCommand(slash[1]!, commands);
+        const near = suggestGuideCommand(slash[1], commands);
         say([[[`No /${slash[1]} here. `, "ash"], ...(near ? [["Did you mean ", "ash"], [`/${near.id}`, "ember"], ["? ", "ash"]] as Line : []), ["/", "smoke"], [" lists them all.", "ash"]]]);
         return;
       }
@@ -276,7 +276,7 @@ export function startGuideApp(options: GuideAppOptions) {
 
   function drawMark(frame: Frame, x0: number, y0: number) {
     const crest = crestAt(Date.now() - started);
-    const width = MARK[0]!.length;
+    const width = MARK[0].length;
     const up = options.runtime === "up";
     MARK.forEach((row, y) => row.forEach((cell, x) => {
       if (!cell) return;
@@ -307,23 +307,23 @@ export function startGuideApp(options: GuideAppOptions) {
     const [head, body, menuRect, entry, foot] = split(frame.rect, "rows", [headRows, -1, menuRows, 1, 1]);
 
     if (landing && roomForMark) {
-      drawMark(frame, 2, head!.y + 1);
-      const x = 2 + MARK[0]!.length + 4, mid = head!.y + 1 + Math.floor(MARK.length / 2);
+      drawMark(frame, 2, head.y + 1);
+      const x = 2 + MARK[0].length + 4, mid = head.y + 1 + Math.floor(MARK.length / 2);
       drawStatus(frame, x, mid - 1);
       text(frame, x, mid + 1, "/ for commands, or just ask.", style(frame, "ash"));
-      text(frame, 2, head!.y + MARK.length + 2, INTRO, style(frame, "ash"), head);
+      text(frame, 2, head.y + MARK.length + 2, INTRO, style(frame, "ash"), head);
     } else {
-      drawStatus(frame, 2, head!.y + 1);
-      text(frame, 2, head!.y + 2, INTRO, style(frame, "ash"), head);
+      drawStatus(frame, 2, head.y + 1);
+      text(frame, 2, head.y + 2, INTRO, style(frame, "ash"), head);
     }
 
     // The log, newest at the bottom.
     const lines = toTui(frame, frame.rect.columns);
-    const offset = Math.max(0, lines.length - body!.rows - scroll);
-    drawLines(frame, body!, lines, offset);
+    const offset = Math.max(0, lines.length - body.rows - scroll);
+    drawLines(frame, body, lines, offset);
     if (busy) {
-      const spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[Math.floor((Date.now() - started) / 90) % 10]!;
-      const y = body!.y + body!.rows - 1;
+      const spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[Math.floor((Date.now() - started) / 90) % 10];
+      const y = body.y + body.rows - 1;
       text(frame, 2, y, `${spin} `, style(frame, "ember"));
       text(frame, 4, y, busy.label, style(frame, "ash"));
       frame.animate();
@@ -331,7 +331,7 @@ export function startGuideApp(options: GuideAppOptions) {
 
     // A picker (/model, /effort): a window of rows around the highlighted one.
     if (choosing) {
-      let y = menuRect!.y;
+      let y = menuRect.y;
       const rule = Math.max(0, frame.rect.columns - 4);
       const title = ` ${choosing.title} `;
       text(frame, 2, y, "─".repeat(rule), style(frame, "ash", { dim: true }));
@@ -339,7 +339,7 @@ export function startGuideApp(options: GuideAppOptions) {
       const top = Math.max(0, Math.min(choosing.at - Math.floor(picker / 2), choosing.rows.length - picker));
       const width = Math.max(...choosing.rows.map(r => r.label.length)) + 4;
       for (let i = top; i < top + picker; i++) {
-        const row = choosing.rows[i]!;
+        const row = choosing.rows[i];
         const on = i === choosing.at;
         const bg = on ? { bg: PICKED } : {};
         if (on) text(frame, 2, y, " ".repeat(rule), frame.styles.style({ bg: PICKED }));
@@ -347,7 +347,7 @@ export function startGuideApp(options: GuideAppOptions) {
         const after = text(frame, 4, y, row.label, style(frame, row.current ? "ember" : on ? "bone" : "smoke", { ...bg, bold: on }));
         if (row.current) text(frame, after + 1, y, "●", style(frame, "ember", bg));
         if (row.hint) text(frame, 4 + width, y, row.hint, style(frame, "ash", bg));
-        const group = row.group && (i === top || choosing.rows[i - 1]!.group !== row.group) ? row.group : "";
+        const group = row.group && (i === top || choosing.rows[i - 1].group !== row.group) ? row.group : "";
         if (group && frame.rect.columns >= 60) text(frame, frame.rect.columns - group.length - 3, y, group, style(frame, "ash", bg));
         y++;
       }
@@ -355,7 +355,7 @@ export function startGuideApp(options: GuideAppOptions) {
 
     // The command menu.
     if (shown.length && !choosing) {
-      let y = menuRect!.y;
+      let y = menuRect.y;
       text(frame, 2, y++, "─".repeat(Math.max(0, frame.rect.columns - 4)), style(frame, "ash", { dim: true }));
       pick = Math.min(pick, shown.length - 1);
       let group = "";
@@ -375,14 +375,14 @@ export function startGuideApp(options: GuideAppOptions) {
 
     // The input, or the keys a confirm step or a picker takes.
     if (choosing) {
-      text(frame, 2, entry!.y, "›", style(frame, "ember"));
-      text(frame, 4, entry!.y, "↑↓ move  ·  enter picks  ·  esc keeps what you have", style(frame, "ash"));
+      text(frame, 2, entry.y, "›", style(frame, "ember"));
+      text(frame, 4, entry.y, "↑↓ move  ·  enter picks  ·  esc keeps what you have", style(frame, "ash"));
     } else if (waitingKey) {
-      text(frame, 2, entry!.y, "›", style(frame, "ember"));
-      text(frame, 4, entry!.y, "press a key", style(frame, "ash"));
+      text(frame, 2, entry.y, "›", style(frame, "ember"));
+      text(frame, 4, entry.y, "press a key", style(frame, "ash"));
     } else {
       const label = reading ? `${reading.label} ` : "› ";
-      const x = text(frame, 2, entry!.y, label, style(frame, reading ? "ash" : "ember"));
+      const x = text(frame, 2, entry.y, label, style(frame, reading ? "ash" : "ember"));
       Input.Root(frame, {
         id: "guide-input",
         label: "Ask Scout",
@@ -390,7 +390,7 @@ export function startGuideApp(options: GuideAppOptions) {
         placeholder: reading ? "" : "Ask anything, or / for commands",
         onValueChange: value => { draft = value; pick = 0; },
         onSubmit: value => submit(value),
-      }, root => Input.Field(root, { ...entry!, x, columns: Math.max(10, entry!.columns - x - 2) }));
+      }, root => Input.Field(root, { ...entry, x, columns: Math.max(10, entry.columns - x - 2) }));
     }
 
     // The footer.
@@ -398,9 +398,9 @@ export function startGuideApp(options: GuideAppOptions) {
     const footer: [string, Tone][] = busy?.abort
       ? [["ctrl-c", "smoke"], [" stops the answer", "ash"]]
       : [["/feedback", "smoke"], [" anytime  ·  ", "ash"], ["/", "smoke"], [" commands  ·  ", "ash"], ["pgup", "smoke"], [" history  ·  ", "ash"], ["ctrl-c", "smoke"], [" quit", "ash"]];
-    for (const [t, tone] of footer) x = text(frame, x, foot!.y, t, style(frame, tone));
+    for (const [t, tone] of footer) x = text(frame, x, foot.y, t, style(frame, tone));
     const label = options.agentLabel?.();
-    if (label && x + label.length + 4 <= foot!.columns) text(frame, foot!.columns - label.length - 2, foot!.y, label, style(frame, "ash"));
+    if (label && x + label.length + 4 <= foot.columns) text(frame, foot.columns - label.length - 2, foot.y, label, style(frame, "ash"));
   }
 
   function keys(key: Key): boolean {
@@ -432,11 +432,11 @@ export function startGuideApp(options: GuideAppOptions) {
       const n = Math.min(open.length, 12);
       if (key.name === "down") { pick = (pick + 1) % n; app.redraw(); return true; }
       if (key.name === "up") { pick = (pick - 1 + n) % n; app.redraw(); return true; }
-      if (key.name === "tab") { draft = `/${open[pick]!.id} `; app.redraw(); return true; }
+      if (key.name === "tab") { draft = `/${open[pick].id} `; app.redraw(); return true; }
       if (key.name === "escape") { draft = ""; app.redraw(); return true; }
     } else if (!reading && (key.name === "up" || key.name === "down") && history.length) {
       recall = key.name === "up" ? Math.min(recall + 1, history.length - 1) : Math.max(recall - 1, -1);
-      draft = recall < 0 ? "" : history[recall]!;
+      draft = recall < 0 ? "" : history[recall];
       app.redraw();
       return true;
     }

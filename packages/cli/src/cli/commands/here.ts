@@ -490,7 +490,7 @@ function findRadarMatch(
     return active && normalizedDirs.has(rowDir);
   });
   if (cwdActive.length === 1) {
-    return { row: cwdActive[0]!, ambiguousCwdCount: 0 };
+    return { row: cwdActive[0], ambiguousCwdCount: 0 };
   }
   if (cwdActive.length > 1) {
     return { row: null, ambiguousCwdCount: cwdActive.length };

@@ -121,11 +121,11 @@ export function shortSessionRef(target: string | null | undefined, sessionId?: s
     const id = flat(raw).split(".")[0] ?? "";
     if (!id) continue;
     const uuid = /([0-9a-f]{6})[0-9a-f]{2}-[0-9a-f]{4}-/i.exec(id);
-    if (uuid) return uuid[1]!.toLowerCase();
+    if (uuid) return uuid[1].toLowerCase();
     const session = /^session-[a-z0-9]+-([a-z0-9]{4,8})$/i.exec(id) ?? /^session-([a-z0-9]{6})/i.exec(id);
-    if (session) return session[1]!.toLowerCase();
+    if (session) return session[1].toLowerCase();
     const flatMatch = /^flat-[a-z0-9-]+-([a-z0-9]{6})/i.exec(id);
-    if (flatMatch) return flatMatch[1]!.toLowerCase();
+    if (flatMatch) return flatMatch[1].toLowerCase();
   }
   return null;
 }
@@ -149,7 +149,7 @@ export function compactActor(name: string | null, model?: string | null): string
   const base = raw.includes("/") ? raw.split("/").pop() ?? raw : raw;
   const word = base.split(/[-_.\s]+/).find((part) => /^[a-z]{3,}$/i.test(part)
     && !/^(?:claude|gpt|gemini|openai|anthropic|moonshot|xai|google|meta|default|preview|latest)$/i.test(part));
-  return word ? word[0]!.toUpperCase() + word.slice(1).toLowerCase() : null;
+  return word ? word[0].toUpperCase() + word.slice(1).toLowerCase() : null;
 }
 
 /** The work record's title, then the task's own, then who has it. */
@@ -278,7 +278,7 @@ export function summarySentence(
     return rest ? `${head} — ${rest}` : head;
   }
   if (working.length) {
-    const first = working[0]!;
+    const first = working[0];
     const who = first.actor ?? (first.name && !MACHINE_SLUG_RE.test(first.name) ? first.name : null);
     const verb = first.mark === "starting" ? "starting" : "working";
     const head = working.length === 1 ? (who ? `${who} is ${verb}` : `1 ${verb}`) : `${working.length} working`;

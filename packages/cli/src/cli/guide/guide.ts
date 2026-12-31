@@ -22,7 +22,6 @@ import {
 
 import type { ScoutCommandContext } from "../context.ts";
 import {
-  assessDoctorChecks,
   DOCTOR_CHECK_NAMES,
   renderDoctorAssessment,
   renderDoctorCheck,
@@ -146,7 +145,7 @@ export function resolveGuideInput(line: string): GuideInput {
   if (["exit", "quit", "/exit", "/quit", "q"].includes(text)) return { kind: "quit" };
   if (text === "/" || text === "/help" || text === "?") return { kind: "list" };
   const slash = text.match(/^\/([a-z][\w-]*)(?:\s+([\s\S]*))?$/i);
-  if (slash) return { kind: "command", name: slash[1]!.toLowerCase(), args: (slash[2] ?? "").trim() };
+  if (slash) return { kind: "command", name: slash[1].toLowerCase(), args: (slash[2] ?? "").trim() };
   return { kind: "ask", question: text };
 }
 

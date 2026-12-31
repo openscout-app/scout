@@ -49,8 +49,8 @@ function options(v: View): Array<{ label: string; result: string | null }> {
   if (v.card?.kind === "permission" && Array.isArray(v.card.answers)) {
     return v.card.answers.map((a) => ({ label: str(a.label) ?? str(a.kind) ?? "Answer", result: null }));
   }
-  if (Array.isArray(v.card?.options) && v.card!.options!.length) {
-    return v.card!.options!.map((o) => ({ label: str(o.label) ?? str(o.key) ?? "Option", result: str(o.result) }));
+  if (Array.isArray(v.card?.options) && v.card.options.length) {
+    return v.card.options.map((o) => ({ label: str(o.label) ?? str(o.key) ?? "Option", result: str(o.result) }));
   }
   return (v.plain?.options ?? []).filter((o) => typeof o === "string" && o.trim()).map((o) => ({ label: o.trim(), result: null }));
 }

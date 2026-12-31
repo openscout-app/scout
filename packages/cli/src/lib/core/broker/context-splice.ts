@@ -133,12 +133,12 @@ export function isSecretPathBlocked(candidatePath: string): boolean {
     .filter((segment) => segment.length > 0 && segment !== ".");
   if (segments.length === 0) return false;
 
-  const base = segments[segments.length - 1]!;
+  const base = segments[segments.length - 1];
 
   // Directory-level prohibitions MUST run BEFORE any basename allowlist
   // (e.g. `.ssh/.env.example` is always blocked).
   for (let i = 0; i < segments.length - 1; i += 1) {
-    const seg = segments[i]!;
+    const seg = segments[i];
     if (SECRET_DIR_SEGMENTS.has(seg)) {
       return true;
     }
@@ -354,18 +354,18 @@ function decodeStrictBoundedUtf8(input: Buffer, maxBytes: number, truncatedInput
   let end = Math.min(input.byteLength, maxBytes);
   if (willTruncate && end > 0) {
     // Walk back past any incomplete UTF-8 multi-byte sequence at the cut boundary.
-    while (end > 0 && (input[end - 1]! & 0xc0) === 0x80 && end < input.byteLength) {
+    while (end > 0 && (input[end - 1] & 0xc0) === 0x80 && end < input.byteLength) {
       // Only strip continuation bytes if we cut mid-sequence; check lead byte next.
       break;
     }
     let leadIndex = end - 1;
     let contCount = 0;
-    while (leadIndex >= 0 && (input[leadIndex]! & 0xc0) === 0x80 && contCount < 3) {
+    while (leadIndex >= 0 && (input[leadIndex] & 0xc0) === 0x80 && contCount < 3) {
       leadIndex -= 1;
       contCount += 1;
     }
     if (leadIndex >= 0) {
-      const lead = input[leadIndex]!;
+      const lead = input[leadIndex];
       const expectedLen = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
       const actualLen = end - leadIndex;
       if (expectedLen > 1 && actualLen < expectedLen) {
@@ -431,7 +431,7 @@ function captureAndVerifyNoSymlinkPath(
   ];
   let cursor = canonicalRoot;
   for (let i = 0; i < parts.length; i += 1) {
-    cursor = join(cursor, parts[i]!);
+    cursor = join(cursor, parts[i]);
     let st: ReturnType<typeof lstatSync>;
     try {
       st = lstatSync(cursor);
@@ -515,7 +515,7 @@ export function readContainedRegularFile(
   // Root-anchored component-by-component walk: pin containment root + refuse any
   // symlink at any ancestor or leaf, and record exact (dev, ino) before open.
   const preVerified = captureAndVerifyNoSymlinkPath(canonicalRoot, rootDev, rootIno, relFromRoot);
-  const preLeaf = preVerified[preVerified.length - 1]!;
+  const preLeaf = preVerified[preVerified.length - 1];
 
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let fd: number;
@@ -556,8 +556,8 @@ export function readContainedRegularFile(
     }
     for (let i = 0; i < preVerified.length; i += 1) {
       if (
-        postVerified[i]!.dev !== preVerified[i]!.dev
-        || postVerified[i]!.ino !== preVerified[i]!.ino
+        postVerified[i].dev !== preVerified[i].dev
+        || postVerified[i].ino !== preVerified[i].ino
       ) {
         throw new ContextSpliceError(
           "path_outside_root",
@@ -627,7 +627,7 @@ function parseDiffPathPolicyFromNameStatusZ(
   while (i < tokens.length) {
     const status = tokens[i++];
     if (!status) continue;
-    const code = status[0]!;
+    const code = status[0];
     if (code === "R" || code === "C") {
       const oldPath = tokens[i++];
       const newPath = tokens[i++];

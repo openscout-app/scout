@@ -78,7 +78,7 @@ export function stripSkillFrontmatterDescription(markdown: string): string {
   const match = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n[\s\S]*)?$/.exec(markdown);
   if (!match) return markdown;
 
-  const frontmatterLines = match[1]!.split(/\r?\n/);
+  const frontmatterLines = match[1].split(/\r?\n/);
   const body = match[2] ?? "";
   const kept: string[] = [];
 
@@ -381,7 +381,7 @@ export function parseSpyServerCliArgs(argv: readonly string[]): ParsedSpyCliArgs
   };
 
   for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]!;
+    const token = argv[i];
     if (token === "--log") {
       parsed.logPath = argv[++i];
     } else if (token.startsWith("--log=")) {

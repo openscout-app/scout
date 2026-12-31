@@ -41,20 +41,6 @@ function looksLikePackagedAppRoot(candidate: string): boolean {
   }
 }
 
-function looksLikeInstalledCliRoot(candidate: string): boolean {
-  const packageJsonPath = join(candidate, "package.json");
-  if (!existsSync(packageJsonPath)) {
-    return false;
-  }
-
-  try {
-    const parsed = JSON.parse(readFileSync(packageJsonPath, "utf8")) as PackageJson;
-    return parsed.name === "@openscout/scout" || parsed.name === "@openscout/cli";
-  } catch {
-    return false;
-  }
-}
-
 function looksLikeSourceAppRoot(candidate: string): boolean {
   return existsSync(join(candidate, "src", "main.ts"));
 }

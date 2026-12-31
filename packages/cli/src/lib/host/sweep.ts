@@ -216,8 +216,8 @@ export function isAntigravitySidecarProcess(proc: Pick<ProcessRecord, "args" | "
   if (tokens.length === 0) return false;
   const isSidecarScript = (token: string) =>
     token.includes("/sidecars/scout-events/") && token.endsWith(".mjs");
-  if (isSidecarScript(tokens[0]!)) return true;
-  if (isJsRuntimeExecutableToken(tokens[0]!) && tokens.slice(1).some(isSidecarScript)) {
+  if (isSidecarScript(tokens[0])) return true;
+  if (isJsRuntimeExecutableToken(tokens[0]) && tokens.slice(1).some(isSidecarScript)) {
     return true;
   }
   const lowerArgs = normalizedArgs.toLowerCase();
@@ -306,7 +306,7 @@ function directoriesEqual(srcPath: string, destPath: string): boolean {
   if (srcEntries.length !== destEntries.length) return false;
   for (let i = 0; i < srcEntries.length; i += 1) {
     if (srcEntries[i] !== destEntries[i]) return false;
-    if (!directoriesEqual(join(srcPath, srcEntries[i]!), join(destPath, destEntries[i]!))) {
+    if (!directoriesEqual(join(srcPath, srcEntries[i]), join(destPath, destEntries[i]))) {
       return false;
     }
   }
@@ -981,7 +981,7 @@ export async function runHostSweep(options: HostSweepOptions = {}): Promise<Host
       for (const name of sockNames) {
         const match = /^(\d+)\.sock$/.exec(name);
         if (!match) continue;
-        const sockPid = Number.parseInt(match[1]!, 10);
+        const sockPid = Number.parseInt(match[1], 10);
         const sockPath = join(agySockDir, name);
         const pidAlive = isPidAlive(sockPid);
         const sockState = pidAlive ? await probeUnixSocket(sockPath) : "dead";

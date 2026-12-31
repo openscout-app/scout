@@ -30,7 +30,7 @@ function parseInitOptions(args: string[]): InitOptions {
   };
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--force" || arg === "-f") {
       options.force = true;
       continue;

@@ -17,7 +17,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { workSenderHint, type WorkLeaseHint } from "../lib/core/broker/work-sender.ts";
 import { parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 export { isScoutReplyContext, parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
-import { resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { flightPermissionRequest, flightSettlesAsk, flightWaitingOn, supersedingFlightId } from "@openscout/protocol";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
@@ -150,80 +149,6 @@ export function renderPrimaryFollowLinkText(result: {
     return ` Scout tail: ${tailUrl}`;
   }
   return "";
-}
-
-export function renderMcpSendSummary(result: {
-  senderId?: string;
-  interaction?: "work" | "message";
-  usedBroker: boolean;
-  conversationId: string | null;
-  messageId: string | null;
-  invokedTargetIds: string[];
-  unresolvedTargetIds: string[];
-  routingError: string | null;
-  targetDiagnostic?: Record<string, unknown> | null;
-  startSuggestion?: ScoutMcpStartSuggestion | null;
-  routingAdvice?: SendRoutingAdvice | null;
-  flightId?: string | null;
-  invocationId?: string | null;
-  replyMode?: "notify" | "none" | null;
-  notification?: { status: string } | null;
-  wake?: boolean;
-  followUrl?: string | null;
-}): string {
-  if (!result.usedBroker) {
-    return result.interaction === "work"
-      ? "Scout broker is not reachable; tracked send was not created."
-      : "Scout broker is not reachable; message was not sent.";
-  }
-  if (result.routingError) {
-    const advice = result.routingAdvice ?? buildSendRoutingAdvice(result.routingError);
-    if (advice) {
-      return `Message was not sent: ${advice.summary}. ${advice.nextAction}`;
-    }
-    return `Message was not sent: ${result.routingError}.`;
-  }
-  if (result.unresolvedTargetIds.length > 0) {
-    return renderUnroutedTargetSummary({
-      kind: "Message",
-      target: result.unresolvedTargetIds.join(", "),
-      targetDiagnostic: result.targetDiagnostic,
-      startSuggestion: result.startSuggestion,
-    });
-  }
-  if (result.interaction === "work") {
-    const target = result.invokedTargetIds[0] ?? "target";
-    const details = [
-      result.invocationId ? `invocation ${result.invocationId}` : null,
-      result.flightId ? `flight ${result.flightId}` : null,
-    ].filter(Boolean).join(", ");
-    const detailText = details ? `; ${details}` : "";
-    const route = result.conversationId ? ` in ${result.conversationId}` : "";
-    const followText = renderFollowLinkText(result);
-    const followHint = result.flightId
-      ? ` Follow with wait flightId=${result.flightId}.`
-      : "";
-    if (result.replyMode === "none") {
-      return `Tracked send to ${target}${detailText}${route}. Completion notifications suppressed; the result stays tracked.${followHint}${followText}`;
-    }
-    const notificationText = result.notification?.status === "scheduled"
-      ? " An MCP reply notification is scheduled."
-      : "";
-    const requester = result.senderId ?? "the requester";
-    return `Tracked send to ${target}${detailText}${route}. Completion will be reported back to ${requester}; a requested callback is not proof of receipt.${notificationText}${followHint}${followText}`;
-  }
-  const destination = result.invokedTargetIds.length > 0
-    ? ` to ${result.invokedTargetIds.join(", ")}`
-    : "";
-  const route = result.conversationId ? ` in ${result.conversationId}` : "";
-  const message = result.messageId ? ` (${result.messageId})` : "";
-  const followText = renderFollowLinkText(result);
-  const wakeText = result.wake && result.flightId
-    ? ` Wake queued as ${result.flightId}.${followText}`
-    : result.flightId
-    ? ` Dispatch queued as ${result.flightId}.${followText}`
-    : "";
-  return `Message sent${destination}${route}${message}.${wakeText}`;
 }
 
 export function renderMcpAskSummary(result: {

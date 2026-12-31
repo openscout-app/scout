@@ -89,7 +89,7 @@ const FIELDS = {
 export function parseMeshAccessFlags(args: string[], allowed: string[], required: string[] = []): Record<string, string> {
   const result: Record<string, string> = {};
   for (let index = 0; index < args.length; index++) {
-    const token = args[index]!;
+    const token = args[index];
     if (token === "--json") continue;
     const split = token.indexOf("=");
     const flag = split < 0 ? token : token.slice(0, split);
@@ -274,7 +274,7 @@ function endpoint(value: string, path: string, local = false): URL {
 
 export async function runMeshAccessCommand(context: ScoutCommandContext, args: string[], fetchImpl: typeof fetch = fetch, pinnedFactory: () => PinnedHttpsClient = createPinnedHttpsClient): Promise<void> {
   if (!args.length || args.includes("--help") || args.includes("-h") || args[0] === "help") { context.output.writeText(MESH_ACCESS_HELP); return; }
-  const command = args[0]!;
+  const command = args[0];
   const compound = ["identity", "device", "network", "policy", "grant", "revocation", "admin-key"].includes(command);
   const verb = compound ? `${command} ${args[1] ?? ""}` : command;
   const tail = args.slice(compound ? 2 : 1);
@@ -282,7 +282,7 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
   const path = (value: string) => resolve(context.cwd, value);
   if (verb === "admin-key create") {
     const opts = parseMeshAccessFlags(tail, ["file"], ["file"]);
-    const file = path(opts.file!);
+    const file = path(opts.file);
     try { writeFileSync(file, randomBytes(32).toString("hex") + "\n", { flag: "wx", mode: 0o600 }); }
     catch { throw new ScoutCliError("Cannot create administration key; choose a new file in a private directory."); }
     emit({ created: true, file, usage: "Set OPENSCOUT_LOCAL_ADMIN_KEY_FILE on an isolated broker; pass --admin-key for local administration. Existing uncredentialled local clients will be refused." }); return;
@@ -290,10 +290,10 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
   if (verb === "identity create" || verb === "device create") {
     const device = verb === "device create";
     const opts = parseMeshAccessFlags(tail, device ? ["directory"] : ["directory", "kind", "label"], device ? ["directory"] : ["directory", "kind", "label"]);
-    if (!device && (!["person", "service"].includes(opts.kind!) || opts.label!.length > 100)) throw new ScoutCliError("Identity requires kind person|service and a label of 1–100 characters.");
+    if (!device && (!["person", "service"].includes(opts.kind) || opts.label.length > 100)) throw new ScoutCliError("Identity requires kind person|service and a label of 1–100 characters.");
     const identity = freshIdentity();
-    const principal: AccessPrincipal = { id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey, kind: opts.kind as "person" | "service", label: opts.label! };
-    const directory = path(opts.directory!);
+    const principal: AccessPrincipal = { id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey, kind: opts.kind as "person" | "service", label: opts.label };
+    const directory = path(opts.directory);
     try { mkdirSync(directory, { mode: 0o700 }); } catch { throw new ScoutCliError("Identity directory must be new and its parent must exist."); }
     const publicValue = device ? { protocol: ACCESS_PROTOCOL, kind: "device", id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, pqPublicKey: identity.pqSigning!.publicKey } : principal;
     save(join(directory, device ? "device.json" : "identity.json"), { protocol: ACCESS_PROTOCOL, kind: device ? "private-device" : "private-identity", ...(device ? {} : { principal }), identity });
@@ -302,33 +302,33 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
   }
   if (verb === "network create") {
     const opts = parseMeshAccessFlags(tail, ["identity", "label", "out"], ["identity", "label", "out"]);
-    const { identity, principal } = readIdentity(path(opts.identity!));
+    const { identity, principal } = readIdentity(path(opts.identity));
     if (principal!.kind !== "person") throw new ScoutCliError("Only a person identity can create a network.");
     const now = Date.now();
-    const policy = signAccessArtifact<AccessPolicy>(identity, { protocol: ACCESS_PROTOCOL, kind: "policy", networkId: principal!.id, root: principal!, label: opts.label!, revision: 1, issuedAt: now, expiresAt: now + ACCESS_POLICY_TTL_MS, members: [], revokedGrantIds: [], revokedDelegationIds: [], revokedDeviceIds: [], revokedPrincipalIds: [] });
-    validateAccessPolicy(policy); save(path(opts.out!), policy);
+    const policy = signAccessArtifact<AccessPolicy>(identity, { protocol: ACCESS_PROTOCOL, kind: "policy", networkId: principal!.id, root: principal!, label: opts.label, revision: 1, issuedAt: now, expiresAt: now + ACCESS_POLICY_TTL_MS, members: [], revokedGrantIds: [], revokedDelegationIds: [], revokedDeviceIds: [], revokedPrincipalIds: [] });
+    validateAccessPolicy(policy); save(path(opts.out), policy);
     context.stderr(JSON.stringify({ warning: "root-key-custody", message: "The root key is stored in a local 0600 file and must sign policy renewals at least every 30 days. Key loss or compromise has no supported recovery or ownership transfer. Consider separately managed OS Keychain or secret storage; this CLI does not integrate with those stores." }));
     emit(policy); return;
   }
   if (["policy sign", "grant sign", "delegate", "revocation sign"].includes(verb)) {
     const opts = parseMeshAccessFlags(tail, ["identity", "file", "out", "policy"], ["identity", "file", "out", ...(["policy sign", "revocation sign"].includes(verb) ? [] : ["policy"])]);
-    const unsigned = publicAccessArtifact(readJson(path(opts.file!)));
+    const unsigned = publicAccessArtifact(readJson(path(opts.file)));
     const kind = verb === "policy sign" ? "policy" : verb === "grant sign" ? "grant" : verb === "revocation sign" ? "revocation" : "delegation";
     if (unsigned.kind !== kind || Object.hasOwn(unsigned, "signature")) throw new ScoutCliError("Signing requires an unsigned artifact of the requested kind; remove its signature first.");
-    const { identity, principal } = readIdentity(path(opts.identity!));
+    const { identity, principal } = readIdentity(path(opts.identity));
     const signerId = unsigned.kind === "policy" ? unsigned.root.id : (unsigned.kind === "grant" || unsigned.kind === "revocation") ? unsigned.issuerId : unsigned.principalId;
     if (signerId !== principal!.id) throw new ScoutCliError("Artifact signer does not match --identity.");
     const signed = signAccessArtifact<Artifact>(identity, unsigned);
     verify(signed, opts.policy ? readPolicy(path(opts.policy)) : undefined);
-    save(path(opts.out!), signed);
+    save(path(opts.out), signed);
     if (signed.kind === "grant" && signed.actions.includes("request")) warnAgentExecution(context);
     emit(signed); return;
   }
   if (verb === "inspect" || verb === "verify") {
     const opts = parseMeshAccessFlags(tail, ["file", "policy"], ["file"]);
-    const value = readJson(path(opts.file!));
+    const value = readJson(path(opts.file));
     if (verb === "inspect" && (value.kind === "private-identity" || value.kind === "private-device")) {
-      const { identity, principal } = readIdentity(path(opts.file!), value.kind === "private-device");
+      const { identity, principal } = readIdentity(path(opts.file), value.kind === "private-device");
       emit({ ...(principal ?? { kind: "device", id: accessKeyId(identity.publicKey), publicKey: identity.publicKey, ...(identity.pqSigning ? { pqPublicKey: identity.pqSigning.publicKey } : {}) }), fingerprint: nodeFingerprint(identity.publicKey) }); return;
     }
     if (verb === "inspect" && (value.kind === "person" || value.kind === "service")) { emit(publicPrincipal(value)); return; }
@@ -372,18 +372,18 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
   }
   if (verb === "submit") {
     const opts = parseMeshAccessFlags(tail, ["url", "audience", "file", "tls-pin"], ["url", "audience", "file"]);
-    if (!/^[0-9a-f]{64}$/.test(opts.audience!)) throw new ScoutCliError("--audience must be the receiver's full lowercase key ID.");
-    const artifact = publicAccessArtifact(readJson(path(opts.file!)));
+    if (!/^[0-9a-f]{64}$/.test(opts.audience)) throw new ScoutCliError("--audience must be the receiver's full lowercase key ID.");
+    const artifact = publicAccessArtifact(readJson(path(opts.file)));
     if (artifact.kind === "delegation" || typeof artifact.signature !== "string" || !artifact.signature) throw new ScoutCliError("Submit requires a signed policy, grant, or revocation.");
     const payload = { artifact };
     if (Buffer.byteLength(JSON.stringify(payload)) > ACCESS_ARTIFACT_MAX_BYTES) throw new ScoutCliError("Serialized access submission exceeds the 256 KiB limit.");
     if (artifact.kind === "policy") validateAccessPolicy(artifact);
     if (artifact.kind === "revocation") validateAccessRevocation(artifact);
     if (artifact.kind === "grant" && artifact.audience !== opts.audience) throw new ScoutCliError("Grant audience does not match --audience.");
-    const url = endpoint(opts.url!, "/v1/access/policy");
-    const transport = scopedTransport(url, opts.audience!, opts["tls-pin"], fetchImpl, pinnedFactory);
+    const url = endpoint(opts.url, "/v1/access/policy");
+    const transport = scopedTransport(url, opts.audience, opts["tls-pin"], fetchImpl, pinnedFactory);
     try {
-      await requireScopedPeer(url, opts.audience!, transport.fetch, opts["tls-pin"]);
+      await requireScopedPeer(url, opts.audience, transport.fetch, opts["tls-pin"]);
       // Signed artifacts authenticate themselves; no admin/device credential is sent.
       emit(await post(url, payload, transport.fetch));
     } finally { transport.close(); }
@@ -391,18 +391,18 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
   }
   if (verb === "call") {
     const opts = parseMeshAccessFlags(tail, ["url", "device", "delegation", "policy", "file", "tls-pin"], ["url", "device", "delegation", "policy", "file"]);
-    const { identity } = readIdentity(path(opts.device!), true);
-    const delegation = publicAccessArtifact(readJson(path(opts.delegation!)));
+    const { identity } = readIdentity(path(opts.device), true);
+    const delegation = publicAccessArtifact(readJson(path(opts.delegation)));
     if (delegation.kind !== "delegation" || delegation.devicePublicKey !== identity.publicKey) throw new ScoutCliError("Delegation does not authorize this device key.");
     if (!identity.pqSigning || delegation.devicePqPublicKey !== identity.pqSigning.publicKey) throw new ScoutCliError("peer_not_post_quantum: this delegation does not bind the device's ML-DSA-65 key, and Scout 0.7.2 refuses scoped requests without it. Create the device with `scout mesh access device create` on Scout 0.7.2 and sign a delegation whose devicePqPublicKey is the device's pqPublicKey.");
-    verify(delegation, readPolicy(path(opts.policy!)));
-    const input = readJson(path(opts.file!));
+    verify(delegation, readPolicy(path(opts.policy)));
+    const input = readJson(path(opts.file));
     const operationFields: Record<string, string[]> = {
       whoami: [], discover: [], message: ["target", "requestId", "body"], request: ["target", "requestId", "body"], result: ["requestId"],
       "policy.import": ["artifact"], "grant.import": ["artifact"], revoke: ["networkId", "kind", "id"],
     };
     if (typeof input.operation !== "string" || !Object.hasOwn(operationFields, input.operation)) throw new ScoutCliError("Unsupported scoped operation; see mesh access --help.");
-    fields(input, ["operation", ...operationFields[input.operation]!]);
+    fields(input, ["operation", ...operationFields[input.operation]]);
     if (input.operation.endsWith(".import")) {
       const artifact = publicAccessArtifact(input.artifact);
       if (`${artifact.kind}.import` !== input.operation) throw new ScoutCliError("Artifact kind does not match import operation.");
@@ -412,7 +412,7 @@ export async function runMeshAccessCommand(context: ScoutCommandContext, args: s
     if (["message", "request", "result"].includes(input.operation) && (typeof input.requestId !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(input.requestId))) throw new ScoutCliError("Operation requires a requestId of 8–64 letters, digits, underscores, or hyphens.");
     if (["message", "request"].includes(input.operation) && (typeof input.target !== "string" || !input.target || typeof input.body !== "string" || !input.body.trim() || Buffer.byteLength(input.body) > 32768)) throw new ScoutCliError("Message/request requires an exact target and a nonempty body of at most 32 KiB.");
     const payload = { ...input, delegation };
-    const url = endpoint(opts.url!, "/v1/access/rpc");
+    const url = endpoint(opts.url, "/v1/access/rpc");
     const transport = scopedTransport(url, delegation.audience, opts["tls-pin"], fetchImpl, pinnedFactory);
     try {
       await requireScopedPeer(url, delegation.audience, transport.fetch, opts["tls-pin"]);

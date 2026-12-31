@@ -64,7 +64,7 @@ export function renderStatusCommandHelp(): string {
 export function parseStatusCommandOptions(args: string[]): StatusOptions {
   const result: StatusOptions = { help: false, all: false };
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--help" || arg === "-h") return { ...result, help: true };
     if (arg === "--json") continue;
     if (arg === "--all") { result.all = true; continue; }

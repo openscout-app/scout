@@ -1,5 +1,5 @@
 import type { CallToolResult } from "./host-bridge.ts";
-import { Card, esc, noRuntime, resultText, runtimeUnavailable } from "./card.ts";
+import { Card, noRuntime, resultText, runtimeUnavailable } from "./card.ts";
 import { isEnded, type LedgerMark, type LedgerRow, type WorkLedger } from "./ledger-row.ts";
 import { ledgerHtml, noteHtml, stubHtml } from "./ledger-view.ts";
 import { liveOf, planOf, standingOf, type Live, type Plan } from "./plan.ts";
@@ -36,7 +36,7 @@ function ownRow(sc: Record<string, any>, rawMeta?: unknown, fallbackAt?: number)
   return {
     key: id ?? (msg ? `note:${msg}` : "task"), flightId: id, title: title ?? name ?? "Scout task", name: title ? name : null,
     harness: pick(sc.harness, obj(meta.dispatchAck).harness, meta.harness, /^flat-([a-z0-9-]+?)-/i.exec(target ?? "")?.[1]),
-    host: null, mark, status: mark === "failed" ? (err ?? "Failed") : msg ? "FYI sent" : mark === "starting" ? (sc.state === "planned" ? "Planned" : "Sent") : mark[0]!.toUpperCase() + mark.slice(1),
+    host: null, mark, status: mark === "failed" ? (err ?? "Failed") : msg ? "FYI sent" : mark === "starting" ? (sc.state === "planned" ? "Planned" : "Sent") : mark[0].toUpperCase() + mark.slice(1),
     lead: null, onYou: false, since: num(sc.completedAt ?? fl.completedAt ?? sc.startedAt ?? fl.startedAt) ?? fallbackAt ?? null,
     canCancel: false, wait: null, said: isEnded(mark) ? pick(sc.output, fl.output, sc.reply, err) : null,
     parts: [], questions: [], latest: [], workUrl: pick(sc.workUrl, obj(sc.links).work), followUrl: pick(sc.followUrl, obj(sc.links).follow),
@@ -118,11 +118,11 @@ async function cancel(id: string): Promise<void> {
 /** Only a plan on the board has something to follow. Once every stage is done, a look when the card is seen again is enough. */
 const follows = () => (plan ? plan.source === "board" && standingOf(live) !== "done" : Boolean(flightId));
 const isLive = () => place === "listed" && rows.some((r) => !isEnded(r.mark));
-const delay = () => errors ? [5_000, 10_000, 20_000, 60_000][Math.min(errors - 1, 3)]!
+const delay = () => errors ? [5_000, 10_000, 20_000, 60_000][Math.min(errors - 1, 3)]
   : plan ? (quiet < 15 ? 4_000 : quiet < 60 ? 12_000 : 60_000)
   : place !== "listed" ? 300_000
   : !isLive() ? (Date.now() - changedAt < 600_000 ? 15_000 : 60_000)
-  : quiet < 2 ? 2_500 : quiet > 300 ? 60_000 : [4_000, 7_000, 12_000][Math.min(quiet - 2, 2)]!;
+  : quiet < 2 ? 2_500 : quiet > 300 ? 60_000 : [4_000, 7_000, 12_000][Math.min(quiet - 2, 2)];
 const schedule = (ms = delay()) => {
   if (timer) clearTimeout(timer);
   timer = follows() && card.can("tools") ? setTimeout(() => void (plan ? pollPlan(plan) : poll()), ms) : null;

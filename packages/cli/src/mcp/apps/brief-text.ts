@@ -161,7 +161,7 @@ export function commandName(command: string): string {
   const run = command.replace(CHANGE_FOLDER, "").replace(GIT_OPTIONS, "git ");
   if (/^(?:set|for|while|until|if|case|export|function)\s|^[({[]/.test(run)) return "a script";
   const words: string[] = [];
-  for (const word of run.split(/\s(?:&&|\|\|?|<<)|;/)[0]!.split(" ")) {
+  for (const word of run.split(/\s(?:&&|\|\|?|<<)|;/)[0].split(" ")) {
     if (!words.length && /^\w+=/.test(word)) continue;
     if (words.length === 3 || /^[-"'$<>(]/.test(word)) break;
     words.push(word.startsWith("@") ? word : word.replace(/^.*\/(?=.)/, ""));
@@ -181,8 +181,8 @@ export function briefNotice(raw: string | null | undefined, errored: boolean, fo
   hit = read(/^Awaiting approval for ([^:]+)(?:: ([^]+))?$/);
   if (hit) return { label: `Approve ${hit[1]}?`, text: hit[2] ?? "", tone: "ask" };
   hit = read(/^Awaiting (?:answer|choice)(?: \([^)]*\))?: ([^]+)$/);
-  if (hit) return { label: "Question for you", text: hit[1]!, tone: "ask" };
+  if (hit) return { label: "Question for you", text: hit[1], tone: "ask" };
   hit = read(/^Blocker: ([^]+)$/);
-  if (hit) return { label: "Blocked", text: hit[1]!, tone: "ask" };
+  if (hit) return { label: "Blocked", text: hit[1], tone: "ask" };
   return { label: null, text: line, tone: errored ? "bad" : "ask" };
 }

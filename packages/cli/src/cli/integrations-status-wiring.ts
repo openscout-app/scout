@@ -312,7 +312,7 @@ function inspectAntigravity(
   let detail: string;
   if (configError) {
     status = "error";
-    detail = driftReasons[0]!;
+    detail = driftReasons[0];
   } else if (!hasCanonical && !hasLegacy && directCount === 0) {
     status = "not_installed";
     detail = detected
@@ -320,10 +320,10 @@ function inspectAntigravity(
       : "Antigravity was not detected on this host.";
   } else if ((hasLegacy && hasCanonical) || plugin.providers + directCount > 1) {
     status = "duplicate";
-    detail = driftReasons[0]!;
+    detail = driftReasons[0];
   } else if (driftReasons.length > 0) {
     status = "stale";
-    detail = driftReasons[0]!;
+    detail = driftReasons[0];
   } else {
     status = "healthy";
     detail = plugin.providers > 0
@@ -430,13 +430,13 @@ function inspectStandardAde(
   let detail: string;
   if (configError) {
     status = "error";
-    detail = driftReasons[0]!;
+    detail = driftReasons[0];
   } else if (pluginWiring.providers + directCount > 1) {
     status = "duplicate";
-    detail = driftReasons[0]!;
+    detail = driftReasons[0];
   } else if (pluginState.staleDevInstall || pluginWiring.legacy) {
     status = "stale";
-    detail = driftReasons[0]!;
+    detail = driftReasons[0];
   } else if (pluginWiring.providers > 0 || directCount > 0 || (spec.mcpHost === null && pluginState.installed)) {
     status = "healthy";
     if (pluginWiring.providers > 0) {
@@ -451,11 +451,11 @@ function inspectStandardAde(
   } else if (spec.id === "claude" && claudeHooksInstalled) {
     status = "stale";
     driftReasons.push("Claude Code hooks are present, but no local Scout MCP server or plugin was detected.");
-    detail = driftReasons[0]!;
+    detail = driftReasons[0];
   } else if (spec.id === "cursor" && locations.length > 0 && directCount === 0) {
     status = "stale";
     driftReasons.push("Cursor Scout skill is present, but `~/.cursor/mcp.json` does not configure Scout MCP.");
-    detail = driftReasons[0]!;
+    detail = driftReasons[0];
   } else {
     status = "not_installed";
     detail = detected
@@ -644,7 +644,7 @@ export async function runIntegrationsStatusCommand(
   let filterId: string | null = null;
 
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--help" || arg === "-h") {
       context.output.writeText(INTEGRATIONS_STATUS_HELP);
       return;

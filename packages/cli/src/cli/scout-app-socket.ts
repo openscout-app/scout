@@ -3,7 +3,6 @@
 // web bridge's client in packages/web/server/core/mobile/scout-app-socket.ts.
 
 import { createConnection } from "node:net";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveOpenScoutHomeForEnv } from "@openscout/runtime/config";
 

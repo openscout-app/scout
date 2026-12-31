@@ -177,7 +177,7 @@ export function parseFlightCommandOptions(args: string[]): ScoutFlightCommandOpt
       continue;
     }
     if (command === "steer") {
-      promptParts.push(arg!);
+      promptParts.push(arg);
       continue;
     }
     throw new ScoutCliError(`unexpected extra argument: ${arg}`);

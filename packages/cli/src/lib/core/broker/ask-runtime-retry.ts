@@ -173,7 +173,7 @@ export async function askRuntimeWithRetry(input: {
     }
 
     onlyAbsent &&= isRuntimeAbsentFailure(trigger);
-    const delay = RETRY_DELAYS_MS[Math.min(attempts, RETRY_DELAYS_MS.length) - 1]!;
+    const delay = RETRY_DELAYS_MS[Math.min(attempts, RETRY_DELAYS_MS.length) - 1];
     const deadline = startedAt + (onlyAbsent ? absentWindowMs : windowMs);
     if (now() + delay > deadline) {
       return finalize(receipt, failure, trigger, attempts);

@@ -166,7 +166,7 @@ export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOp
   let allHosts = false;
 
   for (let index = 1; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--on" || arg === "--host" || arg === "--machine") {
       if (action === "watch") {
         throw new ScoutCliError("providers watch is local-only and does not accept --on");

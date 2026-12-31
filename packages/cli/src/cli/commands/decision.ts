@@ -60,7 +60,7 @@ function parse(args: string[]): Options | "help" {
   let requestId: string | undefined;
   let all = false;
   for (let index = 0; index < rest.length; index += 1) {
-    const arg = rest[index]!;
+    const arg = rest[index];
     if (arg === "--all") { all = true; continue; }
     if (arg === "--json") continue;
     if (arg === "--note" || arg === "--request-id") {

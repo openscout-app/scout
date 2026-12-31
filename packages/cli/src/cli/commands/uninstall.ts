@@ -399,9 +399,9 @@ const SCOUT_PACKAGE_SPEC = /^(?:@openscout\/)?scout(?:@[^\s]+)?$/u;
 function isAllowedScoutMcpTrailingArgs(trailing: string[]): boolean {
   let i = 0;
   while (i < trailing.length) {
-    const token = trailing[i]!;
+    const token = trailing[i];
     if (token === "--profile") {
-      if (i + 1 >= trailing.length || !trailing[i + 1] || trailing[i + 1]!.startsWith("-")) return false;
+      if (i + 1 >= trailing.length || !trailing[i + 1] || trailing[i + 1].startsWith("-")) return false;
       i += 2;
       continue;
     }
@@ -425,15 +425,15 @@ function isScoutMcpInvocation(command: string, args: string[]): boolean {
     return beforeMcp.length === 0;
   }
   if (RUNTIME_LAUNCHER.test(command)) {
-    if (beforeMcp.length === 1) return SCOUT_LAUNCHER.test(beforeMcp[0]!);
+    if (beforeMcp.length === 1) return SCOUT_LAUNCHER.test(beforeMcp[0]);
     if (beforeMcp.length === 2 && beforeMcp[0] === "run" && RUNTIME_WITH_RUN_SUBCOMMAND.test(command)) {
-      return SCOUT_LAUNCHER.test(beforeMcp[1]!);
+      return SCOUT_LAUNCHER.test(beforeMcp[1]);
     }
     return false;
   }
   if (PACKAGE_RUNNER.test(command)) {
     const rest = beforeMcp.filter((arg) => arg !== "-y" && arg !== "--yes");
-    return rest.length === 1 && SCOUT_PACKAGE_SPEC.test(rest[0]!);
+    return rest.length === 1 && SCOUT_PACKAGE_SPEC.test(rest[0]);
   }
   return false;
 }
@@ -482,7 +482,7 @@ function looksLikeScoutJsonMcpEntry(entry: unknown, expectedSharedUrl?: string):
     if (isScoutMcpInvocation(entry.command, args)) return true;
   } else if (Array.isArray(entry.command)) {
     const tokens = entry.command.filter((arg): arg is string => typeof arg === "string");
-    if (tokens.length >= 2 && isScoutMcpInvocation(tokens[0]!, tokens.slice(1))) return true;
+    if (tokens.length >= 2 && isScoutMcpInvocation(tokens[0], tokens.slice(1))) return true;
   }
   const url = typeof entry.url === "string" ? entry.url.trim().replace(/\/+$/u, "") : "";
   if (url && expectedSharedUrl && url === expectedSharedUrl.replace(/\/+$/u, "")) return true;
@@ -494,14 +494,14 @@ function looksLikeAntigravityScoutListEntry(stdout: string, expectedSharedUrl?: 
   for (const rawLine of stdout.split(/\r?\n/u)) {
     const match = /^\s*scout\s+(stdio|http)\s+(?:(?:enabled|disabled)\s+)?(.+?)\s*$/iu.exec(rawLine);
     if (!match) continue;
-    const kind = match[1]!.toLowerCase();
-    const rest = match[2]!.trim();
+    const kind = match[1].toLowerCase();
+    const rest = match[2].trim();
     if (kind === "http") {
       if (normalizedUrl && rest.replace(/\/+$/u, "") === normalizedUrl) return true;
       continue;
     }
     const tokens = rest.split(/\s+/u).filter(Boolean);
-    if (tokens.length >= 2 && isScoutMcpInvocation(tokens[0]!, tokens.slice(1))) {
+    if (tokens.length >= 2 && isScoutMcpInvocation(tokens[0], tokens.slice(1))) {
       return true;
     }
   }
@@ -997,7 +997,7 @@ export function buildUninstallPlan(deps: UninstallDependencies, options: { delet
 
   // Code and config, folder by folder. A root nested in another (the control
   // plane in ~/.openscout) is collected data and handled once.
-  const nested = (root: string, inside: string) => (isInside(root, inside) && root !== inside ? [root.slice(inside.length + 1).split("/")[0]!] : []);
+  const nested = (root: string, inside: string) => (isInside(root, inside) && root !== inside ? [root.slice(inside.length + 1).split("/")[0]] : []);
   const dataRoots = [roots.controlHome, roots.relayHub, roots.pairingHome, roots.supportDirectory];
   const childNames = (parent: string) => dataRoots.flatMap((root) => nested(root, parent));
 

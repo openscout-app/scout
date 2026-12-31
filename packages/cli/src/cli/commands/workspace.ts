@@ -98,7 +98,7 @@ async function runInit(context: ScoutCommandContext, rawArgs: string[], deps: Wo
   let enable = existing.enabled;
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     const next = () => {
       const value = args[++i];
       if (value === undefined || value.startsWith("--")) throw new ScoutCliError(WORKSPACE_USAGE);
@@ -232,7 +232,7 @@ async function runList(context: ScoutCommandContext, rawArgs: string[], fetchJso
   let status: WorkspaceSuggestionStatus | undefined;
   let limit: number | undefined;
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     const next = () => {
       const v = args[++i];
       if (!v || v.startsWith("--")) throw new ScoutCliError(WORKSPACE_USAGE);
@@ -272,7 +272,7 @@ async function runIngest(context: ScoutCommandContext, rawArgs: string[], fetchJ
   const args = normalizeFlagArgs(rawArgs);
   let filePath: string | undefined;
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--file") {
       const value = args[++i];
       if (!value || value.startsWith("--")) throw new ScoutCliError(WORKSPACE_USAGE);
@@ -317,7 +317,7 @@ async function runCardAction(
   let version: string | undefined;
   let note: string | undefined;
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--version") {
       version = args[++i];
       if (!version || version.startsWith("--")) throw new ScoutCliError(WORKSPACE_USAGE);

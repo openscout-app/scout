@@ -47,7 +47,7 @@ export function resolveTrustedPeer(peers: TrustedPeerRecord[], reference: string
       ? `"${reference}" matches ${matches.length} trusted peers; use the key id`
       : `no trusted peer matches "${reference}" (see scout mesh peers)`);
   }
-  return matches[0]!;
+  return matches[0];
 }
 
 function render(view: ApprovalsView): string {

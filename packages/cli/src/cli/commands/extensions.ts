@@ -63,7 +63,7 @@ function mutationOptions(args: string[]): ScoutExtensionInstallOptions {
   const values = new Map<string, string>(); let absent = false;
   const invalid = () => new ScoutExtensionInstallError("EXTENSION_CONDITION_INVALID", "use --expect-absent or both --expect-generation <absolute-dir> and --expect-tree-digest <tree-digest>, with --operation-id <id>; flags must not repeat");
   for (let index = 0; index < args.length; index++) {
-    const flag = args[index]!;
+    const flag = args[index];
     if (flag === "--expect-absent") { if (absent) throw invalid(); absent = true; }
     else if (["--expect-generation", "--expect-tree-digest", "--operation-id"].includes(flag)) {
       const value = args[++index];
@@ -92,15 +92,15 @@ function parseMutationArgs(action: "install" | "update" | "remove", rest: string
   }
   let source: string | undefined;
   let flagTokens = rest;
-  if (!rest[0]!.startsWith("--")) {
-    source = rest[0]!;
+  if (!rest[0].startsWith("--")) {
+    source = rest[0];
     flagTokens = rest.slice(1);
   }
   let fromRelease: string | undefined;
   let sha256: string | undefined;
   const conditionTokens: string[] = [];
   for (let index = 0; index < flagTokens.length; index++) {
-    const token = flagTokens[index]!;
+    const token = flagTokens[index];
     if (token === "--from-release") {
       if (fromRelease !== undefined) throw new ScoutCliError("--from-release must not be repeated");
       if (source !== undefined) throw new ScoutCliError("cannot combine a local source path with --from-release");
@@ -149,12 +149,12 @@ export async function runExtensionsCommand(
   if (args[0] === "permissions") { runExtensionInputPermissions(context, args.slice(1)); return; }
   if (args[0] === "tree-digest") {
     if (args.length !== 2) throw new ScoutCliError("usage: scout extensions tree-digest <directory>");
-    context.output.writeValue({ treeDigest: scoutExtensionTreeDigest(args[1]!) }, value => value.treeDigest);
+    context.output.writeValue({ treeDigest: scoutExtensionTreeDigest(args[1]) }, value => value.treeDigest);
     return;
   }
   if (args.length) {
     const [action, name] = args;
-    if (!["install", "update", "remove", "receipt"].includes(action!) || !name || (action === "receipt" && args.length !== 2)) {
+    if (!["install", "update", "remove", "receipt"].includes(action) || !name || (action === "receipt" && args.length !== 2)) {
       throw new ScoutCliError(EXTENSION_USAGE);
     }
     try {

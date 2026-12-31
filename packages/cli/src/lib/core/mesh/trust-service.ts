@@ -170,7 +170,7 @@ export async function resolveMeshEnrollPeerUrls(
     throw new Error(`peer "${trimmed}" matches multiple mesh nodes (${ids}); pass the node ID or full URL`);
   }
   if (matches.length === 1) {
-    const urls = httpMeshUrlsForNode(matches[0]!);
+    const urls = httpMeshUrlsForNode(matches[0]);
     if (urls.length > 0) {
       return urls;
     }

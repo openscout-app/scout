@@ -46,7 +46,7 @@ export function parseConnectionsArgs(args: string[]): ConnectionsCommand {
   let propose = false;
 
   for (let i = 0; i < rest.length; i += 1) {
-    const token = rest[i]!;
+    const token = rest[i];
     if (token === "--dry-run") { dryRun = true; continue; }
     if (token === "--propose") { propose = true; continue; }
     if (token === "--request-id" || token.startsWith("--request-id=")) {

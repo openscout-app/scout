@@ -60,13 +60,13 @@ export function readGitHeadCommit(startDirectory: string): string | null {
           const pointer = readFileSync(dotGit, "utf8").trim();
           const match = /^gitdir:\s*(.+)$/.exec(pointer);
           if (!match) return null;
-          gitDir = resolve(current, match[1]!.trim());
+          gitDir = resolve(current, match[1].trim());
         }
         const headText = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
         if (/^[0-9a-f]{40}$/i.test(headText)) return headText;
         const refMatch = /^ref:\s*(.+)$/.exec(headText);
         if (!refMatch) return null;
-        const refName = refMatch[1]!.trim();
+        const refName = refMatch[1].trim();
         const directRef = join(gitDir, refName);
         if (existsSync(directRef)) {
           const sha = readFileSync(directRef, "utf8").trim();

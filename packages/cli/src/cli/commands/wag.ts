@@ -177,7 +177,7 @@ export async function runWagCommand(
       }
       return;
     }
-    const agentId = positionals[0]!.trim();
+    const agentId = positionals[0].trim();
     if (values.create) {
       const resolved = resolveOrCreateAgentWorkloadId(agentId, location);
       ctx.output.writeValue(

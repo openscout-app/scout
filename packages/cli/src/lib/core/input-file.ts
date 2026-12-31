@@ -51,15 +51,6 @@ export async function resolvePromptBody(input: {
     : input.message;
 }
 
-export async function resolveMessageBody(input: {
-  message: string;
-  messageFile?: string;
-}): Promise<string> {
-  return input.messageFile
-    ? readCliInputFile(input.messageFile, "message")
-    : input.message;
-}
-
 /**
  * Read a local UTF-8 brief/reply file for MCP `ask` / `reply` (`promptFile`).
  *
@@ -133,17 +124,14 @@ export async function resolveMcpPromptBody(
   },
   label: "prompt" | "reply" = "prompt",
 ): Promise<string> {
-  const hasBody = typeof input.body === "string" && input.body.trim().length > 0;
-  const hasPromptFile = typeof input.promptFile === "string" && input.promptFile.trim().length > 0;
+  const { body, promptFile } = input;
+  const hasBody = typeof body === "string" && body.trim().length > 0;
+  const hasPromptFile = typeof promptFile === "string" && promptFile.trim().length > 0;
 
   if (hasBody && hasPromptFile) {
     throw new ScoutCliError(formatCallerInputError("provide either body or promptFile, not both"));
   }
-  if (!hasBody && !hasPromptFile) {
-    throw new ScoutCliError(formatCallerInputError(`${label === "reply" ? "reply" : "ask"} requires either body or promptFile`));
-  }
-  if (hasPromptFile) {
-    return readMcpPromptFile(input.promptFile!, label);
-  }
-  return input.body!;
+  if (hasPromptFile) return readMcpPromptFile(promptFile, label);
+  if (hasBody) return body;
+  throw new ScoutCliError(formatCallerInputError(`${label === "reply" ? "reply" : "ask"} requires either body or promptFile`));
 }

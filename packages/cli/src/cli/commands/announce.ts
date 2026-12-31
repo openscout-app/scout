@@ -23,7 +23,7 @@ export async function runAnnounceCommand(context: ScoutCommandContext, args: str
   const { voice, json, ...options } = values;
   const parsed = announcementInput.safeParse({ text: positionals[0], ...options, voiceId: voice });
   if (!parsed.success) {
-    const issue = parsed.error.issues[0]!;
+    const issue = parsed.error.issues[0];
     throw new ScoutCliError(`${issue.path.join(".")}: ${issue.message}\n${USAGE}`);
   }
   const result = await sendAnnouncement(context.env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(), parsed.data);

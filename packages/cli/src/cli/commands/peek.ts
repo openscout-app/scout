@@ -159,7 +159,7 @@ function refusePeekedSession(brief: ObservedSessionBrief, ref: string, target: I
   const links = brief.links.map((link) => plain(link.id));
   const own = new Set([...[ref, brief.identity.nativeSessionId, formatBriefIdentity(brief)].map(plain), ...links]);
   // "@builder" reaches "builder.main.host": an agent's id opens with its short label.
-  const short = new Set(links.map((id) => id.split(".")[0]!));
+  const short = new Set(links.map((id) => id.split(".")[0]));
   return named.map(plain).some((name) => own.has(name) || (route?.kind === "agent_label" && short.has(name)))
     ? "that is the session being peeked at, and peek never messages it. Nothing was sent."
     : null;

@@ -77,7 +77,7 @@ function tokenize(text: string): Token[] {
   let index = 0;
 
   while (index < text.length) {
-    const char = text[index]!;
+    const char = text[index];
 
     if (char === " " || char === "\t" || char === "\n" || char === "\r" || char === "﻿") {
       index += 1;
@@ -125,8 +125,8 @@ function tokenize(text: string): Token[] {
     const start = index;
     while (
       index < text.length
-      && !/\s/.test(text[index]!)
-      && !PUNCTUATION.has(text[index]!)
+      && !/\s/.test(text[index])
+      && !PUNCTUATION.has(text[index])
       && text[index] !== "\""
       && text[index] !== "/"
     ) {
@@ -254,7 +254,7 @@ function nodeValue(text: string, node: JsonNode): unknown {
 /** Last occurrence wins, as it does when Zed reads the file. */
 function findProperty(node: JsonObjectNode, key: string): JsonProperty | undefined {
   for (let index = node.properties.length - 1; index >= 0; index -= 1) {
-    if (node.properties[index]!.key === key) {
+    if (node.properties[index].key === key) {
       return node.properties[index];
     }
   }
@@ -440,7 +440,7 @@ export function planZedScoutContextServerRemoval(text: string): { action: "absen
   const properties = servers.value.properties;
   const index = properties.findIndex((property) => property.key === "scout");
   if (index < 0) return { action: "absent" };
-  const scout = properties[index]!;
+  const scout = properties[index];
 
   const lineStart = text.lastIndexOf("\n", scout.keyStart - 1) + 1;
   const start = /^[ \t]*$/.test(text.slice(lineStart, scout.keyStart)) ? lineStart : scout.keyStart;

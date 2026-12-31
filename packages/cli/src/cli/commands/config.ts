@@ -59,7 +59,7 @@ function writeConfigOutput<T>(
 
 function parseEffectiveProjectFlag(args: string[]): string | undefined {
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--project" || arg === "--cwd") {
       const value = args[index + 1]?.trim();
       if (value) return value;
@@ -100,7 +100,7 @@ export function renderEffectiveLayeredConfig(result: LayeredConfigResult): strin
     lines.push("  (none)");
   } else {
     for (const key of displayKeys) {
-      const entry = result.provenance[key]!;
+      const entry = result.provenance[key];
       const sourceDetail = entry.file
         ? ` (${entry.file})`
         : entry.envVar

@@ -1,5 +1,4 @@
 import {
-  LOCAL_AGENT_HARNESS_VALUES,
   type SearchableAgentState,
   type SearchRegistrationKind,
   normalizeSearchableAgentState,

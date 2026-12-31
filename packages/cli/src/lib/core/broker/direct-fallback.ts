@@ -209,15 +209,6 @@ export function resolveDirectFallbackTarget(input: {
   return null;
 }
 
-export function resolveDirectFallbackHarness(input: {
-  readonly harness?: string;
-  readonly model?: string;
-  readonly runtimeProfile?: string;
-  readonly env?: NodeJS.ProcessEnv;
-}): DirectFallbackHarness | null {
-  return resolveDirectFallbackTarget(input)?.harness ?? null;
-}
-
 // Retrying the same runtime request does not authorize launching a new harness.
 export function canRetryLocalAsk(input: DirectHarnessFallbackEligibilityInput): boolean {
   // An explicit opt-out keeps the existing single-attempt behavior.

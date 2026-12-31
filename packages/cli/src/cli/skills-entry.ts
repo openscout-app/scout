@@ -24,7 +24,7 @@ export async function installSkillEntry(home: string) {
     }
     resolvedRoots.push(actual);
   }
-  const dir = join(roots[0]!, id), path = join(dir, "SKILL.md"), canonical = join(resolvedRoots[0]!, id);
+  const dir = join(roots[0], id), path = join(dir, "SKILL.md"), canonical = join(resolvedRoots[0], id);
   if (await mkdir(dir, { recursive: true })) {
     await writeFile(path, source, { flag: "wx" });
   } else if (!(await lstat(dir)).isDirectory() || !(await lstat(path).catch(() => null))?.isFile()
@@ -34,7 +34,7 @@ export async function installSkillEntry(home: string) {
 
   const links = roots.slice(1).map(root => join(root, id));
   for (const [index, link] of links.entries()) {
-    try { await symlink(relative(resolvedRoots[index + 1]!, canonical), link, "dir"); }
+    try { await symlink(relative(resolvedRoots[index + 1], canonical), link, "dir"); }
     catch (error) {
       if (code(error) !== "EEXIST") throw error;
       if (await realpath(link).catch(() => null) !== canonical) {

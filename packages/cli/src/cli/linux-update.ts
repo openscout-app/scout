@@ -45,7 +45,7 @@ export function planLinuxUpdate(host: HostInventory, deps: Dependencies, engine?
   const definition = text && readSystemdUnitServiceDefinition(text, home);
   if (!definition) throw new Error(`Cannot read ${service.path}`);
   const argv = definition.execStart;
-  const explicit = argv.length === 3 && basename(argv[0]!) === "bun";
+  const explicit = argv.length === 3 && basename(argv[0]) === "bun";
   const entry = argv[explicit ? 1 : 0];
   const root = cli.path?.slice(0, cli.path.lastIndexOf("/bin/"));
   if (!root?.endsWith("/node_modules/@openscout/scout") || !entry || argv.length !== (explicit ? 3 : 2)
@@ -89,7 +89,7 @@ export function planLinuxUpdate(host: HostInventory, deps: Dependencies, engine?
         part.message = (migrate ? "Migrate Scout home. " : "") + (active && change ? `Restart ${unit}` : unit);
         return;
       }
-      if (deps.realPath(entry!) !== join(root!, "bin/openscout-runtime.mjs")) throw new Error("Updated runtime entry is missing or changed owner.");
+      if (deps.realPath(entry) !== join(root, "bin/openscout-runtime.mjs")) throw new Error("Updated runtime entry is missing or changed owner.");
       if (inspect() !== active) throw new Error(`${unit} changed during installation. Check its status.`);
       if (migrate) {
         if (active) systemctl("stop", unit);

@@ -53,7 +53,7 @@ export function parseHooksCommandOptions(args: string[]): HooksOptions {
   const result: HooksOptions = { command: "status", json: false, dryRun: false, help: false };
   const positional: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--help" || arg === "-h" || arg === "help") return { ...result, help: true };
     if (arg === "--json") { result.json = true; continue; }
     if (arg === "--dry-run") { result.dryRun = true; continue; }
@@ -80,7 +80,7 @@ export function parseHooksCommandOptions(args: string[]): HooksOptions {
     throw new ScoutCliError("scout hooks takes at most a command (status, apply, remove) and a harness (claude, antigravity)");
   }
   if (positional.length === 1) {
-    const only = positional[0]!;
+    const only = positional[0];
     const asHarness = normalizeHookHarness(only);
     if (asHarness) {
       if (result.dryRun) throw new ScoutCliError("--dry-run goes with apply or remove");

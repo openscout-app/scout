@@ -10,7 +10,7 @@ export function currentSessionReturnAddress(env: NodeJS.ProcessEnv): SessionRetu
   const antigravity = env.ANTIGRAVITY_CONVERSATION_ID?.trim();
   if (antigravity) candidates.push({ sessionId: antigravity, harness: "antigravity" });
   if (candidates.length !== 1) return null; // Missing or ambiguous host identity.
-  const match = candidates[0]!;
+  const match = candidates[0];
   if (!/^[A-Za-z0-9_-]{8,200}$/u.test(match.sessionId)) return null;
   return match;
 }

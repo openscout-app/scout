@@ -107,8 +107,8 @@ export function parseSha256Sums(content: string): Map<string, string> {
     if (!match) {
       throw new Error(`invalid line in ${OFFICIAL_SCOUT_CHECKSUMS_ASSET}: ${JSON.stringify(line.slice(0, 120))}`);
     }
-    const digest = match[1]!.toLowerCase();
-    const filename = match[2]!;
+    const digest = match[1].toLowerCase();
+    const filename = match[2];
     if (filename === "." || filename === ".." || filename.includes("\0")) {
       throw new Error(`unsafe filename in ${OFFICIAL_SCOUT_CHECKSUMS_ASSET}: ${JSON.stringify(filename)}`);
     }
@@ -133,7 +133,7 @@ function readTarString(buffer: Buffer, start: number, length: number): string {
 }
 
 function parseTarNumber(buffer: Buffer, start: number, length: number, fieldName: string): number {
-  const first = buffer[start]!;
+  const first = buffer[start];
   // GNU base-256 encoding for positive integers (high bit set).
   if ((first & 0x80) !== 0) {
     if ((first & 0x40) !== 0) {
@@ -141,7 +141,7 @@ function parseTarNumber(buffer: Buffer, start: number, length: number, fieldName
     }
     let value = BigInt(first & 0x7f);
     for (let i = start + 1; i < start + length; i += 1) {
-      value = (value << 8n) | BigInt(buffer[i]!);
+      value = (value << 8n) | BigInt(buffer[i]);
     }
     if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error(`extension archive tar ${fieldName} overflows safe integer range`);
@@ -171,7 +171,7 @@ function verifyTarChecksum(header: Buffer): void {
   const expected = parseTarNumber(header, 148, 8, "checksum");
   let unsignedSum = 0;
   for (let i = 0; i < 512; i += 1) {
-    unsignedSum += (i >= 148 && i < 156) ? 0x20 : header[i]!;
+    unsignedSum += (i >= 148 && i < 156) ? 0x20 : header[i];
   }
   if (unsignedSum !== expected) {
     throw new Error("extension archive has a corrupt tar header checksum");
@@ -276,7 +276,7 @@ function parseValidatedTar(tar: Buffer): ParsedTarEntry[] {
     const rawName = readTarString(header, 0, 100);
     const mode = parseTarNumber(header, 100, 8, "mode");
     const headerSize = parseTarNumber(header, 124, 12, "size");
-    const typeByte = header[156]!;
+    const typeByte = header[156];
     const typeFlag = typeByte === 0 ? "0" : String.fromCharCode(typeByte);
     const magic = readTarString(header, 257, 6);
     const prefix = magic.startsWith("ustar") ? readTarString(header, 345, 155) : "";
@@ -306,7 +306,6 @@ function parseValidatedTar(tar: Buffer): ParsedTarEntry[] {
         throw new Error("extension archive GNU longname exceeds size limit");
       }
       const dataStart = offset + 512;
-      const dataEnd = dataStart + headerSize;
       const paddedEnd = dataStart + Math.ceil(headerSize / 512) * 512;
       if (paddedEnd > tar.length) {
         throw new Error("extension archive is truncated inside a GNU longname entry");
@@ -462,7 +461,7 @@ export function extractScoutExtensionArchiveBytes(
     } else {
       const topLevel = readdirSync(realTempDir);
       if (topLevel.length === 1) {
-        const candidate = join(realTempDir, topLevel[0]!);
+        const candidate = join(realTempDir, topLevel[0]);
         if (lstatSync(candidate).isDirectory() && existsSync(join(candidate, "extension.json"))) {
           artifactDir = candidate;
         }
@@ -682,7 +681,7 @@ export async function fetchOfficialReleaseExtensionArchive(
   if (matches.length > 1) {
     throw new Error(`multiple release archives matched ${name} in ${OFFICIAL_SCOUT_CHECKSUMS_ASSET}`);
   }
-  const [assetName, releaseSha256] = matches[0]!;
+  const [assetName, releaseSha256] = matches[0];
   if (callerExpectedSha256 && callerExpectedSha256 !== releaseSha256) {
     throw new Error(
       `SHA-256 mismatch for ${assetName}: --sha256 expected ${callerExpectedSha256}, but ${OFFICIAL_SCOUT_CHECKSUMS_ASSET} declares ${releaseSha256}`,

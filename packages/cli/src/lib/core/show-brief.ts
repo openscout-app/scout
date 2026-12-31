@@ -50,8 +50,8 @@ function stripFrontmatter(raw: string): {
   for (const line of block.split("\n")) {
     const match = /^([a-zA-Z0-9_-]+)\s*:\s*(.+?)\s*$/.exec(line);
     if (!match) continue;
-    const key = match[1]!.toLowerCase();
-    const value = match[2]!.replace(/^["']|["']$/g, "").trim();
+    const key = match[1].toLowerCase();
+    const value = match[2].replace(/^["']|["']$/g, "").trim();
     if (value) frontmatter[key] = value;
   }
   return { body: normalized.slice(endIdx + 5), frontmatter };
@@ -70,7 +70,7 @@ function parseMarkdownBrief(raw: string): {
   let title = frontmatter.title;
   let caption = frontmatter.caption;
   const audience = isValidAudience(frontmatter.audience?.toLowerCase())
-    ? (frontmatter.audience!.toLowerCase() as ShowAudience)
+    ? (frontmatter.audience.toLowerCase() as ShowAudience)
     : undefined;
   const questions: string[] = [];
   const localRefs: string[] = [];
@@ -110,7 +110,7 @@ function parseMarkdownBrief(raw: string): {
     const linkRe = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g;
     let m: RegExpExecArray | null;
     while ((m = linkRe.exec(line)) !== null) {
-      const target = m[1]!.replace(/^<|>$/g, "").split("#")[0]!.split("?")[0]!.trim();
+      const target = m[1].replace(/^<|>$/g, "").split("#")[0].split("?")[0].trim();
       if (!target || target.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
       localRefs.push(target);
     }
@@ -119,14 +119,14 @@ function parseMarkdownBrief(raw: string): {
     if (h1) {
       flushParagraph();
       inQuestionsSection = false;
-      if (!title) title = h1[1]!.trim();
+      if (!title) title = h1[1].trim();
       continue;
     }
 
     const h2 = /^#{2,3}\s+(.+)$/.exec(trimmed);
     if (h2) {
       flushParagraph();
-      const heading = h2[1]!.trim().toLowerCase();
+      const heading = h2[1].trim().toLowerCase();
       inQuestionsSection = /^(?:open\s+)?(?:questions?|decisions?|open\s+calls?)\b/.test(heading);
       continue;
     }
@@ -134,7 +134,7 @@ function parseMarkdownBrief(raw: string): {
     if (inQuestionsSection) {
       const item = /^(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?(.+)$/.exec(trimmed);
       if (item && questions.length < SHOW_LIMITS.maxQuestions) {
-        const cleaned = item[1]!.trim();
+        const cleaned = item[1].trim();
         if (cleaned) questions.push(cleaned.slice(0, SHOW_LIMITS.questionCharacters));
       }
       continue;

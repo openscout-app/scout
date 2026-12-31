@@ -15,13 +15,13 @@ function hasUnconsumedHelpFlag(headArgv: readonly string[], start: number): bool
   }
   const cmdPath: string[] = [];
   let cursor = start;
-  while (cursor < headArgv.length && !headArgv[cursor]!.startsWith("-")) {
-    cmdPath.push(headArgv[cursor]!);
+  while (cursor < headArgv.length && !headArgv[cursor].startsWith("-")) {
+    cmdPath.push(headArgv[cursor]);
     cursor += 1;
   }
   const valueFlags = scoutBuiltinValueFlags(cmdPath);
   for (let i = start; i < headArgv.length; i += 1) {
-    const token = headArgv[i]!;
+    const token = headArgv[i];
     if (token === "--help" || token === "-h") return true;
     if (valueFlags.has(token)) {
       i += 1;
@@ -58,7 +58,7 @@ export async function runScoutDiscovery(argv: string[], version: string, env = p
       else write("Usage: scout completion zsh|bash|fish\nGenerate a shell script. See scout help completion --json and the Extensions documentation.");
     } else {
       if (args.length !== 1) throw new Error("usage: scout completion zsh|bash|fish");
-      write(renderScoutCompletion(args[0]!));
+      write(renderScoutCompletion(args[0]));
     }
     return true;
   }

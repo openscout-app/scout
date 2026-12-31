@@ -20,7 +20,7 @@ export function parsePostArgs(args: string[]): { text?: string; textFile?: strin
   // Accept both `--flag value` and `--flag=value`.
   args = args.flatMap(arg => /^--(file|link|text-file)=/.test(arg) ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg]);
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
+    const arg = args[index];
     const value = () => { const next = args[++index]; if (next === undefined || next.startsWith("--")) throw new ScoutCliError(USAGE); return next; };
     if (arg === "--file") parsed.file = value();
     else if (arg === "--link") parsed.links.push(value());
@@ -32,10 +32,6 @@ export function parsePostArgs(args: string[]): { text?: string; textFile?: strin
   if (words.length) parsed.text = words.join(" ");
   if (!parsed.text === !parsed.textFile) throw new ScoutCliError(USAGE);
   return parsed;
-}
-
-export function callerHarness(env: NodeJS.ProcessEnv): string | undefined {
-  return resolveCallerSessionEnv(env).harness;
 }
 
 export async function runPostCommand(context: ScoutCommandContext, args: string[]): Promise<void> {

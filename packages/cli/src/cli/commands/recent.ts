@@ -25,7 +25,7 @@ export function parseRecentCommandOptions(args: string[], now = Date.now()): { t
   const options: { topic?: string; machine?: string; since?: number } = {};
   const topic: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--") { topic.push(...args.slice(index + 1)); break; }
     if (!arg.startsWith("-")) { topic.push(arg); continue; }
     const [flag, ...inline] = arg.split("=");

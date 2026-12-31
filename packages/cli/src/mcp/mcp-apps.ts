@@ -1781,7 +1781,7 @@ export function registerScoutMcpApps(
         return { content: [{ type: "text" as const, text: "0 operator decisions." }], structuredContent: sc };
       }
       const sc = await deps.readDecisions({ all });
-      const list = Array.isArray((sc as any).decisions) ? (sc as any).decisions : [];
+      const list = Array.isArray(sc.decisions) ? sc.decisions : [];
       return {
         content: [{ type: "text" as const, text: `${list.length} operator decision cards.` }],
         structuredContent: sc,

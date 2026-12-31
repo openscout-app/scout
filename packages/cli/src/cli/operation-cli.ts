@@ -1,3 +1,4 @@
+import type { ZodType } from "zod";
 import { readFile } from "node:fs/promises";
 import {
   fieldNameToFlag,
@@ -14,7 +15,7 @@ export interface ParsedOperationCliArgs {
   readonly input: Record<string, unknown>;
 }
 
-function coerceCliScalar(raw: string, schema: any, cliOpt?: OperationCliOption): unknown {
+function coerceCliScalar(raw: string, schema: ZodType, cliOpt?: OperationCliOption): unknown {
   if (cliOpt?.json) {
     try {
       return JSON.parse(raw);
@@ -56,13 +57,13 @@ function coerceCliScalar(raw: string, schema: any, cliOpt?: OperationCliOption):
  * positional arguments, `--input-file <path>`, and `--help`.
  */
 export async function parseOperationCliArgs(
-  operation: OperationDefinition<any, any>,
+  operation: OperationDefinition,
   args: readonly string[],
   options: {
     readTextFile?: (path: string) => Promise<string>;
   } = {},
 ): Promise<ParsedOperationCliArgs> {
-  const shape = operation.input.shape as Record<string, any>;
+  const shape = operation.input.shape as Record<string, ZodType>;
   const cliOptions = operation.cli?.options ?? {};
 
   const flagToField = new Map<string, string>();
@@ -94,7 +95,7 @@ export async function parseOperationCliArgs(
   const positionalValues: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
-    const token = args[i]!;
+    const token = args[i];
     if (token === "--help" || token === "-h") {
       return { help: true, input: {} };
     }
@@ -159,7 +160,7 @@ export async function parseOperationCliArgs(
             throw new ScoutCliError(`Invalid JSON array for ${flagKey}.`);
           }
         }
-        const elementSchema = (inner as any)?.def?.element ?? (inner as any)?._def?.element ?? fieldSchema;
+        const elementSchema = "element" in inner ? inner.element as ZodType : fieldSchema;
         existing.push(coerceCliScalar(rawValue, elementSchema, hint));
         collected[field] = existing;
       } else {
@@ -181,7 +182,7 @@ export async function parseOperationCliArgs(
       throw new ScoutCliError(`Unexpected positional argument "${positionalValues[idx]}". Run with --help for usage.`);
     }
     if (collected[field] === undefined) {
-      collected[field] = coerceCliScalar(positionalValues[idx]!, shape[field], cliOptions[field]);
+      collected[field] = coerceCliScalar(positionalValues[idx], shape[field], cliOptions[field]);
     }
   }
 
@@ -209,9 +210,9 @@ export async function parseOperationCliArgs(
 }
 
 /** Generate clean CLI `--help` directly from one defined operation. */
-export function renderOperationHelp(operation: OperationDefinition<any, any>): string {
+export function renderOperationHelp(operation: OperationDefinition): string {
   const cmd = operation.cli ? `scout ${operation.cli.command.join(" ")}` : `scout ${operation.name}`;
-  const shape = operation.input.shape as Record<string, any>;
+  const shape = operation.input.shape as Record<string, ZodType>;
   const cliOptions = operation.cli?.options ?? {};
 
   const positionalEntries = Object.entries(cliOptions)
@@ -276,7 +277,7 @@ export function renderOperationHelp(operation: OperationDefinition<any, any>): s
 }
 
 export async function invokeOperationViaBroker<T = unknown>(
-  operation: OperationDefinition<any, any>,
+  operation: OperationDefinition,
   rawInput: Record<string, unknown>,
   brokerRequest: (path: string, init?: RequestInit) => Promise<T>,
 ): Promise<T> {

@@ -170,7 +170,7 @@ export async function runComputerPolicyCommand(
       try { agent = normalizeComputerPolicyAgent(rawAgent); }
       catch (error) { throw new ScoutCliError(error instanceof Error ? error.message : String(error)); }
       const caps = parseCapabilitiesFlag(str("capability"));
-      const capability = caps[0]!;
+      const capability = caps[0];
       const result = await client.evaluate({
         agent,
         capability,

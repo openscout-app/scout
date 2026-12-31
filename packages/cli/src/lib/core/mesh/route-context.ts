@@ -33,7 +33,7 @@ export async function loadRouteContext(input: RouteContextInput, deps = routeCon
   const [live, nativeApp] = await Promise.allSettled([deps.live(scope), deps.nativeApp?.() ?? Promise.resolve({ threads: [], available: false, truncated: false })]);
   // Constrain before the index's top-three cap, using this read's node identities.
   const [history] = await Promise.allSettled([Promise.resolve().then(() => deps.history(query, {
-    ...(input.machine ? { nodeIds: live!.status === "fulfilled" ? live!.value.machines.map((m) => m.nodeId) : [] } : {}),
+    ...(input.machine ? { nodeIds: live.status === "fulfilled" ? live.value.machines.map((m) => m.nodeId) : [] } : {}),
     projectRoot: input.projectRoot, agentId: input.agentId,
   }))]);
   const terms = [...new Set(query.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])];

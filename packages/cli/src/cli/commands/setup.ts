@@ -202,7 +202,7 @@ export function setupMcp(context: ScoutCommandContext, enabled: boolean, dryRun:
   return ALL_AUTO_MCP_HOSTS.map(host => {
     if (!enabled) return { host, status: "skipped", detail: "Disabled by --no-mcp." };
     try {
-      return installScoutMcpForHosts({ env: context.env, hosts: [host], force: false, dryRun, context })[0]!;
+      return installScoutMcpForHosts({ env: context.env, hosts: [host], force: false, dryRun, context })[0];
     } catch (error) {
       return { host, status: "failed", detail: error instanceof Error ? error.message : String(error) };
     }

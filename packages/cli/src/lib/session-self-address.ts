@@ -153,7 +153,7 @@ export function matchSelfSessionAddress<Entry extends AddressEntry>(input: {
     }
     const entries = usableEntries(input.addressEntries(usable));
     return entries.length === 1
-      ? { status: "resolved", entry: entries[0]!, candidates: [] }
+      ? { status: "resolved", entry: entries[0], candidates: [] }
       : { status: "ambiguous", entry: null, candidates: entries };
   }
 

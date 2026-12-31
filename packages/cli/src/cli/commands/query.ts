@@ -48,7 +48,7 @@ Examples:
 `;
 
 function takeFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
-  const current = args[index]!;
+  const current = args[index];
   if (current.startsWith(`${flag}=`)) {
     const value = current.slice(flag.length + 1);
     if (!value) throw new ScoutCliError(`missing value for ${flag}`);
@@ -89,7 +89,7 @@ export function parseQueryToolsArgs(args: string[]): ParsedQueryToolsArgs {
   let revealedPreferenceFocus = false;
 
   for (let i = 0; i < args.length; i += 1) {
-    const current = args[i]!;
+    const current = args[i];
     if (current === "--") {
       if (i + 1 < args.length) {
         throw new ScoutCliError(`unexpected positional argument: ${args[i + 1]}`);
@@ -250,7 +250,7 @@ export function formatToolUseQueryResult(
     lines.push(`Breakdown by ${result.groupBy}:`);
     const keyWidth = Math.min(40, Math.max(16, ...result.groups.map((g) => g.key.length + 2)));
     for (let i = 0; i < result.groups.length; i += 1) {
-      const bucket = result.groups[i]!;
+      const bucket = result.groups[i];
       const rank = String(i + 1).padStart(2);
       const label = bucket.key.length > keyWidth ? `${bucket.key.slice(0, keyWidth - 1)}…` : bucket.key.padEnd(keyWidth);
       const sample = bucket.samples[0];

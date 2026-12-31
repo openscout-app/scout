@@ -50,7 +50,7 @@ export function parseWorktreesCommandOptions(args: string[], cwd: string): Workt
   const result: WorktreesOptions = { command: "status", dryRun: false, projects: [], json: false, help: false };
   const positional: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--help" || arg === "-h" || arg === "help") return { ...result, help: true };
     if (arg === "--json") { result.json = true; continue; }
     if (arg === "--dry-run") { result.dryRun = true; continue; }

@@ -30,7 +30,6 @@ export function prepareScoutExtensionInputSession(extension: ScoutExtension, fra
     refusal(error: ScoutCommandUnavailableError): ExtensionInputResponse { return { ...response("refused"), reason: error.reason }; },
   };
 }
-export type ScoutExtensionInputSession = NonNullable<ReturnType<typeof prepareScoutExtensionInputSession>>;
 export function encodeScoutExtensionInputResponse(response: ExtensionInputResponse, command = "extensions"): Buffer {
   if (response.status !== "provided" && Object.hasOwn(response, "value")) inputRefusal(command, "input_protocol_invalid");
   const wire = Buffer.from(JSON.stringify(response) + "\n");

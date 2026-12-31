@@ -126,7 +126,7 @@ export async function tryRemoteTask(ctx: RemoteTaskOutputContext, ref: string, t
     return false;
   }
   if (matches.length > 1) throw new Error("Ambiguous remote task ID across A2A targets; refusing to poll.");
-  const row = matches[0]!;
+  const row = matches[0];
   let effectiveToken: string | undefined;
   const result = await resumeRemoteTask(row.targetUrl, id, {
     env: ctx.env,

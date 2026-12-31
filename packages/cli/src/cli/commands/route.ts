@@ -24,17 +24,17 @@ export function parseRouteCommand(args: string[]) {
   const options: { machine?: string; kind?: RouteKind; explain?: boolean; full?: boolean; outcome?: "used" | "corrected" | "rejected"; target?: string; correctedTo?: string } = {};
   const text: string[] = [];
   let command = "query";
-  if (["index", "status", "feedback"].includes(args[0] ?? "")) command = args[0]!;
+  if (["index", "status", "feedback"].includes(args[0] ?? "")) command = args[0];
   const rest = command === "query" ? args : args.slice(1);
   for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i]!;
+    const arg = rest[i];
     if (arg === "--") { text.push(...rest.slice(i + 1)); break; }
     if (arg === "--explain" && command === "query") { options.explain = true; continue; }
     if (arg === "--full" && command === "index") { options.full = true; continue; }
     if (!arg.startsWith("-")) { text.push(arg); continue; }
     const [flag, ...inline] = arg.split("=");
     const valid = command === "query" ? ["--machine", "--kind"] : command === "feedback" ? ["--outcome", "--target", "--corrected-to"] : [];
-    if (!valid.includes(flag!)) throw new ScoutCliError(`Unexpected where option: ${arg}`);
+    if (!valid.includes(flag)) throw new ScoutCliError(`Unexpected where option: ${arg}`);
     const value = (inline.length ? inline.join("=") : rest[++i])?.trim();
     if (!value || value.startsWith("--")) throw new ScoutCliError(`Missing value for ${flag}`);
     if (flag === "--machine") options.machine = value;

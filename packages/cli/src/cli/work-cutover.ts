@@ -119,7 +119,7 @@ export function parseWorkCutoverArgs(args: string[]): ParsedWorkCutoverArgs | nu
   const values: Partial<Record<ValueFlag, string>> = {};
   let confirm = false;
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--json") continue;
     if (arg === "--confirm") { confirm = true; continue; }
     if (MODE_FLAGS[arg]) { modes.add(MODE_FLAGS[arg]); continue; }

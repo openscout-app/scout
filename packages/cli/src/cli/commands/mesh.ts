@@ -147,7 +147,7 @@ export async function runMeshCommand(context: ScoutCommandContext, args: string[
   const rest = args.slice(1);
 
   if (subcommand in MESH_SUBCOMMAND_HELP && hasHelpFlag(rest)) {
-    context.output.writeText(MESH_SUBCOMMAND_HELP[subcommand]!);
+    context.output.writeText(MESH_SUBCOMMAND_HELP[subcommand]);
     return;
   }
 
@@ -275,7 +275,7 @@ export async function runMeshCommand(context: ScoutCommandContext, args: string[
     case "help": {
       const topic = rest[0]?.trim().toLowerCase();
       if (topic && topic in MESH_SUBCOMMAND_HELP) {
-        context.output.writeText(MESH_SUBCOMMAND_HELP[topic]!);
+        context.output.writeText(MESH_SUBCOMMAND_HELP[topic]);
         return;
       }
       context.output.writeText(MESH_HELP);

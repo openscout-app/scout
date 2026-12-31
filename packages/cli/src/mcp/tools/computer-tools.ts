@@ -57,8 +57,8 @@ const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "ima
 function previewImageContent(preview: ScoutArtifactPreviewResult | null) {
   if (!preview?.ok || preview.kind !== "image" || !preview.dataUri) return [];
   const match = /^data:([^;,]+);base64,(.+)$/.exec(preview.dataUri);
-  if (!match || !INLINE_IMAGE_MIMES.has(match[1]!)) return [];
-  return [{ type: "image" as const, data: match[2]!, mimeType: match[1]! }];
+  if (!match || !INLINE_IMAGE_MIMES.has(match[1])) return [];
+  return [{ type: "image" as const, data: match[2], mimeType: match[1] }];
 }
 
 async function formatCaptureReceipt(

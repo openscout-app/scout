@@ -3,7 +3,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { mkdir, readFile, writeFile, rename, chmod, rm } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ScoutCommandContext } from "../context.ts";
 import { resolveOpenScoutHomeForEnv } from "@openscout/runtime/support-paths";
@@ -16,7 +15,7 @@ export function parseChatInvite(value: string): { origin: string; token: string;
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Use an HTTP or HTTPS Scout invitation URL without embedded credentials.");
   const match = url.pathname.match(/^\/invite\/([A-Za-z0-9_-]+)(?:\/(agent|api)\.md)?\/?$/);
   if (!match) throw new Error("Expected a Scout /invite/ link.");
-  return { origin: url.origin, token: match[1]!, polling: match[2] === "api" };
+  return { origin: url.origin, token: match[1], polling: match[2] === "api" };
 }
 
 export type ChatHostLocality = "this-machine" | "network" | "unknown";
@@ -234,7 +233,7 @@ export async function runStandaloneChatCommand(
   if (!args.length || args.includes("--help") || args.includes("-h")) { context.output.writeText(renderChatHelp(commandName)); return; }
   const positional: string[] = []; const flags: Record<string, string> = {}; const mentions: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (["--poll", "--once", "--compact", "--reset-cursor", "--mentions", "--count-only", "--no-probe"].includes(arg)) flags[arg.slice(2)] = "true";
     else if (["--name", "--channel", "--channels", "--request-id", "--for", "--mention", "--agent", "--limit", "--binding", "--session", "--facing", "--herdr-session", "--pane", "--harness", "--endpoint", "--space", "--origin", "--url", "--credential", "--token-file", "--cookie-file", "--csrf", "--id", "--follow-mode", "--subscription", "--mode", "--awake", "--idle", "--signals", "--author"].includes(arg)) {
       const value = args[++i]; if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
@@ -253,7 +252,7 @@ export async function runStandaloneChatCommand(
   }
   if (command === "info") {
     if (values.length !== 1) throw new Error(`Usage: ${commandName} info <invite-url>`);
-    context.output.writeValue(await describeChatInvite(values[0]!), info => renderChatInviteInfo(info, commandName));
+    context.output.writeValue(await describeChatInvite(values[0]), info => renderChatInviteInfo(info, commandName));
     return;
   }
   if (["catch-up", "ack", "unenroll", "policy", "policy-confirm"].includes(command ?? "") || (command === "status" && flags.agent)) {
@@ -289,7 +288,7 @@ export async function runStandaloneChatCommand(
       });
       context.output.writeValue(result, value => JSON.stringify(value, null, 2)); return;
     }
-    const result = await chatListeningRequest(context, command!, { agentId: flags.agent,
+    const result = await chatListeningRequest(context, command, { agentId: flags.agent,
       subscriptionId: values[0], ...(command === "ack" ? { receipt: values[1] } : {}),
       ...(flags.limit ? { limit: Number(flags.limit) } : {}) });
     context.output.writeValue(result, value => JSON.stringify(value, null, 2)); return;
@@ -300,7 +299,7 @@ export async function runStandaloneChatCommand(
       const list = await chatListeningRequest(context, "status", { agentId: flags.agent }) as Array<{ id: string; membership?: string; room?: { channelId?: string } }>;
       const active = (Array.isArray(list) ? list : []).filter(item => item.membership !== "withdrawn" && (!flags.channel || item.room?.channelId === flags.channel));
       if (active.length !== 1) throw new Error("Specify --subscription <id> (or --channel <id>) to select one enrolled room.");
-      return active[0]!.id;
+      return active[0].id;
     };
     const subscriptionId = await resolveSubscriptionId();
     const requestId = flags["request-id"] ?? randomUUID();
@@ -345,7 +344,7 @@ export async function runStandaloneChatCommand(
   const save = async () => { const temporary = `${file}.${randomUUID()}`; await writeFile(temporary, JSON.stringify(state), { mode: 0o600 }); await rename(temporary, file); };
   if (command === "join") {
     if (values.length !== 1) throw new Error(`Usage: ${commandName} join <invite-url>`);
-    const invite = parseChatInvite(values[0]!);
+    const invite = parseChatInvite(values[0]);
     const attempt = createHash("sha256").update(`${invite.origin}/${invite.token}`).digest("hex");
     state.attempts[attempt] ??= randomUUID();
     // Persist retry identity and prove credential storage is writable BEFORE consuming a use.
@@ -386,7 +385,7 @@ export async function runStandaloneChatCommand(
   }
   const matching = flags.channel ? Object.values(state.rooms).filter(r => r.channelId === flags.channel) : [state.rooms[state.active ?? ""]].filter(Boolean);
   if (matching.length !== 1) throw new Error("Join a room first, or select one unambiguous joined room with --channel.");
-  const room = matching[0]!;
+  const room = matching[0];
   if (command === "enroll") {
     const result = await chatListeningRequest(context, "enroll", { agentId: flags.agent, membership: room,
       binding: { mode: flags.binding ?? (flags.session ? "session" : "agent"), sessionId: flags.session,
@@ -498,7 +497,7 @@ export function resolveChatMentions(values: string[], members: { actorId: string
       ? (member.displayName ?? member.name)?.toLocaleLowerCase() === value.slice(1).toLocaleLowerCase()
       : member.actorId === value);
     if (matches.length !== 1) throw new Error(`Mention must identify exactly one room member: ${value}`);
-    return matches[0]!.actorId;
+    return matches[0].actorId;
   }))];
 }
 

@@ -130,7 +130,7 @@ export function createLagSampler(intervalMs = 50, keep = 1200) {
     },
     summary: () => {
       const sorted = [...samples].sort((a, b) => a - b);
-      const at = (q: number) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]! : 0;
+      const at = (q: number) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : 0;
       return { p50: +at(0.5).toFixed(2), p99: +at(0.99).toFixed(2), max: +(sorted.at(-1) ?? 0).toFixed(2), samples: sorted.length };
     },
   };
@@ -422,7 +422,7 @@ export async function startSharedScoutMcpServer(options: SharedMcpServerOptions 
       onsessioninitialized: (id) => {
         const now = Date.now();
         connection = {
-          id, transport, server: server!, lifetime, identity, context, thread: null,
+          id, transport, server: server, lifetime, identity, context, thread: null,
           openedAt: now, lastRequestAt: now, requests: 1, inFlight: 0,
         };
         connections.set(id, connection);

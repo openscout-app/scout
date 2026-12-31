@@ -269,7 +269,7 @@ export function describeScoutQueryApi(
   }
 
   for (const [ns, methods] of namespaced.entries()) {
-    const ifaceName = `ScoutQuery${ns[0]!.toUpperCase()}${ns.slice(1)}Api`;
+    const ifaceName = `ScoutQuery${ns[0].toUpperCase()}${ns.slice(1)}Api`;
     ifaceBlocks.push(`interface ${ifaceName} {\n${methods.join("\n\n")}\n}`);
     rootParts.push(`{ ${ns}: ${ifaceName} }`);
   }
