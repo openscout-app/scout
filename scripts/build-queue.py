@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Serialize opt-in local builds across worktrees. Never persist commands or arguments."""
 import argparse
+import ctypes
 import fcntl
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import uuid
 
 ROOT = Path(os.environ.get("SCOUT_BUILD_QUEUE_DIR", Path.home() / ".cache" / "scout" / "build-queue"))
 AGE_NS = 10 * 60 * 1_000_000_000
+# Longest time the slot is held back for memory. Then the job runs anyway.
+MEMORY_WAIT_S = 10 * 60
 
 
 def queue_time_ns():
@@ -25,6 +28,27 @@ def try_lock(file):
         return True
     except BlockingIOError:
         return False
+
+
+def memory_pressure():
+    """The macOS kernel's own reading: 1 normal, 2 warning, 4 critical. Elsewhere 1."""
+    if sys.platform != "darwin":
+        return 1
+    level, size = ctypes.c_int(1), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    name = b"kern.memorystatus_vm_pressure_level"
+    failed = ctypes.CDLL(None).sysctlbyname(name, ctypes.byref(level), ctypes.byref(size), None, ctypes.c_size_t(0))
+    return 1 if failed else level.value
+
+
+def wait_for_memory(limit, pressure=memory_pressure, sleep=time.sleep, clock=time.monotonic):
+    """Hold a heavy job until memory is free: started short of it, one freezes the Scout runtime."""
+    start = clock()
+    told = False
+    while pressure() > 1 and clock() - start < limit:
+        if not told:
+            print("Next in line. Waiting for memory to free up", file=sys.stderr, flush=True)
+            told = True
+        sleep(2)
 
 
 def first_waiter(now):
@@ -84,6 +108,7 @@ def main():
                 if try_lock(slot):
                     if first_waiter(queue_time_ns()) == ticket:
                         ticket.unlink()
+                        wait_for_memory(min(MEMORY_WAIT_S, args.timeout - (time.monotonic() - start)))
                         # Replace this wrapper. The kernel releases the inherited
                         # lock when the foreground build exits, even on SIGKILL.
                         os.set_inheritable(slot.fileno(), True)

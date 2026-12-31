@@ -198,7 +198,7 @@ import { configureManagedPermissionHandler, configureNativePermissionWaitChecker
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
 import { inspectMeshAccessIngressPosture } from "./mesh-access-ingress-posture.js";
 import { BrokerMcpEvents } from "./broker-mcp-events.js";
-import { ensureOperatorAttributionKey, readLocalAdminKey, preserveProtectedIngress, resolveOperatorAttributionKeyFile } from "./mesh-access-local-auth.js";
+import { ensureOperatorAttributionKey, localAdminNonceClaim, readLocalAdminKey, preserveProtectedIngress, resolveOperatorAttributionKeyFile } from "./mesh-access-local-auth.js";
 import { MeshAccessStore } from "./mesh-access-store.js";
 import { IntegrationSlackEvents } from "./integration-slack-events.js";
 import { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js";
@@ -1129,12 +1129,12 @@ const meshIngressGate = createMeshIngressGate({
       ? { publicKey: grant.publicKey, grantId: grant.id, label: grant.label, ...(grant.pqPublicKey ? { pqPublicKey: grant.pqPublicKey } : {}) }
       : undefined;
   },
-  nonceClaim: trustedPeerStore
+  nonceClaim: localAdminNonceClaim(trustedPeerStore
     ? {
         claim: (keyId, nonce, now) =>
           trustedPeerStore.claimPeerNonce(keyId, nonce, now, PEER_AUTH_MAX_SKEW_MS),
       }
-    : new PeerNonceCache(),
+    : new PeerNonceCache()),
   logger: {
     warn: (message, detail) =>
       detail === undefined ? console.warn(message) : console.warn(message, detail),
