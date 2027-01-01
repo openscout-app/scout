@@ -18,6 +18,7 @@ import {
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import { isInactiveLocalAgent } from "./broker-endpoint-selection.js";
+import { markRoutingRegistryVersion } from "./registry.js";
 
 function makeAgent(input: {
   id: string;
@@ -1710,7 +1711,7 @@ describe("versioned routing indexes", () => {
       await runtime.upsertEndpoint(makeEndpoint({ id: `ep-other-${i}`, agentId: `session-other-${i}`, harness: "codex" }));
     }
     await runtime.upsertActor(makeSessionActor({ id: "session-target", handle: "target-session" }));
-    await runtime.upsertEndpoint(makeEndpoint({ id: "ep-target", agentId: "session-target", harness: "codex" }));
+    await runtime.upsertEndpoint(makeEndpoint({ id: "ep-target", agentId: "session-target", harness: "codex", sessionId: "session-target" }));
 
     const base = runtime.routingSnapshot();
     let scannedAllEndpoints = false;
@@ -1723,6 +1724,10 @@ describe("versioned routing indexes", () => {
         },
       }),
     };
+    markRoutingRegistryVersion(guarded);
+    // Warm the versioned routing index once before asserting per-reply scans.
+    resolveBrokerRouteTarget(guarded, { targetAgentId: "session-other-0" }, { helpers });
+    scannedAllEndpoints = false;
 
     const hit = resolveBrokerRouteTarget(guarded, { targetAgentId: "session-target" }, { helpers });
     expect(hit.kind).toBe("resolved_session");
