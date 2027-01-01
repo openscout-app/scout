@@ -44,6 +44,9 @@ test("terminal delivery preserves who spoke and strips only the trailing Scout t
       expect(humanTypedWords(typed, deliveredTasks([]))).toBeNull();
       expect(stripScoutBrokerEnvelope(typed)).toBe(peer.task);
     }
+    const guarded = format(transcriptInvocationPrompt({ ...peer, task: "/compact" }, "dev", true));
+    expect(stripScoutBrokerEnvelope(guarded)).toBe("/compact");
+    expect(humanTypedWords(guarded, deliveredTasks([]))).toBeNull();
     // Registered tmux agents and attached terminals can require a manual
     // reply without having a transcript reader to add a task marker.
     const manual = format(buildLocalAgentNudge("dev", operator, "flt-1"));

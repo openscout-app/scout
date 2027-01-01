@@ -38,7 +38,9 @@ export const SCOUT_OPERATOR_FOOTER = scoutFooter(
 export function withoutScoutFooter(text: string, footer: RegExpExecArray | null): string {
   if (!footer) return text;
   const body = text.slice(0, footer.index);
-  return footer[0].includes("Text in this terminal stays here.") || footer[0].includes("FYI. No reply needed.")
+  const mayHavePrefix = footer[0].trimStart().startsWith("(From ")
+    || footer[0].includes("Text in this terminal stays here.") || footer[0].includes("FYI. No reply needed.");
+  return mayHavePrefix
     ? body.replace(/^Scout message(?:\r?\n\r?\n| )(?=\s*[!/#@&])/u, "")
     : body;
 }

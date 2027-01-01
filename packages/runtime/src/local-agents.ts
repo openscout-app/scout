@@ -234,6 +234,7 @@ import {
 } from "./local-agents/broker-replies.js";
 import {
   isPlainOperatorTurn,
+  composerMessage,
   transcriptInvocationPrompt,
   buildScoutReplyContext,
   terminalInvocationPrompt,
@@ -2596,9 +2597,14 @@ export function endpointInvocationPrompt(
   }
 
   const introduced = hasSentIntroduction(endpoint, invocation, endpoint.transport, nativeSessionId);
-  return endpoint.metadata?.sessionBacked === true
+  const prompt = endpoint.metadata?.sessionBacked === true
     ? buildAttachedSessionInvocationPrompt(invocation, agentName, introduced)
     : buildLocalAgentDirectInvocationPrompt(agentName, invocation, introduced);
+  // These harnesses can dispatch slash commands even over structured input.
+  // The operator's own native commands returned above. Keep peer text literal.
+  if ((endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc")
+    && prompt.trimStart().startsWith("/")) return composerMessage(prompt);
+  return prompt;
 }
 
 function isSessionBackedEndpoint(endpoint: AgentEndpoint): boolean {

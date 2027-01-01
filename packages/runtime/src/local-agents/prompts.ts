@@ -218,9 +218,9 @@ export function isPlainOperatorTurn(invocation: InvocationRequest): boolean {
     && !hasExplicitCompletion(invocation);
 }
 
-// A borrowed composer can interpret leading punctuation as a command. Preserve
+// Some harnesses interpret leading punctuation as a command. Preserve
 // the task verbatim behind a plain prefix in that case.
-function composerMessage(text: string): string {
+export function composerMessage(text: string): string {
   return /^[!/#@&]/u.test(text.trimStart()) ? `Scout message\n\n${text}` : text;
 }
 

@@ -833,6 +833,19 @@ describe("local agent prompts", () => {
     }
   });
 
+  test("peer slash commands stay messages in Claude and Pi while operator commands stay native", () => {
+    for (const transport of ["claude_stream_json", "pi_rpc"] as const) {
+      for (const attached of [false, true]) {
+        const endpoint = promptEndpoint(transport, attached);
+        const command = { ...operatorTurn, task: "/compact keep the plan" };
+        const peer = endpointInvocationPrompt(endpoint, "agent", { ...command, requesterId: "lead" });
+        expect(peer).toStartWith("Scout message\n\n" + command.task + "\n\n");
+        expect(peer).toContain("From @lead through Scout.");
+        expect(endpointInvocationPrompt(endpoint, "agent", command)).toBe(command.task);
+      }
+    }
+  });
+
   test("an unverified remote operator keeps Scout provenance unlike the local operator", () => {
     const endpoint = promptEndpoint("codex_app_server");
     const actor = { actorId: "operator", rootActorId: "operator" };
