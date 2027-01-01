@@ -78,7 +78,9 @@ describe("monotonic newest() reducer", () => {
       const shuffled = [...events];
       for (let i = shuffled.length - 1; i > 0; i -= 1) {
         const j = Math.floor(rand() * (i + 1));
-        [shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!];
+        const a = shuffled[i], b = shuffled[j];
+        if (!a || !b) throw new Error("invalid shuffle index");
+        [shuffled[i], shuffled[j]] = [b, a];
       }
       expect(reduceAll(shuffled)).toEqual(canonical);
     }
@@ -168,8 +170,8 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       await engine.waitForSeq(6);
 
       expect(resyncs).toHaveLength(1);
-      expect(resyncs[0]!.reason).toBe("cursor_expired");
-      expect(resyncs[0]!.error.status).toBe(410);
+      expect(resyncs[0]?.reason).toBe("cursor_expired");
+      expect(resyncs[0]?.error.status).toBe(410);
       expect(syncedCount).toBe(2);
       // Ghost record m2 removed on clean resync; m3/m4/m5 all present.
       expect(engine.store.get("messages", "m2")).toBeUndefined();
@@ -186,8 +188,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
 
     const client = createSpineClient({ socketPath: server.socketPath });
     const resyncs: SyncResyncEvent[] = [];
-    let switchedDoneResolve!: () => void;
-    const switchedDone = new Promise<void>((r) => { switchedDoneResolve = r; });
+    const { promise: switchedDone, resolve: switchedDoneResolve } = Promise.withResolvers<void>();
 
     const engine = createSyncEngine({
       client,
@@ -211,8 +212,8 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
 
       await switchedDone;
       expect(resyncs).toHaveLength(1);
-      expect(resyncs[0]!.reason).toBe("store_epoch_mismatch");
-      expect(resyncs[0]!.previousStore).toBe("store-v1");
+      expect(resyncs[0]?.reason).toBe("store_epoch_mismatch");
+      expect(resyncs[0]?.previousStore).toBe("store-v1");
       expect(engine.storeEpoch).toBe("store-v2");
       expect(engine.store.get("messages", "old-1")).toBeUndefined();
       expect(engine.store.get("messages", "old-2")).toBeUndefined();
@@ -477,8 +478,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
 
     // 4. Resync failure due to missing Scout-Store fails closed and preserves last good baseline state.
     let listPhase = 0;
-    let resyncErrResolve!: (e: Error) => void;
-    const resyncErrPromise = new Promise<Error>((r) => { resyncErrResolve = r; });
+    const { promise: resyncErrPromise, resolve: resyncErrResolve } = Promise.withResolvers<Error>();
     const preserveClient = createSpineClient({
       baseUrl: "http://localhost",
       fetch: async (url) => {
@@ -552,8 +552,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       { body: '{"nodeId":"n","storeEpoch":"B","storeId":"A","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "B" } },
     ]) {
       let headCall = 0;
-      let errResolve!: (e: Error) => void;
-      const errPromise = new Promise<Error>((r) => { errResolve = r; });
+      const { promise: errPromise, resolve: errResolve } = Promise.withResolvers<Error>();
       const resyncHeadClient = createSpineClient({
         baseUrl: "http://localhost",
         fetch: async (url) => {
@@ -599,8 +598,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       'id: store-1:1:9\ndata: {"seq":9,"storeId":42,"storeEpoch":"store-1:1","coll":"messages","id":"poison","op":"upsert","record":{"id":"poison","seq":9,"rev":1}}\n\n',
       'id: store-1:2:9\ndata: {"seq":9,"storeId":"store-1","storeEpoch":2,"coll":"messages","id":"poison","op":"upsert","record":{"id":"poison","seq":9,"rev":1}}\n\n',
     ]) {
-      let errResolve!: (e: Error) => void;
-      const errPromise = new Promise<Error>((r) => { errResolve = r; });
+      const { promise: errPromise, resolve: errResolve } = Promise.withResolvers<Error>();
       let resyncCount = 0;
       const b12Client = createSpineClient({
         baseUrl: "http://localhost",
@@ -640,7 +638,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
 
   test("B4: stop() during bootstrap blocks post-stop publication, concurrent start() is idempotent, and restart across epoch replaces state", async () => {
     // 1. stop() mid-bootstrap prevents publication & onSynced.
-    let releasePage!: () => void;
+    const releasePage = Promise.withResolvers<void>();
     let bootstrapCalls = 0;
     let syncedCount = 0;
     const gatedClient = createSpineClient({
@@ -649,7 +647,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
         const path = new URL(url).pathname;
         if (path === "/v1/spine/messages") {
           bootstrapCalls += 1;
-          await new Promise<void>((r) => { releasePage = r; });
+          await releasePage.promise;
           return new Response(JSON.stringify({ items: [{ id: "m1", rev: 1, seq: 1 }], hasMore: false }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "1", "Scout-Store": "ep-1" },
@@ -676,7 +674,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
 
     // Stop while bootstrap is still awaiting page response, then release the page.
     const stopPromise = engine.stop();
-    releasePage();
+    releasePage.resolve();
     await stopPromise;
     await expect(p1).rejects.toThrow();
 
@@ -748,9 +746,8 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     }
 
     // 4. Generation-scoped hydration guard & waitForSeq isolation across rapid stop + restart.
-    let releaseOldGet!: () => void;
-    let oldGetStartedResolve!: () => void;
-    const oldGetStarted = new Promise<void>((r) => { oldGetStartedResolve = r; });
+    const releaseOldGet = Promise.withResolvers<void>();
+    const { promise: oldGetStarted, resolve: oldGetStartedResolve } = Promise.withResolvers<void>();
     let genPhase = 1;
     const raceClient = createSpineClient({
       baseUrl: "http://localhost",
@@ -766,7 +763,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
         if (path === "/v1/spine/messages/slow-old") {
           oldGetStartedResolve();
           // Intentionally ignore signal so we prove the post-await generation guard blocks mutation!
-          await new Promise<void>((r) => { releaseOldGet = r; });
+          await releaseOldGet.promise;
           return new Response(JSON.stringify({ record: { id: "slow-old", rev: 2, seq: 2, body: "zombie-from-gen1" } }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "2", "Scout-Store": "ep-race" },
@@ -798,7 +795,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     const waitGen2 = raceEngine.waitForSeq(6);
 
     // Release gen 1's slow GET now while gen 2 is active and waiting!
-    releaseOldGet();
+    releaseOldGet.resolve();
     await stopOld;
 
     try {
@@ -811,8 +808,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     }
 
     // 5. Reentrant stop() invoked inside user-supplied getRev() callback blocks stale hydration mutation.
-    let reentrantTriggered!: () => void;
-    const reentrantDone = new Promise<void>((r) => { reentrantTriggered = r; });
+    const { promise: reentrantDone, resolve: reentrantTriggered } = Promise.withResolvers<void>();
     const reentrantClient = createSpineClient({
       baseUrl: "http://localhost",
       fetch: async (url) => {
@@ -839,8 +835,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
         });
       },
     });
-    let reentrantEngine!: ReturnType<typeof createSyncEngine>;
-    reentrantEngine = createSyncEngine({
+    const reentrantEngine = createSyncEngine({
       client: reentrantClient,
       mounted: [{
         collection: "messages",
@@ -865,8 +860,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     let listCalls = 0;
     let streamCalls = 0;
     const errors: Error[] = [];
-    let recoveredResolve!: () => void;
-    const recovered = new Promise<void>((r) => { recoveredResolve = r; });
+    const { promise: recovered, resolve: recoveredResolve } = Promise.withResolvers<void>();
 
     const client = createSpineClient({
       baseUrl: "http://localhost",

@@ -1,3 +1,5 @@
+import { readSyncStatus, resolveSyncSessionId } from "./bridge.ts";
+import { resolveMobileCurrentDirectory, resolveWorkspaceRoot, resolveWorkspacePath, listDirectories, extractProjectName, discoverSessionFiles } from "./workspace.ts";
 import { mobileReadWorker } from "../../../../db/mobile-read.ts";
 import { resolveLegacyWebEntry } from "@openscout/runtime/client";
 // tRPC v11 router for the Bridge server.
@@ -40,10 +42,7 @@ import {
 } from "@openscout/runtime";
 import { requestScoutBrokerJson } from "@openscout/runtime/broker-api";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
-import {
-  readSessionFileScan,
-  readSessionSearch,
-} from "@openscout/runtime/setup";
+import { readSessionSearch } from "@openscout/runtime/setup";
 import {
   loadLocalConfig,
   OPENSCOUT_PORTS,
@@ -159,8 +158,8 @@ import { createArtifactPresentation } from "./artifact-presentation.ts";
 import { getMobileMeshNodes } from "./mobile-mesh-nodes.ts";
 import { getMobileMeshStatus } from "./mobile-mesh-status.ts";
 
-import { readdirSync, realpathSync, statSync } from "fs";
-import { basename, isAbsolute, join, relative, resolve } from "path";
+import { statSync } from "fs";
+import { basename, isAbsolute, resolve } from "path";
 import { homedir } from "os";
 
 // ---------------------------------------------------------------------------
@@ -436,96 +435,6 @@ async function buildMobileEndpointManifest(ctx: BridgeContext) {
 // Helpers (ported from server.ts)
 // ---------------------------------------------------------------------------
 
-function resolveMobileCurrentDirectory(): string {
-  const config = resolveConfig();
-  const configuredRoot = config.workspace?.root;
-  if (!configuredRoot) return process.cwd();
-  try {
-    return resolveWorkspaceRoot(configuredRoot);
-  } catch {
-    return process.cwd();
-  }
-}
-
-function resolveWorkspaceRoot(root: string): string {
-  const expandedRoot = root.replace(/^~/, homedir());
-  return realpathSync(expandedRoot);
-}
-
-function resolveWorkspacePath(root: string, requestedPath?: string): string {
-  const normalizedRoot = resolveWorkspaceRoot(root);
-  const expandedPath = requestedPath?.replace(/^~/, homedir());
-  const candidate = expandedPath
-    ? isAbsolute(expandedPath)
-      ? expandedPath
-      : join(normalizedRoot, expandedPath)
-    : normalizedRoot;
-  const resolvedCandidate = realpathSync(candidate);
-  const rel = relative(normalizedRoot, resolvedCandidate);
-  if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
-    return resolvedCandidate;
-  }
-  throw new Error("Path escapes workspace root");
-}
-
-interface DirectoryEntry {
-  name: string;
-  path: string;
-  markers: string[];
-}
-
-const MARKER_FILES: [string, string][] = [
-  [".git", "git"],
-  ["package.json", "node"],
-  ["Package.swift", "swift"],
-  ["Cargo.toml", "rust"],
-  ["go.mod", "go"],
-  ["pyproject.toml", "python"],
-  ["setup.py", "python"],
-  ["Gemfile", "ruby"],
-  ["build.gradle", "java"],
-  ["pom.xml", "java"],
-  ["CMakeLists.txt", "cpp"],
-  ["Makefile", "make"],
-  [".xcodeproj", "xcode"],
-];
-
-function listDirectories(dirPath: string): DirectoryEntry[] {
-  const entries: DirectoryEntry[] = [];
-  for (const name of readdirSync(dirPath)) {
-    if (name.startsWith(".")) continue;
-    if (name === "node_modules" || name === ".build" || name === "target") continue;
-    const fullPath = join(dirPath, name);
-    try {
-      const stat = statSync(fullPath);
-      if (!stat.isDirectory()) continue;
-      const children = new Set(readdirSync(fullPath));
-      const markers: string[] = [];
-      const seen = new Set<string>();
-      for (const [file, marker] of MARKER_FILES) {
-        const found = file.startsWith(".")
-          ? [...children].some((c) => c.endsWith(file))
-          : children.has(file);
-        if (found && !seen.has(marker)) {
-          markers.push(marker);
-          seen.add(marker);
-        }
-      }
-      entries.push({ name, path: fullPath, markers });
-    } catch {
-      continue;
-    }
-  }
-  return entries.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-function extractProjectName(filePath: string): string {
-  const claudeMatch = filePath.match(/\.claude\/projects\/[^/]*-dev-([^/]+)/);
-  if (claudeMatch?.[1]) return claudeMatch[1];
-  const parts = filePath.split("/");
-  return parts[parts.length - 2] || "unknown";
-}
-
 /**
  * A transcript line carrying words someone said: a Claude user/assistant line
  * with text (not a tool result), or a Codex message item. Cheap substring
@@ -556,22 +465,33 @@ function trimStepInput(input: unknown): unknown {
  * tool call (its input trimmed) or a tool result (its output trimmed).
  * Anything else is null.
  */
+type TranscriptBlock = Record<string, unknown> & { text?: string; content?: string | TranscriptBlock[] };
+type TranscriptEntry = Record<string, unknown> & {
+  message?: TranscriptBlock;
+  payload?: Record<string, unknown> & { name?: string; content?: TranscriptBlock[]; output?: string | TranscriptBlock[] };
+};
+
 function compactTranscriptStepLine(line: string): string | null {
   const claude = line.includes('"type":"user"') || line.includes('"type":"assistant"');
   const codex = line.includes('"type":"response_item"');
   if (!claude && !codex) return null;
   try {
-    const entry = JSON.parse(line) as Record<string, any>;
+    const entry = JSON.parse(line) as TranscriptEntry;
     if (codex) {
       if (entry.type !== "response_item") return null;
       const payload = entry.payload ?? {};
-      const kind = payload.type as string | undefined;
-      if (kind === "message") return line.length > 8000 ? JSON.stringify({ ...entry, payload: { ...payload, content: (payload.content ?? []).map((b: any) => typeof b?.text === "string" ? { ...b, text: b.text.slice(0, 8000) } : b) } }) : line;
+      const kind = payload.type;
+      if (kind === "message") {
+        if (line.length <= 8000) return line;
+        const content = (payload.content ?? []).map(block =>
+          typeof block?.text === "string" ? { ...block, text: block.text.slice(0, 8000) } : block);
+        return JSON.stringify({ ...entry, payload: { ...payload, content } });
+      }
       if (kind === "function_call" || kind === "custom_tool_call" || kind === "local_shell_call") {
         const next = { ...payload };
         if (typeof next.arguments === "string" && next.arguments.length > 2000) next.arguments = next.arguments.slice(0, 2000);
         if (typeof next.input === "string") {
-          const paths = mobilePatchPaths(next.name, next.input);
+          const paths = mobilePatchPaths(next.name ?? "", next.input);
           if (paths.length) next.patchPaths = paths;
           next.input = trimStepText(next.input);
         }
@@ -581,7 +501,7 @@ function compactTranscriptStepLine(line: string): string | null {
         const raw = typeof payload.output === "string"
           ? payload.output
           : Array.isArray(payload.output)
-            ? payload.output.map((b: any) => (typeof b?.text === "string" ? b.text : "")).join("")
+            ? payload.output.map((b) => (typeof b?.text === "string" ? b.text : "")).join("")
             : "";
         const output = trimStepText(raw);
         return JSON.stringify({ type: entry.type, timestamp: entry.timestamp, payload: { ...payload, output } });
@@ -593,14 +513,14 @@ function compactTranscriptStepLine(line: string): string | null {
     const message = entry.message ?? {};
     const content = message.content;
     const blocks = Array.isArray(content)
-      ? content.flatMap<Record<string, unknown>>((block: any) => {
+      ? content.flatMap<Record<string, unknown>>((block) => {
         if (block?.type === "text") return [{ type: "text", text: String(block.text ?? "").slice(0, 8000) }];
         if (block?.type === "tool_use") return [{ type: "tool_use", id: block.id, name: block.name, input: trimStepInput(block.input) }];
         if (block?.type === "tool_result") {
           const raw = typeof block.content === "string"
             ? block.content
             : Array.isArray(block.content)
-              ? block.content.filter((c: any) => c?.type === "text").map((c: any) => c.text).join("\n")
+              ? block.content.filter((c) => c?.type === "text").map((c) => c.text).join("\n")
               : "";
           return [{ type: "tool_result", tool_use_id: block.tool_use_id, is_error: block.is_error === true, lines: raw.split("\n").length, content: trimStepText(raw) }];
         }
@@ -631,102 +551,50 @@ function isTranscriptMessageLine(line: string): boolean {
   if (claude && line.includes('"type":"tool_result"')) return false;
   if (claude && !line.includes('"type":"text"') && !line.includes('"content":"')) return false;
   try {
-    const entry = JSON.parse(line) as Record<string, any>;
+    const entry = JSON.parse(line) as TranscriptEntry;
     if (codex) return entry.type === "response_item" && entry.payload?.type === "message";
     if (entry.type !== "user" && entry.type !== "assistant") return false;
     if (entry.isMeta || entry.isSidechain) return false;
     const content = entry.message?.content;
     if (typeof content === "string") return content.trim().length > 0;
-    return Array.isArray(content) && content.some((block: any) => block?.type === "text" && block.text?.trim());
+    return Array.isArray(content) && content.some((block) => block?.type === "text" && block.text?.trim());
   } catch {
     return false;
   }
 }
 
-interface DiscoveredSession {
-  path: string;
-  project: string;
-  agent: string;
-  modifiedAt: number;
-  sizeBytes: number;
-  lineCount: number;
-  traceSupported: boolean;
-}
-
-async function discoverSessionFiles(
-  maxAgeDays: number,
-  limit: number,
-): Promise<DiscoveredSession[]> {
-  const config = resolveConfig();
-  const workspaceRoot = config.workspace?.root
-    ? resolveWorkspaceRoot(config.workspace.root)
-    : null;
-  const sessions = await readSessionFileScan({
-    home: homedir(),
-    workspaceRoot,
-    maxAgeDays,
-    limit,
-  });
-  return sessions.map((session) => ({
-    ...session,
-    lineCount: 0,
-    traceSupported: supportsHistorySessionSnapshotForPath(session.path, session.agent),
-  }));
-}
-
-// ---------------------------------------------------------------------------
-// Async iterable adapter for bridge.onEvent()
-// ---------------------------------------------------------------------------
-
-/**
- * Converts the callback-based `bridge.onEvent(cb)` into an async iterable
- * that yields SequencedEvents. Respects AbortSignal for cleanup.
- */
-function bridgeEventIterable(
-  bridge: Bridge,
+function events<T extends object>(
+  subscribe: (emit: (event: T) => void) => () => void,
   signal?: AbortSignal,
-): AsyncIterable<SequencedEvent> {
+): AsyncIterable<T> {
   return {
     [Symbol.asyncIterator]() {
-      const buffer: SequencedEvent[] = [];
-      let resolve: (() => void) | null = null;
-      let done = false;
-
-      const unsub = bridge.onEvent((event) => {
-        if (done) return;
+      const buffer: T[] = [];
+      let wake: (() => void) | undefined;
+      let done = signal?.aborted ?? false;
+      const unsubscribe = done ? undefined : subscribe(event => {
         buffer.push(event);
-        if (resolve) {
-          resolve();
-          resolve = null;
-        }
+        wake?.();
       });
-
-      const cleanup = () => {
+      function cleanup() {
+        if (done) return;
         done = true;
-        unsub();
-        // Wake up any pending next() so it can return { done: true }
-        if (resolve) {
-          resolve();
-          resolve = null;
-        }
-      };
-
+        signal?.removeEventListener("abort", cleanup);
+        unsubscribe?.();
+        wake?.();
+      }
       signal?.addEventListener("abort", cleanup, { once: true });
-
       return {
-        async next(): Promise<IteratorResult<SequencedEvent>> {
-          while (true) {
-            if (done) return { done: true, value: undefined };
-            if (buffer.length > 0) {
-              return { done: false, value: buffer.shift()! };
-            }
-            // Wait for next event
-            await new Promise<void>((r) => {
-              resolve = r;
-            });
+        async next(): Promise<IteratorResult<T>> {
+          while (!done) {
+            const value = buffer.shift();
+            if (value !== undefined) return { done: false, value };
+            await new Promise<void>(resolve => { wake = resolve; });
+            wake = undefined;
           }
+          return { done: true, value: undefined };
         },
-        async return(): Promise<IteratorResult<SequencedEvent>> {
+        async return(): Promise<IteratorResult<T>> {
           cleanup();
           return { done: true, value: undefined };
         },
@@ -2217,10 +2085,10 @@ const workspaceRouter = t.router({
     try {
       const root = resolveWorkspaceRoot(configuredRoot);
       return { configured: true as const, root };
-    } catch (err: any) {
+    } catch (err) {
       throw new TRPCError({
         code: "INTERNAL_SERVER_ERROR",
-        message: err.message,
+        message: err instanceof Error ? err.message : String(err),
       });
     }
   }),
@@ -2241,10 +2109,10 @@ const workspaceRouter = t.router({
         const browsePath = resolveWorkspacePath(root, input?.path);
         const entries = listDirectories(browsePath);
         return { root, path: browsePath, entries };
-      } catch (err: any) {
+      } catch (err) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: err.message,
+          message: err instanceof Error ? err.message : String(err),
         });
       }
     }),
@@ -2305,7 +2173,10 @@ const historyRouter = t.router({
       const limit = input?.limit ?? 250;
       const projectFilter = input?.project;
 
-      let sessions = await discoverSessionFiles(maxAgeDays, limit);
+      let sessions = (await discoverSessionFiles(maxAgeDays, limit)).map(session => ({
+        ...session,
+        traceSupported: supportsHistorySessionSnapshotForPath(session.path, session.agent),
+      }));
       if (projectFilter) {
         const filter = projectFilter.toLowerCase();
         sessions = sessions.filter((s) =>
@@ -2378,10 +2249,10 @@ const historyRouter = t.router({
           return { path: input.path, lineCount: page.lineCount, lines: page.lines };
         }
         return { path: input.path, ...page };
-      } catch (err: any) {
+      } catch (err) {
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
-          message: `Cannot read file: ${err.message}`,
+          message: `Cannot read file: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
     }),
@@ -2431,10 +2302,10 @@ const historyRouter = t.router({
           snapshot: replay.snapshot,
           ...(input.includeEvents ? { events: replay.events } : {}),
         };
-      } catch (err: any) {
+      } catch (err) {
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
-          message: `Cannot replay history file: ${err.message}`,
+          message: `Cannot replay history file: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
     }),
@@ -2533,48 +2404,6 @@ const codexDeckRouter = t.router({
 
 // -- Sync -------------------------------------------------------------------
 
-function replaySyncEvents(
-  bridge: Bridge,
-  sessionId: string,
-  lastSeq: number,
-): ReturnType<Bridge["replay"]> {
-  return bridge.replay(sessionId, lastSeq);
-}
-
-function readSyncStatus(
-  bridge: Bridge,
-  sessionId: string,
-): {
-  currentSeq: ReturnType<Bridge["currentSeq"]>;
-  oldestBufferedSeq: ReturnType<Bridge["oldestBufferedSeq"]>;
-} {
-  return {
-    currentSeq: bridge.currentSeq(sessionId),
-    oldestBufferedSeq: bridge.oldestBufferedSeq(sessionId),
-  };
-}
-
-function resolveSyncSessionId(
-  bridge: Bridge,
-  preferredSessionId?: string,
-): string | null {
-  if (preferredSessionId) {
-    return preferredSessionId;
-  }
-
-  let latestSessionId: string | null = null;
-  let latestActivityAt = Number.NEGATIVE_INFINITY;
-
-  for (const session of bridge.getSessionSummaries()) {
-    if (session.lastActivityAt > latestActivityAt) {
-      latestActivityAt = session.lastActivityAt;
-      latestSessionId = session.sessionId;
-    }
-  }
-
-  return latestSessionId;
-}
-
 const syncRouter = t.router({
   replay: procedure
     .input(z.object({ lastSeq: z.number(), sessionId: z.string().optional() }))
@@ -2584,7 +2413,7 @@ const syncRouter = t.router({
         return { events: [] };
       }
 
-      const events = replaySyncEvents(ctx.bridge, sessionId, input.lastSeq);
+      const events = ctx.bridge.replay(sessionId, input.lastSeq);
       return { events };
     }),
 
@@ -2616,7 +2445,7 @@ const tailRouter = t.router({
   events: procedure
     .input(z.object({ sources: z.array(z.string()).optional() }).optional())
     .subscription(async function* ({ input, signal }) {
-      for await (const event of tailEventIterable(signal)) {
+      for await (const event of events<TailEvent>(emit => getTailFanout().subscribe(emit), signal)) {
         if (input?.sources && !input.sources.includes(event.source)) {
           continue;
         }
@@ -2624,55 +2453,6 @@ const tailRouter = t.router({
       }
     }),
 });
-
-
-function tailEventIterable(signal?: AbortSignal): AsyncIterable<TailEvent> {
-  return {
-    [Symbol.asyncIterator]() {
-      const buffer: TailEvent[] = [];
-      let resolve: (() => void) | null = null;
-      let done = false;
-
-      const unsub = getTailFanout().subscribe((event) => {
-        if (done) return;
-        buffer.push(event);
-        if (resolve) {
-          resolve();
-          resolve = null;
-        }
-      });
-
-      const cleanup = () => {
-        done = true;
-        unsub();
-        if (resolve) {
-          resolve();
-          resolve = null;
-        }
-      };
-
-      signal?.addEventListener("abort", cleanup, { once: true });
-
-      return {
-        async next(): Promise<IteratorResult<TailEvent>> {
-          while (true) {
-            if (done) return { done: true, value: undefined };
-            if (buffer.length > 0) {
-              return { done: false, value: buffer.shift()! };
-            }
-            await new Promise<void>((r) => {
-              resolve = r;
-            });
-          }
-        },
-        async return(): Promise<IteratorResult<TailEvent>> {
-          cleanup();
-          return { done: true, value: undefined };
-        },
-      };
-    },
-  };
-}
 
 
 export const bridgeRouter = t.router({
@@ -2829,7 +2609,7 @@ export const bridgeRouter = t.router({
   events: procedure
     .input(z.object({ sessionId: z.string().optional() }).optional())
     .subscription(async function* ({ input, ctx, signal }) {
-      for await (const event of bridgeEventIterable(ctx.bridge, signal)) {
+      for await (const event of events<SequencedEvent>(emit => ctx.bridge.onEvent(emit), signal)) {
         // Filter by sessionId if provided
         if (input?.sessionId) {
           const eventSessionId = getEventSessionId(event);

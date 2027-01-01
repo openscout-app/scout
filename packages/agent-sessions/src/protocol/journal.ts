@@ -344,7 +344,7 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
       indexById.set(incoming.id, messages.length);
       messages.push(incoming);
     } else {
-      const existing = messages[idx]!;
+      const existing = messages[idx];
       if (existing.clientMessageId && incoming.clientMessageId && existing.clientMessageId !== incoming.clientMessageId) {
         throw new RangeError(
           `Message ${incoming.id} conflicts on clientMessageId (${existing.clientMessageId} vs ${incoming.clientMessageId}).`,
@@ -370,14 +370,15 @@ export function restoreJournalState(snapshot: JournalSnapshot): JournalState {
     const sub = snapshotNormalizedValue(raw);
     if (isActive(sub)) {
       const matchedId = idByClientId.get(sub.clientMessageId);
-      const matched = matchedId !== undefined ? messages[indexById.get(matchedId)!] : undefined;
+      const index = matchedId === undefined ? undefined : indexById.get(matchedId);
+      const matched = index === undefined ? undefined : messages[index];
       submissions[sub.clientMessageId] = matched ? landFromMessage(sub, matched) : sub;
     } else if (sub.state === "landed") {
       const targetIdx = indexById.get(sub.messageId);
       if (targetIdx === undefined) {
         throw new RangeError(`Landed submission ${sub.clientMessageId} references missing message ${sub.messageId}.`);
       }
-      const target = messages[targetIdx]!;
+      const target = messages[targetIdx];
       if (target.clientMessageId && target.clientMessageId !== sub.clientMessageId) {
         throw new RangeError(
           `Landed submission ${sub.clientMessageId} conflicts with message ${target.id} clientMessageId ${target.clientMessageId}.`,
@@ -431,7 +432,7 @@ export function reduceJournal(state: JournalState, entry: JournalEntry): Journal
       const idx = state.session.turns.findIndex((turn) => turn.id === turnId);
       const turns = [...state.session.turns];
       if (idx >= 0) {
-        const existing = turns[idx]!;
+        const existing = turns[idx];
         turns[idx] = {
           ...existing,
           status,
@@ -469,7 +470,7 @@ export function reduceJournal(state: JournalState, entry: JournalEntry): Journal
       let currentTurnId = state.session.currentTurnId;
 
       if (turnIdx >= 0) {
-        const turn = turns[turnIdx]!;
+        const turn = turns[turnIdx];
         const blockIdx = turn.blocks.findIndex((item) => item.block.id === block.id);
         const blocks = [...turn.blocks];
         if (blockIdx >= 0) blocks[blockIdx] = blockState;
@@ -708,8 +709,8 @@ export function deriveTimeline(state: JournalState): TimelineItem[] {
   const items: TimelineItem[] = [];
 
   for (const turn of turns) {
-    while (unattachedIdx < unattached.length && unattached[unattachedIdx]!.at <= turn.startedAt) {
-      items.push({ kind: "message", message: unattached[unattachedIdx]! });
+    while (unattachedIdx < unattached.length && unattached[unattachedIdx].at <= turn.startedAt) {
+      items.push({ kind: "message", message: unattached[unattachedIdx] });
       unattachedIdx += 1;
     }
 
@@ -720,11 +721,11 @@ export function deriveTimeline(state: JournalState): TimelineItem[] {
 
     const turnMessages = messagesByTurn.get(turn.id) ?? [];
     for (let i = 0; i < turnMessages.length; i += 1) {
-      const message = turnMessages[i]!;
+      const message = turnMessages[i];
       entries.push({ order: message.index, tie: 0, seq: i, item: { kind: "message", message } });
     }
     for (let i = 0; i < turn.blocks.length; i += 1) {
-      const block = turn.blocks[i]!;
+      const block = turn.blocks[i];
       entries.push({ order: block.block.index, tie: 1, seq: i, item: { kind: "block", turnId: turn.id, block } });
     }
 
@@ -733,7 +734,7 @@ export function deriveTimeline(state: JournalState): TimelineItem[] {
   }
 
   while (unattachedIdx < unattached.length) {
-    items.push({ kind: "message", message: unattached[unattachedIdx]! });
+    items.push({ kind: "message", message: unattached[unattachedIdx] });
     unattachedIdx += 1;
   }
 

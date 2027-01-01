@@ -1,10 +1,7 @@
 import { scoutBrokerPaths, type VercelBoardConnectionStatus, type VercelBoardMessagesResponse } from "@openscout/protocol";
-import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
-import { resolveBrokerControlUrl } from "@openscout/runtime/local-config";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { isLoopbackBoardUrl, runVercelBoardCommand } from "./vercel-board.ts";
+import { requestBoard, isLoopbackBoardUrl, runVercelBoardCommand } from "./vercel-board.ts";
 
 export const BOARD_SUBCOMMANDS = new Set([
   "connect",
@@ -161,26 +158,26 @@ export function formatBoardSnapshot(snapshot: BoardSnapshotPayload): string {
   for (const channelView of channels) {
     lines.push("");
     const roots = channelView.messages.filter(message => !message.re && !message.deleted);
-    const tasks = roots.filter(message => Boolean(message.task));
+    const tasks = roots.filter((message): message is typeof message & { task: NonNullable<typeof message.task> } => Boolean(message.task));
     const posts = roots.filter(message => !message.task);
 
     if (tasks.length) {
       const counts = new Map<string, number>();
       for (const task of tasks) {
-        const state = task.task!.state;
+        const state = task.task.state;
         counts.set(state, (counts.get(state) ?? 0) + 1);
       }
       const summary = [...counts.entries()].map(([state, count]) => `${count} ${state}`).join(", ");
       lines.push(`#${channelView.channel} (${summary})`);
       for (const message of tasks.slice(-10)) {
-        const state = message.task!.state;
+        const state = message.task.state;
         const agent = message.labels?.["scout.agent"];
         const mode = message.labels?.["scout.mode"];
         const assurance = message.labels?.["scout.assurance"];
         const title = summarizeOneLine(message.text.split("\n")[0] ?? message.text, 90);
         const meta = [agent, mode, assurance].filter(Boolean).join(" · ");
         lines.push(`  #${message.id} [${state}]${meta ? ` (${meta})` : ""} ${title}`);
-        const detail = message.task!.result ?? message.task!.reason;
+        const detail = message.task.result ?? message.task.reason;
         if (detail) lines.push(`      ${summarizeOneLine(detail, 140)}`);
       }
     }
@@ -231,7 +228,7 @@ export function formatAllBoardsSummary(connections: readonly VercelBoardConnecti
 }
 
 export async function runBoardCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.length && BOARD_SUBCOMMANDS.has(args[0]!)) {
+  if (args.length && BOARD_SUBCOMMANDS.has(args[0])) {
     await runVercelBoardCommand(context, args);
     return;
   }
@@ -246,7 +243,7 @@ export async function runBoardCommand(context: ScoutCommandContext, args: string
   let limit = 15;
 
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--all") { showAll = true; continue; }
     if (arg === "--channel") {
       const value = args[++i];
@@ -274,25 +271,7 @@ export async function runBoardCommand(context: ScoutCommandContext, args: string
     throw new ScoutCliError(`Unexpected argument ${arg}. See scout board --help.`);
   }
 
-  const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
-  const socketPath = context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || resolveBrokerSocketPathForBaseUrl(baseUrl);
-  const fetchJson = async <T>(path: string): Promise<T> => {
-    try {
-      return await requestScoutBrokerJson<T>(baseUrl, path, {
-        method: "GET",
-        socketPath,
-        signal: AbortSignal.timeout(20_000),
-      });
-    } catch (error) {
-      if (!(error instanceof ScoutBrokerHttpError)) {
-        throw new ScoutCliError(`Could not reach the Scout broker at ${baseUrl}${socketPath ? ` or ${socketPath}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      let payload: Record<string, any> = {};
-      try { payload = JSON.parse(error.body) ?? {}; } catch {}
-      throw new ScoutCliError([payload.message ?? payload.error ?? `Broker returned HTTP ${error.status}`, ...(payload.fix ? [`Fix: ${payload.fix}`] : [])].join("\n"));
-    }
-  };
-
+  const fetchJson = <T>(path: string) => requestBoard<T>(context, "GET", path, 20_000);
   const statusPayload = await fetchJson<{ connections?: VercelBoardConnectionStatus[] }>(scoutBrokerPaths.v1.vercelBoardStatus);
   const connections = statusPayload.connections ?? [];
 

@@ -46,7 +46,7 @@ function makeContext(homeDir: string): {
       writeText(text: string) {
         texts.push(text);
       },
-      writeValue(value: unknown, format: (v: any) => string) {
+      writeValue<T>(value: T, format: (v: T) => string) {
         values.push(value);
         texts.push(format(value));
       },
@@ -189,8 +189,8 @@ describe("scout setup telemetry end-to-end with isolated temp home", () => {
     expect(existsSync(claudePath)).toBe(false);
 
     const plan = planTelemetrySetup({ homeDir: home });
-    expect(plan.targets[0]!.diff).toContain("+[otel]");
-    expect(plan.targets[1]!.diff).toContain("CLAUDE_CODE_ENABLE_TELEMETRY");
+    expect(plan.targets[0].diff).toContain("+[otel]");
+    expect(plan.targets[1].diff).toContain("CLAUDE_CODE_ENABLE_TELEMETRY");
     expect(existsSync(codexPath)).toBe(false);
     expect(existsSync(claudePath)).toBe(false);
     expect(renderUnifiedDiff("same.txt", "a\n", "a\n")).toBe("");
@@ -213,8 +213,8 @@ describe("scout setup telemetry end-to-end with isolated temp home", () => {
     const firstApply = applyTelemetrySetup({ homeDir: home });
     expect(firstApply.configured).toBe(true);
     expect(firstApply.targets.every((t) => t.applied)).toBe(true);
-    expect(firstApply.targets[0]!.backupPath).toBe(`${codexPath}.bak`);
-    expect(firstApply.targets[1]!.backupPath).toBe(`${claudePath}.bak`);
+    expect(firstApply.targets[0].backupPath).toBe(`${codexPath}.bak`);
+    expect(firstApply.targets[1].backupPath).toBe(`${claudePath}.bak`);
 
     expect(readFileSync(`${codexPath}.bak`, "utf8")).toBe(origCodex);
     expect(readFileSync(`${claudePath}.bak`, "utf8")).toBe(origClaude);

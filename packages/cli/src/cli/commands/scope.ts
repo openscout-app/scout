@@ -13,7 +13,7 @@ import {
 } from "@openscout/runtime";
 import { openMemoryStore } from "@openscout/runtime/memory";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 
   const SCOPE_USAGE_LINES = `Usage:
   scout scope validate <expr> [--json]
@@ -57,7 +57,7 @@ function takeFlags(rawArgs: string[]): {
   let limit: number | undefined;
 
   for (let i = 0; i < args.length; i += 1) {
-    const token = args[i]!;
+    const token = args[i];
     if (token === "--json") {
       json = true;
     } else if (token === "--force") {
@@ -184,7 +184,7 @@ export async function runScopeCommand(context: ScoutCommandContext, rawArgs: str
     if (!expr) throw new ScoutCliError("Usage: scout scope match <expr> [--limit <n>] [--json]");
     const parsed = parseScope(expr, loadedTax.taxonomy);
     if (!parsed.ok) {
-      const first = parsed.errors[0]!;
+      const first = parsed.errors[0];
       throw new ScoutCliError(first.suggestion ? `${first.message} Did you mean "${first.suggestion}"?` : first.message);
     }
     const ghMirror = openGitHubMirrorStore();
@@ -222,7 +222,7 @@ export async function runScopeCommand(context: ScoutCommandContext, rawArgs: str
         );
         return;
       }
-      const counts = sliced.live.counts!;
+      const counts = required(sliced.live.counts, "sliced.live.counts");
       const lines = [
         `Scope: ${sliced.normalizedScope}  (stateHash: ${sliced.stateHash})`,
         `Matched: ${counts.prs} PR(s), ${counts.issues} issue(s), ${counts.memories} memor${counts.memories === 1 ? "y" : "ies"}`,

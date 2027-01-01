@@ -257,13 +257,13 @@ export function allocateProvisionalAgentName(
 
   const start = Math.abs(options.startIndex ?? 0) % pool.length;
   for (let offset = 0; offset < pool.length; offset += 1) {
-    const candidate = pool[(start + offset) % pool.length]!;
+    const candidate = pool[(start + offset) % pool.length];
     if (!taken.has(candidate)) {
       return candidate;
     }
   }
 
-  const anchor = pool[start]!;
+  const anchor = pool[start];
   let suffix = 2;
   while (taken.has(`${anchor}-${suffix}`)) {
     suffix += 1;

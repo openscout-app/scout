@@ -132,7 +132,7 @@ air._airplay._tcp                               TXT     "model=Mac14,2"
       host: "arts-mini-2.local",
       port: 7000,
     });
-    expect(adverts[0]!.txt).toMatchObject({ model: "Mac16,10", flags: "0x204" });
+    expect(adverts[0].txt).toMatchObject({ model: "Mac16,10", flags: "0x204" });
     expect(adverts[1]).toMatchObject({ instanceName: "air", host: "air.local" });
   });
 
@@ -196,7 +196,7 @@ describe("browseLanServices", () => {
     });
 
     expect(services).toHaveLength(1);
-    expect(services[0]!.addresses).toEqual(["192.168.1.23", "100.101.102.103"]);
+    expect(services[0].addresses).toEqual(["192.168.1.23", "100.101.102.103"]);
   });
 
   test("ignores a service type it cannot parse", async () => {

@@ -41,9 +41,6 @@ export type SpineBrokerContextScope = "directory" | "identity" | "agents" | "con
 
 export const SPINE_RESYNC_BACKOFF_MS = [100, 200, 400, 1000] as const;
 export const DEFAULT_SPINE_PAGE_SIZE = 250;
-export const DEFAULT_BOUNDED_MESSAGE_LIMIT = 200;
-export const DEFAULT_BOUNDED_FLIGHT_LIMIT = 200;
-export const DEFAULT_BOUNDED_INVOCATION_LIMIT = 200;
 const MAX_SPINE_HYDRATE_MESSAGE_BYTES = 2 * 1024 * 1024;
 const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
 const ACTIVE_FLIGHT_STATE_SET = new Set<string>(ACTIVE_FLIGHT_STATES);
@@ -69,7 +66,7 @@ async function mapWithConcurrency<T, R>(
       if (current >= items.length) return;
       nextIndex += 1;
       try {
-        results[current] = await fn(items[current]!, current);
+        results[current] = await fn(items[current], current);
       } catch (error) {
         failed = true;
         throw error;
@@ -626,8 +623,8 @@ export async function loadSpineScopedContext(
   let localNode = head.nodeId ? nodes[head.nodeId] : undefined;
   if (!localNode) {
     const nodeList = Object.values(nodes);
-    if (nodeList.length === 1 && (!head.nodeId || nodeList[0]!.id === head.nodeId)) {
-      localNode = nodeList[0]!;
+    if (nodeList.length === 1 && (!head.nodeId || nodeList[0].id === head.nodeId)) {
+      localNode = nodeList[0];
     } else if (head.nodeId) {
       localNode = {
         id: head.nodeId,
@@ -1498,6 +1495,7 @@ export async function waitForSpineFlight(
   let observedGenerationFloor = 0;
   const supersededAtGeneration = new Map<string, number>();
   let awaitedReplacement: { flightId: string; generation: number; chainIds: Set<string> } | null = null;
+  const onReplacementChain = (id: string) => awaitedReplacement?.chainIds.has(id) ?? false;
   let hasTrackedFlight = false;
   let handedOffFromFlightId: string | undefined;
 
@@ -1546,7 +1544,7 @@ export async function waitForSpineFlight(
   const sleepSnapshotExhaustionBackoff = async (): Promise<void> => {
     const delayMs = SNAPSHOT_EXHAUSTION_BACKOFF_MS[
       Math.min(consecutiveSnapshotExhaustions, SNAPSHOT_EXHAUSTION_BACKOFF_MS.length - 1)
-    ]!;
+    ];
     consecutiveSnapshotExhaustions += 1;
     await sleepWithDeadline(delayMs, options.signal, deadline, makeTimeoutError);
   };
@@ -1905,12 +1903,10 @@ export async function waitForSpineFlight(
     // Authoritative list supersession mapping overrides any stale pre-list GET target,
     // and obsolete lower-generation targets are discarded once currentFloor advances!
     const sourceId = preferredTarget?.sourceFlightId || currentFlightId;
-    const rawExplicitTarget =
-      (sourceId && supersededTargets.has(sourceId)
-        ? { flightId: supersededTargets.get(sourceId)!, generation: currentFloor }
-        : null)
-      ?? preferredTarget
-      ?? awaitedReplacement;
+    const replacementId = sourceId ? supersededTargets.get(sourceId) : undefined;
+    const rawExplicitTarget = replacementId !== undefined
+      ? { flightId: replacementId, generation: currentFloor }
+      : preferredTarget ?? awaitedReplacement;
     const explicitTarget =
       rawExplicitTarget && rawExplicitTarget.generation >= currentFloor
         ? rawExplicitTarget
@@ -1964,8 +1960,8 @@ export async function waitForSpineFlight(
           return left.index - right.index;
         });
         return {
-          flight: candidates[0]!.flight,
-          generation: candidates[0]!.generation,
+          flight: candidates[0].flight,
+          generation: candidates[0].generation,
           sawSuperseded,
           snapshotExhausted: false,
           meta: snapshotMeta,
@@ -2000,7 +1996,7 @@ export async function waitForSpineFlight(
 
     if (replacementId !== null) {
       let targetForList: { sourceFlightId?: string; flightId: string; generation: number } | null = null;
-      const onAwaitedChain = Boolean(awaitedReplacement && awaitedReplacement.chainIds.has(candidate.id));
+      const onAwaitedChain = onReplacementChain(candidate.id);
       if (!hasTrackedFlight || candidate.id === currentFlightId || candidateGeneration > trackedGeneration || onAwaitedChain) {
         recordObservedGeneration(candidateGeneration);
         recordFlightSupersededAt(candidate.id, candidateGeneration);
@@ -2119,9 +2115,8 @@ export async function waitForSpineFlight(
 
     try {
       if (!currentFlightId && trackedInvocationId) {
-        const listed = await runWithBudget((signal) =>
-          findLatestInvocationFlight(trackedInvocationId!, signal),
-        );
+        const invocationId = trackedInvocationId;
+        const listed = await runWithBudget(signal => findLatestInvocationFlight(invocationId, signal));
         fetchedFlight = listed.flight;
         fetchedGeneration = listed.generation;
         fetchedFromList = true;
@@ -2168,9 +2163,8 @@ export async function waitForSpineFlight(
         }
         // Authoritative Spine record-not-found 404 for this flight ID.
         if (!exactFlight && trackedInvocationId) {
-          const listed = await runWithBudget((signal) =>
-            findLatestInvocationFlight(trackedInvocationId!, signal),
-          );
+          const invocationId = trackedInvocationId;
+          const listed = await runWithBudget(signal => findLatestInvocationFlight(invocationId, signal));
           fetchedFromList = true;
           stepSnapshotExhausted = listed.snapshotExhausted;
           pointMeta = listed.meta;
@@ -2197,7 +2191,7 @@ export async function waitForSpineFlight(
 
     const reconciled = fetchedFlight
       ? await runWithBudget((signal) =>
-        reconcileInvocationFlight(fetchedFlight!, fetchedGeneration, signal, fetchedFromList),
+        reconcileInvocationFlight(fetchedFlight, fetchedGeneration, signal, fetchedFromList),
       )
       : { flight: null, generation: 0, snapshotExhausted: stepSnapshotExhausted };
     if (reconciled.snapshotExhausted) {
@@ -2344,9 +2338,7 @@ export async function waitForSpineFlight(
           }
         } else if (trackedInvocationId && candidate.invocationId === trackedInvocationId) {
           const isAwaitedChainUpdate =
-            Boolean(awaitedReplacement)
-            && candidateGeneration >= observedGenerationFloor
-            && awaitedReplacement!.chainIds.has(candidate.id);
+            candidateGeneration >= observedGenerationFloor && onReplacementChain(candidate.id);
           // Only accept a handoff to a different flight if generation is monotonic
           // (or an intermediate flight on the awaited supersession chain was updated/retargeted).
           if (!isAwaitedChainUpdate && !canAdoptReplacementFlight(candidate, candidateGeneration)) {
@@ -2430,7 +2422,7 @@ export async function waitForSpineFlight(
       const attempt = consecutiveResyncs + 1;
       const delayMs = SPINE_RESYNC_BACKOFF_MS[
         Math.min(consecutiveResyncs, SPINE_RESYNC_BACKOFF_MS.length - 1)
-      ]!;
+      ];
       consecutiveResyncs += 1;
       options.onResyncBackoff?.({ attempt, delayMs, reason: resyncReason });
       await sleepWithDeadline(delayMs, options.signal, deadline, makeTimeoutError);

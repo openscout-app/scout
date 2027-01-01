@@ -37,7 +37,10 @@ async function run(args: string[], mode: ScoutOutputMode = "json", env: NodeJS.P
   return lines.join("\n");
 }
 
-async function json<T = any>(args: string[]): Promise<T> {
+type Entry = { id: string; body: string; scope: string; title: string; trust: string; updatedAt: number; ttlAt: number };
+type History = { mutations: { mutationId: string; afterRevision: string; undoable: boolean }[] };
+type Batch = { batch: { proposals: { id: string }[] }; written: boolean; outputPath: string };
+async function json<T = Record<string, unknown>>(args: string[]): Promise<T> {
   return JSON.parse(await run(args)) as T;
 }
 
@@ -74,20 +77,20 @@ describe("scout memory", () => {
 
   test("history filters, guarded undo and terminal-only redaction", async () => {
     const put = ["put", "--scope", "operator", "--title", "Note", "--body", "orchard"];
-    const { id } = await json(put);
+    const { id } = await json<Entry>(put);
     await json(["forget", id]);
     const history = ["history", "--scope", "operator", "--id", id, "--limit", "1"];
-    const { mutations } = await json(history);
+    const { mutations } = await json<History>(history);
     expect(mutations).toHaveLength(1);
     const { mutationId, afterRevision } = mutations[0];
     await expect(run(["redact", mutationId], "json", { AI_AGENT: "1" }, true)).rejects.toThrow(/operator terminal/);
     expect((await json(["undo", mutationId, "--if-revision", afterRevision])).forgottenAt).toBeNull();
     await json(["forget", id]);
-    const target = (await json(history)).mutations[0].mutationId;
+    const target = (await json<History>(history)).mutations[0].mutationId;
     await run(["redact", target], "json", {}, true);
     await expect(run(["undo", target])).rejects.toThrow(/redacted/);
     await json([...put, "--no-undo"]);
-    expect((await json(["history"])).mutations[0].undoable).toBe(false);
+    expect((await json<History>(["history"])).mutations[0].undoable).toBe(false);
   });
 
   test("policy requires a direct terminal, not claimed identities or a TTY inside a turn", async () => {
@@ -149,7 +152,7 @@ describe("scout memory", () => {
     writeFileSync(input, JSON.stringify([{ ...draft, ["__proto__"]: {} }]));
     await expect(run([...from, "--write"])).rejects.toThrow(/unknown fields/);
     writeFileSync(input, JSON.stringify(draft));
-    const preview = await json([...from, "--json"]);
+    const preview = await json<Batch>([...from, "--json"]);
     expect(preview).toMatchObject({ dryRun: true, written: false, outputPath: null });
     expect(preview.batch.proposals[0].id).toBe(draft.id);
     writeFileSync(input, JSON.stringify([draft, { ...draft, id: "extra" }]));
@@ -159,7 +162,7 @@ describe("scout memory", () => {
     expect(plain).not.toMatch(/[\x1b\u202e\u2066]/);
     expect(readdirSync(dir)).toEqual(["draft.json"]);
     writeFileSync(input, JSON.stringify(preview.batch));
-    const result = await json([...from, "--write", "--json"]);
+    const result = await json<Batch>([...from, "--write", "--json"]);
     expect(result.written).toBe(true);
     expect(JSON.parse(readFileSync(result.outputPath, "utf8"))).toEqual(result.batch);
     expect((await json(["proposals", "--scope", scope, "--json"])).proposals).toEqual(result.batch.proposals);
@@ -168,12 +171,12 @@ describe("scout memory", () => {
     expect(list).toMatch(/id.*keep_clue.*Note.*evidence: 1.*expires:/);
     expect(list).not.toMatch(/[\x1b\u202e\u2066]/);
     expect(list).toContain("Note���[2J");
-    expect(await json([...from, "--write"])).toMatchObject({ written: false, skipped: 1 });
+    expect(await json<Batch>([...from, "--write"])).toMatchObject({ written: false, skipped: 1 });
     expect(existsSync(join(dir, "cache"))).toBe(false);
   });
 
   test("dream without --from mines local entries and reports the queued path", async () => {
-    await json(["put", "--scope", "room:demo", "--title", "Note", "--body", "Text", "--ttl-hours", "1"]);
+    await json<Entry>(["put", "--scope", "room:demo", "--title", "Note", "--body", "Text", "--ttl-hours", "1"]);
     const output = await run(["dream", "--scope", "room:demo", "--write"], "plain");
     expect(output).toContain("promote_concept");
     expect(output).toContain(join(dir, "memory", "proposals", "dream-"));
@@ -205,8 +208,8 @@ describe("scout memory", () => {
     expect(existsSync(join(dir, "cache"))).toBe(false);
     rmSync(legacy);
     const project = ["radar", "--scope", "project:demo"];
-    const entry = await json(["put", "--scope", "project:demo", "--title", "Note", "--body", "private π", "--ttl-hours", "1"]);
-    const page = await json([...project, "--json"]);
+    const entry = await json<Entry>(["put", "--scope", "project:demo", "--title", "Note", "--body", "private π", "--ttl-hours", "1"]);
+    const page = await json<{ nextCursor: string; bytes: number }>([...project, "--json"]);
     expect(page).toMatchObject({ scope: entry.scope, nextCursor: String(entry.updatedAt), truncated: false,
       headers: [{ pointer: entry.id, title: entry.title, trust: entry.trust, updatedAt: entry.updatedAt,
         bytes: Buffer.byteLength(entry.body), expiresAt: entry.ttlAt }] });
@@ -219,7 +222,7 @@ describe("scout memory", () => {
     expect(plain).toContain(`nextCursor=${entry.updatedAt}`);
     expect(plain).toContain(`pointer=${entry.id}`);
     expect(plain).not.toContain("hostId=");
-    await json(["put", "--scope", "project:demo", "--title", "Another", "--body", "another"]);
+    await json<Entry>(["put", "--scope", "project:demo", "--title", "Another", "--body", "another"]);
     const limited = await json([...project, "--max-headers=1"]);
     expect(limited.headers).toHaveLength(1);
     expect(limited.truncated).toBe(true);
@@ -276,7 +279,7 @@ describe("scout memory", () => {
     expect(readdirSync(dir)).toEqual([]);
     const legacy = seedLegacy();
     const original = readFileSync(legacy);
-    const preview = await json(["migrate", "--json"]);
+    const preview = await json<{ sample: unknown[]; failures: {reason:string}[] }>(["migrate", "--json"]);
     expect(preview).toMatchObject({
       found: true, dryRun: true, total: 7, written: 6, skipped: 0, failed: 1, markerPath: null,
       entriesDir: join(dir, "memory", "entries"),
@@ -298,7 +301,7 @@ describe("scout memory", () => {
   test("migrate --apply keeps the backup and never overwrites an exported entry", async () => {
     const legacy = seedLegacy();
     const original = readFileSync(legacy);
-    const report = await json(["migrate", "--apply", "--json"]);
+    const report = await json<{ entriesDir: string }>(["migrate", "--apply", "--json"]);
     expect(report).toMatchObject({ dryRun: false, written: 6, skipped: 0, failed: 1, markerPath: null, backupPath: legacy });
     const file = join(report.entriesDir, "operator", "mem_1.md");
     const text = readFileSync(file, "utf8");
@@ -315,7 +318,7 @@ describe("scout memory", () => {
     expect(await json(["rebuild"])).toMatchObject({ indexed: 0, skipped: [] });
     expect(readdirSync(join(dir, "memory"))).toEqual(["memory.sqlite"]);
     await json(["migrate", "--apply"]);
-    await json(["list"]);
+    await json<{ entries: Entry[] }>(["list"]);
     const cachePath = join(dir, "cache", "memory", "index.sqlite");
     expect(existsSync(cachePath)).toBe(true);
     rmSync(join(dir, "cache"), { recursive: true });
@@ -325,57 +328,57 @@ describe("scout memory", () => {
       indexed: 6, cachePath, skipped: [{ file, reason: expect.any(String) }],
     });
     expect(existsSync(cachePath)).toBe(true);
-    expect((await json(["search", "Legacy"])).hits).toHaveLength(6);
+    expect((await json<{ hits: Entry[] }>(["search", "Legacy"])).hits).toHaveLength(6);
     expect(await run(["rebuild"], "plain")).toContain(`${file}: `);
   });
 
   test("put, list and search distinguish repo, workspace and room scopes with the same slug", async () => {
     const scopes = ["repo:demo", "repo:demo/scout", "workspace:demo", "room:demo"];
-    for (const scope of scopes) await json(["put", "--scope", scope, "--title", "Shared", "--body", "Note"]);
+    for (const scope of scopes) await json<Entry>(["put", "--scope", scope, "--title", "Shared", "--body", "Note"]);
     for (const scope of scopes) {
-      expect((await json(["list", "--scope", scope])).entries).toMatchObject([{ scope }]);
-      expect((await json(["search", "Shared", "--scope", scope])).hits).toMatchObject([{ scope }]);
+      expect((await json<{ entries: Entry[] }>(["list", "--scope", scope])).entries).toMatchObject([{ scope }]);
+      expect((await json<{ hits: Entry[] }>(["search", "Shared", "--scope", scope])).hits).toMatchObject([{ scope }]);
     }
   });
 
   test("put, get, list and search round-trip through Markdown and the index", async () => {
-    const entry = await json(["put", "--scope", "project:scout", "--title", "Dev ports", "--body", "Runtime on 24400.",
+    const entry = await json<Entry>(["put", "--scope", "project:scout", "--title", "Dev ports", "--body", "Runtime on 24400.",
       "--tags", "ports,dev", "--pinned", "--source", "commit abc123", "--trust", "receipt"]);
     expect(entry).toMatchObject({ scope: "project:scout", title: "Dev ports", tags: ["ports", "dev"], pinned: true, trust: "receipt", sourceRef: "commit abc123" });
 
     expect(await json(["get", entry.id])).toEqual({ ...entry, revision: expect.stringMatching(/^[a-f0-9]{64}$/) });
-    expect((await json(["list", "--scope", "project:scout"])).entries.map((e: any) => e.id)).toEqual([entry.id]);
-    expect((await json(["list", "--scope", "operator"])).entries).toEqual([]);
-    const search = await json(["search", "runtime", "24400", "--limit", "5"]);
+    expect((await json<{ entries: Entry[] }>(["list", "--scope", "project:scout"])).entries.map((e) => e.id)).toEqual([entry.id]);
+    expect((await json<{ entries: Entry[] }>(["list", "--scope", "operator"])).entries).toEqual([]);
+    const search = await json<{ hits: Entry[]; query: string }>(["search", "runtime", "24400", "--limit", "5"]);
     expect(search.query).toBe("runtime 24400");
-    expect(search.hits.map((h: any) => h.id)).toEqual([entry.id]);
+    expect(search.hits.map((h) => h.id)).toEqual([entry.id]);
   });
 
   test("--ttl-hours sets an expiry", async () => {
     const before = Date.now();
-    const entry = await json(["put", "--scope", "operator", "--title", "t", "--body", "b", "--ttl-hours", "2"]);
+    const entry = await json<Entry>(["put", "--scope", "operator", "--title", "t", "--body", "b", "--ttl-hours", "2"]);
     expect(entry.ttlAt).toBeGreaterThanOrEqual(before + 2 * 3_600_000);
   });
 
   test("supersede and forget", async () => {
-    const old = await json(["put", "--scope", "operator", "--title", "Editor", "--body", "vim"]);
-    const { revision } = await json(["get", old.id]);
-    const result = await json(["supersede", old.id, "--if-revision", revision, "--title", "Editor", "--body", "helix", "--source", "operator"]);
+    const old = await json<Entry>(["put", "--scope", "operator", "--title", "Editor", "--body", "vim"]);
+    const { revision } = await json<{ revision: string }>(["get", old.id]);
+    const result = await json<{ entry: Entry; superseded: { supersededBy: string } }>(["supersede", old.id, "--if-revision", revision, "--title", "Editor", "--body", "helix", "--source", "operator"]);
     expect(result.superseded.supersededBy).toBe(result.entry.id);
-    expect((await json(["list"])).entries.map((e: any) => e.id)).toEqual([result.entry.id]);
-    expect((await json(["list", "--include-superseded"])).entries.length).toBe(2);
-    expect((await json(["search", "vim", "--include-superseded"])).hits.map((h: any) => h.id)).toEqual([old.id]);
+    expect((await json<{ entries: Entry[] }>(["list"])).entries.map((e) => e.id)).toEqual([result.entry.id]);
+    expect((await json<{ entries: Entry[] }>(["list", "--include-superseded"])).entries.length).toBe(2);
+    expect((await json<{ hits: Entry[] }>(["search", "vim", "--include-superseded"])).hits.map((h) => h.id)).toEqual([old.id]);
 
     await expect(run(["forget", result.entry.id, "--if-revision", revision])).rejects.toThrow(/read it again/);
     const forgotten = await json(["forget", result.entry.id]);
     expect(forgotten.forgottenAt).toEqual(expect.any(Number));
-    expect((await json(["list"])).entries).toEqual([]);
+    expect((await json<{ entries: Entry[] }>(["list"])).entries).toEqual([]);
   });
 
   test("hot-block takes several scopes and a byte cap", async () => {
-    await json(["put", "--scope", "operator", "--title", "Op", "--body", "operator note"]);
-    await json(["put", "--scope", "role:reviewer", "--title", "Rev", "--body", "reviewer note"]);
-    const block = await json(["hot-block", "--scope", "operator", "--scope", "role:reviewer"]);
+    await json<Entry>(["put", "--scope", "operator", "--title", "Op", "--body", "operator note"]);
+    await json<Entry>(["put", "--scope", "role:reviewer", "--title", "Rev", "--body", "reviewer note"]);
+    const block = await json<Record<string, unknown> & { entryIds: string[] }>(["hot-block", "--scope", "operator", "--scope", "role:reviewer"]);
     expect(block.maxBytes).toBe(1536 + 3072);
     expect(block.text).toContain("## Memory · operator");
     expect(block.text).toContain("## Memory · role:reviewer");
@@ -385,12 +388,12 @@ describe("scout memory", () => {
     expect(plain).toContain("**Op**");
     expect(plain).not.toContain("Rev");
 
-    const capped = await json(["hot-block", "--scope", "operator", "--max-bytes", "8"]);
+    const capped = await json<Record<string, unknown> & { entryIds: string[] }>(["hot-block", "--scope", "operator", "--max-bytes", "8"]);
     expect(capped.bytes).toBe(0);
   });
 
   test("sync writes Markdown mirrors", async () => {
-    await json(["put", "--scope", "operator", "--title", "Op", "--body", "note"]);
+    await json<Entry>(["put", "--scope", "operator", "--title", "Op", "--body", "note"]);
     const result = await json(["sync", "--dir", "mirror"]);
     expect(result.dir).toBe(join(dir, "mirror"));
     expect(result.files).toEqual([join(dir, "mirror", "operator.md")]);

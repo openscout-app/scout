@@ -195,7 +195,7 @@ function parseMeshKeyArgs(verb: "revoke" | "restore", args: string[]): MeshRevok
   if (positional.length !== 1) {
     throw new ScoutCliError(`usage: scout mesh ${verb} <key-id|fingerprint>`);
   }
-  const target = positional[0]!.trim();
+  const target = positional[0].trim();
   if (FINGERPRINT_PATTERN.test(target.toLowerCase())) {
     return { fingerprint: target.toLowerCase() };
   }
@@ -271,7 +271,7 @@ export function parseMeshEnrollArgs(args: string[]): MeshEnrollOptions {
   if (positional.length > 1) {
     throw new ScoutCliError(`unexpected arguments for mesh enroll: ${positional.slice(1).join(" ")}`);
   }
-  const target = positional[0]!;
+  const target = positional[0];
   if (/^ssh:\/\//i.test(target)) {
     return { kind: "ssh", target, tier: tier ?? "control" };
   }
@@ -353,7 +353,7 @@ async function resolveMeshKeyId(
         : `fingerprint ${options.fingerprint} is ambiguous; use the full key ID`,
     );
   }
-  return matches[0]!.keyId;
+  return matches[0].keyId;
 }
 
 async function promptSasApproval(question: string): Promise<boolean> {
@@ -542,7 +542,7 @@ export function parseMeshTrustInstallGrantArgs(args: string[]): MeshTrustInstall
   if (positional.length !== 1) {
     throw new ScoutCliError("usage: scout mesh trust install-grant - [--tier observe|control]");
   }
-  return { source: positional[0]!, tier };
+  return { source: positional[0], tier };
 }
 
 function readCardSource(source: string): string {

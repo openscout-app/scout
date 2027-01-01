@@ -18,19 +18,20 @@ export async function collectTmuxHostAttention(agents: readonly WebAgent[], capt
   nodeId: string | null; now?: number; captureTimeoutMs?: number; maxCandidates?: number; captureConcurrency?: number;
 }): Promise<{ items: TmuxHostAttentionItem[]; read: TmuxHostAttentionRead }> {
   // State ranking is a private product view, not a terminal-host capability.
-  const candidates = agents.filter(agent => agent.harness === "claude" && agent.transport === "tmux"
+  const candidates = agents.filter((agent): agent is WebAgent & { harness: "claude"; terminalSurface: NonNullable<WebAgent["terminalSurface"]> } => agent.harness === "claude" && agent.transport === "tmux"
     && !agent.retiredFromFleet && !agent.staleLocalRegistration && agent.terminalSurface?.backend === "tmux"
     && Boolean(agent.terminalSurface.sessionName.trim()))
     .sort((a, b) => hostAttentionStateRank(a.state) - hostAttentionStateRank(b.state)
       || (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id));
   const byId = new Map(candidates.map(agent => [agent.id, agent]));
-  const targets: TmuxHostAttentionTarget[] = options.nodeId ? candidates.map(agent => ({
-    ref: { nodeId: agent.homeNodeId ?? agent.authorityNodeId ?? options.nodeId!, backend: "tmux",
-      hostSession: agent.terminalSurface!.sessionName,
-      ...(agent.terminalSurface!.paneId ? { paneId: agent.terminalSurface!.paneId } : {}) },
-    harness: agent.harness!, label: agent.name, agentId: agent.id,
-    ...(agent.harnessSessionId ? { nativeSession: { nodeId: agent.homeNodeId ?? agent.authorityNodeId ?? options.nodeId!,
-      harness: agent.harness!, nativeSessionId: agent.harnessSessionId } } : {}),
+  const { nodeId } = options;
+  const targets: TmuxHostAttentionTarget[] = nodeId ? candidates.map(agent => ({
+    ref: { nodeId: agent.homeNodeId ?? agent.authorityNodeId ?? nodeId, backend: "tmux",
+      hostSession: agent.terminalSurface.sessionName,
+      ...(agent.terminalSurface.paneId ? { paneId: agent.terminalSurface.paneId } : {}) },
+    harness: agent.harness, label: agent.name, agentId: agent.id,
+    ...(agent.harnessSessionId ? { nativeSession: { nodeId: agent.homeNodeId ?? agent.authorityNodeId ?? nodeId,
+      harness: agent.harness, nativeSessionId: agent.harnessSessionId } } : {}),
   })) : [];
   const read = await collect({ nodeId: options.nodeId, targets, now: options.now, limits: options,
     capture: async (ref, context) => {

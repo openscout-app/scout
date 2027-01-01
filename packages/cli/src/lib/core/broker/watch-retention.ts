@@ -26,8 +26,10 @@ export class WatchReferenceCache<T extends { id: string }> {
     this.entries.set(value.id, { value, characters });
     this.characters += characters;
     while (this.entries.size > WATCH_REFERENCE_LIMIT || this.characters > WATCH_REFERENCE_CHARACTER_LIMIT) {
-      const oldest = this.entries.keys().next().value!;
-      this.characters -= this.entries.get(oldest)!.characters;
+      const first = this.entries.entries().next();
+      if (first.done) break;
+      const [oldest, entry] = first.value;
+      this.characters -= entry.characters;
       this.entries.delete(oldest);
     }
   }

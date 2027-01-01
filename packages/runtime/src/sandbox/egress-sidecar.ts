@@ -232,12 +232,12 @@ export const defaultPinnedHttpsTransport: PinnedHttpsTransport = (input) =>
     }
 
     let settled = false;
-    const finish = (err: Error | null, result?: PinnedHttpsResponse) => {
+    const finish = (...[err, result]: [Error] | [null, PinnedHttpsResponse]) => {
       if (settled) return;
       settled = true;
       input.signal.removeEventListener("abort", onAbort);
-      if (err) rejectReq(err);
-      else resolveReq(result!);
+      if (err !== null) rejectReq(err);
+      else resolveReq(result);
     };
 
     const req = httpsRequest(
@@ -554,7 +554,7 @@ export class SandboxEgressSidecar {
         throw new Error(`egress_private_ip_blocked:${rec.address}`);
       }
     }
-    return records[0]!.address;
+    return records[0].address;
   }
 
   private async resolveSafeUpstream(rawUrl: string): Promise<{ url: URL; targetIp: string }> {
@@ -889,10 +889,7 @@ export class SandboxEgressSidecar {
       leaseSignal.removeEventListener("abort", onLeaseAbort);
       this.activeConnections = Math.max(0, this.activeConnections - 1);
     };
-    let settleCancel!: () => void;
-    const cancelPromise = new Promise<"cancelled">((resolveCancel) => {
-      settleCancel = () => resolveCancel("cancelled");
-    });
+    const { promise: cancelPromise, resolve: settleCancel } = Promise.withResolvers<"cancelled">();
     const cancelPending = (status?: number, reason?: string) => {
       if (cancelled) return;
       cancelled = true;
@@ -903,7 +900,7 @@ export class SandboxEgressSidecar {
         writeError(status, reason);
       }
       release();
-      settleCancel();
+      settleCancel("cancelled");
     };
     const onLeaseAbort = () => cancelPending(503, "Service Unavailable");
     leaseSignal.addEventListener("abort", onLeaseAbort, { once: true });
@@ -941,17 +938,17 @@ export class SandboxEgressSidecar {
           clearTimeout(connectTimer);
           connectTimer = null;
         }
-        if (cancelled || this.isRevoked(leaseSignal) || clientSocket.destroyed) {
+        if (!upstream || cancelled || this.isRevoked(leaseSignal) || clientSocket.destroyed) {
           upstream?.destroy();
           release();
           return;
         }
         clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         if (head.byteLength > 0) {
-          upstream?.write(head);
+          upstream.write(head);
         }
-        upstream?.pipe(clientSocket);
-        clientSocket.pipe(upstream!);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
       });
       upstream.on("error", () => {
         cancelPending(502, "Bad Gateway");
@@ -1111,18 +1108,17 @@ export class SandboxEgressSidecar {
     headers: Record<string, string | string[] | undefined>,
     body: Buffer,
   ): Promise<SidecarDispatchResponse> {
-    if (!this.options.dispatchTalkback && !this.options.talkbackUpstreamUrl) {
-      return jsonDispatchResponse(404, { error: "talkback_not_configured" });
-    }
+    const { dispatchTalkback, talkbackUpstreamUrl = "" } = this.options;
+    if (!dispatchTalkback && !talkbackUpstreamUrl) return jsonDispatchResponse(404, { error: "talkback_not_configured" });
     const suffix = rawUrl === "/talkback" ? "/" : rawUrl.slice("/talkback".length);
     const safeSuffix = sanitizeProxySuffix(suffix);
     if (!safeSuffix) {
       return jsonDispatchResponse(400, { error: "invalid_talkback_path" });
     }
 
-    if (this.options.dispatchTalkback) {
+    if (dispatchTalkback) {
       try {
-        const result = await this.options.dispatchTalkback({
+        const result = await dispatchTalkback({
           method,
           path: safeSuffix,
           headers,
@@ -1147,7 +1143,7 @@ export class SandboxEgressSidecar {
     this.activeAborts.add(abort);
     const timer = setTimeout(() => abort.abort(new Error("talkback_timeout")), this.upstreamTimeoutMs);
     try {
-      const targetUrl = `${this.options.talkbackUpstreamUrl!.replace(/\/+$/, "")}${safeSuffix}`;
+      const targetUrl = `${talkbackUpstreamUrl.replace(/\/+$/, "")}${safeSuffix}`;
       const outHeaders = new Headers();
       const token = headers["x-scout-talkback-token"];
       if (typeof token === "string") outHeaders.set("x-scout-talkback-token", token);

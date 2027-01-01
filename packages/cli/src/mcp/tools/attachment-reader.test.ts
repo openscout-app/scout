@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +17,8 @@ function deps(overrides: Partial<AttachmentReaderDependencies> = {}): Attachment
   return { currentContext: () => context, lookupMessage: async () => ({ message, localNodeId: "local" }), brokerUrl: "http://localhost:43121", env: { OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/attachment-test.sock" }, fetchImpl: mockFetch(async () => Response.json(result)), ...overrides };
 }
 const lookup = (value: MessageRecord, localNodeId: string | null = "local") => async () => ({ message: value, localNodeId });
-const withBlob = (blob: Partial<NonNullable<NonNullable<MessageRecord["attachments"]>[number]["blob"]>>) => lookup({ ...message, attachments: [{ ...message.attachments![0]!, blob: { ...message.attachments![0]!.blob!, ...blob } }] });
+const attachment = required(message.attachments?.[0], "attachment");
+const withBlob = (blob: Partial<NonNullable<NonNullable<MessageRecord["attachments"]>[number]["blob"]>>) => lookup({ ...message, attachments: [{ ...attachment, blob: { ...required(attachment.blob, "blob"), ...blob } }] });
 const read = (overrides: Partial<AttachmentReaderDependencies> = {}) => readScopedAttachment({ attachmentId: "att-one" }, deps(overrides));
 
 describe("authorized runtime attachment inspection", () => {
@@ -52,11 +54,11 @@ describe("authorized runtime attachment inspection", () => {
     expect(fetched).toBe(0);
   });
   test("canonical blob wins; legacy URL is neither used nor interpreted", async () => {
-    expect(await read({ lookupMessage: lookup({ ...message, attachments: [{ ...message.attachments![0]!, url: "file:///etc/passwd", blobKey: "other" }] }) })).toMatchObject({ text: "project notes" });
+    expect(await read({ lookupMessage: lookup({ ...message, attachments: [{ ...attachment, url: "file:///etc/passwd", blobKey: "other" }] }) })).toMatchObject({ text: "project notes" });
   });
   test("allowlist refuses HTML, SVG, charset aliases and binary without runtime IO", async () => {
     for (const mediaType of ["text/html", "text/plain; charset=utf-8", "image/svg+xml", "image/png", "audio/wav", "video/mp4", "application/pdf"]) {
-      expect(await read({ lookupMessage: lookup({ ...message, attachments: [{ ...message.attachments![0]!, mediaType, blob: { sha256: hash, mediaType, byteSize: 13 } }] }), fetchImpl: mockFetch(async () => { throw Error("unexpected fetch"); }) })).toMatchObject({ supported: false, mediaType });
+      expect(await read({ lookupMessage: lookup({ ...message, attachments: [{ ...attachment, mediaType, blob: { sha256: hash, mediaType, byteSize: 13 } }] }), fetchImpl: mockFetch(async () => { throw Error("unexpected fetch"); }) })).toMatchObject({ supported: false, mediaType });
     }
   });
   test("malformed or oversized canonical references fail before runtime IO", async () => {

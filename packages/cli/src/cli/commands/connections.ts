@@ -46,7 +46,7 @@ export function parseConnectionsArgs(args: string[]): ConnectionsCommand {
   let propose = false;
 
   for (let i = 0; i < rest.length; i += 1) {
-    const token = rest[i]!;
+    const token = rest[i];
     if (token === "--dry-run") { dryRun = true; continue; }
     if (token === "--propose") { propose = true; continue; }
     if (token === "--request-id" || token.startsWith("--request-id=")) {
@@ -178,7 +178,7 @@ export async function runConnectionsCommand(
   }
 
   // Revoke flow: --dry-run or --propose goes through /v1/hub/proposals; direct local revoke calls /v1/guest-grants/revoke.
-  const targetBody = command.grantId ? { grantId: command.grantId } : { requestId: command.requestId! };
+  const targetBody = command.grantId ? { grantId: command.grantId } : { requestId: command.requestId };
   if (command.dryRun || command.propose) {
     const body = {
       change: { kind: "guest-revoke", ...targetBody },
@@ -200,7 +200,7 @@ export async function runConnectionsCommand(
       } catch { /* preserve status text */ }
       throw new ScoutCliError(`connections revoke failed (HTTP ${response.status}): ${detail}`);
     }
-    const result = await response.json() as Record<string, any>;
+    const result = await response.json() as { id: string; state: string; preview?: { before?: { label?: string; id?: string } } };
     write(result, (value) => command.dryRun
       ? `Dry-run preview: would revoke ${value.preview?.before?.label ?? targetBody.grantId ?? targetBody.requestId} (${value.preview?.before?.id ?? ""}).`
       : `Queued operator proposal ${value.id} (${value.state}) to revoke ${value.preview?.before?.label ?? targetBody.grantId ?? targetBody.requestId}.`);

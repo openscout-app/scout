@@ -6,18 +6,14 @@ export function captureMessageRecords(records: Collection): Collection {
         return records;
     return { ...records };
 }
-/** Keys/counts do not resolve headers or invoke one proxy descriptor per ID. */
-export function messageRecordKeys(records: object): string[] {
-    return Object.keys(records);
-}
 export function messageRecordCount(records: object): number {
     return asyncViews.get(records)?.count() ?? Object.keys(records).length;
 }
 /** Complete iteration, retaining only the current record unless the caller opts
  * into materialization. Capturing the collection first fixes its version set. */
 export function* iterateMessageRecords<T>(records: Record<string, T>): IterableIterator<T> {
-    for (const id of messageRecordKeys(records))
-        yield records[id]!;
+    for (const id of Object.keys(records))
+        yield records[id];
 }
 export function filterMessageRecords(records: Collection, predicate: (record: MessageRecord) => boolean): Collection {
     const selected: Collection = {};
@@ -25,6 +21,21 @@ export function filterMessageRecords(records: Collection, predicate: (record: Me
         if (predicate(record))
             selected[record.id] = record;
     return selected;
+}
+function insertSorted<T>(selected: T[], record: T, limit: number, compare: (a: T, b: T) => number): void {
+    if (selected.length === limit && compare(record, selected[selected.length - 1]) >= 0)
+        return;
+    let low = 0, high = selected.length;
+    while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (compare(record, selected[mid]) < 0)
+            high = mid;
+        else
+            low = mid + 1;
+    }
+    selected.splice(low, 0, record);
+    if (selected.length > limit)
+        selected.pop();
 }
 /** Stable bounded selection with the same tie behavior as sort().slice(0,n). */
 export function selectMessageRecords<T>(records: Record<string, T>, limit: number, compare: (left: T, right: T) => number, predicate: (record: T) => boolean = () => true): T[] {
@@ -34,19 +45,7 @@ export function selectMessageRecords<T>(records: Record<string, T>, limit: numbe
     for (const record of iterateMessageRecords(records)) {
         if (!predicate(record))
             continue;
-        if (selected.length === limit && compare(record, selected[selected.length - 1]!) >= 0)
-            continue;
-        let low = 0, high = selected.length;
-        while (low < high) {
-            const mid = (low + high) >>> 1;
-            if (compare(record, selected[mid]!) < 0)
-                high = mid;
-            else
-                low = mid + 1;
-        }
-        selected.splice(low, 0, record);
-        if (selected.length > limit)
-            selected.pop();
+        insertSorted(selected, record, limit, compare);
     }
     return selected;
 }
@@ -62,9 +61,7 @@ export type MessageSelection = {
     replyToMessageId?: string;
     newestFirst?: boolean;
 };
-export type EncodedHistoryMessage = Readonly<{id: string; json: string}>;
 export interface AsyncMessageRecordView {
-    encoded?(options?: MessageReadOptions): AsyncIterable<EncodedHistoryMessage>;
     count(): number;
     read(id: string, options?: MessageReadOptions): Promise<MessageRecord | undefined>;
     iterate(options?: MessageReadOptions & {
@@ -106,19 +103,7 @@ export async function selectMessageRecordsAsync(records: Collection, limit: numb
     for await (const value of iterateMessageRecordsAsync(records, options)) {
         if (!predicate(value))
             continue;
-        if (selected.length === limit && compare(value, selected[selected.length - 1]!) >= 0)
-            continue;
-        let low = 0, high = selected.length;
-        while (low < high) {
-            const mid = (low + high) >>> 1;
-            if (compare(value, selected[mid]!) < 0)
-                high = mid;
-            else
-                low = mid + 1;
-        }
-        selected.splice(low, 0, value);
-        if (selected.length > limit)
-            selected.pop();
+        insertSorted(selected, value, limit, compare);
         if (asyncViews.has(records) && options?.selection?.newestFirst && selected.length === limit)
             break;
     }
@@ -148,9 +133,3 @@ export async function filterMessageRecordsAsync(records: Collection, predicate: 
 }
 export async function materializeMessageRecords(records: Collection, options?: MessageReadOptions): Promise<Collection> { const result: Collection = Object.create(null); for await (const value of iterateMessageRecordsAsync(records, options))
     result[value.id] = value; return result; }
-
-export async function* iterateEncodedMessageRecordsAsync(records: Collection, options?: MessageReadOptions): AsyncIterable<EncodedHistoryMessage> {
-    const encoded = asyncViews.get(records)?.encoded;
-    if (encoded) { yield* encoded(options); return; }
-    for await (const value of iterateMessageRecordsAsync(records, options)) yield {id: value.id, json: JSON.stringify(value)};
-}

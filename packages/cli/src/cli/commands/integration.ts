@@ -62,7 +62,7 @@ export function parseIntegrationCommand(args: string[], cwd: string, env = proce
     : command === "resume" ? ["--if-revision", "--workspace", "--app", "--confirm-workspace-authority"] : [];
   const flags: Record<string, string | true> = {};
   for (let i = 0; i < rest.length; i++) {
-    const flag = rest[i]!;
+    const flag = rest[i];
     if (!allowed.includes(flag) || flags[flag] !== undefined) throw new ScoutCliError("Unknown or duplicate integration option. Use scout integration --help.");
     if (flag === "--confirm-workspace-authority") { flags[flag] = true; continue; }
     const value = rest[++i];
@@ -123,7 +123,7 @@ export async function runIntegrationCommand(context: ScoutCommandContext, args: 
   }
   if (args[0] === "vercel-board") { context.output.writeText(VERCEL_BOARD_HELP); return; }
   if (args[1] === "vercel-board" && VERCEL_BOARD_VERBS.has(args[0] ?? "")) {
-    await runVercelBoardCommand(context, [args[0]!, ...args.slice(2)]);
+    await runVercelBoardCommand(context, [args[0], ...args.slice(2)]);
     return;
   }
   if (!args.length || args.some((arg) => ["--help", "-h", "help"].includes(arg))) { context.output.writeText(INTEGRATION_HELP); return; }

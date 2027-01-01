@@ -6,30 +6,21 @@
  * processes to discover.
  */
 
-import { readFileSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
+import { mirrorDiscovery } from "./transcript-files.js";
 import { resolveManagedAgentsMirrorRoot, type ManagedAgentsSessionMeta } from "../hub/state.js";
-import {
-  resolveTailDiscoveryCutoffMs,
-  resolveTailDiscoveryLimit,
-  TAIL_SHALLOW_DISCOVERY_WINDOW_MS,
-} from "./lifecycle-policy.js";
-import { formatToolCall, formatToolResult } from "./tool-format.js";
+import { clip, formatToolCall, formatToolResult } from "./tool-format.js";
 import type {
-  DiscoveredProcess,
   DiscoveredTranscript,
   TailContext,
-  TailDiscoveryScope,
   TailEvent,
   TailEventKind,
   TranscriptSource,
 } from "./types.js";
 
 const SOURCE_NAME = "managed-agents";
-const MAX_SUMMARY_LEN = 200;
-const MANAGED_AGENTS_DEEP_WINDOW_MS = 7 * TAIL_SHALLOW_DISCOVERY_WINDOW_MS;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -40,11 +31,6 @@ function mirrorRoot(): string | null {
   if (explicit) return explicit;
   if (process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT?.trim()) return null;
   return resolveManagedAgentsMirrorRoot();
-}
-
-function clip(text: string): string {
-  const one = text.replace(/\s+/gu, " ").trim();
-  return one.length > MAX_SUMMARY_LEN ? `${one.slice(0, MAX_SUMMARY_LEN - 1)}…` : one;
 }
 
 function readMeta(eventsPath: string): ManagedAgentsSessionMeta | null {
@@ -83,51 +69,6 @@ function transcriptFor(path: string, mtimeMs: number, size: number): DiscoveredT
     mtimeMs,
     size,
   };
-}
-
-function listMirrorFiles(root: string): Array<{ path: string; mtimeMs: number; size: number }> {
-  const found: Array<{ path: string; mtimeMs: number; size: number }> = [];
-  const labels = discoveryDirectoryEntries(root);
-  for (const label of labels) {
-    let names: string[] = [];
-    try { names = discoveryDirectoryEntries(join(root, label)); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOTDIR") continue; // Not a label directory.
-      throw error;
-    }
-    for (const name of names) {
-      if (!name.endsWith(".jsonl")) continue;
-      const path = join(root, label, name);
-      try {
-        const stats = statSync(path);
-        if (stats.isFile()) found.push({ path, mtimeMs: stats.mtimeMs, size: stats.size });
-      } catch { /* removed while listing */ }
-    }
-  }
-  return found;
-}
-
-function discoverManagedAgentsTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
-  const root = mirrorRoot();
-  if (!root) return [];
-  const cutoff = resolveTailDiscoveryCutoffMs(scope, {
-    defaults: { deep: MANAGED_AGENTS_DEEP_WINDOW_MS },
-  });
-  return listMirrorFiles(root)
-    .filter((file) => file.mtimeMs >= cutoff)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, resolveTailDiscoveryLimit(scope))
-    .map((file) => transcriptFor(file.path, file.mtimeMs, file.size));
-}
-
-function findManagedAgentsTranscript(sessionRef: string): DiscoveredTranscript | null {
-  const root = mirrorRoot();
-  const ref = sessionRef.trim();
-  if (!root || !ref || ref.includes("/") || ref.includes("..")) return null;
-  for (const file of listMirrorFiles(root)) {
-    if (basename(file.path, ".jsonl") === ref) return transcriptFor(file.path, file.mtimeMs, file.size);
-  }
-  return null;
 }
 
 function textOf(content: unknown): string {
@@ -234,16 +175,6 @@ function parseManagedAgentsLine(line: string, ctx: TailContext): TailEvent | nul
 
 export const ManagedAgentsSource: TranscriptSource = {
   name: SOURCE_NAME,
-  discoverProcesses(): DiscoveredProcess[] {
-    return [];
-  },
-  discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
-    return discoverManagedAgentsTranscripts(scope);
-  },
-  parseLine(line: string, ctx: TailContext): TailEvent | null {
-    return parseManagedAgentsLine(line, ctx);
-  },
-  findTranscript(sessionRef: string): DiscoveredTranscript | null {
-    return findManagedAgentsTranscript(sessionRef);
-  },
+  ...mirrorDiscovery(mirrorRoot, transcriptFor),
+  parseLine: parseManagedAgentsLine,
 };

@@ -1,8 +1,6 @@
 import { RunDoneRefused } from "./work-run.js";
 import { AssistantClaimError } from "./broker-assistant-claims.js";
 import { SenderUnverifiedError } from "./broker-attribution.js";
-import { BrokerRecordCacheUnavailable } from "./broker-record-reader.js";
-import { BrokerMessageBodyCacheUnavailable } from "./broker-message-body-cache.js";
 import { PeerRejectedError } from "./peer-rejected-error.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
@@ -131,17 +129,7 @@ export function throwIfAborted(signal?: AbortSignal): void {
 }
 
 export function json(response: RuntimeHttpResponseLike, status: number, payload: unknown): void {
-  // Encode before headers so a cold-body read failure can report unavailability.
-  let encoded: string | undefined;
-  try { encoded = JSON.stringify(payload); }
-  catch (error) {
-    if (error instanceof BrokerMessageBodyCacheUnavailable || error instanceof BrokerRecordCacheUnavailable) {
-      response.writeHead(503, { "content-type": "application/json; charset=utf-8" });
-      response.end(JSON.stringify({ error: error.code, detail: error.message }));
-      return;
-    }
-    throw error;
-  }
+  const encoded = JSON.stringify(payload);
   response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   response.end(encoded);
 }
@@ -246,10 +234,6 @@ export function badRequest(response: RuntimeHttpResponseLike, error: unknown): v
   if (error instanceof RunDoneRefused) return json(response, error.status, error.toJSON());
   if (error instanceof AssistantClaimError) {
     json(response, error.status, { error: error.code, ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}) });
-    return;
-  }
-  if (error instanceof BrokerMessageBodyCacheUnavailable || error instanceof BrokerRecordCacheUnavailable) {
-    json(response, 503, { error: error.code, detail: error.message });
     return;
   }
   const storage = storageFailureStatus(error);

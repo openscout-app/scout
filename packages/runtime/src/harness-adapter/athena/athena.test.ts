@@ -30,7 +30,7 @@ function makeTempDir(prefix = "openscout-athena-test-"): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(tempDirs.pop(), { recursive: true, force: true });
   }
 });
 
@@ -55,12 +55,12 @@ describe("Athena synthetic harness + model (zero core changes)", () => {
     expect(desc.available).toBe(true);
 
     // Seed one real JSONL transcript file for the contract kit
-    const session = await guarded.drive!.start({ cwd: dir, sessionId: "contract-s1" });
-    await guarded.drive!.send(session.sessionId, {
+    const session = await guarded.drive.start({ cwd: dir, sessionId: "contract-s1" });
+    await guarded.drive.send(session.sessionId, {
       prompt: "run contract check",
       metadata: { forcePermission: false, toolCallCount: 2 },
     });
-    const snap = athena.getSession(session.sessionId)!;
+    const snap = athena.getSession(session.sessionId);
 
     const report = await runAdapterContractKit(guarded, {
       observeTarget: { path: snap.transcriptPath },
@@ -131,8 +131,8 @@ describe("Athena synthetic harness + model (zero core changes)", () => {
     const eventsDenied: AthenaStreamEvent[] = [];
     noResponderAthena.onStreamEvent((ev) => eventsDenied.push(ev));
 
-    const sDeny = await noResponderAthena.adapter.drive!.start({ cwd: dir, sessionId: "s-deny" });
-    const resDeny = await noResponderAthena.adapter.drive!.send(sDeny.sessionId, {
+    const sDeny = await noResponderAthena.adapter.drive.start({ cwd: dir, sessionId: "s-deny" });
+    const resDeny = await noResponderAthena.adapter.drive.send(sDeny.sessionId, {
       prompt: "run privileged command",
       metadata: { forcePermission: true, toolCallCount: 1 },
     });
@@ -145,12 +145,12 @@ describe("Athena synthetic harness + model (zero core changes)", () => {
       paceMs: 0,
     });
     const seenRequests: string[] = [];
-    allowAthena.adapter.decide!.onDecisionRequest!((req) => {
+    allowAthena.adapter.decide.onDecisionRequest((req) => {
       seenRequests.push(req.requestId);
       return "allow_scope";
     });
-    const sAllow = await allowAthena.adapter.drive!.start({ cwd: dir, sessionId: "s-allow" });
-    const resAllow = await allowAthena.adapter.drive!.send(sAllow.sessionId, {
+    const sAllow = await allowAthena.adapter.drive.start({ cwd: dir, sessionId: "s-allow" });
+    const resAllow = await allowAthena.adapter.drive.send(sAllow.sessionId, {
       prompt: "run allowed command",
       metadata: { forcePermission: true, toolCallCount: 1 },
     });
@@ -162,18 +162,17 @@ describe("Athena synthetic harness + model (zero core changes)", () => {
   test("handles mid-turn steer(), interrupt(), exact resume(), and JSONL rawRef SHA-256 stale detection", async () => {
     const dir = makeTempDir();
     let triggerMode: "steer" | "interrupt" | "none" = "steer";
-    let handleRef!: ReturnType<typeof createAthenaAdapter>;
-    handleRef = createAthenaAdapter({
+    const handleRef = createAthenaAdapter({
       transcriptDir: join(dir, "transcripts"),
       defaultProfile: "agent",
       paceMs: 0,
       onTurnStep: async ({ sessionId, step }) => {
         if (triggerMode === "steer" && step === "tool_call:0") {
           triggerMode = "none";
-          await handleRef.adapter.drive!.steer!(sessionId, { instruction: "focus only on tests" });
+          await handleRef.adapter.drive.steer(sessionId, { instruction: "focus only on tests" });
         } else if (triggerMode === "interrupt" && step === "tool_call:1") {
           triggerMode = "none";
-          await handleRef.adapter.drive!.interrupt!(sessionId);
+          await handleRef.adapter.drive.interrupt(sessionId);
         }
       },
     });
@@ -183,10 +182,10 @@ describe("Athena synthetic harness + model (zero core changes)", () => {
     });
     const guarded = registry.register(handleRef.adapter);
 
-    const started = await guarded.drive!.start({ cwd: dir, sessionId: "live-1" });
+    const started = await guarded.drive.start({ cwd: dir, sessionId: "live-1" });
 
     // 1. Mid-turn steer
-    const steered = await guarded.drive!.send(started.sessionId, {
+    const steered = await guarded.drive.send(started.sessionId, {
       prompt: "refactor module",
       metadata: { toolCallCount: 3 },
     });
@@ -195,14 +194,14 @@ describe("Athena synthetic harness + model (zero core changes)", () => {
 
     // 2. Mid-turn interrupt
     triggerMode = "interrupt";
-    const interrupted = await guarded.drive!.send(started.sessionId, {
+    const interrupted = await guarded.drive.send(started.sessionId, {
       prompt: "long running task",
       metadata: { toolCallCount: 4 },
     });
     expect(interrupted.status).toBe("interrupted");
 
     // 3. Exact resume preserves nativeSessionId & transcript
-    const resumed = await guarded.drive!.resume({
+    const resumed = await guarded.drive.resume({
       cwd: dir,
       nativeSessionId: started.nativeSessionId,
       sessionId: "live-1-resumed",
@@ -210,15 +209,15 @@ describe("Athena synthetic harness + model (zero core changes)", () => {
     expect(resumed.nativeSessionId).toBe(started.nativeSessionId);
 
     // 4. Observe real JSONL transcript, verify bounded summaries & SHA-256 rawRef integrity
-    const transcriptPath = handleRef.getSession(started.sessionId)!.transcriptPath;
-    const obs = await guarded.observe!.observe({ path: transcriptPath });
+    const transcriptPath = handleRef.getSession(started.sessionId).transcriptPath;
+    const obs = await guarded.observe.observe({ path: transcriptPath });
     expect(obs.parseErrors).toHaveLength(0);
     expect(obs.events.length).toBeGreaterThan(8);
     for (const ev of obs.events) {
       expect(Buffer.byteLength(ev.summary, "utf8")).toBeLessThanOrEqual(MAX_OBSERVED_SUMMARY_BYTES);
     }
 
-    const firstRef = obs.events[0]!.rawRef;
+    const firstRef = obs.events[0].rawRef;
     const validRes = await guarded.resolveRawRef(firstRef);
     expect(validRes.ok).toBe(true);
     if (validRes.ok) {

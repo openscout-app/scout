@@ -92,7 +92,7 @@ export function parsePromptArgs(args: string[]): PromptCommandOptions {
   const words: string[] = [];
   let literal = false;
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (literal) { words.push(arg); continue; }
     if (arg === "--") { literal = true; continue; }
     if (arg === "--help" || arg === "-h") { options.help = true; continue; }

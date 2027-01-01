@@ -3,6 +3,10 @@
  * its own, so this module stays dependency-free and tiny.
  */
 
+export function str(value: unknown): string | null {
+  return typeof value === "string" ? value.trim() || null : null;
+}
+
 export function esc(text: unknown): string {
   return String(text ?? "")
     .replaceAll("&", "&amp;")

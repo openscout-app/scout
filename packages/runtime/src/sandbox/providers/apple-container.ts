@@ -34,10 +34,11 @@ import {
   type SandboxSpec,
   type SandboxWritableStream,
 } from "@openscout/protocol";
-import { execSystemFile } from "../../system-probes/exec.js";
 import {
   isEngineNotFoundError,
-  streamCopyOutProcess,
+  copyContainerFile,
+  runContainerCommand,
+  sanitizeContainerToken,
   validateHarnessHomeHostDir,
   type OciCommandRunner,
 } from "./oci.js";
@@ -61,31 +62,10 @@ export type AppleContainerProviderOptions = {
   runCommand?: OciCommandRunner;
 };
 
-const defaultRunCommand: OciCommandRunner = async (binary, args, options) => {
-  try {
-    const result = await execSystemFile(binary, args, {
-      timeoutMs: options?.timeoutMs ?? 30_000,
-      maxStderrBytes: APPLE_CONTAINER_MAX_STDERR_BYTES,
-    });
-    return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
-  } catch (error) {
-    const err = error as { stdout?: string; stderr?: string; exitCode?: number; message?: string };
-    return {
-      stdout: err.stdout ?? "",
-      stderr: err.stderr ?? err.message ?? String(error),
-      exitCode: typeof err.exitCode === "number" ? err.exitCode : 1,
-    };
-  }
-};
-
-function sanitizeName(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "lease";
-}
-
 function parseAppleSystemStatusRunning(stdout: string): boolean {
   const match = /^\s*status\s+(\S+)/im.exec(stdout);
   if (!match) return true;
-  return match[1]!.toLowerCase() === "running";
+  return match[1].toLowerCase() === "running";
 }
 
 function parseAppleStartedDateMs(value: unknown): number | undefined {
@@ -121,7 +101,8 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
   constructor(options: AppleContainerProviderOptions = {}) {
     this.binary = options.binary ?? "container";
     this.allowedHarnessHomeRoot = options.allowedHarnessHomeRoot;
-    this.run = options.runCommand ?? defaultRunCommand;
+    this.run = options.runCommand ?? ((binary, args, options) =>
+      runContainerCommand(binary, args, { ...options, maxStderrBytes: APPLE_CONTAINER_MAX_STDERR_BYTES }));
   }
 
   async health(): Promise<SandboxProviderHealth> {
@@ -260,7 +241,7 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
     }
 
     const declared = await this.describe(spec);
-    const name = `scout-sbx-${sanitizeName(spec.leaseId)}-g${spec.generation}`;
+    const name = `scout-sbx-${sanitizeContainerToken(spec.leaseId)}-g${spec.generation}`;
     const args: string[] = [
       "create",
       "--name",
@@ -443,20 +424,7 @@ export class AppleContainerSandboxProvider implements SandboxProvider {
     handle: SandboxHandle,
     input: { from: string; toHostPath: string; maxBytes: number; signal?: AbortSignal },
   ): Promise<SandboxCopyReceipt> {
-    if (input.signal?.aborted) {
-      return { ok: false, bytes: 0, path: input.toHostPath, error: "copyOut aborted" };
-    }
-    const proc = await this.exec(handle, {
-      command: [
-        "sh",
-        "-c",
-        'test -f "$1" && test ! -L "$1" && exec cat -- "$1"',
-        "--",
-        input.from,
-      ],
-      stdin: "ignore",
-    });
-    return streamCopyOutProcess(proc, input.toHostPath, input.maxBytes, 60_000, input.signal);
+    return copyContainerFile(this, handle, input);
   }
 
   async stop(handle: SandboxHandle, _reason: string): Promise<void> {

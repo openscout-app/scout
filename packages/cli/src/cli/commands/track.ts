@@ -95,7 +95,7 @@ export function parseTrackArgs(rawArgs: string[]): ParsedTrackCommand {
   if (!sub || sub === "list" || sub === "ls") {
     let liveOnly = false;
     for (let i = sub ? 1 : 0; i < args.length; i++) {
-      const a = args[i]!;
+      const a = args[i];
       if (a === "--live") liveOnly = true;
       else if (a === "--json") continue;
       else throw new ScoutCliError(USAGE);
@@ -130,7 +130,7 @@ export function parseTrackArgs(rawArgs: string[]): ParsedTrackCommand {
   let failStatus: number | undefined;
 
   for (let i = 1; i < args.length; i++) {
-    const a = args[i]!;
+    const a = args[i];
     const next = () => {
       const v = args[++i];
       if (v === undefined || v.startsWith("--")) throw new ScoutCliError(USAGE);
@@ -161,7 +161,7 @@ export function parseTrackArgs(rawArgs: string[]): ParsedTrackCommand {
     if (!repo) throw new ScoutCliError(USAGE);
     const runIdRaw = positional[1];
     const runId = runIdRaw !== undefined ? Number(runIdRaw) : undefined;
-    if (runIdRaw !== undefined && (!Number.isSafeInteger(runId) || runId! <= 0)) {
+    if (runId !== undefined && (!Number.isSafeInteger(runId) || runId <= 0)) {
       throw new ScoutCliError(`Invalid GitHub run ID "${runIdRaw}".`);
     }
     if (runId === undefined && !workflow) {

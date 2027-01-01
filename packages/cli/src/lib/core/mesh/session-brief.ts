@@ -70,7 +70,7 @@ export function parseCanonicalSessionRef(ref: string | undefined): CanonicalObse
 
 function resolveSingleMachine(nodes: readonly NodeDefinition[], reference: string): NodeDefinition {
   const matches = resolveScoutMachines(nodes, reference);
-  if (matches.length === 1) return matches[0]!;
+  if (matches.length === 1) return matches[0];
   throw new Error(
     `Machine "${reference}" matches ${matches.length} nodes; use an exact node id: ${matches.map((node) => node.id).join(", ")}.`,
   );
@@ -308,7 +308,7 @@ function toFleetSession(
   const agentLink = row.links.find((link) => link.kind === "agent");
   const useAgentHandle = Boolean(agentLink && (agentCounts.get(agentLink.id) ?? 0) === 1);
   const nickname = row.agentNickname?.trim() || null;
-  const handle = useAgentHandle ? agentLink!.id : (nickname ?? row.identity.nativeSessionId);
+  const handle = useAgentHandle && agentLink ? agentLink.id : (nickname ?? row.identity.nativeSessionId);
   const blockers = Array.isArray(row.blockers) ? row.blockers : [];
   const approval = row.activity.state === "waiting_for_approval"
     ? (blockers[0]
@@ -635,7 +635,8 @@ export function buildObservedSessionFleetRadar(input: {
     if (group.session) {
       return `${group.session.host}\0${group.session.identity.harness}\0${group.session.identity.nativeSessionId}`;
     }
-    const ref = group.parent!;
+    const ref = group.parent;
+    if (!ref) return "";
     return `${ref.host}\0${ref.harness}\0${ref.nativeSessionId}`;
   };
 

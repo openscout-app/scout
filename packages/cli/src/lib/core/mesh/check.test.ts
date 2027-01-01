@@ -81,7 +81,7 @@ describe("check topic to live read", () => {
     const { store, calls, deps } = fixture([["hex"], ["hex"], ["hex"]]);
     deps.resolve = (s, query, options) => {
       const result = resolveRoute(s, query, options);
-      result.candidates.forEach((c, i) => { c.score = [1, 0.85, 0.3][i]!; });
+      result.candidates.forEach((c, i) => { c.score = [1, 0.85, 0.3][i]; });
       return result;
     };
     try { await loadScoutCheck({ topic: "hex" }, deps); expect(calls.map((c) => c.projectRoot)).toEqual(["/repo/0", "/repo/1"]); }

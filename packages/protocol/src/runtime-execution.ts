@@ -445,7 +445,7 @@ export function parseScoutRuntimeSpec(input: string): ScoutRuntimeSpecParseResul
   }
   const rest = parts.slice(1).map((part) => part.trim());
   const lastIsEffort = rest.length > 1
-    && (!qualified || normalizeScoutReasoningEffort(rest[rest.length - 1]!) !== null);
+    && (!qualified || normalizeScoutReasoningEffort(rest[rest.length - 1]) !== null);
   const effortRaw = lastIsEffort ? rest.pop() : undefined;
   const model = rest.join("/") || undefined;
   const reasoningEffort = effortRaw ? normalizeScoutReasoningEffort(effortRaw) : null;
@@ -493,7 +493,7 @@ export function normalizeScoutLaunchableHarness(
 ): ScoutLaunchableHarness | null {
   if (!value) return null;
   const normalized = value.trim().toLowerCase();
-  if (Object.hasOwn(SCOUT_RUNTIME_HARNESS_ALIASES, normalized)) return SCOUT_RUNTIME_HARNESS_ALIASES[normalized]!;
+  if (Object.hasOwn(SCOUT_RUNTIME_HARNESS_ALIASES, normalized)) return SCOUT_RUNTIME_HARNESS_ALIASES[normalized] ?? null;
   return isScoutLaunchableHarness(normalized) ? normalized : null;
 }
 

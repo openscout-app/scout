@@ -53,7 +53,7 @@ test("direct input finds a managed tmux endpoint by native and Scout session id"
     expect(await deliverInPlace({ sessionId, harness: "claude", body: "Follow up" }, deps))
       .toMatchObject({ ok: true, via: "tmux" });
   }
-  const endpoint = snapshot.endpoints["managed-worker"]!;
+  const endpoint = snapshot.endpoints["managed-worker"];
   endpoint.metadata = { ...endpoint.metadata, externalSessionId: undefined };
   snapshot.flights["flight-test"] = {
     id: "flight-test", invocationId: "inv-test", requesterId: "operator", targetAgentId: session, state: "running",
@@ -69,7 +69,7 @@ test("direct input finds a managed tmux endpoint by native and Scout session id"
     .toMatchObject({ ok: false, code: "busy" });
   endpoint.state = "waiting";
   expect(await deliverInPlace(input, deps)).toMatchObject({ ok: false, code: "session_blocked" });
-  snapshot.flights["flight-test"]!.state = "completed";
+  snapshot.flights["flight-test"].state = "completed";
   expect(await deliverInPlace(input, deps)).toEqual({ ok: false, code: "not_live" });
   expect(prompts).toEqual(["%17", "%17", "%17"]);
 }, 30_000);

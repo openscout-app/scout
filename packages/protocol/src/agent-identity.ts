@@ -534,7 +534,7 @@ function modelAliasKeys(value: string | undefined): string[] {
 
   const parts = normalized.split("-").filter(Boolean);
   const aliases = new Set<string>([normalized]);
-  if (parts.length > 1 && ["claude", "gpt", "openai", "anthropic"].includes(parts[0]!)) {
+  if (parts.length > 1 && ["claude", "gpt", "openai", "anthropic"].includes(parts[0])) {
     aliases.add(parts.slice(1).join("-"));
   }
 

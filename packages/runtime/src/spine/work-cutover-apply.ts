@@ -40,6 +40,7 @@
  * Neither function calls the broker or notifies Spine head listeners: a
  * running Spine writer sees the new rows at its next read.
  */
+import { requireSpineValue } from "./types.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { WORK_REVISION_METADATA_KEY, WORK_SWARM_NODE_METADATA_KEY, type CollaborationEvent } from "@openscout/protocol";
@@ -349,7 +350,7 @@ export function applyWorkCutover(options: WorkCutoverApplyOptions): WorkCutoverA
         release(spine);
         return result({ outcome: "already_applied", rehearsal, before: current, after: current });
       }
-      if (current.phase !== "shadow") setWorkMigrationPhaseInTx(spine, "shadow", { expectedPhase: current.phase! });
+      if (current.phase !== "shadow") setWorkMigrationPhaseInTx(spine, "shadow", { expectedPhase: requireSpineValue(current.phase, "migration phase") });
 
       const inventory = buildInventory(aux, spine, { spinePath, auxPath }, now, batchSize, sampleLimit);
       if (inventory.spine.nodeId !== nodeId) {
@@ -404,7 +405,7 @@ export function applyWorkCutover(options: WorkCutoverApplyOptions): WorkCutoverA
         sourceWatermark,
         ...(ack !== undefined ? { acknowledgeReverseWatermark: ack } : {}),
       });
-      const headSeq = spine.query<{ seq: number }>(HEAD_SEQ_SQL).get()!.seq;
+      const headSeq = requireSpineValue(spine.query<{ seq: number }>(HEAD_SEQ_SQL).get(), "seq").seq;
       spine.exec("COMMIT;");
       after = transition.state;
       commit = { headSeq, sourceWatermark, legacyMappings: mapped };
@@ -481,7 +482,7 @@ function verifyCommittedCutover(aux: Db, spinePath: string, batchSize: number, s
         "SELECT * FROM collaboration_records WHERE kind = 'work_item' AND id > ? ORDER BY id LIMIT ?",
       ).all(cursor, batchSize);
       if (rows.length === 0) break;
-      cursor = rows[rows.length - 1]!.id;
+      cursor = rows[rows.length - 1].id;
       const ids = rows.map((row) => row.id);
       for (const row of rows) {
         const source = decodeAuxWorkItemRow(row);
@@ -577,7 +578,7 @@ function scanDivergence(spine: Db, batchSize: number, sampleLimit: number): Omit
        WHERE w.id > ?2 ORDER BY w.id LIMIT ?3`,
     ).all(WORK_CUTOVER_LEGACY_SOURCE, cursor, batchSize);
     if (rows.length === 0) break;
-    cursor = rows[rows.length - 1]!.id;
+    cursor = rows[rows.length - 1].id;
     for (const row of rows) {
       if (row.digest === null) {
         unmappedWork.add(row.id);
@@ -597,7 +598,7 @@ function scanDivergence(spine: Db, batchSize: number, sampleLimit: number): Omit
        ORDER BY e.id LIMIT ?3`,
     ).all(WORK_CUTOVER_LEGACY_SOURCE, cursor, batchSize);
     if (rows.length === 0) break;
-    cursor = rows[rows.length - 1]!.id;
+    cursor = rows[rows.length - 1].id;
     for (const row of rows) unmappedEvents.add(row.id);
     if (rows.length < batchSize) break;
   }
@@ -619,7 +620,7 @@ function auxWritesAfter(auxPath: string, watermark: number, batchSize: number, s
          ORDER BY r.id LIMIT ?3`,
       ).all(cursor, watermark, batchSize);
       if (rows.length === 0) break;
-      cursor = rows[rows.length - 1]!.id;
+      cursor = rows[rows.length - 1].id;
       for (const row of rows) writes.add(row.id);
       if (rows.length < batchSize) break;
     }

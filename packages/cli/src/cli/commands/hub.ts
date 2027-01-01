@@ -149,7 +149,7 @@ export function parseHubCommandOptions(args: string[]): HubOptions {
     "--env": "envId",
   };
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--help" || arg === "-h" || arg === "help") return { ...result, help: true };
     if (arg === "--once") { result.once = true; continue; }
     if (arg === "--json") { result.json = true; continue; }
@@ -775,7 +775,7 @@ export async function runHubCommand(context: ScoutCommandContext, args: string[]
     const secret = context.env.OPENSCOUT_HUB_SUBSCRIPTION;
     if (!secret) throw new ScoutCliError("Set OPENSCOUT_HUB_SUBSCRIPTION to your Hub subscription credential.");
     const inbox = new HubRecipient(secret);
-    const value = action === "pending" ? await inbox.pending() : await inbox.acknowledge(id!);
+    const value = action === "pending" ? await inbox.pending() : await inbox.acknowledge(id);
     context.output.writeValue(value, () => JSON.stringify(value));
     return;
   }

@@ -7,7 +7,7 @@ export function parseOtlpArguments(args: string[], env: NodeJS.ProcessEnv = proc
   if (!["serve", "status", "tail"].includes(command)) throw new Error("Expected OTLP serve, status or tail");
   const values = new Map<string, string>();
   for (let i = 0; i < rest.length; i += 2) {
-    const key = rest[i]!;
+    const key = rest[i];
     const value = rest[i + 1];
     if (!["--port", "--database", "--limit"].includes(key) || value === undefined || value.startsWith("--") || values.has(key)) {
       throw new Error("Invalid OTLP argument");
@@ -30,8 +30,8 @@ export async function mainOtlp(args: string[]): Promise<void> {
     return;
   }
   const options = parseOtlpArguments(args);
-  if (options.command === "serve") {
-    const receiver = await startOtlpReceiver({ databasePath: options.databasePath!, port: options.port, hubBridge: createOtlpHubBridge(process.env) });
+  if (options.databasePath !== undefined) {
+    const receiver = await startOtlpReceiver({ databasePath: options.databasePath, port: options.port, hubBridge: createOtlpHubBridge(process.env) });
     console.log(`Scout OTLP inspection receiver listening at ${receiver.url}`);
     await new Promise<void>((resolve, reject) => {
       const stop = () => {

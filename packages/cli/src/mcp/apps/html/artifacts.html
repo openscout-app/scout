@@ -179,7 +179,12 @@ html:not([data-view=wide]) .cp-row[aria-expanded=true] .cp-t{display:block;white
 </head>
 <body>
 <div id="app"></div>
-<script type="module">function briefActionRows(actions) {
+<script type="module">function required(value, label) {
+	if (value == null)
+		throw new Error(`Missing ${label}`);
+	return value;
+}
+function briefActionRows(actions) {
 	const rows = [];
 	const clean = (value) => typeof value === "string" ? value.trim() : "";
 	for (const action of actions) {
@@ -1146,7 +1151,7 @@ function item(row) {
 	const meta = (row.meta ?? []).filter(Boolean).map((part, i) => row.lead && !i ? `<b>${esc(part)}</b>` : esc(part));
 	const useCoin = row.coinMark !== undefined;
 	const tall = Boolean(row.detail || row.open && surface !== "wide" || row.kind === "msg" || row.kind === "ask");
-	const leadMark = useCoin ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark }) : `<span class="c-dot ${row.tone ?? ""}"></span>`;
+	const leadMark = row.coinMark !== undefined ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark }) : `<span class="c-dot ${row.tone ?? ""}"></span>`;
 	const inner = `${leadMark}<span class="cp-main"><span class="cp-t">${esc(row.title)}</span>` + (meta.length ? `<span class="cp-m">${meta.join(" · ")}</span>` : "") + (row.detail ? `<span class="cp-d">${esc(row.detail)}</span>` : "") + `</span>${row.unread ? `<span class="cp-new" aria-label="${row.unread} unread">${row.unread}</span>` : `<span class="cp-age">${esc(row.age)}</span>`}`;
 	const kind = `cp-row${tall ? " cp-2" : ""}${useCoin ? ` cp-coined m-${row.coinMark}` : ""}${row.kind ? ` cp-${row.kind}` : ""}`;
 	if (!row.go)
@@ -1316,7 +1321,7 @@ function brief(on, waits) {
 }
 function radar(d) {
 	const all = radarSessions(d).map((s) => sessionItem(s, d));
-	const of = (...tones) => all.filter((i) => tones.includes(i.tone));
+	const of = (...tones) => all.filter((i) => i.tone !== undefined && tones.includes(i.tone));
 	const gaps = (d.cantSee ?? []).map((gap) => `${gap.host}: ${gap.why}`);
 	if (d.availability === "partial")
 		gaps.push("Some harnesses did not answer this scan.");
@@ -1441,15 +1446,15 @@ function bodyOf(tab) {
 	const stale = slice.error ? `<p class="cp-gap">Refresh failed: ${esc(slice.error.text)} Showing the last answer.</p>` : "";
 	switch (tab) {
 		case "overview":
-			return stale + overview(state.overview.data);
+			return stale + overview(required(state.overview.data, "overview"));
 		case "board":
-			return stale + board(state.board.data);
+			return stale + board(required(state.board.data, "board"));
 		case "radar":
-			return bar + stale + (state.radar.mode === "hosts" ? hosts : radar)(state.radar.data);
+			return bar + stale + (state.radar.mode === "hosts" ? hosts : radar)(required(state.radar.data, "radar"));
 		case "decisions":
-			return stale + decisions(state.decisions.data);
+			return stale + decisions(required(state.decisions.data, "decisions"));
 		case "rooms":
-			return bar + stale + rooms(state.rooms.data);
+			return bar + stale + rooms(required(state.rooms.data, "rooms"));
 	}
 }
 var PAGES = {
@@ -1523,7 +1528,7 @@ function closeDetail() {
 }
 document.addEventListener("click", (event) => {
 	const target = event.target?.closest("button[data-go]");
-	if (target)
+	if (target?.dataset.go)
 		go(target.dataset.go);
 });
 document.addEventListener("change", (event) => {

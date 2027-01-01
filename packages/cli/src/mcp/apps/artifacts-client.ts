@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 /**
  * The Scout Control Plane (`ui://scout/artifacts.html`), shown by
  * `artifact_view` and by Antigravity's Scout side pane and global view.
@@ -117,8 +118,8 @@ function item(row: Item): string {
   const meta = (row.meta ?? []).filter(Boolean).map((part, i) => (row.lead && !i ? `<b>${esc(part)}</b>` : esc(part)));
   const useCoin = row.coinMark !== undefined;
   const tall = Boolean(row.detail || (row.open && surface !== "wide") || row.kind === "msg" || row.kind === "ask");
-  const leadMark = useCoin
-    ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark! })
+  const leadMark = row.coinMark !== undefined
+    ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark })
     : `<span class="c-dot ${row.tone ?? ""}"></span>`;
   const inner = `${leadMark}<span class="cp-main"><span class="cp-t">${esc(row.title)}</span>`
     + (meta.length ? `<span class="cp-m">${meta.join(" · ")}</span>` : "")
@@ -334,7 +335,7 @@ function brief(on: string, waits: string | null): string {
 
 function radar(d: RadarSnapshotPayload): string {
   const all = radarSessions(d).map((s) => sessionItem(s, d));
-  const of = (...tones: Tone[]) => all.filter((i) => tones.includes(i.tone!));
+  const of = (...tones: Tone[]) => all.filter((i) => i.tone !== undefined && tones.includes(i.tone));
   const gaps = (d.cantSee ?? []).map((gap) => `${gap.host}: ${gap.why}`);
   if (d.availability === "partial") gaps.push("Some harnesses did not answer this scan.");
   return (all.length
@@ -492,11 +493,11 @@ function bodyOf(tab: ControlPlaneTab): string {
   }
   const stale = slice.error ? `<p class="cp-gap">Refresh failed: ${esc(slice.error.text)} Showing the last answer.</p>` : "";
   switch (tab) {
-    case "overview": return stale + overview(state.overview.data!);
-    case "board": return stale + board(state.board.data!);
-    case "radar": return bar + stale + (state.radar.mode === "hosts" ? hosts : radar)(state.radar.data!);
-    case "decisions": return stale + decisions(state.decisions.data!);
-    case "rooms": return bar + stale + rooms(state.rooms.data!);
+    case "overview": return stale + overview(required(state.overview.data, "overview"));
+    case "board": return stale + board(required(state.board.data, "board"));
+    case "radar": return bar + stale + (state.radar.mode === "hosts" ? hosts : radar)(required(state.radar.data, "radar"));
+    case "decisions": return stale + decisions(required(state.decisions.data, "decisions"));
+    case "rooms": return bar + stale + rooms(required(state.rooms.data, "rooms"));
   }
 }
 
@@ -584,7 +585,7 @@ function closeDetail(): void {
 
 document.addEventListener("click", (event) => {
   const target = (event.target as HTMLElement | null)?.closest<HTMLElement>("button[data-go]");
-  if (target) go(target.dataset.go!);
+  if (target?.dataset.go) go(target.dataset.go);
 });
 document.addEventListener("change", (event) => {
   const target = event.target as HTMLSelectElement;

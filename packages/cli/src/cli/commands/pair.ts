@@ -76,12 +76,12 @@ async function runPairRequests(context: ScoutCommandContext, args: string[]): Pr
       return;
     }
     if (action === "show") {
-      const request = store.get(token!);
+      const request = store.get(token);
       if (!request) throw new Error("Unknown or expired pairing request");
       context.output.writeValue({ request }, value => renderRequest(value.request));
       return;
     }
-    const result = await decideHostPairingRequest(store, token!, action as "approve" | "deny", context.cwd);
+    const result = await decideHostPairingRequest(store, token, action as "approve" | "deny", context.cwd);
     if (!result.ok) throw new Error(result.error);
     context.output.writeValue({ request: result.request }, value => renderRequest(value.request));
   } finally { store.dispose(); }

@@ -487,21 +487,8 @@ export async function probeInPlace(
       };
     }
   }
-  if (
-    (!harness || isAntigravityHarness(harness))
-    && candidates.antigravityLock?.heldByDesktopApp
-    && !(deps.ownSessionIds ?? []).includes(sessionId)
-  ) {
-    const askFn = deps.askAntigravityApp ?? (await loadAntigravitySocketModule()).askAntigravityApp;
-    const ping = await askFn({ op: "ping" }).catch(() => null);
-    if (ping?.ok) {
-      return {
-        live: true,
-        via: "antigravity-app",
-        location: ANTIGRAVITY_APP_LOCATION,
-        activity: await activity(),
-      };
-    }
+  if (await antigravityAppState(sessionId, harness, candidates, deps) === "ready") {
+    return { live: true, via: "antigravity-app", location: ANTIGRAVITY_APP_LOCATION, activity: await activity() };
   }
   const order = deps.order ?? resolveInPlaceOrder();
   for (const host of order) {
@@ -529,6 +516,14 @@ export async function probeInPlace(
   // Open in the Claude desktop app, which Scout Computer can't drive right now.
   if (harness !== "codex" && claudeDesktopSessionId(candidates.claude)) return { live: false, code: "not_live", held: true, claudeDesktop: true };
   return { live: false, code: "not_live", held: candidates.held };
+}
+
+async function antigravityAppState(sessionId: string, harness: string | null, candidates: Candidates, deps: InPlaceReadDeps) {
+  if ((harness && !isAntigravityHarness(harness)) || !candidates.antigravityLock?.heldByDesktopApp
+    || deps.ownSessionIds?.includes(sessionId)) return null;
+  const ask = deps.askAntigravityApp ?? (await loadAntigravitySocketModule()).askAntigravityApp;
+  const ping = await ask({ op: "ping" }).catch(() => null);
+  return ping?.ok ? "ready" : "unreachable";
 }
 
 function inPlaceHarnessActivity(sessionId: string, harness: string | null, candidates: Candidates, deps: InPlaceReadDeps) {
@@ -634,23 +629,10 @@ export async function probeSessionInputHosts(input: { sessionId: string; harness
     };
   }
   const host = hosts.find(host => host && host.via !== "claude-channel") ?? null;
-  let antigravityApp: LiveInPlaceProbe | null = null;
-  if (
-    isAntigravityHarness(harness)
-    && candidates.antigravityLock?.heldByDesktopApp
-    && !(deps.ownSessionIds ?? []).includes(sessionId)
-  ) {
-    const askFn = deps.askAntigravityApp ?? (await loadAntigravitySocketModule()).askAntigravityApp;
-    const ping = await askFn({ op: "ping" }).catch(() => null);
-    if (ping?.ok) {
-      antigravityApp = {
-        live: true,
-        via: "antigravity-app",
-        location: ANTIGRAVITY_APP_LOCATION,
-        activity: await activity(),
-      };
-    }
-  }
+  const antigravityApp: LiveInPlaceProbe | null = isAntigravityHarness(harness)
+    && await antigravityAppState(sessionId, harness, candidates, deps) === "ready"
+    ? { live: true, via: "antigravity-app", location: ANTIGRAVITY_APP_LOCATION, activity: await activity() }
+    : null;
   const antigravityBlocked = isAntigravityHarness(harness) && (await activity()) === "blocked"
     ? { location: ANTIGRAVITY_APP_LOCATION }
     : null;
@@ -782,7 +764,7 @@ async function findMarkedTmuxPane(session: string, pane?: string): Promise<{ tar
   const match = matches.length === 1 ? matches[0] : undefined;
   // Pane IDs are scoped to a server. The actuator may run in scoutd, which
   // does not inherit the caller's TMUX environment, so pass the observed socket.
-  return match ? { target: match[2]!, socketPath: match[4]! } : null;
+  return match ? { target: match[2], socketPath: match[4] } : null;
 }
 
 /** Without the caller's socket, a matching pane ID is treated as its own. */
@@ -965,37 +947,22 @@ export async function deliverInPlace(
     if (loaded) {
       const place = { via: "codex-daemon" as const, location: "Codex managed daemon" };
       if (loaded.state === "blocked") return { ok: false, code: "session_blocked", ...place };
-      if (input.mode === "steer") {
-        if (loaded.state !== "active") {
-          return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: "No active turn to steer in Codex managed daemon." };
-        }
-        try {
-          await before?.(place);
-        } catch (error) {
-          return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
-        }
-        const steered = await (deps.steerLoadedCodexThread ?? steerLoadedCodexThread)(sessionId, loaded.turnId, body);
-        if (steered.status === "accepted") return { ok: true, ...place };
-        return {
-          ok: false,
-          code: "in_place_failed",
-          ...place,
-          detail: steered.detail ?? `Codex managed daemon steer returned ${steered.status}.`,
-          ...(steered.status === "changed" || steered.status === "refused" ? { nothingSent: true as const } : {}),
-        };
+      const steer = input.mode === "steer";
+      if (steer && loaded.state !== "active") {
+        return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: "No active turn to steer in Codex managed daemon." };
       }
       try {
         await before?.(place);
       } catch (error) {
         return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
       }
-      const sent = await (deps.sendToLoadedCodexThreadDetailed ?? sendToLoadedCodexThreadDetailed)(sessionId, loaded, body);
+      const sent = steer && loaded.state === "active"
+        ? await (deps.steerLoadedCodexThread ?? steerLoadedCodexThread)(sessionId, loaded.turnId, body)
+        : await (deps.sendToLoadedCodexThreadDetailed ?? sendToLoadedCodexThreadDetailed)(sessionId, loaded, body);
       if (sent.status === "accepted") return { ok: true, ...place };
       return {
-        ok: false,
-        code: "in_place_failed",
-        ...place,
-        detail: sent.detail ?? `Codex managed daemon send returned ${sent.status}.`,
+        ok: false, code: "in_place_failed", ...place,
+        detail: sent.detail ?? `Codex managed daemon ${steer ? "steer" : "send"} returned ${sent.status}.`,
         ...(sent.status === "changed" || sent.status === "refused" ? { nothingSent: true as const } : {}),
       };
     }
@@ -1006,14 +973,9 @@ export async function deliverInPlace(
   if (!gathered.ok) return { ok: false, code: gathered.code };
   const { candidates } = gathered;
 
-  if (
-    (!harness || isAntigravityHarness(harness))
-    && candidates.antigravityLock?.heldByDesktopApp
-    && !(deps.ownSessionIds ?? []).includes(sessionId)
-  ) {
-    const askFn = deps.askAntigravityApp ?? (await loadAntigravitySocketModule()).askAntigravityApp;
-    const ping = await askFn({ op: "ping" }).catch(() => null);
-    if (ping?.ok) {
+  const app = await antigravityAppState(sessionId, harness, candidates, deps);
+  if (app) {
+    if (app === "ready") {
       return deliverToAntigravityApp(sessionId, body, candidates, deps, before);
     }
     return {
@@ -1102,9 +1064,8 @@ export async function deliverInPlace(
       return deliverToCodexApp({ sessionId, body, strategy, canBound: plan.canBound, enterBehavior, steer: isSteer, opening: !held }, { via, location }, deps, before);
     }
     if (isSteer) {
-      if (deps.typeIntoCodexApp) {
-        return typeAt({ via, location }, before, () => deps.typeIntoCodexApp!(sessionId, body));
-      }
+      const typeIntoApp = deps.typeIntoCodexApp;
+      if (typeIntoApp) return typeAt({ via, location }, before, () => typeIntoApp.call(deps, sessionId, body));
       return {
         ok: false,
         code: "in_place_failed",
@@ -1497,7 +1458,7 @@ export function parseCodexLockCandidates(psOutput: string): Map<number, string> 
     const match = /^\s*(\d+)\s+(.+)$/u.exec(line);
     if (!match) continue;
     const pid = Number(match[1]);
-    const command = match[2]!.trim();
+    const command = match[2].trim();
     if (!Number.isInteger(pid) || pid <= 0) continue;
     if (!CODEX_LOCK_CANDIDATE_PROCESS.test(command)) continue;
     candidates.set(pid, command);

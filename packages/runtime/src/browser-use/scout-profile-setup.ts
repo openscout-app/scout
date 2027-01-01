@@ -113,7 +113,8 @@ export async function setupScoutChromeProfile(args: {
     } catch (error) { extensionError = String(error); }
   }
   const built = folder && companionBuilt(folder) ? folder : undefined;
-  if (built || store) steps.push({ id: "files", status: "ok", detail: built ?? store! });
+  const files = built ?? store;
+  if (files) steps.push({ id: "files", status: "ok", detail: files });
   else if (!paired() && !unassigned()) {
     steps.push({ id: "files", status: "missing", detail: extensionError ?? "Companion files not staged yet.",
       next: extensionError ? "Check Companion source availability or configuration." : "Allow Scout to prepare Companion on first use." });
@@ -124,7 +125,7 @@ export async function setupScoutChromeProfile(args: {
     : store ? "Confirm the Scout profile and allowed origins, then enable Companion when Chrome prompts."
     : scoutCompanionInstallSteps(built);
   let waited = false;
-  if (!dryRun && !args.background && !paired() && bridge.running && defaultRole && (built || store || unassigned())
+  if (!dryRun && !args.background && !paired() && bridge.running && defaultRole && (files || unassigned())
       && !steps.some(s => s.id === "chrome" && s.status === "missing")) {
     if (!access) {
       try {
@@ -143,8 +144,8 @@ export async function setupScoutChromeProfile(args: {
       bridge = await args.companion.bridgeState();
     }
   }
-  if (!bridge.running && steps.some(s => s.id === "bridge" && s.status === "ok")) {
-    const step = steps.find(s => s.id === "bridge")!;
+  const step = steps.find(s => s.id === "bridge");
+  if (!bridge.running && step?.status === "ok") {
     Object.assign(step, { status: "missing", detail: "Bridge not answering.", next: "Start Scout Computer and retry setup." });
   }
   if (personal) {

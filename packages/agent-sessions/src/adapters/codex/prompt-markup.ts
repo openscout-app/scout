@@ -76,7 +76,7 @@ function elementParts(element: MarkupElement): PromptPart[] {
       if (fields.input) parts.push({ kind: "words", text: fields.input });
       const note = element.body.replace(/<([a-zA-Z][\w-]*)>[\s\S]*?<\/\1>/g, "").trim();
       if (note && !fields.input) parts.push({ kind: "context", name: "realtime_delegation", label: "Voice hand-off", ...(fields.source ? { detail: fields.source } : {}), text: note });
-      if (fields.transcript_delta) parts.push({ kind: "context", name: "transcript_delta", label: CONTEXT_LABELS.transcript_delta!, text: fields.transcript_delta });
+      if (fields.transcript_delta) parts.push({ kind: "context", name: "transcript_delta", label: CONTEXT_LABELS.transcript_delta, text: fields.transcript_delta });
       return parts;
     }
     case "send_user_message_question_reply": {
@@ -135,13 +135,13 @@ function textParts(chunk: string, rest: string): { parts: PromptPart[]; consumeR
     if (app) {
       flushWords();
       flushSection();
-      section = { name: app[1]!, lines: [] };
+      section = { name: app[1], lines: [] };
       if (section.name === "Files pasted by the user") {
         // Include text beyond the next scanned element without parsing it:
         // a pasted preview must not manufacture context/words boundaries.
         const tail = (lines.slice(index + 1).join("\n") + rest).split("\n");
         let request = tail.length - 1;
-        while (request >= 0 && !REQUEST_HEADING.test(tail[request]!)) request -= 1;
+        while (request >= 0 && !REQUEST_HEADING.test(tail[request])) request -= 1;
         section.lines = request < 0 ? tail : tail.slice(0, request);
         flushSection();
         if (request >= 0) {

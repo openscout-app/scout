@@ -277,11 +277,11 @@ export async function searchClues(input: ClueSearchInput): Promise<ClueSearchRes
     while (cursor < matched.length) {
       const index = cursor;
       cursor += 1;
-      observed[index] = await observeClue(matched[index]!.clue, repository, now);
+      observed[index] = await observeClue(matched[index].clue, repository, now);
     }
   }));
   for (const [index, { file, clue }] of matched.entries()) {
-    const outcome = clueVerdict(clue, observed[index]!);
+    const outcome = clueVerdict(clue, observed[index]);
     if (outcome.stale && !input.includeStale) {
       result.hidden[outcome.verdict as keyof ClueSearchResult["hidden"]] += 1;
       continue;

@@ -421,14 +421,14 @@ const HARNESS_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex"
 export function nativeActorName(actorId: string): string | null {
   const match = /^native:([^:]+):/u.exec(actorId.trim());
   if (!match) return null;
-  const harness = match[1]!.toLowerCase();
+  const harness = match[1].toLowerCase();
   return HARNESS_NAMES[harness] ?? `${harness.charAt(0).toUpperCase()}${harness.slice(1)}`;
 }
 
 function harnessName(value: string | null | undefined): string | null {
   const key = value?.trim().toLowerCase();
   if (!key) return null;
-  const known = HARNESS_NAMES[key] ?? HARNESS_NAMES[key.split(/[-_]/u)[0]!];
+  const known = HARNESS_NAMES[key] ?? HARNESS_NAMES[key.split(/[-_]/u)[0]];
   return known ?? `${key.charAt(0).toUpperCase()}${key.slice(1)}`;
 }
 
@@ -445,7 +445,7 @@ function isGeneratedHandle(handle: string): boolean {
 /** The last characters of a session's own id, "us4s": enough to tell two apart. */
 function idTail(id: string): string {
   const native = /^native:[^:]+:(.+)$/u.exec(id.trim());
-  const token = native ? native[1]! : id.trim().split(".")[0]!;
+  const token = native ? native[1] : id.trim().split(".")[0];
   return token.replace(/[^0-9a-z]/giu, "").slice(-ID_TAIL).toLowerCase();
 }
 
@@ -466,7 +466,7 @@ export function notificationSenderLabel(sender: AgentNotification["sender"]): st
     const name = cutLine(raw, NAME_MAX);
     return code ? `${name} ${code}` : name;
   }
-  const handle = native ? "" : raw.split(".")[0]!.trim();
+  const handle = native ? "" : raw.split(".")[0].trim();
   const generated = !handle || isGeneratedHandle(handle);
   const harness = harnessName(sender.harness) ?? native;
   let name: string;
@@ -491,7 +491,7 @@ function splitChainSegments(command: string): string[] {
   let quote: string | null = null;
   let escaped = false;
   for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
+    const ch = command[i];
     if (escaped) {
       current += ch;
       escaped = false;
@@ -548,7 +548,7 @@ function tokenizeShell(input: string): string[] {
   let quote: string | null = null;
   let escaped = false;
   for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]!;
+    const ch = input[i];
     if (escaped) {
       current += ch;
       escaped = false;
@@ -587,7 +587,7 @@ function tokenizeShell(input: string): string[] {
 
 function flagValue(tokens: readonly string[], names: readonly string[]): string | undefined {
   for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i]!;
+    const tok = tokens[i];
     for (const name of names) {
       if (tok === name && i + 1 < tokens.length) return tokens[i + 1];
       if (tok.startsWith(`${name}=`)) return tok.slice(name.length + 1);
@@ -599,7 +599,7 @@ function flagValue(tokens: readonly string[], names: readonly string[]): string 
 function positionalAfter(tokens: readonly string[], startIndex: number, flagsWithValues: ReadonlySet<string>): string | undefined {
   let i = startIndex;
   while (i < tokens.length) {
-    const tok = tokens[i]!;
+    const tok = tokens[i];
     if (tok.startsWith("-")) {
       const eq = tok.indexOf("=");
       if (eq < 0 && flagsWithValues.has(tok)) i += 2;
@@ -617,7 +617,7 @@ function stripGitGlobalFlags(args: readonly string[]): string[] {
   let i = 0;
   let seenSubcommand = false;
   while (i < args.length) {
-    const tok = args[i]!;
+    const tok = args[i];
     if (!seenSubcommand) {
       if (withValue.has(tok)) {
         i += 2;

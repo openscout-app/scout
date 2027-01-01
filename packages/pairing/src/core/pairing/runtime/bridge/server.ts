@@ -1,4 +1,6 @@
+import { resolveMobileCurrentDirectory, resolveWorkspaceRoot, resolveWorkspacePath, listDirectories, extractProjectName, discoverSessionFiles } from "./workspace.ts";
 import { createCredentialBinding } from "./credential-binding.ts";
+export { resolveWorkspacePath } from "./workspace.ts";
 // Bridge WebSocket server.
 //
 // Exposes the bridge over a local WebSocket so the relay (or a direct LAN
@@ -14,13 +16,10 @@ import { createCredentialBinding } from "./credential-binding.ts";
 
 import { log } from "./log.ts";
 import { readTranscriptPage } from "../../../mobile/transcript-page.ts";
-import { readdirSync, realpathSync, statSync } from "fs";
-import { basename, isAbsolute, join, relative, resolve } from "path";
+import { statSync } from "fs";
+import { basename, isAbsolute, resolve } from "path";
 import { homedir } from "os";
-import {
-  readSessionFileScan,
-  readSessionSearch,
-} from "@openscout/runtime/setup";
+import { readSessionSearch } from "@openscout/runtime/setup";
 import { isSessionRegistryError } from "@openscout/agent-sessions/registry";
 import type {
   ActionBlock,
@@ -28,7 +27,7 @@ import type {
   QuestionAnswer,
 } from "@openscout/agent-sessions";
 import type { AgentHarness } from "@openscout/protocol";
-import type { Bridge } from "./bridge.ts";
+import { type Bridge, readSyncStatus, resolveSyncSessionId } from "./bridge.ts";
 import { resolveConfig } from "./config.ts";
 import {
   createScoutSession,
@@ -76,13 +75,13 @@ import type { ServerWebSocket } from "bun";
 // ---------------------------------------------------------------------------
 
 interface RPCRequest {
-  id: string;
+  id: string | number;
   method: string;
   params?: unknown;
 }
 
 interface RPCResponse {
-  id: string;
+  id: string | number;
   result?: unknown;
   error?: { code: number; message: string };
 }
@@ -111,49 +110,7 @@ export interface BridgeRpcContext {
   trustedPeer?: boolean;
 }
 
-function replaySyncEvents(
-  bridge: Bridge,
-  sessionId: string,
-  lastSeq: number,
-): ReturnType<Bridge["replay"]> {
-  return bridge.replay(sessionId, lastSeq);
-}
-
-function readSyncStatus(
-  bridge: Bridge,
-  sessionId: string,
-): {
-  currentSeq: ReturnType<Bridge["currentSeq"]>;
-  oldestBufferedSeq: ReturnType<Bridge["oldestBufferedSeq"]>;
-} {
-  return {
-    currentSeq: bridge.currentSeq(sessionId),
-    oldestBufferedSeq: bridge.oldestBufferedSeq(sessionId),
-  };
-}
-
-function resolveSyncSessionId(
-  bridge: Bridge,
-  preferredSessionId?: string,
-): string | null {
-  if (preferredSessionId) {
-    return preferredSessionId;
-  }
-
-  let latestSessionId: string | null = null;
-  let latestActivityAt = Number.NEGATIVE_INFINITY;
-
-  for (const session of bridge.getSessionSummaries()) {
-    if (session.lastActivityAt > latestActivityAt) {
-      latestActivityAt = session.lastActivityAt;
-      latestSessionId = session.sessionId;
-    }
-  }
-
-  return latestSessionId;
-}
-
-function sessionRegistryErrorResponse(reqId: string, error: unknown): RPCResponse | null {
+function sessionRegistryErrorResponse(reqId: RPCRequest["id"], error: unknown): RPCResponse | null {
   if (!isSessionRegistryError(error)) {
     return null;
   }
@@ -443,7 +400,7 @@ async function handleRPCInner(
           return { id: req.id, result: { events: [] } };
         }
 
-        const events = replaySyncEvents(bridge, sessionId, p.lastSeq);
+        const events = bridge.replay(sessionId, p.lastSeq);
         return { id: req.id, result: { events } };
       }
 
@@ -589,8 +546,8 @@ async function handleRPCInner(
         try {
           const root = resolveWorkspaceRoot(configuredRoot);
           return { id: req.id, result: { configured: true, root } };
-        } catch (err: any) {
-          return { id: req.id, error: { code: -32002, message: err.message } };
+        } catch (err) {
+          return { id: req.id, error: { code: -32002, message: err instanceof Error ? err.message : String(err) } };
         }
       }
 
@@ -609,8 +566,8 @@ async function handleRPCInner(
           const browsePath = resolveWorkspacePath(root, p?.path);
           const entries = listDirectories(browsePath);
           return { id: req.id, result: { root, path: browsePath, entries } };
-        } catch (err: any) {
-          return { id: req.id, error: { code: -32000, message: err.message } };
+        } catch (err) {
+          return { id: req.id, error: { code: -32000, message: err instanceof Error ? err.message : String(err) } };
         }
       }
 
@@ -1081,38 +1038,38 @@ async function handleRPCInner(
         try {
           const { lineCount, lines } = readTranscriptPage(p.path, { limit: 500 });
           return { id: req.id, result: { path: p.path, lineCount, lines } };
-        } catch (err: any) {
-          return { id: req.id, error: { code: -32000, message: `Cannot read file: ${err.message}` } };
+        } catch (err) {
+          return { id: req.id, error: { code: -32000, message: `Cannot read file: ${err instanceof Error ? err.message : String(err)}` } };
         }
       }
 
       default:
         return { id: req.id, error: { code: -32601, message: `Unknown method: ${req.method}` } };
     }
-  } catch (err: any) {
-    return { id: req.id, error: { code: -32000, message: err.message ?? "Internal error" } };
+  } catch (err) {
+    return { id: req.id, error: { code: -32000, message: err instanceof Error ? err.message : "Internal error" } };
   }
 }
 
-function logBridgeEvent(event: unknown, seq: number): void {
+export function logBridgeEvent(event: unknown, seq: number, channel: "event" | "evt" = "event"): void {
   if (!event || typeof event !== "object") return;
   const e = event as Record<string, unknown>;
   const eventType = e.event as string ?? "unknown";
-  const sessionId = (e.sessionId ?? (e.session as any)?.id ?? "") as string;
+  const sessionId = (e.sessionId ?? (e.session as { id?: string; status?: string })?.id ?? "") as string;
   const shortSession = sessionId ? sessionId.slice(0, 20) : "";
 
   switch (eventType) {
     case "session:update":
-      log.info("event", `↓ session:update ${shortSession} status=${(e.session as any)?.status ?? "?"}`, { seq });
+      log.info(channel, `↓ session:update ${shortSession} status=${(e.session as { id?: string; status?: string })?.status ?? "?"}`, { seq });
       break;
     case "turn:start":
-      log.info("event", `↓ turn:start ${shortSession} turn=${e.turnId ?? "?"}`, { seq });
+      log.info(channel, `↓ turn:start ${shortSession} turn=${e.turnId ?? "?"}`, { seq });
       break;
     case "turn:end":
-      log.info("event", `↓ turn:end ${shortSession} turn=${e.turnId ?? "?"}`, { seq });
+      log.info(channel, `↓ turn:end ${shortSession} turn=${e.turnId ?? "?"}`, { seq });
       break;
     case "block:start":
-      log.debug("event", `↓ block:start ${shortSession} type=${(e.block as any)?.type ?? "?"}`, { seq });
+      log.debug("event", `↓ block:start ${shortSession} type=${(e.block as { type?: string })?.type ?? "?"}`, { seq });
       break;
     case "block:delta":
       // Too noisy to log every delta — skip
@@ -1121,7 +1078,7 @@ function logBridgeEvent(event: unknown, seq: number): void {
       log.debug("event", `↓ block:end ${shortSession}`, { seq });
       break;
     default:
-      log.info("event", `↓ ${eventType} ${shortSession}`, { seq });
+      log.info(channel, `↓ ${eventType} ${shortSession}`, { seq });
   }
 }
 
@@ -1133,7 +1090,7 @@ function summarizeRPCResult(method: string, result: unknown): string {
     switch (method) {
       case "mobile/session/snapshot": {
         const turns = Array.isArray(r.turns) ? r.turns.length : 0;
-        const name = (r.session as any)?.name ?? "";
+        const name = (r.session as { name?: string })?.name ?? "";
         return ` → ${turns} turns${name ? ` "${name.toString().slice(0, 40)}"` : ""}`;
       }
       case "mobile/home": {
@@ -1141,7 +1098,7 @@ function summarizeRPCResult(method: string, result: unknown): string {
         return ` → ${Array.isArray(s) ? s.length : 0} sessions, ${Array.isArray(a) ? a.length : 0} agents, ${Array.isArray(w) ? w.length : 0} workspaces`;
       }
       case "mobile/session/create": {
-        const conv = (r.session as any)?.conversationId ?? "";
+        const conv = (r.session as { conversationId?: string })?.conversationId ?? "";
         return conv ? ` → ${conv}` : "";
       }
       case "history/discover": {
@@ -1208,150 +1165,3 @@ function summarizeRPCParams(method: string, params: unknown): string {
       return Object.keys(p).length > 0 ? ` ${JSON.stringify(p).slice(0, 80)}` : "";
   }
 }
-
-// ---------------------------------------------------------------------------
-// Workspace helpers
-// ---------------------------------------------------------------------------
-
-interface DirectoryEntry {
-  name: string;
-  path: string;
-  markers: string[];
-}
-
-function resolveMobileCurrentDirectory(): string {
-  const config = resolveConfig();
-  const configuredRoot = config.workspace?.root;
-  if (!configuredRoot) {
-    return process.cwd();
-  }
-
-  try {
-    return resolveWorkspaceRoot(configuredRoot);
-  } catch {
-    return process.cwd();
-  }
-}
-
-function resolveWorkspaceRoot(root: string): string {
-  const expandedRoot = root.replace(/^~/, homedir());
-  return realpathSync(expandedRoot);
-}
-
-export function resolveWorkspacePath(root: string, requestedPath?: string): string {
-  const normalizedRoot = resolveWorkspaceRoot(root);
-  const expandedPath = requestedPath?.replace(/^~/, homedir());
-  const candidate = expandedPath
-    ? isAbsolute(expandedPath)
-      ? expandedPath
-      : join(normalizedRoot, expandedPath)
-    : normalizedRoot;
-  const resolvedCandidate = realpathSync(candidate);
-  const rel = relative(normalizedRoot, resolvedCandidate);
-
-  if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
-    return resolvedCandidate;
-  }
-
-  throw new Error("Path escapes workspace root");
-}
-
-const MARKER_FILES: [string, string][] = [
-  [".git",            "git"],
-  ["package.json",    "node"],
-  ["Package.swift",   "swift"],
-  ["Cargo.toml",      "rust"],
-  ["go.mod",          "go"],
-  ["pyproject.toml",  "python"],
-  ["setup.py",        "python"],
-  ["Gemfile",         "ruby"],
-  ["build.gradle",    "java"],
-  ["pom.xml",         "java"],
-  ["CMakeLists.txt",  "cpp"],
-  ["Makefile",        "make"],
-  [".xcodeproj",      "xcode"],
-];
-
-function listDirectories(dirPath: string): DirectoryEntry[] {
-  const entries: DirectoryEntry[] = [];
-
-  for (const name of readdirSync(dirPath)) {
-    if (name.startsWith(".")) continue;
-    if (name === "node_modules" || name === ".build" || name === "target") continue;
-
-    const fullPath = join(dirPath, name);
-    try {
-      const stat = statSync(fullPath);
-      if (!stat.isDirectory()) continue;
-
-      const children = new Set(readdirSync(fullPath));
-      const markers: string[] = [];
-      const seen = new Set<string>();
-
-      for (const [file, marker] of MARKER_FILES) {
-        // Handle both exact matches and suffix matches (e.g. .xcodeproj)
-        const found = file.startsWith(".")
-          ? [...children].some(c => c.endsWith(file))
-          : children.has(file);
-
-        if (found && !seen.has(marker)) {
-          markers.push(marker);
-          seen.add(marker);
-        }
-      }
-
-      entries.push({ name, path: fullPath, markers });
-    } catch {
-      continue;
-    }
-  }
-
-  return entries.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-// ---------------------------------------------------------------------------
-// Session history discovery
-// ---------------------------------------------------------------------------
-
-interface DiscoveredSession {
-  path: string;
-  project: string;
-  agent: string;       // "claude-code" | "codex" | "aider" | "unknown"
-  modifiedAt: number;  // epoch ms
-  sizeBytes: number;
-  lineCount: number;   // approximate, from wc -l
-}
-
-/**
- * Discover JSONL session files across known agent log locations.
- * Uses fast POSIX commands (find + stat) — no deep parsing.
- */
-async function discoverSessionFiles(maxAgeDays: number, limit: number): Promise<DiscoveredSession[]> {
-  const config = resolveConfig();
-  const workspaceRoot = config.workspace?.root
-    ? resolveWorkspaceRoot(config.workspace.root)
-    : null;
-  const sessions = await readSessionFileScan({
-    home: homedir(),
-    workspaceRoot,
-    maxAgeDays,
-    limit,
-  });
-  return sessions.map((session) => ({
-    ...session,
-    lineCount: 0,
-  }));
-}
-
-function extractProjectName(filePath: string): string {
-  // Claude Code pattern: ~/.claude/projects/-Users-arach-dev-PROJECT/...
-  const claudeMatch = filePath.match(/\.claude\/projects\/[^/]*-dev-([^/]+)/);
-  if (claudeMatch?.[1]) return claudeMatch[1];
-
-  // Generic: use parent directory name
-  const parts = filePath.split("/");
-  return parts[parts.length - 2] || "unknown";
-}
-
-
-// HTTP file serving has moved to fileserver.ts — independent start/stop lifecycle.

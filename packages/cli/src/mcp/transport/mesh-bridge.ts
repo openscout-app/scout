@@ -489,7 +489,7 @@ export async function startScoutMeshMcpBridge(
         return;
       }
       if (envelope.kind === "mcp_cancel" && modernRequests.has(envelope.id)) {
-        modernRequests.get(envelope.id)!.abort(); return;
+        modernRequests.get(envelope.id)?.abort(); return;
       }
       const protocol = envelope.headers?.["mcp-protocol-version"];
       if (envelope.kind === "mcp_request" && shouldUseModernMcpRoute(protocol, eventsEnabled)) {

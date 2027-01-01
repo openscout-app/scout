@@ -227,13 +227,13 @@ function editDistance(a: string, b: string): number {
   for (let i = 1; i <= a.length; i += 1) {
     for (let j = 1; j <= b.length; j += 1) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      d[i]![j] = Math.min(d[i - 1]![j]! + 1, d[i]![j - 1]! + 1, d[i - 1]![j - 1]! + cost);
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
       if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        d[i]![j] = Math.min(d[i]![j]!, d[i - 2]![j - 2]! + 1);
+        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
       }
     }
   }
-  return d[a.length]![b.length]!;
+  return d[a.length][b.length];
 }
 
 /** Closest primary command for a typo, or undefined when nothing is near. */
@@ -264,7 +264,7 @@ export function unknownScoutCommandMessage(name: string, version: string): strin
  * or when two flags are equally near: a wrong guess costs more than no guess.
  */
 export function suggestScoutFlag(command: string, flag: string): string | undefined {
-  const typed = flag.split("=")[0]!;
+  const typed = flag.split("=")[0];
   const wanted = typed.replace(/^-+/, "").toLowerCase();
   const declared = (SCOUT_COMMAND_GRAMMAR[command]?.flags.split(/\s+/) ?? [])
     .map((entry) => entry.replace(/=$/, ""))

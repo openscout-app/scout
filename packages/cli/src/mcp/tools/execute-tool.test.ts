@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 
 import { EXECUTE_TOOL_DESCRIPTION, registerExecuteTool } from "./execute-tool.ts";
@@ -21,7 +22,7 @@ function register(response: unknown) {
         : response) as T;
     },
   });
-  return { name, handler: handler!, calls };
+  return { name, handler: required(handler, "handler"), calls };
 }
 
 describe("execute MCP tool", () => {
@@ -36,7 +37,7 @@ describe("execute MCP tool", () => {
     const result = await handler({});
     expect(calls).toEqual([{ path: "/v1/execute", method: "GET" }]);
     expect(result.isError).toBeUndefined();
-    expect(result.content[0]!.text).toContain("- profiles.add: Add a launch profile.");
+    expect(result.content[0].text).toContain("- profiles.add: Add a launch profile.");
     expect(result.structuredContent).toMatchObject({ ok: true, operations: [{ op: "profiles.add" }] });
   });
 
@@ -56,7 +57,7 @@ describe("execute MCP tool", () => {
       method: "POST",
       body: { op: "profiles.add", args: { id: "review-bot", runtime: "codex" }, requestId: "k1", requesterId: "agent@/code" },
     }]);
-    expect(result.content[0]!.text).toStartWith("profiles.add done");
+    expect(result.content[0].text).toStartWith("profiles.add done");
     expect(result.structuredContent).toMatchObject({ ok: true, result: { id: "review-bot" } });
   });
 
@@ -64,7 +65,7 @@ describe("execute MCP tool", () => {
     const { handler } = register({ ok: false, error: "unknown_operation", message: 'unknown execute operation "profiles.ad"', field: "op" });
     const result = await handler({ op: "profiles.ad", dryRun: true });
     expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toBe('execute profiles.ad error: unknown execute operation "profiles.ad" (op)');
+    expect(result.content[0].text).toBe('execute profiles.ad error: unknown execute operation "profiles.ad" (op)');
     expect(result.structuredContent).toMatchObject({ ok: false, error: "unknown_operation" });
   });
 });

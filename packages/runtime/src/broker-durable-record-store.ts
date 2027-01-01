@@ -166,39 +166,6 @@ const reportRetiredRosterFilter = (conversationId: string, droppedIds: string[])
   }
 };
 
-function normalizeComparableValue(value: unknown): unknown {
-  if (value === null || typeof value !== "object") {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => normalizeComparableValue(entry));
-  }
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>)
-      .filter(([, entry]) => entry !== undefined)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, entry]) => [key, normalizeComparableValue(entry)] as const),
-  );
-}
-
-function comparableEndpointWithoutHeartbeatMetadata(endpoint: AgentEndpoint): unknown {
-  const ignoredMetadataKeys = new Set(["lastSeenAt"]);
-  if (endpoint.metadata?.source === "scout-channel") {
-    ignoredMetadataKeys.add("startedAt");
-  }
-  const metadata = endpoint.metadata
-    ? Object.fromEntries(
-        Object.entries(endpoint.metadata)
-          .filter(([key]) => !ignoredMetadataKeys.has(key)),
-      )
-    : undefined;
-
-  return normalizeComparableValue({
-    ...endpoint,
-    metadata: metadata && Object.keys(metadata).length > 0 ? metadata : undefined,
-  });
-}
-
 /** Without a signed card, the journaled copy of a node stays at most this old. */
 const NODE_LIVENESS_JOURNAL_MAX_AGE_MS = 12 * 60 * 60_000;
 
@@ -222,30 +189,6 @@ export function isNodeLivenessOnlyUpdate(journaled: NodeDefinition, next: NodeDe
   return typeof seenBefore === "number" && typeof seenAfter === "number"
     && Number.isFinite(seenBefore) && Number.isFinite(seenAfter)
     && seenAfter - seenBefore < NODE_LIVENESS_JOURNAL_MAX_AGE_MS;
-}
-
-export function isEndpointLastSeenHeartbeat(
-  previous: AgentEndpoint | undefined,
-  next: AgentEndpoint,
-): boolean {
-  if (!previous) {
-    return false;
-  }
-
-  const previousLastSeenAt = previous.metadata?.lastSeenAt;
-  const nextLastSeenAt = next.metadata?.lastSeenAt;
-  if (
-    typeof previousLastSeenAt !== "number"
-    || typeof nextLastSeenAt !== "number"
-    || !Number.isFinite(previousLastSeenAt)
-    || !Number.isFinite(nextLastSeenAt)
-    || nextLastSeenAt <= previousLastSeenAt
-  ) {
-    return false;
-  }
-
-  return JSON.stringify(comparableEndpointWithoutHeartbeatMetadata(previous))
-    === JSON.stringify(comparableEndpointWithoutHeartbeatMetadata(next));
 }
 
 function actorIdentityForAgent(agent: AgentDefinition): RuntimeActorIdentity {

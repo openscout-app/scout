@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,10 +30,10 @@ const preview = ["preview", "--scope", rule.scope, "--effect", rule.effect];
 
 test("deputy is discoverable, lazy and exempt from runtime maintenance", async () => {
   expect(await loadScoutCommandHandler("deputy")).toBe(runDeputyCommand);
-  const grammar = findScoutCommandRegistration("deputy")!.grammar!;
+  const grammar = required(findScoutCommandRegistration("deputy")?.grammar, "deputy grammar");
   const help = await run("--help");
   for (const name of ["leases", "preview", "ledger", "ack"]) {
-    expect(grammar.subcommands![name]).toBeDefined();
+    expect(required(grammar.subcommands, "grammar.subcommands")[name]).toBeDefined();
     expect(help).toContain(`scout deputy ${name}`);
     expect(shouldEnsureBrokerUptodateForCommand("deputy", [name])).toBe(false);
   }

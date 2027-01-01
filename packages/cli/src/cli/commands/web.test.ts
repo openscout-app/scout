@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import { execFile } from "node:child_process";
@@ -138,10 +139,10 @@ describe("scout web", () => {
     const { context, deps, lines, requests } = harness({ tarball, env: { SCOUT_DIST_KEY: KEY }, restarted });
     await runWebCommand(context, ["install"], deps);
 
-    expect(requests[0]!.url).toBe(`https://openscout.app/v1/dist/web-full/${VERSION}`);
+    expect(requests[0].url).toBe(`https://openscout.app/v1/dist/web-full/${VERSION}`);
     const installed = resolveInstalledWebFullClient(VERSION, { env: {}, supportDirectory: support });
     expect(installed).toBe(join(support, "web", "full", VERSION));
-    expect(readFileSync(join(installed!, "index.html"), "utf8")).toContain("Scout");
+    expect(readFileSync(join(required(installed, "installed"), "index.html"), "utf8")).toContain("Scout");
     expect(restarted).toEqual(["restart"]);
     expect(lines.join("\n")).toContain(`Installed the full web app ${VERSION}`);
 
@@ -236,7 +237,7 @@ describe("scout web", () => {
   test("a fresh Basic install explains how to get Full without exposing a key", async () => {
     const run = harness({ json: true });
     await runWebCommand(run.context, ["status"], run.deps);
-    expect(JSON.parse(run.lines[0]!)).toMatchObject({
+    expect(JSON.parse(run.lines[0])).toMatchObject({
       serves: "none", reason: "not-installed", installed: null, installedVersions: [],
       nextSteps: ["scout web install"],
     });
@@ -251,7 +252,7 @@ describe("scout web", () => {
 
     const current = harness({ tarball: await packClient(VERSION), json: true });
     await runWebCommand(current.context, ["status"], current.deps);
-    expect(JSON.parse(current.lines[0]!)).toMatchObject({
+    expect(JSON.parse(current.lines[0])).toMatchObject({
       version: VERSION, serves: "none", reason: "version-mismatch", installed: null,
       installedVersions: [previousVersion], nextSteps: ["scout web install"],
     });
@@ -266,7 +267,7 @@ describe("scout web", () => {
     await runWebCommand(current.context, ["install", "--no-restart"], current.deps);
     current.lines.length = 0;
     await runWebCommand(current.context, ["status"], current.deps);
-    expect(JSON.parse(current.lines[0]!)).toMatchObject({
+    expect(JSON.parse(current.lines[0])).toMatchObject({
       serves: "full", reason: "full-installed", installedVersions: [VERSION], nextSteps: [],
     });
   });
@@ -301,7 +302,7 @@ describe("scout web", () => {
     expect(resolveInstalledWebFullClient(VERSION, { env: {}, supportDirectory: support })).toBeNull();
     expect(readdirSync(join(support, "web", "full"))).toEqual([previousVersion]);
     await runWebCommand(current.context, ["status"], current.deps);
-    expect(JSON.parse(current.lines[0]!)).toMatchObject({ reason: "version-mismatch", installedVersions: [previousVersion] });
+    expect(JSON.parse(current.lines[0])).toMatchObject({ reason: "version-mismatch", installedVersions: [previousVersion] });
   });
 
   test("forcing Basic preserves the installed Full path and explains the override", async () => {
@@ -309,7 +310,7 @@ describe("scout web", () => {
     await runWebCommand(run.context, ["install", "--no-restart"], run.deps);
     run.lines.length = 0;
     await runWebCommand(run.context, ["status"], run.deps);
-    const status = JSON.parse(run.lines[0]!);
+    const status = JSON.parse(run.lines[0]);
     expect(status).toMatchObject({
       serves: "none", reason: "basic-forced", installed: join(support, "web", "full", VERSION),
       installedVersions: [VERSION],
@@ -334,13 +335,13 @@ describe("scout web", () => {
     writeFileSync(join(partial, "scout-web-profile.json"), JSON.stringify({ profile: "full", version: "9.8.2" }));
     const run = harness({ json: true });
     await runWebCommand(run.context, ["status"], run.deps);
-    expect(JSON.parse(run.lines[0]!)).toMatchObject({ reason: "not-installed", installedVersions: [] });
+    expect(JSON.parse(run.lines[0])).toMatchObject({ reason: "not-installed", installedVersions: [] });
   });
 
   test("a Basic override on a fresh install still explains that Full must be installed", async () => {
     const run = harness({ json: true, env: { OPENSCOUT_WEB_CLIENT_PROFILE: "basic" } });
     await runWebCommand(run.context, ["status"], run.deps);
-    const status = JSON.parse(run.lines[0]!);
+    const status = JSON.parse(run.lines[0]);
     expect(status.reason).toBe("basic-forced");
     expect(status.nextSteps).not.toContain("scout auth login");
     expect(status.nextSteps).toContain("scout web install");
@@ -359,7 +360,7 @@ describe("scout web", () => {
     expect(await fileDistKeyStore(support).read()).toBe(KEY);
     expect(resolveInstalledWebFullClient(previousVersion, { env: {}, supportDirectory: support })).not.toBeNull();
     await runWebCommand(current.context, ["status"], current.deps);
-    expect(JSON.parse(current.lines[0]!)).toMatchObject({
+    expect(JSON.parse(current.lines[0])).toMatchObject({
       serves: "none", reason: "version-mismatch", installedVersions: [previousVersion], nextSteps: ["scout web install"],
     });
   });
@@ -397,9 +398,9 @@ describe("scout web", () => {
       return { status: 0, stdout: "" };
     });
     expect(await store.write(KEY)).toBe(true);
-    expect(calls[0]!.args).toEqual(["-i"]);
-    expect(calls[0]!.args.join(" ")).not.toContain(KEY);
-    expect(calls[0]!.input).toContain(KEY);
+    expect(calls[0].args).toEqual(["-i"]);
+    expect(calls[0].args.join(" ")).not.toContain(KEY);
+    expect(calls[0].input).toContain(KEY);
     expect(await store.write('osdist_"; rm -rf ~')).toBe(false);
   });
 

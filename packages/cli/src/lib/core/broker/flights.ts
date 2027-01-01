@@ -288,7 +288,7 @@ export async function resolveScoutWaitReference(
 
   const flightMatches = flights.filter((flight) => flightReferenceMatches(flight, normalized));
   if (flightMatches.length === 1) {
-    const flight = flightMatches[0]!;
+    const flight = flightMatches[0];
     return buildWaitResolution({
       input: original,
       kind: original.trim().startsWith("ref:") ? "ref" : "flight",
@@ -301,7 +301,7 @@ export async function resolveScoutWaitReference(
 
   const invocationMatches = invocations.filter((invocation) => invocation.id.endsWith(normalized));
   if (invocationMatches.length === 1) {
-    const invocation = invocationMatches[0]!;
+    const invocation = invocationMatches[0];
     const flight = flights.find((candidate) => candidate.invocationId === invocation.id);
     return buildWaitResolution({
       input: original,
@@ -315,7 +315,7 @@ export async function resolveScoutWaitReference(
 
   const messageMatches = messages.filter((message) => message.id.endsWith(normalized));
   if (messageMatches.length === 1) {
-    const message = messageMatches[0]!;
+    const message = messageMatches[0];
     const invocationId = messageInvocationId(message)
       ?? invocations.find((invocation) => invocation.messageId === message.id)?.id
       ?? null;
@@ -370,7 +370,7 @@ export function latestFlightForSession(
   if (ran.length === 0) return null;
   const newest = (a: ScoutFlightRecord, b: ScoutFlightRecord) => flightStartedAt(b) - flightStartedAt(a);
   const open = ran.filter((flight) => !TERMINAL_FLIGHT_STATES.has(flight.state)).sort(newest);
-  return open[0] ?? ran.sort(newest)[0]!;
+  return open[0] ?? ran.sort(newest)[0];
 }
 
 function flightStartedAt(flight: ScoutFlightRecord): number {

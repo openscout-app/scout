@@ -73,7 +73,7 @@ describe("scout browser CLI", () => {
       const real = makeContext("json");
       await runBrowserCommand(real.context, ["setup", "--profile", "Scout-work", "--json"], router, run);
       expect(process.exitCode).toBe(1);
-      expect(JSON.parse(real.lines[0]!)).toMatchObject({ ok: false, dryRun: false });
+      expect(JSON.parse(real.lines[0])).toMatchObject({ ok: false, dryRun: false });
       expect(seen).toEqual([{ dryRun: true, profile: undefined }, { dryRun: false, profile: "Scout-work" }]);
     } finally {
       process.exitCode = previousExitCode ?? 0;
@@ -88,7 +88,7 @@ describe("scout browser CLI", () => {
     const { context, lines } = makeContext("json");
     await runBrowserCommand(context, ["status", "--json"], router);
     expect(lines).toHaveLength(1);
-    const payload = JSON.parse(lines[0]!) as { adapters: BrowserAdapterHealth[] };
+    const payload = JSON.parse(lines[0]) as { adapters: BrowserAdapterHealth[] };
     expect(payload.adapters.map((a) => a.id)).toEqual(["scout-companion", "browser-use"]);
   });
 
@@ -120,7 +120,7 @@ describe("scout browser CLI", () => {
 
     const json = makeContext("json");
     await runBrowserCommand(json.context, ["status", "--json"], router, notPaired);
-    const parsed = JSON.parse(json.lines[0]!) as {
+    const parsed = JSON.parse(json.lines[0]) as {
       readiness: { ready: boolean; recommendedAdapter: string | null; readyAdapters: string[]; needsApproval: string[]; optionalSetup: string[] };
     };
     expect(parsed.readiness).toMatchObject({
@@ -233,7 +233,7 @@ describe("scout browser CLI", () => {
         ["close", "--mode", "regular", "--scope", "browser", "--json"],
         router,
       );
-      expect(JSON.parse(jsonFailRun.lines[0]!).ok).toBe(false);
+      expect(JSON.parse(jsonFailRun.lines[0]).ok).toBe(false);
       expect(process.exitCode).toBe(1);
     } finally {
       process.exitCode = prevExit ?? 0;

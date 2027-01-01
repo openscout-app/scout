@@ -27,7 +27,7 @@ export function parseReplyCommandOptions(args: string[]) {
     waitingKind?: string; waitingRef?: string; waitingOn?: ReplyWaitingOn; points?: ReplyPointInput[]; body: string } = { body: "" };
   const parts: string[] = [];
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--") { parts.push(...args.slice(index + 1)); break; }
     if (arg === "--progress" || arg === "--failed") { result[arg.slice(2) as "progress" | "failed"] = true; continue; }
     if (arg === "--point" || arg.startsWith("--point=")) {

@@ -32,8 +32,8 @@ describe("passive runtime provider quota consumer", () => {
     await fixture(async ({ context, lines, paths }) => {
       await runProvidersCommand(context, ["usage"], format);
       expect(paths.map(url => url.pathname)).toEqual(["/v1/provider-quotas"]);
-      expect(Object.fromEntries(paths[0]!.searchParams)).toEqual({ limit: "200", refresh: "1" });
-      const report = JSON.parse(lines[0]!);
+      expect(Object.fromEntries(paths[0].searchParams)).toEqual({ limit: "200", refresh: "1" });
+      const report = JSON.parse(lines[0]);
       expect(report).toMatchObject({ schema: "scout.provider-usage/v1", availability: "available", refresh: "unsupported", generatedAt: NOW });
       expect(report.providers[0].identity).toMatchObject({ provider: "openai", accountId: "Account A", endpointId: "endpoint-1", sessionId: "Opaque/Session ID" });
       expect(report.providers[0].windows[0].facts).toEqual(window());
@@ -43,7 +43,7 @@ describe("passive runtime provider quota consumer", () => {
   test("cached mode remains passive and text never claims a successful refresh", async () => {
     for (const cached of [false, true]) await fixture(async ({ context, lines, paths }) => {
       await runProvidersCommand(context, ["usage", ...(cached ? ["--cached"] : ["--refresh"])], format);
-      expect(paths[0]!.searchParams.get("refresh")).toBe(cached ? null : "1");
+      expect(paths[0].searchParams.get("refresh")).toBe(cached ? null : "1");
       expect(lines[0]).toContain(cached ? "refresh not requested" : "Refresh unsupported");
       expect(lines[0]).not.toContain("Force live");
     }, undefined, "plain");
@@ -54,7 +54,7 @@ describe("passive runtime provider quota consumer", () => {
     expect(report.providers).toHaveLength(2);
     expect(new Set(report.providers.map(pool => pool.poolId)).size).toBe(2);
     expect(report.providers.map(pool => pool.identity.accountId)).toEqual(["Account A", "Account B"]);
-    expect(report.providers.map(pool => pool.windows[0]!.facts)).toEqual(facts);
+    expect(report.providers.map(pool => pool.windows[0].facts)).toEqual(facts);
     const text = renderProviderUsageReport(report);
     expect(text).toContain('account "Account A"'); expect(text).toContain('account "Account B"');
     expect(text).toContain('endpoint "endpoint-1"'); expect(text).toContain('endpoint "endpoint-2"');
@@ -64,7 +64,7 @@ describe("passive runtime provider quota consumer", () => {
   });
   test("same account across endpoints/sessions remains separate, while its windows stay distinct", () => {
     const report = buildProviderUsageReport(quota([window(), window({ id: "5h", label: "5h" }), window({ id: "other", endpointId: "endpoint-2", sessionId: "session-2" })]), format);
-    expect(report.providers).toHaveLength(2); expect(report.providers[0]!.windows).toHaveLength(2);
+    expect(report.providers).toHaveLength(2); expect(report.providers[0].windows).toHaveLength(2);
     expect(() => buildProviderQuotaMap(report, { now: NOW })).toThrow("pool_ambiguous");
   });
   test("retains existing flag grammar and preserves account case without new pool selectors", () => {
@@ -83,11 +83,11 @@ describe("passive runtime provider quota consumer", () => {
   test("single-pool map retains exact quota basis and does not promise account-bound dispatch", async () => {
     await fixture(async ({ context, lines, paths }) => {
       await runProvidersCommand(context, ["map", "--role", "implementation"], format);
-      const map = JSON.parse(lines[0]!);
+      const map = JSON.parse(lines[0]);
       expect(map.quotaRead.providers).toHaveLength(1);
       expect(map.quotaBasis).toEqual([{ providerId: "codex", poolId: map.quotaRead.providers[0].poolId, identity: expect.objectContaining({ provider: "openai", accountId: "Account B", endpointId: "endpoint-2" }) }]);
       expect(map.accountBinding).toBe("not_enforced"); expect(map.assignments).toHaveLength(1);
-      expect(paths[0]!.searchParams.has("endpointId")).toBe(false); // Do not invent new runtime selector parameters.
+      expect(paths[0].searchParams.has("endpointId")).toBe(false); // Do not invent new runtime selector parameters.
     }, () => Response.json(quota([window({ id: "two", accountId: "Account B", endpointId: "endpoint-2" })])));
   });
   test("map text names the account/endpoint observation basis", async () => {
@@ -98,7 +98,7 @@ describe("passive runtime provider quota consumer", () => {
   });
   test("missing account identity stays unknown, is never substituted with user identity, and cannot feed map guidance", () => {
     const report = buildProviderUsageReport(quota([window({ accountId: undefined })]), format);
-    expect(report.providers[0]!.identity.accountId).toBeNull();
+    expect(report.providers[0].identity.accountId).toBeNull();
     expect(renderProviderUsageReport(report)).toContain("account (unknown)");
     expect(() => buildProviderQuotaMap(report, { now: NOW })).toThrow("identity_unknown");
     expect(buildProviderUsageReport(quota([window({ accountId: undefined }), window({ id: "anon-2", accountId: undefined, label: "5h" })]), format).providers).toHaveLength(2);
@@ -106,7 +106,7 @@ describe("passive runtime provider quota consumer", () => {
   test("no facts is explicitly unknown, not zero or successful empty quota; map refuses", async () => {
     await fixture(async ({ context, lines }) => {
       await runProvidersCommand(context, ["usage"], format);
-      expect(JSON.parse(lines[0]!)).toMatchObject({ availability: "unknown", providers: [], refresh: "unsupported" });
+      expect(JSON.parse(lines[0])).toMatchObject({ availability: "unknown", providers: [], refresh: "unsupported" });
       await expect(runProvidersCommand(context, ["map"], format)).rejects.toThrow("provider_quotas_unknown");
     }, () => Response.json(quota([])));
     const text = renderProviderUsageReport(buildProviderUsageReport(quota([]), format));
@@ -114,29 +114,29 @@ describe("passive runtime provider quota consumer", () => {
   });
   test("explicit observed zero is valid, unlike absent numeric facts", () => {
     const report = buildProviderUsageReport(quota([window({ usedPercent: 0, percentRemaining: 100 })]), format);
-    expect(report.providers[0]!.windows[0]!.usedPercent).toBe(0);
+    expect(report.providers[0].windows[0].usedPercent).toBe(0);
     expect(report.availability).toBe("available");
     expect(() => buildProviderUsageReport(quota([window({ usedPercent: undefined, percentRemaining: undefined })]), format)).toThrow("invalid_response");
-    expect(buildProviderUsageReport(quota([window({ usedPercent: undefined, percentRemaining: 63 })]), format).providers[0]!.windows[0]!.usedPercent).toBe(37);
+    expect(buildProviderUsageReport(quota([window({ usedPercent: undefined, percentRemaining: 63 })]), format).providers[0].windows[0].usedPercent).toBe(37);
   });
   test("stale-only facts keep their values and timestamps but never feed current map guidance", () => {
     const facts = window({ capturedAt: NOW - 7_200_000, ageMs: 7_200_000 });
     const report = buildProviderUsageReport(quota([facts]), format);
-    expect(report.availability).toBe("stale"); expect(report.providers[0]!.windows[0]!.facts).toEqual(facts);
+    expect(report.availability).toBe("stale"); expect(report.providers[0].windows[0].facts).toEqual(facts);
     expect(renderProviderUsageReport(report)).toContain("historical facts, not current capacity");
     expect(() => buildProviderQuotaMap(report, { now: NOW })).toThrow("provider_quotas_stale");
   });
   test("waiting, refresh or an old reset cannot make observations fresh", () => {
     const body = quota();
     const later = buildProviderUsageReport(body, { ...format, now: NOW + 3_600_000 });
-    expect(later.providers[0]!.windows[0]!.freshness.stale).toBe(true);
-    expect(later.providers[0]!.windows[0]!.facts.capturedAt).toBe(NOW - 30_000);
+    expect(later.providers[0].windows[0].freshness.stale).toBe(true);
+    expect(later.providers[0].windows[0].facts.capturedAt).toBe(NOW - 30_000);
     const reset = buildProviderUsageReport(quota([window({ resetAt: NOW - 1 })]), format);
-    expect(reset.providers[0]!.windows[0]!.freshness.stale).toBe(true);
+    expect(reset.providers[0].windows[0].freshness.stale).toBe(true);
     const badAge = buildProviderUsageReport(quota([window({ ageMs: 0, capturedAt: NOW - 7_200_000 })]), format);
-    expect(badAge.providers[0]!.windows[0]!.freshness.stale).toBe(true);
+    expect(badAge.providers[0].windows[0].freshness.stale).toBe(true);
     const earlierClient = buildProviderUsageReport(body, { ...format, now: NOW - 60_000 });
-    expect(earlierClient.providers[0]!.windows[0]!.freshness.ageMs).toBe(30_000);
+    expect(earlierClient.providers[0].windows[0].freshness.ageMs).toBe(30_000);
   });
   test("incomplete coverage is visible in usage and blocks mapping", () => {
     const report = buildProviderUsageReport(quota(undefined, { coverage: { endpointsScanned: 1000, truncated: true } }), format);
@@ -145,13 +145,13 @@ describe("passive runtime provider quota consumer", () => {
   });
   test("future providers stay visible in usage but need a routing policy before mapping", () => {
     const report = buildProviderUsageReport(quota([window({ provider: "future-provider" })]), format);
-    expect(report.providers[0]!.id).toBe("future-provider");
+    expect(report.providers[0].id).toBe("future-provider");
     expect(() => buildProviderQuotaMap(report, { now: NOW })).toThrow("provider_unsupported");
   });
   test("real HTTP unavailability/refusal never becomes unknown-empty data or a web retry", async () => {
     for (const status of [503, 403, 404]) await fixture(async ({ context, paths, lines }) => {
       await expect(runProvidersCommand(context, ["usage"], format)).rejects.toThrow(`HTTP ${status}`);
-      expect(paths).toHaveLength(1); expect(paths[0]!.pathname).toBe("/v1/provider-quotas"); expect(lines).toEqual([]);
+      expect(paths).toHaveLength(1); expect(paths[0].pathname).toBe("/v1/provider-quotas"); expect(lines).toEqual([]);
     }, () => Response.json({ error: "provider_quotas_unavailable" }, { status }));
   });
   test("uses the selected Unix broker socket without falling back to HTTP/web", async () => {
@@ -160,7 +160,7 @@ describe("passive runtime provider quota consumer", () => {
     const server = Bun.serve({ unix: join(dir, "control.sock"), fetch(request) { paths.push(new URL(request.url).pathname); return Response.json(quota()); } });
     const lines: string[] = [];
     const context = createScoutCommandContext({ env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_BROKER_SOCKET_PATH: join(dir, "control.sock") }, outputMode: "json", stdout: line => lines.push(line) });
-    try { await runProvidersCommand(context, ["usage"], format); expect(paths).toEqual(["/v1/provider-quotas"]); expect(JSON.parse(lines[0]!).refresh).toBe("unsupported"); }
+    try { await runProvidersCommand(context, ["usage"], format); expect(paths).toEqual(["/v1/provider-quotas"]); expect(JSON.parse(lines[0]).refresh).toBe("unsupported"); }
     finally { await server.stop(true); rmSync(dir, { recursive: true, force: true }); }
   });
   test("malformed or contradictory response state cannot silently become an empty/zero quota", () => {

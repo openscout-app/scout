@@ -5,6 +5,7 @@
  * text. `decision_read` is read-only, so the card never records an answer:
  * Discuss takes it to the chat, and Open inbox goes to where Scout records it.
  */
+import { str } from "./ui-kit.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { openCardLink } from "./work-link.ts";
 import { Card, age, empty, esc, header, noRuntime, resultText, runtimeUnavailable, skeleton } from "./card.ts";
@@ -33,10 +34,6 @@ let failure: { text: string; down: boolean } | null = null;
 
 const card = new Card("Decision", draw);
 
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
 function isOpen(v: View): boolean {
   return v.state === "open" || v.state === "needs_material";
 }
@@ -49,8 +46,8 @@ function options(v: View): Array<{ label: string; result: string | null }> {
   if (v.card?.kind === "permission" && Array.isArray(v.card.answers)) {
     return v.card.answers.map((a) => ({ label: str(a.label) ?? str(a.kind) ?? "Answer", result: null }));
   }
-  if (Array.isArray(v.card?.options) && v.card!.options!.length) {
-    return v.card!.options!.map((o) => ({ label: str(o.label) ?? str(o.key) ?? "Option", result: str(o.result) }));
+  if (Array.isArray(v.card?.options) && v.card.options.length) {
+    return v.card.options.map((o) => ({ label: str(o.label) ?? str(o.key) ?? "Option", result: str(o.result) }));
   }
   return (v.plain?.options ?? []).filter((o) => typeof o === "string" && o.trim()).map((o) => ({ label: o.trim(), result: null }));
 }

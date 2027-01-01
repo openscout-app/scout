@@ -60,7 +60,7 @@ export function parseWorktreeCommandOptions(args: string[], cwd: string): Worktr
   const options: WorktreeOptions = { command, projectRoot: cwd, dryRun: false, json: false };
   let projectSpecified = false;
   for (let i = 0; i < flags.length; i++) {
-    const arg = flags[i]!;
+    const arg = flags[i];
     if (arg === "--json") { options.json = true; continue; }
     if (arg === "--dry-run") {
       if (command !== "gc") throw new ScoutCliError("--dry-run applies only to scout worktree gc.");

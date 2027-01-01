@@ -9,7 +9,7 @@ import { vercelBoardScopedId, vercelBoardWorkState } from "./projection.js";
 import type { VercelBoardWireMessage } from "./wire.js";
 
 const SCOPE = "coordination/v1";
-export type VercelProjectionBinding = Readonly<{ connectionId: string; generation: string }>;
+type VercelProjectionBinding = Readonly<{ connectionId: string; generation: string }>;
 type Adapter = Pick<VercelProjectionPeer, "readAdapterCursor" | "applyAdapterPage" | "forgetPeer" | "withdrawAdapterPage">;
 type Mutation = Pick<SpineChangeEntry, "id" | "op" | "record"> & { coll: "message" | "work" | "work_event" };
 
@@ -40,7 +40,7 @@ export class VercelProjectionPeer extends SpinePeerMirror {
   }
 }
 
-export const VERCEL_PROJECTION_SQL = `
+const VERCEL_PROJECTION_SQL = `
 CREATE TABLE IF NOT EXISTS vercel_board_projection_queue (
   page_no INTEGER PRIMARY KEY AUTOINCREMENT,
   connection_id TEXT NOT NULL,
@@ -90,7 +90,7 @@ type Delta = { messageId: string; previous?: Pick<Source, "no_sync" | "task_stat
   | { taskId: string; cursor: string };
 
 /** Call inside the mirror writer transaction. Re-read only committed-to-this-transaction fields. */
-export function enqueueVercelProjectionDelta(db: Database, binding: VercelProjectionBinding, delta: Delta) {
+function enqueueVercelProjectionDelta(db: Database, binding: VercelProjectionBinding, delta: Delta) {
   active(db, binding);
   const { connectionId, generation } = binding;
   const key = (coll: Mutation["coll"], id: string) => vercelBoardScopedId("vb", `vercel:${generation}`, coll, id);
@@ -102,7 +102,7 @@ export function enqueueVercelProjectionDelta(db: Database, binding: VercelProjec
   const entries: Mutation[] = [];
   const messageId = key("message", taskId);
   const workId = key("work", taskId);
-  const task = row.root_id === null && row.task_state !== null;
+  const task = row.root_id === null ? row.task_state : null;
   const wasTask = previous?.root_id === null && previous.task_state !== null;
   const removed = row.deleted || row.no_sync;
   const event = (cursor: string, kind: string, at: number, derived: number) => {
@@ -123,8 +123,8 @@ export function enqueueVercelProjectionDelta(db: Database, binding: VercelProjec
         ...(row.reply_to ? { replyTo: key("message", row.reply_to) } : {}),
       } });
       if (task) entries.push({ coll: "work", id: workId, op: "put", record: {
-        ...common, id: workId, rootMessageId: messageId, title: body.split("\n", 1)[0]!.slice(0, 200),
-        status: vercelBoardWorkState(row.task_state!), sourceState: row.task_state,
+        ...common, id: workId, rootMessageId: messageId, title: body.split("\n", 1)[0].slice(0, 200),
+        status: vercelBoardWorkState(task), sourceState: task,
       } });
     }
     if ((removed || !task) && (task || wasTask)) entries.push({ coll: "work", id: workId, op: "del" });

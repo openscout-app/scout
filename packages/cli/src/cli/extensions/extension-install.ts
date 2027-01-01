@@ -1,4 +1,4 @@
-import { constants, closeSync, chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { constants, closeSync, chmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { scoutExtensionTreeDigest, isScoutExtensionTreeDigest, SCOUT_EXTENSION_TREE_LIMITS, type ScoutExtensionTreeDigest } from "./extension-tree-digest.ts";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";

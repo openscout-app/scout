@@ -300,7 +300,7 @@ describe("mergeMemoryRadarResponses", () => {
     expect(merged.dropped.overBudget).toBe(many.length - merged.headers.length);
     expect(merged.headers).toEqual(many.slice(0, merged.headers.length));
 
-    const next = many[merged.headers.length]!;
+    const next = many[merged.headers.length];
     expect(serialized + memoryRadarHeaderByteLength(next)).toBeGreaterThan(4096);
   });
 
@@ -444,7 +444,7 @@ describe("verifyRadarFetchPayload", () => {
     const payload = encoder.encode("decision: ship the radar");
     const entry = header({ id: "tamper", contentSha256: nodeSha256(payload), bytes: payload.length });
     const tampered = payload.slice();
-    tampered[0] = tampered[0]! ^ 0x01;
+    tampered[0] = tampered[0] ^ 0x01;
     const result = verifyRadarFetchPayload(entry, tampered);
     expect(result).toMatchObject({ ok: false, reason: "hash_mismatch" });
   });

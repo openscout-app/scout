@@ -19,7 +19,7 @@ import {
   createPinnedHttpsClient,
 } from "@openscout/runtime/mesh/pinned-https-client";
 
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import {
   normalizeMeshKeyIdInput,
   parseMeshEnrollArgs,
@@ -333,7 +333,7 @@ describe("mesh enrollment handshake", () => {
     expect(wire.grantBodies).toEqual([{
       keyId: wire.responderCard.keyId,
       publicKey: wire.responderCard.publicKey,
-      pqSigningPublicKey: wire.responderCard.pqSigning!.publicKey,
+      pqSigningPublicKey: required(wire.responderCard.pqSigning, "wire.responderCard.pqSigning").publicKey,
       fingerprint: wire.responderCard.fingerprint,
       nodeId: "node-peer",
       label: "peer-node",
@@ -409,10 +409,10 @@ describe("mesh enrollment handshake", () => {
 });
 
 test('confirmation normalizes canonical hyphenated dictionary words too', async()=>{
-  const handshake:any={words:['yo-yo','alpha','bravo','charlie','delta','echo'],grant:{keyId:'a'.repeat(64)},tier:'observe'};
-  const peer:any={keyId:'a'.repeat(64)};
-  const result=await confirmMeshEnrollment('http://127.0.0.1:1',handshake,'YO-YO - ALPHA - BRAVO - CHARLIE - DELTA - ECHO',(async()=>Response.json({peer})) as unknown as typeof fetch);
-  expect(result).toEqual(peer);
+  const handshake={words:['yo-yo','alpha','bravo','charlie','delta','echo'],grant:{keyId:'a'.repeat(64)},tier:'observe'};
+  const peer={keyId:'a'.repeat(64)};
+  const result=await confirmMeshEnrollment('http://127.0.0.1:1',handshake as Parameters<typeof confirmMeshEnrollment>[1],'YO-YO - ALPHA - BRAVO - CHARLIE - DELTA - ECHO',(async()=>Response.json({peer})) as unknown as typeof fetch);
+  expect<unknown>(result).toEqual(peer);
 });
 
 describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
@@ -552,7 +552,7 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
     expect(grantBodies).toEqual([{
       keyId: peer.responderCard.keyId,
       publicKey: peer.responderCard.publicKey,
-      pqSigningPublicKey: peer.responderCard.pqSigning!.publicKey,
+      pqSigningPublicKey: required(peer.responderCard.pqSigning, "peer.responderCard.pqSigning").publicKey,
       fingerprint: peer.responderCard.fingerprint,
       nodeId: "peer-box-openscout",
       label: "peer-box",

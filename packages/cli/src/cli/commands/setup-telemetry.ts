@@ -93,7 +93,7 @@ export function parseSetupTelemetryArgs(args: string[]): ParsedSetupTelemetryArg
   };
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--status") {
       setMode("status");
     } else if (arg === "--dry-run") {
@@ -183,7 +183,7 @@ export function mergeCodexOtelToml(
     ];
     const nextLines = lines.length === 0
       ? block
-      : lines[lines.length - 1]!.trim() === ""
+      : lines[lines.length - 1].trim() === ""
         ? [...lines, ...block]
         : [...lines, "", ...block];
     const after = `${nextLines.join("\n")}\n`;
@@ -199,7 +199,7 @@ export function mergeCodexOtelToml(
 
   let sectionEnd = lines.length;
   for (let i = headerIndex + 1; i < lines.length; i += 1) {
-    if (/^\s*\[/.test(lines[i]!)) {
+    if (/^\s*\[/.test(lines[i])) {
       sectionEnd = i;
       break;
     }
@@ -237,7 +237,7 @@ export function mergeCodexOtelToml(
 
   // Insert missing keys right before any trailing blank lines in the [otel] section.
   let insertAt = updatedBody.length;
-  while (insertAt > 0 && updatedBody[insertAt - 1]!.trim() === "") {
+  while (insertAt > 0 && updatedBody[insertAt - 1].trim() === "") {
     insertAt -= 1;
   }
   const missing: string[] = [];

@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -46,7 +47,7 @@ const cleanup: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
   while (cleanup.length > 0) {
-    await cleanup.pop()!();
+    await required(cleanup.pop(), "cleanup")();
   }
 });
 
@@ -134,8 +135,8 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   const subAccess = "osha_" + "c".repeat(64);
   const binding: McpEventHubBinding = {
     id: "ci.checkpoints",
-    serverId: verifiedEvent!.serverId,
-    eventName: verifiedEvent!.eventName,
+    serverId: required(verifiedEvent, "verifiedEvent").serverId,
+    eventName: required(verifiedEvent, "verifiedEvent").eventName,
     delivery: "poll",
     topic: "reviews",
   };
@@ -152,7 +153,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   const firstAckAt = 1_700_000_001_000;
   const hubEvents = new Map<string, { id: string; body: string; created: number; ackedAt: number | null }>();
   const hubSend = async (url: string, init: RequestInit): Promise<Response> => {
-    const path = url.split("/v1/hub/")[1]!;
+    const path = url.split("/v1/hub/")[1];
     if (path === "events") {
       const key = new Headers(init.headers).get("idempotency-key") ?? "";
       const existing = hubEvents.get(key);
@@ -187,7 +188,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   const published = await publishMcpEventToHub({
     credential,
     binding,
-    source: verifiedEvent!,
+    source: required(verifiedEvent, "verifiedEvent"),
     event: { eventId: "evt-9001", name: "ci.checkpoint.ready" },
     authorize: () => "allow",
     send: hubSend,
@@ -202,7 +203,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   const firstBatch = (await recipient.pending()).events;
   expect(firstBatch).toHaveLength(1);
   const firstAttempt = await consumeHubMcpEvent({
-    delivery: firstBatch[0]!,
+    delivery: firstBatch[0],
     subscription,
     receipts,
     recipient,
@@ -216,7 +217,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
 
   // Replay of the same delivery confirms the original acknowledgment without repeating the effect.
   const replayed = await consumeHubMcpEvent({
-    delivery: firstBatch[0]!,
+    delivery: firstBatch[0],
     subscription,
     receipts,
     recipient,
@@ -341,7 +342,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   const httpServer = createServer(async (req, res) => {
     const origin = `http://127.0.0.1:${(httpServer.address() as { port: number }).port}`;
     const url = new URL(req.url ?? "/", origin);
-    (req as any).transportContext = { transport: "loopback" as const, operator: true as const };
+    Object.assign(req, { transportContext: { transport: "loopback", operator: true } });
     if (url.pathname === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
@@ -372,7 +373,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
       return;
     }
     if (url.pathname.startsWith("/v1/shows")) {
-      await handleShowRoute(req as any, res as any, url, {
+      await handleShowRoute(req, res, url, {
         store: showStore,
         snapshot: () => ({ agents: { reviewer: reviewerAgent }, endpoints: {} }),
       });
@@ -394,7 +395,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   expect("protocolVersion" in strictCard).toBe(false);
   expect("url" in strictCard).toBe(false);
   expect("metadata" in strictCard).toBe(false);
-  const strictIface = (strictCard.supportedInterfaces as Array<{ url: string; protocolBinding: string; protocolVersion: string }>)[0]!;
+  const strictIface = (strictCard.supportedInterfaces as Array<{ url: string; protocolBinding: string; protocolVersion: string }>)[0];
   expect(strictIface.protocolVersion).toBe("1.0");
 
   const sendRes = await fetch(strictIface.url, {
@@ -500,7 +501,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   expect((withUi.structuredContent as { revision: { head: string } }).revision.head).toBe(headOid);
   expect(JSON.stringify(withUi)).not.toContain("Private note");
   const a2uiMeta = (withUi._meta as Record<string, { messages?: unknown[] }> | undefined)?.[A2UI_MCP_META_KEY];
-  expect(Array.isArray(a2uiMeta?.messages) && a2uiMeta!.messages!.length > 0).toBe(true);
+  expect(Array.isArray(a2uiMeta?.messages) && a2uiMeta.messages.length > 0).toBe(true);
 
   // Call WITHOUT UI extension offer -> identical text + structuredContent, no A2UI metadata.
   const withoutUi = await appsClient.callTool({
@@ -570,7 +571,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
       flights: { [taskFlightId]: currentTaskFlight() },
       invocations: { [taskInvId]: taskInvocation },
       deliveries: {},
-    }) as any,
+    }),
     invocation: (id: string) => (id === taskInvId ? taskInvocation : undefined),
     flight: (id: string) => (id === taskFlightId ? currentTaskFlight() : undefined),
     currentFlight: (id: string) => (id === taskInvId ? currentTaskFlight() : undefined),
@@ -588,11 +589,11 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
       }
       return { ok: true, id: message.id, state: taskState.value };
     },
-    deliver: async () => ({ ok: true }) as any,
+    deliver: async () => ({ ok: true }),
     forward: async () => { throw new Error("unexpected forward"); },
     lookupDurableInvocation: async () => null,
     cancelPlaceholder: async () => {},
-  } as any);
+  } as unknown as ConstructorParameters<typeof BrokerTaskService>[0]);
 
   const capturedBodies: Array<Record<string, unknown>> = [];
   const portableAdapter = new CoreHttpAdapter({
@@ -612,12 +613,12 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
             body: String(payload.body),
             ...(payload.progress ? { progress: true } : {}),
             ...(payload.failed ? { failed: true } : {}),
-            ...(payload.waitingOn ? { waitingOn: payload.waitingOn as any } : {}),
+            ...(payload.waitingOn ? { waitingOn: payload.waitingOn as Parameters<typeof taskService.reply>[0]["waitingOn"] } : {}),
           });
         }
         return {};
       },
-    } as any,
+    } as unknown as ConstructorParameters<typeof CoreHttpAdapter>[0]["client"],
     principal: {
       kind: "agent_token",
       id: "tok-accept",

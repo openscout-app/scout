@@ -962,7 +962,7 @@ function rememberCapture(path: string, digest: string, image: DownscaledImage): 
   const evict = capturePreviews.has(path) ? path
     : capturePreviews.size >= 8 ? capturePreviews.keys().next().value : undefined;
   if (evict !== undefined) {
-    clearTimeout(capturePreviews.get(evict)!.expiry);
+    clearTimeout(capturePreviews.get(evict)?.expiry);
     capturePreviews.delete(evict);
   }
   const expiry = setTimeout(() => capturePreviews.delete(path), 60_000);
@@ -1781,7 +1781,7 @@ export function registerScoutMcpApps(
         return { content: [{ type: "text" as const, text: "0 operator decisions." }], structuredContent: sc };
       }
       const sc = await deps.readDecisions({ all });
-      const list = Array.isArray((sc as any).decisions) ? (sc as any).decisions : [];
+      const list = Array.isArray(sc.decisions) ? sc.decisions : [];
       return {
         content: [{ type: "text" as const, text: `${list.length} operator decision cards.` }],
         structuredContent: sc,

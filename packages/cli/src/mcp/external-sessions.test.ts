@@ -46,9 +46,9 @@ test("external MCP replies without requestId derive a stable key from delivery, 
     for (const patch of [{}, {}, { progress: true }, { requestId: "caller-key" }]) {
       expect((await client.callTool({ name: "reply", arguments: { ...args, ...patch } })).isError).not.toBe(true);
     }
-    expect(requests[0]!.requestId).toBe(requests[1]!.requestId);
-    expect(requests[2]!.requestId).not.toBe(requests[0]!.requestId);
-    expect(requests[3]!.requestId).toBe("caller-key");
+    expect(requests[0].requestId).toBe(requests[1].requestId);
+    expect(requests[2].requestId).not.toBe(requests[0].requestId);
+    expect(requests[3].requestId).toBe("caller-key");
   } finally { await client.close(); await server.close(); broker.stop(true); }
 });
 

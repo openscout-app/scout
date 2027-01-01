@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -72,7 +73,7 @@ const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   while (cleanups.length > 0) {
-    await cleanups.pop()!();
+    await required(cleanups.pop(), "cleanups")();
   }
 });
 
@@ -104,7 +105,7 @@ describe("unified broker JSON request client", () => {
     });
     expect(postRes.echoed).toEqual({ alias: "ops", target: { kind: "agent", id: "ops-1" } });
     // Must be JSON object on the wire, never a double-encoded JSON string.
-    expect(typeof fake.requests[1]!.parsedBody).toBe("object");
+    expect(typeof fake.requests[1].parsedBody).toBe("object");
 
     const patchRes = await brokerRequest<{ ok: boolean; method: string; echoed: unknown }>("/v1/aliases/ops", {
       method: "PATCH",

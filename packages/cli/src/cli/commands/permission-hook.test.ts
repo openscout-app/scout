@@ -52,7 +52,7 @@ describe("scout permission-hook claude", () => {
     let clock = 0;
     await handleClaudePermissionHook(hook, { ...r.deps, maxUnreachableMs: 60_000, now: () => clock, sleep: async (ms) => { clock += ms; } });
     expect(r.posts.filter((post) => post.path.endsWith("/wait"))).toHaveLength(23);
-    expect(JSON.parse(r.out[0]!)).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+    expect(JSON.parse(r.out[0])).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
   });
 
   test("a restarted runtime that no longer knows the request gets it opened again, and the decision still arrives", async () => {
@@ -60,9 +60,9 @@ describe("scout permission-hook claude", () => {
       { requestId: "permission-9" }, { state: "decided", decision: "deny" }]);
     await handleClaudePermissionHook(hook, r.deps);
     expect(r.posts.map((post) => post.path)).toEqual(["/v1/permissions/native", "/v1/permissions/native/wait", "/v1/permissions/native", "/v1/permissions/native/wait"]);
-    expect(r.posts[2]!.body).toMatchObject({ reopen: true, toolName: "Bash" });
-    expect(r.posts[3]!.body).toEqual({ requestId: "permission-9", waitMs: 8000 });
-    expect(JSON.parse(r.out[0]!).hookSpecificOutput.decision.behavior).toBe("deny");
+    expect(r.posts[2].body).toMatchObject({ reopen: true, toolName: "Bash" });
+    expect(r.posts[3].body).toEqual({ requestId: "permission-9", waitMs: 8000 });
+    expect(JSON.parse(r.out[0]).hookSpecificOutput.decision.behavior).toBe("deny");
   });
 
   test("a dialog answered in the session ends the hold without an answer", async () => {
@@ -85,8 +85,8 @@ describe("scout permission-hook claude", () => {
     const rule = { type: "addRules", behavior: "allow", destination: "localSettings", rules: [{ toolName: "Bash", ruleContent: "rm -rf dist" }] };
     const r = runtime([{ requestId: "permission-1" }, { state: "decided", decision: "allow", updatedPermissions: [rule] }]);
     await handleClaudePermissionHook(JSON.stringify({ ...JSON.parse(hook), permission_suggestions: [rule] }), r.deps);
-    expect(r.posts[0]!.body).toMatchObject({ suggestions: [rule] });
-    expect(JSON.parse(r.out[0]!)).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest",
+    expect(r.posts[0].body).toMatchObject({ suggestions: [rule] });
+    expect(JSON.parse(r.out[0])).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest",
       decision: { behavior: "allow", updatedPermissions: [rule] } } });
   });
 
@@ -94,14 +94,14 @@ describe("scout permission-hook claude", () => {
     const r = runtime([{ decision: "deny", reason: "deny rule Bash(rm -rf:*)", grant: "project:/tmp/project", rule: "Bash(rm -rf:*)" }]);
     await handleClaudePermissionHook(hook, r.deps);
     expect(r.posts).toHaveLength(1);
-    expect(JSON.parse(r.out[0]!)).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest",
+    expect(JSON.parse(r.out[0])).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest",
       decision: { behavior: "deny", message: "The operator's Scout permission rules deny this call." } } });
   });
 
   test("a denial carries a message for the model", async () => {
     const r = runtime([{ requestId: "permission-1" }, { state: "decided", decision: "deny" }]);
     await handleClaudePermissionHook(hook, r.deps);
-    expect(JSON.parse(r.out[0]!)).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest",
+    expect(JSON.parse(r.out[0])).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest",
       decision: { behavior: "deny", message: "The operator denied this from Scout." } } });
   });
 

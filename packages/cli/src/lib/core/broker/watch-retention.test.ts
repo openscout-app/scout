@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -77,7 +78,7 @@ test("lifecycle correlation survives both cache eviction and pre-watch records w
     } }));
     lookups.push(path);
     if (path.startsWith("/v1/invocations/")) return Response.json({ invocation: invocation(path.split("inv-")[1]) });
-    if (path.startsWith("/v1/messages/")) return Response.json({ message: message(path.split("/").at(-1)!) });
+    if (path.startsWith("/v1/messages/")) return Response.json({ message: message(required(path.split("/").at(-1), "path")) });
     throw Error(`unexpected full-snapshot or live route ${path}`);
   }) as unknown as typeof fetch;
   await watchScoutMessages({ allConversations: true, onMessage() {}, onLifecycle(record) { lifecycle.push(record); } });
@@ -90,8 +91,7 @@ test("lifecycle correlation survives both cache eviction and pre-watch records w
 
 test("cancellation releases a pending reader and never calls back after abort", async () => {
   let cancelled = false;
-  let ready!: () => void;
-  const opened = new Promise<void>(resolve => { ready = resolve; });
+  const { promise: opened, resolve: ready } = Promise.withResolvers<void>();
   globalThis.fetch = (async () => new Response(new ReadableStream<Uint8Array>({ start() { ready(); }, cancel() { cancelled = true; } }))) as unknown as typeof fetch;
   const controller = new AbortController();
   const watching = watchScoutMessages({ allConversations: true, signal: controller.signal, onMessage() { throw Error("post-abort callback"); } });
@@ -102,8 +102,7 @@ test("cancellation releases a pending reader and never calls back after abort", 
 });
 
 test("cancellation also interrupts a durable correlation miss", async () => {
-  let lookupStarted!: () => void;
-  const lookingUp = new Promise<void>(resolve => { lookupStarted = resolve; });
+  const { promise: lookingUp, resolve: lookupStarted } = Promise.withResolvers<void>();
   let cancelled = false;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);

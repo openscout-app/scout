@@ -342,14 +342,8 @@ describe("SandboxEgressSidecar", () => {
   });
 
   test("enforces maxConcurrentConnections admission limit before upstream work", async () => {
-    let releaseFirst!: () => void;
-    const firstEntered = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    let unblockFirst!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      unblockFirst = resolve;
-    });
+    const { promise: firstEntered, resolve: releaseFirst } = Promise.withResolvers<void>();
+    const { promise: gate, resolve: unblockFirst } = Promise.withResolvers<void>();
 
     const sidecar = new SandboxEgressSidecar({
       leaseId: "sbx-cap-1",
@@ -475,14 +469,8 @@ describe("SandboxEgressSidecar", () => {
 
   test("revocation on stop() cancels in-flight delayed secret resolver and WAG minter with zero transport calls", async () => {
     let transportCalls = 0;
-    let releaseSecret!: (val: string) => void;
-    const secretPending = new Promise<string>((resolve) => {
-      releaseSecret = resolve;
-    });
-    let releaseWag!: (val: string) => void;
-    const wagPending = new Promise<string>((resolve) => {
-      releaseWag = resolve;
-    });
+    const { promise: secretPending, resolve: releaseSecret } = Promise.withResolvers<string>();
+    const { promise: wagPending, resolve: releaseWag } = Promise.withResolvers<string>();
 
     const sidecar = new SandboxEgressSidecar({
       leaseId: "sbx-revoke-1",
@@ -529,10 +517,7 @@ describe("SandboxEgressSidecar", () => {
   });
 
   test("CONNECT wire handler enforces DNS deadline and client-disconnect cancellation without leaking admission slots", async () => {
-    let releaseDns!: (records: Array<{ address: string; family: number }>) => void;
-    const stalledDns = new Promise<Array<{ address: string; family: number }>>((resolve) => {
-      releaseDns = resolve;
-    });
+    const { promise: stalledDns, resolve: releaseDns } = Promise.withResolvers<Array<{ address: string; family: number }>>();
 
     const sidecar = new SandboxEgressSidecar({
       leaseId: "sbx-connect-wire-1",
@@ -576,10 +561,7 @@ describe("SandboxEgressSidecar", () => {
 
     // Early client disconnect BEFORE the timeout must settle handleConnect immediately
     // while DNS is still blocked, releasing the admission slot with zero leaked waits.
-    let releaseDns2!: (records: Array<{ address: string; family: number }>) => void;
-    const stalledDns2 = new Promise<Array<{ address: string; family: number }>>((resolve) => {
-      releaseDns2 = resolve;
-    });
+    const { promise: stalledDns2, resolve: releaseDns2 } = Promise.withResolvers<Array<{ address: string; family: number }>>();
     const sidecar2 = new SandboxEgressSidecar({
       leaseId: "sbx-connect-wire-2",
       egressAllow: ["slow.example.com"],
@@ -981,7 +963,7 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     // Rootless Docker -> container UID 0:0 maps to host user owning 0600 socket.
     const rootlessCmds: string[][] = [];
     await makeLinuxOci(["name=seccomp,profile=builtin", "name=rootless"], rootlessCmds).create(linuxSpec);
-    const rootlessSc = rootlessCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))!;
+    const rootlessSc = rootlessCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")));
     const rootlessUserIdx = rootlessSc.indexOf("--user");
     expect(rootlessUserIdx).toBeGreaterThan(-1);
     expect(rootlessSc[rootlessUserIdx + 1]).toBe("0:0");
@@ -990,10 +972,10 @@ describe("OciSandboxProvider egress sidecar provisioning", () => {
     // Rootful Linux Docker -> host uid:gid.
     const rootfulCmds: string[][] = [];
     await makeLinuxOci(["name=seccomp,profile=builtin"], rootfulCmds).create(linuxSpec);
-    const rootfulSc = rootfulCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")))!;
+    const rootfulSc = rootfulCmds.find((c) => c.includes("create") && c.some((a) => a.includes("role=sidecar")));
     const rootfulUserIdx = rootfulSc.indexOf("--user");
     expect(rootfulUserIdx).toBeGreaterThan(-1);
-    expect(rootfulSc[rootfulUserIdx + 1]).toBe(`${process.getuid!()}:${process.getgid!()}`);
+    expect(rootfulSc[rootfulUserIdx + 1]).toBe(`${process.getuid()}:${process.getgid()}`);
 
     // Rootful userns-remap -> fails closed before creating sidecar container.
     const usernsCmds: string[][] = [];

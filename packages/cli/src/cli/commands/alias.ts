@@ -57,8 +57,8 @@ function parseRevision(args: string[]): number | undefined {
 function parseDuration(value: string): number {
   const match = value.trim().match(/^(\d+)(ms|s|m|h|d)$/i);
   if (!match) throw new ScoutCliError("--expires-in must be a duration such as 30m, 8h, or 7d");
-  const amount = Number.parseInt(match[1]!, 10);
-  const unit = match[2]!.toLowerCase();
+  const amount = Number.parseInt(match[1], 10);
+  const unit = match[2].toLowerCase();
   return amount * ({ ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[unit] ?? 1);
 }
 

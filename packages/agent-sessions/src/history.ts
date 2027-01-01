@@ -32,7 +32,6 @@ import type {
   Session,
   Turn,
   TurnStatus,
-  UserMessage,
 } from "./protocol/index.js";
 
 type TextualBlock = Extract<Block, { type: "text" | "reasoning" }>;
@@ -76,23 +75,6 @@ export interface HistorySessionSnapshotResult {
   skippedLineCount: number;
   events: HistorySessionEvent[];
   snapshot: SessionState;
-}
-
-function splitLinesWithByteOffsets(content: string): Array<{ line: string; byteOffset: number }> {
-  const result: Array<{ line: string; byteOffset: number }> = [];
-  let start = 0;
-  let byteOffset = 0;
-  for (let i = 0; i <= content.length; i += 1) {
-    if (i === content.length || content.charCodeAt(i) === 10) {
-      const end = i > start && content.charCodeAt(i - 1) === 13 ? i - 1 : i;
-      result.push({ line: content.slice(start, end), byteOffset });
-      if (i < content.length) {
-        byteOffset += Buffer.byteLength(content.slice(start, i + 1), "utf8");
-        start = i + 1;
-      }
-    }
-  }
-  return result;
 }
 
 function extractUserContentText(content: unknown, blockTypes: readonly string[]): string | null {
@@ -449,11 +431,97 @@ function buildBaseHistorySession(input: HistorySessionSnapshotInput, adapterType
   };
 }
 
-class ClaudeCodeHistoryParser {
-  private readonly events: HistorySessionEvent[] = [];
-  private currentTurn: Turn | null = null;
-  private turnCounter = 0;
-  private blockIndex = 0;
+abstract class HistoryParser {
+  protected readonly events: HistorySessionEvent[] = [];
+  protected currentTurn: Turn | null = null;
+  protected turnCounter = 0;
+  protected blockIndex = 0;
+
+  constructor(protected readonly session: Session, private readonly baseTimestampMs: number) {}
+
+  protected abstract handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean;
+  protected abstract finish(lastCapturedAt: number, endTime: number): void;
+
+  parse(content: string) {
+    let lineCount = 0;
+    let parsedLineCount = 0;
+    let lastCapturedAt = this.baseTimestampMs;
+    let byteOffset = 0;
+    let index = 0;
+    // Keep physical line numbers (including blanks) for fallback timestamps,
+    // and UTF-8 byte positions for stable synthetic message IDs.
+    for (let start = 0; start <= content.length; index++) {
+      const newline = content.indexOf("\n", start);
+      const end = newline < 0 ? content.length : newline;
+      const line = content.slice(start, end);
+      const offset = byteOffset;
+      byteOffset += Buffer.byteLength(line) + 1;
+      start = end + 1;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      lineCount++;
+      let record: unknown;
+      try {
+        record = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isRecord(record)) continue;
+      lastCapturedAt = extractRecordTimestamp(record) ?? this.baseTimestampMs + index;
+      if (this.handleRecord(record, lastCapturedAt, offset)) parsedLineCount++;
+    }
+    this.finish(lastCapturedAt, this.baseTimestampMs + index);
+    return { events: this.events, lineCount, parsedLineCount, skippedLineCount: lineCount - parsedLineCount };
+  }
+
+  protected ensureProviderMeta(): Record<string, unknown> {
+    const providerMeta = isRecord(this.session.providerMeta) ? this.session.providerMeta : {};
+    this.session.providerMeta = providerMeta;
+    return providerMeta;
+  }
+
+  protected ensureObserveMetaRecord(key: "observeRuntime" | "observeUsage" | "observeQuota" | "observeHostMetadata"): Record<string, unknown> {
+    const providerMeta = this.ensureProviderMeta();
+    const existing = providerMeta[key];
+    if (isRecord(existing)) {
+      return existing;
+    }
+
+    const next: Record<string, unknown> = {};
+    providerMeta[key] = next;
+    return next;
+  }
+
+  protected assignObserveString(
+    target: Record<string, unknown>,
+    key: string,
+    value: unknown,
+  ): boolean {
+    const next = maybeString(value);
+    if (!next || target[key] === next) {
+      return false;
+    }
+
+    target[key] = next;
+    return true;
+  }
+
+  protected emitSessionUpdate(capturedAt: number): void {
+    this.emitEvent(capturedAt, {
+      event: "session:update",
+      session: { ...this.session },
+    });
+  }
+
+  protected emitEvent(capturedAt: number, event: AgentSessionStreamEvent): void {
+    this.events.push({
+      capturedAt,
+      event: structuredClone(event),
+    });
+  }
+}
+
+class ClaudeCodeHistoryParser extends HistoryParser {
   private toolBlockMap = new Map<string, string>();
   private questionBlockMap = new Map<string, string>();
   private blockById = new Map<string, Block>();
@@ -463,70 +531,11 @@ class ClaudeCodeHistoryParser {
   private latestAssistantUsage: ClaudeObserveUsageEntry | null = null;
   private claudeContextWindowTokens: number | undefined;
 
-  constructor(
-    private readonly session: Session,
-    private readonly baseTimestampMs: number,
-  ) {}
-
-  parse(content: string): {
-    events: HistorySessionEvent[];
-    lineCount: number;
-    parsedLineCount: number;
-    skippedLineCount: number;
-  } {
-    const lines = splitLinesWithByteOffsets(content);
-    let parsedLineCount = 0;
-    let skippedLineCount = 0;
-    let lineCount = 0;
-    let lastCapturedAt = this.baseTimestampMs;
-
-    for (let index = 0; index < lines.length; index += 1) {
-      const { line: rawLine, byteOffset } = lines[index]!;
-      const trimmed = rawLine.trim();
-      if (!trimmed) {
-        continue;
-      }
-
-      lineCount += 1;
-
-      let record: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          skippedLineCount += 1;
-          continue;
-        }
-        record = parsed as Record<string, unknown>;
-      } catch {
-        skippedLineCount += 1;
-        continue;
-      }
-
-      const capturedAt = extractRecordTimestamp(record) ?? (this.baseTimestampMs + index);
-      lastCapturedAt = capturedAt;
-      if (this.handleRecord(record, capturedAt, byteOffset)) {
-        parsedLineCount += 1;
-      } else {
-        skippedLineCount += 1;
-      }
-    }
-
-    if (this.persistObserveUsageMetadata()) {
-      this.emitEvent(lastCapturedAt, {
-        event: "session:update",
-        session: { ...this.session },
-      });
-    }
-
-    return {
-      events: this.events,
-      lineCount,
-      parsedLineCount,
-      skippedLineCount,
-    };
+  protected finish(lastCapturedAt: number): void {
+    if (this.persistObserveUsageMetadata()) this.emitSessionUpdate(lastCapturedAt);
   }
 
-  private handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
+  protected handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
     this.captureRecordMetadata(record);
 
     const type = typeof record.type === "string" ? record.type : null;
@@ -736,31 +745,6 @@ class ClaudeCodeHistoryParser {
     if (serviceTier) assignString("serviceTier", serviceTier);
     if (speed) assignString("speed", speed);
     return changed;
-  }
-
-  private ensureObserveMetaRecord(key: "observeRuntime" | "observeUsage"): Record<string, unknown> {
-    const providerMeta = isRecord(this.session.providerMeta) ? this.session.providerMeta : {};
-    this.session.providerMeta = providerMeta;
-
-    const existing = providerMeta[key];
-    if (isRecord(existing)) {
-      return existing;
-    }
-
-    const next: Record<string, unknown> = {};
-    providerMeta[key] = next;
-    return next;
-  }
-
-  private assignObserveString(
-    target: Record<string, unknown>,
-    key: string,
-    value: unknown,
-  ): void {
-    const next = maybeString(value);
-    if (next) {
-      target[key] = next;
-    }
   }
 
   private handleSystem(record: Record<string, unknown>, capturedAt: number): void {
@@ -1393,76 +1377,17 @@ class ClaudeCodeHistoryParser {
     });
     this.emitBlockEnd(capturedAt, turn, block, "completed");
   }
-
-  private emitEvent(capturedAt: number, event: AgentSessionStreamEvent): void {
-    this.events.push({
-      capturedAt,
-      event: structuredClone(event),
-    });
-  }
 }
 
-class PiHistoryParser {
-  private readonly events: HistorySessionEvent[] = [];
-  private currentTurn: Turn | null = null;
+class PiHistoryParser extends HistoryParser {
   private userOpenedTurn = false;
-  private turnCounter = 0;
-  private blockIndex = 0;
-  private lineCount = 0;
-  private parsedLineCount = 0;
-  private skippedLineCount = 0;
   private toolBlockMap = new Map<string, string>();
 
-  constructor(
-    private readonly session: Session,
-    private readonly baseTimestampMs: number,
-  ) {}
-
-  parse(content: string): {
-    events: HistorySessionEvent[];
-    lineCount: number;
-    parsedLineCount: number;
-    skippedLineCount: number;
-  } {
-    const lines = splitLinesWithByteOffsets(content);
-    lines.forEach(({ line, byteOffset }, index) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      this.lineCount += 1;
-      let record: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (!isRecord(parsed)) {
-          this.skippedLineCount += 1;
-          return;
-        }
-        record = parsed;
-      } catch {
-        this.skippedLineCount += 1;
-        return;
-      }
-
-      const capturedAt = extractRecordTimestamp(record) ?? this.baseTimestampMs + index;
-      if (this.handleRecord(record, capturedAt, byteOffset)) {
-        this.parsedLineCount += 1;
-      } else {
-        this.skippedLineCount += 1;
-      }
-    });
-
-    if (this.currentTurn) {
-      this.endTurn(this.currentTurn, this.baseTimestampMs + lines.length);
-    }
-
-    return {
-      events: this.events,
-      lineCount: this.lineCount,
-      parsedLineCount: this.parsedLineCount,
-      skippedLineCount: this.skippedLineCount,
-    };
+  protected finish(_lastCapturedAt: number, endTime: number): void {
+    if (this.currentTurn) this.endTurn(this.currentTurn, endTime);
   }
 
-  private handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
+  protected handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
     const type = maybeString(record.type);
     if (type === "session") {
       this.applySessionRecord(record, capturedAt);
@@ -1498,7 +1423,7 @@ class PiHistoryParser {
       const text = rawText?.trim() ?? "";
       if (text) {
         const isMidTurn = this.currentTurn !== null;
-        const turn = isMidTurn ? this.currentTurn! : this.startTurn(capturedAt);
+        const turn = this.currentTurn ?? this.startTurn(capturedAt);
         if (!isMidTurn) {
           this.userOpenedTurn = true;
         }
@@ -1780,56 +1705,12 @@ class PiHistoryParser {
       output: "",
     };
   }
-
-  private ensureProviderMeta(): Record<string, unknown> {
-    const providerMeta = isRecord(this.session.providerMeta) ? this.session.providerMeta : {};
-    this.session.providerMeta = providerMeta;
-    return providerMeta;
-  }
-
-  private ensureObserveMetaRecord(key: "observeRuntime" | "observeUsage"): Record<string, unknown> {
-    const providerMeta = this.ensureProviderMeta();
-    const existing = providerMeta[key];
-    if (isRecord(existing)) {
-      return existing;
-    }
-    const next: Record<string, unknown> = {};
-    providerMeta[key] = next;
-    return next;
-  }
-
-  private assignObserveString(target: Record<string, unknown>, key: string, value: unknown): boolean {
-    const next = maybeString(value);
-    if (!next || target[key] === next) {
-      return false;
-    }
-    target[key] = next;
-    return true;
-  }
-
-  private emitSessionUpdate(capturedAt: number): void {
-    this.emitEvent(capturedAt, {
-      event: "session:update",
-      session: { ...this.session },
-    });
-  }
-
-  private emitEvent(capturedAt: number, event: AgentSessionStreamEvent): void {
-    this.events.push({
-      capturedAt,
-      event: structuredClone(event),
-    });
-  }
 }
 
-class CodexHistoryParser {
+class CodexHistoryParser extends HistoryParser {
   private readonly voice = new CodexRealtime();
   private speechTurn = false;
   private nativeTurnId?: string;
-  private readonly events: HistorySessionEvent[] = [];
-  private currentTurn: Turn | null = null;
-  private turnCounter = 0;
-  private blockIndex = 0;
   private blockById = new Map<string, Block>();
   private toolBlockMap = new Map<string, string>();
   private assistantMessageTextThisTurn = new Set<string>();
@@ -1855,68 +1736,12 @@ class CodexHistoryParser {
     eventIndex: number;
   }> = [];
 
-  constructor(
-    private readonly session: Session,
-    private readonly baseTimestampMs: number,
-  ) {}
-
-  parse(content: string): {
-    events: HistorySessionEvent[];
-    lineCount: number;
-    parsedLineCount: number;
-    skippedLineCount: number;
-  } {
-    const lines = splitLinesWithByteOffsets(content);
-    let parsedLineCount = 0;
-    let skippedLineCount = 0;
-    let lineCount = 0;
-    let lastCapturedAt = this.baseTimestampMs;
-
-    for (let index = 0; index < lines.length; index += 1) {
-      const { line: rawLine, byteOffset } = lines[index]!;
-      const trimmed = rawLine.trim();
-      if (!trimmed) {
-        continue;
-      }
-
-      lineCount += 1;
-
-      let record: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (!isRecord(parsed)) {
-          skippedLineCount += 1;
-          continue;
-        }
-        record = parsed;
-      } catch {
-        skippedLineCount += 1;
-        continue;
-      }
-
-      const capturedAt = extractRecordTimestamp(record) ?? (this.baseTimestampMs + index);
-      lastCapturedAt = capturedAt;
-      if (this.handleRecord(record, capturedAt, byteOffset)) {
-        parsedLineCount += 1;
-      } else {
-        skippedLineCount += 1;
-      }
-    }
-
+  protected finish(lastCapturedAt: number): void {
     if (this.speechTurn) this.endTurn("completed", lastCapturedAt);
-    if (this.persistUsageMetadata()) {
-      this.emitSessionUpdate(lastCapturedAt);
-    }
-
-    return {
-      events: this.events,
-      lineCount,
-      parsedLineCount,
-      skippedLineCount,
-    };
+    if (this.persistUsageMetadata()) this.emitSessionUpdate(lastCapturedAt);
   }
 
-  private handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
+  protected handleRecord(record: Record<string, unknown>, capturedAt: number, lineOffset: number): boolean {
     const type = maybeString(record.type);
     if (!type) {
       return false;
@@ -1929,11 +1754,11 @@ class CodexHistoryParser {
         const speech = this.voice.observe(item, this.nativeTurnId);
         if (item.kind === "close" && this.speechTurn) this.endTurn("completed", capturedAt);
         if (!speech) return true;
-        if (!this.currentTurn) {
-          this.startTurn(capturedAt, "voice:" + speech.id);
+        let turn = this.currentTurn;
+        if (!turn) {
+          turn = this.startTurn(capturedAt, "voice:" + speech.id);
           this.speechTurn = true;
         }
-        const turn = this.currentTurn!;
         if (speech.role === "user") {
           this.emitEvent(capturedAt, {
             event: "user:message", sessionId: this.session.id,
@@ -2235,7 +2060,7 @@ class CodexHistoryParser {
     }
 
     if (pairIndex >= 0) {
-      const matched = this.pendingCodexUserPairs[pairIndex]!;
+      const matched = this.pendingCodexUserPairs[pairIndex];
       this.pendingCodexUserPairs.splice(pairIndex, 1);
       if (nativeId && !matched.nativeId) {
         const stored = this.events[matched.eventIndex]?.event;
@@ -2716,52 +2541,6 @@ class CodexHistoryParser {
       turnId: turn.id,
       blockId: block.id,
       status,
-    });
-  }
-
-  private ensureProviderMeta(): Record<string, unknown> {
-    const providerMeta = isRecord(this.session.providerMeta) ? this.session.providerMeta : {};
-    this.session.providerMeta = providerMeta;
-    return providerMeta;
-  }
-
-  private ensureObserveMetaRecord(key: "observeRuntime" | "observeUsage" | "observeQuota" | "observeHostMetadata"): Record<string, unknown> {
-    const providerMeta = this.ensureProviderMeta();
-    const existing = providerMeta[key];
-    if (isRecord(existing)) {
-      return existing;
-    }
-
-    const next: Record<string, unknown> = {};
-    providerMeta[key] = next;
-    return next;
-  }
-
-  private assignObserveString(
-    target: Record<string, unknown>,
-    key: string,
-    value: unknown,
-  ): boolean {
-    const next = maybeString(value);
-    if (!next || target[key] === next) {
-      return false;
-    }
-
-    target[key] = next;
-    return true;
-  }
-
-  private emitSessionUpdate(capturedAt: number): void {
-    this.emitEvent(capturedAt, {
-      event: "session:update",
-      session: { ...this.session },
-    });
-  }
-
-  private emitEvent(capturedAt: number, event: AgentSessionStreamEvent): void {
-    this.events.push({
-      capturedAt,
-      event: structuredClone(event),
     });
   }
 }

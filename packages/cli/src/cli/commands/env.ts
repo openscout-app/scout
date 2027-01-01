@@ -61,7 +61,7 @@ function resolveScoutBinPath(appRoot: string): string {
     }
   }
 
-  return candidates[candidates.length - 1]!;
+  return candidates[candidates.length - 1];
 }
 
 async function loadScoutEnvReport(

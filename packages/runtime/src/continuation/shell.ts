@@ -58,7 +58,7 @@ export function shellSegments(command: string, depth = 0): ShellSegment[] {
     redirects = [];
   };
   for (let index = 0; index < command.length; index++) {
-    const char = command[index]!;
+    const char = command[index];
     const next = command[index + 1];
     if (quote) {
       if (char === quote) quote = null;
@@ -134,7 +134,7 @@ export function shellSegments(command: string, depth = 0): ShellSegment[] {
     const [head, ...rest] = unwrapped.words;
     if (head && /^(?:ba|z|da|k|fi|c|tc)?sh$/.test(head)) {
       const at = rest.findIndex((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg));
-      if (at >= 0 && rest[at + 1] !== undefined) expanded.push(...shellSegments(rest[at + 1]!, depth + 1));
+      if (at >= 0 && rest[at + 1] !== undefined) expanded.push(...shellSegments(rest[at + 1], depth + 1));
     }
     if (head === "eval" && rest.length) expanded.push(...shellSegments(rest.join(" "), depth + 1));
   }
@@ -160,15 +160,15 @@ const WRAPPER_VALUE_FLAGS = /^(?:-u|-g|-C|-p|-h|-r|-t|-n|-s|-k|-o|-e|-i|-I|-L|-P
 /** Leading assignments and wrappers removed, and each command word reduced to its basename. */
 function unwrap(input: string[]): { raw: string[]; words: string[] } {
   let start = 0;
-  while (start < input.length - 1 && ASSIGNMENT.test(input[start]!)) start++;
+  while (start < input.length - 1 && ASSIGNMENT.test(input[start])) start++;
   const raw = input.slice(start);
   if (raw[0]) raw[0] = commandName(raw[0]);
   let words = raw.slice();
-  while (words.length > 1 && WRAPPERS.test(words[0]!)) {
-    const wrapper = words[0]!;
+  while (words.length > 1 && WRAPPERS.test(words[0])) {
+    const wrapper = words[0];
     words = words.slice(1);
     while (words.length > 1) {
-      const word = words[0]!;
+      const word = words[0];
       if (word === "--") { words = words.slice(1); break; }
       if (ASSIGNMENT.test(word)) { words = words.slice(1); continue; }
       if (word.startsWith("-")) {
@@ -215,8 +215,8 @@ export function canonicalCommands(segment: ShellSegment): string[] {
   }
   if (head === "git") {
     let at = 0;
-    while (at < args.length && args[at]!.startsWith("-")) {
-      const option = args[at]!;
+    while (at < args.length && args[at].startsWith("-")) {
+      const option = args[at];
       at += GIT_GLOBAL_VALUE.has(option) ? 2 : 1;
     }
     const rest = args.slice(at);
@@ -246,16 +246,16 @@ export function writtenFiles(segment: ShellSegment, cwd: string): string[] {
   const files = [...segment.redirects];
   const plain = args.filter((arg) => !arg.startsWith("-"));
   if (head === "tee") files.push(...plain);
-  if ((head === "sed" || head === "perl") && args.some((arg) => /^-[a-zA-Z]*i/.test(arg)) && plain.length) files.push(plain[plain.length - 1]!);
+  if ((head === "sed" || head === "perl") && args.some((arg) => /^-[a-zA-Z]*i/.test(arg)) && plain.length) files.push(plain[plain.length - 1]);
   if (head && /^(?:cp|mv|install|ln|rsync|touch|chmod|chown|truncate|dd)$/.test(head) && plain.length) {
-    files.push(head === "touch" || head === "truncate" ? plain[0]! : head === "dd" ? (plain.find((arg) => arg.startsWith("of=")) ?? "").slice(3) : plain[plain.length - 1]!);
+    files.push(head === "touch" || head === "truncate" ? plain[0] : head === "dd" ? (plain.find((arg) => arg.startsWith("of=")) ?? "").slice(3) : plain[plain.length - 1]);
   }
   if (head === "git") {
     let at = 0;
     let dir = cwd;
-    while (at < args.length && args[at]!.startsWith("-")) {
-      if (args[at] === "-C" && args[at + 1]) dir = absolutePath(args[at + 1]!, dir);
-      at += GIT_GLOBAL_VALUE.has(args[at]!) ? 2 : 1;
+    while (at < args.length && args[at].startsWith("-")) {
+      if (args[at] === "-C" && args[at + 1]) dir = absolutePath(args[at + 1], dir);
+      at += GIT_GLOBAL_VALUE.has(args[at]) ? 2 : 1;
     }
     const sub = args.slice(at);
     if (sub[0] === "config" && !sub.some((arg) => /^--(?:get|get-all|get-regexp|list|show-origin|show-scope|global|system)$|^-l$/.test(arg))

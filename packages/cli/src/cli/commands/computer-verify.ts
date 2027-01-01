@@ -230,17 +230,18 @@ function buildPlanFromFlags(
       throw new ScoutCliError("Verify plan JSON must contain a steps array");
     }
     const plan = parsed as ComputerVerifyPlan;
+    const width = numOpt(flags.width, "width");
+    const height = numOpt(flags.height, "height");
+    const timeout = numOpt(flags["consent-timeout"], "consent-timeout");
     return {
       ...plan,
       ...(strOpt(flags.title) ? { title: strOpt(flags.title) } : {}),
       ...(strOpt(flags["bundle-id"]) ? { bundleId: strOpt(flags["bundle-id"]) } : {}),
       ...(flags.pip ? { pip: true } : flags["no-pip"] ? { pip: false } : {}),
       ...(strOpt(flags.agent) ? { agent: strOpt(flags.agent) } : {}),
-      ...(numOpt(flags.width, "width") ? { width: numOpt(flags.width, "width") } : {}),
-      ...(numOpt(flags.height, "height") ? { height: numOpt(flags.height, "height") } : {}),
-      ...(numOpt(flags["consent-timeout"], "consent-timeout")
-        ? { consentTimeoutMs: numOpt(flags["consent-timeout"], "consent-timeout")! * 1000 }
-        : {}),
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
+      ...(timeout ? { consentTimeoutMs: timeout * 1000 } : {}),
       steps: [
         ...plan.steps,
         ...expect.map((contains): ComputerVerifyStep => ({ kind: "assert-text", contains })),
@@ -440,7 +441,7 @@ export async function runComputerVerify(
     let snapshotCounter = 0;
 
     for (let index = 0; index < plan.steps.length; index += 1) {
-      const step = plan.steps[index]!;
+      const step = plan.steps[index];
       const stepStart = now();
 
       try {

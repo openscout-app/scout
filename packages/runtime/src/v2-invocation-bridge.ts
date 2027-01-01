@@ -129,20 +129,15 @@ export async function invokeLocalEndpointViaV2(
 
   let targetSessionId: string | null = null;
   if (!wantsFresh && knownNativeId) {
-    const existing = store.findSessionByNative(harness, knownNativeId);
-    if (existing) {
-      targetSessionId = existing.id;
-    } else {
-      const created = store.upsertSession({
-        authorityNode: pipeline.localNodeId,
-        harness,
-        nativeId: knownNativeId,
-        agentId: endpoint.agentId,
-        projectDir,
-        metadata: { endpointId: endpoint.id, agentName: endpoint.agentId },
-      });
-      targetSessionId = created.id;
-    }
+    const session = store.findSessionByNative(harness, knownNativeId) ?? store.upsertSession({
+      authorityNode: pipeline.localNodeId,
+      harness,
+      nativeId: knownNativeId,
+      agentId: endpoint.agentId,
+      projectDir,
+      metadata: { endpointId: endpoint.id, agentName: endpoint.agentId },
+    });
+    targetSessionId = session.id;
   }
 
   // Subscribe ONLY once targetSessionId/activeFlightId are known (avoids cross-talk on concurrent new spawns).
@@ -210,7 +205,7 @@ export async function invokeLocalEndpointViaV2(
           senderId: "broker-cancel",
           reason: "Invocation cancelled by broker.",
         });
-        finished = await pipeline.waitForFlight(dispatched.flight.id, 5_000);
+        await pipeline.waitForFlight(activeFlightId, 5_000);
         if (!ctrl.ok) {
           throw new Error(
             `cancelled: Invocation ${invocation.id} stop requested, but interrupt control returned ${ctrl.error?.code ?? "error"}: ${ctrl.error?.message ?? "unknown"}`,
@@ -218,7 +213,7 @@ export async function invokeLocalEndpointViaV2(
         }
         throw new Error(`cancelled: Invocation ${invocation.id} was interrupted via v2 control.`);
       }
-      finished = await pipeline.waitForFlight(dispatched.flight.id, CANCEL_POLL_SLICE_MS);
+      finished = await pipeline.waitForFlight(activeFlightId, CANCEL_POLL_SLICE_MS);
     }
 
     const finalSession = store.getSession(dispatched.session.id);
@@ -231,27 +226,17 @@ export async function invokeLocalEndpointViaV2(
     if (!finished) {
       throw new Error(`uncertain_delivery: flight ${dispatched.flight.id} disappeared before completion`);
     }
-    if (finished.state === "completed") {
+    if (finished.state === "completed" || finished.state === "delivered") {
+      const deliveredOnly = finished.state === "delivered";
+      const model = finalSession?.observedRuntime.model;
       return {
-        output: finished.output ?? "",
+        output: deliveredOnly ? "" : finished.output ?? "",
         externalSessionId: finalNativeId,
         metadata: {
           v2SessionId: dispatched.session.id,
           v2FlightId: finished.id,
           v2AdapterId: dispatched.adapterId,
-          ...(finalSession?.observedRuntime.model ? { observedModel: finalSession.observedRuntime.model } : {}),
-        },
-      };
-    }
-    if (finished.state === "delivered") {
-      return {
-        output: "",
-        externalSessionId: finalNativeId,
-        metadata: {
-          v2SessionId: dispatched.session.id,
-          v2FlightId: finished.id,
-          v2AdapterId: dispatched.adapterId,
-          deliveredOnly: true,
+          ...(deliveredOnly ? { deliveredOnly } : model ? { observedModel: model } : {}),
         },
       };
     }

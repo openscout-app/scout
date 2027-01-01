@@ -16,7 +16,7 @@ export function percentile(sorted: readonly number[], p: number): number {
   if (sorted.length === 0) return 0;
   const clamped = Math.min(1, Math.max(0, p));
   const index = Math.min(sorted.length - 1, Math.floor(sorted.length * clamped));
-  return sorted[index]!;
+  return sorted[index];
 }
 
 export function computeHistogram(samplesMs: readonly number[]): LatencyHistogram {
@@ -34,16 +34,16 @@ export function computeHistogram(samplesMs: readonly number[]): LatencyHistogram
   const sorted = [...samplesMs].sort((a, b) => a - b);
   let sum = 0;
   for (let i = 0; i < sorted.length; i += 1) {
-    sum += sorted[i]!;
+    sum += sorted[i];
   }
   return {
     count: sorted.length,
-    minMs: round3(sorted[0]!),
+    minMs: round3(sorted[0]),
     meanMs: round3(sum / sorted.length),
     p50Ms: round3(percentile(sorted, 0.5)),
     p95Ms: round3(percentile(sorted, 0.95)),
     p99Ms: round3(percentile(sorted, 0.99)),
-    maxMs: round3(sorted[sorted.length - 1]!),
+    maxMs: round3(sorted[sorted.length - 1]),
   };
 }
 

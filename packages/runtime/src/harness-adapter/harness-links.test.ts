@@ -27,7 +27,7 @@ describe("harness-links", () => {
     expect(claudeDesktop.ok).toBe(true);
     if (claudeDesktop.ok) {
       expect(claudeDesktop.scheme).toBe("claude");
-      expect(decodeURIComponent(claudeDesktop.url.split("?q=")[1]!)).toBe(
+      expect(decodeURIComponent(claudeDesktop.url.split("?q=")[1])).toBe(
         "Scout · /review check layout alignment",
       );
     }
@@ -51,7 +51,7 @@ describe("harness-links", () => {
     expect(codexNew.ok).toBe(true);
     if (codexNew.ok) {
       expect(codexNew.url).toStartWith("codex://new?prompt=");
-      expect(decodeURIComponent(codexNew.url.split("?prompt=")[1]!)).toContain(
+      expect(decodeURIComponent(codexNew.url.split("?prompt=")[1])).toContain(
         "Scout Show · Hero redesign\n\nTighten the header spacing.",
       );
     }

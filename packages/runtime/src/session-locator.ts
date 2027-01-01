@@ -1,4 +1,4 @@
-import { claudeProjectRoots, claudeProjectsRoot } from "./claude-projects.js";
+import { claudeProjectRoots } from "./claude-projects.js";
 /**
  * Locate harness-native sessions on disk (T3 rung for flat session dispatch).
  *
@@ -436,14 +436,6 @@ export function locateHarnessSession(input: SessionLocateInput): SessionLocateRe
   }
 
   return { ok: true, session };
-}
-
-export function defaultCodexSessionsRoot(homeDir = homedir()): string {
-  return join(homeDir, ".codex", "sessions");
-}
-
-export function defaultClaudeProjectsRoot(homeDir = homedir()): string {
-  return claudeProjectsRoot(homeDir);
 }
 
 export function defaultAntigravityRoots(homeDir = homedir()): string[] {

@@ -183,7 +183,9 @@ function createIsolatedSignal(callerSignal?: AbortSignal, timeoutMs?: number): I
 }
 
 export interface SpineJsonResult<T = unknown> { data: T; meta: SpineMeta; status: number; }
-export interface SpineStreamResult { response: Response; meta: SpineMeta; cleanup: () => void; }
+type StreamingResponse = Response & { body: ReadableStream<Uint8Array> };
+const hasStream = (response: Response): response is StreamingResponse => response.body !== null;
+export interface SpineStreamResult { response: StreamingResponse; meta: SpineMeta; cleanup: () => void; }
 
 export class SpineTransport {
   readonly socketPath?: string;
@@ -244,7 +246,7 @@ export class SpineTransport {
     try {
       const headers = { ...opts?.request?.headers, accept: "text/event-stream", "cache-control": "no-cache" };
       const { response, meta } = await this.open("GET", path, headers, isolated, undefined, opts?.context);
-      if (!response.body) throw new SpineTransportError("Spine SSE response had no readable body", { status: response.status, meta, retryable: true });
+      if (!hasStream(response)) throw new SpineTransportError("Spine SSE response had no readable body", { status: response.status, meta, retryable: true });
       isolated.clearTimeoutOnly();
       return { response, meta, cleanup: () => isolated.cleanup(true) };
     } catch (error) { isolated.cleanup(true); throw this.wrapError(error, isolated); }

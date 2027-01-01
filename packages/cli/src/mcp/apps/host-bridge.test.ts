@@ -1,26 +1,28 @@
+import { required } from "../../lib/shared/errors.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { App, PROTOCOL_VERSION, ProtocolError } from "./host-bridge";
 
-type Message = Record<string, any>;
+type Message = Record<string, unknown>;
 
 let posted: Message[];
 let listeners: Set<(event: { data: unknown; source: unknown }) => void>;
 let parent: { postMessage: (message: Message, origin: string) => void };
-const originalWindow = (globalThis as any).window;
+const globals: { window?: unknown } = globalThis;
+const originalWindow = globals.window;
 
 beforeEach(() => {
   posted = [];
   listeners = new Set();
   parent = { postMessage: (message) => posted.push(message) };
-  (globalThis as any).window = {
+  globals.window = {
     parent,
-    addEventListener: (_type: string, listener: any) => listeners.add(listener),
-    removeEventListener: (_type: string, listener: any) => listeners.delete(listener),
+    addEventListener: (_type: string, listener: (event: { data: unknown; source: unknown }) => void) => listeners.add(listener),
+    removeEventListener: (_type: string, listener: (event: { data: unknown; source: unknown }) => void) => listeners.delete(listener),
   };
 });
 
 afterEach(() => {
-  (globalThis as any).window = originalWindow;
+  globals.window = originalWindow;
 });
 
 function hostSends(data: unknown, source: unknown = parent) {
@@ -31,7 +33,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function connected(app: App, hostContext: Message = { theme: "dark" }) {
   const connecting = app.connect();
-  const init = posted.at(-1)!;
+  const init = required(posted.at(-1), "posted");
   hostSends({
     jsonrpc: "2.0",
     id: init.id,
@@ -120,7 +122,7 @@ describe("App", () => {
       { name: "scout_work_snapshot", arguments: { workId: "w1" } },
       { onprogress: (p) => progress.push(p) },
     );
-    const request = posted.at(-1)!;
+    const request = required(posted.at(-1), "posted");
     expect(request).toEqual({
       jsonrpc: "2.0",
       id: 1,
@@ -137,7 +139,7 @@ describe("App", () => {
     const app = new App({ name: "t", version: "1" }, {}, { autoResize: false });
     await connected(app);
     const sending = app.sendMessage({ role: "user", content: [{ type: "text", text: "hi" }] });
-    const request = posted.at(-1)!;
+    const request = required(posted.at(-1), "posted");
     expect(request.method).toBe("ui/message");
     hostSends({ jsonrpc: "2.0", id: request.id, error: { code: -32603, message: "Host refused" } });
     const error = await sending.catch((e) => e);

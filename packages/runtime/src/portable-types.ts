@@ -41,7 +41,7 @@ export type RuntimeBinaryInput =
   | DataView;
 
 export type RuntimeReadableLike = {
-  on(event: "data", listener: (chunk: any) => void): unknown;
+  on<Chunk extends string | Uint8Array>(event: "data", listener: (chunk: Chunk) => void): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
   on(event: "end", listener: () => void): unknown;
   setEncoding(encoding: string): unknown;
@@ -64,11 +64,11 @@ export type RuntimeChildProcessLike = {
   kill(signal?: RuntimeSignal | number): boolean;
   on(event: "close" | "exit", listener: (code: number | null, signal: RuntimeSignal | null) => void): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
-  on(event: string, listener: (...args: any[]) => void): unknown;
+  on<Args extends unknown[]>(event: string, listener: (...args: Args) => void): unknown;
   once(event: "close" | "exit", listener: (code: number | null, signal: RuntimeSignal | null) => void): unknown;
   once(event: "error", listener: (error: Error) => void): unknown;
-  once(event: string, listener: (...args: any[]) => void): unknown;
-  off?(event: string, listener: (...args: any[]) => void): unknown;
+  once<Args extends unknown[]>(event: string, listener: (...args: Args) => void): unknown;
+  off?<Args extends unknown[]>(event: string, listener: (...args: Args) => void): unknown;
   unref(): void;
 };
 
@@ -134,7 +134,8 @@ export type RuntimeHttpRequestLike = {
   headers: RuntimeHttpHeaders;
   /** attached at server ingress; absent for requests that bypass the gate */
   transportContext?: RuntimeRequestTransportContext;
-  on(event: string, listener: (...args: any[]) => void): unknown;
+  on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
+  on<Args extends unknown[]>(event: string, listener: (...args: Args) => void): unknown;
   resume(): unknown;
   destroy(error?: Error): unknown;
 };
@@ -145,8 +146,8 @@ export type RuntimeHttpResponseLike = {
   writeHead(statusCode: number, headers?: Record<string, string | number | string[]>): unknown;
   write(chunk: unknown): unknown;
   end(chunk?: unknown): unknown;
-  on(event: string, listener: (...args: any[]) => void): unknown;
-  off?(event: string, listener: (...args: any[]) => void): unknown;
+  on<Args extends unknown[]>(event: string, listener: (...args: Args) => void): unknown;
+  off?<Args extends unknown[]>(event: string, listener: (...args: Args) => void): unknown;
   destroy?(): unknown;
   setHeader?(name: string, value: string | number | readonly string[]): unknown;
   getHeader?(name: string): string | number | string[] | undefined;
@@ -157,8 +158,8 @@ export type RuntimeHttpServerLike = {
   listen(port: number, host: string): unknown;
   listen(path: string): unknown;
   close(callback?: (error?: Error) => void): unknown;
-  once(event: string, listener: (...args: any[]) => void): unknown;
-  off(event: string, listener: (...args: any[]) => void): unknown;
+  once<Args extends unknown[]>(event: string, listener: (...args: Args) => void): unknown;
+  off<Args extends unknown[]>(event: string, listener: (...args: Args) => void): unknown;
   closeAllConnections?(): void;
   closeIdleConnections?(): void;
 };

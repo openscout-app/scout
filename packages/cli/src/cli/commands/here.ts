@@ -159,7 +159,7 @@ export function formatTerminalBadge(terminal: Omit<HereTerminalInfo, "badge">): 
     return terminal.app && terminal.app !== "tmux" ? `${base} · ${terminal.app}` : base;
   }
   if (terminal.rexBlock || terminal.rexWindow) {
-    const suffix = terminal.rexWindow ? `win ${terminal.rexWindow}` : terminal.rexBlock!;
+    const suffix = terminal.rexWindow ? `win ${terminal.rexWindow}` : terminal.rexBlock;
     return `Rex · ${suffix}`;
   }
   if (terminal.herdrSession || terminal.herdrPane) {
@@ -402,10 +402,11 @@ function findMatchingEndpoint(
   },
 ): ScoutBrokerSnapshot["endpoints"][string] | null {
   const endpoints = Object.values(snapshot.endpoints);
-  if (input.sessionId) {
+  const { sessionId } = input;
+  if (sessionId) {
     const bySession = endpoints.find((endpoint) =>
-      endpointMatchesTargetSessionAddress(snapshot, endpoint, input.sessionId!)
-      || readEndpointNativeSessionId(endpoint) === input.sessionId,
+      endpointMatchesTargetSessionAddress(snapshot, endpoint, sessionId)
+      || readEndpointNativeSessionId(endpoint) === sessionId,
     );
     if (bySession) return bySession;
   }
@@ -490,7 +491,7 @@ function findRadarMatch(
     return active && normalizedDirs.has(rowDir);
   });
   if (cwdActive.length === 1) {
-    return { row: cwdActive[0]!, ambiguousCwdCount: 0 };
+    return { row: cwdActive[0], ambiguousCwdCount: 0 };
   }
   if (cwdActive.length > 1) {
     return { row: null, ambiguousCwdCount: cwdActive.length };

@@ -6,7 +6,7 @@ function workerUrl(): URL {
   const name = "opencode-reader-worker-entry";
   if (import.meta.url.endsWith(".ts")) return new URL(`../${name}.ts`, import.meta.url);
   const paths = ["./", "../", "./runtime/"].map(dir => new URL(`${dir}${name}.js`, import.meta.url));
-  return paths.find(url => existsSync(url)) ?? paths[0]!;
+  return paths.find(url => existsSync(url)) ?? paths[0];
 }
 
 // One serial reader for the shared DB. A failed read is unavailable, never

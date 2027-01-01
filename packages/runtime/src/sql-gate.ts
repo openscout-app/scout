@@ -42,7 +42,7 @@ function bare(sql: string): string {
 export function cteNames(sql: string): Set<string> {
   const names = new Set<string>();
   const pattern = /(?:\bWITH\s+(?:RECURSIVE\s+)?|,\s*)([\w`"[\]]+)\s*(?:\([^()]*\)\s*)?\bAS\s+(?:(?:NOT\s+)?MATERIALIZED\s+)?\(/gi;
-  for (const match of bare(sql).matchAll(pattern)) names.add(ident(match[1]!));
+  for (const match of bare(sql).matchAll(pattern)) names.add(ident(match[1]));
   return names;
 }
 
@@ -85,7 +85,7 @@ export function plan(db: Database, sql: string, params: unknown[] = []): { lines
   // table it shadows; only a schema-qualified name still reaches that table.
   const isBaseTable = (source: string): boolean => {
     const [name, schema] = ident(source).split(".").reverse();
-    return tables.has(name!) && (schema !== undefined || !ctes.has(name!));
+    return tables.has(name) && (schema !== undefined || !ctes.has(name));
   };
   const isBase = (scanned: string): boolean => {
     if (scanned.includes(".") || ctes.has(ident(scanned)) || tables.has(ident(scanned))) return isBaseTable(scanned);
@@ -93,7 +93,7 @@ export function plan(db: Database, sql: string, params: unknown[] = []): { lines
       `(?:\\bFROM|\\bJOIN|,)\\s+([\\w.\`"[\\]]+)\\s+(?:AS\\s+)?[\`"[]?${scanned.replace(/[^\w]/g, "\\$&")}\\b`,
       "gi",
     );
-    return [...text.matchAll(aliased)].some((match) => isBaseTable(match[1]!));
+    return [...text.matchAll(aliased)].some((match) => isBaseTable(match[1]));
   };
 
   const findings: Finding[] = [];
@@ -101,8 +101,8 @@ export function plan(db: Database, sql: string, params: unknown[] = []): { lines
     if (/USE TEMP B-TREE/.test(detail)) findings.push({ verdict: "sort", detail });
     if (/AUTOMATIC .*INDEX/.test(detail)) findings.push({ verdict: "autoindex", detail });
     const scan = /^SCAN (\S+)(.*)$/.exec(detail);
-    if (!scan || /VIRTUAL TABLE|CONSTANT ROW/.test(detail) || !isBase(scan[1]!)) continue;
-    findings.push({ verdict: /USING (?:COVERING )?INDEX|USING (?:INTEGER )?PRIMARY KEY/.test(scan[2]!) ? "walk" : "scan", detail });
+    if (!scan || /VIRTUAL TABLE|CONSTANT ROW/.test(detail) || !isBase(scan[1])) continue;
+    findings.push({ verdict: /USING (?:COVERING )?INDEX|USING (?:INTEGER )?PRIMARY KEY/.test(scan[2]) ? "walk" : "scan", detail });
   }
   if (/^\s*(?:SELECT|WITH)\b/i.test(text) && !hasLimit(sql) && !hasEqualityKey(sql)) {
     findings.push({ verdict: "unbounded", detail: "no LIMIT and no equality key: unbounded read" });
@@ -158,11 +158,12 @@ export function counted<T>(db: Database, work: () => T): { result: T; tally: Tal
     tally.bytes += byteSize(rows);
     tally.sql.set(sql, { runs: (tally.sql.get(sql)?.runs ?? 0) + 1, params });
   };
-  const target = db as unknown as Record<string, (...args: any[]) => any>;
+  type SqlMethod = (sql: string, ...params: unknown[]) => unknown;
+  const target = db as unknown as Record<string, SqlMethod>;
   const restore: Array<() => void> = [];
-  const patch = (name: string, make: (real: (...args: any[]) => any) => (...args: any[]) => any): void => {
+  const patch = (name: string, make: (real: SqlMethod) => SqlMethod): void => {
     const owned = Object.hasOwn(target, name);
-    const previous = target[name]!;
+    const previous = target[name];
     target[name] = make(previous.bind(db));
     restore.push(() => {
       if (owned) target[name] = previous;
@@ -170,8 +171,8 @@ export function counted<T>(db: Database, work: () => T): { result: T; tally: Tal
     });
   };
 
-  const statement = (real: (...args: any[]) => any) => (sql: string, ...rest: unknown[]) =>
-    new Proxy(real(sql, ...rest), {
+  const statement = (real: SqlMethod) => (sql: string, ...rest: unknown[]) =>
+    new Proxy(real(sql, ...rest) as object, {
       get(stmt, key) {
         const member = Reflect.get(stmt, key, stmt);
         if (typeof member !== "function") return member;
@@ -196,7 +197,7 @@ export function counted<T>(db: Database, work: () => T): { result: T; tally: Tal
         };
       },
     });
-  const direct = (real: (...args: any[]) => any) => (sql: string, ...params: unknown[]) => {
+  const direct = (real: SqlMethod) => (sql: string, ...params: unknown[]) => {
     const out = real(sql, ...params);
     record(sql, params, []);
     return out;
@@ -219,7 +220,7 @@ export function counted<T>(db: Database, work: () => T): { result: T; tally: Tal
 
 /** One action, one budget. The failure names the statement that repeated most. */
 export function assertBudget(tally: Tally, budget: Budget): void {
-  const over = (Object.keys(budget) as (keyof Budget)[]).filter((key) => tally[key] > budget[key]!);
+  const over = (Object.keys(budget) as (keyof Budget)[]).filter((key) => tally[key] > (budget[key] ?? Infinity));
   if (over.length === 0) return;
   const worst = [...tally.sql].sort((a, b) => b[1].runs - a[1].runs)[0];
   throw new Error(

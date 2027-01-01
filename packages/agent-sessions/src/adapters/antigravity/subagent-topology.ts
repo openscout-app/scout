@@ -1,3 +1,9 @@
+import {
+  isObject,
+  sourceRefId,
+  stableSegment,
+  stringValue,
+} from "../jsonl-stream.js";
 import { existsSync, openSync, readSync, closeSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -50,14 +56,6 @@ const DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024;
 const PREVIEW_LIMIT = 280;
 const CONVERSATION_UUID_RE = /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
 /** Antigravity transcript tool_calls encode scalar arguments as JSON-quoted strings. */
 function decodeTranscriptArg(value: unknown): string | undefined {
   const raw = stringValue(value);
@@ -73,14 +71,6 @@ function decodeTranscriptArg(value: unknown): string | undefined {
     }
   }
   return raw;
-}
-
-function stableSegment(value: string): string {
-  return value.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "unknown";
-}
-
-function sourceRefId(kind: string, value: string): string {
-  return `${kind}:${stableSegment(value)}`;
 }
 
 function statMtimeMs(path: string): number | null {

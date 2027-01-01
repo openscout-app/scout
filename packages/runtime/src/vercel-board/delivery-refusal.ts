@@ -10,7 +10,7 @@ export class VercelBoardDeliveryRefusedError extends Error {
 }
 
 /** What a refused delivery response says, or null when the runtime took it. */
-export function vercelBoardDeliveryRefusal(response: ScoutDeliverResponse): VercelBoardDeliveryRefusal | null {
+function vercelBoardDeliveryRefusal(response: ScoutDeliverResponse): VercelBoardDeliveryRefusal | null {
   if (response.kind === "delivery" && response.accepted) return null;
   if (response.kind === "question") {
     const dispatch = response.question;

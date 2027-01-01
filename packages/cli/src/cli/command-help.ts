@@ -55,7 +55,7 @@ export function scoutCommandHelp(path: string[], version: string, env: NodeJS.Pr
     }
     if (!registration) throw new Error(unknownScoutCommandMessage(name, version));
   }
-  let grammar = registration!.grammar ?? { flags: "" };
+  let grammar = registration.grammar ?? { flags: "" };
   let flags = [...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...scoutGrammarFlags(grammar.flags)];
   for (const part of path.slice(1)) {
     const child = grammar.subcommands && Object.hasOwn(grammar.subcommands, part)
@@ -71,12 +71,12 @@ export function scoutCommandHelp(path: string[], version: string, env: NodeJS.Pr
   flags = [...new Map(flags.map(flag => [flag.name, flag])).values()];
   const usage = `scout ${path.join(" ")}${Object.keys(tree.subcommands).length ? " <subcommand>" : ""} [options]`;
   const lifecycleMarkdown: Record<string, string> = { desktop: renderAppCommandHelp(), app: renderAppCommandHelp(), install: INSTALL_HELP, setup: SETUP_HELP, up: UP_HELP };
-  const markdown = lifecycleMarkdown[name] ?? [`Usage: ${usage}`, "", registration!.summary,
+  const markdown = lifecycleMarkdown[name] ?? [`Usage: ${usage}`, "", registration.summary,
     ...(name === "extensions" && path.length === 1 ? ["", EXTENSION_GUIDE] : []),
     ...(flags.length ? ["", "Flags:", ...flags.map(flag => `  ${flag.name}${flag.takesValue ? " <value>" : ""}`)] : []),
     ...(Object.keys(tree.subcommands).length ? ["", "Subcommands:", ...Object.keys(tree.subcommands).map(child => `  ${child}`)] : []),
     "", `Detailed usage and examples: scout ${name} --help`,
   ].join("\n");
-  return { schemaVersion: 1, version, name, path, provider: "builtin", summary: registration!.summary, usage,
+  return { schemaVersion: 1, version, name, path, provider: "builtin", summary: registration.summary, usage,
     flags, subcommands: tree.subcommands, markdown };
 }

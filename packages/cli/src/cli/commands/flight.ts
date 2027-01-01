@@ -114,7 +114,7 @@ export function parseFlightCommandOptions(args: string[]): ScoutFlightCommandOpt
   if (args.length === 0 || args.some((arg) => HELP_FLAGS.has(arg))) {
     const rawSub = args.find((arg) => arg === "get" || arg === "wait" || arg === "cancel" || arg === "interrupt" || arg === "steer");
     const subcommand: FlightSubcommand | undefined = rawSub === "interrupt" ? "cancel" : rawSub;
-    if (subcommand === "get" || subcommand === "wait" || subcommand === "cancel" || subcommand === "steer") {
+    if (subcommand) {
       return { command: subcommand, flightId: "" };
     }
     return { command: "help" };
@@ -177,7 +177,7 @@ export function parseFlightCommandOptions(args: string[]): ScoutFlightCommandOpt
       continue;
     }
     if (command === "steer") {
-      promptParts.push(arg!);
+      promptParts.push(arg);
       continue;
     }
     throw new ScoutCliError(`unexpected extra argument: ${arg}`);
@@ -189,9 +189,10 @@ export function parseFlightCommandOptions(args: string[]): ScoutFlightCommandOpt
   if (command !== "wait" && timeoutSeconds !== undefined) {
     throw new ScoutCliError(`flight ${command} does not accept --timeout`);
   }
-  const prompt = command === "steer" ? promptParts.join(" ").trim() : undefined;
-  if (command === "steer" && !prompt) {
-    throw new ScoutCliError("flight steer requires <prompt>");
+  if (command === "steer") {
+    const prompt = promptParts.join(" ").trim();
+    if (!prompt) throw new ScoutCliError("flight steer requires <prompt>");
+    return { command, flightId: flightId.trim(), prompt };
   }
 
   return {
@@ -200,7 +201,6 @@ export function parseFlightCommandOptions(args: string[]): ScoutFlightCommandOpt
     ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
     ...(reason !== undefined ? { reason } : {}),
     ...(force ? { force: true } : {}),
-    ...(prompt !== undefined ? { prompt } : {}),
   };
 }
 
@@ -257,7 +257,8 @@ export async function runFlightCommand(
     return;
   }
   if (options.command === "steer") {
-    const result = await steerScoutFlight(brokerUrl, options.flightId, { prompt: options.prompt! });
+    if (!options.prompt) throw new ScoutCliError("flight steer requires <prompt>");
+    const result = await steerScoutFlight(brokerUrl, options.flightId, { prompt: options.prompt });
     context.output.writeValue(result, (value) => {
       if (!value.ok) return value.detail;
       const via = value.method ? ` via ${value.method}` : "";

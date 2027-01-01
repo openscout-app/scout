@@ -40,14 +40,14 @@ test('credential reader rejects symlinks, oversized and world-readable files',()
   const p=join(dir,'secret');writeFileSync(p,'x',{mode:0o600});symlinkSync(p,p+'.link');expect(()=>readSecretFile(p+'.link')).toThrow();expect(()=>readSecretFile(p,0)).toThrow();chmodSync(p,0o644);expect(()=>readSecretFile(p)).toThrow();
 });
 test('bridge parser bounds frames, transport cancellation reaches SDK and duplicate IDs refuse',()=>{
-  expect(parseBridgeBoundEnvelope('x'.repeat(256*1024+1))).toBeNull();const t=new MeshRelayServerTransport(), emitted:any[]=[],messages:any[]=[];t.bindEmitter(e=>emitted.push(e));t.onmessage=m=>messages.push(m);
+  expect(parseBridgeBoundEnvelope('x'.repeat(256*1024+1))).toBeNull();const t=new MeshRelayServerTransport(), emitted:unknown[]=[],messages:unknown[]=[];t.bindEmitter(e=>emitted.push(e));t.onmessage=m=>messages.push(m);
   const request=(id:string)=>({v:1 as const,kind:'mcp_request' as const,id,payload:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{}})});
-  t.deliver(request('a'));t.deliver(request('b'));expect(emitted[0].status).toBe(409);t.deliver({v:1,kind:'mcp_cancel',id:'a'});expect(messages.at(-1)).toMatchObject({method:'notifications/cancelled',params:{requestId:1}});
+  t.deliver(request('a'));t.deliver(request('b'));expect(emitted[0]).toMatchObject({status:409});t.deliver({v:1,kind:'mcp_cancel',id:'a'});expect(messages.at(-1)).toMatchObject({method:'notifications/cancelled',params:{requestId:1}});
 });
 test('approvals converts a label to an active canonical key and persists through HTTP only',async()=>{
-  const key='a'.repeat(64);let config={share:[] as string[],watch:false};const writes:any[]=[];
+  const key='a'.repeat(64);let config={share:[] as string[],watch:false};const writes:typeof config[]=[];
   const client=new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1',fetch:(async(input:string,init?:RequestInit)=>{const p=new URL(String(input)).pathname;if(p.includes('approvals')){if(init?.body){config=JSON.parse(String(init.body));writes.push(config);}return Response.json(config);}return Response.json({peers:[{keyId:key,label:'my-peer',fingerprint:'osc1:test',nodeId:'peer'}]});}) as unknown as typeof fetch});
-  selectRuntimeClient(client);const ctx:any={output:{writeValue:()=>{},writeText:()=>{}}};
+  selectRuntimeClient(client);const ctx={env:{},cwd:dir,isTty:false,stdout:()=>{},stderr:()=>{},output:{mode:'plain' as const,writeValue:()=>{},writeText:()=>{}}};
   try{await runMeshApprovalsCommand(ctx,['share','my-peer']);await runMeshApprovalsCommand(ctx,['unshare','my-peer']);expect(writes).toEqual([{share:[key],watch:false},{share:[],watch:false}]);}finally{selectRuntimeClient(undefined);}
 });
 
@@ -79,24 +79,25 @@ writeFileSync(${JSON.stringify(pidFile)},String(child.pid));setInterval(()=>{},1
 },12000);
 
 test('relay pins full principals, rejects agent-only envelopes and serves all core HTTP tools',async()=>{
-  const original=globalThis.WebSocket;const sent:any[]=[];let socket:any;
-  class Socket extends EventTarget {static OPEN=1;readyState=1;constructor(){super();socket=this;}send(s:string){sent.push(JSON.parse(s));}close(){this.readyState=3;} frame(value:any){this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(value)}));}}
-  globalThis.WebSocket=Socket as any;const {startScoutMeshMcpBridge}=await import('./mesh-bridge.ts');
+  const original=globalThis.WebSocket;const sent:{id:string;payload:string;status?:number}[]=[];const ready=Promise.withResolvers<Socket>();
+  class Socket extends EventTarget {static OPEN=1;readyState=1;constructor(){super();ready.resolve(this);}send(s:string){sent.push(JSON.parse(s));}close(){this.readyState=3;} frame(value:unknown){this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(value)}));}}
+  globalThis.WebSocket=Socket as unknown as typeof WebSocket;const {startScoutMeshMcpBridge}=await import('./mesh-bridge.ts');
   const client=new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1',fetch:(async()=>new Response('refused',{status:503})) as unknown as typeof fetch});
   let handle:Awaited<ReturnType<typeof startScoutMeshMcpBridge>>|undefined;
   try{
     handle=await startScoutMeshMcpBridge({relayUrl:'https://relay.invalid',token:'fixture-secret',senderId:'unused',currentDirectory:dir,client,toolNames:(await import('@openscout/protocol')).SCOUT_MCP_CORE_TOOL_NAMES.slice()});
     const principal={kind:'oauth',id:'user',userId:'user',ownerKey:'owner',node:'node',agentId:'remote-agent'};
+    const socket=await ready.promise;
     socket.frame({v:1,kind:'mcp_request',id:'no-principal',agent:'remote-agent',payload:'{}'});await until(()=>sent.length>0);expect(sent.shift()).toMatchObject({status:403});
     socket.frame({v:1,kind:'bridge_inventory',id:'inventory',agent:'remote-agent',principal});
     await until(()=>sent.some(x=>x.id==='inventory'));
-    const info=JSON.parse(sent.find(x=>x.id==='inventory').payload);
+    const info=JSON.parse(sent.find(x=>x.id==='inventory')?.payload ?? '');
     expect(info).toMatchObject({bridgeKind:'mesh-extension',inventory:null});
     expect(info.catalog.digest).toHaveLength(16);
     expect(parseBridgeBoundEnvelope(JSON.stringify({v:1,kind:'bridge_inventory',id:'body',agent:'remote-agent',principal,payload:'arbitrary'}))).toBeNull();
-    const send=(id:string,payload:any,p:any=principal)=>socket.frame({v:1,kind:'mcp_request',id,agent:'remote-agent',principal:p,payload:JSON.stringify(payload)});
+    const send=(id:string,payload:unknown,p=principal)=>socket.frame({v:1,kind:'mcp_request',id,agent:'remote-agent',principal:p,payload:JSON.stringify(payload)});
     send('init',{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'test',version:'1'}}});await until(()=>sent.some(x=>x.id==='init'));
-    send('list',{jsonrpc:'2.0',id:2,method:'tools/list',params:{}});await until(()=>sent.some(x=>x.id==='list'));expect(JSON.parse(sent.find(x=>x.id==='list').payload).result.tools).toHaveLength(SCOUT_MCP_CORE_TOOL_NAMES.length);
-    send('mismatch',{jsonrpc:'2.0',id:3,method:'tools/list',params:{}},{...principal,agentId:'somebody-else'});await until(()=>sent.some(x=>x.id==='mismatch'));expect(sent.find(x=>x.id==='mismatch').status).toBe(403);
+    send('list',{jsonrpc:'2.0',id:2,method:'tools/list',params:{}});await until(()=>sent.some(x=>x.id==='list'));expect(JSON.parse(sent.find(x=>x.id==='list')?.payload ?? '').result.tools).toHaveLength(SCOUT_MCP_CORE_TOOL_NAMES.length);
+    send('mismatch',{jsonrpc:'2.0',id:3,method:'tools/list',params:{}},{...principal,agentId:'somebody-else'});await until(()=>sent.some(x=>x.id==='mismatch'));expect(sent.find(x=>x.id==='mismatch')?.status).toBe(403);
   }finally{await handle?.close();globalThis.WebSocket=original;}
 });

@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import { SCOUT_SLOT_WRITE, scoutRoleDefinition } from "./assigned-roles.js";
@@ -74,17 +75,17 @@ describe("watcher answer", () => {
       ],
       resolved: ["old-point"], clues: ["c1"],
     });
-    expect(parseWatchAnswer(JSON.stringify({ outcome: "finding", points: Array.from({ length: 9 }, (_, i) => ({ ...point, key: `k${i}` })) }))!.points).toHaveLength(3);
+    expect(required(parseWatchAnswer(JSON.stringify({ outcome: "finding", points: Array.from({ length: 9 }, (_, i) => ({ ...point, key: `k${i}` })) }))).points).toHaveLength(3);
   });
 
   test("a long point is cut, not lost", () => {
-    const text = parseWatchAnswer(JSON.stringify({ outcome: "finding", points: [{ ...point, text: "drift ".repeat(60) }] }))!.points[0]!.text;
+    const text = required(parseWatchAnswer(JSON.stringify({ outcome: "finding", points: [{ ...point, text: "drift ".repeat(60) }] }))).points[0].text;
     expect(text.length).toBeLessThanOrEqual(280);
     expect(text).toEndWith("drift…");
   });
 
   test("quiet carries no points, and talk without a block is no answer", () => {
-    expect(parseWatchAnswer(JSON.stringify({ outcome: "quiet", points: [point] }))!.points).toEqual([]);
+    expect(required(parseWatchAnswer(JSON.stringify({ outcome: "quiet", points: [point] }))).points).toEqual([]);
     expect(parseWatchAnswer("All good.")).toBeNull();
     expect(parseWatchAnswer("```json\n{\"outcome\": \"fine\"}\n```")).toBeNull();
     expect(parseWatchAnswer(undefined)).toBeNull();

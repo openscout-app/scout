@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -62,7 +63,7 @@ async function fixture(remote: boolean, text = "project notes") {
     return new Response(payload, { status, headers: { "content-type": "application/json" } });
   }, { preconnect: () => undefined }) as typeof fetch;
   const deps: AttachmentReaderDependencies = { currentContext: () => context, lookupMessage: async () => ({ message: projected, localNodeId: "local" }), brokerUrl: "http://localhost:1", env: { OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/attachment-reader-test.sock" }, fetchImpl };
-  const read = () => readScopedAttachment({ attachmentId: message.attachments![0]!.id }, deps);
+  const read = () => readScopedAttachment({ attachmentId: required(message.attachments, "message")[0].id }, deps);
   return { read, post, message, conversation, calls, project: (value: MessageRecord) => { projected = value; } };
 }
 
@@ -78,8 +79,8 @@ for (const remote of [false, true]) {
   test(`${scope}: guessed and unrelated canonical hashes cannot authorize a read`, async () => {
     const f = await fixture(remote);
     const other = await f.post("unrelated", "other content");
-    for (const sha256 of ["b".repeat(64), other.attachments![0]!.blob!.sha256]) {
-      f.project({ ...f.message, attachments: [{ ...f.message.attachments![0]!, blob: { ...f.message.attachments![0]!.blob!, sha256 } }] });
+    for (const sha256 of ["b".repeat(64), required(other.attachments?.[0].blob, "blob").sha256]) {
+      f.project({ ...f.message, attachments: [{ ...required(f.message.attachments, "f")[0], blob: { ...required(f.message.attachments?.[0].blob, "blob"), sha256 } }] });
       await expect(f.read()).rejects.toMatchObject({ status: 503, code: "attachment_unavailable" });
     }
     expect(f.calls).toHaveLength(2);

@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { numericWitness } from "../../../../../scripts/extension-numeric-spike/witness.ts";
 import { checkReclaimedDescriptors } from "./extension-descriptor-witness.ts";
 import { scoutExtensionContextBackend } from "./extension-context-host.ts";
@@ -67,7 +68,7 @@ async function cli(f: ReturnType<typeof fixture>, args: string[], input = Buffer
 async function installed(f: ReturnType<typeof fixture>) {const result=await cli(f,["--json","extensions","install","context-fixture",f.source]);expect(result.code).toBe(0);return JSON.parse(result.stdout);}
 function pure(f = fixture()) {
  const env={...f.env}, layout=deriveOpenScoutInstanceLayout({env,home:f.home,name:"prod",hostname:"fixture"});
- const selection=captureScoutExtensionSelection({layout,env,home:f.home,uid:process.getuid!(),cwd:f.base});
+ const selection=captureScoutExtensionSelection({layout,env,home:f.home,uid:required(process.getuid, "process.getuid")(),cwd:f.base});
  const input={selection,extension:{name:"context-fixture",selectedRoot:f.extensions,readRoots:[f.extensions],artifact:join(f.extensions,"generation"),version:"9.8.7",treeDigest:"sha256:scout-extension-tree-v1:"+"a".repeat(64)},invocation:{context:invocation.context,requires:[...invocation.requires]},cli:{version:"1.2.3",executable:main,runtimeExecutable:process.execPath,output:"json" as const,cwd:f.base},brokerUrl:"http://127.0.0.1:43110"};
  return {f,env,input};
 }
@@ -83,18 +84,18 @@ test("pure projection freezes two-user roots, aliases, client selection and fini
   expect(frame.selection.uid).toBe(uid);expect(frame.selection.instance).toBe("prod");expect(frame.paths.scoutHome).toBe(resolve(f.base,"relative/scout"));
   expect(frame.paths.runtimeScoutHome).toBe(resolve(f.base,"relative/runtime-scout"));expect(frame.paths.controlPlaneDb).toBe(resolve(f.base,"relative/control/control-plane.sqlite"));expect(frame.paths.pairingHome).toBe(resolve(f.base,"relative/pairing"));
   expect(frame.paths.setupCwd).toBe(resolve(f.base,"relative/setup"));expect(frame.cli.version).toBe("1.2.3");expect(frame.extensions.version).toBe("9.8.7");
-  expect(frame.broker.controlUrl).not.toBe(frame.broker.internalUrl);expect(frame.configuration["distribution.endpoint/v1"]!.endpoint!.value).toBe("https://downloads.example.test/prefix/");
+  expect(frame.broker.controlUrl).not.toBe(frame.broker.internalUrl);expect(required(frame.configuration["distribution.endpoint/v1"]?.endpoint, "endpoint").value).toBe("https://downloads.example.test/prefix/");
   const wire=encodeScoutExtensionContext(frame).toString();expect(wire).not.toContain("synthetic-secret");expect(wire).not.toContain("synthetic-push");expect(wire).not.toContain("SCOUT_CONTEXT_SECRET");expect(frame.credentialInputs).toEqual([]);expect(readdirSync(f.home)).toEqual(before);
  }
 });
 test("projection uses post-fence non-prod layout without claiming another slot or recovering removed inputs",()=>{
  const f=fixture();const env:NodeJS.ProcessEnv={...f.env,OPENSCOUT_CLIENT_INSTANCE:"context-dev",OPENSCOUT_INSTANCE_ROOT:join(f.base,"relocated"),OPENSCOUT_INSTANCE_PORT_BASE:"25200",OPENSCOUT_PAIRING_RELAY_URL:"https://must-be-fenced.test"};delete env.OPENSCOUT_INSTANCE;
  selectCliOpenScoutInstance(env);const {layout}=applyOpenScoutInstanceEnvironment(env,{home:f.home,hostname:"fixture"});
- const {input}=pure(f);const selection=captureScoutExtensionSelection({layout,env,home:f.home,uid:process.getuid!(),cwd:f.base});
+ const {input}=pure(f);const selection=captureScoutExtensionSelection({layout,env,home:f.home,uid:required(process.getuid, "process.getuid")(),cwd:f.base});
  const before=JSON.stringify(env);const frame=projectScoutExtensionContext({...input,selection,brokerUrl:`http://127.0.0.1:${layout.ports.broker}`});
  expect(frame.selection.instance).toBe("context-dev");expect(frame.selection.instanceRoot).toBe(layout.root);expect(frame.selection.meshAllowed).toBe(false);
  expect(frame.paths.pairingHome).toBe(resolveOpenScoutPairingHomeForEnv(env));expect(frame.paths.openScoutHome).toBe(resolveOpenScoutHomeForEnv(env));expect(frame.paths.scoutHome).toBe(resolveScoutHome({env}));
- expect(frame.configuration["pair.configuration/v1"]!.relayUrl!.present).toBe(false);expect(frame.configuration["pair.configuration/v1"]!.discovery!.value).toBe("0");expect(JSON.stringify(env)).toBe(before);
+ expect(required(frame.configuration["pair.configuration/v1"]?.relayUrl, "relayUrl").present).toBe(false);expect(required(frame.configuration["pair.configuration/v1"]?.discovery, "discovery").value).toBe("0");expect(JSON.stringify(env)).toBe(before);
 });
 test("unknown required features, unsafe URLs, identity inconsistencies and control-bearing fields refuse without values",()=>{
  for(const value of ["https://user:synthetic-secret@example.test","https://example.test/?token=synthetic-secret","https://example.test/#synthetic-secret","file:///tmp/secret"]){
@@ -126,7 +127,7 @@ test("delivery adapter timeout, native error and cancellation terminate once",as
 
 test("public API2 install, binary stdin, argv, context EOF, cwd, output and descendant closure",async()=>{
  const f=fixture();const receipt=await installed(f);
- if(!scoutExtensionContextBackend()){typed(await cli(f,["--json","context-fixture"]),"context_backend_unproven");expect(existsSync(f.env.SYNTHETIC_MAINTENANCE_FILE!)).toBe(false);return;}const data=Buffer.from([0,255,1,10,13,128,33]);const result=await cli(f,["--json","context-fixture","login","--key","-"],data);expect(result.code).toBe(0);expect(result.stderr).toBe("");expect(existsSync(f.env.SYNTHETIC_MAINTENANCE_FILE!)).toBe(false);
+ if(!scoutExtensionContextBackend()){typed(await cli(f,["--json","context-fixture"]),"context_backend_unproven");expect(existsSync(required(f.env.SYNTHETIC_MAINTENANCE_FILE, "f.env.SYNTHETIC_MAINTENANCE_FILE"))).toBe(false);return;}const data=Buffer.from([0,255,1,10,13,128,33]);const result=await cli(f,["--json","context-fixture","login","--key","-"],data);expect(result.code).toBe(0);expect(result.stderr).toBe("");expect(existsSync(required(f.env.SYNTHETIC_MAINTENANCE_FILE, "f.env.SYNTHETIC_MAINTENANCE_FILE"))).toBe(false);
  const value=JSON.parse(result.stdout);expect(value.stdin).toBe(data.toString("base64"));expect(value.argv).toEqual(["login","--key","-"]);expect(value.cwd).toBe(f.base);expect(value.descendant).toBe("closed");
  expect(value.frame.extensions.treeDigest).toBe(receipt.treeDigest);expect(value.frame.extensions.treeDigest).not.toBe(receipt.digest);expect(value.frame.extensions.artifact).toBe(receipt.publishedGeneration);
  expect(value.frame.cli.output).toBe("json");expect(value.frame.extensions.version).toBe("9.8.7");expect(value.api).toBe("2");expect(result.stdout).not.toContain("synthetic-secret");expect(result.stdout).not.toContain("synthetic-push");
@@ -143,7 +144,7 @@ test("API2 declaration and schema negotiations refuse at install and dispatch be
 },30_000);
 test("dispatch revalidates auxiliary bytes, declarations, generation, removal and root before spawn",async()=>{
  for(const mutation of ["auxiliary","declaration","update","remove","root"]){
-  const f=fixture();const receipt=mutateScoutExtension("install","context-fixture",f.source,f.env);const extension=findScoutExtension("context-fixture",f.env)!;const {input}=pure(f);
+  const f=fixture();const receipt=mutateScoutExtension("install","context-fixture",f.source,f.env);const extension=required(findScoutExtension("context-fixture",f.env), "findScoutExtension");const {input}=pure(f);
   const frame=prepareScoutExtensionContext({extension,env:f.env,selection:input.selection,cli:input.cli,brokerUrl:input.brokerUrl});
   if(mutation==="auxiliary")writeFileSync(join(receipt.publishedGeneration,"new-asset"),"changed");
   if(mutation==="declaration")writeFileSync(join(receipt.publishedGeneration,"extension.json"),JSON.stringify({api:2,version:"9.8.7",command:"run",invocation:{...invocation,requires:["selection/v1"]}}));
@@ -153,7 +154,7 @@ test("dispatch revalidates auxiliary bytes, declarations, generation, removal an
 });
 
 test("API1 filtered environment and descriptor ABI equal the prior inherit-only runner",async()=>{
- const f=fixture(1);await installed(f);const extension=findScoutExtension("context-fixture",f.env)!;
+ const f=fixture(1);await installed(f);const extension=required(findScoutExtension("context-fixture",f.env), "findScoutExtension");
  const expected={...Object.fromEntries(Object.entries(f.env).filter(([key])=>!/^(OPENSCOUT|SCOUT)_/.test(key)||["SCOUT_HOME","OPENSCOUT_HOME"].includes(key))),PATH:[join(process.execPath,".."),f.env.PATH].filter(Boolean).join(":"),SCOUT_EXTENSION_API:"1",SCOUT_EXTENSION_NAME:"context-fixture",SCOUT_CLI_VERSION:SCOUT_APP_VERSION,SCOUT_OUTPUT:"json",OPENSCOUT_BROKER_URL:"http://127.0.0.1:43110"};
  const projected=scoutExtensionEnv({env:f.env,extension,cliVersion:SCOUT_APP_VERSION,outputMode:"json",brokerUrl:"http://127.0.0.1:43110"});expect(projected).toEqual(expected);
  const oldRunner=join(f.base,"old-runner.ts");
@@ -165,7 +166,7 @@ test("API2 real non-prod dispatch has selected relocated paths and refuses unsaf
  const f=fixture();f.env.OPENSCOUT_CLIENT_INSTANCE="ctx-real";delete f.env.OPENSCOUT_INSTANCE;f.env.OPENSCOUT_INSTANCE_ROOT=join(f.base,"instance");f.env.OPENSCOUT_INSTANCE_PORT_BASE="25300";
  const receipt=await installed(f);const result=await cli(f,["--json","context-fixture","inspect"]);if(!scoutExtensionContextBackend()){typed(result,"context_backend_unproven");return;}expect(result.code).toBe(0);const frame=JSON.parse(result.stdout).frame;
  expect(frame.selection.instance).toBe("ctx-real");expect(frame.selection.instanceRoot).toBe(join(f.base,"instance"));expect(frame.paths.openScoutHome).toBe(join(f.base,"instance"));expect(frame.services.ports.broker).toBe(25300);expect(frame.extensions.treeDigest).toBe(receipt.treeDigest);
- f.env.OPENSCOUT_DIST_URL="https://user:synthetic-secret@example.test/";const refused=await cli(f,["--json","context-fixture"]);typed(refused,"context_invalid");expect(refused.stderr).not.toContain("synthetic-secret");expect(existsSync(f.env.SYNTHETIC_MAINTENANCE_FILE!)).toBe(false);
+ f.env.OPENSCOUT_DIST_URL="https://user:synthetic-secret@example.test/";const refused=await cli(f,["--json","context-fixture"]);typed(refused,"context_invalid");expect(refused.stderr).not.toContain("synthetic-secret");expect(existsSync(required(f.env.SYNTHETIC_MAINTENANCE_FILE, "f.env.SYNTHETIC_MAINTENANCE_FILE"))).toBe(false);
 },30_000);
 test("API2 SIGTERM and SIGHUP reach only the foreground child and preserve its exit status",async()=>{
  if(!scoutExtensionContextBackend()){const f=fixture();await installed(f);typed(await cli(f,["--json","context-fixture"]),"context_backend_unproven");return;}
@@ -194,7 +195,7 @@ test("context failure cleanup sends TERM, escalates only a stubborn child, and r
   const f=fixture();const ready=join(f.base,"cleanup-ready"),term=join(f.base,"cleanup-term");
   const script=`const fs=require('node:fs');process.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(term)},'term');${stubborn?"":"process.exit(19);"}});fs.writeFileSync(${JSON.stringify(ready)},String(process.pid));setInterval(()=>{},1000);`;
   const child=spawn(process.execPath,["-e",script],{env:f.env,cwd:f.base,stdio:"ignore"});const closed=new Promise<void>(done=>child.once("close",()=>done()));
-  try {const deadline=Date.now()+5000;while(!existsSync(ready)&&Date.now()<deadline)await Bun.sleep(5);expect(existsSync(ready)).toBe(true);await Promise.race([stopScoutExtensionContextChild(child,closed), Bun.sleep(5000).then(()=>{throw Error("cleanup did not reap the child");})]);expect(existsSync(term)).toBe(true);expect(stubborn?child.signalCode:child.exitCode).toBe(stubborn?"SIGKILL":19);expect(()=>process.kill(child.pid!,0)).toThrow();}
+  try {const deadline=Date.now()+5000;while(!existsSync(ready)&&Date.now()<deadline)await Bun.sleep(5);expect(existsSync(ready)).toBe(true);await Promise.race([stopScoutExtensionContextChild(child,closed), Bun.sleep(5000).then(()=>{throw Error("cleanup did not reap the child");})]);expect(existsSync(term)).toBe(true);expect(stubborn?child.signalCode:child.exitCode).toBe(stubborn?"SIGKILL":19);expect(()=>process.kill(required(child.pid, "child.pid"),0)).toThrow();}
   finally {if(child.exitCode===null&&child.signalCode===null)child.kill("SIGKILL");await closed;}
  }
 },10_000);
@@ -211,7 +212,7 @@ test("unqualified host emits the versioned backend refusal without starting a pr
 });
 
 test("dormant context refuses eight invocations without creating an extra pipe",async()=>{
- const f=fixture();mutateScoutExtension("install","context-fixture",f.source,f.env);const extension=findScoutExtension("context-fixture",f.env)!;const {input}=pure(f);
+ const f=fixture();mutateScoutExtension("install","context-fixture",f.source,f.env);const extension=required(findScoutExtension("context-fixture",f.env), "findScoutExtension");const {input}=pure(f);
  const frame=prepareScoutExtensionContext({extension,env:f.env,selection:input.selection,cli:input.cli,brokerUrl:input.brokerUrl});
  expect(scoutExtensionContextBackend()).toBe(false);
  try{releaseExtensionChannelCodeForWitness(()=>{});}catch(error){expect(String(error)).toContain("no extension channel code loaded");}
@@ -221,10 +222,10 @@ test("dormant context refuses eight invocations without creating an extra pipe",
  expect(spawns).toBe(0);expect(()=>releaseExtensionChannelCodeForWitness(()=>{})).toThrow("no extension channel code loaded");
 });
 test("independent credential guard refuses before native load/allocation or provider spawn",async()=>{
- const f=fixture();mutateScoutExtension("install","context-fixture",f.source,f.env);const extension=findScoutExtension("context-fixture",f.env)!;const {input}=pure(f);
+ const f=fixture();mutateScoutExtension("install","context-fixture",f.source,f.env);const extension=required(findScoutExtension("context-fixture",f.env), "findScoutExtension");const {input}=pure(f);
  const frame=prepareScoutExtensionContext({extension,env:f.env,selection:input.selection,cli:input.cli,brokerUrl:input.brokerUrl});
  try{releaseExtensionChannelCodeForWitness(()=>{});}catch(error){expect(String(error)).toContain("no extension channel code loaded");}
- extension.invocation={...extension.invocation!,credentialInputs:[{id:"distribution-key"}] as never};
+ extension.invocation={...required(extension.invocation, "extension.invocation"),credentialInputs:[{id:"distribution-key"}] as never};
  const raw=Bun.spawn;let spawns=0;Bun.spawn=((...args:unknown[])=>{spawns++;return Reflect.apply(raw,Bun,args);}) as typeof Bun.spawn;
  try{await expect(runScoutExtensionWithQualifiedContext(extension,[],f.env,frame,f.env)).rejects.toThrow("input_backend_unproven");}
  finally{Bun.spawn=raw;}

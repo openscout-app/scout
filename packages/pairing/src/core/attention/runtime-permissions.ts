@@ -311,7 +311,8 @@ export async function liveActivityQuestions(
     || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
   const leads = new Set(audiences.flatMap((shows) => items.find(shows) ?? []));
   await Promise.all([...leads].map(async (lead) => {
-    const id = page.records.find(record => record.id === lead.id)!.createdById;
+    const id = page.records.find(record => record.id === lead.id)?.createdById;
+    if (!id) return;
     const actor = await requestScoutBrokerJson<{ record?: { displayName?: string } }>(
       baseUrl, "/v1/actor/" + encodeURIComponent(id), { signal },
     ).catch(() => null);
@@ -343,9 +344,9 @@ export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}
     ? fast.records
         .map(actionablePermission)
         .filter((permission): permission is OpenPermission => permission !== null)
-    : null;
+    : [];
   // Only conclude the inbox is empty when the bounded query was exhaustive.
-  if (fast && fast.exhaustive && fastPermissions!.length === 0) {
+  if (fast && fast.exhaustive && fastPermissions.length === 0) {
     return [];
   }
 
@@ -367,7 +368,7 @@ export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}
   // on a non-exhaustive page), project only the verified fresh records so stale
   // data can never be unioned into the inbox.
   const authoritativePermissions = fast.exhaustive || !broker
-    ? fastPermissions!
+    ? fastPermissions
     : Object.values({
         ...(broker.snapshot.collaborationRecords ?? {}),
         ...Object.fromEntries(fast.records.map((record) => [record.id, record])),

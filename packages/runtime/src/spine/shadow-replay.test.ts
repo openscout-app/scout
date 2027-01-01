@@ -41,7 +41,7 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
@@ -284,27 +284,27 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       const report = verifyShadowEquivalence(legacy, kernel.reader);
       expect(report.ok).toBe(true);
       expect(report.divergences).toEqual([]);
-      expect(report.counts.nodes!.matched).toBe(1);
-      expect(report.counts.actors!.matched).toBe(2);
-      expect(report.counts.endpoints!.matched).toBe(2);
-      expect(report.counts.conversations!.matched).toBe(1);
-      expect(report.counts.members!.matched).toBe(2);
-      expect(report.counts.messages!.matched).toBe(2);
-      expect(report.counts.invocations!.matched).toBe(1);
-      expect(report.counts.flights!.matched).toBe(1);
-      expect(report.counts.deliveries!.matched).toBe(1);
+      expect(report.counts.nodes.matched).toBe(1);
+      expect(report.counts.actors.matched).toBe(2);
+      expect(report.counts.endpoints.matched).toBe(2);
+      expect(report.counts.conversations.matched).toBe(1);
+      expect(report.counts.members.matched).toBe(2);
+      expect(report.counts.messages.matched).toBe(2);
+      expect(report.counts.invocations.matched).toBe(1);
+      expect(report.counts.flights.matched).toBe(1);
+      expect(report.counts.deliveries.matched).toBe(1);
 
       // Tamper one legacy record and confirm the verifier reports exact divergence.
-      legacy.snapshot.nodes.node_alpha = { ...legacy.snapshot.nodes.node_alpha!, name: "Tampered Host" };
+      legacy.snapshot.nodes.node_alpha = { ...legacy.snapshot.nodes.node_alpha, name: "Tampered Host" };
       const tamperedReport = verifyShadowEquivalence(legacy, kernel.reader);
       expect(tamperedReport.ok).toBe(false);
       expect(tamperedReport.divergences).toHaveLength(1);
-      expect(tamperedReport.divergences[0]!.collection).toBe("nodes");
-      expect(tamperedReport.divergences[0]!.kind).toBe("hash_mismatch");
+      expect(tamperedReport.divergences[0].collection).toBe("nodes");
+      expect(tamperedReport.divergences[0].kind).toBe("hash_mismatch");
 
       // Restore node and tamper ONLY Spine's reader-visible actor displayName (leaving _legacyActor untouched).
-      legacy.snapshot.nodes.node_alpha = { ...legacy.snapshot.nodes.node_alpha!, name: "Alpha Host" };
-      const actorRow = kernel.reader.get("actor", "actor_op").record!;
+      legacy.snapshot.nodes.node_alpha = { ...legacy.snapshot.nodes.node_alpha, name: "Alpha Host" };
+      const actorRow = kernel.reader.get("actor", "actor_op").record;
       kernel.writer.db.query("UPDATE actor SET display_name = 'Drift Name', data_json = ?1 WHERE id = 'actor_op'")
         .run(JSON.stringify({ ...actorRow, displayName: "Drift Name" }));
       const actorDrift = verifyShadowEquivalence(legacy, kernel.reader);
@@ -400,7 +400,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       mirror.mirrorEntries([step2ReadCursor]);
       const afterStep2 = kernelMulti.reader.list("member", { conversationId: convId }).items;
       expect(afterStep2.map((m) => m.actorId)).toEqual(["agent-1", "operator"]);
-      const opAfterStep2 = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record!;
+      const opAfterStep2 = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record;
       expect(opAfterStep2.readSeq).toBe(7);
       expect(opAfterStep2.lastReadSeq).toBe(7);
       expect(opAfterStep2.lastReadAt).toBe(2500);
@@ -413,7 +413,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       applyEntriesToLegacyState(legacy, [step2bUnchangedParticipants]);
       mirror.mirrorEntries([step2bUnchangedParticipants]);
       expect(kernelMulti.reader.head().seq).toBe(seqBeforeReupsert + 1);
-      const opAfterReupsert = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record!;
+      const opAfterReupsert = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record;
       expect(opAfterReupsert.readSeq).toBe(7);
       expect(opAfterReupsert.lastReadSeq).toBe(7);
       expect(opAfterReupsert.lastReadAt).toBe(2500);
@@ -430,14 +430,14 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       const reportStep3 = verifyShadowEquivalence(legacy, kernelMulti.reader);
       expect(reportStep3.ok).toBe(true);
       expect(reportStep3.divergences).toEqual([]);
-      expect(reportStep3.counts.members!.matched).toBe(1);
+      expect(reportStep3.counts.members.matched).toBe(1);
 
       // Step 4: re-adding "operator" creates a fresh default member row (Spine purged old cursor on removal).
       applyEntriesToLegacyState(legacy, [step4ReaddOperator]);
       mirror.mirrorEntries([step4ReaddOperator]);
       const afterStep4 = kernelMulti.reader.list("member", { conversationId: convId }).items;
       expect(afterStep4.map((m) => m.actorId)).toEqual(["agent-1", "operator"]);
-      const opAfterReadd = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record!;
+      const opAfterReadd = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record;
       expect(opAfterReadd.readSeq).toBe(0);
       expect(opAfterReadd.lastReadAt).toBe(0);
       expect(opAfterReadd.lastReadMessageId).toBeNull();
@@ -447,7 +447,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         purgedMemberCursors: legacy.purgedMemberCursors,
       });
       expect(reportStep4.ok).toBe(true);
-      expect(reportStep4.counts.members!.matched).toBe(2);
+      expect(reportStep4.counts.members.matched).toBe(2);
 
       // Step 5: a fresh cursor written after re-add clears the purge and passes even without purgedMemberCursors.
       const step5FreshCursor: BrokerJournalEntry = {
@@ -465,7 +465,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       mirror.mirrorEntries([step5FreshCursor]);
       const reportStep5 = verifyShadowEquivalence(legacy, kernelMulti.reader);
       expect(reportStep5.ok).toBe(true);
-      expect(reportStep5.counts.members!.matched).toBe(2);
+      expect(reportStep5.counts.members.matched).toBe(2);
     } finally {
       kernelMulti.close();
     }
@@ -486,7 +486,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       const report = verifyShadowEquivalence(legacy, kernelSingle.reader);
       expect(report.ok).toBe(true);
       expect(report.divergences).toEqual([]);
-      expect(report.counts.members!.matched).toBe(1);
+      expect(report.counts.members.matched).toBe(1);
     } finally {
       kernelSingle.close();
     }
@@ -516,7 +516,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       const report = verifyShadowEquivalence(legacy, kernelFrames.reader);
       expect(report.ok).toBe(true);
       expect(report.divergences).toEqual([]);
-      expect(report.counts.members!.matched).toBe(1);
+      expect(report.counts.members.matched).toBe(1);
     } finally {
       kernelFrames.close();
     }
@@ -558,20 +558,20 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       mirror.mirrorEntries(batch, { idemPrefix: "p", startEntryIndex: 0 });
       expect(kernel.reader.head().seq).toBe(5);
       expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a", "b"]);
-      const aRun1 = kernel.reader.get("member", memberCompositeId("c", "a")).record!;
+      const aRun1 = kernel.reader.get("member", memberCompositeId("c", "a")).record;
       expect([aRun1.readSeq, aRun1.lastReadAt, aRun1.lastReadMessageId]).toEqual([7, 22, "m"]);
 
       // Run 2 (committed replay): MUST stay at seq 5 with ["a", "b"] and a's cursor [7, 22, "m"] untouched!
       mirror.mirrorEntries(batch, { idemPrefix: "p", startEntryIndex: 0 });
       expect(kernel.reader.head().seq).toBe(5);
       expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a", "b"]);
-      const aRun2 = kernel.reader.get("member", memberCompositeId("c", "a")).record!;
+      const aRun2 = kernel.reader.get("member", memberCompositeId("c", "a")).record;
       expect([aRun2.readSeq, aRun2.lastReadAt, aRun2.lastReadMessageId]).toEqual([7, 22, "m"]);
 
       // Partial-overlap replay: entries 0..2 already committed, entry 3 removes "b" and preserves "a" + cursor.
       mirror.mirrorEntries([...batch, conv(["a"])], { idemPrefix: "p", startEntryIndex: 0 });
       expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a"]);
-      const aRun3 = kernel.reader.get("member", memberCompositeId("c", "a")).record!;
+      const aRun3 = kernel.reader.get("member", memberCompositeId("c", "a")).record;
       expect([aRun3.readSeq, aRun3.lastReadAt, aRun3.lastReadMessageId]).toEqual([7, 22, "m"]);
     } finally {
       kernel.close();
@@ -653,7 +653,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       const report = verifyShadowEquivalence(legacy, kernel.reader);
       expect(report.ok).toBe(true);
       expect(report.divergences).toEqual([]);
-      expect(report.counts.members!.matched).toBe(1);
+      expect(report.counts.members.matched).toBe(1);
     } finally {
       kernel.close();
     }
@@ -1834,7 +1834,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
 
     expect(scorecard.verification.ok).toBe(true);
     expect(scorecard.verification.divergences).toEqual([]);
-    expect(scorecard.verification.counts.messages!.retainedHistorical).toBe(1);
+    expect(scorecard.verification.counts.messages.retainedHistorical).toBe(1);
     expect(scorecard.explainAudit.passed).toBe(true);
     expect(scorecard.explainAudit.violationsCount).toBe(0);
     // Exhaustive live SQL audit inventory: head + changes + point reads + writer queries + page 1 & before page 2 lists.

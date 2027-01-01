@@ -328,12 +328,12 @@ export function parseScopedA2APath(pathname: string): ScopedA2ARoute | null {
     return null;
   }
 
-  const first = segments[0]!;
+  const first = segments[0];
 
   // /w/{workloadId}
   if (first === "w") {
     if (segments.length !== 2) return null;
-    const workloadId = segments[1]!;
+    const workloadId = segments[1];
     if (!isValidWorkloadId(workloadId)) return null;
     return { kind: "workload", workloadId, surface };
   }
@@ -341,8 +341,8 @@ export function parseScopedA2APath(pathname: string): ScopedA2ARoute | null {
   // /t/{team}/{agent}
   if (first === "t") {
     if (segments.length !== 3) return null;
-    const team = segments[1]!;
-    const agent = segments[2]!;
+    const team = segments[1];
+    const agent = segments[2];
     if (!isValidA2ASlug(team) || isReservedA2ARootSegment(team) || !isValidA2ASlug(agent)) {
       return null;
     }
@@ -356,12 +356,12 @@ export function parseScopedA2APath(pathname: string): ScopedA2ARoute | null {
       return null;
     }
     if (segments.length === 2) {
-      const agent = segments[1]!;
+      const agent = segments[1];
       if (!isValidA2ASlug(agent)) return null;
       return { kind: "owner", owner, agent, surface };
     }
-    const node = segments[1]!;
-    const agent = segments[2]!;
+    const node = segments[1];
+    const agent = segments[2];
     if (!isValidA2ASlug(node) || !isValidA2ASlug(agent)) return null;
     return { kind: "owner", owner, node, agent, surface };
   }

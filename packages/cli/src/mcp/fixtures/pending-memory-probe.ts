@@ -1,7 +1,8 @@
+import { required } from "../../lib/shared/errors.ts";
 /** Loaded only into the owned MCP child by the opt-in pending-work test. */
 import { heapStats } from "bun:jsc";
 import { readFileSync, statfsSync, writeFileSync } from "node:fs";
-const directory = process.env.OWNED_MCP_PENDING_PROBE!;
+const directory = required(process.env.OWNED_MCP_PENDING_PROBE, "probe directory");
 process.on("SIGUSR2", () => {
   void collect().catch(error => console.error(JSON.stringify({ event: "pending-soak-probe-error", error: String(error) })));
 });

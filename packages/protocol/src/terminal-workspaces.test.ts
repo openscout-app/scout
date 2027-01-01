@@ -55,7 +55,7 @@ function session(id: string, surfaces: TerminalSurface[]): TerminalSessionRecord
 
 /** A record the host was actually asked about. Only this can establish "live". */
 function observed(surfaces: TerminalSurface[]): TerminalSessionRecord {
-  const first = surfaces[0]!;
+  const first = surfaces[0];
   return {
     id: `discovered.${first.surfaceId}`,
     harness: "",

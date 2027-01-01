@@ -31,7 +31,7 @@ export interface ScoutQueryOperation<TInput = unknown, TOutput = unknown> {
   readonly methodName: string;
   readonly methodDts: string;
   readonly inputSchema: z.ZodType<TInput>;
-  readonly execute: (input: TInput) => Promise<TOutput>;
+  execute(input: TInput): Promise<TOutput>;
 }
 
 export interface ScoutQueryRunResult {
@@ -182,7 +182,7 @@ function extractZodField(err: ZodError): { field?: string; message: string } {
  * validated against its strict Zod schema before executing.
  */
 export function buildScoutQueryBindings(
-  operations: readonly ScoutQueryOperation<any, any>[],
+  operations: readonly ScoutQueryOperation[],
 ): Record<string, SandboxFunction> {
   const bindings: Record<string, SandboxFunction> = {};
   for (const op of operations) {
@@ -230,7 +230,7 @@ export function buildScoutQueryBindings(
  */
 export function describeScoutQueryApi(
   section: ScoutQueryDescribeSection,
-  operations: readonly ScoutQueryOperation<any, any>[],
+  operations: readonly ScoutQueryOperation[],
 ): string {
   const selected = section === "all"
     ? operations
@@ -269,7 +269,7 @@ export function describeScoutQueryApi(
   }
 
   for (const [ns, methods] of namespaced.entries()) {
-    const ifaceName = `ScoutQuery${ns[0]!.toUpperCase()}${ns.slice(1)}Api`;
+    const ifaceName = `ScoutQuery${ns[0].toUpperCase()}${ns.slice(1)}Api`;
     ifaceBlocks.push(`interface ${ifaceName} {\n${methods.join("\n\n")}\n}`);
     rootParts.push(`{ ${ns}: ${ifaceName} }`);
   }
@@ -296,7 +296,7 @@ export function wrapQuerySnippet(code: string): string {
 
 export async function runScoutQuery(input: {
   code: string;
-  operations: readonly ScoutQueryOperation<any, any>[];
+  operations: readonly ScoutQueryOperation[];
   data?: Record<string, unknown>;
   timeoutMs?: number;
   maxReturnBytes?: number;
@@ -431,7 +431,7 @@ export interface ToolUseCodeModeDeps {
  */
 export function createToolUseQueryOperations(
   deps: ToolUseCodeModeDeps = {},
-): ScoutQueryOperation<any, any>[] {
+): ScoutQueryOperation[] {
   const home = deps.env?.HOME?.trim() || homedir();
   const runQuery = deps.queryToolUse ?? queryToolUseIndex;
   const runSummary = deps.summarizeToolUse ?? summarizeToolUseIndex;
@@ -445,7 +445,7 @@ export function createToolUseQueryOperations(
       methodDts:
         "/** Query the local incremental 30-day cross-session tool-use index with aggregated groups, revealed-preference stats, and rawRef deep links. */\n  query(opts?: { since?: string | number; until?: string | number; harness?: string | string[]; tool?: string; mcpServer?: string; commandBin?: string; sessionId?: string; project?: string; groupBy?: ToolUseGroupBy; limit?: number; samples?: number; includeCalls?: boolean }): Promise<{ schema: \"scout.tool-use-query/v1\"; window: { sinceMs: number; untilMs: number; sinceIso: string; untilIso: string }; totals: { calls: number; distinctSessions: number; distinctTools: number; distinctHarnesses: number }; groupBy: ToolUseGroupBy; groups: Array<{ key: string; count: number; distinctSessions: number; sharePct: number; samples: Array<{ id: string; ts: number; harness: string; sessionId: string; toolName: string; commandBin: string | null; summary: string | null; rawRef: ToolCallRawRef }> }>; revealedPreference: { scoutMcpCalls: number; scoutCliCalls: number; scoutTotalCalls: number; rawHarnessCliCalls: number; scoutSharePct: number | null; scoutMcpByTool: Array<{ toolName: string; count: number; distinctSessions: number }>; rawHarnessCliByBin: Array<{ commandBin: string; count: number; distinctSessions: number }> }; calls: Array<{ id: string; sessionId: string; harness: string; ts: number; toolName: string; toolCategory: string; mcpServer: string | null; commandBin: string | null; status: string; summary: string | null; rawRef: ToolCallRawRef }> }>;",
       inputSchema: toolUseQueryCodeModeInputSchema,
-      execute: async (opts) => {
+      execute: async (opts: z.infer<typeof toolUseQueryCodeModeInputSchema>) => {
         const result = await runQuery(
           {
             ...(opts ?? {}),
@@ -466,7 +466,7 @@ export function createToolUseQueryOperations(
       methodDts:
         "/** Compact 30-day cross-session tool-use summary: top tools, per-harness totals, and Scout-vs-raw-CLI revealed preference. */\n  summary(opts?: { since?: string | number; until?: string | number; harness?: string | string[]; project?: string; limit?: number }): Promise<{ schema: \"scout.tool-use-summary/v1\"; window: { sinceMs: number; untilMs: number; sinceIso: string; untilIso: string }; totals: { calls: number; distinctSessions: number; distinctTools: number; distinctHarnesses: number }; topTools: Array<{ toolName: string; count: number; distinctSessions: number; sharePct: number }>; byHarness: Array<{ harness: string; count: number; distinctSessions: number; sharePct: number }>; revealedPreference: { scoutMcpCalls: number; scoutCliCalls: number; scoutTotalCalls: number; rawHarnessCliCalls: number; scoutSharePct: number | null } }>;",
       inputSchema: toolUseSummaryCodeModeInputSchema,
-      execute: async (opts) => {
+      execute: async (opts: z.infer<typeof toolUseSummaryCodeModeInputSchema>) => {
         const result = await runSummary(
           {
             ...(opts ?? {}),

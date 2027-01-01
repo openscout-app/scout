@@ -16,7 +16,7 @@ export function runPairHostBinding(context: ScoutCommandContext, args: string[])
   let refreshAuthority = false;
   const normalized = args.flatMap(arg => arg.startsWith("--from-path=") ? ["--from-path", arg.slice("--from-path=".length)] : [arg]);
   for (let i = 0; i < normalized.length; i++) {
-    const arg = normalized[i]!;
+    const arg = normalized[i];
     if (arg === "--quiescent") quiescent = true;
     else if (arg === "--refresh-authority") refreshAuthority = true;
     else if (arg === "--from-path") { fromPath = normalized[++i]; if (!fromPath || fromPath.startsWith("--")) throw Error(usage); }

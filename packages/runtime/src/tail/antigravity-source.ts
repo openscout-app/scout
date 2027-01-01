@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { emptyIfMissing } from "./discovery-directory.js";
+import { emptyIfMissing } from "./transcript-files.js";
 import {
   parseAntigravityQuestions,
   unwrapAntigravityToolArgs,
@@ -214,7 +214,7 @@ function buildConversationRow(input: {
   const { root, id, meta, jsonlStat, convDbStat, isOpen, now } = input;
   if (!nativeId.test(id)) return null;
   const projected = projectSummaryFields(id, meta);
-  const hasJsonl = Boolean(jsonlStat && jsonlStat.size > 0);
+  const hasJsonl = jsonlStat !== null && jsonlStat.size > 0;
   const hasConvDb = Boolean(convDbStat && convDbStat.size > 0);
   const isLiveStatus = projected.status === "busy" || projected.status === "waiting";
 
@@ -227,7 +227,7 @@ function buildConversationRow(input: {
   // The JSONL transcript is the primary activity clock once flushed; before it
   // flushes, fall back to the per-conversation SQLite DB or summary timestamp.
   const mtimeMs = hasJsonl
-    ? jsonlStat!.mtimeMs
+    ? jsonlStat.mtimeMs
     : convDbStat?.mtimeMs ?? projected.summaryModifiedMs ?? now;
 
   return {
@@ -247,7 +247,7 @@ function buildConversationRow(input: {
     surface: surfaceForRoot(root),
     ...(hasJsonl ? {} : { transcriptPending: true }),
     mtimeMs,
-    size: hasJsonl ? jsonlStat!.size : 0,
+    size: hasJsonl ? jsonlStat.size : 0,
   };
 }
 
@@ -378,7 +378,7 @@ async function processes(): Promise<DiscoveredProcess[]> {
       harness: classifyAttribution(parentChain),
       parentChain,
       source: SOURCE,
-      nativeSessionId: sortedIds?.length === 1 ? sortedIds[0]! : null,
+      nativeSessionId: sortedIds?.length === 1 ? sortedIds[0] : null,
       nativeSessionIds: sortedIds,
     };
   }));
@@ -698,7 +698,7 @@ function formatAntigravityToolEvent(
     case "swarm": {
       const action = cleanStr(args.Action) ?? cleanStr(args.action) ?? cleanStr(args.Description) ?? cleanStr(args.Prompt);
       const target = cleanStr(args.TaskId) ?? cleanStr(args.name) ?? cleanStr(args.ScriptPath) ?? cleanStr(args.CronExpression);
-      const arg = [action, target].filter(Boolean).map((item) => singleLine(item!, 120)).join(" · ") || null;
+      const arg = [action, target].filter((item): item is string => Boolean(item)).map((item) => singleLine(item, 120)).join(" · ") || null;
       const summary = arg ? `${name} ${arg}` : name;
       return {
         summary,
@@ -783,7 +783,7 @@ function resultSummary(name: string, status: string, output: string, error: stri
       const stdout = output.slice(command[0].length).trim();
       if (!stdout) return `exit ${command[1]}`;
       const lines = stdout.split("\n");
-      const diff = /^(?:\d+ files? changed)(?:, \d+ (?:insertions?\(\+\)|deletions?\(-\))){0,2}$/u.exec(lines.at(-1)!.trim());
+      const diff = /^(?:\d+ files? changed)(?:, \d+ (?:insertions?\(\+\)|deletions?\(-\))){0,2}$/u.exec(lines[lines.length - 1].trim());
       return `exit ${command[1]} · ${diff?.[0] ?? `${lines.length} output line${lines.length === 1 ? "" : "s"}`}`;
     }
   }

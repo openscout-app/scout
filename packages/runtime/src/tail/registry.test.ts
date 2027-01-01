@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { sessionRegistryKey, transcriptPathKey } from "./registry.js";
+import { sessionRegistryKey } from "./transcript-files.js";
 import type { DiscoveredTranscript } from "./types.js";
 
 function transcript(overrides: Partial<DiscoveredTranscript>): DiscoveredTranscript {
@@ -31,8 +31,8 @@ describe("sessionRegistryKey", () => {
       transcriptPath: "/Users/you/Library/Application Support/Cursor/process-monitor/1783271000.log",
     });
 
-    expect(sessionRegistryKey(older)).toBe(transcriptPathKey(older));
-    expect(sessionRegistryKey(newer)).toBe(transcriptPathKey(newer));
+    expect(sessionRegistryKey(older)).toBe("cursor:" + older.transcriptPath);
+    expect(sessionRegistryKey(newer)).toBe("cursor:" + newer.transcriptPath);
     expect(sessionRegistryKey(older)).not.toBe(sessionRegistryKey(newer));
   });
 

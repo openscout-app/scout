@@ -24,7 +24,7 @@ export function createCredentialBinding(
   let invalid = false;
   const identity = Object.freeze({ publicKey, admit() {
     try {
-      if (invalid || !isLive() || bindings!.get(publicKey) !== handle) throw new Error("stale transport");
+      if (invalid || !isLive() || bindings.get(publicKey) !== handle) throw new Error("stale transport");
       const view = owner.readAuthority();
       if (view.stamp !== initial.stamp || !view.peers.some(peer => peer.publicKey === publicKey)) {
         throw new Error("pairing authority changed");

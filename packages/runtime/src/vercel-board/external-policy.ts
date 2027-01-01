@@ -16,13 +16,13 @@ import type { VercelBoardDispatchStep, VercelBoardDispatchStepResult } from "./p
  * the task. The step never claims on a bad answer.
  */
 
-export const VERCEL_BOARD_EXTERNAL_POLICY_PROTOCOL = 1;
-export const VERCEL_BOARD_EXTERNAL_POLICY_DEFAULT_TIMEOUT_MS = 2_000;
+const VERCEL_BOARD_EXTERNAL_POLICY_PROTOCOL = 1;
+const VERCEL_BOARD_EXTERNAL_POLICY_DEFAULT_TIMEOUT_MS = 2_000;
 /** The argument the command gets, so one extension can serve several hooks and its CLI verb. */
-export const VERCEL_BOARD_EXTERNAL_POLICY_ARGV = ["vercel-board-dispatch"];
+const VERCEL_BOARD_EXTERNAL_POLICY_ARGV = ["vercel-board-dispatch"];
 const OUTPUT_LIMIT = 64 * 1024;
 
-export interface VercelBoardExternalPolicyDeps {
+interface VercelBoardExternalPolicyDeps {
   env: NodeJS.ProcessEnv;
   find?: (name: string, env: NodeJS.ProcessEnv) => ScoutExtension | undefined;
   digest?: (extension: ScoutExtension) => string;
@@ -31,7 +31,7 @@ export interface VercelBoardExternalPolicyDeps {
 }
 
 /** The extension the config names, verified against its pinned digest. Throws with the reason it cannot run. */
-export function resolveVercelBoardExternalPolicy(config: VercelBoardExternalStepConfig, deps: VercelBoardExternalPolicyDeps): ScoutExtension {
+function resolveVercelBoardExternalPolicy(config: VercelBoardExternalStepConfig, deps: VercelBoardExternalPolicyDeps): ScoutExtension {
   const extension = (deps.find ?? findScoutExtension)(config.extension, deps.env);
   if (!extension) throw new Error(`extension ${config.extension} is not installed`);
   if (extension.refused) throw new Error(`extension ${config.extension} is refused: ${extension.refused}`);
@@ -59,22 +59,22 @@ function runOnce(command: string, input: string, env: NodeJS.ProcessEnv, timeout
       if (error) { stop(); reject(error); } else resolvePromise(out);
     };
     const timer = setTimeout(() => finish(new Error(`timed out after ${timeoutMs} ms`)), timeoutMs);
-    child.stdout!.setEncoding("utf8");
-    child.stdout!.on("data", (chunk: string) => {
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
       out += chunk;
       if (out.length > OUTPUT_LIMIT) finish(new Error("answered more than 64 KiB"));
     });
     child.on("error", error => finish(new Error(`could not start: ${error.message}`)));
     child.on("close", (code, signal) => finish(code === 0 ? undefined : new Error(signal ? `stopped by ${signal}` : `exited ${code}`)));
-    child.stdin!.on("error", () => undefined);
-    child.stdin!.end(input);
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(input);
   });
 }
 
 const isText = (value: unknown, max = 500): value is string => typeof value === "string" && value.length > 0 && value.length <= max;
 
 /** Read an answer, strictly. Anything outside the contract is an error, and an error skips the task. */
-export function parseVercelBoardExternalAnswer(raw: string, agents: { agentId: string }[]): VercelBoardDispatchStepResult {
+function parseVercelBoardExternalAnswer(raw: string, agents: { agentId: string }[]): VercelBoardDispatchStepResult {
   let value: Record<string, unknown>;
   try { value = JSON.parse(raw); } catch { throw new Error("answered something other than JSON"); }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("answered something other than a JSON object");
@@ -112,7 +112,7 @@ export function vercelBoardExternalProblems(dispatch: VercelBoardDispatchConfig,
 }
 
 /** The step for one `external:<name>` entry. */
-export function vercelBoardExternalStep(name: string, config: VercelBoardExternalStepConfig, deps: VercelBoardExternalPolicyDeps): VercelBoardDispatchStep {
+function vercelBoardExternalStep(name: string, config: VercelBoardExternalStepConfig, deps: VercelBoardExternalPolicyDeps): VercelBoardDispatchStep {
   return {
     kind: "external", summary: `Ask extension ${config.extension} (pinned ${config.digest.slice(0, 12)}).`,
     run: async (candidate, state, settings) => {

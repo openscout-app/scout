@@ -75,14 +75,14 @@ export function readAntigravityPermissionMenu(screen: string, rows: number): Ant
 function readNumberedPermissionMenu(lines: string[]): AntigravityPermissionMenu | null {
   const body = lines.map((line) => line.trim()).filter(Boolean);
   // The footer: navigation hints, then the "esc to cancel" line that carries the status.
-  if (body.length < 4 || !/^esc to cancel\b/iu.test(body.at(-1)!) || !/\bNavigate\b/u.test(body.at(-2)!)) return null;
+  if (body.length < 4 || !/^esc to cancel\b/iu.test(body[body.length - 1]) || !/\bNavigate\b/u.test(body[body.length - 2])) return null;
 
   // Walk up from the hints over the options; an unnumbered line between them wraps the option above it.
   const end = body.length - 2;
   let start = end;
   let firstOption = -1;
   for (let i = end - 1; i >= 0; i--) {
-    const match = OPTION.exec(body[i]!);
+    const match = OPTION.exec(body[i]);
     if (match) {
       start = i;
       if (match[2] === "1") { firstOption = i; break; }
@@ -95,13 +95,13 @@ function readNumberedPermissionMenu(lines: string[]): AntigravityPermissionMenu 
   const options: AntigravityMenuOption[] = [];
   let selected: string | null = null;
   for (let i = firstOption; i < end; i++) {
-    const match = OPTION.exec(body[i]!);
+    const match = OPTION.exec(body[i]);
     if (match && Number(match[2]) === options.length + 1) {
-      options.push({ key: match[2]!, label: match[3]!.trim() });
-      if (match[1]) selected = match[2]!;
+      options.push({ key: match[2], label: match[3].trim() });
+      if (match[1]) selected = match[2];
     } else if (options.length) {
-      const last = options[options.length - 1]!;
-      last.label = `${last.label} ${body[i]!.trim()}`;
+      const last = options[options.length - 1];
+      last.label = `${last.label} ${body[i].trim()}`;
     } else {
       return null;
     }
@@ -140,7 +140,7 @@ function readSubagentApprovalBanner(lines: string[]): AntigravityPermissionMenu 
   let hintText = "";
 
   for (let i = lines.length - 1; i >= 0; i--) {
-    const raw = lines[i]!;
+    const raw = lines[i];
     const trimmed = raw.trim();
     if (!trimmed) continue;
 
@@ -150,7 +150,7 @@ function readSubagentApprovalBanner(lines: string[]): AntigravityPermissionMenu 
       : borderMatch[1] === "|"
         ? "pipe"
         : "unicode";
-    const candidateText = (borderMatch ? borderMatch[2]! : trimmed).trim();
+    const candidateText = (borderMatch ? borderMatch[2] : trimmed).trim();
 
     if (SUBAGENT_HINT.test(candidateText)) {
       hintIdx = i;
@@ -166,7 +166,7 @@ function readSubagentApprovalBanner(lines: string[]): AntigravityPermissionMenu 
   let headerIdx = -1;
   let headerText = "";
   for (let i = hintIdx - 1; i >= minHeaderIdx; i--) {
-    const text = stripCardBorder(lines[i]!, borderKind);
+    const text = stripCardBorder(lines[i], borderKind);
     if (!text) continue;
     if (SUBAGENT_HINT.test(text)) break;
     if (SUBAGENT_HEADER.test(text)) {
@@ -201,5 +201,5 @@ export function sameAntigravityPermissionMenu(a: AntigravityPermissionMenu, b: A
   return a.question === b.question
     && a.subject === b.subject
     && a.options.length === b.options.length
-    && a.options.every((option, i) => option.key === b.options[i]!.key && option.label === b.options[i]!.label);
+    && a.options.every((option, i) => option.key === b.options[i].key && option.label === b.options[i].label);
 }

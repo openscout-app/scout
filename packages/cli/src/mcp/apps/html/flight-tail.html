@@ -218,7 +218,60 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">var PROTOCOL_VERSION = "2026-01-26";
+<script type="module">function str(value) {
+	return typeof value === "string" ? value.trim() || null : null;
+}
+function esc(text) {
+	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+function scoutMark() {
+	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
+}
+var HARNESS_ALIASES = {
+	claude: "claude",
+	"claude-code": "claude",
+	claudecode: "claude",
+	anthropic: "claude",
+	codex: "codex",
+	"codex-cli": "codex",
+	openai: "codex",
+	cursor: "cursor",
+	"cursor-agent": "cursor",
+	grok: "grok",
+	xai: "grok",
+	pi: "pi",
+	antigravity: "antigravity",
+	agy: "antigravity",
+	gemini: "gemini",
+	kimi: "kimi",
+	moonshot: "kimi",
+	devin: "devin",
+	opencode: "opencode",
+	amp: "amp",
+	github: "github"
+};
+var HARNESS_NAMES = {
+	claude: "Claude Code",
+	codex: "Codex",
+	cursor: "Cursor",
+	grok: "Grok",
+	pi: "Pi",
+	antigravity: "Antigravity",
+	gemini: "Gemini",
+	kimi: "Kimi",
+	devin: "Devin",
+	opencode: "OpenCode",
+	amp: "Amp",
+	github: "GitHub"
+};
+function harnessKey(raw) {
+	if (!raw) return null;
+	return HARNESS_ALIASES[raw.trim().toLowerCase()] ?? null;
+}
+function harnessName(key) {
+	return HARNESS_NAMES[key] ?? key;
+}
+var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
 class ProtocolError extends Error {
@@ -487,56 +540,6 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 		if (value !== undefined)
 			root.style.setProperty(name, value);
 	}
-}
-function esc(text) {
-	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
-}
-function scoutMark() {
-	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
-}
-var HARNESS_ALIASES = {
-	claude: "claude",
-	"claude-code": "claude",
-	claudecode: "claude",
-	anthropic: "claude",
-	codex: "codex",
-	"codex-cli": "codex",
-	openai: "codex",
-	cursor: "cursor",
-	"cursor-agent": "cursor",
-	grok: "grok",
-	xai: "grok",
-	pi: "pi",
-	antigravity: "antigravity",
-	agy: "antigravity",
-	gemini: "gemini",
-	kimi: "kimi",
-	moonshot: "kimi",
-	devin: "devin",
-	opencode: "opencode",
-	amp: "amp",
-	github: "github"
-};
-var HARNESS_NAMES = {
-	claude: "Claude Code",
-	codex: "Codex",
-	cursor: "Cursor",
-	grok: "Grok",
-	pi: "Pi",
-	antigravity: "Antigravity",
-	gemini: "Gemini",
-	kimi: "Kimi",
-	devin: "Devin",
-	opencode: "OpenCode",
-	amp: "Amp",
-	github: "GitHub"
-};
-function harnessKey(raw) {
-	if (!raw) return null;
-	return HARNESS_ALIASES[raw.trim().toLowerCase()] ?? null;
-}
-function harnessName(key) {
-	return HARNESS_NAMES[key] ?? key;
 }
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -864,12 +867,11 @@ function ledgerHtml(v) {
 	return `<section class="ledger" aria-label="Scout work">${head}<ul class="l-rows">${v.rows.map((r) => line(r, v, now)).join("")}</ul>${foot}</section>`;
 }
 var stubHtml = () => noteHtml("Moved to the newer Work card", ctrl("show", "Show this task here", "l-link", "Show"));
-var str = (value) => typeof value === "string" && value.trim() ? value.trim() : null;
 var list = (value) => Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
 var capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 function modelWords(id) {
 	const [, base = id, effort = null] = /^(.*?)-(minimal|low|medium|high|xhigh|max)$/.exec(id) ?? [];
-	const name = base.split("/").at(-1).replace(/^claude-|-\d{8}$/g, "").replace(/(\d+)-(\d{1,2})(?=-|$)/, "$1.$2");
+	const name = base.slice(base.lastIndexOf("/") + 1).replace(/^claude-|-\d{8}$/g, "").replace(/(\d+)-(\d{1,2})(?=-|$)/, "$1.$2");
 	return { name: name.split("-").map(capital).join(" ").replace(/^Gpt /, "GPT-"), effort };
 }
 function targetOf(raw) {
@@ -892,11 +894,11 @@ function numbered(drafts) {
 		rows.push(next);
 		numbers.set(next.id, rows.length);
 	}
-	const toNumbers = (ids) => [...new Set(ids.map((id) => numbers.get(id)))].sort((a, b) => a - b);
+	const toNumbers = (ids) => [...new Set(ids.map((id) => numbers.get(id)).filter((n) => n !== undefined))].sort((a, b) => a - b);
 	return rows.map((draft, i) => ({ ...draft, n: i + 1, after: toNumbers(draft.after), backTo: toNumbers(draft.backTo) }));
 }
-function fromBoardPlan(raw) {
-	const tasks = raw.tasks.filter((task) => str(task?.workId));
+function fromBoardPlan(raw, rootWorkId) {
+	const tasks = raw.tasks.filter((task) => Boolean(str(task?.workId)));
 	const known = new Set(tasks.map((task) => task.workId));
 	const loops = new Set(list(raw.backEdges));
 	const back = new Map(tasks.map((task) => [task.workId, list(task.feedsBackTo).filter((id) => known.has(id) && id !== task.workId)]));
@@ -921,13 +923,13 @@ function fromBoardPlan(raw) {
 			owns: str(task.summary) ?? (stage && title),
 			branch: null,
 			after: needs.filter((id) => known.has(id)),
-			backTo: back.get(task.workId),
+			backTo: back.get(task.workId) ?? [],
 			outside: needs.some((id) => !known.has(id))
 		};
 	});
 	return {
 		source: "board",
-		id: raw.rootWorkId,
+		id: rootWorkId,
 		mode: "board",
 		title: str(raw.title) ?? "Plan",
 		brief: str(raw.summary),
@@ -989,16 +991,17 @@ function fromWorkStart(raw) {
 }
 function planOf(result) {
 	const raw = result && typeof result === "object" ? result : {};
-	if (str(raw.rootWorkId) && Array.isArray(raw.tasks) && raw.tasks.length) return fromBoardPlan(raw);
+	if (typeof raw.rootWorkId === "string" && raw.rootWorkId.trim() && Array.isArray(raw.tasks) && raw.tasks.length) return fromBoardPlan(raw, raw.rootWorkId);
 	if ((raw.dryRun === true || raw.state === "planned" && !str(raw.flightId)) && Array.isArray(raw.workers) && raw.workers.length) return fromWorkStart(raw);
 	return null;
 }
 var PHASES = { claimed: "working", review: "review", completed: "done", failed: "failed" };
 function liveOf(plan, tasks, before) {
 	const byId = new Map((Array.isArray(tasks) ? tasks : []).map((task) => [task?.workId, task]));
+	const current = plan.stages.map((stage) => byId.get(stage.workId));
 	return {
-		phases: plan.stages.map((stage, i) => byId.has(stage.workId) ? PHASES[byId.get(stage.workId).readiness] ?? "planned" : before?.phases[i] ?? "planned"),
-		notes: plan.stages.map((stage, i) => before && byId.has(stage.workId) ? str(byId.get(stage.workId).summary) : before?.notes[i] ?? null),
+		phases: current.map((task, i) => task ? PHASES[String(task.readiness)] ?? "planned" : before?.phases[i] ?? "planned"),
+		notes: current.map((task, i) => before && task ? str(task.summary) : before?.notes[i] ?? null),
 		known: true
 	};
 }
@@ -1021,7 +1024,7 @@ function sentBack(plan, { phases }) {
 }
 var joined = (words) => words.length < 2 ? String(words[0] ?? "") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
 var namesOf = (plan, numbers) => joined(numbers.map((n) => plan.stages[n - 1].name));
-var listed = (numbers) => numbers.length > 2 && numbers.at(-1) - numbers[0] === numbers.length - 1 ? `${numbers[0]}–${numbers.at(-1)}` : joined(numbers);
+var listed = (numbers) => numbers.length > 2 && numbers[numbers.length - 1] - numbers[0] === numbers.length - 1 ? `${numbers[0]}–${numbers.at(-1)}` : joined(numbers);
 var isStarter = (stage) => !stage.after.length && !stage.outside;
 var isReady = (stage, live) => live.phases[stage.n - 1] === "planned" && !stage.outside && stage.after.every((n) => live.phases[n - 1] === "done");
 var WORDS = { working: "Working", review: "In review", done: "Done", failed: "Failed", between: "In progress" };
@@ -1162,17 +1165,16 @@ card.onSelect = (key) => {
 		act(key);
 	painted = draw();
 };
-var str2 = (v) => typeof v === "string" && v.trim() ? v.trim() : null;
 var num = (v) => typeof v === "number" && Number.isFinite(v) ? v : null;
 var obj = (v) => v && typeof v === "object" ? v : {};
-var pick = (...vals) => vals.map(str2).find(Boolean) ?? null;
+var pick = (...vals) => vals.map(str).find(Boolean) ?? null;
 var MARKS2 = { running: "working", waiting: "waiting", completed: "done", failed: "failed", ambiguous: "failed", cancelled: "cancelled" };
 function ownRow(sc, rawMeta, fallbackAt) {
 	const m = obj(rawMeta);
-	if (str2(m.key) && str2(m.title))
+	if (str(m.key) && str(m.title))
 		return { ...m, since: num(m.since) ?? fallbackAt ?? null };
 	const fl = obj(sc.flight), meta = obj(fl.metadata), ids = obj(sc.ids);
-	const id = pick(sc.flightId, ids.flightId, fl.id, obj(sc.topology).members?.[0]?.flightId);
+	const id = pick(sc.flightId, ids.flightId, fl.id, sc.topology?.members?.[0]?.flightId);
 	const msg = !id && sc.ok !== false ? pick(ids.messageId) : null;
 	const mark = sc.ok === false ? "failed" : msg ? "done" : MARKS2[String(sc.phase ?? fl.phase ?? sc.state ?? fl.state)] ?? "starting";
 	const target = pick(sc.targetAgentId, ids.targetAgentId, fl.targetAgentId), err = pick(obj(sc.error).message, sc.error, fl.error);
@@ -1245,7 +1247,7 @@ function act(key) {
 		pinned = true;
 		move("listed");
 		schedule(0);
-	} else if (verb === "start")
+	} else if (verb === "start" && plan)
 		start(plan);
 	else {
 		const url = verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work") : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});
@@ -1267,7 +1269,7 @@ async function cancel(id) {
 	try {
 		const res = await card.call({ name: "scout_flight_cancel", arguments: { flightId: id } });
 		const sc = obj(res.structuredContent);
-		notice = sc.ok ? "Cancel requested." : str2(sc.detail) ?? (resultText(res, 160) || "Could not cancel.");
+		notice = sc.ok ? "Cancel requested." : str(sc.detail) ?? (resultText(res, 160) || "Could not cancel.");
 	} catch {
 		notice = "Could not cancel.";
 	}

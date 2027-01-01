@@ -460,7 +460,7 @@ export class SpinePeerMirror {
     const sql = MIRROR_COORDINATION_SQL[coll];
     const rows = this.db.query<MirrorRow & { at: number }>(sql.page).all(before, limit);
     if (rows.length < limit) return { rows: rows.map(toRow), at: -Infinity, more: false };
-    const last = rows.at(-1)!.at;
+    const last = rows[rows.length - 1].at;
     const seen = new Set(rows.map(r => r.origin_node_id + "\0" + r.id));
     const ties = this.db.query<MirrorRow>(sql.ties).all(last).filter(r => !seen.has(r.origin_node_id + "\0" + r.id));
     return { rows: [...rows, ...ties].map(toRow), at: last, more: true };
@@ -479,12 +479,14 @@ export class SpinePeerMirror {
 
   /** Invalidations need continuity and reset boundaries, not the rows themselves. */
   coordinationWindow(after: number, through: number) {
-    return this.db.query<{ count: number; reset: number | null; origin: string | null }>(`
+    const window = this.db.query<{ count: number; reset: number | null; origin: string | null }>(`
       SELECT COUNT(*) AS count, MIN(CASE WHEN op='origin_reset' THEN mirror_seq END) AS reset,
         (SELECT origin_node_id FROM peer_mirror_log WHERE mirror_seq > ?1 AND mirror_seq <= ?2
          AND op='origin_reset' ORDER BY mirror_seq LIMIT 1) AS origin
       FROM peer_mirror_log WHERE mirror_seq > ?1 AND mirror_seq <= ?2
-    `).get(after, through)!;
+    `).get(after, through);
+    if (!window) throw new Error("Missing mirror window aggregate");
+    return window;
   }
 
   mirrorHead(): number {
@@ -519,7 +521,7 @@ export class SpinePeerMirror {
         const rows = db.query<MirrorRow>(MIRROR_PAGE_SQL).all(...key);
         if (!rows.length) return;
         for (const row of rows) yield frame("snapshot", toRow(row));
-        const last = rows.at(-1)!;
+        const last = rows[rows.length - 1];
         key = [last.origin_node_id, last.coll, last.id];
       }
     }

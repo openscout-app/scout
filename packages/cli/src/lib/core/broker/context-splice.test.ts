@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -48,7 +49,7 @@ async function initTempGitRepo(): Promise<string> {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(required(tempDirs.pop(), "tempDirs"), { recursive: true, force: true });
   }
 });
 
@@ -63,16 +64,16 @@ describe("buildCallerContextSplice", () => {
       attachFiles: ["app.ts", ".env.example"],
     });
     expect(splice).not.toBeNull();
-    expect(splice!.summary.truncated).toBe(false);
-    expect(splice!.summary.items).toHaveLength(2);
+    expect(required(splice, "splice").summary.truncated).toBe(false);
+    expect(required(splice, "splice").summary.items).toHaveLength(2);
 
-    const appItem = splice!.summary.items.find((item) => item.label === "app.ts")!;
+    const appItem = required(required(splice, "splice").summary.items.find((item) => item.label === "app.ts"), "splice");
     expect(appItem.sha256).toBe(createHash("sha256").update(content).digest("hex"));
     expect(appItem.bytes).toBe(Buffer.byteLength(content, "utf8"));
 
     const body = appendContextSpliceToBody("Please review app.ts.", splice);
     expect(body).toContain("Please review app.ts.");
-    expect(body).toContain(`sha256=${splice!.summary.bundleSha256}`);
+    expect(body).toContain(`sha256=${required(splice, "splice").summary.bundleSha256}`);
     expect(body).toContain("export const answer = 42;");
   });
 
@@ -169,8 +170,8 @@ describe("buildCallerContextSplice", () => {
       attachDiff: true,
     });
     expect(splice).not.toBeNull();
-    expect(splice!.items).toHaveLength(1);
-    const diffItem = splice!.items[0]!;
+    expect(required(splice, "splice").items).toHaveLength(1);
+    const diffItem = required(splice, "splice").items[0];
     expect(diffItem.kind).toBe("diff");
     expect(diffItem.content).toContain("answer = 99");
     expect(diffItem.content).toContain("wildcard-updated-marker");
@@ -199,7 +200,7 @@ describe("buildCallerContextSplice", () => {
       maxTotalBytes: 200,
     });
     expect(splice).not.toBeNull();
-    const item = splice!.items[0]!;
+    const item = required(splice, "splice").items[0];
     expect(item.truncated).toBe(true);
     expect(item.bytes).toBeLessThanOrEqual(101);
     expect(item.originalBytes).toBe(800);
@@ -225,8 +226,8 @@ describe("buildCallerContextSplice", () => {
       attachDiff: true,
     });
     expect(splice1).not.toBeNull();
-    expect(splice1!.items[0]!.content).toContain("safe-descendant-note");
-    expect(splice1!.items[0]!.content).not.toContain("TRANSITION_SECRET_A");
+    expect(required(splice1, "splice").items[0].content).toContain("safe-descendant-note");
+    expect(required(splice1, "splice").items[0].content).not.toContain("TRANSITION_SECRET_A");
 
     // Case 2: inverse — tracked directory `entry/.env` replaced by regular file `entry` (D entry/.env, A entry).
     const repo2 = await initTempGitRepo();
@@ -244,8 +245,8 @@ describe("buildCallerContextSplice", () => {
       attachDiff: true,
     });
     expect(splice2).not.toBeNull();
-    expect(splice2!.items[0]!.content).toContain("safe-replacement-file");
-    expect(splice2!.items[0]!.content).not.toContain("TRANSITION_SECRET_B");
+    expect(required(splice2, "splice").items[0].content).toContain("safe-replacement-file");
+    expect(required(splice2, "splice").items[0].content).not.toContain("TRANSITION_SECRET_B");
   });
 
   test("rejects attachDiff when the git repository itself lives under a sensitive root such as .ssh", async () => {
@@ -285,8 +286,8 @@ describe("buildCallerContextSplice", () => {
       attachFiles: ["fixture.txt"],
     });
     expect(unchanged).not.toBeNull();
-    expect(unchanged!.items).toHaveLength(2);
-    expect(unchanged!.items[1]!.content).toContain("ORIGINAL_WORKSPACE_UPDATED");
+    expect(required(unchanged, "unchanged").items).toHaveLength(2);
+    expect(required(unchanged, "unchanged").items[1].content).toContain("ORIGINAL_WORKSPACE_UPDATED");
 
     // Pin containment for the original nested workspace, then replace the nested directory
     // while keeping the parent Git repository root untouched.

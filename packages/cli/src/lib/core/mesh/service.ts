@@ -9,7 +9,6 @@ import {
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import { meshPeerFetch, type SignedNodeCard } from "@openscout/runtime";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readServiceDefinitionEnvironment } from "@openscout/runtime/extensions";
 import {
   checkTailscaleBinaryPath,
@@ -21,7 +20,6 @@ import {
 
 import {
   readScoutBrokerHealth,
-  loadScoutBrokerContext,
   type ScoutBrokerHealthState,
   type ScoutBrokerNodeRecord,
 } from "../broker/transport.ts";

@@ -143,8 +143,8 @@ export function selectPreferredAgentEndpoint(
       -endpointFreshnessMs(right),
     ];
     for (let index = 0; index < leftTuple.length; index += 1) {
-      const leftValue = leftTuple[index]!;
-      const rightValue = rightTuple[index]!;
+      const leftValue = leftTuple[index];
+      const rightValue = rightTuple[index];
       if (leftValue < rightValue) {
         return -1;
       }

@@ -179,7 +179,7 @@ export function encodeWebSocketFrame(
     out.set(maskKey.subarray(0, 4), offset);
     offset += 4;
     for (let index = 0; index < length; index += 1) {
-      out[offset + index] = payload[index]! ^ maskKey[index % 4]!;
+      out[offset + index] = payload[index] ^ maskKey[index % 4];
     }
   } else {
     out.set(payload, offset);
@@ -200,8 +200,8 @@ export class WebSocketFrameDecoder {
     this.buffer = this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
     const frames: WebSocketFrame[] = [];
     while (this.buffer.length >= 2) {
-      const first = this.buffer[0]!;
-      const second = this.buffer[1]!;
+      const first = this.buffer[0];
+      const second = this.buffer[1];
       const masked = (second & 0x80) !== 0;
       let length = second & 0x7f;
       let offset = 2;
@@ -224,7 +224,7 @@ export class WebSocketFrameDecoder {
       const payload = Buffer.from(this.buffer.subarray(offset, offset + length));
       if (maskKey) {
         for (let index = 0; index < payload.length; index += 1) {
-          payload[index] = payload[index]! ^ maskKey[index % 4]!;
+          payload[index] = payload[index] ^ maskKey[index % 4];
         }
       }
       frames.push({ fin: (first & 0x80) !== 0, opcode: first & 0x0f, payload });

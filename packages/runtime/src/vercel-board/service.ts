@@ -1,5 +1,4 @@
-import { BoardPreferences } from "./preferences.js";
-import { SCOUT_CONTROL_CHANNEL } from "./control.js";
+import { BoardPreferences, SCOUT_CONTROL_CHANNEL } from "./control.js";
 import type { CollaborationProjection } from "../broker-durable-record-store.js";
 import type { RequestReceipt } from "../broker-request-receipts.js";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -58,7 +57,7 @@ function checkReportedCallerId(value: unknown): string | undefined {
   return value;
 }
 
-export interface BrokerVercelBoardServiceOptions {
+interface BrokerVercelBoardServiceOptions {
   nodeId: string;
   /** The Scout operator: requester of every Board item, and the only actor who starts a claim in v1. */
   operatorId: string;
@@ -170,7 +169,7 @@ const MAX_PLAN_TASKS = 50;
 export { vercelBoardRoleOf };
 
 /** `startedBy` on a claim the dispatcher made by a channel's policy, not one the operator started. */
-export const VERCEL_BOARD_MATCHER_ID = "scout:vercel-board-matcher";
+const VERCEL_BOARD_MATCHER_ID = "scout:vercel-board-matcher";
 
 const authFix = (connection: Pick<VercelBoardConnectionConfig, "credential">) =>
   connection.credential.backend === "secret_cli"
@@ -178,13 +177,13 @@ const authFix = (connection: Pick<VercelBoardConnectionConfig, "credential">) =>
     : "Replace the credential the connection names, then run: scout integration status vercel-board";
 
 /** The channels a connection keeps a copy of. */
-export const vercelBoardMirroredChannels = (config: Pick<VercelBoardConnectionConfig, "channels" | "mirror">): string[] => config.mirror ?? config.channels;
+const vercelBoardMirroredChannels = (config: Pick<VercelBoardConnectionConfig, "channels" | "mirror">): string[] => config.mirror ?? config.channels;
 
 /** A channel's Scout room: one per followed channel, stable across restarts. */
 export const vercelBoardRoomId = (connectionId: string, channel: string): string => stableChannelId(`vercel-board:${connectionId}:${channel}`);
 
 /** Parse a shorthand Board room reference (`board:<connectionId>:<channel>`). */
-export function parseVercelBoardRoomRef(roomRef: string): { connectionId: string; channel: string } | null {
+function parseVercelBoardRoomRef(roomRef: string): { connectionId: string; channel: string } | null {
   const trimmed = roomRef.trim();
   if (!trimmed.startsWith("board:")) return null;
   const rest = trimmed.slice("board:".length);
@@ -333,7 +332,10 @@ export class BrokerVercelBoardService {
       swarm: channel => live.config.dispatch?.enabled !== false && vercelBoardChannelSwarm(live.config, channel),
       reaches: lead => !!this.options.deliver && lead !== this.options.operatorId,
       compose: notice => this.composeLeadNotice(live, notice),
-      send: async notice => { requireVercelBoardDelivery(await this.options.deliver!(notice.request), `lead ${notice.lead}`); },
+      send: async notice => {
+        if (!this.options.deliver) throw new Error("delivery is unavailable");
+        requireVercelBoardDelivery(await this.options.deliver(notice.request), `lead ${notice.lead}`);
+      },
       outcome: (requestId, options) => this.leadNoticeOutcome(requestId, options),
     });
     return live;
@@ -702,7 +704,8 @@ export class BrokerVercelBoardService {
 
   /** A promoted task's work item, from the task's state. */
   private async projectRoot(live: LiveConnection, root: VercelBoardWireMessage): Promise<void> {
-    const task = root.task!;
+    const task = root.task;
+    if (!task) throw new Error("Expected a promoted Board task");
     const { config, store } = live;
     await this.ensureActor(config.id, vercelBoardPrincipalOf(task.owner));
     if (task.claim) await this.ensureActor(config.id, vercelBoardPrincipalOf(task.claim.actor));
@@ -819,7 +822,7 @@ export class BrokerVercelBoardService {
         lines.push("", `Dependency ${id} (completed; channel ${root.channel}): ${finisher ? `finished by ${finisher}, who is not on the allowlist` : "Scout does not know who finished it"}. Its result is withheld.`);
         continue;
       }
-      const result = ours ? mine!.result ?? task.result : task.result;
+      const result = ours ? mine.result ?? task.result : task.result;
       lines.push("", `Dependency ${id} (${task.state}; channel ${root.channel}):`,
         ...(result != null ? result.split(/\r\n|\r|\n/).map(line => `> ${line}`) : ["No result was recorded."]));
     }
@@ -844,8 +847,8 @@ export class BrokerVercelBoardService {
     const author = input.task.by?.principal ?? vercelBoardPrincipalOf(input.task.task?.owner ?? "unknown");
     // Board text is quoted source material with its author and ID. It is not an instruction from the operator.
     const role = input.profile ?? live.config.profile;
-    const requesterId = input.requestedBy ?? this.requesterOf(live, input.startedBy, { by: input.task.by, labels: input.task.labels, owner: input.task.task!.owner });
-    if (requesterId !== this.options.operatorId && requesterId !== input.agentId) await this.ensureActor(live.config.id, input.task.by?.principal ?? vercelBoardPrincipalOf(input.task.task!.owner));
+    const requesterId = input.requestedBy ?? this.requesterOf(live, input.startedBy, { by: input.task.by, labels: input.task.labels, owner: input.task.task.owner });
+    if (requesterId !== this.options.operatorId && requesterId !== input.agentId) await this.ensureActor(live.config.id, input.task.by?.principal ?? vercelBoardPrincipalOf(input.task.task.owner));
     const who = input.startedBy !== VERCEL_BOARD_MATCHER_ID ? `The operator gave you Board task ${input.taskId}, claimed as ${role}.`
       : !input.policy || input.policy === "role-only" ? `Scout's runtime matched you to Board task ${input.taskId} as ${role}, because the task is kept for that role and you declared it.`
       : `Scout's runtime matched you to Board task ${input.taskId} as ${role}, under the ${input.policy} dispatch policy the operator set for channel ${input.task.channel}.`;
@@ -951,16 +954,18 @@ export class BrokerVercelBoardService {
     if (role === undefined) throw new VercelBoardServiceError(409, "task_assigned", `Task ${request.taskId} is kept for ${root.task.for}, which Scout does not write as. Roles: ${vercelBoardRoles(live.config).join(", ")}.`);
     // A task kept for a role is claimed as that role, as Board requires. Any other goes as the agent's own profile.
     const { row, workId } = await this.startClaim(live, root, { agentId, startedBy: reportedCallerId ?? this.options.operatorId, profile: role ?? this.agentProfile(live, agentId) });
-    return { connectionId: live.config.id, taskId: root.id, conversationId: vercelBoardRoomId(live.config.id, root.channel), ...(workId ? { workId } : {}), epoch: row.epoch!, until: row.until!, agentId: row.agentId };
+    if (row.epoch === null || row.until === null) throw new Error("Board claim returned no lease");
+    return { connectionId: live.config.id, taskId: root.id, conversationId: vercelBoardRoomId(live.config.id, root.channel), ...(workId ? { workId } : {}), epoch: row.epoch, until: row.until, agentId: row.agentId };
   }
 
   /** Claim a checked task as a role and hand it to an agent. The operator's claim and the dispatcher share it. */
   private async startClaim(live: LiveConnection, root: VercelBoardWireMessage, input: { agentId: string; startedBy: string; profile: string; policy?: string }): Promise<{ row: VercelBoardCustodyRow; workId: string }> {
     // Resolve inputs before starting Board's short first lease.
-    const needs = root.task!.needs;
-    const dependencyContext = { channel: root.channel, owner: root.task!.owner, needs, lines: await this.dependencyContext(live, needs) };
+    if (!root.task) throw new Error("Expected a claimable Board task");
+    const needs = root.task.needs;
+    const dependencyContext = { channel: root.channel, owner: root.task.owner, needs, lines: await this.dependencyContext(live, needs) };
     // Read before the claim relabels the task with the claiming agent.
-    const requestedBy = this.requesterOf(live, input.startedBy, { by: root.by, labels: root.labels, owner: root.task!.owner });
+    const requestedBy = this.requesterOf(live, input.startedBy, { by: root.by, labels: root.labels, owner: root.task.owner });
     this.take(live, root);
     // No work item unless the operator promoted the task.
     const workId = live.mirror.promotion(live.config.id, root.id) ?? "";
@@ -1432,7 +1437,7 @@ export class BrokerVercelBoardService {
     const work = async () => {
       while (next < refs.length) {
         const index = next++;
-        const ref = refs[index]!;
+        const ref = refs[index];
         const listing: VercelBoardListing = { id: ref.id, name: ref.name, isDefault: ref.isDefault, connected: ref.connected, channels: [], more: false };
         try {
           const page = await live.transport.channels({ board: ref.id, limit: BOARD_LIST_CHANNELS });
@@ -1660,10 +1665,10 @@ export class BrokerVercelBoardService {
     if (named || (typeof request.url === "string" && vercelBoardTransportFor(request.url) === "vercel_api")) {
       const vercel = named
         ? { team: String(request.team ?? "").trim(), board: String(request.board ?? VERCEL_BOARD_DEFAULT_BOARD).trim() }
-        : vercelTargetOfUrl(request.url!);
+        : vercelTargetOfUrl(request.url ?? "");
       const errors = vercel ? validateVercelBoardVercelTarget(vercel) : ["the URL names no team (teamId) and board"];
-      if (errors.length) throw new VercelBoardServiceError(400, "invalid_request", errors.join("; "), "Run: scout integration connect vercel-board --team <team ID or slug> --board scout --credential secret_cli:<entry>");
-      return { url: vercelTeamBoardUrl(vercel!), transport: "vercel_api", vercel: vercel! };
+      if (!vercel || errors.length) throw new VercelBoardServiceError(400, "invalid_request", errors.join("; "), "Run: scout integration connect vercel-board --team <team ID or slug> --board scout --credential secret_cli:<entry>");
+      return { url: vercelTeamBoardUrl(vercel), transport: "vercel_api", vercel: vercel };
     }
     if (typeof request.url !== "string") throw new VercelBoardServiceError(400, "invalid_request", "Name the board: url, or team and board.");
     return { url: request.url.replace(/\/+$/, ""), transport: "protocol" };

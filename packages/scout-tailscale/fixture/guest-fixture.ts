@@ -24,7 +24,7 @@
  * --agents; grant each one separately with --targets.
  */
 import { mkdtempSync, writeFileSync } from "node:fs";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, type RequestListener } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,13 +47,13 @@ function flag(args: string[], name: string, fallback?: string): string | undefin
 type Flight = { id: string; invocationId: string; state: string; output?: string; completedAt?: number };
 
 async function serve(args: string[]) {
-  const host = flag(args, "host", "127.0.0.1")!;
+  const host = flag(args, "host") ?? "127.0.0.1";
   const port = Number(flag(args, "port", "43191"));
   const adminPort = Number(flag(args, "admin", String(port + 1)));
   const dir = flag(args, "state") ?? mkdtempSync(join(tmpdir(), "scout-guest-fixture-"));
   const advertise = (flag(args, "advertise") ?? `https://${host}:${port}`).split(",");
   const replyDelayMs = Number(flag(args, "reply-delay-ms", "500"));
-  const label = flag(args, "label", "Scout guest fixture")!;
+  const label = flag(args, "label") ?? "Scout guest fixture";
   const agents = (flag(args, "agents") ?? ECHO_AGENT).split(",").filter(Boolean);
 
   const node = loadOrCreateNodeIdentity(dir);
@@ -66,7 +66,7 @@ async function serve(args: string[]) {
   });
 
   const grants = new GuestGrantStore(new Database(join(dir, "guest.sqlite")) as never, () => false);
-  const invocations = new Map<string, any>();
+  const invocations = new Map<string, Parameters<BrokerGuestHttpDeps["invoke"]>[0]>();
   const flights = new Map<string, Flight>();
   const deps: BrokerGuestHttpDeps = {
     grants, nodeId, nodeKeyId: keyId, nodeCard: card,
@@ -108,7 +108,7 @@ async function serve(args: string[]) {
     forceRemoteEnforce: () => true,
   });
 
-  const handler = (request: any, response: any) => {
+  const handler: RequestListener = (request, response) => {
     void gate.gateHttpRequest(request, response, async (gated) => {
       const url = new URL(gated.url ?? "/", "http://fixture");
       const method = (gated.method ?? "GET").toUpperCase();
@@ -153,7 +153,7 @@ async function grant(args: string[]) {
       expiresAt,
     }),
   });
-  const body = await response.json() as Record<string, any>;
+  const body = await response.json() as { bootstrap: unknown; grant: { allowedTargets: string[]; expiresAt: number } };
   if (response.status !== 200) throw new Error(`grant failed: ${response.status} ${JSON.stringify(body)}`);
   // The same shape the hosted claim returns, so the client imports it the same way.
   const claim = { mode: "direct", bootstrap: body.bootstrap, allowed_targets: body.grant.allowedTargets,

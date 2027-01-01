@@ -97,21 +97,18 @@ export function createScoutSafariAdapter(options: ScoutSafariAdapterOptions = {}
     },
 
     async execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt> {
-      const at = Date.now();
+      const base = {
+        action: request.action, adapter: "scout-safari", mode: "managed",
+        leaseId: lease?.leaseId, at: Date.now(),
+      } as const;
+      const success = { ...base, ok: true, controlAvailable: true };
+      const failure = { ...base, ok: false, controlAvailable: false };
       if (request.tabId !== undefined) {
         const validatedTabId = validateBrowserTabId(request.tabId);
         if (!validatedTabId.ok) {
           return {
-            ok: false,
-            action: request.action,
-            adapter: "scout-safari",
-            mode: request.mode ?? lease?.mode ?? "managed",
-            leaseId: lease?.leaseId,
-            url: request.url,
-            controlAvailable: false,
-            error: validatedTabId.error,
-            data: { code: "invalid_tab_id" },
-            at,
+            ...failure, mode: request.mode ?? lease?.mode ?? "managed", url: request.url,
+            error: validatedTabId.error, data: { code: "invalid_tab_id" },
           };
         }
       }
@@ -128,31 +125,19 @@ export function createScoutSafariAdapter(options: ScoutSafariAdapterOptions = {}
           || lease?.profileScope === "personal")
       ) {
         return {
-          ok: false,
-          action: "close",
-          adapter: "scout-safari",
-          mode: "regular",
-          leaseId: lease?.leaseId,
-          controlAvailable: false,
+          ...failure, mode: "regular",
           error: "Refusing to close the user's regular Safari window; close individual tabs or quit Safari directly.",
           data: { code: "regular_browser_close_refused" },
-          at,
         };
       }
       const status = await this.health();
-      if (!status.available) {
-        return {
-          ok: false,
-          action: request.action,
-          adapter: "scout-safari",
-          mode: "managed",
-          leaseId: lease?.leaseId,
-          url: request.url,
-          controlAvailable: false,
-          error: status.reason ?? "Safari is unavailable.",
-          at,
-        };
-      }
+      if (!status.available) return { ...failure, url: request.url, error: status.reason ?? "Safari is unavailable." };
+
+      const javascript = (js: string) => runScript(`on run argv
+  tell application "Safari"
+    return do JavaScript (item 1 of argv) in current tab of front window
+  end tell
+end run`, [js]);
 
       try {
         if (request.action === "open" && request.url) {
@@ -180,10 +165,9 @@ end run`
   end tell
 end run`;
           const res = await runScript(script, [request.url]);
-          if (res.code !== 0) {
-            return { ok: false, action: "open", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, url: request.url, controlAvailable: false, error: safariErrorHint(res.stderr), at };
-          }
-          return { ok: true, action: "open", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, url: res.stdout.trim() || request.url, controlAvailable: true, at };
+          return res.code === 0
+            ? { ...success, url: res.stdout.trim() || request.url }
+            : { ...failure, url: request.url, error: safariErrorHint(res.stderr) };
         }
 
         if (request.action === "tabs") {
@@ -197,9 +181,7 @@ end run`;
   return out
 end tell`;
           const res = await runScript(script);
-          if (res.code !== 0) {
-            return { ok: false, action: "tabs", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, controlAvailable: false, error: safariErrorHint(res.stderr), at };
-          }
+          if (res.code !== 0) return { ...failure, error: safariErrorHint(res.stderr) };
           const tabs = res.stdout
             .split(/\r?\n/)
             .filter(Boolean)
@@ -207,138 +189,41 @@ end tell`;
               const [title, url] = line.split("\t");
               return { title: title ?? "", url: url ?? "" };
             });
-          return { ok: true, action: "tabs", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, controlAvailable: true, data: { tabs }, at };
+          return { ...success, data: { tabs } };
         }
 
         if (request.action === "snapshot") {
           const js = `(() => JSON.stringify({ url: location.href, title: document.title, interactive: [...document.querySelectorAll('a,button,input,textarea,select,[role=button]')].slice(0, 60).map((el, i) => ({ index: i, tag: el.tagName.toLowerCase(), text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 80) })) }))()`;
-          const script = `on run argv
-  tell application "Safari"
-    return do JavaScript (item 1 of argv) in current tab of front window
-  end tell
-end run`;
-          const res = await runScript(script, [js]);
-          if (res.code !== 0) {
-            return { ok: false, action: "snapshot", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, controlAvailable: false, error: safariErrorHint(res.stderr), at };
-          }
+          const res = await javascript(js);
+          if (res.code !== 0) return { ...failure, error: safariErrorHint(res.stderr) };
           let snapshot: unknown = res.stdout.trim();
           try { snapshot = JSON.parse(res.stdout.trim()); } catch { /* keep raw */ }
           const snapObj = typeof snapshot === "object" && snapshot !== null ? snapshot as { url?: string; title?: string } : {};
+          return { ...success, url: snapObj.url, title: snapObj.title, snapshot };
+        }
+
+        if ((request.action === "click" || request.action === "fill") && request.selector) {
+          const operation = request.action === "click" ? "el.click();" :
+            `el.focus(); el.value = ${JSON.stringify(request.text ?? "")}; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true }));`;
+          const res = await javascript(`(() => { const el = document.querySelector(${JSON.stringify(request.selector)}); if (!el) return 'MISSING'; ${operation} return 'OK'; })()`);
+          const missing = res.stdout.trim() === "MISSING";
+          if (res.code === 0 && !missing) return success;
           return {
-            ok: true,
-            action: "snapshot",
-            adapter: "scout-safari",
-            mode: "managed",
-            leaseId: lease?.leaseId,
-            url: snapObj.url,
-            title: snapObj.title,
-            controlAvailable: true,
-            snapshot,
-            at,
+            ...failure, controlAvailable: true,
+            error: missing ? `Selector not found in Safari: ${request.selector}` : safariErrorHint(res.stderr),
           };
         }
 
-        if (request.action === "click" && request.selector) {
-          const js = `(() => { const el = document.querySelector(${JSON.stringify(request.selector)}); if (!el) return 'MISSING'; el.click(); return 'OK'; })()`;
-          const script = `on run argv
-  tell application "Safari"
-    return do JavaScript (item 1 of argv) in current tab of front window
-  end tell
-end run`;
-          const res = await runScript(script, [js]);
-          if (res.code !== 0 || res.stdout.trim() === "MISSING") {
-            return {
-              ok: false,
-              action: "click",
-              adapter: "scout-safari",
-              mode: "managed",
-              leaseId: lease?.leaseId,
-              controlAvailable: true,
-              error: res.stdout.trim() === "MISSING" ? `Selector not found in Safari: ${request.selector}` : safariErrorHint(res.stderr),
-              at,
-            };
-          }
-          return { ok: true, action: "click", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, controlAvailable: true, at };
-        }
-
-        if (request.action === "fill" && request.selector) {
-          const js = `(() => { const el = document.querySelector(${JSON.stringify(request.selector)}); if (!el) return 'MISSING'; el.focus(); el.value = ${JSON.stringify(request.text ?? "")}; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return 'OK'; })()`;
-          const script = `on run argv
-  tell application "Safari"
-    return do JavaScript (item 1 of argv) in current tab of front window
-  end tell
-end run`;
-          const res = await runScript(script, [js]);
-          if (res.code !== 0 || res.stdout.trim() === "MISSING") {
-            return {
-              ok: false,
-              action: "fill",
-              adapter: "scout-safari",
-              mode: "managed",
-              leaseId: lease?.leaseId,
-              controlAvailable: true,
-              error: res.stdout.trim() === "MISSING" ? `Selector not found in Safari: ${request.selector}` : safariErrorHint(res.stderr),
-              at,
-            };
-          }
-          return { ok: true, action: "fill", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, controlAvailable: true, at };
-        }
-
         if (request.action === "close") {
-          if (
-            request.scope === "browser"
-            && (request.mode === "regular"
-              || lease?.mode === "regular"
-              || request.mode === "companion"
-              || lease?.mode === "companion"
-              || request.profileScope === "scout-scoped"
-              || request.profileScope === "personal"
-              || lease?.profileScope === "scout-scoped"
-              || lease?.profileScope === "personal")
-          ) {
-            return {
-              ok: false,
-              action: "close",
-              adapter: "scout-safari",
-              mode: "regular",
-              leaseId: lease?.leaseId,
-              controlAvailable: false,
-              error: "Refusing to close the user's regular Safari window; close individual tabs or quit Safari directly.",
-              data: { code: "regular_browser_close_refused" },
-              at,
-            };
-          }
           const script = request.scope === "browser"
             ? `tell application "Safari" to close front window`
             : `tell application "Safari" to close current tab of front window`;
           const res = await runScript(script);
-          if (res.code !== 0) {
-            return { ok: false, action: "close", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, controlAvailable: false, error: safariErrorHint(res.stderr), at };
-          }
-          return { ok: true, action: "close", adapter: "scout-safari", mode: "managed", leaseId: lease?.leaseId, controlAvailable: true, at };
+          return res.code === 0 ? success : { ...failure, error: safariErrorHint(res.stderr) };
         }
-
-        return {
-          ok: false,
-          action: request.action,
-          adapter: "scout-safari",
-          mode: "managed",
-          leaseId: lease?.leaseId,
-          controlAvailable: true,
-          error: `Unsupported Safari action: ${request.action}`,
-          at,
-        };
+        return { ...failure, controlAvailable: true, error: `Unsupported Safari action: ${request.action}` };
       } catch (error) {
-        return {
-          ok: false,
-          action: request.action,
-          adapter: "scout-safari",
-          mode: "managed",
-          leaseId: lease?.leaseId,
-          controlAvailable: false,
-          error: error instanceof Error ? error.message : "Safari automation failed.",
-          at,
-        };
+        return { ...failure, error: error instanceof Error ? error.message : "Safari automation failed." };
       }
     },
   };

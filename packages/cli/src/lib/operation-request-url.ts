@@ -6,7 +6,7 @@ import type { OperationDefinition } from "@openscout/runtime/operations";
  * serialize as compact JSON strings.
  */
 export function buildOperationRequestUrl(
-  operation: OperationDefinition<any, any>,
+  operation: OperationDefinition,
   input: Record<string, unknown>,
 ): string {
   if (operation.method !== "GET") return operation.path;

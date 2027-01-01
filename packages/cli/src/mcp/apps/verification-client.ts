@@ -1,8 +1,9 @@
+import { required } from "../../lib/shared/errors.ts";
 import type { WorkVerification } from "@openscout/protocol";
 import { Card, empty, esc, header, skeleton } from "./card.ts";
 import { type Review, bindCheckGrid, renderReview, rowsFor } from "./verification-view.ts";
 
-const root = document.getElementById("app")!;
+const root = required(document.getElementById("app"), "app root");
 const card = new Card("Checks", draw);
 let view: Review | undefined;
 let input: { workId: string; checkpointId?: string } | undefined;
@@ -148,12 +149,13 @@ function draw(c: Card): string {
           : { id: "copy", label: "Copy request", primary: true, run: () => c.copy(request) },
       ]);
   }
-  const pinned = input?.checkpointId;
+  const current = input;
+  const pinned = current?.checkpointId;
   const info = unavailable ? "Refresh failed · saved results only"
     : notice || (!canRead ? "Snapshot · reopen to update" : pinned ? "Viewing history" : "Published checkpoints");
   return contents + c.footer(info, [
-    pinned && input && canRead
-      ? { id: "latest", label: "Latest", disabled: busy, run: () => refresh({ workId: input!.workId }) }
+    pinned && current && canRead
+      ? { id: "latest", label: "Latest", disabled: busy, run: () => refresh({ workId: current.workId }) }
       : retry,
     waitingFor !== null
       ? { id: "dismiss", label: "Dismiss", disabled: busy, run() { waitingFor = null; notice = ""; render(); } }

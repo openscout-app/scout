@@ -54,7 +54,7 @@ function conversationPut(id: string, title = "Receipt", ts?: number): SpineComma
 }
 
 function receiptCount(kernel: SpineKernel): number {
-  return kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM request_receipt").get()!.n;
+  return kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM request_receipt").get().n;
 }
 
 function backdateReceipts(kernel: SpineKernel, createdAt: number, where = "1 = 1"): void {
@@ -69,13 +69,13 @@ function insertWatermark(kernel: SpineKernel, prefix: string, seq: number, creat
 
 afterEach(() => {
   while (openBridges.length > 0) {
-    try { openBridges.pop()!.close(); } catch {}
+    try { openBridges.pop().close(); } catch {}
   }
   while (openKernels.length > 0) {
-    try { openKernels.pop()!.close(); } catch {}
+    try { openKernels.pop().close(); } catch {}
   }
   while (tempDirs.length > 0) {
-    try { rmSync(tempDirs.pop()!, { recursive: true, force: true }); } catch {}
+    try { rmSync(tempDirs.pop(), { recursive: true, force: true }); } catch {}
   }
 });
 
@@ -122,7 +122,7 @@ describe("request_receipt retention", () => {
     db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     const before = statSync(writer.dbPath).size;
     expect(writer.pruneExpiredReceipts({ now: Date.now() + 2 * DAY_MS }).deleted).toBe(100);
-    const free = () => db.query<{ freelist_count: number }>("PRAGMA freelist_count").get()!.freelist_count;
+    const free = () => db.query<{ freelist_count: number }>("PRAGMA freelist_count").get().freelist_count;
     const initial = free();
     expect(initial).toBeGreaterThan(512);
     const lock = openRuntimeSqliteDatabase(writer.dbPath, { create: false });
@@ -199,7 +199,7 @@ describe("request_receipt retention", () => {
     for (let i = 0; i < 40; i += 1) {
       const replay = kernel.writer.commit(conversationPut(`conv_recent_${i}`));
       expect(replay.replayed).toBe(true);
-      expect(replay.seq).toBe(firsts[i]!.seq);
+      expect(replay.seq).toBe(firsts[i].seq);
     }
     // Replays wrote nothing.
     expect(kernel.reader.head().seq).toBe(headBefore);
@@ -261,13 +261,13 @@ describe("request_receipt retention", () => {
     const kernel = createKernel();
     const now = Date.now();
     kernel.writer.commit(conversationPut("conv_domain"));
-    const logBefore = kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM log").get()!.n;
+    const logBefore = kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM log").get().n;
     const headBefore = kernel.reader.head();
     backdateReceipts(kernel, now - 30 * DAY_MS);
 
     expect(kernel.writer.pruneExpiredReceipts({ now }).deleted).toBe(1);
     expect(kernel.reader.get("conversation", "conv_domain").record).not.toBeNull();
-    expect(kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM log").get()!.n).toBe(logBefore);
+    expect(kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM log").get().n).toBe(logBefore);
     expect(kernel.reader.head()).toEqual(headBefore);
   });
 
@@ -505,7 +505,7 @@ describe("request_receipt result patches", () => {
   } as SpineCommand);
   const resultJson = (writer: SpineKernel["writer"], idem: string) => writer.db
     .query<{ result_json: string | null }, [string]>("SELECT result_json FROM request_receipt WHERE request_id = ?1")
-    .get(idem)!.result_json;
+    .get(idem).result_json;
 
   test("a flight receipt stores only the generation the writer assigned, and replays the original", () => {
     const { writer } = createKernel();
@@ -523,7 +523,7 @@ describe("request_receipt result patches", () => {
   test("a message receipt leaves the body out, and a conversation receipt keeps only the head fields", () => {
     const { writer } = createKernel();
     const conversation = writer.commit(conversationPut("conv_patch"));
-    expect(JSON.parse(resultJson(writer, "idem_conv_patch")!)).toEqual({
+    expect(JSON.parse(resultJson(writer, "idem_conv_patch"))).toEqual({
       [SPINE_RECEIPT_PATCH_KEY]: { lastSeq: 0, lastMessageId: null, lastMessageAt: 0, messageCount: 0, previewText: null },
     });
     const message: SpineCommand = {
@@ -532,7 +532,7 @@ describe("request_receipt result patches", () => {
         class: "agent", body: "b".repeat(5_000), visibility: "private", policy: "best_effort", createdAt: 100 },
     };
     const posted = writer.commit(message);
-    const stored = resultJson(writer, "msg_patch")!;
+    const stored = resultJson(writer, "msg_patch");
     expect(stored.length).toBeLessThan(100);
     expect(stored).not.toContain("bbbb");
     expect(writer.commit(message)).toEqual({ ...posted, replayed: true });
@@ -544,7 +544,7 @@ describe("request_receipt result patches", () => {
     for (let n = 0; n < 200; n += 1) writer.commit(flightPut(`churn_${n}`, n % 2 ? "running" : "waiting"));
     const { rows, bytes } = writer.db
       .query<{ rows: number; bytes: number }, []>("SELECT COUNT(*) AS rows, SUM(length(result_json)) AS bytes FROM request_receipt")
-      .get()!;
+      .get();
     expect(rows).toBe(200);
     // Whole snapshots would be over 4 KB a row.
     expect(bytes / rows).toBeLessThan(40);
@@ -564,7 +564,7 @@ describe("request_receipt result patches", () => {
     expect(encodeSpineReceiptResult(cmd, null)).toBeNull();
     const { metadata: _dropped, ...withoutMetadata } = cmd.record;
     const whole = encodeSpineReceiptResult(cmd, withoutMetadata);
-    expect(JSON.parse(whole!)).toEqual(withoutMetadata);
+    expect(JSON.parse(whole)).toEqual(withoutMetadata);
     expect(decodeSpineReceiptResult(cmd, whole)).toEqual(withoutMetadata);
     const claim = { op: "delivery.claim", idem: "c", id: "d", leaseOwner: "w", leaseExpiresAt: 5 } as SpineCommand;
     const claimed = { id: "d", targetId: "t", transport: "local_socket", status: "leased" };

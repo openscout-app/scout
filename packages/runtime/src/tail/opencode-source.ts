@@ -1,8 +1,8 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
+import { metadataRecord, parseJsonRecord, nestedRecord, readHeadBytes, discoveryDirectoryEntries } from "./transcript-files.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -29,7 +29,7 @@ import {
   resolveTailDiscoveryCutoffMs,
   resolveTailDiscoveryLimit,
 } from "./lifecycle-policy.js";
-import { formatToolCall, formatToolResult } from "./tool-format.js";
+import { clip, formatToolCall, formatToolResult } from "./tool-format.js";
 import { resolveTailThinkingMode } from "../user-config.js";
 import type {
   DiscoveredProcess,
@@ -43,7 +43,6 @@ import type {
 } from "./types.js";
 
 const SOURCE_NAME = "opencode";
-const MAX_SUMMARY_LEN = 200;
 const DEFAULT_MESSAGES_PER_SESSION = 50;
 /** SQLite reads are indexed by session, so a store-backed session replays a longer history. */
 const DEFAULT_STORE_ROWS_PER_SESSION = 500;
@@ -59,14 +58,6 @@ type OpenCodePart = JsonRecord & {
   __filePath: string;
   __mtimeMs: number;
 };
-
-function discoveryCutoffMs(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryCutoffMs(scope);
-}
-
-function discoveryLimit(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryLimit(scope);
-}
 
 function messagesPerSession(): number {
   return readPositiveIntEnvVars(["OPENSCOUT_TAIL_OPENCODE_MESSAGES_PER_SESSION"]) ?? DEFAULT_MESSAGES_PER_SESSION;
@@ -122,45 +113,11 @@ export async function discoverOpenCodeProcesses(): Promise<DiscoveredProcess[]> 
   return out;
 }
 
-function metadataRecord(value: unknown): JsonRecord | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as JsonRecord
-    : null;
-}
-
-function parseJsonRecord(text: string): JsonRecord | null {
-  try {
-    return metadataRecord(JSON.parse(text));
-  } catch {
-    return null;
-  }
-}
-
 function readJsonFile(filePath: string): JsonRecord | null {
   try {
     return parseJsonRecord(readFileSync(filePath, "utf8"));
   } catch {
     return null;
-  }
-}
-
-function readFileHead(filePath: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, "r");
-    const buffer = new Uint8Array(HEAD_READ_BYTES);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-    return Buffer.from(buffer.subarray(0, bytesRead)).toString("utf8");
-  } catch {
-    return "";
-  } finally {
-    if (fd != null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
   }
 }
 
@@ -172,10 +129,6 @@ function stringValue(record: JsonRecord | null | undefined, key: string): string
 function numberValue(record: JsonRecord | null | undefined, key: string): number | null {
   const value = record?.[key];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function nestedRecord(record: JsonRecord | null | undefined, key: string): JsonRecord | null {
-  return metadataRecord(record?.[key]);
 }
 
 function messageTimestamp(message: JsonRecord): number | null {
@@ -194,11 +147,10 @@ function partTimestamp(part: JsonRecord): number | null {
 }
 
 function walkRecentSessionFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   const found: TranscriptFileStat[] = [];
   const stack = [join(root, "session")];
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
+  for (let dir; (dir = stack.pop()) !== undefined;) {
     const entries = discoveryDirectoryEntries(dir);
     for (const entry of entries) {
       const path = join(dir, entry);
@@ -220,7 +172,7 @@ function walkRecentSessionFiles(root: string, scope: TailDiscoveryScope): Transc
 }
 
 function walkRecentMessageSessionFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   const messageRoot = join(root, "message");
   const sessionDirs = discoveryDirectoryEntries(messageRoot);
 
@@ -322,8 +274,8 @@ function discoverOpenCodeStoreTranscripts(scope: TailDiscoveryScope): {
   transcripts: DiscoveredTranscript[];
   unavailable: boolean;
 } {
-  const since = discoveryCutoffMs(scope);
-  const limit = discoveryLimit(scope);
+  const since = resolveTailDiscoveryCutoffMs(scope);
+  const limit = resolveTailDiscoveryLimit(scope);
   const transcripts: DiscoveredTranscript[] = [];
   let unavailable = false;
   for (const dbPath of opencodeDbPaths(opencodeDataDir())) {
@@ -351,8 +303,9 @@ function mergeOpenCodeTranscripts(scope: TailDiscoveryScope, store: ReturnType<t
   try {
     if (store.unavailable) lastDiscoveryAvailability = "unavailable";
     for (const transcript of store.transcripts) {
-      const existing = bySession.get(transcript.sessionId!);
-      if (!existing || transcript.mtimeMs > existing.mtimeMs) bySession.set(transcript.sessionId!, transcript);
+      if (transcript.sessionId === null) continue;
+      const existing = bySession.get(transcript.sessionId);
+      if (!existing || transcript.mtimeMs > existing.mtimeMs) bySession.set(transcript.sessionId, transcript);
     }
     // Avoid falling back to stale JSON copies of migrated sessions while a
     // SQLite store is transiently unavailable; existing watchers are retained.
@@ -368,7 +321,7 @@ function mergeOpenCodeTranscripts(scope: TailDiscoveryScope, store: ReturnType<t
   }
   return [...bySession.values()]
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, discoveryLimit(scope));
+    .slice(0, resolveTailDiscoveryLimit(scope));
 }
 
 function discoverOpenCodeJsonTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
@@ -392,9 +345,9 @@ function discoverOpenCodeJsonTranscripts(scope: TailDiscoveryScope): DiscoveredT
   }
   return [...byPath.values()]
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, discoveryLimit(scope))
+    .slice(0, resolveTailDiscoveryLimit(scope))
     .map((file) => {
-      const session = readJsonFile(file.path) ?? parseJsonRecord(readFileHead(file.path));
+      const session = readJsonFile(file.path) ?? parseJsonRecord((readHeadBytes(file.path, HEAD_READ_BYTES)?.toString("utf8") ?? ""));
       const sessionId = stringValue(session, "id") ?? sessionIdFromPath(file.path);
       const cwd = stringValue(session, "directory");
       const title = stringValue(session, "title");
@@ -463,11 +416,6 @@ function readOpenCodeParts(root: string, messageId: string): OpenCodePart[] {
     parts.push({ ...record, __filePath: path, __mtimeMs: stats.mtimeMs });
   }
   return parts.sort((a, b) => (partTimestamp(a) ?? a.__mtimeMs) - (partTimestamp(b) ?? b.__mtimeMs));
-}
-
-function clip(text: string, max = MAX_SUMMARY_LEN): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 }
 
 function modelId(message: JsonRecord): string | null {
@@ -929,10 +877,10 @@ export const OpenCodeTailSource: TranscriptSource = {
   async discoverTranscripts(_processes, scope = "shallow") {
     const transcripts: DiscoveredTranscript[] = [];
     let unavailable = false;
-    const since = discoveryCutoffMs(scope);
+    const since = resolveTailDiscoveryCutoffMs(scope);
     for (const path of opencodeDbPaths(opencodeDataDir())) {
       const { queryStore } = await import("./opencode-worker.js");
-      const sessions = await queryStore({ kind: "list", path, since, limit: discoveryLimit(scope) });
+      const sessions = await queryStore({ kind: "list", path, since, limit: resolveTailDiscoveryLimit(scope) });
       if (sessions === null) unavailable = true;
       else transcripts.push(...sessions.map(storeTranscript));
     }

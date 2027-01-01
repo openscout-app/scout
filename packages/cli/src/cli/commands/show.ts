@@ -60,7 +60,7 @@ function parseShowArgs(args: string[]): {
   let days: number | null | undefined;
 
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--title" || arg === "-t") {
       const value = args[++i];
       if (!value) throw new ScoutCliError(USAGE);

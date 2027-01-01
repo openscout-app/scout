@@ -8,7 +8,7 @@ import { loadOrCreateNodeIdentity, nodeKeyId } from "@openscout/runtime/mesh";
 import { resolveSessionHubSpoolDir, saveSessionHubConfig } from "@openscout/runtime/session-hub";
 
 import { createScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { findScoutCommandRegistration } from "../registry.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import { ingestRawHookPayload, parseHookCommandOptions } from "./hook.ts";
@@ -24,7 +24,7 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(required(tempDirs.pop(), "tempDirs.pop()"), { recursive: true, force: true });
   }
 });
 

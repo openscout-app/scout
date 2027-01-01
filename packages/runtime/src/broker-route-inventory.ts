@@ -138,17 +138,17 @@ export function delegatedRouteInventory(readSource: (file: string) => string, en
     for (const route of extractRouteInventory(source)) routes.add(route);
     for (const imported of source.matchAll(/^\s*import\s+(?!type\b)(\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+"(\.\.?\/[^"\n]+)"/gm)) {
       const [, clause, specifier] = imported;
-      const dependency = posix.join(posix.dirname(file), specifier!.replace(/\.js$/, ".ts"));
+      const dependency = posix.join(posix.dirname(file), specifier.replace(/\.js$/, ".ts"));
       const called = (name: string, handler: boolean) => {
         const identifier = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         return new RegExp(`\\b${identifier}\\s*\\(\\s*${handler ? "" : "(?:request\\b|response\\b|url\\b|\\{[^}]*\\b(?:request|response|url)\\b)"}`).test(source);
       };
-      if (clause!.startsWith("*")) {
-        const name = clause!.match(/as\s+(\w+)/)![1]!;
+      if (clause.startsWith("*")) {
+        const name = clause.match(/as\s+(\w+)/)![1];
         const members = [...source.matchAll(new RegExp(`\\b${name}\\.(\\w+)\\s*\\(`, "g"))];
-        if (members.some(member => called(`${name}.${member[1]}`, /^handle[A-Z]/.test(member[1]!)))) visit(dependency);
+        if (members.some(member => called(`${name}.${member[1]}`, /^handle[A-Z]/.test(member[1])))) visit(dependency);
       } else {
-        const bindings = clause!.startsWith("{") ? clause!.slice(1, -1).split(",") : [clause!];
+        const bindings = clause.startsWith("{") ? clause.slice(1, -1).split(",") : [clause];
         if (bindings.some(binding => {
           if (/^\s*type\b/.test(binding)) return false;
           const [original, alias] = binding.trim().split(/\s+as\s+/);

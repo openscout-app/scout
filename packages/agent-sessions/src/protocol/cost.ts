@@ -257,7 +257,7 @@ export function normalizeAdapterCostProvider(input: {
   // provider/model#variant; strip only that explicit transport envelope.
   const [prefix] = model.split("/");
   return PROVIDER_HINTS.get(provider)
-    ?? (model.includes("/") ? PROVIDER_HINTS.get(prefix!) : undefined)
+    ?? (model.includes("/") ? PROVIDER_HINTS.get(prefix) : undefined)
     ?? PROVIDER_HINTS.get(adapterType)
     ?? cardForModel(model)?.provider
     ?? (UNPRICED_OPENAI_IDS.has(model) ? "openai" : "unknown");
@@ -268,7 +268,7 @@ export function normalizeAdapterCostModel(model: string | null | undefined): str
   // Only remove a recognized transport envelope, not a model suffix.
   const id = model.trim().toLowerCase();
   const [prefix, name, extra] = id.split("/");
-  return name && extra === undefined && PROVIDER_HINTS.has(prefix!) ? name.split("#")[0]! : id;
+  return name && extra === undefined && PROVIDER_HINTS.has(prefix) ? name.split("#")[0] : id;
 }
 
 export function adapterTokenBreakdown(usage: AdapterCostUsage | null | undefined): AdapterTokenBreakdown {

@@ -29,7 +29,6 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -223,7 +222,7 @@ export function lastJsonObject(stdout: string): Record<string, unknown> | null {
   if (whole) return whole;
   const lines = stdout.trim().split("\n");
   for (let start = lines.length - 1; start >= 0; start -= 1) {
-    if (!lines[start]!.trimStart().startsWith("{")) continue;
+    if (!lines[start].trimStart().startsWith("{")) continue;
     const value = readJson(lines.slice(start).join("\n"));
     if (value) return value;
   }
@@ -565,7 +564,7 @@ export function runningAppsElsewhere(deps: Pick<Resolved, "run">): string[] {
   const executable = /^(\/[^ ]*\/Scout\.app)\/Contents\/(?:MacOS\/Scout|Library\/LoginItems\/ScoutMenu\.app\/Contents\/MacOS\/ScoutMenu)(?: |$)/;
   for (const line of ps.stdout.split("\n")) {
     const match = line.trimStart().match(executable);
-    if (match && match[1] !== INSTALLED_APP_PATH) bundles.add(match[1]!);
+    if (match && match[1] !== INSTALLED_APP_PATH) bundles.add(match[1]);
   }
   return [...bundles].sort();
 }

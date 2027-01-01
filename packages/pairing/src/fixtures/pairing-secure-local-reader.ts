@@ -5,7 +5,6 @@ import { localConfigHome, resolveOpenScoutPairingHome } from "@openscout/runtime
 // Run with HOME pointed at a scratch directory: pairing identity paths are
 // fixed from homedir() at module load.
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { createScoutPairingBridgeClient } from "../pairing.ts";
 import { startBridgeServerTRPC } from "../core/pairing/runtime/bridge/server-trpc.ts";
@@ -16,8 +15,9 @@ loadOrCreateNodeIdentity();
 const identity = loadOrCreateIdentity();
 const bridge = new Bridge({ adapters: {} });
 const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
-const port = reservation.port!;
+const port = reservation.port;
 reservation.stop(true);
+if (!port) throw new Error("No TCP port reserved");
 let invitationOpens=0;
 const server = startBridgeServerTRPC({ bridge, port, secure: true, identity, pairingControl: (action) => {
   if(action === "open" || action === "request-open") invitationOpens++;
@@ -95,7 +95,8 @@ const squatter = Bun.serve<{ t?: SecureTransport }>({
     },
   },
 });
-const squatterError = await createScoutPairingBridgeClient(squatter.port!)
+if (!squatter.port) throw new Error("No TCP port reserved");
+const squatterError = await createScoutPairingBridgeClient(squatter.port)
   .then((c) => { c.close(); return "connected"; }, (e: Error) => e.message);
 squatter.stop(true);
 

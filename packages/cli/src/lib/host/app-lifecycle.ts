@@ -557,10 +557,6 @@ export function classifyProcesses(
   return { layers, foreign, retired, expected };
 }
 
-export function readLifecycleTree(expected: AppBundlePaths): LifecycleTree {
-  return classifyProcesses(readProcessTable(), expected);
-}
-
 export function layerProcesses(tree: LifecycleTree, layers: LifecycleLayerName[]): LifecycleProcess[] {
   return layers.flatMap((layer) => tree.layers[layer]);
 }
@@ -659,13 +655,6 @@ export function ownedSweepSurvivorPids(
     .map((entry) => entry.pid)
     .filter((pid) => candidates.has(pid));
 }
-
-export type StopOutcome = {
-  step: string;
-  pids: number[];
-  escalated: number[];
-  survivors: number[];
-};
 
 function processAlive(pid: number): boolean {
   try {

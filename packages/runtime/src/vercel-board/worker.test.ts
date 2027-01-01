@@ -45,11 +45,11 @@ const run = (name: string, body: () => Promise<void>) => (NODE ? test : test.ski
 const UNFIT_NODE = PATH_NODES.find(node => {
   const real = Bun.spawnSync([node, "-p", "process.versions.bun ? '' : process.versions.node"], { timeout: 10_000 }).stdout.toString().trim();
   const [major, minor] = real.split(".").map(Number);
-  return Boolean(real) && (major! > 22 || (major === 22 && minor! >= 18)) && !fitForMemoryBoard(node);
+  return Boolean(real) && (major > 22 || (major === 22 && minor >= 18)) && !fitForMemoryBoard(node);
 });
 const CAN = "work=read,post,react,label;decisions=read,post,react,label;scout-probe=read,post,react,label";
 const cleanup: (() => void | Promise<void>)[] = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+afterEach(async () => { while (cleanup.length) await cleanup.pop()(); });
 
 function scratch(): string {
   const dir = mkdtempSync(join(tmpdir(), "scout-board-worker-test-"));
@@ -65,7 +65,7 @@ function workerEnv(): NodeJS.ProcessEnv {
 }
 
 function memoryWorker(options: { restartBackoffMs?: number } = {}) {
-  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "memory" }, profile: "scout", can: CAN, credential: null }, { node: NODE!, env: workerEnv(), restartBackoffMs: options.restartBackoffMs ?? 0 });
+  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "memory" }, profile: "scout", can: CAN, credential: null }, { node: NODE, env: workerEnv(), restartBackoffMs: options.restartBackoffMs ?? 0 });
   cleanup.push(() => worker.stop());
   return { worker, transport: new VercelBoardWorkerTransport(worker) };
 }
@@ -79,7 +79,7 @@ async function until(predicate: () => boolean) {
 }
 
 function pooledWorkers() {
-  const pool = new VercelBoardWorkerPool({ node: NODE!, env: workerEnv(), idleTimeoutMs: 50, restartBackoffMs: 100 });
+  const pool = new VercelBoardWorkerPool({ node: NODE, env: workerEnv(), idleTimeoutMs: 50, restartBackoffMs: 100 });
   cleanup.push(() => pool.stop());
   const connect = (key: string, fields: Partial<VercelBoardWorkerInput> = {}) => pool.connect({
     target: { kind: "memory" }, credential: { backend: "env", key }, readToken: async () => "test-token-" + key,
@@ -95,7 +95,7 @@ run("eight connections share one PID, a second credential gets its own, and both
   expect(pool.stats()).toMatchObject({ processCount: 1, pools: [{ openConnections: 8 }] });
   const second = connect("SECOND");
   await second.start();
-  const pids = pool.stats().pools.map(p => p.pid!);
+  const pids = pool.stats().pools.map(p => p.pid);
   expect(new Set(pids).size).toBe(2);
   const alive = (pid: number) => {
     try { process.kill(pid, 0); return true; } catch { return false; }
@@ -130,7 +130,7 @@ run("a pooled crash fails pending reads and reopens active contexts without call
   const first = connect("SHARED");
   const other = connect("SHARED", { readOnly: true });
   await Promise.all([first.start(), other.start()]);
-  const pid = pool.stats().pools[0]!.pid!;
+  const pid = pool.stats().pools[0].pid;
   await first.call("ensureChannel", { channel: "work" });
   const { cursor } = await first.call("events", { channel: "work", wait: 0 });
   const pending = first.call("events", { channel: "work", after: cursor, wait: 30 }).catch(error => error);
@@ -138,7 +138,7 @@ run("a pooled crash fails pending reads and reopens active contexts without call
   process.kill(pid, "SIGKILL");
   expect(await pending).toMatchObject({ code: "worker_exited" });
   await until(() => pool.stats().pools[0]?.openConnections === 2);
-  expect(pool.stats().pools[0]!.pid).not.toBe(pid);
+  expect(pool.stats().pools[0].pid).not.toBe(pid);
   await expect(other.call("ensureChannel", { channel: "work" })).rejects.toMatchObject({ code: "connection_read_only" });
   await first.call("me", {});
 });
@@ -173,7 +173,7 @@ run("the worker carries the closed set: tasks, claims, posts, labels and the eve
   await expect(transport.labels(post.id, { set: { "scout.seen": "2" }, if: { "scout.seen": "9" } })).rejects.toMatchObject({ status: 409, code: "label_conflict" });
 
   const batch = await transport.createBatch({ channel: "work", id: "scout-plan-1", tasks: [{ key: "a", text: "A" }, { key: "b", text: "B", needs: [{ key: "a" }] }] });
-  expect(batch[1]!.task?.needs).toEqual([batch[0]!.id]);
+  expect(batch[1].task?.needs).toEqual([batch[0].id]);
   expect(await transport.batch("scout-plan-1")).toBeNull(); // no lookup on Vercel's API; a resend with the same ID is the same batch
   const resent = await transport.createBatch({ channel: "work", id: "scout-plan-1", tasks: [{ key: "a", text: "A" }, { key: "b", text: "B", needs: [{ key: "a" }] }] });
   expect(resent.map(task => task.id)).toEqual(batch.map(task => task.id));
@@ -192,11 +192,11 @@ run("an operator-enabled Board write may sync, while the default stays local", a
   const synced = await transport.post({ channel: "work", text: "Publish this", id: "scout-synced-post", noSync: false });
   expect(synced.noSync).toBe(false);
   const batch = await transport.createBatch({ channel: "work", id: "scout-synced-plan", noSync: false, tasks: [{ text: "Publish the task" }] });
-  expect(batch[0]!.noSync).toBe(false);
+  expect(batch[0].noSync).toBe(false);
 }, WORKER_TEST_TIMEOUT_MS);
 
 test.skipIf(!UNFIT_NODE)("on a Node whose SQLite cannot bind numbered parameters, the in-memory board fails at start and says why", async () => {
-  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "memory" }, profile: "scout", can: CAN, credential: null }, { node: UNFIT_NODE!, restartBackoffMs: 0 });
+  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "memory" }, profile: "scout", can: CAN, credential: null }, { node: UNFIT_NODE, restartBackoffMs: 0 });
   cleanup.push(() => worker.stop());
   const error = await worker.start().then(() => undefined, error => error);
   expect(error).toMatchObject({ status: 503, code: "worker_unavailable" });
@@ -234,7 +234,7 @@ run("a restart waits out its backoff, and a call refused meanwhile was never sen
 });
 
 run("a team-board worker refuses to start without VERCEL_BOARD_TOKEN, and says how it must be started", async () => {
-  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "vercel", team: "team_test", board: "scout" }, profile: "scout", can: CAN, credential: null }, { node: NODE!, env: { ...workerEnv(), VERCEL_BOARD_TOKEN: "must-not-pass" } });
+  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "vercel", team: "team_test", board: "scout" }, profile: "scout", can: CAN, credential: null }, { node: NODE, env: { ...workerEnv(), VERCEL_BOARD_TOKEN: "must-not-pass" } });
   cleanup.push(() => worker.stop());
   const error = await worker.start().then(() => undefined, error => error);
   expect(error).toBeInstanceOf(VercelBoardHttpError);
@@ -251,13 +251,13 @@ run("a secret_cli credential starts the worker under secret run; the runtime pas
   chmodSync(fake, 0o700);
   const worker = new VercelBoardWorkerSupervisor(
     { target: { kind: "vercel", team: "team_test", board: "scout" }, profile: "scout", can: CAN, credential: { backend: "secret_cli", key: "scout-vercel" } },
-    { node: NODE!, secretExecutable: fake, env: { ...workerEnv(), VERCEL_BOARD_TOKEN: "leaked-from-runtime" } },
+    { node: NODE, secretExecutable: fake, env: { ...workerEnv(), VERCEL_BOARD_TOKEN: "leaked-from-runtime" } },
   );
   cleanup.push(() => worker.stop());
   await expect(worker.start()).rejects.toMatchObject({ code: "worker_unavailable" });
   const lines = readFileSync(log, "utf8").trim().split("\n");
   expect(lines.slice(0, 4)).toEqual(["run", "--map", "scout-vercel=VERCEL_BOARD_TOKEN", "--"]);
-  expect(lines[4]).toBe(NODE!);
+  expect(lines[4]).toBe(NODE);
   expect(lines[5]).toEndWith("vercel-board-worker/src/worker.mjs");
   expect(lines).toContain("parent_token=none");
 });
@@ -296,7 +296,7 @@ function serviceHarness(vercelBoardWorker: ConstructorParameters<typeof BrokerVe
 }
 
 run("connect by team and board name: finds or makes the board, its channels, and runs the probe", async () => {
-  const h = serviceHarness({ memory: true, node: NODE! });
+  const h = serviceHarness({ memory: true, node: NODE });
   const response = await h.service.connect({ team: "team_test", board: "scout", id: "vb", credential: { backend: "env", key: "VERCEL_BOARD_TEST_TOKEN" } });
   expect(response.connection).toMatchObject({
     transport: "vercel_api", vercel: { team: "team_test", board: "scout" }, url: vercelTeamBoardUrl({ team: "team_test", board: "scout" }),
@@ -311,7 +311,7 @@ run("connect by team and board name: finds or makes the board, its channels, and
   const plan = await h.service.plan({ connectionId: "vb", channel: "general", planningTaskId: "task-1", requestId: "req-1", actorId: "operator", tasks: [{ key: "a", text: "First" }, { key: "b", text: "Second", needs: [{ key: "a" }] }] });
   expect(plan.tasks.map(task => task.state)).toEqual(["ready", "waiting"]);
   await h.service.pump("vb");
-  const first = plan.tasks[0]!;
+  const first = plan.tasks[0];
   const view = await h.service.messages({ connectionId: "vb", channel: "general" });
   expect(view.state).toBe("mirrored");
   expect(view.messages.filter(message => message.task).map(message => message.text)).toEqual(["First", "Second"]);
@@ -322,12 +322,12 @@ run("connect by team and board name: finds or makes the board, its channels, and
   expect(claim).toMatchObject({ workId: vercelBoardWorkId("vb", first.taskId), epoch: 1 });
   const custody = h.store.latestCustody("vb", first.taskId);
   expect(custody?.token?.length).toBeGreaterThan(8);
-  expect(h.deliveries[0]!.collaborationRecordId).toBe(promoted.workId);
-  expect(JSON.stringify(h.deliveries)).not.toContain(custody!.token!);
+  expect(h.deliveries[0].collaborationRecordId).toBe(promoted.workId);
+  expect(JSON.stringify(h.deliveries)).not.toContain(custody.token);
 });
 
 run("a team board URL is read as its team and board", async () => {
-  const h = serviceHarness({ memory: true, node: NODE! });
+  const h = serviceHarness({ memory: true, node: NODE });
   const response = await h.service.connect({ url: "https://api.vercel.com/v1/messageboard/boards/scout?teamId=team_test", id: "vb", credential: { backend: "env", key: "VERCEL_BOARD_TEST_TOKEN" }, probe: false });
   expect(response.connection.vercel).toEqual({ team: "team_test", board: "scout" });
   expect(response.status.workerPool?.processCount).toBe(1);

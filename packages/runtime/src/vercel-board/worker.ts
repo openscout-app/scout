@@ -1,3 +1,4 @@
+import { VERCEL_BOARD_WRITE_OPERATIONS } from "./read-only.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -5,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { scoutExtensionRoots } from "../scout-extensions.js";
 import type { VercelBoardCredentialReference, VercelBoardPlanTask } from "@openscout/protocol";
 import { VercelBoardHttpError, VercelBoardUnknownOutcomeError, parseVercelBoardChannelRef, type VercelBoardBlockKind, type VercelBoardBoardRef, type VercelBoardChannelRef, type VercelBoardClaimGrant, type VercelBoardMe, type VercelBoardTransport } from "./client.js";
-import { boardResultExcerpt, parseVercelBoardEvent, parseVercelBoardMessage, parseVercelBoardMessagesPage, parseVercelBoardTaskSummary, type VercelBoardWireMessage } from "./wire.js";
+import { boardObject, safeInteger, boardResultExcerpt, parseVercelBoardEvent, parseVercelBoardMessage, parseVercelBoardMessagesPage, parseVercelBoardTaskSummary, type VercelBoardWireMessage } from "./wire.js";
 
 /**
  * The Vercel transport: a supervised Node worker that runs `@vercel/board`.
@@ -18,7 +19,7 @@ import { boardResultExcerpt, parseVercelBoardEvent, parseVercelBoardMessage, par
  * runtime.
  */
 
-export type VercelBoardWorkerTarget = { kind: "vercel"; team: string; board: string } | { kind: "memory" };
+type VercelBoardWorkerTarget = { kind: "vercel"; team: string; board: string } | { kind: "memory" };
 
 export class VercelBoardWorkerError extends Error {
   constructor(readonly code: "worker_unavailable" | "node_unavailable", message: string, readonly fix?: string) {
@@ -42,7 +43,7 @@ export interface VercelBoardWorkerOptions {
 }
 
 /** `@vercel/board` 0.52.0 needs Node 22.18 or newer. Run it on Node 24. */
-export const VERCEL_BOARD_WORKER_MIN_NODE: readonly [number, number] = [22, 18];
+const VERCEL_BOARD_WORKER_MIN_NODE: readonly [number, number] = [22, 18];
 
 const SECRET_ENV = ["VERCEL_BOARD_TOKEN", "BOARD_TOKEN", "BOARD_URL", "VERCEL_OIDC_TOKEN", "VERCEL_AUTH_TOKEN", "VERCEL_TOKEN", "NODE_OPTIONS"];
 const MAX_LINE = 32 * 1024 * 1024;
@@ -50,7 +51,7 @@ const READ_TIMEOUT_MS = 30_000;
 // `@vercel/board` retries a write on 429 and 503 with backoff, which can take
 // about 25 seconds. A write that runs past this reads as outcome unknown.
 const WRITE_TIMEOUT_MS = 45_000;
-const WRITES = new Set(["ensureChannel", "post", "edit", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "block", "unblock", "labels", "createSchema"]);
+const WRITES = new Set<string>(VERCEL_BOARD_WRITE_OPERATIONS);
 
 /** Resolve only an explicitly installed, extension-installed, or workspace Vercel Board worker. */
 export function resolveVercelBoardWorkerScript(): string {
@@ -109,7 +110,7 @@ export async function checkVercelBoardWorkerNode(executable: string, env: NodeJS
   catch { throw new VercelBoardWorkerError("node_unavailable", `The Board worker needs Node, and ${executable} did not run.`, fix); }
   const [major, minor] = version.replace(/^v/, "").split(".").map(Number);
   const [needMajor, needMinor] = VERCEL_BOARD_WORKER_MIN_NODE;
-  if (!Number.isFinite(major) || major! < needMajor || (major === needMajor && minor! < needMinor)) {
+  if (!Number.isFinite(major) || major < needMajor || (major === needMajor && minor < needMinor)) {
     throw new VercelBoardWorkerError("node_unavailable", `The Board worker needs Node ${needMajor}.${needMinor} or newer; ${executable} is ${version}.`, fix);
   }
   return version;
@@ -124,14 +125,8 @@ export function vercelBoardWorkerCommand(credential: VercelBoardCredentialRefere
   return { executable: node, args: [script] };
 }
 
-type WorkerError =
-  | { kind: "http"; status: number; code: string; message: string; hint?: string; retryAfterMs?: number }
-  | { kind: "unknown"; code: string }
-  | { kind: "aborted" }
-  | { kind: "protocol"; code: string; message: string };
-
-interface Pending { op: string; resolve(value: any): void; reject(error: unknown): void; timer: ReturnType<typeof setTimeout>; cleanup(): void }
-interface Running { child: ChildProcess; generation: number; pending: Map<number, Pending>; ready: Promise<void>; fatal?: string }
+interface Pending { op: string; resolve(value: unknown): void; reject(error: unknown): void; timer: ReturnType<typeof setTimeout>; cleanup(): void }
+interface Running { child: ChildProcess & { stdin: NodeJS.WritableStream }; generation: number; pending: Map<number, Pending>; fatal?: string }
 
 export interface VercelBoardWorkerInput {
   target: VercelBoardWorkerTarget;
@@ -154,7 +149,7 @@ type CallOptions = { signal?: AbortSignal; timeoutMs?: number; as?: string | nul
 export interface BoardWorker {
   start(): Promise<void>;
   stop(): void;
-  call<T = any>(op: string, args: Record<string, unknown>, options?: CallOptions): Promise<T>;
+  call<T = unknown>(op: string, args: Record<string, unknown>, options?: CallOptions): Promise<T>;
 }
 
 // Explicit allowlist: a credential or reader must never enter a protocol line.
@@ -265,9 +260,8 @@ export class VercelBoardWorkerSupervisor {
     });
     this.launching = child;
     const pending = new Map<number, Pending>();
-    let settleReady!: { resolve(): void; reject(error: unknown): void };
-    const ready = new Promise<void>((resolve, reject) => { settleReady = { resolve, reject }; });
-    const running: Running = { child, generation, pending, ready };
+    const settleReady = Promise.withResolvers<void>();
+    const running: Running = { child, generation, pending };
     const startTimer = setTimeout(() => {
       settleReady.reject(new VercelBoardHttpError(503, "worker_unavailable", "The Board worker did not start in time."));
       this.terminate(child);
@@ -275,8 +269,8 @@ export class VercelBoardWorkerSupervisor {
 
     let readyAt: number | undefined;
     let buffer = "";
-    child.stdout!.setEncoding("utf8");
-    child.stdout!.on("data", (chunk: string) => {
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
       buffer += chunk;
       if (buffer.length > MAX_LINE) { running.fatal = "The Board worker sent an oversized line."; this.terminate(child); return; }
       let newline: number;
@@ -284,8 +278,8 @@ export class VercelBoardWorkerSupervisor {
         const line = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
         if (!line.trim()) continue;
-        let message: any;
-        try { message = JSON.parse(line); } catch { running.fatal = "The Board worker sent a line that is not JSON."; this.terminate(child); return; }
+        let message: Record<string, unknown>;
+        try { message = record(JSON.parse(line), "reply"); } catch { running.fatal = "The Board worker sent a line that is not JSON."; this.terminate(child); return; }
         if (message.ready === true) {
           if (message.generation !== generation || message.protocol !== protocol) { running.fatal = "The Board worker answered another generation or protocol."; this.terminate(child); return; }
           clearTimeout(startTimer);
@@ -294,16 +288,17 @@ export class VercelBoardWorkerSupervisor {
           continue;
         }
         if (typeof message.fatal === "string") { running.fatal = message.fatal.slice(0, 500); continue; }
+        if (typeof message.id !== "number") continue;
         const call = pending.get(message.id);
         if (!call) continue; // a call that timed out or was cancelled
         pending.delete(message.id);
         clearTimeout(call.timer);
         call.cleanup();
         if (message.ok === true) call.resolve(message.value);
-        else call.reject(this.errorOf(call.op, message.error as WorkerError));
+        else call.reject(this.errorOf(call.op, message.error));
       }
     });
-    child.stdin!.on("error", () => this.terminate(child));
+    child.stdin.on("error", () => this.terminate(child));
     child.on("error", error => { running.fatal ??= `The Board worker did not run: ${error.message}`; this.terminate(child); });
     child.once("close", code => {
       clearTimeout(startTimer);
@@ -315,22 +310,23 @@ export class VercelBoardWorkerSupervisor {
       if (readyAt !== undefined && this.now() - readyAt >= 60_000) this.backoffMs = this.options.restartBackoffMs ?? 10_000;
       if (!this.stopped) this.failed(reason);
     });
-    child.stdin!.write(`${JSON.stringify({ protocol, generation, ...(protocol === 1 ? connectionFields(this.input) : {}) })}\n`);
+    child.stdin.write(`${JSON.stringify({ protocol, generation, ...(protocol === 1 ? connectionFields(this.input) : {}) })}\n`);
 
-    try { await ready; } finally { this.launching = undefined; }
+    try { await settleReady.promise; } finally { this.launching = undefined; }
     if (this.stopped) { this.end(running, "The Board worker was stopped."); throw new VercelBoardHttpError(503, "worker_stopped", "The Board worker is stopped."); }
     this.running = running;
     this.lastFailure = undefined;
     return running;
   }
 
-  private errorOf(op: string, error: WorkerError | undefined): Error {
-    if (!error || typeof error !== "object") return new VercelBoardHttpError(502, "worker_protocol", "The Board worker answered no error.");
+  private errorOf(op: string, value: unknown): Error {
+    const error = boardObject(value);
+    if (!error) return new VercelBoardHttpError(502, "worker_protocol", "The Board worker answered no error.");
     if (error.kind === "unknown") return new VercelBoardUnknownOutcomeError(op, new Error(String(error.code).slice(0, 64)));
     if (error.kind === "aborted") return new DOMException("The call was cancelled.", "AbortError");
     if (error.kind === "protocol") return new VercelBoardHttpError(502, String(error.code).slice(0, 64), String(error.message).slice(0, 500));
     const code = typeof error.code === "string" && /^[a-z_]{1,64}$/.test(error.code) ? error.code : "remote_error";
-    return new VercelBoardHttpError(Number.isInteger(error.status) ? error.status : 502, code, String(error.message ?? "").slice(0, 500), typeof error.retryAfterMs === "number" ? error.retryAfterMs : undefined, typeof error.hint === "string" ? error.hint.slice(0, 500) : undefined);
+    return new VercelBoardHttpError(typeof error.status === "number" && Number.isInteger(error.status) ? error.status : 502, code, String(error.message ?? "").slice(0, 500), typeof error.retryAfterMs === "number" ? error.retryAfterMs : undefined, typeof error.hint === "string" ? error.hint.slice(0, 500) : undefined);
   }
 
   /**
@@ -338,36 +334,36 @@ export class VercelBoardWorkerSupervisor {
    * sent. A write the worker took and did not answer is outcome unknown, and
    * is never sent again from here.
    */
-  async call<T = any>(op: string, args: Record<string, unknown>, options: CallOptions = {}): Promise<T> {
+  async call<T = unknown>(op: string, args: Record<string, unknown>, options: CallOptions = {}): Promise<T> {
     if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("The call was cancelled.", "AbortError");
     const running = await this.ensure();
     return this.send(running.generation, undefined, op, args, options);
   }
 
   /** Never send a call to a replacement process before its context has opened. */
-  send<T = any>(generation: number, connId: string | undefined, op: string, args: Record<string, unknown>, options: CallOptions = {}): Promise<T> {
+  send<T = unknown>(generation: number, connId: string | undefined, op: string, args: Record<string, unknown>, options: CallOptions = {}): Promise<T> {
     const running = this.running;
     if (!running || running.generation !== generation) return Promise.reject(new VercelBoardHttpError(503, "worker_unavailable", "The Board worker exited."));
     if (options.signal?.aborted) return Promise.reject(options.signal.reason);
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      const onAbort = () => {
+      const write = WRITES.has(op);
+      const cancel = (reason: "cancelled" | "timeout") => {
         if (!running.pending.delete(id)) return;
         clearTimeout(timer);
-        try { running.child.stdin!.write(`${JSON.stringify({ cancel: id })}\n`); } catch { /* the worker is gone */ }
-        reject(WRITES.has(op) ? new VercelBoardUnknownOutcomeError(op, new Error("cancelled")) : options.signal!.reason ?? new DOMException("The call was cancelled.", "AbortError"));
-      };
-      const cleanup = () => options.signal?.removeEventListener("abort", onAbort);
-      const timer = setTimeout(() => {
-        if (!running.pending.delete(id)) return;
         cleanup();
-        try { running.child.stdin!.write(`${JSON.stringify({ cancel: id })}\n`); } catch { /* the worker is gone */ }
-        reject(WRITES.has(op) ? new VercelBoardUnknownOutcomeError(op, new Error("timeout")) : new VercelBoardHttpError(502, "unreachable", "The board did not answer in time."));
-      }, options.timeoutMs ?? (WRITES.has(op) ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS));
-      running.pending.set(id, { op, resolve, reject, timer, cleanup });
+        try { running.child.stdin.write(`${JSON.stringify({ cancel: id })}\n`); } catch { /* the worker is gone */ }
+        reject(write ? new VercelBoardUnknownOutcomeError(op, new Error(reason))
+          : reason === "timeout" ? new VercelBoardHttpError(502, "unreachable", "The board did not answer in time.")
+          : options.signal?.reason ?? new DOMException("The call was cancelled.", "AbortError"));
+      };
+      const onAbort = () => cancel("cancelled");
+      const cleanup = () => options.signal?.removeEventListener("abort", onAbort);
+      const timer = setTimeout(() => cancel("timeout"), options.timeoutMs ?? (write ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS));
+      running.pending.set(id, { op, resolve: value => resolve(value as T), reject, timer, cleanup });
       options.signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        running.child.stdin!.write(`${JSON.stringify({ id, gen: running.generation, op, connId, ...(op === "open" && connId ? args : { args }), ...(options.as !== undefined ? { as: options.as } : {}) })}\n`);
+        running.child.stdin.write(`${JSON.stringify({ id, gen: running.generation, op, connId, ...(op === "open" && connId ? args : { args }), ...(options.as !== undefined ? { as: options.as } : {}) })}\n`);
       } catch {
         running.pending.delete(id);
         clearTimeout(timer);
@@ -495,9 +491,9 @@ export class VercelBoardWorkerPool {
       worker = this.workers.get(key);
       if (!worker) {
         worker = new CredentialWorker(input, this.options, () => {
-          if (this.workers.get(key) !== worker) return;
+          if (!worker || this.workers.get(key) !== worker) return;
           this.workers.delete(key);
-          worker!.stop();
+          worker.stop();
         });
         this.workers.set(key, worker);
       }
@@ -525,9 +521,9 @@ export class VercelBoardWorkerPool {
 }
 
 const invalid = (what: string) => new VercelBoardHttpError(502, "worker_protocol", `The Board worker answered no ${what}.`);
-const record = (value: unknown, what: string): Record<string, any> => {
+const record = (value: unknown, what: string): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid(what);
-  return value as Record<string, any>;
+  return value as Record<string, unknown>;
 };
 const time = (value: unknown, what: string): number => {
   const at = typeof value === "string" ? Date.parse(value) : typeof value === "number" ? value : NaN;
@@ -540,7 +536,7 @@ export class VercelBoardWorkerTransport implements VercelBoardTransport {
   /** `profile` undefined writes as the worker's bootstrap profile; null as the principal. */
   constructor(readonly worker: BoardWorker, private readonly profile?: string | null) {}
 
-  private call<T = any>(op: string, args: Record<string, unknown>, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
+  private call<T = unknown>(op: string, args: Record<string, unknown>, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
     return this.worker.call<T>(op, args, { ...options, ...(this.profile !== undefined ? { as: this.profile } : {}) });
   }
 
@@ -596,13 +592,13 @@ export class VercelBoardWorkerTransport implements VercelBoardTransport {
   }
 
   async edit(id: string, text: string, options?: { revision?: number }): Promise<{ ok: true }> {
-    await this.call("edit", { id, text, ...(Number.isInteger(options?.revision) ? { revision: options!.revision } : {}) });
+    await this.call("edit", { id, text, ...(Number.isInteger(options?.revision) ? { revision: options?.revision } : {}) });
     return { ok: true };
   }
 
   async createSchema(input: { name: string; version: number; description?: string; schema: Record<string, unknown> }): Promise<{ schema: Record<string, unknown>; created: boolean }> {
     const answer = record(await this.call("createSchema", { ...input }), "schema");
-    return { schema: (answer.schema && typeof answer.schema === "object" ? answer.schema : {}) as Record<string, unknown>, created: answer.created === true };
+    return { schema: boardObject(answer.schema) ?? {}, created: answer.created === true };
   }
 
   async schemas(): Promise<Array<Record<string, unknown>>> {
@@ -628,7 +624,7 @@ export class VercelBoardWorkerTransport implements VercelBoardTransport {
   async claim(taskId: string, leaseSeconds: number): Promise<{ task: VercelBoardWireMessage; claim: VercelBoardClaimGrant }> {
     const answer = record(await this.call("claim", { taskId, lease: leaseSeconds }), "claim");
     const claim = record(answer.claim, "claim");
-    if (!Number.isSafeInteger(claim.epoch) || typeof claim.token !== "string" || !claim.token) throw invalid("claim");
+    if (!safeInteger(claim.epoch) || typeof claim.token !== "string" || !claim.token) throw invalid("claim");
     return { task: parseVercelBoardMessage(answer.task), claim: { epoch: claim.epoch, token: claim.token, until: time(claim.until, "claim expiry") } };
   }
 

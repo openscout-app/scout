@@ -36,8 +36,8 @@ describe("machine readiness", () => {
         return { stdout: MINI, stderr: "", exitCode: 0 };
       },
     });
-    expect(calls[0]!.argv).toEqual(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "mini", "/bin/sh", "-s"]);
-    expect(calls[0]!.stdin).toBe(MACHINE_READINESS_SCRIPT);
+    expect(calls[0].argv).toEqual(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "mini", "/bin/sh", "-s"]);
+    expect(calls[0].stdin).toBe(MACHINE_READINESS_SCRIPT);
     expect(reading).toMatchObject({
       testedAt: 1000,
       via: "ssh",

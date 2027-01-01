@@ -50,7 +50,7 @@ export function parseMeshGuestsArgs(args: string[], now = Date.now()): GuestComm
     ? ["--public-key", "--pq-public-key", "--label", "--agent", "--expires-at", "--request-id"]
     : kind === "revoke" ? ["--request-id"] : [];
   for (let index = 0; index < rest.length; index++) {
-    const token = rest[index]!;
+    const token = rest[index];
     if (!token.startsWith("-")) { positional.push(token); continue; }
     const equals = token.indexOf("=");
     const flag = equals === -1 ? token : token.slice(0, equals);
@@ -76,7 +76,7 @@ export function parseMeshGuestsArgs(args: string[], now = Date.now()): GuestComm
   if (kind === "revoke") {
     const requestId = flags.get("--request-id")?.[0];
     if (requestId && positional.length === 0) return { kind, body: { requestId } };
-    if (!requestId && positional.length === 1) return { kind, body: { grantId: positional[0]! } };
+    if (!requestId && positional.length === 1) return { kind, body: { grantId: positional[0] } };
     throw new ScoutCliError("revoke requires one grant ID or --request-id <id>, not both");
   }
   throw new ScoutCliError(`unexpected arguments for mesh guests: ${args.join(" ")}`);

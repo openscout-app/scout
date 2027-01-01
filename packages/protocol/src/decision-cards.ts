@@ -204,7 +204,7 @@ function validCallouts(errors: string[], where: string, callouts: unknown, size?
     const box = callout.box;
     if (!Array.isArray(box) || box.length !== 4 || !box.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0)) {
       errors.push(`${at}.box: must be [x, y, w, h], non-negative numbers in image pixels`);
-    } else if (size?.width && size.height && (box[0]! + box[2]! > size.width + 0.5 || box[1]! + box[3]! > size.height + 0.5)) {
+    } else if (size?.width && size.height && (box[0] + box[2] > size.width + 0.5 || box[1] + box[3] > size.height + 0.5)) {
       errors.push(`${at}.box: falls outside the ${size.width}x${size.height} image`);
     }
     if (!str(callout.note)) errors.push(`${at}.note: missing`);
@@ -278,7 +278,7 @@ export function validateDecisionCard(card: unknown, mode: DecisionValidationMode
       const at = `decision.options[${index}]`;
       if (!isRecord(option)) { errors.push(`${at}: not an object`); return; }
       if (option.key !== DECISION_KEYS[index]) errors.push(`${at}.key: must be ${DECISION_KEYS[index]}`);
-      else keys.push(DECISION_KEYS[index]!);
+      else keys.push(DECISION_KEYS[index]);
       const label = str(option.label);
       if (!label) errors.push(`${at}.label: missing`);
       if (!str(option.result)) errors.push(`${at}.result: missing`);
@@ -397,7 +397,7 @@ export function decisionDraftFromInput(input: unknown, select?: string): Decisio
         ? `pack.decisions: no decision with id ${select}`
         : `pack.decisions: ${chosen.length} open decisions; name one with --decision <file>#<id>`]);
     }
-    return mapDecisionPackDecision(chosen[0]!, str(input.project));
+    return mapDecisionPackDecision(chosen[0], str(input.project));
   }
   if (select) throw new DecisionCardError([`decision file: #${select} names a pack decision, but this file is not a pack`]);
   if (Array.isArray(input.options) && input.options.some((option) => isRecord(option) && "button" in option)) {
@@ -418,46 +418,48 @@ export function mapDecisionPackDecision(decision: Record<string, unknown>, proje
   if (recommended.length !== 1) problems.push(`decision.options: exactly one option needs recommended: true (found ${recommended.length})`);
   const door = decision.door === "one_way" || decision.door === "two_way" ? decision.door : undefined;
   if (!door) problems.push("decision.door: must be one_way or two_way");
+  if (!door || problems.length) throw new DecisionCardError(problems);
   const gate = str(decision.gate) ?? "none";
   const pickKey = str(recommended[0]?.key);
   const options = rawOptions.map((option) => {
     const key = str(option.key) as DecisionKey;
     const shots = Array.isArray(option.shots) ? option.shots.filter(isRecord) : [];
     const shot = shots.find((candidate) => candidate.role === `option-${key}`) ?? shots[0];
-    const px = Array.isArray(shot?.px) && shot!.px.length === 2 ? shot!.px as number[] : undefined;
+    const path = str(shot?.path);
+    const px = Array.isArray(shot?.px) && shot.px.length === 2 ? shot.px as number[] : undefined;
     const callouts = Array.isArray(shot?.callouts)
-      ? shot!.callouts.filter(isRecord).map((callout) => ({ n: callout.n as number, box: callout.box as DecisionCallout["box"], note: String(callout.note ?? "") }))
+      ? shot.callouts.filter(isRecord).map((callout) => ({ n: callout.n as number, box: callout.box as DecisionCallout["box"], note: String(callout.note ?? "") }))
       : undefined;
     return {
       key,
       label: str(option.button) ?? "",
       result: str(option.result) ?? "",
       undo: (option.undo === "hard" ? "hard" : "easy") as DecisionUndo,
-      ...(shot && str(shot.path) ? { picture: {
-        path: str(shot.path)!,
+      ...(path ? { picture: {
+        path,
         ...(px ? { width: px[0], height: px[1] } : {}),
         ...(callouts?.length ? { callouts } : {}),
       } } : {}),
     };
   });
   const history = isRecord(decision.history_check) ? decision.history_check : undefined;
+  const quote = str(history?.quote);
   const defaultKey = str(decision.default_key);
   const detailParts = [str(decision.details_md), str(decision.impact) && `Impact: ${str(decision.impact)}`, str(decision.unknowns) && `Unknowns: ${str(decision.unknowns)}`]
     .filter((part): part is string => Boolean(part));
-  if (problems.length) throw new DecisionCardError(problems);
   return {
     kind: "decision",
     version: DECISION_CARD_VERSION,
     question: str(decision.title) ?? "",
     pick: { key: pickKey as DecisionKey, why: stripRecommendation(str(decision.bluf) ?? "", pickKey) },
     options,
-    door: door!,
+    door,
     // decision-pack never defaults a gated item; neither do we.
     ...(defaultKey && door === "two_way" && gate === "none" ? { defaultKey: defaultKey as DecisionKey } : {}),
     ...(str(decision.cost_of_wait) ? { costOfWait: str(decision.cost_of_wait) } : {}),
     ...(detailParts.length ? { details: detailParts.join("\n\n") } : {}),
-    ...(history?.result === "doubtful" && str(history.quote) ? { alreadyDecided: {
-      quote: str(history.quote)!,
+    ...(history?.result === "doubtful" && quote ? { alreadyDecided: {
+      quote,
       at: str(history.quote_date_local) ?? str(history.at) ?? "",
       ...(isKey(history.quote_choice_key) ? { key: history.quote_choice_key } : {}),
     } } : {}),

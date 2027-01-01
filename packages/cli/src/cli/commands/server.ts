@@ -1,7 +1,5 @@
-import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -11,7 +9,6 @@ import {
   resolveScoutWebNamedHostname,
   resolveWebPort,
   resolveOpenScoutLocalEdgeDirectory,
-  resolveOpenScoutScoutHome,
 } from "@openscout/runtime/config";
 import {
   buildOpenScoutLocalEdgeMdnsCommands,
@@ -23,11 +20,10 @@ import {
   type ScoutLocalEdgeTrustReport,
 } from "@openscout/runtime/daemon";
 import { readTailscaleSelfWebHostsSync } from "@openscout/runtime/mesh";
-import { resolveLegacyWebEntry, resolveInstalledWebFullClient } from "@openscout/runtime/client";
+import { resolveLegacyWebEntry } from "@openscout/runtime/client";
 import {
   resolveBunExecutable as resolveResolvedBunExecutable,
 } from "@openscout/runtime/harnesses";
-import { resolveOpenScoutSetupContextRoot } from "@openscout/runtime/setup";
 
 import { readScoutBrokerNode } from "../../lib/core/broker/transport.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
@@ -44,8 +40,6 @@ import {
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
-
-type ScoutServerMode = "openscout-web";
 type ScoutServerAction = "start" | "restart" | "open" | "caddyfile" | "edge" | "trust";
 
 export type ScoutWebControlStatus = {
@@ -61,27 +55,11 @@ export type ScoutWebControlStatus = {
 
 // Allow the owned child to drain (10s), force-exit (2s), and become ready (15s).
 const SERVER_CONTROL_TIMEOUT_MS = 45_000;
-const SERVER_OPEN_TIMEOUT_MS = 15_000;
-const SERVER_HEALTH_TIMEOUT_MS = 1_500;
 
 type ScoutFetch = (
   input: string | URL | Request,
   init?: RequestInit,
 ) => Promise<Response>;
-
-type ScoutServerHealth = {
-  ok: true;
-  surface: "control-plane" | "openscout-web";
-  currentDirectory: string;
-  brokerUrl?: string;
-};
-
-type ScoutServerOpenResult = {
-  url: string;
-  port: number;
-  mode: ScoutServerMode;
-  reusedExistingServer: boolean;
-};
 
 export function renderServerCommandHelp(): string {
   return [
@@ -151,161 +129,49 @@ export function resolveScoutControlPlaneWebServerEntry(): string {
   );
 }
 
-function parseServerFlags(args: string[]): {
-  env: Record<string, string>;
-  openPath: string;
-  openPathSpecified: boolean;
-} {
-  const env: Record<string, string> = {};
-  let openPath = "/";
-  let openPathSpecified = false;
+const serverEnvFlags = new Map([
+  ["--port", "OPENSCOUT_WEB_PORT"],
+  ["--host", "OPENSCOUT_WEB_HOST"],
+  ["--local-name", "OPENSCOUT_WEB_LOCAL_NAME"],
+  ["--static-root", "OPENSCOUT_WEB_STATIC_ROOT"],
+  ["--vite-url", "OPENSCOUT_WEB_VITE_URL"],
+  ["--public-origin", "OPENSCOUT_WEB_PUBLIC_ORIGIN"],
+  ["--advertised-host", "OPENSCOUT_WEB_ADVERTISED_HOST"],
+  ["--trusted-host", "OPENSCOUT_WEB_TRUSTED_HOSTS"],
+  ["--trusted-origin", "OPENSCOUT_WEB_TRUSTED_ORIGINS"],
+  ["--cwd", "OPENSCOUT_SETUP_CWD"],
+]);
 
+function parseServerFlags(args: string[]) {
+  const env: Record<string, string> = {};
+  let openPath: string | undefined;
   for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--port") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--port requires a value");
-      env.OPENSCOUT_WEB_PORT = v;
-      continue;
-    }
-    if (a === "--host") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--host requires a value");
-      env.OPENSCOUT_WEB_HOST = v;
-      continue;
-    }
-    if (a === "--local-name") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--local-name requires a value");
-      env.OPENSCOUT_WEB_LOCAL_NAME = v;
-      continue;
-    }
-    if (a === "--static") {
+    const arg = args[i];
+    if (arg === "--static") {
       env.NODE_ENV = "production";
       continue;
     }
-    if (a === "--static-root") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--static-root requires a value");
-      env.OPENSCOUT_WEB_STATIC_ROOT = v;
+    if (arg === "--http" || arg === "--https" || arg === "--both") {
+      env.OPENSCOUT_WEB_EDGE_SCHEME = arg.slice(2);
       continue;
     }
-    if (a === "--vite-url") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--vite-url requires a value");
-      env.OPENSCOUT_WEB_VITE_URL = v;
-      continue;
-    }
-    if (a === "--public-origin") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--public-origin requires a value");
-      env.OPENSCOUT_WEB_PUBLIC_ORIGIN = v;
-      continue;
-    }
-    if (a === "--http") {
-      env.OPENSCOUT_WEB_EDGE_SCHEME = "http";
-      continue;
-    }
-    if (a === "--https") {
-      env.OPENSCOUT_WEB_EDGE_SCHEME = "https";
-      continue;
-    }
-    if (a === "--both") {
-      env.OPENSCOUT_WEB_EDGE_SCHEME = "both";
-      continue;
-    }
-    if (a === "--advertised-host") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--advertised-host requires a value");
-      env.OPENSCOUT_WEB_ADVERTISED_HOST = v;
-      continue;
-    }
-    if (a === "--trusted-host") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--trusted-host requires a value");
-      appendEnvList(env, "OPENSCOUT_WEB_TRUSTED_HOSTS", v);
-      continue;
-    }
-    if (a === "--trusted-origin") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--trusted-origin requires a value");
-      appendEnvList(env, "OPENSCOUT_WEB_TRUSTED_ORIGINS", v);
-      continue;
-    }
-    if (a === "--cwd") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--cwd requires a value");
-      env.OPENSCOUT_SETUP_CWD = v;
-      continue;
-    }
-    if (a === "--path") {
-      const v = args[++i];
-      if (!v) throw new ScoutCliError("--path requires a value");
-      openPath = v;
-      openPathSpecified = true;
-      continue;
-    }
-    if (a.startsWith("--port=")) {
-      env.OPENSCOUT_WEB_PORT = a.slice("--port=".length);
-      continue;
-    }
-    if (a.startsWith("--host=")) {
-      env.OPENSCOUT_WEB_HOST = a.slice("--host=".length);
-      continue;
-    }
-    if (a.startsWith("--local-name=")) {
-      env.OPENSCOUT_WEB_LOCAL_NAME = a.slice("--local-name=".length);
-      continue;
-    }
-    if (a.startsWith("--static-root=")) {
-      env.OPENSCOUT_WEB_STATIC_ROOT = a.slice("--static-root=".length);
-      continue;
-    }
-    if (a.startsWith("--vite-url=")) {
-      env.OPENSCOUT_WEB_VITE_URL = a.slice("--vite-url=".length);
-      continue;
-    }
-    if (a.startsWith("--public-origin=")) {
-      env.OPENSCOUT_WEB_PUBLIC_ORIGIN = a.slice("--public-origin=".length);
-      continue;
-    }
-    if (a.startsWith("--edge-scheme=")) {
-      const v = a.slice("--edge-scheme=".length);
-      if (v !== "http" && v !== "https" && v !== "both") {
+    const [flag, inline] = splitFlag(arg);
+    if (flag === "--edge-scheme" && inline !== undefined) {
+      if (inline !== "http" && inline !== "https" && inline !== "both") {
         throw new ScoutCliError("--edge-scheme must be http, https, or both");
       }
-      env.OPENSCOUT_WEB_EDGE_SCHEME = v;
+      env.OPENSCOUT_WEB_EDGE_SCHEME = inline;
       continue;
     }
-    if (a.startsWith("--advertised-host=")) {
-      env.OPENSCOUT_WEB_ADVERTISED_HOST = a.slice("--advertised-host=".length);
-      continue;
-    }
-    if (a.startsWith("--trusted-host=")) {
-      appendEnvList(env, "OPENSCOUT_WEB_TRUSTED_HOSTS", a.slice("--trusted-host=".length));
-      continue;
-    }
-    if (a.startsWith("--trusted-origin=")) {
-      appendEnvList(env, "OPENSCOUT_WEB_TRUSTED_ORIGINS", a.slice("--trusted-origin=".length));
-      continue;
-    }
-    if (a.startsWith("--cwd=")) {
-      env.OPENSCOUT_SETUP_CWD = a.slice("--cwd=".length);
-      continue;
-    }
-    if (a.startsWith("--path=")) {
-      openPath = a.slice("--path=".length);
-      openPathSpecified = true;
-      continue;
-    }
-    throw new ScoutCliError(`unknown option: ${a}`);
+    const key = serverEnvFlags.get(flag);
+    if (!key && flag !== "--path") throw new ScoutCliError(`unknown option: ${arg}`);
+    const value = inline ?? args[++i];
+    if (inline === undefined && !value) throw new ScoutCliError(`${flag} requires a value`);
+    if (!key) openPath = value;
+    else if ((flag === "--trusted-host" || flag === "--trusted-origin") && env[key]) env[key] += `,${value}`;
+    else env[key] = value;
   }
-
-  return { env, openPath, openPathSpecified };
-}
-
-function appendEnvList(env: Record<string, string>, key: string, value: string): void {
-  env[key] = env[key] ? `${env[key]},${value}` : value;
+  return { env, openPath };
 }
 
 function splitEnvList(value: string | undefined): string[] {
@@ -357,10 +223,6 @@ function assertBrokerManagedLifecycleFlags(
   }
 }
 
-function resolveBundledStaticClientRoot(entry: string, _mode: ScoutServerMode): string | null {
-  return resolveInstalledWebFullClient(SCOUT_APP_VERSION);
-}
-
 export function resolveBunExecutable(env: NodeJS.ProcessEnv): string {
   const bun = resolveResolvedBunExecutable(env);
   if (bun) {
@@ -368,45 +230,6 @@ export function resolveBunExecutable(env: NodeJS.ProcessEnv): string {
   }
 
   throw new ScoutCliError("Unable to locate Bun. Install Bun (https://bun.sh) or set OPENSCOUT_BUN_BIN.");
-}
-
-function buildMergedServerEnv(entry: string, mode: ScoutServerMode, flagEnv: Record<string, string>): NodeJS.ProcessEnv {
-  const bundledStaticClientRoot = resolveBundledStaticClientRoot(entry, mode);
-  const autoEnv: Record<string, string> = {};
-  const wantsVite = Boolean(flagEnv.OPENSCOUT_WEB_VITE_URL ?? process.env.OPENSCOUT_WEB_VITE_URL);
-  if (!wantsVite) {
-    const mergedForLookup = { ...process.env, ...flagEnv } as NodeJS.ProcessEnv;
-    const staticClientRoot = bundledStaticClientRoot;
-    if (staticClientRoot) {
-      autoEnv.NODE_ENV = "production";
-      autoEnv.OPENSCOUT_WEB_STATIC_ROOT = staticClientRoot;
-    }
-  }
-  if (flagEnv.SCOUT_WEB_PORT) {
-    autoEnv.OPENSCOUT_WEB_PORT = flagEnv.SCOUT_WEB_PORT;
-  }
-  if (
-    !flagEnv.OPENSCOUT_WEB_HOST
-    && !process.env.OPENSCOUT_WEB_HOST?.trim()
-    && !process.env.SCOUT_WEB_HOST?.trim()
-  ) {
-    autoEnv.OPENSCOUT_WEB_HOST = "127.0.0.1";
-  }
-  if (flagEnv.OPENSCOUT_WEB_HOST && flagEnv.OPENSCOUT_WEB_HOST !== "127.0.0.1" && flagEnv.OPENSCOUT_WEB_HOST !== "localhost" && flagEnv.OPENSCOUT_WEB_HOST !== "::1") {
-    autoEnv.OPENSCOUT_WEB_ALLOW_LAN = "1";
-  }
-  if (flagEnv.OPENSCOUT_SETUP_CWD) {
-    autoEnv.OPENSCOUT_SETUP_CWD = flagEnv.OPENSCOUT_SETUP_CWD;
-  }
-  const mergedEnv = { ...process.env, ...autoEnv, ...flagEnv } as NodeJS.ProcessEnv;
-  const trustedHosts = appendEnvListValues(
-    mergedEnv.OPENSCOUT_WEB_TRUSTED_HOSTS,
-    readTailscaleSelfWebHostsSync(),
-  );
-  if (trustedHosts) {
-    mergedEnv.OPENSCOUT_WEB_TRUSTED_HOSTS = trustedHosts;
-  }
-  return mergedEnv;
 }
 
 export async function withLiveBrokerInternalUrl(env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
@@ -426,69 +249,21 @@ export async function withLiveBrokerInternalUrl(env: NodeJS.ProcessEnv): Promise
   };
 }
 
-function normalizedUrl(value: string | undefined | null): string | null {
-  const trimmed = value?.trim();
-  if (!trimmed) return null;
-  try {
-    return new URL(trimmed).toString();
-  } catch {
-    return trimmed;
-  }
-}
-
-function brokerUrlMatches(actual: string | undefined, expected: string | undefined): boolean {
-  const expectedUrl = normalizedUrl(expected);
-  if (!expectedUrl) return true;
-  const actualUrl = normalizedUrl(actual);
-  return !actualUrl || actualUrl === expectedUrl;
-}
-
 function parseServerSelection(args: string[]): {
   action: ScoutServerAction;
   flagArgs: string[];
 } {
-  if (args[0] === "start") {
-    return {
-      action: "start",
-      flagArgs: args.slice(1),
-    };
-  }
-  if (args[0] === "restart") {
-    return {
-      action: "restart",
-      flagArgs: args.slice(1),
-    };
-  }
-  if (args[0] === "open") {
-    return {
-      action: "open",
-      flagArgs: args.slice(1),
-    };
-  }
-  if (args[0] === "caddyfile") {
-    return {
-      action: "caddyfile",
-      flagArgs: args.slice(1),
-    };
-  }
-  if (args[0] === "edge") {
-    return {
-      action: "edge",
-      flagArgs: args.slice(1),
-    };
-  }
-  if (args[0] === "trust") {
-    return {
-      action: "trust",
-      flagArgs: args.slice(1),
-    };
-  }
-  if (args[0] === "control-plane") {
-    const sub = args[1] === "start" || args[1] === "open" ? args[1] : "start";
-    return {
-      action: sub,
-      flagArgs: args.slice(2),
-    };
+  const [action, ...flagArgs] = args;
+  switch (action) {
+    case "start":
+    case "restart":
+    case "open":
+    case "caddyfile":
+    case "edge":
+    case "trust":
+      return { action, flagArgs };
+    case "control-plane":
+      return { action: args[1] === "open" ? "open" : "start", flagArgs: args.slice(2) };
   }
   throw new ScoutCliError(`unknown subcommand: ${args[0]} (try: scout server open)`);
 }
@@ -544,30 +319,6 @@ function resolveServerLocalEdgeConfig(env: NodeJS.ProcessEnv): OpenScoutLocalEdg
   });
 }
 
-function resolveExpectedCurrentDirectory(env: NodeJS.ProcessEnv): string {
-  return resolveOpenScoutSetupContextRoot({
-    env,
-    fallbackDirectory: process.cwd(),
-  });
-}
-
-function renderModeLabel(mode: ScoutServerMode): string {
-  return "Scout web";
-}
-
-function renderSurfaceLabel(surface: ScoutServerHealth["surface"]): string {
-  switch (surface) {
-    case "control-plane":
-      return "control-plane";
-    case "openscout-web":
-      return "@openscout/web";
-  }
-}
-
-function renderServerOpenResult(result: ScoutServerOpenResult): string {
-  return `Opened Scout web at ${result.url}${result.reusedExistingServer ? "" : " (started server)"}`;
-}
-
 function renderLocalEdgeTrustResult(result: ScoutLocalEdgeTrustReport): string {
   const lines = [
     "Scout local HTTPS trust",
@@ -581,14 +332,6 @@ function renderLocalEdgeTrustResult(result: ScoutLocalEdgeTrustReport): string {
   return lines.join("\n");
 }
 
-function isCurrentScoutWebSurface(surface: ScoutServerHealth["surface"]): boolean {
-  return surface === "openscout-web" || surface === "control-plane";
-}
-
-function healthUrlForPort(port: number): URL {
-  return new URL(`/api/health`, `http://127.0.0.1:${port}`);
-}
-
 export function resolveServerBrowserUrl(env: NodeJS.ProcessEnv, port: number, openPath: string): string {
   const publicOrigin = env.OPENSCOUT_WEB_PUBLIC_ORIGIN?.trim();
   const portalHost = env.OPENSCOUT_WEB_PORTAL_HOST?.trim() || "scout.local";
@@ -596,62 +339,6 @@ export function resolveServerBrowserUrl(env: NodeJS.ProcessEnv, port: number, op
     ? publicOrigin.replace(/\/+$/, "")
     : `http://${resolveScoutWebNamedHostname(portalHost)}:${port}`;
   return new URL(normalizeServerOpenPath(openPath), base).toString();
-}
-
-async function probeScoutServer(port: number): Promise<
-  | { status: "healthy"; health: ScoutServerHealth }
-  | { status: "unreachable" }
-  | { status: "non-scout"; statusCode: number | null }
-> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), SERVER_HEALTH_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(healthUrlForPort(port), {
-      headers: { accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      return {
-        status: "non-scout",
-        statusCode: response.status,
-      };
-    }
-
-    let body: Partial<ScoutServerHealth>;
-    try {
-      body = await response.json() as Partial<ScoutServerHealth>;
-    } catch {
-      return {
-        status: "non-scout",
-        statusCode: response.status,
-      };
-    }
-
-    if (
-      body.ok === true
-      && (body.surface === "control-plane" || body.surface === "openscout-web")
-      && typeof body.currentDirectory === "string"
-    ) {
-      return {
-        status: "healthy",
-        health: {
-          ok: true,
-          surface: body.surface,
-          currentDirectory: body.currentDirectory,
-          brokerUrl: typeof body.brokerUrl === "string" ? body.brokerUrl : undefined,
-        },
-      };
-    }
-    return {
-      status: "non-scout",
-      statusCode: response.status,
-    };
-  } catch {
-    return { status: "unreachable" };
-  } finally {
-    clearTimeout(timeout);
-  }
 }
 
 async function openBrowser(url: string): Promise<void> {
@@ -687,12 +374,6 @@ async function openBrowser(url: string): Promise<void> {
       resolvePromise();
     });
   });
-}
-
-function resolveScoutWebServerLogPath(): string {
-  const dir = join(resolveOpenScoutScoutHome(), "logs");
-  mkdirSync(dir, { recursive: true });
-  return join(dir, "web-server.log");
 }
 
 function resolveScoutLocalEdgeCaddyfilePath(): string {
@@ -793,133 +474,6 @@ async function runScoutLocalEdge(env: NodeJS.ProcessEnv): Promise<void> {
   });
 }
 
-async function spawnDetachedServer(entry: string, env: NodeJS.ProcessEnv): Promise<void> {
-  const bunExecutable = resolveBunExecutable(env);
-  const logPath = resolveScoutWebServerLogPath();
-  const logFd = openSync(logPath, "a");
-
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn(
-      bunExecutable,
-      ["run", entry],
-      {
-        detached: true,
-        stdio: ["ignore", logFd, logFd],
-        env,
-        windowsHide: true,
-      },
-    );
-    child.once("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") {
-        rejectPromise(
-          new ScoutCliError(
-            "`bun` was not found on PATH. Install Bun (https://bun.sh) to run scout server.",
-          ),
-        );
-        return;
-      }
-      rejectPromise(error);
-    });
-    child.once("spawn", () => {
-      child.unref();
-      resolvePromise();
-    });
-  });
-}
-
-async function waitForScoutServer(
-  port: number,
-  mode: ScoutServerMode,
-  expectedCurrentDirectory: string,
-  expectedBrokerUrl?: string,
-): Promise<void> {
-  const deadline = Date.now() + SERVER_OPEN_TIMEOUT_MS;
-
-  while (Date.now() < deadline) {
-    const probe = await probeScoutServer(port);
-    if (probe.status === "healthy") {
-      const actualCurrentDirectory = resolve(probe.health.currentDirectory);
-      if (!isCurrentScoutWebSurface(probe.health.surface)) {
-        throw new ScoutCliError(
-          `port ${port} is serving Scout ${renderSurfaceLabel(probe.health.surface)}, not ${renderModeLabel(mode)}.`,
-        );
-      }
-      if (actualCurrentDirectory !== expectedCurrentDirectory) {
-        throw new ScoutCliError(
-          `port ${port} is already serving Scout for ${actualCurrentDirectory}, not ${expectedCurrentDirectory}.`,
-        );
-      }
-      if (!brokerUrlMatches(probe.health.brokerUrl, expectedBrokerUrl)) {
-        throw new ScoutCliError(
-          `port ${port} is serving Scout with broker ${probe.health.brokerUrl}, not ${expectedBrokerUrl}. Restart the Scout web server.`,
-        );
-      }
-      return;
-    }
-    if (probe.status === "non-scout") {
-      throw new ScoutCliError(`port ${port} is already serving another HTTP app or an older Scout server; choose a different --port.`);
-    }
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 250));
-  }
-
-  throw new ScoutCliError(
-    `timed out waiting for ${renderModeLabel(mode)} on port ${port}; check ${resolveScoutWebServerLogPath()} for the child process output`,
-  );
-}
-
-async function openScoutServer(options: {
-  entry: string;
-  mode: ScoutServerMode;
-  env: NodeJS.ProcessEnv;
-  openPath: string;
-}): Promise<ScoutServerOpenResult> {
-  const port = resolveServerPort(options.env);
-  const expectedCurrentDirectory = resolveExpectedCurrentDirectory(options.env);
-  const expectedBrokerUrl = options.env.OPENSCOUT_BROKER_INTERNAL_URL?.trim();
-  const browserUrl = resolveServerBrowserUrl(options.env, port, options.openPath);
-  const probe = await probeScoutServer(port);
-
-  if (probe.status === "healthy") {
-    const actualCurrentDirectory = resolve(probe.health.currentDirectory);
-    if (!isCurrentScoutWebSurface(probe.health.surface)) {
-      throw new ScoutCliError(
-        `port ${port} is already serving Scout ${renderSurfaceLabel(probe.health.surface)}, not ${renderModeLabel(options.mode)}.`,
-      );
-    }
-    if (actualCurrentDirectory !== expectedCurrentDirectory) {
-      throw new ScoutCliError(
-        `port ${port} is already serving Scout for ${actualCurrentDirectory}, not ${expectedCurrentDirectory}.`,
-      );
-    }
-    if (!brokerUrlMatches(probe.health.brokerUrl, expectedBrokerUrl)) {
-      throw new ScoutCliError(
-        `port ${port} is already serving Scout with broker ${probe.health.brokerUrl}, not ${expectedBrokerUrl}. Restart the Scout web server.`,
-      );
-    }
-    await openBrowser(browserUrl);
-    return {
-      url: browserUrl,
-      port,
-      mode: options.mode,
-      reusedExistingServer: true,
-    };
-  }
-
-  if (probe.status === "non-scout") {
-    throw new ScoutCliError(`port ${port} is already serving another HTTP app or an older Scout server; choose a different --port.`);
-  }
-
-  await spawnDetachedServer(options.entry, options.env);
-  await waitForScoutServer(port, options.mode, expectedCurrentDirectory, expectedBrokerUrl);
-  await openBrowser(browserUrl);
-  return {
-    url: browserUrl,
-    port,
-    mode: options.mode,
-    reusedExistingServer: false,
-  };
-}
-
 export async function requestScoutWebControl(
   action: "start" | "restart",
   options: {
@@ -962,7 +516,8 @@ export function parseServerUseArgs(args: string[], cwd: string): WebServerChoice
   let from = cwd;
   let dryRun = false;
   for (let index = 0; index < args.length; index += 1) {
-    const [flag, inline] = args[index]!.startsWith("--") ? splitFlag(args[index]!) : [args[index]!, undefined];
+    const arg = args[index];
+    const [flag, inline] = arg.startsWith("--") ? splitFlag(arg) : [arg, undefined];
     if (flag === "--dry-run" && inline === undefined) {
       dryRun = true;
     } else if (flag === "--path" || flag === "--cwd") {
@@ -1057,139 +612,36 @@ export async function runServerCommand(
   }
 
   const selection = parseServerSelection(args);
-  const { env: flagEnv, openPath, openPathSpecified } = parseServerFlags(selection.flagArgs);
-  assertBrokerManagedLifecycleFlags(selection.action, flagEnv, openPathSpecified);
+  const { env: flagEnv, openPath } = parseServerFlags(selection.flagArgs);
+  assertBrokerManagedLifecycleFlags(selection.action, flagEnv, openPath !== undefined);
   const mergedEnv = buildServerCommandEnv(flagEnv);
 
-  if (selection.action === "open") {
-    const status = await requestScoutWebControl("start");
-    const browserUrl = resolveServerBrowserUrl(mergedEnv, status.port, openPath);
-    await openBrowser(browserUrl);
-    context.output.writeText(`Opened Scout web at ${browserUrl} (${status.managed ? "broker-managed" : "already running outside broker management"}).`);
-    return;
-  }
-
-  if (selection.action === "caddyfile") {
-    context.output.writeText(renderOpenScoutCaddyfile(resolveServerLocalEdgeConfig(mergedEnv)));
-    return;
-  }
-
-  if (selection.action === "edge") {
-    await runScoutLocalEdge(mergedEnv);
-    return;
-  }
-
-  if (selection.action === "trust") {
-    context.output.writeText(renderLocalEdgeTrustResult(ensureScoutLocalEdgeTrust({ env: mergedEnv })));
-    return;
-  }
-
-  if (selection.action === "restart") {
-    const status = await requestScoutWebControl("restart");
-    context.output.writeText(renderServerControlResult("restart", status));
-    return;
-  }
-  const status = await requestScoutWebControl("start");
-  context.output.writeText(renderServerControlResult("start", status));
-}
-
-type ScoutServerWebControlStatus = {
-  ok: boolean;
-  running: boolean;
-  starting: boolean;
-  webUrl: string | null;
-  port: number | null;
-  pid: number | null;
-  error?: string | null;
-};
-
-type ScoutServerRestartResult = {
-  webUrl: string | null;
-  port: number | null;
-  previousPid: number | null;
-  newPid: number | null;
-  drainMs: number;
-  totalMs: number;
-};
-
-async function fetchWebControlStatus(): Promise<ScoutServerWebControlStatus> {
-  const brokerUrl = resolveScoutBrokerUrl();
-  const response = await fetch(new URL("/v1/web/status", brokerUrl));
-  if (!response.ok) {
-    throw new ScoutCliError(`broker web control endpoint returned HTTP ${response.status}`);
-  }
-  return await response.json() as ScoutServerWebControlStatus;
-}
-
-async function waitForWebControl(
-  predicate: (status: ScoutServerWebControlStatus) => boolean,
-  timeoutMs: number,
-  intervalMs = 150,
-): Promise<ScoutServerWebControlStatus> {
-  const deadline = Date.now() + timeoutMs;
-  let last: ScoutServerWebControlStatus | null = null;
-  while (Date.now() < deadline) {
-    last = await fetchWebControlStatus().catch(() => last);
-    if (last && predicate(last)) return last;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  if (!last) {
-    throw new ScoutCliError("broker web control endpoint did not respond within the timeout");
-  }
-  return last;
-}
-
-async function restartScoutWebServer(): Promise<ScoutServerRestartResult> {
-  const started = Date.now();
-  const before = await fetchWebControlStatus().catch(() => null);
-  if (!before || !before.pid) {
-    throw new ScoutCliError(
-      "Scout web server is not running under the broker service - start it with `scout server start`.",
-    );
-  }
-  const previousPid = before.pid;
-
-  try {
-    process.kill(previousPid, "SIGTERM");
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EPERM") {
-      throw new ScoutCliError(`not permitted to signal pid ${previousPid}`);
+  const { action } = selection;
+  switch (action) {
+    case "open": {
+      const status = await requestScoutWebControl("start");
+      const browserUrl = resolveServerBrowserUrl(mergedEnv, status.port, openPath ?? "/");
+      await openBrowser(browserUrl);
+      context.output.writeText(`Opened Scout web at ${browserUrl} (${status.managed ? "broker-managed" : "already running outside broker management"}).`);
+      return;
     }
-    if (code === "ESRCH") {
-      // Already gone — let the broker bring it back.
-    } else {
-      throw error;
-    }
+    case "caddyfile":
+      context.output.writeText(renderOpenScoutCaddyfile(resolveServerLocalEdgeConfig(mergedEnv)));
+      return;
+    case "edge":
+      return runScoutLocalEdge(mergedEnv);
+    case "trust":
+      context.output.writeText(renderLocalEdgeTrustResult(ensureScoutLocalEdgeTrust({ env: mergedEnv })));
+      return;
+    case "restart":
+    case "start":
+      context.output.writeText(renderServerControlResult(action, await requestScoutWebControl(action)));
+      return;
+    default:
+      return assertNever(action);
   }
-
-  const drained = await waitForWebControl(
-    (status) => status.pid === null || status.pid !== previousPid,
-    12_000,
-  );
-  const drainMs = Date.now() - started;
-
-  const respawned = drained.pid && drained.pid !== previousPid
-    ? drained
-    : await waitForWebControl((status) => status.running && status.pid !== null && status.pid !== previousPid, 15_000);
-
-  return {
-    webUrl: respawned.webUrl,
-    port: respawned.port,
-    previousPid,
-    newPid: respawned.pid,
-    drainMs,
-    totalMs: Date.now() - started,
-  };
 }
 
-function renderServerRestartResult(value: ScoutServerRestartResult): string {
-  return [
-    `Restarted Scout web server`,
-    `  Previous PID: ${value.previousPid}`,
-    `  New PID:      ${value.newPid ?? "(unknown)"}`,
-    `  URL:          ${value.webUrl ?? "(unknown)"}`,
-    `  Drain:        ${value.drainMs}ms`,
-    `  Total:        ${value.totalMs}ms`,
-  ].join("\n");
+function assertNever(action: never): never {
+  throw new ScoutCliError(`unknown server action: ${action}`);
 }

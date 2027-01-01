@@ -328,7 +328,7 @@ function verificationItem(checkpoint: WorkTaskCheckpoint, latest: WorkTaskCheckp
   const { counts, checks, revision } = review.model;
   const failed = checks.filter((check) => check.status === "failed").map((check) => check.label);
   const unbound = checks.filter((check) => check.atHead !== true || revision.dirty).length;
-  const earlier = Boolean(latest.headCommit) && revision.head !== latest.headCommit;
+  const newerHead = revision.head !== latest.headCommit && latest.headCommit;
   return {
     ...base,
     detail: clip([
@@ -338,12 +338,12 @@ function verificationItem(checkpoint: WorkTaskCheckpoint, latest: WorkTaskCheckp
       ".",
       failed.length ? ` Failed: ${failed.slice(0, 3).join("; ")}${failed.length > 3 ? ` and ${failed.length - 3} more` : ""}.` : "",
       unbound ? ` ${unbound} of ${counts.total} ${unbound === 1 ? "has" : "have"} no clean revision binding.` : "",
-      earlier ? ` The latest checkpoint is at ${shortCommit(latest.headCommit!)}, so these checks are for earlier code.`
+      newerHead ? ` The latest checkpoint is at ${shortCommit(newerHead)}, so these checks are for earlier code.`
         : checkpoint.id !== latest.id ? " These checks come from an earlier checkpoint."
         : !latest.headCommit ? " The task has no confirmed head." : "",
     ].join("")),
     ref: { ...checkpointRef(checkpoint), headCommit: revision.head },
-    ...(earlier ? { earlierHead: true as const } : {}),
+    ...(newerHead ? { earlierHead: true as const } : {}),
   };
 }
 

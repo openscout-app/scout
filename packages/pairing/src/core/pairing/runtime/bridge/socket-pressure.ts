@@ -27,7 +27,7 @@ export function socketPressure<T extends string | Uint8Array = string | Uint8Arr
     blocked = undefined;
     release?.();
     release = undefined;
-    if (!closed && canPause) socket.resume!();
+    if (!closed && canPause) socket.resume?.();
   }
 
   return {
@@ -37,7 +37,7 @@ export function socketPressure<T extends string | Uint8Array = string | Uint8Arr
       socket.send(data);
       if (blocked || amount() < high) return;
       blocked = new Promise<void>((resolve) => { release = resolve; });
-      if (canPause) socket.pause!();
+      if (canPause) socket.pause?.();
       // Client WebSockets have bufferedAmount but no server drain callback.
       if (!socket.getBufferedAmount) timer = setInterval(drain, 20);
     },

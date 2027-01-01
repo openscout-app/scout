@@ -57,11 +57,12 @@ export async function loadScoutCoreReport(input: {
         error: error instanceof Error ? error.message : String(error) };
     }
   }
-  return buildCoreServiceReport({ target, health, harnesses: input.catalog?.entries.map(entry =>
+  const { catalog } = input;
+  return buildCoreServiceReport({ target, health, harnesses: catalog?.entries.map(entry =>
     describeCoreHarnessPresence({ harness: entry.harness, observation: {
       binaryPath: entry.readinessReport.binaryPath ?? null,
       source: entry.readinessReport.binarySource ?? "local catalog",
-      observedAt: input.catalog!.generatedAt,
+      observedAt: catalog.generatedAt,
     } }),
   ) });
 }

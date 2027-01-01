@@ -272,7 +272,7 @@ describe("BrowserRouter", () => {
     expect(receipt).toMatchObject({ ok: true, adapter: "scout-companion", mode: "regular", title: "OpenScout" });
     expect(receipt.data).toMatchObject({ profile: "Scout", profileScope: "scout-scoped" });
     expect(sent[0]).toMatchObject({ browser: "chrome-scout", profileRole: "scout", action: "open", url: "https://openscout.app" });
-    expect(sent[0]!.allowPersonalProfile).toBeUndefined();
+    expect(sent[0].allowPersonalProfile).toBeUndefined();
 
     // The role alone cannot prove a requested directory. Avoid sending the command at all.
     for (const profile of ["Scout", "Scout-Staging"]) {
@@ -332,7 +332,7 @@ describe("BrowserRouter", () => {
             return Response.json({ ok: true, profileRole: "scout", screenshot: { format: "png", captureId: "cap-1", chunks: 2 } });
           }
           const parts = [Buffer.from("png-").toString("base64").slice(0, 4), Buffer.from("png-").toString("base64").slice(4)];
-          return Response.json({ ok: true, profileRole: "scout", chunk: { captureId: body.captureId, index: body.index, data: parts[body.index!], last: body.index === 1 } });
+          return Response.json({ ok: true, profileRole: "scout", chunk: { captureId: body.captureId, index: body.index, data: parts[body.index], last: body.index === 1 } });
         }) as typeof fetch,
       });
       const big = join(dir, "big.png");

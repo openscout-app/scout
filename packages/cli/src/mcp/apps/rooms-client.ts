@@ -6,6 +6,7 @@
  * It answers "what's new": the five latest messages, or for chat status the
  * rooms this agent listens to. Replies go through the chat, not the card.
  */
+import { str } from "./ui-kit.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { channelRead, messagesPath, type ChannelQuery } from "./channel-read.ts";
 import { openCardLink } from "./work-link.ts";
@@ -26,10 +27,6 @@ let channel: ReturnType<typeof channelRead> = null;
 let refreshing = false;
 
 const card = new Card("Messages", draw);
-
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
 
 function when(m: Message): number | null {
   for (const key of ["createdAt", "ts", "at", "updatedAt"]) {
@@ -55,7 +52,7 @@ function messageRow(m: Message, showChannel: boolean): Row {
   };
 }
 
-function pick(sc: Record<string, any>): Kind {
+function pick(sc: Message): Kind {
   if (sc._operation === "room_read" || sc._operation === "room_convene" || sc.room || sc.roomId) return "room";
   if (sc.view === "chat_status" || sc.view === "chat_catch_up" || Array.isArray(sc.subscriptions)) return Array.isArray(sc.messages) ? "inbox" : "chat";
   if (Array.isArray(sc.items) && !Array.isArray(sc.messages)) return "feed";
@@ -77,7 +74,10 @@ async function refresh(): Promise<void> {
 
 function hydrate(result: CallToolResult, query?: ChannelQuery): void {
   ready = true;
-  const sc = (result.structuredContent ?? {}) as Record<string, any>;
+  const sc = (result.structuredContent ?? {}) as Message & {
+    subscriptions?: Message[]; rooms?: Message[]; chatStatus?: { subscriptions?: Message[] };
+    room?: Message & { messages?: Message[] }; items?: Message[]; messages?: Message[]; entries?: Message[];
+  };
   kind = query ? "channel" : pick(sc);
   conversationId = null;
   messages = messagesPath(sc.senderId);

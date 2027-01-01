@@ -126,8 +126,8 @@ export function parseChainArgs(args: string[]): ChainOptions {
     return { action };
   }
   if (action === "revoke" || action === "stop") {
-    if (rest.length !== 1 || rest[0]!.startsWith("--")) throw new ScoutCliError(`scout permissions chain ${action} needs one grant id (see scout permissions chain list)`);
-    return { action, id: rest[0]! };
+    if (rest.length !== 1 || rest[0].startsWith("--")) throw new ScoutCliError(`scout permissions chain ${action} needs one grant id (see scout permissions chain list)`);
+    return { action, id: rest[0] };
   }
   if (action !== "grant") throw new ScoutCliError(`unknown permissions chain command ${action}: use list, grant, revoke or stop`);
   let agent: string | undefined;
@@ -135,7 +135,7 @@ export function parseChainArgs(args: string[]): ChainOptions {
   let forMs: number | undefined;
   let outliveSession = false;
   for (let index = 0; index < rest.length; index += 1) {
-    const arg = rest[index]!;
+    const arg = rest[index];
     const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
     if (flag === "--outlive-session") { outliveSession = true; continue; }
     if (flag === "--level" || flag === "--for") {
@@ -169,7 +169,7 @@ function parse(args: string[]): Options | "help" {
   let local = false;
   const classifier: ClassifierOptions = {};
   for (let index = 0; index < rest.length; index += 1) {
-    const arg = rest[index]!;
+    const arg = rest[index];
     if (arg === "--json") continue;
     if (arg === "--local" && command === "advise") { local = true; continue; }
     if (command === "classifier") {

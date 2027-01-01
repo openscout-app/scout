@@ -12,11 +12,11 @@ import type { VercelBoardWireMessage } from "./wire.js";
 /** How many changed decisions status keeps. */
 const RECENT = 50;
 /** After Scout's own dispatch failed, wait this long before claiming the task again. */
-export const VERCEL_BOARD_DISPATCH_RETRY_MS = 30_000;
+const VERCEL_BOARD_DISPATCH_RETRY_MS = 30_000;
 /** Scout's own failed dispatches on one task before the operator decides. */
-export const VERCEL_BOARD_DISPATCH_MAX_FAILURES = 3;
+const VERCEL_BOARD_DISPATCH_MAX_FAILURES = 3;
 
-export interface VercelBoardDispatcherDeps {
+interface VercelBoardDispatcherDeps {
   /** The live connection's config. The dispatcher reads it on every pass, so a settings change applies at once. */
   config(): VercelBoardConnectionConfig;
   store: VercelBoardStore;
@@ -85,7 +85,7 @@ export class VercelBoardDispatcher {
     this.deps.store.declaredRoles(config.id).forEach((entry, rank) => {
       const agent = byId.get(entry.agentId) ?? { agentId: entry.agentId, roles: [], capabilities: [], roleRank: {} };
       agent.roles.push(entry.role);
-      agent.roleRank![entry.role] = rank;
+      (agent.roleRank ??= {})[entry.role] = rank;
       byId.set(entry.agentId, agent);
     });
     for (const [selector, agentIds] of Object.entries(config.dispatch?.capabilities ?? {})) {
@@ -100,6 +100,7 @@ export class VercelBoardDispatcher {
 
   private candidate(view: TaskView, agents: VercelBoardDispatchAgent[]): VercelBoardDispatchCandidate {
     const config = this.deps.config();
+    if (!view.task) throw new Error("Expected a Board task for dispatch");
     const latest = this.deps.store.latestCustody(config.id, view.id);
     const active = this.deps.store.activeCustody(config.id).some(row => row.taskId === view.id);
     const dispatchFailed = !!latest && latest.state === "settled" && latest.outcome === "released" && latest.epoch !== null
@@ -107,7 +108,7 @@ export class VercelBoardDispatcher {
     return {
       connection: config, channel: view.channel,
       task: { id: view.id, labels: view.labels, by: view.by ? { principal: view.by.principal, profile: view.by.profile } : null, origin: view.origin,
-        owner: view.task!.owner, for: view.task!.for, needs: view.task!.needs, epoch: view.task!.epoch },
+        owner: view.task.owner, for: view.task.for, needs: view.task.needs, epoch: view.task.epoch },
       agents,
       history: { attempts: latest ? 1 : 0, lastEpoch: latest?.epoch ?? null, lastGotClaim: latest ? latest.epoch !== null : false, active,
         returned: !!latest && latest.state === "settled" && latest.outcome === "blocked" && !!latest.detail?.startsWith(VERCEL_BOARD_RETURNED_DETAIL),
@@ -204,7 +205,7 @@ export class VercelBoardDispatcher {
       const steps = vercelBoardChannelSteps(config, channel, this.registry);
       // A chain that skips everything whatever the task (manual) needs no reads.
       // The swarm still reads a manual channel: the operator's planned tasks run under its own chain.
-      if (steps?.length && this.registry.step(steps[0]!)?.skipsAll && !vercelBoardChannelSwarm(config, channel)) continue;
+      if (steps?.length && this.registry.step(steps[0])?.skipsAll && !vercelBoardChannelSwarm(config, channel)) continue;
       for (const id of this.deps.mirror.openTasks(config.id, channel)) {
         if (held.has(id)) continue;
         const copy = this.deps.mirror.message(config.id, id);
@@ -226,14 +227,14 @@ export class VercelBoardDispatcher {
         const fresh = this.wireView(root);
         const freshSettings = vercelBoardDispatchSettings(config, channel, fresh.labels, this.registry);
         const confirmed = "error" in freshSettings ? undefined : await this.decideRoutable(fresh, agents, routes, freshSettings, this.now());
-        if (!confirmed || confirmed.outcome !== "claim" || confirmed.agentId !== decision.agentId) {
+        if (!confirmed || confirmed.outcome !== "claim" || confirmed.agentId === undefined || confirmed.profile === undefined || confirmed.agentId !== decision.agentId) {
           this.record(confirmed ?? { ...decision, outcome: "skip", reason: "the board's copy no longer passes the policy" });
           continue;
         }
         if (!this.deps.channels().includes(channel)) continue;
-        busy.add(confirmed.agentId!);
+        busy.add(confirmed.agentId);
         try {
-          await this.deps.claim(root, { agentId: confirmed.agentId!, profile: confirmed.profile!, policy: confirmed.policy });
+          await this.deps.claim(root, { agentId: confirmed.agentId, profile: confirmed.profile, policy: confirmed.policy });
           this.record({ ...confirmed, claimed: true }, true);
         } catch (error) {
           // A refusal or a failed dispatch leaves a custody row; the policy's history guard decides what happens next.

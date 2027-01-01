@@ -272,8 +272,7 @@ export async function runAthenaStressBenchmark(
       includeGenericJsonl: false,
     });
 
-    let athenaHandle!: ReturnType<typeof createAthenaAdapter>;
-    athenaHandle = createAthenaAdapter({
+    const athenaHandle = createAthenaAdapter({
       transcriptDir,
       defaultProfile: profile,
       paceMs,
@@ -281,11 +280,11 @@ export async function runAthenaStressBenchmark(
       onTurnStep: async ({ sessionId, turnIndex, step }) => {
         // Deterministically exercise mid-turn interrupt on session 0, turn 1
         if (sessionId === "athena-bench-0" && turnIndex === 1 && step === "tool_call:1") {
-          await guarded.drive!.interrupt!(sessionId);
+          await interrupt(sessionId);
         }
         // Deterministically exercise mid-turn steer on session 1, turn 1
         if (sessionId === "athena-bench-1" && turnIndex === 1 && step === "tool_call:0") {
-          await guarded.drive!.steer!(sessionId, { instruction: "keep diff surgical" });
+          await steer(sessionId, { instruction: "keep diff surgical" });
         }
       },
       onEvent: (event) => {
@@ -296,7 +295,12 @@ export async function runAthenaStressBenchmark(
     });
 
     const guarded = registry.register(athenaHandle.adapter);
-    const unsubscribeDecision = guarded.decide!.onDecisionRequest!(async (req) => {
+    const { drive, observe } = guarded;
+    if (!drive?.interrupt || !drive.steer || !observe || !guarded.decide?.onDecisionRequest)
+      throw new Error("Athena benchmark requires interrupt, steer, observation and decisions");
+    const interrupt = drive.interrupt.bind(drive);
+    const steer = drive.steer.bind(drive);
+    const unsubscribeDecision = guarded.decide.onDecisionRequest(async (req) => {
       totalPermissionDecisions += 1;
       return req.toolName === "bash" ? "allow_once" : "allow_scope";
     });
@@ -328,7 +332,7 @@ export async function runAthenaStressBenchmark(
       });
       totalSpineCommits += 1;
 
-      const handle = await guarded.drive!.start({
+      const handle = await drive.start({
         cwd: dir,
         sessionId,
         model: sessionIdx % 3 === 0 ? "athena-1" : "athena-opus",
@@ -377,7 +381,7 @@ export async function runAthenaStressBenchmark(
 
         const forceLargeBody = sessionIdx % 6 === 0 && turn === 0;
         const forcePermission = sessionIdx % 4 === 0 && turn === 0;
-        const turnResult = await guarded.drive!.send(handle.sessionId, {
+        const turnResult = await drive.send(handle.sessionId, {
           prompt: `Execute synthetic coding task ${sessionIdx}.${turn}`,
           metadata: {
             profile: forceLargeBody ? "large-body" : profile,
@@ -441,7 +445,7 @@ export async function runAthenaStressBenchmark(
         totalSpineCommits += 1;
       }
 
-      await guarded.drive!.stop(handle.sessionId);
+      await drive.stop(handle.sessionId);
     });
 
     // Run concurrent UDS read probes WHILE sessions are actively writing to Spine!
@@ -496,7 +500,7 @@ export async function runAthenaStressBenchmark(
     const sessionSnapshots = athenaHandle.listSessions();
     for (const snap of sessionSnapshots) {
       if (rawRefVerified + rawRefFailed >= rawRefSamples) break;
-      const obs = await guarded.observe!.observe({ path: snap.transcriptPath });
+      const obs = await observe.observe({ path: snap.transcriptPath });
       for (const ev of obs.events) {
         if (rawRefVerified + rawRefFailed >= rawRefSamples) break;
         const t0 = performance.now();
@@ -590,13 +594,13 @@ if (import.meta.main) {
   let asJson = false;
 
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
+    const arg = argv[i];
     if (arg === "--sessions" && argv[i + 1]) sessions = Number(argv[++i]);
     else if (arg === "--turns" && argv[i + 1]) turnsPerSession = Number(argv[++i]);
     else if (arg === "--tools" && argv[i + 1]) toolCallsPerTurn = Number(argv[++i]);
     else if (arg === "--pace-ms" && argv[i + 1]) paceMs = Number(argv[++i]);
     else if (arg === "--profile" && argv[i + 1]) {
-      const candidate = argv[++i]!;
+      const candidate = argv[++i];
       if (isAthenaSimProfileName(candidate)) profile = candidate;
     } else if (arg === "--json") asJson = true;
   }

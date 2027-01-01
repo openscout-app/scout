@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +33,7 @@ beforeEach(async () => {
       queries.push(query);
       if (query.scope === "room:offline") throw new Error("private transport detail");
       return {
-        scope: query.scope, hosts, bytes: 300, maxBytes: query.maxBytes!, nextCursor: "123", truncated: false,
+        scope: query.scope, hosts, bytes: 300, maxBytes: required(query.maxBytes, "query"), nextCursor: "123", truncated: false,
         headers: [{ scope: query.scope, hostId: "one", id: "note", pointer: "note", title: "Note", trust: "receipt",
           kind: "concept", summary: "", bytes: 9, writtenAt: 123, contentSha256: "a".repeat(64) }],
       };
@@ -52,7 +53,7 @@ afterEach(async () => {
 
 async function call(name: string, args: Record<string, unknown>) {
   const response = await client.callTool({ name, arguments: args }) as { content: Array<{ text: string }>; isError?: boolean };
-  const text = response.content[0]!.text;
+  const text = response.content[0].text;
   return { isError: response.isError === true, text, value: response.isError ? undefined : JSON.parse(text) };
 }
 
@@ -62,19 +63,19 @@ describe("memory MCP tools", () => {
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
     expect([...byName.keys()].sort()).toEqual([...SCOUT_MEMORY_TOOLS].sort());
     expect([...LOCAL_MCP_TOOL_GROUPS.memory].sort()).toEqual([...SCOUT_MEMORY_TOOLS].sort());
-    expect(byName.get("memory_radar")!.annotations).toMatchObject({
+    expect(required(byName.get("memory_radar"), "byName").annotations).toMatchObject({
       readOnlyHint: true, destructiveHint: false, idempotentHint: true,
     });
-    expect(byName.get("memory_search")!.annotations?.readOnlyHint).toBe(true);
-    expect(byName.get("memory_history")!.annotations?.readOnlyHint).toBe(true);
+    expect(required(byName.get("memory_search"), "byName").annotations?.readOnlyHint).toBe(true);
+    expect(required(byName.get("memory_history"), "byName").annotations?.readOnlyHint).toBe(true);
     expect(byName.has("memory_undo")).toBe(false);
     expect(byName.has("memory_redact")).toBe(false);
-    expect(byName.get("memory_get")!.annotations?.readOnlyHint).toBe(true);
-    expect(byName.get("memory_put")!.inputSchema.properties?.scope).toMatchObject({
+    expect(required(byName.get("memory_get"), "byName").annotations?.readOnlyHint).toBe(true);
+    expect(required(byName.get("memory_put"), "byName").inputSchema.properties?.scope).toMatchObject({
       description: expect.stringContaining("repo:<owner>/<name>"),
     });
-    expect(byName.get("memory_put")!.annotations?.readOnlyHint).toBe(false);
-    expect(byName.get("memory_forget")!.annotations?.destructiveHint).toBe(true);
+    expect(required(byName.get("memory_put"), "byName").annotations?.readOnlyHint).toBe(false);
+    expect(required(byName.get("memory_forget"), "byName").annotations?.destructiveHint).toBe(true);
   });
 
   test("MCP cannot claim an operator or change policy, even without a harness", async () => {

@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 /**
  * The Handoff card (`ui://scout/handoff.html`), shown by `task_handoff`.
  *
@@ -98,12 +99,12 @@ function inspectionRow(item: WorkHandoffItem) {
   const data = inspection?.result;
   const panel = !inspection ? "" : !data ? '<p role="status">' + (data === null ? "Checkpoint unavailable" : "Reading checks…") + "</p>"
     : '<section class="v-body"><p class="v-meta">' + esc(verificationTitle(data)) + " · " + clock(data.asOf) + "</p>"
-      + checkGrid(data.selected!.checks, inspection.index, data.basis !== "latest") + "</section>";
+      + checkGrid(data.selected?.checks ?? [], inspection.index, data.basis !== "latest") + "</section>";
   return '<section class="h-checks"><button type="button" data-h="proof" class="c-btn" aria-expanded="' + Boolean(inspection) + '">'
     + (inspection ? "Hide checks" : "Inspect checks") + "</button>" + panel + "</section>";
 }
 
-bindCheckGrid(document.getElementById("app")!, () => inspection?.result?.selected?.total ?? 0, i => {
+bindCheckGrid(required(document.getElementById("app"), "app root"), () => inspection?.result?.selected?.total ?? 0, i => {
   if (!inspection?.result?.selected?.checks[i]) return;
   inspection.index = i;
   paint();
@@ -209,7 +210,7 @@ function offer(): void {
 }
 
 const call = (action: string, args: Record<string, unknown>) => `execute(${JSON.stringify({ op: `handoff.${action}`, args, ...own() })})`;
-const offerArgs = () => ({ workId: view!.workId, handoffId: view!.offer!.id });
+const offerArgs = () => ({ workId: view?.workId, handoffId: required(view?.offer, "handoff offer").id });
 
 /** Puts the user's decision to this chat's agent. It names records by ID: a title is another agent's text, not the user's. */
 async function ask(text: string): Promise<boolean> {
@@ -386,12 +387,12 @@ function draw(): string {
 
 document.addEventListener("change", (event) => {
   const input = event.target as HTMLInputElement | null, key = input?.dataset?.h ?? "";
-  if (busy || !view) return;
-  if (key.startsWith("to:")) chosen = view.candidates.find((candidate) => candidate.id === input!.value) ?? chosen;
+  if (busy || !view || !input) return;
+  if (key.startsWith("to:")) chosen = view.candidates.find((candidate) => candidate.id === input.value) ?? chosen;
   else if (key.startsWith("item:")) {
-    const item = view.context.find(entry => entry.id === input!.value && !entry.required);
+    const item = view.context.find(entry => entry.id === input.value && !entry.required);
     if (!item) return;
-    without = input!.checked ? without.filter(kind => kind !== item.kind) : [...without, item.kind];
+    without = input.checked ? without.filter(kind => kind !== item.kind) : [...without, item.kind];
   } else return;
   notice = null;
   paint();

@@ -145,7 +145,7 @@ async function runTracesStatus(context: ScoutCommandContext, args: string[]): Pr
   const harnessFlags: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--json") json = true;
     else if (arg === "--include-user-harnesses") includeUserHarnesses = true;
     else if (arg === "--harness") {
@@ -224,7 +224,7 @@ async function runTracesRotate(context: ScoutCommandContext, args: string[]): Pr
   const harnessFlags: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--json") json = true;
     else if (arg === "--dry-run") dryRun = true;
     else if (arg === "--evict") evictRaw = true;
@@ -348,7 +348,7 @@ async function runTracesFetch(context: ScoutCommandContext, args: string[]): Pro
   let outPath: string | undefined;
   let raw = false;
   for (let i = 1; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--raw") raw = true;
     else if (arg === "--out") {
       outPath = nextValue(args, i, arg);

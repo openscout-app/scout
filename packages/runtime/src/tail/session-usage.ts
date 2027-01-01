@@ -330,12 +330,12 @@ function syntheticContext(transcript: DiscoveredTranscript, lineOffset: number):
 function newestTurn(source: TranscriptSource, transcript: DiscoveredTranscript, lines: string[]): TailSessionLastTurn | null {
   const stop = Math.max(0, lines.length - TURN_TAIL_MAX_EVENTS);
   for (let index = lines.length - 1; index >= stop; index -= 1) {
-    const line = lines[index]!.trim();
+    const line = lines[index].trim();
     if (!line) continue;
     try {
       const events = parsedEventsToArray(source.parseLine(line, syntheticContext(transcript, index)));
       for (let i = events.length - 1; i >= 0; i--) {
-        const turn = turnFromEvent(events[i]!);
+        const turn = turnFromEvent(events[i]);
         if (turn) return turn;
       }
     } catch { /* An unreadable line does not hide the preceding turn. */ }
@@ -360,9 +360,9 @@ async function readNewestTurn(
     : null;
   let bytes: Buffer;
   let from = 0;
-  if (appended) {
+  if (appended && resume) {
     ({ bytes, bytesStart } = appended);
-    from = resume!.anchor.length;
+    from = resume.anchor.length;
   } else {
     bytes = await readRange(handle, bytesStart, transcript.size);
     // A range that starts mid-file starts mid-line.
@@ -412,8 +412,9 @@ async function advanceScan(
       state.skippingLine = true;
     }
     if (!state.turnReadAt || state.turnReadAt.size !== transcript.size || state.turnReadAt.mtimeMs !== transcript.mtimeMs) {
-      const grew = state.turnReadAt && transcript.size > state.turnReadAt.size;
-      const { turn, resume } = await readNewestTurn(handle, source, transcript, grew ? state.turnReadAt!.resume : null);
+      const previous = state.turnReadAt;
+      const point = previous && transcript.size > previous.size ? previous.resume : null;
+      const { turn, resume } = await readNewestTurn(handle, source, transcript, point);
       if (turn) state.lastTurn = turn;
       state.turnReadAt = { size: transcript.size, mtimeMs: transcript.mtimeMs, resume };
     }
@@ -504,7 +505,7 @@ function admitScans(): void {
       }
     }
   }
-  while (waiting.length && active.size < slots) waiting.shift()!();
+  while (waiting.length && active.size < slots) waiting.shift()?.();
 }
 
 function runScan(source: TranscriptSource, transcript: DiscoveredTranscript, maxBytes: number): Promise<ScanState> {
@@ -589,7 +590,7 @@ export async function readLineTranscriptUsage(
 export function usageFromEvents(transcript: DiscoveredTranscript, events: readonly TailEvent[]): TailSessionUsage {
   let lastTurn: TailSessionLastTurn | null = null;
   for (let index = events.length - 1; index >= 0 && !lastTurn; index -= 1) {
-    lastTurn = turnFromEvent(events[index]!);
+    lastTurn = turnFromEvent(events[index]);
   }
   return {
     sessionId: transcript.sessionId ?? transcript.transcriptPath,

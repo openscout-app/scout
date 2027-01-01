@@ -211,7 +211,7 @@ export async function loadScoutMeshOverview(
       ...(askChecks.has(state.nodeId) ? {
         ask: state.grantedTier === "control" && trust?.peers
           ? { status: "ready" as const }
-          : await askChecks.get(state.nodeId)!(),
+          : await askChecks.get(state.nodeId)?.(),
       } : {}),
     };
   }));

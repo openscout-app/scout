@@ -47,7 +47,7 @@ function editorWords(command: string): string[] {
   const words: string[] = [];
   let word = "", quote = "", started = false;
   for (let i = 0; i < command.length; i++) {
-    const c = command[i]!;
+    const c = command[i];
     if (c === "\\" && quote !== "'") {
       if (++i === command.length) throw new Error("Trailing escape in $EDITOR.");
       word += command[i]; started = true;
@@ -95,7 +95,7 @@ async function installDirectory(staged: string, dest: string) {
 
 function gitSource(input: string) {
   const scp = /^[\w.-]+@[\w.-]+:(.+)$/.exec(input);
-  if (scp) return { protocol: "ssh", name: basename(scp[1]!).replace(/\.git$/, "") };
+  if (scp) return { protocol: "ssh", name: basename(scp[1]).replace(/\.git$/, "") };
   if (!/^[\w+-]+:\/\//.test(input)) return;
   const url = new URL(input), protocol = url.protocol.slice(0, -1);
   if (!["https", "ssh", "file"].includes(protocol) || url.password || (protocol === "https" && url.username)) {

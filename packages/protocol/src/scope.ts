@@ -45,108 +45,60 @@ export type ParseScopeResult =
       errors: readonly ScopeValidationError[];
     };
 
-type Token =
-  | { type: "and" | "or" | "not" | "lparen" | "rparen"; pos: number; raw: string }
-  | { type: "pattern"; pos: number; raw: string };
+type Token = { type: "and" | "or" | "not" | "lparen" | "rparen" | "pattern"; pos: number; raw: string };
+
+const operators = new Map<string, Token["type"]>([
+  ["&", "and"], ["&&", "and"], ["|", "or"], ["||", "or"],
+  ["!", "not"], ["(", "lparen"], [")", "rparen"],
+]);
 
 function tokenize(input: string): { tokens: Token[]; errors: ScopeValidationError[] } {
   const tokens: Token[] = [];
   const errors: ScopeValidationError[] = [];
-  let i = 0;
-
-  while (i < input.length) {
-    const ch = input[i]!;
-    if (/\s/.test(ch)) {
-      i += 1;
-      continue;
-    }
-    if (ch === "&") {
-      // Allow both & and &&
-      const len = input[i + 1] === "&" ? 2 : 1;
-      tokens.push({ type: "and", pos: i, raw: input.slice(i, i + len) });
-      i += len;
-      continue;
-    }
-    if (ch === "|") {
-      const len = input[i + 1] === "|" ? 2 : 1;
-      tokens.push({ type: "or", pos: i, raw: input.slice(i, i + len) });
-      i += len;
-      continue;
-    }
-    if (ch === "!") {
-      tokens.push({ type: "not", pos: i, raw: "!" });
-      i += 1;
-      continue;
-    }
-    if (ch === "(") {
-      tokens.push({ type: "lparen", pos: i, raw: "(" });
-      i += 1;
-      continue;
-    }
-    if (ch === ")") {
-      tokens.push({ type: "rparen", pos: i, raw: ")" });
-      i += 1;
-      continue;
-    }
-
-    const start = i;
-    while (i < input.length && !/[\s&|!()]/.test(input[i]!)) {
-      i += 1;
-    }
-    const raw = input.slice(start, i);
-    if (!/^[a-zA-Z0-9._*-]+$/.test(raw)) {
-      errors.push({
-        message: `Unexpected characters in scope token "${raw}".`,
-        token: raw,
-        position: start,
-      });
+  for (const match of input.matchAll(/&&?|\|\|?|[!()]|[^\s&|!()]+/g)) {
+    const raw = match[0];
+    const pos = match.index;
+    const type = operators.get(raw) ?? "pattern";
+    if (type === "pattern" && !/^[a-zA-Z0-9._*-]+$/.test(raw)) {
+      errors.push({ message: `Unexpected characters in scope token "${raw}".`, token: raw, position: pos });
     } else {
-      tokens.push({ type: "pattern", pos: start, raw });
+      tokens.push({ type, pos, raw });
     }
   }
-
   return { tokens, errors };
 }
 
 function validatePatternToken(
   token: { raw: string; pos: number },
   taxonomy: ScopeTaxonomy,
-): { node?: ScopeAst; error?: ScopeValidationError; axis?: string } {
+): ScopeAst | ScopeValidationError {
+  const location = { token: token.raw, position: token.pos };
   const lowered = token.raw.toLowerCase();
   if (lowered === "*" || lowered === "**") {
-    return { node: { kind: "all" } };
+    return { kind: "all" };
   }
 
   const segments = lowered.split(".");
   if (segments.some((seg) => seg.length === 0)) {
     return {
-      error: {
-        message: `Empty segment in scope pattern "${token.raw}".`,
-        token: token.raw,
-        position: token.pos,
-      },
+      ...location,
+      message: `Empty segment in scope pattern "${token.raw}".`,
     };
   }
   if (segments.length < 2) {
     const closestAxis = findClosestToken(lowered, taxonomy.axes.keys());
     return {
-      error: {
-        message: `Scope pattern "${token.raw}" must specify "axis.value" or "*".`,
-        token: token.raw,
-        position: token.pos,
-        suggestion: closestAxis ? `${closestAxis}.*` : undefined,
-      },
+      ...location,
+      message: `Scope pattern "${token.raw}" must specify "axis.value" or "*".`,
+      suggestion: closestAxis ? `${closestAxis}.*` : undefined,
     };
   }
 
-  const axisName = segments[0]!;
+  const axisName = segments[0];
   if (axisName.includes("*")) {
     return {
-      error: {
-        message: `Scope axis "${axisName}" cannot contain wildcards. Use "*" alone for global scope.`,
-        token: token.raw,
-        position: token.pos,
-      },
+      ...location,
+      message: `Scope axis "${axisName}" cannot contain wildcards. Use "*" alone for global scope.`,
     };
   }
 
@@ -155,12 +107,9 @@ function validatePatternToken(
     const closestAxis = findClosestToken(axisName, taxonomy.axes.keys());
     const allowedAxes = Array.from(taxonomy.axes.keys()).sort().join(", ");
     return {
-      error: {
-        message: `Unknown scope axis "${axisName}". Registered axes: ${allowedAxes}.`,
-        token: token.raw,
-        position: token.pos,
-        suggestion: closestAxis ? `${closestAxis}.${segments.slice(1).join(".")}` : undefined,
-      },
+      ...location,
+      message: `Unknown scope axis "${axisName}". Registered axes: ${allowedAxes}.`,
+      suggestion: closestAxis ? `${closestAxis}.${segments.slice(1).join(".")}` : undefined,
     };
   }
 
@@ -168,26 +117,20 @@ function validatePatternToken(
   if (spec.kind === "enum") {
     if (valueSegments.length !== 1) {
       return {
-        error: {
-          message: `Enum axis "${axisName}" accepts a single segment (or "*"), got "${valueSegments.join(".")}".`,
-          token: token.raw,
-          position: token.pos,
-        },
+        ...location,
+        message: `Enum axis "${axisName}" accepts a single segment (or "*"), got "${valueSegments.join(".")}".`,
       };
     }
-    const val = valueSegments[0]!;
+    const val = valueSegments[0];
     if (!val.includes("*")) {
       const allowed = spec.values ?? [];
       if (!allowed.includes(val)) {
         const aliased = spec.aliases?.[val];
         const closest = aliased ?? findClosestToken(val, allowed);
         return {
-          error: {
-            message: `Unknown value "${val}" for enum axis "${axisName}". Allowed: ${allowed.join(", ")}.`,
-            token: token.raw,
-            position: token.pos,
-            suggestion: closest ? `${axisName}.${closest}` : undefined,
-          },
+          ...location,
+          message: `Unknown value "${val}" for enum axis "${axisName}". Allowed: ${allowed.join(", ")}.`,
+          suggestion: closest ? `${axisName}.${closest}` : undefined,
         };
       }
     }
@@ -200,10 +143,11 @@ function validatePatternToken(
       ? [axisName, "**"]
       : segments;
 
-  return {
-    node: { kind: "pattern", raw: lowered, axis: axisName, segments, matchSegments: compiledSegments },
-    axis: axisName,
-  };
+  return { kind: "pattern", raw: lowered, axis: axisName, segments, matchSegments: compiledSegments };
+}
+
+function assertNever(node: never): never {
+  throw new Error(`Unknown scope node: ${JSON.stringify(node)}`);
 }
 
 export function formatScopeAst(ast: ScopeAst): string {
@@ -222,6 +166,7 @@ export function formatScopeAst(ast: ScopeAst): string {
         .join(" & ");
     case "or":
       return ast.operands.map((op) => formatScopeAst(op)).join(" | ");
+    default: return assertNever(ast);
   }
 }
 
@@ -250,42 +195,21 @@ export function parseScope(
   const parseErrors: ScopeValidationError[] = [];
   const axes = new Set<string>();
 
-  const bumpNode = (): boolean => {
-    nodeCount += 1;
-    if (nodeCount > MAX_SCOPE_AST_NODES) {
-      parseErrors.push({ message: `Scope expression exceeds maximum complexity (${MAX_SCOPE_AST_NODES} nodes).` });
-      return false;
-    }
-    return true;
-  };
-
   const peek = () => tokens[cursor];
   const consume = () => tokens[cursor++];
 
-  function parseOr(): ScopeAst | null {
-    const left = parseAnd();
-    if (!left) return null;
-    const items: ScopeAst[] = [left];
-    while (peek()?.type === "or") {
+  function parseChain(kind: "or" | "and"): ScopeAst | null {
+    const next = kind === "or" ? () => parseChain("and") : parseNot;
+    const first = next();
+    if (!first) return null;
+    const operands = [first];
+    while (peek()?.type === kind) {
       consume();
-      const right = parseAnd();
-      if (!right) return null;
-      items.push(right);
+      const operand = next();
+      if (!operand) return null;
+      operands.push(operand);
     }
-    return items.length === 1 ? items[0]! : { kind: "or", operands: items };
-  }
-
-  function parseAnd(): ScopeAst | null {
-    const left = parseNot();
-    if (!left) return null;
-    const items: ScopeAst[] = [left];
-    while (peek()?.type === "and") {
-      consume();
-      const right = parseNot();
-      if (!right) return null;
-      items.push(right);
-    }
-    return items.length === 1 ? items[0]! : { kind: "and", operands: items };
+    return operands.length === 1 ? first : { kind, operands };
   }
 
   function parseNot(): ScopeAst | null {
@@ -306,7 +230,7 @@ export function parseScope(
     }
     if (tok.type === "lparen") {
       consume();
-      const inner = parseOr();
+      const inner = parseChain("or");
       if (!inner) return null;
       if (peek()?.type !== "rparen") {
         parseErrors.push({ message: 'Expected closing ")".', position: tok.pos });
@@ -316,15 +240,18 @@ export function parseScope(
       return inner;
     }
     if (tok.type === "pattern") {
-      if (!bumpNode()) return null;
-      consume();
-      const validated = validatePatternToken(tok, taxonomy);
-      if (validated.error) {
-        parseErrors.push(validated.error);
+      if (++nodeCount > MAX_SCOPE_AST_NODES) {
+        parseErrors.push({ message: `Scope expression exceeds maximum complexity (${MAX_SCOPE_AST_NODES} nodes).` });
         return null;
       }
-      if (validated.axis) axes.add(validated.axis);
-      return validated.node!;
+      consume();
+      const validated = validatePatternToken(tok, taxonomy);
+      if (!("kind" in validated)) {
+        parseErrors.push(validated);
+        return null;
+      }
+      if (validated.kind === "pattern") axes.add(validated.axis);
+      return validated;
     }
     parseErrors.push({
       message: `Unexpected token "${tok.raw}" in scope expression.`,
@@ -334,9 +261,9 @@ export function parseScope(
     return null;
   }
 
-  const ast = parseOr();
+  const ast = parseChain("or");
   if (ast && cursor < tokens.length) {
-    const extra = tokens[cursor]!;
+    const extra = tokens[cursor];
     parseErrors.push({
       message: `Unexpected trailing token "${extra.raw}". Did you forget "&" or "|"?`,
       token: extra.raw,
@@ -368,6 +295,7 @@ function matchAst(ast: ScopeAst, facetSegmentsList: readonly (readonly string[])
       return ast.operands.every((op) => matchAst(op, facetSegmentsList));
     case "or":
       return ast.operands.some((op) => matchAst(op, facetSegmentsList));
+    default: return assertNever(ast);
   }
 }
 
@@ -380,7 +308,7 @@ export function matchScope(
   if (typeof exprOrAst === "string") {
     const parsed = parseScope(exprOrAst, taxonomy);
     if (!parsed.ok) {
-      const first = parsed.errors[0]!;
+      const first = parsed.errors[0];
       const hint = first.suggestion ? ` Did you mean "${first.suggestion}"?` : "";
       throw new Error(`Invalid scope expression "${exprOrAst}": ${first.message}${hint}`);
     }

@@ -67,6 +67,7 @@ import {
   SPINE_V1_COLLECTIONS,
   SPINE_DEFAULT_PREVIEW_CHARS,
   SPINE_INLINE_BODY_LIMIT_BYTES,
+  requireSpineValue,
   SpineError,
   splitMemberCompositeId,
   type SpineCollection,
@@ -441,13 +442,6 @@ export type SpineReclaimSpaceResult = {
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
-const VALID_COMMAND_OPS = new Set<SpineCommand["op"]>([
-  "node.put", "node.del", "actor.put", "actor.del", "endpoint.put", "endpoint.del",
-  "conversation.put", "member.put", "member.del", "message.post", "invocation.create",
-  "flight.put", "delivery.put", "delivery.claim", "delivery.settle",
-  "decision.put", "grant.put", "show.put", "quota.record",
-]);
-
 /**
  * The command the domain write applies, with its times in milliseconds: the
  * record's timestamp fields, a claim's `now` and lease, and a settle's next
@@ -605,27 +599,133 @@ function computeCommandPayloadHash(cmd: SpineCommand): string {
   return createHash("sha256").update(canonicalPayloadJson(semantic), "utf8").digest("hex");
 }
 
+// Ordered field groups preserve the first diagnostic. Operations without
+// record fields take their arguments directly on the command.
+type FieldGroup = [(value: unknown, field: string) => void, string[]];
+const commands: Record<SpineCommand["op"], { coll: SpineCollection; fields?: FieldGroup[] }> = {
+  "node.put": { coll: "node", fields: [
+    [assertNonEmptyString, ["id", "meshId", "name", "advertiseScope"]],
+    [assertOptionalString, ["hostName", "brokerUrl", "webUrl", "publicKey", "trustTier"]],
+    [assertOptionalFiniteNumber, ["updatedAt"]],
+  ] },
+  "node.del": { coll: "node" },
+  "actor.put": { coll: "actor", fields: [
+    [assertNonEmptyString, ["id", "kind", "displayName"]],
+    [assertOptionalString, ["handle", "agentClass", "authorityNodeId", "ownerId", "homeNodeId"]],
+    [assertOptionalFiniteNumber, ["createdAt", "updatedAt"]],
+  ] },
+  "actor.del": { coll: "actor" },
+  "endpoint.put": { coll: "endpoint", fields: [
+    [assertNonEmptyString, ["id", "actorId", "nodeId", "transport", "state"]],
+    [assertOptionalNullableFiniteNumber, ["leaseUntil"]],
+    [assertOptionalStringArray, ["capabilities"]],
+    [assertOptionalFiniteNumber, ["updatedAt"]],
+  ] },
+  "endpoint.del": { coll: "endpoint" },
+  "conversation.put": { coll: "conversation", fields: [
+    [assertNonEmptyString, ["id", "kind", "title", "visibility", "shareMode", "authorityNodeId"]],
+    [assertOptionalStringArray, ["participantIds"]],
+    [assertOptionalFiniteNumber, ["lastSeq"]],
+    [assertOptionalNullableString, ["lastMessageId"]],
+    [assertOptionalFiniteNumber, ["lastMessageAt", "messageCount"]],
+    [assertOptionalNullableString, ["previewText"]],
+    [assertOptionalFiniteNumber, ["createdAt", "updatedAt"]],
+  ] },
+  "member.put": { coll: "member", fields: [
+    [assertNonEmptyString, ["conversationId", "actorId"]],
+    [assertFiniteNumber, ["readSeq", "lastReadAt"]],
+    [assertOptionalNullableString, ["lastReadMessageId"]],
+    [assertOptionalFiniteNumber, ["updatedAt"]],
+  ] },
+  "member.del": { coll: "member" },
+  "message.post": { coll: "message", fields: [
+    [assertNonEmptyString, ["id", "conversationId", "actorId", "originNodeId", "class", "visibility", "policy"]],
+    [assertFiniteNumber, ["createdAt"]],
+    [assertOptionalString, ["replyToMessageId"]],
+    [assertOptionalFiniteNumber, ["seq", "bodyBytes"]],
+  ] },
+  "invocation.create": { coll: "invocation", fields: [
+    [assertNonEmptyString, ["id", "requesterId", "requesterNodeId", "targetActorId", "action"]],
+    [assertString, ["task"]],
+    [assertFiniteNumber, ["createdAt"]],
+    [assertOptionalString, ["targetNodeId", "parentId", "conversationId", "messageId"]],
+  ] },
+  "flight.put": { coll: "flight", fields: [
+    [assertNonEmptyString, ["id", "invocationId", "requesterId", "targetActorId", "state"]],
+    [assertOptionalFiniteNumber, ["generation"]],
+    [assertOptionalNullableString, ["nextMoveOwner"]],
+    [assertOptionalNullablePlainObject, ["executionResolution"]],
+    [assertOptionalFiniteNumber, ["startedAt", "completedAt", "updatedAt"]],
+  ] },
+  "delivery.put": { coll: "delivery", fields: [
+    [assertNonEmptyString, ["id", "targetId", "transport", "status"]],
+    [assertOptionalString, ["messageId", "invocationId", "targetNodeId"]],
+    [assertOptionalNullableString, ["leaseOwner"]],
+    [assertOptionalFiniteNumber, ["leaseGeneration"]],
+    [assertOptionalNullableFiniteNumber, ["leaseExpiresAt", "nextAttemptAt"]],
+    [assertOptionalFiniteNumber, ["updatedAt"]],
+    [assertOptionalPlainObject, ["metadata"]],
+  ] },
+  "delivery.claim": { coll: "delivery" },
+  "delivery.settle": { coll: "delivery" },
+  "decision.put": { coll: "decision", fields: [
+    [assertNonEmptyString, ["id", "kind", "status"]],
+    [assertOptionalString, ["actorId", "flightId", "conversationId", "defaultAction", "decidedBy"]],
+    [assertOptionalFiniteNumber, ["decidedAt"]],
+    [assertOptionalBoolean, ["decidedWithoutOperator"]],
+    [assertOptionalFiniteNumber, ["expiresAt", "createdAt", "updatedAt"]],
+  ] },
+  "grant.put": { coll: "grant", fields: [
+    [assertNonEmptyString, ["id", "kind", "subjectId", "scope", "status"]],
+    [assertFiniteNumber, ["issuedAt"]],
+    [assertOptionalNullableFiniteNumber, ["expiresAt", "revokedAt"]],
+    [assertOptionalFiniteNumber, ["updatedAt"]],
+  ] },
+  "show.put": { coll: "show", fields: [
+    [assertNonEmptyString, ["id", "actorId", "title", "kind"]],
+    [assertOptionalString, ["conversationId"]],
+    [assertOptionalFiniteNumber, ["createdAt", "updatedAt"]],
+  ] },
+  "quota.record": { coll: "quota_observation", fields: [
+    [assertNonEmptyString, ["id", "providerId", "scope"]],
+    [assertFiniteNumber, ["observedAt"]],
+  ] },
+};
+
 function commandMeta(cmd: SpineCommand): { coll: SpineCollection; id: string; logOp: SpineLogOp } {
+  const { coll } = commands[cmd.op];
   switch (cmd.op) {
-    case "node.put": return { coll: "node", id: cmd.record.id, logOp: "put" };
-    case "node.del": return { coll: "node", id: cmd.id, logOp: "del" };
-    case "actor.put": return { coll: "actor", id: cmd.record.id, logOp: "put" };
-    case "actor.del": return { coll: "actor", id: cmd.id, logOp: "del" };
-    case "endpoint.put": return { coll: "endpoint", id: cmd.record.id, logOp: "put" };
-    case "endpoint.del": return { coll: "endpoint", id: cmd.id, logOp: "del" };
-    case "conversation.put": return { coll: "conversation", id: cmd.record.id, logOp: "put" };
-    case "member.put": return { coll: "member", id: memberCompositeId(cmd.record.conversationId, cmd.record.actorId), logOp: "put" };
-    case "member.del": return { coll: "member", id: memberCompositeId(cmd.conversationId, cmd.actorId), logOp: "del" };
-    case "message.post": return { coll: "message", id: cmd.record.id, logOp: "put" };
-    case "invocation.create": return { coll: "invocation", id: cmd.record.id, logOp: "put" };
-    case "flight.put": return { coll: "flight", id: cmd.record.id, logOp: "put" };
-    case "delivery.put": return { coll: "delivery", id: cmd.record.id, logOp: "put" };
-    case "delivery.claim": return { coll: "delivery", id: cmd.id, logOp: "put" };
-    case "delivery.settle": return { coll: "delivery", id: cmd.id, logOp: "put" };
-    case "decision.put": return { coll: "decision", id: cmd.record.id, logOp: "put" };
-    case "grant.put": return { coll: "grant", id: cmd.record.id, logOp: "put" };
-    case "show.put": return { coll: "show", id: cmd.record.id, logOp: "put" };
-    case "quota.record": return { coll: "quota_observation", id: cmd.record.id, logOp: "put" };
+    case "member.put": return { coll, id: memberCompositeId(cmd.record.conversationId, cmd.record.actorId), logOp: "put" };
+    case "member.del": return { coll, id: memberCompositeId(cmd.conversationId, cmd.actorId), logOp: "del" };
+    case "node.del":
+    case "actor.del":
+    case "endpoint.del": return { coll, id: cmd.id, logOp: "del" };
+    case "delivery.claim":
+    case "delivery.settle": return { coll, id: cmd.id, logOp: "put" };
+    default: return { coll, id: cmd.record.id, logOp: "put" };
+  }
+}
+
+function assertString(value: unknown, field: string): void {
+  if (typeof value !== "string") throw new SpineError(400, "invalid_command", field + " must be a string.");
+}
+
+function validateMessageBody(r: Record<string, unknown>): void {
+  if (typeof r.body === "string") {
+    if (r.bodyRef !== undefined) {
+      throw new SpineError(400, "invalid_command", "message.post with string body must not include bodyRef.");
+    }
+  } else if (r.body === null) {
+    if (!isPlainObject(r.bodyRef) || r.bodyRef.refOnly !== true) {
+      throw new SpineError(400, "invalid_command", "message.post with body=null requires bodyRef with refOnly: true.");
+    }
+    const sha = r.bodyRef.sha256;
+    const bytes = r.bodyRef.bytes;
+    if (typeof sha !== "string" || !SHA256_HEX_RE.test(sha) || typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 0) {
+      throw new SpineError(400, "invalid_command", "bodyRef requires a 64-char lowercase hex sha256 and non-negative integer bytes.");
+    }
+  } else {
+    throw new SpineError(400, "invalid_command", "record.body must be a string or null with valid bodyRef.");
   }
 }
 
@@ -634,7 +734,7 @@ export function validateSpineCommand(cmd: unknown): asserts cmd is SpineCommand 
     throw new SpineError(400, "invalid_command", "Command payload must be a JSON object.");
   }
   const op = cmd.op;
-  if (typeof op !== "string" || !VALID_COMMAND_OPS.has(op as SpineCommand["op"])) {
+  if (typeof op !== "string" || !Object.hasOwn(commands, op)) {
     throw new SpineError(400, "invalid_command", `Unsupported command op "${String(op)}".`);
   }
   assertNonEmptyString(cmd.idem, "idem");
@@ -644,241 +744,37 @@ export function validateSpineCommand(cmd: unknown): asserts cmd is SpineCommand 
   if (cmd.requestId !== undefined) {
     assertNonEmptyString(cmd.requestId, "requestId");
   }
-  if (cmd.ts !== undefined) {
-    assertFiniteNumber(cmd.ts, "ts");
-  }
-  if ("allowExistingId" in cmd && cmd.allowExistingId !== undefined && typeof cmd.allowExistingId !== "boolean") {
-    throw new SpineError(400, "invalid_command", "allowExistingId must be a boolean.");
-  }
+  assertOptionalFiniteNumber(cmd.ts, "ts");
+  assertOptionalBoolean(cmd.allowExistingId, "allowExistingId");
 
-  const requireRecord = (): Record<string, unknown> => {
-    if (!isPlainObject(cmd.record)) {
-      throw new SpineError(400, "invalid_command", `Command ${op} requires a record object.`);
+  const { fields } = commands[op as SpineCommand["op"]];
+  if (fields) {
+    const record = cmd.record;
+    if (!isPlainObject(record)) throw new SpineError(400, "invalid_command", "Command " + op + " requires a record object.");
+    for (const [validate, keys] of fields) {
+      for (const key of keys) validate(record[key], "record." + key);
     }
-    return cmd.record;
-  };
-
-  switch (op as SpineCommand["op"]) {
-    case "node.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.meshId, "record.meshId");
-      assertNonEmptyString(r.name, "record.name");
-      assertNonEmptyString(r.advertiseScope, "record.advertiseScope");
-      assertOptionalString(r.hostName, "record.hostName");
-      assertOptionalString(r.brokerUrl, "record.brokerUrl");
-      assertOptionalString(r.webUrl, "record.webUrl");
-      assertOptionalString(r.publicKey, "record.publicKey");
-      assertOptionalString(r.trustTier, "record.trustTier");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
+    if (op === "message.post") validateMessageBody(record);
+    return;
+  }
+  if (op === "member.del") {
+    assertNonEmptyString(cmd.conversationId, "conversationId");
+    assertNonEmptyString(cmd.actorId, "actorId");
+    return;
+  }
+  assertNonEmptyString(cmd.id, "id");
+  if (op === "delivery.claim") {
+    assertNonEmptyString(cmd.leaseOwner, "leaseOwner");
+    assertFiniteNumber(cmd.leaseExpiresAt, "leaseExpiresAt");
+    assertOptionalFiniteNumber(cmd.now, "now");
+  } else if (op === "delivery.settle") {
+    assertNonEmptyString(cmd.status, "status");
+    if (typeof cmd.expectedGeneration !== "number" || !Number.isInteger(cmd.expectedGeneration) || cmd.expectedGeneration < 0) {
+      throw new SpineError(400, "invalid_command", "delivery.settle requires non-negative integer expectedGeneration.");
     }
-    case "node.del":
-    case "actor.del":
-    case "endpoint.del":
-      assertNonEmptyString(cmd.id, "id");
-      break;
-    case "actor.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.kind, "record.kind");
-      assertNonEmptyString(r.displayName, "record.displayName");
-      assertOptionalString(r.handle, "record.handle");
-      assertOptionalString(r.agentClass, "record.agentClass");
-      assertOptionalString(r.authorityNodeId, "record.authorityNodeId");
-      assertOptionalString(r.ownerId, "record.ownerId");
-      assertOptionalString(r.homeNodeId, "record.homeNodeId");
-      assertOptionalFiniteNumber(r.createdAt, "record.createdAt");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
-    }
-    case "endpoint.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.actorId, "record.actorId");
-      assertNonEmptyString(r.nodeId, "record.nodeId");
-      assertNonEmptyString(r.transport, "record.transport");
-      assertNonEmptyString(r.state, "record.state");
-      assertOptionalNullableFiniteNumber(r.leaseUntil, "record.leaseUntil");
-      assertOptionalStringArray(r.capabilities, "record.capabilities");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
-    }
-    case "conversation.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.kind, "record.kind");
-      assertNonEmptyString(r.title, "record.title");
-      assertNonEmptyString(r.visibility, "record.visibility");
-      assertNonEmptyString(r.shareMode, "record.shareMode");
-      assertNonEmptyString(r.authorityNodeId, "record.authorityNodeId");
-      assertOptionalStringArray(r.participantIds, "record.participantIds");
-      assertOptionalFiniteNumber(r.lastSeq, "record.lastSeq");
-      assertOptionalNullableString(r.lastMessageId, "record.lastMessageId");
-      assertOptionalFiniteNumber(r.lastMessageAt, "record.lastMessageAt");
-      assertOptionalFiniteNumber(r.messageCount, "record.messageCount");
-      assertOptionalNullableString(r.previewText, "record.previewText");
-      assertOptionalFiniteNumber(r.createdAt, "record.createdAt");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
-    }
-    case "member.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.conversationId, "record.conversationId");
-      assertNonEmptyString(r.actorId, "record.actorId");
-      assertFiniteNumber(r.readSeq, "record.readSeq");
-      assertFiniteNumber(r.lastReadAt, "record.lastReadAt");
-      assertOptionalNullableString(r.lastReadMessageId, "record.lastReadMessageId");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
-    }
-    case "member.del":
-      assertNonEmptyString(cmd.conversationId, "conversationId");
-      assertNonEmptyString(cmd.actorId, "actorId");
-      break;
-    case "message.post": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.conversationId, "record.conversationId");
-      assertNonEmptyString(r.actorId, "record.actorId");
-      assertNonEmptyString(r.originNodeId, "record.originNodeId");
-      assertNonEmptyString(r.class, "record.class");
-      assertNonEmptyString(r.visibility, "record.visibility");
-      assertNonEmptyString(r.policy, "record.policy");
-      assertFiniteNumber(r.createdAt, "record.createdAt");
-      assertOptionalString(r.replyToMessageId, "record.replyToMessageId");
-      assertOptionalFiniteNumber(r.seq, "record.seq");
-      assertOptionalFiniteNumber(r.bodyBytes, "record.bodyBytes");
-      if (typeof r.body === "string") {
-        if (r.bodyRef !== undefined) {
-          throw new SpineError(400, "invalid_command", "message.post with string body must not include bodyRef.");
-        }
-      } else if (r.body === null) {
-        if (!isPlainObject(r.bodyRef) || r.bodyRef.refOnly !== true) {
-          throw new SpineError(400, "invalid_command", "message.post with body=null requires bodyRef with refOnly: true.");
-        }
-        const sha = r.bodyRef.sha256;
-        const bytes = r.bodyRef.bytes;
-        if (typeof sha !== "string" || !SHA256_HEX_RE.test(sha) || typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 0) {
-          throw new SpineError(400, "invalid_command", "bodyRef requires a 64-char lowercase hex sha256 and non-negative integer bytes.");
-        }
-      } else {
-        throw new SpineError(400, "invalid_command", "record.body must be a string or null with valid bodyRef.");
-      }
-      break;
-    }
-    case "invocation.create": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.requesterId, "record.requesterId");
-      assertNonEmptyString(r.requesterNodeId, "record.requesterNodeId");
-      assertNonEmptyString(r.targetActorId, "record.targetActorId");
-      assertNonEmptyString(r.action, "record.action");
-      if (typeof r.task !== "string") throw new SpineError(400, "invalid_command", "record.task must be a string.");
-      assertFiniteNumber(r.createdAt, "record.createdAt");
-      assertOptionalString(r.targetNodeId, "record.targetNodeId");
-      assertOptionalString(r.parentId, "record.parentId");
-      assertOptionalString(r.conversationId, "record.conversationId");
-      assertOptionalString(r.messageId, "record.messageId");
-      break;
-    }
-    case "flight.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.invocationId, "record.invocationId");
-      assertNonEmptyString(r.requesterId, "record.requesterId");
-      assertNonEmptyString(r.targetActorId, "record.targetActorId");
-      assertNonEmptyString(r.state, "record.state");
-      assertOptionalFiniteNumber(r.generation, "record.generation");
-      assertOptionalNullableString(r.nextMoveOwner, "record.nextMoveOwner");
-      assertOptionalNullablePlainObject(r.executionResolution, "record.executionResolution");
-      assertOptionalFiniteNumber(r.startedAt, "record.startedAt");
-      assertOptionalFiniteNumber(r.completedAt, "record.completedAt");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
-    }
-    case "delivery.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.targetId, "record.targetId");
-      assertNonEmptyString(r.transport, "record.transport");
-      assertNonEmptyString(r.status, "record.status");
-      assertOptionalString(r.messageId, "record.messageId");
-      assertOptionalString(r.invocationId, "record.invocationId");
-      assertOptionalString(r.targetNodeId, "record.targetNodeId");
-      assertOptionalNullableString(r.leaseOwner, "record.leaseOwner");
-      assertOptionalFiniteNumber(r.leaseGeneration, "record.leaseGeneration");
-      assertOptionalNullableFiniteNumber(r.leaseExpiresAt, "record.leaseExpiresAt");
-      assertOptionalNullableFiniteNumber(r.nextAttemptAt, "record.nextAttemptAt");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      assertOptionalPlainObject(r.metadata, "record.metadata");
-      break;
-    }
-    case "delivery.claim":
-      assertNonEmptyString(cmd.id, "id");
-      assertNonEmptyString(cmd.leaseOwner, "leaseOwner");
-      assertFiniteNumber(cmd.leaseExpiresAt, "leaseExpiresAt");
-      assertOptionalFiniteNumber(cmd.now, "now");
-      break;
-    case "delivery.settle":
-      assertNonEmptyString(cmd.id, "id");
-      assertNonEmptyString(cmd.status, "status");
-      if (typeof cmd.expectedGeneration !== "number" || !Number.isInteger(cmd.expectedGeneration) || cmd.expectedGeneration < 0) {
-        throw new SpineError(400, "invalid_command", "delivery.settle requires non-negative integer expectedGeneration.");
-      }
-      if (cmd.leaseOwner !== undefined) assertNonEmptyString(cmd.leaseOwner, "leaseOwner");
-      assertOptionalNullableFiniteNumber(cmd.nextAttemptAt, "nextAttemptAt");
-      assertOptionalPlainObject(cmd.metadata, "metadata");
-      break;
-    case "decision.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.kind, "record.kind");
-      assertNonEmptyString(r.status, "record.status");
-      assertOptionalString(r.actorId, "record.actorId");
-      assertOptionalString(r.flightId, "record.flightId");
-      assertOptionalString(r.conversationId, "record.conversationId");
-      assertOptionalString(r.defaultAction, "record.defaultAction");
-      assertOptionalString(r.decidedBy, "record.decidedBy");
-      assertOptionalFiniteNumber(r.decidedAt, "record.decidedAt");
-      assertOptionalBoolean(r.decidedWithoutOperator, "record.decidedWithoutOperator");
-      assertOptionalFiniteNumber(r.expiresAt, "record.expiresAt");
-      assertOptionalFiniteNumber(r.createdAt, "record.createdAt");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
-    }
-    case "grant.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.kind, "record.kind");
-      assertNonEmptyString(r.subjectId, "record.subjectId");
-      assertNonEmptyString(r.scope, "record.scope");
-      assertNonEmptyString(r.status, "record.status");
-      assertFiniteNumber(r.issuedAt, "record.issuedAt");
-      assertOptionalNullableFiniteNumber(r.expiresAt, "record.expiresAt");
-      assertOptionalNullableFiniteNumber(r.revokedAt, "record.revokedAt");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
-    }
-    case "show.put": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.actorId, "record.actorId");
-      assertNonEmptyString(r.title, "record.title");
-      assertNonEmptyString(r.kind, "record.kind");
-      assertOptionalString(r.conversationId, "record.conversationId");
-      assertOptionalFiniteNumber(r.createdAt, "record.createdAt");
-      assertOptionalFiniteNumber(r.updatedAt, "record.updatedAt");
-      break;
-    }
-    case "quota.record": {
-      const r = requireRecord();
-      assertNonEmptyString(r.id, "record.id");
-      assertNonEmptyString(r.providerId, "record.providerId");
-      assertNonEmptyString(r.scope, "record.scope");
-      assertFiniteNumber(r.observedAt, "record.observedAt");
-      break;
-    }
+    if (cmd.leaseOwner !== undefined) assertNonEmptyString(cmd.leaseOwner, "leaseOwner");
+    assertOptionalNullableFiniteNumber(cmd.nextAttemptAt, "nextAttemptAt");
+    assertOptionalPlainObject(cmd.metadata, "metadata");
   }
 }
 
@@ -1147,7 +1043,7 @@ export class SpineWriter {
   }
 
   commit(command: SpineCommand): SpineCommitResult {
-    return this.commitBatch([command])[0]!;
+    return this.commitBatch([command])[0];
   }
 
   commitBatch(
@@ -1266,7 +1162,7 @@ export class SpineWriter {
       for (let i = 0; i < commands.length; i += 1) {
         const cmd = commands[i];
         validateSpineCommand(cmd);
-        const normalizedIdem = typeof cmd.idem === "string" ? cmd.idem.trim() : "";
+        const normalizedIdem = cmd.idem.trim();
         const parsed = parseDeterministicShadowIdem(normalizedIdem);
         if (parsed) {
           if (!wm) {
@@ -1307,7 +1203,7 @@ export class SpineWriter {
       this.inImmediateTx(() => {
         assertExpectedBaseSeqInTx();
         for (let i = 0; i < commands.length; i += 1) {
-          const res = this.applyCommandInTx(commands[i]!, preparedMessages.get(i));
+          const res = this.applyCommandInTx(commands[i], preparedMessages.get(i));
           results.push(res);
           if (!res.replayed) highestNewSeq = res.seq;
         }
@@ -1341,7 +1237,7 @@ export class SpineWriter {
         data_json=json_set(data_json,'$.updatedAt',?2) WHERE id=?1 RETURNING rev`).get(source, now);
       if (!row) throw new Error("Missing work edge source");
       this.db.query(SPINE_INSERT_LOG_CMD_SQL).run(now, "work", source, row.rev, "put", null);
-      return this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
+      return requireSpineValue(this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get(), "seq").seq;
     });
     if (seq !== null) this.notifyHead(seq);
   }
@@ -1453,7 +1349,7 @@ export class SpineWriter {
         this.db.query(SPINE_DELIVERY_RETENTION_TOMBSTONE_SQL).run(...range, now);
         const tombstones = this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
         if (tombstones > 0) {
-          lastSeq = this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
+          lastSeq = requireSpineValue(this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get(), "seq").seq;
           this.db.query(SPINE_DELIVERY_RETENTION_DELETE_SQL).run(...range);
           deleted = this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
           if (deleted !== tombstones) {
@@ -1486,7 +1382,7 @@ export class SpineWriter {
       const compacted = compactReceiptPageInTx(this.db, { after: cursor.after ?? SPINE_RECEIPT_COMPACTION_START, limit, now });
       return {
         step: compacted,
-        seq: compacted.deleted > 0 ? this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq : null,
+        seq: compacted.deleted > 0 ? requireSpineValue(this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get(), "seq").seq : null,
       };
     });
     // Move the cursor only once the step has committed.
@@ -1582,11 +1478,11 @@ export class SpineWriter {
   reclaimFreePages(): number {
     if (this.closed) return 0;
     try {
-      const timeout = this.db.query<{ timeout: number }>("PRAGMA busy_timeout").get()!.timeout;
+      const timeout = requireSpineValue(this.db.query<{ timeout: number }>("PRAGMA busy_timeout").get(), "timeout").timeout;
       this.db.exec("PRAGMA busy_timeout = 0");
       try {
         if (this.db.query<{ auto_vacuum: number }>("PRAGMA auto_vacuum").get()?.auto_vacuum !== 2) return 0;
-        const free = () => this.db.query<{ freelist_count: number }>("PRAGMA freelist_count").get()!.freelist_count;
+        const free = () => requireSpineValue(this.db.query<{ freelist_count: number }>("PRAGMA freelist_count").get(), "freelist_count").freelist_count;
         const before = free();
         if (!before) return 0;
         this.db.exec("PRAGMA incremental_vacuum(64)");
@@ -1680,7 +1576,7 @@ export class SpineWriter {
 
   private prepareMessageOutsideTx(record: SpineMessageRecord): PrePreparedMessage {
     if (record.body === null && record.bodyRef) {
-      const sha = record.bodyRef.sha256!;
+      const sha = requireSpineValue(record.bodyRef.sha256, "blob digest");
       const actualBytes = this.blobs.sizeBytes(sha);
       if (actualBytes === null) {
         throw new SpineError(400, "missing_blob", `Referenced blob ${sha} does not exist in blob store.`, { sha256: sha });
@@ -1727,8 +1623,7 @@ export class SpineWriter {
   }
 
   private applyCommandInTx(cmd: SpineCommand, preparedMessage?: PrePreparedMessage): SpineCommitResult {
-    const hasRequester = cmd.requesterId !== undefined;
-    const rawRequester = hasRequester ? cmd.requesterId!.trim() : null;
+    const rawRequester = cmd.requesterId?.trim() ?? null;
     // Unambiguously distinguish omitted requester from literal "_idem" and avoid delimiter collisions.
     const receiptRequester = rawRequester !== null ? `r:${rawRequester}` : "anon";
     const idemKey = cmd.idem.trim();
@@ -1783,7 +1678,7 @@ export class SpineWriter {
       if (error instanceof Error && /UNIQUE constraint failed: log\.idem/.test(error.message)) throw expired();
       throw error;
     }
-    const seq = this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
+    const seq = requireSpineValue(this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get(), "seq").seq;
 
     if (cmd.op === "invocation.create" && currentRev > 0 && !cmd.allowExistingId) {
       throw new SpineError(409, "immutable_record", `Invocation ${id} is immutable and already exists.`, { id });
@@ -1883,7 +1778,7 @@ export class SpineWriter {
       case "member.del":
         this.db.query(SPINE_DELETE_MEMBER_SQL).run(cmd.conversationId, cmd.actorId);
         return null;
-      case "message.post": return this.writeMessageInTx(preparedMessage!, seq, rev, now);
+      case "message.post": return this.writeMessageInTx(requireSpineValue(preparedMessage, "prepared message"), seq, rev, now);
       case "invocation.create": {
         const r = cmd.record;
         this.upsert("invocation", ["id"], {
@@ -1917,7 +1812,7 @@ export class SpineWriter {
       case "delivery.put":
       case "delivery.claim":
       case "delivery.settle": {
-        const r = cmd.op === "delivery.put" ? cmd.record : plannedDelivery!;
+        const r = cmd.op === "delivery.put" ? cmd.record : requireSpineValue(plannedDelivery, "delivery plan");
         this.upsert("delivery", ["id"], {
           id: r.id, message_id: r.messageId ?? null, invocation_id: r.invocationId ?? null,
           target_id: r.targetId, target_node_id: r.targetNodeId ?? null, transport: r.transport, status: r.status,

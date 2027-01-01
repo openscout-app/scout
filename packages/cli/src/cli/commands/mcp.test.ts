@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { expect, test } from "bun:test";
 import { SCOUT_MCP_LOCAL_DEFAULT_TOOLS } from "@openscout/protocol";
 import { createScoutCommandContext } from "../context.ts";
@@ -130,7 +131,7 @@ test.each([
   const env = { OPENSCOUT_MCP_PROFILE: "full" };
   expect(parse([], env).profile?.name).toBe("full");
   expect(parse(["--profile=default"], env).profile?.includes("diff_read")).toBe(false);
-  const profile = parse(["--profile", "work,git"], env).profile!;
+  const profile = required(parse(["--profile", "work,git"], env).profile, "parse");
   expect(profile.name).toBe("git,work");
   expect(["ask", "work_move", "diff_read"].every(profile.includes)).toBe(true);
   expect(profile.includes("session_rename")).toBe(false);

@@ -29,7 +29,7 @@ function makeKernel(opts: {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
@@ -157,7 +157,7 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       const changesBody = await changesRes.json() as { changes: Array<{ seq: number; coll: string; id: string }>; lastSeq: number };
       expect(changesBody.lastSeq).toBe(1);
       expect(changesBody.changes).toHaveLength(1);
-      expect(changesBody.changes[0]!.id).toBe("conv_http");
+      expect(changesBody.changes[0].id).toBe("conv_http");
     } finally {
       kernel.close();
     }
@@ -183,7 +183,7 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       }));
       expect(streamRes1.status).toBe(200);
       expect(streamRes1.headers.get("content-type")).toContain("text/event-stream");
-      const reader1 = streamRes1.body!.getReader();
+      const reader1 = streamRes1.body.getReader();
 
       // Replay delivers seq 1 and seq 2.
       const replayEvents = await readSseEvents(reader1, 2);
@@ -196,8 +196,8 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
         record: { id: "n3", meshId: "m", name: "N3", advertiseScope: "local" },
       });
       const liveEvents = await readSseEvents(reader1, 1);
-      expect(liveEvents[0]!.id).toBe("1:3");
-      const lastEventId = liveEvents[0]!.id!;
+      expect(liveEvents[0].id).toBe("1:3");
+      const lastEventId = liveEvents[0].id;
 
       // Disconnect client 1.
       ac1.abort();
@@ -222,7 +222,7 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
         signal: ac2.signal,
       }));
       expect(streamRes2.status).toBe(200);
-      const reader2 = streamRes2.body!.getReader();
+      const reader2 = streamRes2.body.getReader();
       const resumed = await readSseEvents(reader2, 2);
       expect(resumed.map((e) => e.id)).toEqual(["1:4", "1:5"]);
       ac2.abort();
@@ -269,10 +269,10 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       await new Promise((r) => setTimeout(r, 25));
       expect(shedReasons).toEqual([]);
 
-      const healthyReader = healthyRes.body!.getReader();
+      const healthyReader = healthyRes.body.getReader();
       const caughtUp = await readSseEvents(healthyReader, 60);
       expect(caughtUp).toHaveLength(60);
-      expect(caughtUp[59]!.id).toBe("1:60");
+      expect(caughtUp[59].id).toBe("1:60");
       expect(shedReasons).toEqual([]);
       acHealthy.abort();
       await healthyReader.cancel();
@@ -291,7 +291,7 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       });
       expect(shedReasons).toContain("backpressure_limit_exceeded");
 
-      const stalledReader = stalledRes.body!.getReader();
+      const stalledReader = stalledRes.body.getReader();
       let chunks = 0;
       while (true) {
         const { done } = await stalledReader.read();
@@ -416,7 +416,7 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       expect(claimSpoofRes.status).toBe(409);
       const claimSpoofBody = (await claimSpoofRes.json()) as { error: string };
       expect(claimSpoofBody.error).toBe("stale_lease");
-      const currentDel = kernel.reader.get("delivery", "d_r2_7").record!;
+      const currentDel = kernel.reader.get("delivery", "d_r2_7").record;
       expect(currentDel.leaseOwner).toBe("w1");
       expect(currentDel.leaseGeneration).toBe(1);
 

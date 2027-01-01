@@ -87,7 +87,7 @@ function event(id: string, recordId: string, at: number, kind: CollaborationEven
 }
 
 const logCount = (kernel: SpineKernel) =>
-  kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM log").get()!.n;
+  kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM log").get().n;
 
 function richRecord(): WorkItemRecord {
   return work("w_rich", {
@@ -133,12 +133,12 @@ describe("work codec", () => {
     expect(stored).toMatchObject({ id: "w_rich", authorityNodeId: NODE, shareMode: "shared", status: "working", conversationId: "conv_1", updatedAt: 1_200 });
     expect(stored.data.state).toBeUndefined();
     expect(stored.data.status).toBe("working");
-    const node = (stored.data.metadata as Record<string, Record<string, unknown>>).workSwarmNode!;
+    const node = (stored.data.metadata as Record<string, Record<string, unknown>>).workSwarmNode;
     expect(node.needs).toBeUndefined();
     expect(node.feedsBackTo).toBeUndefined();
     expect(node.rootWorkId).toBe("w_root");
     expect(stored.data.relations).toEqual(record.relations);
-    expect((stored.data.metadata as Record<string, { taskWorkIds: string[] }>).workSwarm!.taskWorkIds).toEqual(["w_c", "w_a", "w_b"]);
+    expect((stored.data.metadata as Record<string, { taskWorkIds: string[] }>).workSwarm.taskWorkIds).toEqual(["w_c", "w_a", "w_b"]);
 
     const read: WorkRead = { ...stored.data, rev: 3, needs: ["w_a", "w_b"], feedsBackTo: ["w_c"] };
     const decoded = decodeWorkRead(read);
@@ -212,16 +212,16 @@ describe("work.commit", () => {
       "SELECT seq, coll, id, rev, idem FROM log ORDER BY seq",
     ).all().slice(before);
     expect(logs.map(({ coll, id, rev }) => [coll, id, rev])).toEqual([["work", "w_a", 1], ["work", "w_rich", 1], ["work_event", "evt_c", 1]]);
-    expect(logs[0]!.idem).toEqual(spineLogKey(JSON.stringify(["agent.lead", "work.commit", "create:w_a,w_rich"])));
+    expect(logs[0].idem).toEqual(spineLogKey(JSON.stringify(["agent.lead", "work.commit", "create:w_a,w_rich"])));
     expect(logs.slice(1).every((row) => row.idem === null)).toBe(true);
-    expect(result.seq).toBe(logs.at(-1)!.seq);
+    expect(result.seq).toBe(logs.at(-1).seq);
 
     const served = kernel.reader.get("work", "w_rich").record as WorkRead;
     expect(served).toMatchObject({ rev: 1, needs: ["w_a", "w_b"], feedsBackTo: ["w_c"] });
     expect(decodeWorkRead(served).record).toEqual(record);
-    const raw = kernel.writer.db.query<{ data_json: string }>("SELECT data_json FROM work WHERE id = 'w_rich'").get()!;
+    const raw = kernel.writer.db.query<{ data_json: string }>("SELECT data_json FROM work WHERE id = 'w_rich'").get();
     expect(raw.data_json).not.toContain("\"needs\"");
-    const ev = kernel.writer.db.query<{ created_at: number; data_json: string }>("SELECT created_at, data_json FROM work_event WHERE id = 'evt_c'").get()!;
+    const ev = kernel.writer.db.query<{ created_at: number; data_json: string }>("SELECT created_at, data_json FROM work_event WHERE id = 'evt_c'").get();
     expect(ev.created_at).toBe(1_000);
     expect(decodeWorkEvent(JSON.parse(ev.data_json))).toEqual(event("evt_c", "w_rich", 1_000));
     expect(kernel.reader.changes({ after: before }).changes.map((c) => c.id)).toEqual(["w_a", "w_rich", "evt_c"]);
@@ -355,10 +355,10 @@ describe("work.commit", () => {
 
     const classify = () => {
       const nodes: WorkGraphNode[] = ["A", "B"].map((id) => {
-        const read = readWorkRow(db, id)!;
+        const read = readWorkRow(db, id);
         return { id, state: read.status, needs: read.needs, feedsBackTo: read.feedsBackTo, parentId: (read.parentId as string) ?? null };
       });
-      return classifyWorkGraph(nodes, { rootOrder: ["A", "B"] }).nodes.get("B")!;
+      return classifyWorkGraph(nodes, { rootOrder: ["A", "B"] }).nodes.get("B");
     };
     // feedsBackTo does not erase the forward edge.
     expect(classify()).toEqual({ unmetNeeds: ["A"], loopTargets: ["A"], blocked: true });
@@ -389,11 +389,11 @@ describe("work.commit", () => {
       eventIds: ["evt_b_review", reopenId],
       reopenedWorkIds: ["A"],
     });
-    const reopened = decodeWorkRead(readWorkRow(db, "A")!).record;
+    const reopened = decodeWorkRead(readWorkRow(db, "A")).record;
     expect(reopened).toMatchObject({ state: "open", acceptanceState: "reopened", requestedById: "agent.critic", ownerId: "agent.critic", updatedAt: 7_000 });
     expect(reopened.completedAt).toBeUndefined();
     expect(reopened.metadata?.workRevision).toBe(1);
-    expect(decodeWorkEvent(JSON.parse(db.query<{ data_json: string }>("SELECT data_json FROM work_event WHERE id = ?1").get(reopenId)!.data_json)))
+    expect(decodeWorkEvent(JSON.parse(db.query<{ data_json: string }>("SELECT data_json FROM work_event WHERE id = ?1").get(reopenId).data_json)))
       .toMatchObject({ recordId: "A", kind: "reopened", actorId: "agent.critic", at: 7_000 });
     expect(classify()).toEqual({ unmetNeeds: ["A"], loopTargets: ["A"], blocked: true });
     // The forward edge survived the reopen.
@@ -496,7 +496,7 @@ describe("work migration preflight", () => {
     expect(recordWorkLegacyMapping(db, { source: "broker", kind: "work_event", oldId: "old_1", newId: "evt", digest: "d2" })).toBe("inserted");
     expect(applyWorkMigrationPreflight(db)).toMatchObject({ workRows: 2, legacyMapRows: 2 });
 
-    expect(db.query<{ schema_version: number }>("SELECT schema_version FROM store_meta").get()!.schema_version).toBe(2);
+    expect(db.query<{ schema_version: number }>("SELECT schema_version FROM store_meta").get().schema_version).toBe(2);
     kernel.close();
     kernels.splice(kernels.indexOf(kernel), 1);
     const reopened = new SpineWriter({ dbPath, nodeId: NODE });
@@ -521,7 +521,7 @@ describe("work migration preflight", () => {
 
 const fenceError = (phase: string | null) => expect.objectContaining({ status: 409, code: "authority_fence", details: expect.objectContaining({ phase }) });
 const receiptCount = (kernel: SpineKernel) =>
-  kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM request_receipt").get()!.n;
+  kernel.writer.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM request_receipt").get().n;
 
 describe("work authority fence", () => {
   test("a store that never ran the preflight reads as broker-owned and refuses default commits", () => {
@@ -545,17 +545,17 @@ describe("work authority fence", () => {
     const db = kernel.writer.db;
     applyWorkMigrationPreflight(db);
     expect(() => create(kernel, [work("a")])).toThrow(fenceError("preflight"));
-    expect(create(kernel, [work("a")], { allowPhase: WORK_COMMIT_STAGING_PHASES }).works[0]!.rev).toBe(1);
+    expect(create(kernel, [work("a")], { allowPhase: WORK_COMMIT_STAGING_PHASES }).works[0].rev).toBe(1);
 
     setWorkMigrationPhase(db, "shadow");
     expect(() => create(kernel, [work("b")])).toThrow(fenceError("shadow"));
     expect(() => create(kernel, [work("b")], { allowPhase: ["preflight"] })).toThrow(fenceError("shadow"));
-    expect(create(kernel, [work("b")], { allowPhase: WORK_COMMIT_STAGING_PHASES }).works[0]!.rev).toBe(1);
+    expect(create(kernel, [work("b")], { allowPhase: WORK_COMMIT_STAGING_PHASES }).works[0].rev).toBe(1);
 
     setWorkMigrationPhase(db, "spine_authoritative", { sourceWatermark: 3 });
     expect(isSpineWorkAuthoritative(db)).toBe(true);
     const committed = create(kernel, [work("c")], { idem: "c" });
-    expect(committed.works[0]!.rev).toBe(1);
+    expect(committed.works[0].rev).toBe(1);
     // Staging writers that name only staging phases stop at the cutover.
     expect(() => create(kernel, [work("d")], { allowPhase: WORK_COMMIT_STAGING_PHASES })).toThrow(fenceError("spine_authoritative"));
     expect(assertWorkCommitAuthority(db)).toMatchObject({ phase: "spine_authoritative", sourceWatermark: 3 });
@@ -567,7 +567,7 @@ describe("work authority fence", () => {
     // The fence comes before the receipt: a retry after a rollback does not replay.
     expect(() => create(kernel, [work("c")], { idem: "c" })).toThrow(fenceError("rolled_back"));
     expect(logCount(kernel)).toBe(logs);
-    expect(create(kernel, [work("e")], { allowPhase: ["rolled_back"] }).works[0]!.rev).toBe(1);
+    expect(create(kernel, [work("e")], { allowPhase: ["rolled_back"] }).works[0].rev).toBe(1);
   });
 });
 
@@ -606,7 +606,7 @@ describe("work migration phase", () => {
     const { kernel, dbPath } = makeKernel();
     const db = kernel.writer.db;
     create(kernel, [work("a"), work("b")]);
-    const head = create(kernel, [work("c")]).seq!;
+    const head = create(kernel, [work("c")]).seq;
     expect(() => setWorkMigrationPhase(db, "rolled_back", { reverseWatermark: head + 1 })).toThrow(/past the Spine head/);
     expect(setWorkMigrationPhase(db, "rolled_back", { expectedPhase: "spine_authoritative" }).state)
       .toEqual({ phase: "rolled_back", sourceWatermark: 0, reverseWatermark: head });
@@ -638,8 +638,8 @@ describe("work migration phase", () => {
 });
 
 describe("executeWorkCommitInTx", () => {
-  const siblingRows = (db: SpineKernel["writer"]["db"]) => db.query<{ n: number }>("SELECT COUNT(*) AS n FROM sibling").get()!.n;
-  const legacyRows = (db: SpineKernel["writer"]["db"]) => db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work_legacy_map").get()!.n;
+  const siblingRows = (db: SpineKernel["writer"]["db"]) => db.query<{ n: number }>("SELECT COUNT(*) AS n FROM sibling").get().n;
+  const legacyRows = (db: SpineKernel["writer"]["db"]) => db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work_legacy_map").get().n;
   const commit = (idem: string, id: string): WorkCommit => ({
     requesterId: "drain", idem, intent: idem, ts: 5_000,
     changes: [{ record: work(id, { metadata: swarmNode("r", "k", ["x"]) }), expectedRev: 0, events: [event(`evt_${id}`, id, 1)] }],
@@ -706,7 +706,7 @@ describe("executeWorkCommitInTx", () => {
     expect(readWorkRow(db, "w")).toBeNull();
     kernel.writer.commitBatch([], { beforeCommitInTx() { executeWorkCommitInTx(db, commit("batch-ok", "w")); } });
     expect(readWorkRow(db, "w")).toMatchObject({ rev: 1 });
-    expect(kernel.writer.head().seq).toBe(db.query<{ seq: number }>("SELECT MAX(seq) AS seq FROM log").get()!.seq);
+    expect(kernel.writer.head().seq).toBe(db.query<{ seq: number }>("SELECT MAX(seq) AS seq FROM log").get().seq);
   });
 
   test("the fence applies inside the caller's transaction too", () => {
@@ -716,7 +716,7 @@ describe("executeWorkCommitInTx", () => {
     db.exec("BEGIN IMMEDIATE;");
     try {
       expect(() => executeWorkCommitInTx(db, commit("fenced", "w"))).toThrow(fenceError("preflight"));
-      expect(executeWorkCommitInTx(db, { ...commit("staged", "w"), allowPhase: WORK_COMMIT_STAGING_PHASES }).works[0]!.rev).toBe(1);
+      expect(executeWorkCommitInTx(db, { ...commit("staged", "w"), allowPhase: WORK_COMMIT_STAGING_PHASES }).works[0].rev).toBe(1);
     } finally {
       db.exec("ROLLBACK;");
     }
@@ -746,14 +746,14 @@ describe("legacy revision mapping", () => {
 
     // A record imported at legacy revision 5 starts at Spine rev 1.
     create(kernel, [revised("w", 5)]);
-    const read = readWorkRow(db, "w")!;
+    const read = readWorkRow(db, "w");
     expect(read.rev).toBe(1);
     expect(resolveExpectedSpineRev(read, 5)).toBe(1);
     expect(() => resolveExpectedSpineRev(read, 1))
       .toThrow(expect.objectContaining({ code: "rev_conflict", details: { id: "w", expectedRevision: 1, currentRevision: 5, currentRev: 1 } }));
     // workPlacement.revision counts when it is higher, as in workRevisionOf.
     create(kernel, [work("p", { metadata: { workPlacement: { lifecycleId: "l", station: "s", revision: 7 }, workRevision: 2 } })]);
-    expect(resolveExpectedSpineRev(readWorkRow(db, "p")!, 7)).toBe(1);
+    expect(resolveExpectedSpineRev(readWorkRow(db, "p"), 7)).toBe(1);
   });
 
   test("work.commit accepts expectedRevision in place of expectedRev and checks both when both are given", () => {
@@ -774,7 +774,7 @@ describe("legacy revision mapping", () => {
 
     expect(commit("update", { expectedRevision: 5, expectedRev: 1 }, revised("w", 6, { state: "working" })).works[0]).toMatchObject({ rev: 2, changed: true });
     expect(commit("update-2", { expectedRevision: 6 }, revised("w", 7, { state: "review" })).works[0]).toMatchObject({ rev: 3 });
-    expect(decodeWorkRead(readWorkRow(db, "w")!).record).toMatchObject({ state: "review", metadata: { workRevision: 7 } });
+    expect(decodeWorkRead(readWorkRow(db, "w")).record).toMatchObject({ state: "review", metadata: { workRevision: 7 } });
   });
 });
 
@@ -811,7 +811,7 @@ describe("canonical work record digest", () => {
       metadata: { ...richRecord().metadata, ...swarmNode("w_root", "rich", ["w_b", "w_a", "w_b"], ["w_c", "w_c"]) },
     });
     create(kernel, [messy]);
-    const served = decodeWorkRead(readWorkRow(kernel.writer.db, "w_rich")!).record;
+    const served = decodeWorkRead(readWorkRow(kernel.writer.db, "w_rich")).record;
     expect(computeWorkRecordDigest(served)).toBe(computeWorkRecordDigest(messy));
     expect(computeWorkRecordDigest(served)).toBe(computeWorkRecordDigest(richRecord()));
   });

@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -146,7 +147,7 @@ test("a full page prints a token that continues at the next offset", async () =>
   expect(requested?.offset).toBeUndefined();
 
   hits = [hit("chunk-3")];
-  const second = await queryJson(["--limit", "2", "--after", first.next!]);
+  const second = await queryJson(["--limit", "2", "--after", required(first.next, "first.next")]);
   expect(second.hitCount).toBe(1);
   expect(second.next).toBeNull();
   expect(requested).toMatchObject({ offset: 2, ftsMode: "and", limit: 2 });
@@ -155,14 +156,14 @@ test("a full page prints a token that continues at the next offset", async () =>
 test("a page token is refused by a different query or window", async () => {
   hits = [hit("chunk-1"), hit("chunk-2")];
   const first = await queryJson(["--limit", "2"]);
-  await expect(queryJson(["--limit", "2", "--after", first.next!, "--days", "7"]))
+  await expect(queryJson(["--limit", "2", "--after", required(first.next, "first.next"), "--days", "7"]))
     .rejects.toThrow("That page token belongs to another search.");
   expect(searches).toBe(1);
 
   const other: string[] = [];
   await expect(runSearchCommand(
     createScoutCommandContext({ outputMode: "json", stdout: (line) => other.push(line) }),
-    ["query", "different", "--limit", "2", "--after", first.next!],
+    ["query", "different", "--limit", "2", "--after", required(first.next, "first.next")],
   )).rejects.toThrow("That page token belongs to another search.");
 });
 
@@ -171,6 +172,6 @@ test("a continuation with no further matches says so instead of blaming coverage
   const first = await queryJson(["--limit", "2"]);
   hits = [];
   const lines: string[] = [];
-  await runSearchCommand(createScoutCommandContext({ stdout: (line) => lines.push(line) }), ["query", "needle", "--limit", "2", "--after", first.next!]);
+  await runSearchCommand(createScoutCommandContext({ stdout: (line) => lines.push(line) }), ["query", "needle", "--limit", "2", "--after", required(first.next, "first.next")]);
   expect(lines.join("\n")).toContain("No more matches in this window.");
 });

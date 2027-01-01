@@ -152,9 +152,9 @@ export function classifyAntigravityError(text: string): AntigravityTurnOutcome {
   const api = API_ERROR.exec(text);
   const status = api ? null : STATUS_ERROR.exec(text);
   const detail = api
-    ? `${api[2]!.trim()} (${api[3]!.trim()}, HTTP ${api[1]})`
+    ? `${api[2].trim()} (${api[3].trim()}, HTTP ${api[1]})`
     : status
-      ? `${status[3]!.trim()} (${status[1]}, HTTP ${status[2]})`
+      ? `${status[3].trim()} (${status[1]}, HTTP ${status[2]})`
       : firstLine(text);
   if (QUOTA.test(text)) {
     return { kind: "failed", reason: "usage_limit", message: `Antigravity is out of quota: ${detail}` };

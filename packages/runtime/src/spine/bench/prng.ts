@@ -29,7 +29,7 @@ export class SeededPrng {
     if (items.length === 0) {
       throw new Error("SeededPrng.pick called with empty array");
     }
-    return items[Math.floor(this.next() * items.length)]!;
+    return items[Math.floor(this.next() * items.length)];
   }
 
   /** Return true with probability p in [0, 1]. */

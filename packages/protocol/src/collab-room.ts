@@ -752,5 +752,5 @@ export function pickPresenceColor(principalId: string): string {
     hash ^= principalId.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  return PARTICIPANT_PALETTE[(hash >>> 0) % PARTICIPANT_PALETTE.length]!;
+  return PARTICIPANT_PALETTE[(hash >>> 0) % PARTICIPANT_PALETTE.length];
 }

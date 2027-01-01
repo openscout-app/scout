@@ -1,3 +1,4 @@
+import { required } from "../shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 
 import type { ManagedInstallRecord } from "@openscout/runtime/managed-installs";
@@ -73,11 +74,11 @@ function deps(world: World): HostInventoryDeps {
     arch: "arm64",
     home: HOME,
     now: () => NOW,
-    exists: (path) => (path in world.paths ? world.paths[path]! : false),
+    exists: (path) => (path in world.paths ? world.paths[path] : false),
     listDirectory: (path) => (path === `${HOME}/Library/LaunchAgents` ? (world.launchAgents === undefined ? [] : world.launchAgents) : []),
     readBundle: (path) => world.bundles[path] ?? null,
     readServiceDefinition: (path) => world.definitions[path] ?? null,
-    launchdJob: (label) => (label in world.jobs ? world.jobs[label]! : { loaded: false, pid: null, state: null }),
+    launchdJob: (label) => (label in world.jobs ? world.jobs[label] : { loaded: false, pid: null, state: null }),
     processes: () => world.processes,
     fileModifiedAt: (path) => world.mtimes?.[path] ?? null,
     cli: () => ({ executable: "/opt/scout/bin/scout", realPath: "/opt/scout/lib/node_modules/@openscout/scout/bin/scout.mjs", version: world.cliVersion ?? "0.10.1", commit: null, checkout: false }),
@@ -171,7 +172,7 @@ describe("host inventory", () => {
     const otherAgent = "/Users/tester/dev/apps/dist/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/MacOS/ScoutComputerAgent";
     const otherDesk = "/Users/tester/dev/apps/dist/Scout.app/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk";
     world.processes = [
-      ...world.processes!.filter((record) => record.pid !== 210),
+      ...required(world.processes, "world").filter((record) => record.pid !== 210),
       proc(300, `${otherAgent} agent --launchd`),
       proc(301, otherDesk),
       // Same path as installed, but the bundle was replaced after it started.
@@ -187,7 +188,7 @@ describe("host inventory", () => {
     expect(inventory.verdict).toBe("stale-process");
     expect(codes(inventory)).toEqual(["computer.running-other-copy", "computer.stale-pid", "computer.superseded", "desk.running-other-copy"]);
     expect(inventory.facets.computer.run).toBe("running");
-    const agent = inventory.facets.computer.processes.find((process) => process.pid === 300)!;
+    const agent = inventory.facets.computer.processes.find((process) => process.pid === 300);
     expect(agent).toMatchObject({ role: "computer-agent", path: otherAgent, fromInstalledCopy: false });
     expect(inventory.actions).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "restart-process", facet: "computer", pid: 300, path: otherAgent }),
@@ -199,7 +200,7 @@ describe("host inventory", () => {
   test("a helper running from a deleted copy is stale", async () => {
     const world = healthyWorld();
     world.jobs["app.openscout.scout.computer"] = { loaded: true, pid: 400, state: "running" };
-    world.processes = [...world.processes!, proc(400, `${AGENT_EXE} agent --launchd`)];
+    world.processes = [...required(world.processes, "world"), proc(400, `${AGENT_EXE} agent --launchd`)];
     world.paths[AGENT_EXE] = false;
     const inventory = await inventoryOf(world);
     expect(codes(inventory)).toEqual(["computer.running-deleted-copy"]);
@@ -270,7 +271,7 @@ describe("host inventory", () => {
     world.paths[checkoutScoutd] = true;
     world.paths["/Users/tester/src/scout/.git"] = true;
     world.definitions[RUNTIME_PLIST] = { label: "app.openscout", programArguments: [checkoutScoutd, "supervise"], environment: {} };
-    world.processes = world.processes!.map((record) => (record.pid === 100 ? proc(100, `${checkoutScoutd} supervise`) : record));
+    world.processes = required(world.processes, "world").map((record) => (record.pid === 100 ? proc(100, `${checkoutScoutd} supervise`) : record));
     world.health = health({ version: "0.11.0-dev.3", mode: "dev" });
     const inventory = await inventoryOf(world);
     expect(inventory.facets.runtime).toMatchObject({ source: "checkout", version: "0.11.0-dev.3", verdict: "ok" });
@@ -287,7 +288,7 @@ describe("host inventory", () => {
     const inventory = await inventoryOf(world);
     expect(codes(inventory)).toEqual(["runtime.support-directory-drift"]);
     expect(inventory.facets.runtime.verdict).toBe("drift");
-    expect(inventory.facets.runtime.findings[0]!.actions).toEqual([
+    expect(inventory.facets.runtime.findings[0].actions).toEqual([
       expect.objectContaining({ kind: "rewrite-service-definition", path: RUNTIME_PLIST, label: "app.openscout" }),
     ]);
   });
@@ -407,7 +408,7 @@ describe("host inventory", () => {
     world.jobs["app.openscout"] = null;
     world.jobs["app.openscout.scout.computer"] = null;
     world.health = health({ reachable: false, ok: null, version: null, mode: null, services: {}, error: "down" });
-    world.processes = world.processes!.filter((record) => record.pid !== 100);
+    world.processes = required(world.processes, "world").filter((record) => record.pid !== 100);
     const inventory = await inventoryOf(world);
     expect(inventory.facets.runtime).toMatchObject({ install: "installed", run: "unknown" });
     expect(inventory.facets.computer).toMatchObject({ install: "installed", run: "unknown" });
@@ -495,10 +496,10 @@ describe("host inventory helpers", () => {
       environment: { PATH: `${HOME}/.bun/bin:/usr/bin`, OPENSCOUT_SUPPORT_DIRECTORY: `${HOME}/Scout Data/state` },
     });
     // A path with a space under home, quoted by the renderer.
-    expect(parseSystemdUnit('ExecStart="%h/My Tools/scoutd" supervise', HOME)!.programArguments)
+    expect(required(parseSystemdUnit('ExecStart="%h/My Tools/scoutd" supervise', HOME), "parseSystemdUnit").programArguments)
       .toEqual([`${HOME}/My Tools/scoutd`, "supervise"]);
     // An executable prefix is not part of the path.
-    expect(parseSystemdUnit("ExecStart=-/usr/bin/scoutd supervise", HOME)!.programArguments[0]).toBe("/usr/bin/scoutd");
+    expect(required(parseSystemdUnit("ExecStart=-/usr/bin/scoutd supervise", HOME), "parseSystemdUnit").programArguments[0]).toBe("/usr/bin/scoutd");
     // A specifier or variable only systemd can resolve, or an unbalanced quote: unreadable, not a program to look for.
     expect(parseSystemdUnit("ExecStart=%t/scoutd supervise", HOME)).toBeNull();
     expect(parseSystemdUnit("ExecStart=$SCOUTD supervise", HOME)).toBeNull();
@@ -569,12 +570,12 @@ describe("host inventory helpers", () => {
       "identity.legacy-conflict",
       "identity.legacy-copy",
     ]);
-    expect(inventory.facets.identity.findings[0]!.message).toContain("Application Support");
-    expect(inventory.facets.identity.findings[0]!.actions[0]!.kind).toBe("quarantine-identity-file");
+    expect(inventory.facets.identity.findings[0].message).toContain("Application Support");
+    expect(inventory.facets.identity.findings[0].actions[0].kind).toBe("quarantine-identity-file");
     expect(inventory.facets.mesh.findings.map((f) => f.code)).toEqual(["extension.mesh.digest-drift"]);
     expect(inventory.facets.mesh.verdict).toBe("attention");
     expect(inventory.nextAction).not.toBeNull();
-    expect(inventory.nextAction!.verdict).toBe("attention");
+    expect(required(inventory.nextAction, "inventory").verdict).toBe("attention");
   });
 
   const WEB_CONFIG = `${SUPPORT}/legacy-app-services.json`;
@@ -584,7 +585,7 @@ describe("host inventory helpers", () => {
   async function webFacet(input: { definition?: string; config?: string | null; environment?: string }) {
     const world = healthyWorld();
     world.paths["/work/scout-ui/.git"] = true;
-    if (input.definition !== undefined) world.definitions[RUNTIME_PLIST]!.environment.OPENSCOUT_WEB_SERVER_ENTRY = input.definition;
+    if (input.definition !== undefined) required(world.definitions[RUNTIME_PLIST], "world").environment.OPENSCOUT_WEB_SERVER_ENTRY = input.definition;
     const inventory = await inspectHostInventory({
       ...deps(world),
       webEntryConfig: () => ({ path: WEB_CONFIG, entry: input.config ?? null, error: null }),
@@ -617,7 +618,7 @@ describe("host inventory helpers", () => {
 
   test("the web entry is read from the support directory the service uses", async () => {
     const world = healthyWorld();
-    world.definitions[RUNTIME_PLIST]!.environment.OPENSCOUT_SUPPORT_DIRECTORY = "/elsewhere/state";
+    required(world.definitions[RUNTIME_PLIST], "world").environment.OPENSCOUT_SUPPORT_DIRECTORY = "/elsewhere/state";
     const asked: Array<string | null> = [];
     const webEntryConfig = (directory: string | null) => { asked.push(directory); return { path: WEB_CONFIG, entry: null, error: null }; };
     await inspectHostInventory({ ...deps(world), webEntryConfig });
@@ -634,7 +635,7 @@ describe("host inventory helpers", () => {
       actions: [expect.objectContaining({ kind: "review-config", path: RUNTIME_PLIST, label: "app.openscout", command: "scout server status" })],
     })]);
     for (const part of [CHECKOUT_WEB, BUNDLED_WEB, WEB_CONFIG, "scout server use bundled", "scout server use checkout"]) {
-      expect(conflict.findings[0]!.message).toContain(part);
+      expect(conflict.findings[0].message).toContain(part);
     }
 
     expect((await webFacet({ definition: BUNDLED_WEB, config: BUNDLED_WEB })).findings).toEqual([]);

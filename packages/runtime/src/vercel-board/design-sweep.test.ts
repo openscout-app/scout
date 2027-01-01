@@ -90,9 +90,9 @@ describe("DesignSweepCoordinator (end-to-end ship test)", () => {
     // Only the representative page (/chats) round-1 task is enqueued in vercel_board_outbox.
     const outboxAfterStart = listOutboxRows(db, connectionId);
     expect(outboxAfterStart).toHaveLength(1);
-    expect(outboxAfterStart[0]!.kind).toBe("plan");
-    expect(outboxAfterStart[0]!.request.tasks).toHaveLength(1);
-    expect(outboxAfterStart[0]!.request.tasks[0]!.labels).toMatchObject({
+    expect(outboxAfterStart[0].kind).toBe("plan");
+    expect(outboxAfterStart[0].request.tasks).toHaveLength(1);
+    expect(outboxAfterStart[0].request.tasks[0].labels).toMatchObject({
       "scout.run": "sweep-001",
       "scout.page": "/chats",
       "scout.round": "1",
@@ -224,14 +224,14 @@ describe("DesignSweepCoordinator (end-to-end ship test)", () => {
 
     const outboxAfterRevision = listOutboxRows(db, connectionId);
     expect(outboxAfterRevision).toHaveLength(2);
-    expect(outboxAfterRevision[1]!.request.tasks).toHaveLength(1);
-    expect(outboxAfterRevision[1]!.request.tasks[0]!.labels).toMatchObject({
+    expect(outboxAfterRevision[1].request.tasks).toHaveLength(1);
+    expect(outboxAfterRevision[1].request.tasks[0].labels).toMatchObject({
       "scout.page": "/chats",
       "scout.round": "2",
       "scout.supersedes_round": "1",
       "scout.sweep.role": "representative",
     });
-    expect(outboxAfterRevision[1]!.request.tasks[0]!.text).toContain("Increase header breathing room");
+    expect(outboxAfterRevision[1].request.tasks[0].text).toContain("Increase header breathing room");
 
     // 5. Round 2 on /chats commits headSha2 and captures r2-after.png.
     const r2AuthorDigest = computeWorkStepInputDigest({ baseSha: "base0001", round: 2, critique: revision.critique.id });
@@ -305,7 +305,7 @@ describe("DesignSweepCoordinator (end-to-end ship test)", () => {
 
     const outboxAfterCalibration = listOutboxRows(db, connectionId);
     expect(outboxAfterCalibration).toHaveLength(3);
-    const siblingTasks = outboxAfterCalibration[2]!.request.tasks;
+    const siblingTasks = outboxAfterCalibration[2].request.tasks;
     expect(siblingTasks.map((task) => task.labels?.["scout.page"])).toEqual(["/home", "/ops"]);
     for (const task of siblingTasks) {
       expect(task.labels).toMatchObject({
@@ -317,10 +317,7 @@ describe("DesignSweepCoordinator (end-to-end ship test)", () => {
     }
 
     // 8. Concurrent sibling capture is serialized by the fenced capture:screen lease.
-    let releaseHomeCapture!: () => void;
-    const homeCaptureGate = new Promise<void>((resolve) => {
-      releaseHomeCapture = resolve;
-    });
+    const { promise: homeCaptureGate, resolve: releaseHomeCapture } = Promise.withResolvers<void>();
     const homeAfterSha = digest("home-r1-after.png");
     const opsAfterSha = digest("ops-r1-after.png");
 
@@ -556,8 +553,7 @@ describe("DesignSweepCoordinator (end-to-end ship test)", () => {
     });
 
     // 1. Two concurrent executeLeasedStep calls for the same author step MUST run the callback once.
-    let releaseAuthor!: () => void;
-    const authorGate = new Promise<void>((resolve) => { releaseAuthor = resolve; });
+    const { promise: authorGate, resolve: releaseAuthor } = Promise.withResolvers<void>();
     let authorCalls = 0;
     const authorDigest = digest("author-rep-r1");
     const first = coordinator.executeLeasedStep({
@@ -703,7 +699,7 @@ describe("DesignSweepCoordinator (end-to-end ship test)", () => {
         },
       }),
     ).rejects.toThrow(/expired/);
-    const stranded = coordinator.stepRunner.findStepByDigest("sweep-hard-1", "work-ab-slash", "authoring", "author", 1, leaseLossDigest)!;
+    const stranded = coordinator.stepRunner.findStepByDigest("sweep-hard-1", "work-ab-slash", "authoring", "author", 1, leaseLossDigest);
     expect(stranded.state).toBe("interrupted");
     const adopted = coordinator.stepRunner.adoptInterrupted(stranded.id, { headSha: "sha-landed-before-expiry" });
     expect(adopted.step.state).toBe("completed");

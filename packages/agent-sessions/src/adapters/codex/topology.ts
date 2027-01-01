@@ -10,6 +10,13 @@ import type {
   ObservedHarnessTopology,
 } from "../../protocol/primitives.js";
 import {
+  firstString,
+  isObject,
+  sourceRefId,
+  stableSegment,
+  statIsDirectory,
+  statIsFile,
+  stringValue,
   BoundedFileCache,
   extractJsonStringProperty,
   hasAnyBuffer,
@@ -34,10 +41,6 @@ export type CodexObservedTopologyOptions = {
 const TOPOLOGY_SCHEMA_VERSION = "openscout.observed-harness-topology.v1" as const;
 const CODEX_TOPOLOGY_SOURCE = "codex-subagents";
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 /** Codex writes permission checks as child rollouts. Only session metadata identifies them. */
 export function isCodexGuardianReview(payload: unknown): boolean {
   if (!isObject(payload)) return false;
@@ -47,39 +50,11 @@ export function isCodexGuardianReview(payload: unknown): boolean {
   return isObject(subagent) && subagent.other === "guardian";
 }
 
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
 function numberValue(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value !== "string") return undefined;
   const parsed = Number(value.trim());
   return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-function stableSegment(value: string): string {
-  return value.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "unknown";
-}
-
-function sourceRefId(kind: string, value: string): string {
-  return `${kind}:${stableSegment(value)}`;
-}
-
-function statIsDirectory(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function statIsFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
 }
 
 function stripTomlComment(line: string): string {
@@ -176,14 +151,6 @@ function readTomlKeyValues(path: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
-}
-
-function firstString(record: Record<string, unknown>, keys: string[]): string | undefined {
-  for (const key of keys) {
-    const value = stringValue(record[key]);
-    if (value) return value;
-  }
-  return undefined;
 }
 
 function readAgentDefinitions(

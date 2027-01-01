@@ -33,7 +33,7 @@ export function parseHookCommandOptions(args: string[]): HookIngestOptions {
   const positional: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--help" || arg === "-h" || arg === "help") {
       return { ...result, help: true };
     }

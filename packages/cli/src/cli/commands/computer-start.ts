@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { ScoutComputerClient } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -378,8 +378,8 @@ export async function runComputerRestartCommand(
     throw new ScoutCliError("Scout Computer requires macOS.");
   }
   const { listPids, signal, launchctl: run = launchctl, ...startOverrides } = overrides;
-  const { timeoutMs, wait } = parseStartArgs(args)!;
-  const target = `gui/${process.getuid!()}/${BUNDLE_ID}`;
+  const { timeoutMs, wait } = required(parseStartArgs(args), "parseStartArgs(args)");
+  const target = `gui/${required(process.getuid, "process.getuid")()}/${BUNDLE_ID}`;
   const previous = await launchdJob(run, target);
   if (previous) {
     await run(["kickstart", "-k", target]);

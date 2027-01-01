@@ -143,14 +143,14 @@ function canonicalBashShape(command: string | null): { shape: string; suggestedR
   if (!words) return { shape: "Bash:(compound)", suggestedRule: null, binary: "" };
   // Strip leading VAR=val assignments.
   let offset = 0;
-  while (offset < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[offset]!)) offset++;
+  while (offset < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[offset])) offset++;
   const rest = words.slice(offset);
   if (!rest.length) return { shape: "Bash:(empty)", suggestedRule: null, binary: "" };
-  const bin = basename(rest[0]!);
+  const bin = basename(rest[0]);
   // Unwrap leading directory options (`git -C <dir> push`, `bun --cwd <dir> test`, `swift test --package-path ...`).
   const clean: string[] = [bin];
   for (let i = 1; i < rest.length; i++) {
-    const token = rest[i]!;
+    const token = rest[i];
     if ((bin === "git" || bin === "pnpm") && token === "-C") { i++; continue; }
     if ((bin === "bun" || bin === "npm" || bin === "yarn") && (token === "--cwd" || token === "--prefix")) { i++; continue; }
     if (bin === "swift" && token === "--package-path") { i++; continue; }
@@ -166,7 +166,7 @@ function canonicalBashShape(command: string | null): { shape: string; suggestedR
   } else if (TWO_WORD_BINS.has(bin) && w1) {
     prefix = pair;
   } else if (bin === "curl") {
-    const hosts = [...command.matchAll(/\bhttps?:\/\/([^/\s:'"]+)/gi)].map((m) => m[1]!.toLowerCase());
+    const hosts = [...command.matchAll(/\bhttps?:\/\/([^/\s:'"]+)/gi)].map((m) => m[1].toLowerCase());
     if (hosts.length > 0 && hosts.every((h) => h.startsWith("127.0.0.1") || h.startsWith("localhost") || h.startsWith("[::1]"))) {
       return { shape: "Bash(curl localhost)", suggestedRule: "Bash(curl *http://127.0.0.1:*/*)", binary: "curl" };
     }
@@ -236,8 +236,8 @@ function outsideGrantBucket(filePath: string): string {
   const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
   if (dir.startsWith(prefix)) {
     const relParts = dir.slice(prefix.length).split(sep).filter(Boolean);
-    if (relParts.length >= 2) return resolve(home, relParts[0]!, relParts[1]!);
-    if (relParts.length === 1) return resolve(home, relParts[0]!);
+    if (relParts.length >= 2) return resolve(home, relParts[0], relParts[1]);
+    if (relParts.length === 1) return resolve(home, relParts[0]);
   }
   const parts = dir.split(sep).filter(Boolean);
   if (parts.length >= 3) return `${sep}${parts.slice(0, 3).join(sep)}`;
@@ -247,7 +247,7 @@ function outsideGrantBucket(filePath: string): string {
 function commonParentDir(paths: string[]): string | null {
   const abs = paths.filter((p) => isAbsolute(p)).map((p) => resolve(dirname(p)));
   if (!abs.length) return null;
-  let parts = abs[0]!.split(sep);
+  let parts = abs[0].split(sep);
   for (const dir of abs.slice(1)) {
     const next = dir.split(sep);
     let i = 0;
@@ -564,7 +564,7 @@ export function advisePermissions(
     let why: string;
 
     if (cluster.category === "outside-grant") {
-      const candidateDir = commonParentDir(cluster.outsidePaths) ?? dirname(resolve(cluster.outsidePaths[0]!));
+      const candidateDir = commonParentDir(cluster.outsidePaths) ?? dirname(resolve(cluster.outsidePaths[0]));
       if (isUnsafeGrantDirectory(candidateDir, policyPath)) continue;
       const existing = resolveContinuationGrant(policy, { herdrSession: "", paneId: "", cwd: candidateDir, foregroundCwd: candidateDir });
       if (existing.level !== "ask") continue;

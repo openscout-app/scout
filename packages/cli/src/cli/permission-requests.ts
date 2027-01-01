@@ -24,7 +24,7 @@ function readArgs(command: string, args: string[], flags: readonly string[]): { 
   const values = new Map<string, string>();
   const positional: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--json") continue;
     const flag = flags.find((name) => arg === name || arg.startsWith(`${name}=`));
     if (!flag) {
@@ -55,7 +55,7 @@ export function parseDecideArgs(args: string[]): DecideOptions {
     throw new ScoutCliError(`scout permissions decide needs --decision ${CLI_PERMISSION_DECISIONS.join(", ")}`);
   }
   const version = values.get("--version");
-  return { requestId: positional[0]!, decision: decision as CliPermissionDecision, ...(version ? { version } : {}) };
+  return { requestId: positional[0], decision: decision as CliPermissionDecision, ...(version ? { version } : {}) };
 }
 
 export function renderPendingPermissions(permissions: readonly PendingPermission[]): string {

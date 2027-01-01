@@ -239,7 +239,7 @@ export function rosterBoardCandidates(name: string): string[] {
   const flat = words.join("");
   const first = flat[0] ?? "?";
   const out: string[] = [];
-  if (words.length > 1 && /^[A-Z0-9]/.test(words[1]!)) out.push(first + words[1]![0]);
+  if (words.length > 1 && /^[A-Z0-9]/.test(words[1])) out.push(first + words[1][0]);
   const rest = [...flat.slice(1)];
   for (const c of rest) if (!/[AEIOU]/.test(c)) out.push(first + c);
   for (const c of rest) if (/[AEIOU]/.test(c)) out.push(first + c);
@@ -255,7 +255,7 @@ function splitCamelCase(name: string): string {
 export function rosterIdentityMonogram(name: string): string {
   const clean = splitCamelCase(name);
   // OpenScout is commonly stored as the all-lowercase checkout basename.
-  return clean.toLowerCase() === "openscout" ? "OS" : rosterBoardCandidates(clean || "Agent")[0]!;
+  return clean.toLowerCase() === "openscout" ? "OS" : rosterBoardCandidates(clean || "Agent")[0];
 }
 
 /**
@@ -299,7 +299,7 @@ const ROSTER_ADDRESS_PATTERN = new RegExp(`^@?(?:([A-Za-z0-9]{1,${PROJECT_CODE_M
 export function parseRosterAddress(input: string | null | undefined): RosterAddress | null {
   const match = input?.trim().match(ROSTER_ADDRESS_PATTERN);
   if (!match) return null;
-  const number = Number.parseInt(match[3]!, 10);
+  const number = Number.parseInt(match[3], 10);
   if (!isRosterNumber(number)) return null;
   const given = match[1] ?? match[2];
   if (given === undefined) return { projectCode: null, number };

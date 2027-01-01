@@ -153,7 +153,7 @@ export function parsePermissionRule(raw: unknown): ParsedPermissionRule | null {
   if (!match) return null;
   const pattern = match[2];
   if (pattern !== undefined && !pattern.trim()) return null;
-  return { tool: match[1]!, pattern: pattern === undefined || pattern.trim() === "*" ? null : pattern.trim() };
+  return { tool: match[1], pattern: pattern === undefined || pattern.trim() === "*" ? null : pattern.trim() };
 }
 
 /** Keeps the well-formed rules of a list, in order, without duplicates. */
@@ -255,7 +255,7 @@ export function matchPermissionRules(
     ? matches("allow").find((allow) => !allow.builtin && liftCovers(allow.rule, call)
       && denies.every((deny) => namesDeniedFamily(allow.rule, deny.rule)))
     : undefined;
-  if (denies.length && !lifted) return denies[0]!;
+  if (denies.length && !lifted) return denies[0];
   const ask = matches("ask")[0];
   if (ask) return ask;
   if (lifted) return { ...lifted, overrides: denies.map((deny) => deny.rule) };
@@ -285,13 +285,13 @@ export function namesDeniedFamily(allowRule: string, denyRule: string): boolean 
   if (deny.tool === "Bash") {
     const fixed = (pattern: string) => pattern.replace(/:\*$/, "").split(/\s+/).filter(Boolean);
     let allowWords = fixedPrefix(allow.pattern.replace(/:\*$/, "")).split(/\s+/).filter(Boolean);
-    const denyWords = fixed(deny.pattern).map((word) => word.split(/[*?]/)[0]!).filter(Boolean);
+    const denyWords = fixed(deny.pattern).map((word) => word.split(/[*?]/)[0]).filter(Boolean);
     // `sudo rm -rf ./dist` names the rm family too: a wrapper runs the words after it.
-    while (allowWords.length > 1 && allowWords[0] !== denyWords[0] && /^(?:sudo|doas|env|nohup|time|exec|command)$/.test(allowWords[0]!)) allowWords = allowWords.slice(1);
+    while (allowWords.length > 1 && allowWords[0] !== denyWords[0] && /^(?:sudo|doas|env|nohup|time|exec|command)$/.test(allowWords[0])) allowWords = allowWords.slice(1);
     if (!denyWords.length || allowWords[0] !== denyWords[0]) return false;
     let at = 0;
     for (const word of denyWords) {
-      while (at < allowWords.length && !allowWords[at]!.startsWith(word)) at++;
+      while (at < allowWords.length && !allowWords[at].startsWith(word)) at++;
       if (at === allowWords.length) return false;
       at++;
     }
@@ -320,9 +320,9 @@ export function liftCovers(allowRule: string, call: PermissionCall): boolean {
   const segments = shellSegments(call.command);
   if (segments.length !== 1) return false;
   const want = parsed.pattern.replace(/:\*$/, "").trim().split(/\s+/);
-  const forms = canonicalCommands(segments[0]!).map((form) => form.split(" "));
+  const forms = canonicalCommands(segments[0]).map((form) => form.split(" "));
   return forms.some((words) => words.length === want.length
-    && words.every((word, index) => wordGlob(want[index]!).test(word))
+    && words.every((word, index) => wordGlob(want[index]).test(word))
     && !words.slice(1).some((word) => !word.startsWith("-") && !liftableOperand(word, call.root)));
 }
 
@@ -404,7 +404,7 @@ export function safeSingleCommandWords(command: string | null | undefined): stri
   let inWord = false;
   let quote: "'" | '"' | null = null;
   for (let index = 0; index < trimmed.length; index++) {
-    const char = trimmed[index]!;
+    const char = trimmed[index];
     if (quote) {
       if (char === quote) {
         quote = null;
@@ -438,7 +438,7 @@ export function safeSingleCommandWords(command: string | null | undefined): stri
   if (inWord) words.push(current);
   if (!words.length) return null;
   const segments = shellSegments(trimmed);
-  if (segments.length !== 1 || segments[0]!.redirects.length > 0) return null;
+  if (segments.length !== 1 || segments[0].redirects.length > 0) return null;
   return words;
 }
 
@@ -516,7 +516,7 @@ function domainMatches(pattern: string, url: string): boolean {
 function globRegExp(pattern: string, path: boolean): RegExp {
   let source = "";
   for (let index = 0; index < pattern.length; index++) {
-    const char = pattern[index]!;
+    const char = pattern[index];
     if (char === "*") {
       if (path && pattern[index + 1] === "*") {
         index++;

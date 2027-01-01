@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ScoutComputerClient } from "@openscout/runtime";
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import {
   resolveScoutComputerBundle,
   runComputerRestartCommand,
@@ -105,7 +105,7 @@ describe("scout computer start", () => {
     }));
 
     expect(launched).toEqual([]);
-    expect(JSON.parse(lines[0]!)).toMatchObject({
+    expect(JSON.parse(lines[0])).toMatchObject({
       ok: true,
       started: false,
       alreadyRunning: true,
@@ -138,7 +138,7 @@ describe("scout computer start", () => {
 
     expect(launched).toEqual([bundle]);
     expect(polls).toBe(3);
-    expect(JSON.parse(lines[0]!)).toMatchObject({
+    expect(JSON.parse(lines[0])).toMatchObject({
       ok: true,
       started: true,
       alreadyRunning: false,
@@ -184,7 +184,7 @@ describe("scout computer start", () => {
 
     const jsonRun = makeContext("json");
     await runComputerStartCommand(jsonRun.context, ["--json", "--timeout", "1"], offlineClient, deps());
-    expect(JSON.parse(jsonRun.lines[0]!)).toMatchObject({
+    expect(JSON.parse(jsonRun.lines[0])).toMatchObject({
       ok: false,
       started: true,
       agentConnected: false,
@@ -225,7 +225,7 @@ describe("scout computer restart", () => {
         return commands.length === 1 ? "pid = 7" : "pid = 8";
       },
     });
-    expect(commands[1]).toEqual(["kickstart", "-k", `gui/${process.getuid!()}/app.openscout.scout.computer`]);
+    expect(commands[1]).toEqual(["kickstart", "-k", `gui/${required(process.getuid, "process.getuid")()}/app.openscout.scout.computer`]);
     expect(lines.join("")).toContain("pid 8, version 0.2.0");
   });
 

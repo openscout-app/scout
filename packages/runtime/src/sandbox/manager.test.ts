@@ -990,7 +990,7 @@ describe("SandboxManager", () => {
           };
         }
         if (args.includes("network") && args.includes("rm")) {
-          removedNetworks.push(args.at(-1)!);
+          removedNetworks.push(args.at(-1));
           return { stdout: "", stderr: "", exitCode: 0 };
         }
         return { stdout: "", stderr: "", exitCode: 0 };
@@ -1113,7 +1113,7 @@ describe("SandboxManager", () => {
       hostArch: "arm64",
       runCommand: async (_bin, args) => {
         const ctxIdx = args.indexOf("--context");
-        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1]! : "default";
+        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1] : "default";
         if (args.includes("version")) {
           return { stdout: `27.4.0|${ctx}\n`, stderr: "", exitCode: 0 };
         }
@@ -1151,7 +1151,7 @@ describe("SandboxManager", () => {
           return { stdout: "", stderr: "", exitCode: 0 };
         }
         if (args.includes("network") && args.includes("rm")) {
-          const networkId = args.at(-1)!;
+          const networkId = args.at(-1);
           if (networkId === "net-transient" && failTransientRm) {
             return { stdout: "", stderr: "transient daemon error", exitCode: 1 };
           }
@@ -1279,7 +1279,7 @@ describe("SandboxManager", () => {
       hostArch: "arm64",
       runCommand: async (_bin, args) => {
         const ctxIdx = args.indexOf("--context");
-        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1]! : "ctx-a";
+        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1] : "ctx-a";
         if (args.includes("version")) {
           return { stdout: `27.4.0|${ctx}\n`, stderr: "", exitCode: 0 };
         }
@@ -1467,7 +1467,7 @@ describe("SandboxManager", () => {
       hostArch: "arm64",
       runCommand: async (_bin, args) => {
         const ctxIdx = args.indexOf("--context");
-        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1]! : "ctx-b";
+        const ctx = ctxIdx >= 0 ? args[ctxIdx + 1] : "ctx-b";
         if (args.includes("version")) {
           return { stdout: `27.4.0|${ctx}\n`, stderr: "", exitCode: 0 };
         }

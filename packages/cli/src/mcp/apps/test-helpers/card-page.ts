@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 type ToolCall = { name: string; arguments?: Record<string, unknown> };
-type Listener = (event: any) => void;
+type Listener = (event: unknown) => void;
+type HostMessage = { id: number } & (
+  | { method: "ui/initialize" }
+  | { method: "ui/open-link"; params: { url: string } }
+  | { method: "ui/message"; params?: { content?: { text?: string }[] } }
+  | { method: "tools/call"; params: ToolCall }
+);
 
 export interface CardPageHost {
   name?: string;
@@ -18,10 +24,11 @@ export interface CardPageHost {
 
 export async function openCardPage(file: string, host: CardPageHost = {}) {
   const page = readFileSync(new URL(`../html/${file}`, import.meta.url), "utf8");
-  const script = page.match(/<script type="module">([\s\S]+?)<\/script>/u)![1]!;
+  const script = page.match(/<script type="module">([\s\S]+?)<\/script>/u)?.[1];
+  if (!script) throw new Error(`Missing card script in ${file}`);
   const calls: ToolCall[] = [], messages: string[] = [];
   const onRoot: Record<string, Listener[]> = {}, onDocument: Record<string, Listener[]> = {};
-  let receive!: Listener;
+  let receive: Listener = () => { throw new Error("No card listener"); };
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const pending = new Map<number, () => void>();
   let serial = 0;
@@ -30,7 +37,7 @@ export async function openCardPage(file: string, host: CardPageHost = {}) {
   const send = (message: object) => receive({ source: parent, data: { jsonrpc: "2.0", ...message } });
   const links: string[] = [], clipboard: string[] = [];
   const parent = {
-    postMessage(message: any) {
+    postMessage(message: HostMessage) {
       const answer = (result: object) => queueMicrotask(() => send({ id: message.id, result }));
       if (message.method === "ui/initialize") answer({
         hostInfo: host.name && { name: host.name, version: "1" },

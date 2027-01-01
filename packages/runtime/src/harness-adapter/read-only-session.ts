@@ -38,7 +38,7 @@ export const READ_ONLY_SESSION_HARNESSES: readonly string[] = Object.keys(LAUNCH
  * cannot enforce it.
  */
 export function readOnlySessionLaunch(harness: string, transport?: string): ReadOnlySessionLaunch {
-  const launch = Object.hasOwn(LAUNCHES, harness) ? LAUNCHES[harness]!() : null;
+  const launch = Object.hasOwn(LAUNCHES, harness) ? LAUNCHES[harness]() : null;
   if (!launch || (transport !== undefined && transport !== launch.transport)) {
     throw new Error(`Scout cannot start ${harness}${transport ? ` over ${transport}` : ""} read-only.`);
   }

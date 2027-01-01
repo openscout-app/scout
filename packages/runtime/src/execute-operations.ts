@@ -91,14 +91,18 @@ export class ExecuteOperationError extends Error {
 
 const OPERATION_ID = /^[a-z][a-z0-9]*(?:\.[a-z][a-zA-Z0-9]*)+$/u;
 
-export class ExecuteRegistry {
-  private readonly operations = new Map<string, ExecuteOperation<any, any, any>>();
+// A heterogeneous collection can inspect schemas, but must not call a
+// handler until the matching schema has validated the input.
+type RegisteredOperation = Omit<ExecuteOperation<never>, "inputSchema"> & { readonly inputSchema: z.ZodType };
 
-  constructor(operations: readonly ExecuteOperation<any, any, any>[] = []) {
+export class ExecuteRegistry {
+  private readonly operations = new Map<string, RegisteredOperation>();
+
+  constructor(operations: readonly RegisteredOperation[] = []) {
     for (const operation of operations) this.register(operation);
   }
 
-  register(operation: ExecuteOperation<any, any, any>): void {
+  register(operation: RegisteredOperation): void {
     if (!OPERATION_ID.test(operation.id)) {
       throw new Error(`execute operation id "${operation.id}" must be dotted lowercase, such as profiles.add`);
     }
@@ -115,15 +119,12 @@ export class ExecuteRegistry {
   catalog(): ExecuteCatalog {
     return {
       schema: "scout.execute-catalog/v1",
-      operations: this.ids().map((id) => {
-        const operation = this.operations.get(id)!;
-        return {
-          op: id,
-          summary: operation.summary,
-          access: operation.access,
-          args: z.toJSONSchema(operation.inputSchema, { io: "input", unrepresentable: "any" }),
-        };
-      }),
+      operations: [...this.operations.entries()]
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .map(([op, { summary, access, inputSchema }]) => ({
+          op, summary, access,
+          args: z.toJSONSchema(inputSchema, { io: "input", unrepresentable: "any" }),
+        })),
     };
   }
 
@@ -133,8 +134,10 @@ export class ExecuteRegistry {
     if (!op) throw new ExecuteOperationError("invalid_request", "execute needs an op; call execute({}) for the catalog", { field: "op" });
     const operation = this.operations.get(op);
     if (!operation) {
-      const near = this.ids().filter((id) => id.split(".")[0] === op.split(".")[0]);
-      const hint = near.length ? ` Did you mean ${near.join(", ")}?` : ` Known operations: ${this.ids().join(", ") || "none"}.`;
+      const ids = this.ids();
+      const group = op.split(".")[0];
+      const near = ids.filter((id) => id.split(".")[0] === group);
+      const hint = near.length ? ` Did you mean ${near.join(", ")}?` : ` Known operations: ${ids.join(", ") || "none"}.`;
       throw new ExecuteOperationError("unknown_operation", `unknown execute operation "${op}".${hint}`, { field: "op" });
     }
     if (operation.access === "operator" && !context.operator) {
@@ -151,10 +154,11 @@ export class ExecuteRegistry {
         : issue?.message ?? parsed.error.message;
       throw new ExecuteOperationError("invalid_args", `${op}: ${field && issue?.code !== "unrecognized_keys" ? `${field}: ` : ""}${detail}`, field ? { field } : {});
     }
+    const handler = operation as ExecuteOperation;
     if (request.dryRun) {
-      return { ok: true, op, dryRun: true, preview: await operation.preview(parsed.data, context) };
+      return { ok: true, op, dryRun: true, preview: await handler.preview(parsed.data, context) };
     }
-    return { ok: true, op, dryRun: false, result: await operation.execute(parsed.data, context) };
+    return { ok: true, op, dryRun: false, result: await handler.execute(parsed.data, context) };
   }
 }
 
@@ -186,7 +190,7 @@ export function parseExecuteRequest(body: unknown): ExecuteRequest {
   return {
     op: record.op,
     ...(record.args !== undefined ? { args: record.args } : {}),
-    ...(record.dryRun !== undefined ? { dryRun: record.dryRun as boolean } : {}),
-    ...(record.requestId !== undefined ? { requestId: (record.requestId as string).trim() } : {}),
+    ...(record.dryRun !== undefined ? { dryRun: record.dryRun } : {}),
+    ...(record.requestId !== undefined ? { requestId: record.requestId.trim() } : {}),
   };
 }

@@ -1,3 +1,4 @@
+import { required } from "../shared/errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -247,7 +248,7 @@ describe("choosing the web server", () => {
     const { readServiceDefinition } = f.deps.host;
     f.deps.host.readServiceDefinition = () => null;
     await expect(f.use("bundled")).rejects.toThrow("Cannot read the runtime's service definition");
-    f.deps.host.readServiceDefinition = async (path) => ({ ...(await readServiceDefinition(path))!, label: "com.example.other" });
+    f.deps.host.readServiceDefinition = async (path) => ({ ...required((await readServiceDefinition(path)), "await"), label: "com.example.other" });
     await expect(f.use("bundled")).rejects.toThrow("is not the app.openscout launch agent");
     f.deps.host.readServiceDefinition = readServiceDefinition;
     f.deps.host.platform = "linux";

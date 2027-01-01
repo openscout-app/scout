@@ -114,7 +114,8 @@ export function toArticle(body: string): Article {
     else if (!lead.endsWith("…")) out.splice(first, 1);
   } else if (notes.length) {
     // Only narration so far ("I'll review…"): the promise is the headline.
-    headline = notes.shift()!;
+    headline = notes[0];
+    notes.shift();
   }
 
   const setFiles = new Set(out.flatMap((block) => (block.kind === "file" ? [block.path] : [])));
@@ -182,7 +183,7 @@ export function toSessionUpdate(data: ObserveData | null | undefined, at: number
   const messages = events.map((event, index) => ({ event, index })).filter(({ event }) => isAgentMessage(event));
   if (!messages.length) return null;
   // The post was cut from one of these messages: take the nearest in time.
-  let pick = messages[messages.length - 1]!;
+  let pick = messages[messages.length - 1];
   let best = Infinity;
   for (const message of messages) {
     if (message.event.at == null) continue;
@@ -193,7 +194,7 @@ export function toSessionUpdate(data: ObserveData | null | undefined, at: number
     }
   }
   const position = messages.indexOf(pick);
-  const from = position > 0 ? messages[position - 1]!.index + 1 : 0;
+  const from = position > 0 ? messages[position - 1].index + 1 : 0;
   const tools = events.slice(from, pick.index).filter((event) => event.kind === "tool");
 
   const files = [...(data?.files ?? [])].filter((file) => !isScratch(file.path));

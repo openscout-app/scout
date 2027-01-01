@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { testRunContract } from "../../../test-run-contract.ts";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { isIdempotentMessageRetry } from "../../../../../runtime/src/broker-message-idempotency.ts";
@@ -248,15 +249,16 @@ afterAll(() => {
 
 function respondSpineSnapshot(
   url: URL,
-  snapshot: Record<string, any>,
-  localNode: Record<string, any> = { id: "node-1", meshId: "mesh-1", name: "node-1", advertiseScope: "local" },
+  records: object,
+  localNode: Record<string, unknown> = { id: "node-1", meshId: "mesh-1", name: "node-1", advertiseScope: "local" },
 ): Response | null {
+  const snapshot = records as Record<string, Record<string, Record<string, unknown>>>;
   const path = url.pathname;
   const headers = { "content-type": "application/json", "Scout-Seq": "1", "Scout-Store": "test:1" };
   const spineJson = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers });
   const nodeId = String(localNode.id ?? "node-1");
-  const nodesMap: Record<string, any> = { [nodeId]: localNode, ...(snapshot.nodes ?? {}) };
+  const nodesMap: Record<string, unknown> = { [nodeId]: localNode, ...(snapshot.nodes ?? {}) };
   if (path === "/v1/spine/head") {
     return spineJson({ nodeId, seq: 1, storeEpoch: "test:1" });
   }
@@ -268,13 +270,13 @@ function respondSpineSnapshot(
     return nodesMap[id] ? spineJson({ record: nodesMap[id] }) : spineJson({ error: "not_found" }, 404);
   }
   if (path === "/v1/spine/actor") {
-    const byId = new Map<string, any>();
+    const byId = new Map<string, unknown>();
     for (const actor of Object.values(snapshot.actors ?? {})) {
-      if (actor && typeof actor === "object" && "id" in actor) byId.set(String((actor as any).id), actor);
+      if (actor && typeof actor === "object" && "id" in actor) byId.set(String(actor.id), actor);
     }
     for (const agent of Object.values(snapshot.agents ?? {})) {
       if (agent && typeof agent === "object" && "id" in agent) {
-        byId.set(String((agent as any).id), { kind: "agent", ...(agent as any) });
+        byId.set(String(agent.id), { kind: "agent", ...agent });
       }
     }
     return spineJson({ items: [...byId.values()], hasMore: false });
@@ -286,7 +288,7 @@ function respondSpineSnapshot(
     return spineJson({ items: Object.values(snapshot.conversations ?? {}), hasMore: false });
   }
   if (path === "/v1/spine/member") {
-    const items = Object.values(snapshot.readCursors ?? {}).map((cursor: any) => ({
+    const items = Object.values(snapshot.readCursors ?? {}).map((cursor) => ({
       ...cursor,
       readSeq: cursor.lastReadSeq,
     }));
@@ -295,14 +297,14 @@ function respondSpineSnapshot(
   if (path === "/v1/spine/message") {
     const convId = url.searchParams.get("conversationId");
     const items = Object.values(snapshot.messages ?? {}).filter(
-      (msg: any) => !convId || msg.conversationId === convId,
+      (msg) => !convId || msg.conversationId === convId,
     );
     return spineJson({ items, hasMore: false });
   }
   if (path === "/v1/spine/invocation") {
     const convId = url.searchParams.get("conversationId");
     const items = Object.values(snapshot.invocations ?? {}).filter(
-      (inv: any) => !convId || inv.conversationId === convId,
+      (inv) => !convId || inv.conversationId === convId,
     );
     return spineJson({ items, hasMore: false });
   }
@@ -310,7 +312,7 @@ function respondSpineSnapshot(
     const invId = url.searchParams.get("invocationId");
     const state = url.searchParams.get("state");
     const items = Object.values(snapshot.flights ?? {}).filter(
-      (flight: any) => (!invId || flight.invocationId === invId) && (!state || flight.state === state),
+      (flight) => (!invId || flight.invocationId === invId) && (!state || flight.state === state),
     );
     return spineJson({ items, hasMore: false });
   }
@@ -378,8 +380,8 @@ describe("listScoutAgents", () => {
     expect(directory.some(entry => entry.agentId === "unlocated-agent")).toBe(false);
     expect(directory.some(entry => entry.agentId === "remote-agent")).toBe(true);
     const local = await listScoutAgents({ currentDirectory: home, machine: "mini" });
-    expect(local.map((entry) => entry.agentId).sort()).toEqual([configured!.agentId, "local-agent", "other-mini-agent"].sort());
-    expect((await listScoutAgents({ currentDirectory: home, machine: mini.id })).map((entry) => entry.agentId).sort()).toEqual([configured!.agentId, "local-agent"].sort());
+    expect(local.map((entry) => entry.agentId).sort()).toEqual([required(configured, "configured").agentId, "local-agent", "other-mini-agent"].sort());
+    expect((await listScoutAgents({ currentDirectory: home, machine: mini.id })).map((entry) => entry.agentId).sort()).toEqual([required(configured, "configured").agentId, "local-agent"].sort());
     expect((await listScoutAgents({ currentDirectory: home, machine: "archie.local" })).map((entry) => entry.agentId)).toEqual(["remote-agent"]);
     await expect(listScoutAgents({ currentDirectory: home, machine: "missing" })).rejects.toThrow("Unknown machine");
   });
@@ -4751,17 +4753,17 @@ describe("loadScoutBrokerContextResult", () => {
     await deliverScoutAsk({ ...command, createdAtMs: 1 });
     await deliverScoutAsk({ ...command, createdAtMs: 2 });
     expect(payloads[0]).toEqual(payloads[1]);
-    const id = payloads[0]!.workItem!.id;
+    const id = required(payloads[0].workItem, "payloads").id;
     expect(id).toMatch(/^work-request-[a-f0-9]{64}$/);
-    expect(payloads[0]!.messageMetadata?.collaborationRecordId).toBe(id);
-    expect(payloads[0]!.invocationMetadata?.workId).toBe(id);
+    expect(payloads[0].messageMetadata?.collaborationRecordId).toBe(id);
+    expect(payloads[0].invocationMetadata?.workId).toBe(id);
     await deliverScoutAsk({ ...command, senderId: "other-caller" });
     await deliverScoutAsk({ ...command, requestId: "another-command" });
-    expect(payloads[2]!.workItem!.id).not.toBe(id);
-    expect(payloads[3]!.workItem!.id).not.toBe(id);
+    expect(required(payloads[2].workItem, "payloads").id).not.toBe(id);
+    expect(required(payloads[3].workItem, "payloads").id).not.toBe(id);
     await deliverScoutAsk({ ...command, requestId: undefined, createdAtMs: 1 });
     await deliverScoutAsk({ ...command, requestId: undefined, createdAtMs: 1 });
-    expect(payloads[4]!.workItem!.id).not.toBe(payloads[5]!.workItem!.id);
+    expect(required(payloads[4].workItem, "payloads").id).not.toBe(required(payloads[5].workItem, "payloads").id);
   });
 
   test("a profile ask posts one command without depending on snapshot health", async () => {
@@ -5017,14 +5019,14 @@ describe("explicit completion client fences", () => {
 
   test("fences typed asks on the wire and returns own and parent revisions", async () => {
     useIsolatedOpenScoutHome();
-    let payload: Record<string, any> | undefined;
+    let payload: Record<string, unknown> | undefined;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
       if (new URL(request.url).pathname === "/v1/node") {
         return jsonResponse({ id: "node-1", capabilities: ["explicit-completion/1", "ask-reply/1"] });
       }
       expect(new URL(request.url).pathname).toBe("/v1/deliver");
-      payload = await request.json() as Record<string, any>;
+      payload = await request.json() as Record<string, unknown>;
       return jsonResponse({ kind: "delivery", accepted: true,
         conversation: { id: "dm.test" }, message: { id: "msg-1" },
         flight: { id: "flt-1", invocationId: "inv-1", targetAgentId: "agent-1", state: "queued",
@@ -5043,7 +5045,7 @@ describe("explicit completion client fences", () => {
 
   test("CLI generates a retry key and sends completion relation flags through the command handler", async () => {
     const workspaceRoot = useIsolatedOpenScoutHome();
-    let payload: Record<string, any> | undefined;
+    let payload: Record<string, unknown> | undefined;
     const diagnostics: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
@@ -5051,7 +5053,7 @@ describe("explicit completion client fences", () => {
         return jsonResponse({ id: "node-1", capabilities: ["explicit-completion/1", "ask-reply/1"] });
       }
       expect(new URL(request.url).pathname).toBe("/v1/deliver");
-      payload = await request.json() as Record<string, any>;
+      payload = await request.json() as Record<string, unknown>;
       return jsonResponse({ kind: "delivery", accepted: true, conversation: { id: "dm.test" }, message: { id: "msg-1" },
         flight: { id: "flt-1", invocationId: "inv-1", targetAgentId: "agent-1", state: "queued",
           metadata: { completion: { version: 1, revision: 0, obligations: [] } } } });
@@ -5061,7 +5063,7 @@ describe("explicit completion client fences", () => {
       ["--as", "operator", "--to", "id:agent-1", "--completion", "explicit", "--join-to", "parent-1", "Review"]);
     expect(payload).toMatchObject({ intent: "task_ask", task: { version: 1 }, completion, relation: { kind: "joined", parentFlightId: "parent-1" } });
     expect(payload?.requestId).toMatch(/^ask-/);
-    expect(diagnostics.some((line) => line.includes(payload!.requestId))).toBe(true);
+    expect(diagnostics.some((line) => line.includes(String(required(payload, "payload").requestId)))).toBe(true);
   });
 
   test("rejects launch and alias routes and missing relation identity before network effects", async () => {
@@ -5089,7 +5091,7 @@ describe("explicit completion client fences", () => {
       authorityNodeId: "node-1", participantIds: ["operator", "agent-1"] };
     snapshot.messages["msg-original"] = { id: "msg-original", conversationId: "dm.test", actorId: "operator",
       originNodeId: "node-1", class: "agent", body: "Review", visibility: "private", policy: "durable", createdAt: 1 };
-    const posts: { path: string; body: Record<string, any> }[] = [];
+    const posts: { path: string; body: Record<string, unknown> }[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
@@ -5102,9 +5104,9 @@ describe("explicit completion client fences", () => {
         if (spine) return spine;
       }
       if (request.method === "POST") {
-        const body = await request.json() as Record<string, any>;
+        const body = await request.json() as Record<string, unknown>;
         posts.push({ path, body });
-        if (options.post) return options.post(body as MessageRecord);
+        if (options.post) return options.post(body as unknown as MessageRecord);
         return options.replyStatus ? jsonResponse({ error: "old broker" }, options.replyStatus) : jsonResponse({ ok: true, message: body });
       }
       return jsonResponse({ error: "unknown" }, 404);
@@ -5140,12 +5142,12 @@ describe("explicit completion client fences", () => {
       { id: "caller-supplied", mediaType: "image/png", url: "https://example.test/chart.png" }];
     await expect(replyToScoutMessage({ ...reply, attachments, createdAtMs: 100 })).rejects.toThrow();
     const retry = await replyToScoutMessage({ ...reply, attachments, createdAtMs: 200 });
-    expect(retry.messageId).toBe(stored!.id);
-    expect(posts[0]!.body.attachments).toEqual(posts[1]!.body.attachments);
-    expect(stored!.attachments?.[1]?.id).toBe("caller-supplied");
-    await expect(replyToScoutMessage({ ...reply, attachments: [{ ...attachments[0]!, url: "https://example.test/changed.txt" }, attachments[1]!] }))
+    expect(retry.messageId).toBe(required(stored, "stored").id);
+    expect(posts[0].body.attachments).toEqual(posts[1].body.attachments);
+    expect(required(stored, "stored").attachments?.[1]?.id).toBe("caller-supplied");
+    await expect(replyToScoutMessage({ ...reply, attachments: [{ ...attachments[0], url: "https://example.test/changed.txt" }, attachments[1]] }))
       .rejects.toThrow();
-    expect(stored!.attachments?.[0]?.url).toBe("https://example.test/result.txt");
+    expect(required(stored, "stored").attachments?.[0]?.url).toBe("https://example.test/result.txt");
   });
 
   test("typed replies fail closed without a broker context and perform no writes", async () => {
@@ -5172,7 +5174,7 @@ describe("explicit completion client fences", () => {
     const posts = mockReplyBroker({ capability: false });
     await replyToScoutMessage({ ...reply, completion: undefined, requestId: undefined });
     expect(posts.map((post) => post.path)).toEqual(["/v1/messages"]);
-    expect(posts[0]?.body.metadata.completionReply).toBeUndefined();
+    expect((posts[0]?.body.metadata as Record<string, unknown>).completionReply).toBeUndefined();
   });
 });
 

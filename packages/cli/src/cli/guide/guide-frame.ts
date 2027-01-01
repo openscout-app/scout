@@ -215,7 +215,7 @@ export function spinner(label: string, output: NodeJS.WriteStream = process.stdo
   if (!output.isTTY) return () => {};
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
   let index = 0;
-  const tick = () => output.write(`\r  ${paint(frames[index++ % frames.length]!, "ember", true)} ${paint(label, "ash", true)}`);
+  const tick = () => output.write(`\r  ${paint(frames[index++ % frames.length], "ember", true)} ${paint(label, "ash", true)}`);
   tick();
   const timer = setInterval(tick, 90);
   return () => {

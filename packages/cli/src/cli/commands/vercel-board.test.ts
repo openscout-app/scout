@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -63,19 +64,19 @@ test("plan previews by default and posts only with --post, as the operator with 
   const preview = parseVercelBoardCommand(["plan", "--connection", "c1", "--channel", "scout/work", "--file", "plan.json"], env, read);
   expect(preview).toMatchObject({ kind: "plan", method: "POST", path: "/v1/integrations/vercel-board/plan", post: false });
   expect(preview.body).toMatchObject({ connectionId: "c1", channel: "scout/work", planningTaskId: "work-1", lead: "coordinator", actorId: "operator", reportedCallerId: "session:planner-session" });
-  expect((preview.body as any).tasks).toEqual(JSON.parse(PLAN_FILE).tasks);
+  expect(preview.body?.tasks).toEqual(JSON.parse(PLAN_FILE).tasks);
   const posted = parseVercelBoardCommand(["plan", "--connection", "c1", "--channel", "scout/work", "--file", "plan.json", "--post"], env, read);
   expect(posted.post).toBe(true);
   // The same plan gets the same request ID, so a second --post returns the same tasks.
-  expect(posted.body!.requestId).toBe(preview.body!.requestId);
-  expect(String(preview.body!.requestId)).toMatch(/^cli-plan-[0-9a-f]{24}$/);
+  expect(required(posted.body, "posted.body").requestId).toBe(required(preview.body, "preview.body").requestId);
+  expect(String(required(preview.body, "preview.body").requestId)).toMatch(/^cli-plan-[0-9a-f]{24}$/);
   const overridden = parseVercelBoardCommand(["plan", "--connection", "c1", "--channel", "scout/work", "--file", "plan.json", "--planning-task", "work-2", "--request-id", "req-9"], {}, read);
   expect(overridden.body).toMatchObject({ planningTaskId: "work-2", requestId: "req-9" });
   expect(overridden.body).not.toHaveProperty("reportedCallerId");
 });
 
 test("the plan preview shows each task's title, key, role and needs, and says nothing was written", () => {
-  const plan = parseVercelBoardCommand(["plan", "--connection", "c1", "--channel", "scout/work", "--file", "p"], {}, () => PLAN_FILE).body as any;
+  const plan = parseVercelBoardCommand(["plan", "--connection", "c1", "--channel", "scout/work", "--file", "p"], {}, () => PLAN_FILE).body as Parameters<typeof formatPlanPreview>[0];
   const text = formatPlanPreview(plan);
   expect(text).toContain("Nothing was written.");
   expect(text).toContain("  1. Build the thing (key build; for builder)");
@@ -126,7 +127,7 @@ test("plan parses lineage from the file and --lead / --origin-session overrides 
       parentPlanId: "env-root",
     },
   });
-  const preview = formatPlanPreview(parsed.body as any);
+  const preview = formatPlanPreview(parsed.body as Parameters<typeof formatPlanPreview>[0]);
   expect(preview).toContain("lead: sess.5555666677778888@worker-host");
   expect(preview).toContain("lineage: originSession=sess.1111222233334444@origin-host, originHost=origin-host, parentPlanId=env-root");
 });
@@ -194,16 +195,16 @@ test("dispatcher changes one channel's settings on top of the saved block, and r
   const current = { policy: "manual", capabilities: { "area=docs": ["agent-docs"] }, channels: { "scout/ops": { policy: "role-only" } } };
   const set = parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--channel", "scout/work", "--policy", "trusted-channel", "--trust-authors", "allowlist", "--trust-synced", "github", "--trust-any-epoch"]);
   expect(set).toMatchObject({ kind: "dispatcher-set", method: "POST", path: "/v1/integrations/vercel-board/dispatcher", body: { connectionId: "c1", actorId: "operator" } });
-  expect(set.change!(current)).toEqual({ policy: "manual", capabilities: { "area=docs": ["agent-docs"] }, channels: {
+  expect(required(set.change, "set.change")(current)).toEqual({ policy: "manual", capabilities: { "area=docs": ["agent-docs"] }, channels: {
     "scout/ops": { policy: "role-only" },
     "scout/work": { policy: "trusted-channel", trust: { authors: "allowlist", anyEpoch: true, synced: ["github"] } },
   } });
   expect(current.channels).toEqual({ "scout/ops": { policy: "role-only" } }); // the saved block is not changed in place
   const reset = parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--channel", "scout/ops", "--default"]);
-  expect(reset.change!(current)).toEqual({ policy: "manual", capabilities: { "area=docs": ["agent-docs"] } });
-  expect(parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--policy", "role-only"]).change!({})).toEqual({ policy: "role-only" });
-  expect(parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--pause"]).change!({ policy: "role-only" })).toEqual({ policy: "role-only", enabled: false });
-  expect(parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--resume"]).change!({ enabled: false })).toEqual({});
+  expect(required(reset.change, "reset.change")(current)).toEqual({ policy: "manual", capabilities: { "area=docs": ["agent-docs"] } });
+  expect(required(parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--policy", "role-only"]).change, "result")({})).toEqual({ policy: "role-only" });
+  expect(required(parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--pause"]).change, "result")({ policy: "role-only" })).toEqual({ policy: "role-only", enabled: false });
+  expect(required(parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--resume"]).change, "result")({ enabled: false })).toEqual({});
   expect(() => parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--trust-authors", "any"])).toThrow(/add --channel/);
   expect(() => parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--channel", "w", "--trust-authors", "everyone"])).toThrow(/operator, allowlist or any/);
   expect(parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--file", "rules.json"])).toMatchObject({ kind: "dispatcher-set", file: "rules.json" });
@@ -212,10 +213,10 @@ test("dispatcher changes one channel's settings on top of the saved block, and r
 
 test("--swarm turns the swarm for operator plans off or on, for the connection or one channel", () => {
   const swarm = (...args: string[]) => parseVercelBoardCommand(["dispatcher", "--connection", "c1", "--swarm", ...args]);
-  expect(swarm("off").change!({ policy: "role-only" })).toEqual({ policy: "role-only", swarm: { enabled: false } });
-  expect(swarm("on").change!({ swarm: { enabled: false, channels: { work: false } } })).toEqual({});
-  expect(swarm("off", "--channel", "work").change!({})).toEqual({ swarm: { channels: { work: false } } });
-  expect(swarm("on", "--channel", "work").change!({ swarm: { enabled: false } })).toEqual({ swarm: { enabled: false, channels: { work: true } } });
+  expect(required(swarm("off").change, "swarm(\"off\").change")({ policy: "role-only" })).toEqual({ policy: "role-only", swarm: { enabled: false } });
+  expect(required(swarm("on").change, "swarm(\"on\").change")({ swarm: { enabled: false, channels: { work: false } } })).toEqual({});
+  expect(required(swarm("off", "--channel", "work").change, "result")({})).toEqual({ swarm: { channels: { work: false } } });
+  expect(required(swarm("on", "--channel", "work").change, "swarm(\"on\", \"--channel\", \"work\").change")({ swarm: { enabled: false } })).toEqual({ swarm: { enabled: false, channels: { work: true } } });
   expect(() => swarm("maybe")).toThrow(/on or off/);
   expect(() => swarm("off", "--file", "rules.json")).toThrow(/alone/);
 });
@@ -252,7 +253,7 @@ test("dispatcher reads settings then posts the change over the broker socket", a
     return Response.json({ config: body?.dispatch ?? { policy: "role-only" } });
   }, async (env, output) => {
     await runVercelBoardCommand(createScoutCommandContext({ env, outputMode: "json", stdout: line => output.push(line) }), ["dispatcher", "--connection", "c1", "--pause"]);
-    expect(JSON.parse(output[0]!)).toEqual({ config: { enabled: false, policy: "role-only" } });
+    expect(JSON.parse(output[0])).toEqual({ config: { enabled: false, policy: "role-only" } });
   });
   expect(seen).toEqual([
     ["GET", "/v1/integrations/vercel-board/dispatcher?connection=c1", undefined],
@@ -275,7 +276,7 @@ test("plan without --post never calls the runtime; with --post it goes over the 
   const dir = mkdtempSync(join(tmpdir(), "vb-plan-"));
   const file = join(dir, "plan.json");
   writeFileSync(file, PLAN_FILE);
-  const seen: { path: string; body: any }[] = [];
+  const seen: { path: string; body: Record<string, unknown> }[] = [];
   try {
     await withBrokerSocket(async request => {
       seen.push({ path: new URL(request.url).pathname, body: await request.json() });
@@ -291,7 +292,7 @@ test("plan without --post never calls the runtime; with --post it goes over the 
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
   expect(seen.map(call => call.path)).toEqual(["/v1/integrations/vercel-board/plan"]);
-  expect(seen[0]!.body).toMatchObject({ connectionId: "c1", channel: "scout/work", planningTaskId: "work-1", lead: "coordinator", actorId: "operator", reportedCallerId: "agent-b" });
+  expect(seen[0].body).toMatchObject({ connectionId: "c1", channel: "scout/work", planningTaskId: "work-1", lead: "coordinator", actorId: "operator", reportedCallerId: "agent-b" });
 });
 
 test("connect supports --follow-mode board|channels and rejects unknown modes", () => {
@@ -367,7 +368,7 @@ test("plan supports --mode independent|dag|sequential|freeform and --assurance p
     {},
     () => independentJson,
   );
-  expect((ind.body as any).tasks).toEqual([
+  expect(ind.body?.tasks).toEqual([
     { text: "Task A", labels: { "scout.mode": "independent", "scout.assurance": "only-once" } },
     { text: "Task B", labels: { "scout.mode": "independent", "scout.assurance": "only-once" } },
   ]);
@@ -387,7 +388,7 @@ test("plan supports --mode independent|dag|sequential|freeform and --assurance p
     {},
     () => independentJson,
   );
-  expect((seq.body as any).tasks).toEqual([
+  expect(seq.body?.tasks).toEqual([
     { key: "step-1", text: "Task A", labels: { "scout.mode": "sequential", "scout.assurance": "at-least-once" } },
     { key: "step-2", text: "Task B", needs: [{ key: "step-1" }], labels: { "scout.mode": "sequential", "scout.assurance": "at-least-once" } },
   ]);
@@ -395,10 +396,10 @@ test("plan supports --mode independent|dag|sequential|freeform and --assurance p
 
 test("dispatcher --assurance maps at-least-once and at-most-once to trust.anyEpoch", () => {
   const atLeastOnce = parseVercelBoardCommand(["dispatcher", "--connection", "local", "--channel", "work", "--assurance", "at-least-once"]);
-  expect(atLeastOnce.change!({})).toEqual({ channels: { work: { trust: { anyEpoch: true } } } });
+  expect(required(atLeastOnce.change, "atLeastOnce.change")({})).toEqual({ channels: { work: { trust: { anyEpoch: true } } } });
 
   const atMostOnce = parseVercelBoardCommand(["dispatcher", "--connection", "local", "--channel", "work", "--assurance", "at-most-once"]);
-  expect(atMostOnce.change!({ channels: { work: { trust: { anyEpoch: true } } } })).toEqual({ channels: { work: {} } });
+  expect(required(atMostOnce.change, "atMostOnce.change")({ channels: { work: { trust: { anyEpoch: true } } } })).toEqual({ channels: { work: {} } });
 });
 
 test("plain output says when posting followed the channel, which ID a role names, and why an agent or a dispatch is not routable", async () => {

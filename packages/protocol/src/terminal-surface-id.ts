@@ -110,10 +110,10 @@ export function parseTerminalSurfaceId(
 
   const legacy = LEGACY_SURFACE_KEY.exec(trimmed);
   if (!legacy?.groups) return null;
-  const hostSession = legacy.groups.hostSession!.trim();
+  const hostSession = legacy.groups.hostSession.trim();
   if (!hostSession) return null;
   return {
-    backend: legacy.groups.backend!,
+    backend: legacy.groups.backend,
     hostSession,
     paneId: null,
     nodeId: null,
@@ -153,7 +153,7 @@ function encodeBase64Url(value: string): string {
   const bytes = new TextEncoder().encode(value);
   let out = "";
   for (let index = 0; index < bytes.length; index += 3) {
-    const byte0 = bytes[index]!;
+    const byte0 = bytes[index];
     const byte1 = bytes[index + 1];
     const byte2 = bytes[index + 2];
     out += BASE64URL_ALPHABET[byte0 >> 2];

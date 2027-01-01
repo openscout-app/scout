@@ -1,7 +1,7 @@
 import type { AgentDefinition, ScoutDispatchUnavailableTarget, VercelBoardAgentRoute } from "@openscout/protocol";
 
 /** What the runtime knows about agents, as the Board adapter needs it. */
-export interface VercelBoardAgentRouteDeps {
+interface VercelBoardAgentRouteDeps {
   /** The agent card with this exact ID. */
   agent(agentId: string): AgentDefinition | undefined;
   /** Resolve a name the way `scout ask --to <name>` does. */

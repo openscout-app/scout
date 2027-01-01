@@ -86,7 +86,7 @@ function turnContextOf(line: string): TurnContext | null {
   const payload = payloadOf(line, "turn_context");
   const cwd = payload?.cwd;
   if (typeof cwd !== "string" || !cwd) return null;
-  return { turnId: typeof payload!.turn_id === "string" ? payload!.turn_id : null, cwd };
+  return { turnId: typeof payload.turn_id === "string" ? payload.turn_id : null, cwd };
 }
 
 function sessionMetaCwd(line: string): string | null {
@@ -135,14 +135,14 @@ export async function readCodexRolloutCwd(path: string, turnId: string | null = 
       }
       const lines = decoder.decode(bytes.subarray(from)).split("\n");
       for (let index = lines.length - 1; index >= 0; index -= 1) {
-        const turn = turnContextOf(lines[index]!);
+        const turn = turnContextOf(lines[index]);
         if (turn) {
           if (turnId === null) return turn.cwd;
           if (turn.turnId === turnId) return turn.cwd;
           latest ??= turn.cwd;
           turnsNameTheirId ||= turn.turnId !== null;
         } else if (start === 0 && index === 0 && latest === null && turnId === null) {
-          return sessionMetaCwd(lines[0]!);
+          return sessionMetaCwd(lines[0]);
         }
       }
       end = start;

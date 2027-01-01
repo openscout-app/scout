@@ -14,7 +14,7 @@ export function resolveScoutBrokerUrl() {
 }
 export const runtimeClient = () => selected ?? new RuntimeHttpClient({ brokerUrl: resolveScoutBrokerUrl() });
 /** Selected-runtime calls get the explicit proof; peer public calls never do. */
-export const runtimeFetch: typeof fetch = (async (input: any, init: RequestInit = {}) => {
+export const runtimeFetch: typeof fetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
   const url = new URL(String(input));
   const headers = new Headers(init.headers);
   if ([...headers.keys()].some(key => key.startsWith('x-openscout-'))) {

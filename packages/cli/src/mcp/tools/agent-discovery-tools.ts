@@ -403,7 +403,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
       if (!filters.node && typeof input.query === "string" && overview?.machines?.length) {
         const suffix = /(?:^|\s)on\s+(@?\S+)$/i.exec(input.query.trim());
         if (suffix) {
-          const wantedHost = normalizeScoutSessionHost(suffix[1]!.replace(/^@+/, ""));
+          const wantedHost = normalizeScoutSessionHost(suffix[1].replace(/^@+/, ""));
           const matchedMachine = wantedHost
             ? overview.machines.find((machine) =>
                 [machine.host, machine.nodeId, machine.nodeName]

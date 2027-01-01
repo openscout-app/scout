@@ -26,9 +26,10 @@ export async function runCoreBootstrap(argv: string[], readiness?: (
   const context = createScoutCommandContext({ outputMode: input.outputMode });
   const passed = input.helpRequested ? ["--help", ...args] : args;
   if (command !== "runtimes") {
+    if (!command || !readiness) return false;
     // The Bun entry supplies these handlers. Node's shared bootstrap never
     // statically imports the Bun diagnostic/native graph into its bundle.
-    await readiness!(command!, context, passed);
+    await readiness(command, context, passed);
   } else {
     const { runRuntimesCommand } = await import("./commands/runtimes.ts");
     await runRuntimesCommand(context, passed);

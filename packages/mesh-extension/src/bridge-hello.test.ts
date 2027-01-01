@@ -91,11 +91,11 @@ test("private inventory uses the negotiated catalog, bounds reads and checks con
   const principal = { kind: "agent_token", agentId: "helper", node: "node", ownerKey: "owner", id: "grant" };
   const original = globalThis.WebSocket;
   const sent: Array<{ id: string; payload?: string; status?: number; toolCount?: number; catalogDigest?: string }> = [];
-  let ws!: FakeSocket;
+  const ready = Promise.withResolvers<FakeSocket>();
   class FakeSocket extends EventTarget {
     static OPEN = 1;
     readyState = 1;
-    constructor() { super(); ws = this; queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
+    constructor() { super(); ready.resolve(this); queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
     send(data: string) { sent.push(JSON.parse(data)); }
     close() { this.readyState = 3; }
     read(id: string) {
@@ -127,6 +127,7 @@ test("private inventory uses the negotiated catalog, bounds reads and checks con
       client, toolNames: ["ask"], catalogDigest: "0123456789abcdef",
     });
     await until(1);
+    const ws = await ready.promise;
     for (const id of ["one", "one", "one", "two", "three", "four", "busy"]) ws.read(id);
     await until(6);
     expect(reads).toBe(4);
@@ -134,14 +135,14 @@ test("private inventory uses the negotiated catalog, bounds reads and checks con
     const match = sent.filter(f => f.id === "one");
     expect(match).toHaveLength(1);
     expect(sent[0]).toMatchObject({ toolCount: 1, catalogDigest: "0123456789abcdef" });
-    expect(JSON.parse(match[0]!.payload!)).toMatchObject({
-      catalog: { toolCount: sent[0]!.toolCount, digest: sent[0]!.catalogDigest }, inventory: valid,
+    expect(JSON.parse(match[0].payload ?? '')).toMatchObject({
+      catalog: { toolCount: sent[0].toolCount, digest: sent[0].catalogDigest }, inventory: valid,
     });
     for (const id of ["one", "large"]) {
       const n = sent.length;
       ws.read(id);
       await until(n + 1);
-      expect(JSON.parse(sent.at(-1)!.payload!).inventory).toBeNull();
+      expect(JSON.parse(sent.at(-1)?.payload ?? '').inventory).toBeNull();
     }
     expect(reads).toBe(6);
   } finally { await handle?.close(); globalThis.WebSocket = original; }

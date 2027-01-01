@@ -46,7 +46,7 @@ export async function readHandoffForTool(deps: HandoffToolDeps, input: z.infer<t
     const { work, more } = await deps.list(senderId);
     // One item needs no list.
     if (work.length !== 1 || more) return { ...base, work, more, handoff: null, next: [] };
-    workId = work[0]!.workId;
+    workId = work[0].workId;
   }
   const handoff = await deps.read({ workId, actorId: senderId, ...(query ? { query } : {}) });
   const { handoffNextSteps } = await handoffText();

@@ -84,7 +84,7 @@ function extractCommandShape(command: string | null | undefined): string {
       let i = 0;
       if (bin === "git") {
         while (i < rest.length) {
-          const tok = rest[i]!;
+          const tok = rest[i];
           if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") {
             i += 2;
             continue;
@@ -96,9 +96,9 @@ function extractCommandShape(command: string | null | undefined): string {
           break;
         }
       }
-      const sub = rest[i] && !rest[i]!.startsWith("-") ? rest[i]!.toLowerCase() : null;
-      if (bin === "gh" && sub && rest[i + 1] && !rest[i + 1]!.startsWith("-")) {
-        return `${bin} ${sub} ${rest[i + 1]!.toLowerCase()}`;
+      const sub = rest[i] && !rest[i].startsWith("-") ? rest[i].toLowerCase() : null;
+      if (bin === "gh" && sub && rest[i + 1] && !rest[i + 1].startsWith("-")) {
+        return `${bin} ${sub} ${rest[i + 1].toLowerCase()}`;
       }
       return sub ? `${bin} ${sub}` : bin;
     }
@@ -113,7 +113,7 @@ export function permissionShape(input: PermissionShapeInput): { shapeKey: string
   const lowerTool = rawTool.toLowerCase();
 
   if (FILE_TOOL_ALIASES[lowerTool]) {
-    const family = FILE_TOOL_ALIASES[lowerTool]!;
+    const family = FILE_TOOL_ALIASES[lowerTool];
     const labelMap: Record<string, string> = {
       read: "Read files",
       edit: "Edit files",

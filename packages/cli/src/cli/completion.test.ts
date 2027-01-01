@@ -1,3 +1,4 @@
+import { required } from "./errors.ts";
 import { warmCompletionHook } from "./test-fixtures/warm-completion-hook.ts";
 import { preflightLifecycle } from "../../bin/lifecycle-preflight.mjs";
 import { afterAll, expect, test } from "bun:test";
@@ -33,7 +34,7 @@ function hook(f: ReturnType<typeof fixture>, body: string) {
 test("every registered verb has declarative grammar and round-trips flags", () => {
   for (const command of SCOUT_COMMANDS) {
     expect(command.grammar, command.name).toBeDefined();
-    const flags = scoutGrammarFlags(command.grammar!.flags);
+    const flags = scoutGrammarFlags(required(command.grammar, "command.grammar").flags);
     expect(new Set(flags.map(f => f.name)).size).toBe(flags.length);
     for (const flag of flags) expect(flag.name).toMatch(/^--?[a-z][a-z0-9-]*$/);
     const help = scoutCommandHelp([command.name], "test", { OPENSCOUT_EXTENSIONS_HOME: "/nonexistent" });
@@ -103,7 +104,7 @@ test("static words and installed Markdown are copied, with matching agent help",
   await runScoutDiscovery(["help", "sample"], "test", f.env, text => output.push(text));
   await runScoutDiscovery(["help", "sample", "--json"], "test", f.env, text => output.push(text));
   expect(output[0]).toBe(f.doc);
-  expect(JSON.parse(output[1]!).markdown).toBe(output[0]);
+  expect(JSON.parse(output[1]).markdown).toBe(output[0]);
 });
 
 test("help does not execute completion or main and built-ins cannot be shadowed", async () => {
@@ -133,8 +134,8 @@ test("hook gets argv, the filtered environment and a fixed artifact cwd", async 
   `, { mode: 0o700 });
   f.install();
   const env = { ...f.env, SCOUT_SECRET: "hidden", OPENSCOUT_NODE_KEY: "hidden", USER_POLICY: "kept", OPENSCOUT_BROKER_URL: "http://127.0.0.1:43110" };
-  const extension = findScoutExtension("sample", env)!;
-  await warmCompletionHook(extension.complete!);
+  const extension = required(findScoutExtension("sample", env), "findScoutExtension");
+  await warmCompletionHook(required(extension.complete, "extension.complete"));
   expect(existsSync(result)).toBe(false);
   expect(await completeScoutExtension(extension, ["a b", "--json", ""], env, "test-version")).toEqual(["done"]);
   const record = JSON.parse(readFileSync(result, "utf8"));
@@ -156,14 +157,14 @@ for (const [label, body] of [
 ] as const) test(`hook failure is silent and bounded: ${label}`, async () => {
   const f = fixture({ complete: "complete" });
   writeFileSync(join(f.source, "complete"), `#!/bin/sh\nif [ "$1" = "--scout-fixture-warmup" ]; then exit 0; fi\n${body}\n`, { mode: 0o700 }); f.install();
-  await warmCompletionHook(findScoutExtension("sample", f.env)!.complete!);
+  await warmCompletionHook(required(findScoutExtension("sample", f.env)?.complete, "complete"));
   const start = Date.now(); expect(await f.query(["sample", ""])).toEqual([]);
   expect(Date.now() - start).toBeLessThan(1500);
 });
 
 test("a stored extension object cannot bypass removal", async () => {
   const f = fixture({ completion: ["status"], docs: "README.md" }); writeFileSync(join(f.source, "README.md"), f.doc); f.install();
-  const before = findScoutExtension("sample", f.env)!;
+  const before = required(findScoutExtension("sample", f.env), "findScoutExtension");
   mutateScoutExtension("remove", "sample", undefined, f.env);
   expect(await completeScoutExtension(before, [""], f.env, "test")).toEqual([]);
   expect(() => readScoutExtensionDocs(before, f.env)).toThrow("unavailable or refused");
@@ -196,8 +197,8 @@ test("builtin help has identical human Markdown and JSON data without handler im
   for (const argv of [["help", "search"], ["help", "search", "--json"], ["--json", "search", "--help"]]) {
     expect(await runScoutDiscovery(argv, "test", f.env, s => output.push(s))).toBe(true);
   }
-  const data = JSON.parse(output[1]!);
-  expect(data.markdown).toBe(output[0]); expect(JSON.parse(output[2]!)).toEqual(data);
+  const data = JSON.parse(output[1]);
+  expect(data.markdown).toBe(output[0]); expect(JSON.parse(output[2])).toEqual(data);
   expect(data.flags).toEqual(scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS));
   const shared = "--days= --harness= --hours= --limit=";
   for (const [action, spec] of Object.entries({
@@ -211,7 +212,7 @@ test("builtin help has identical human Markdown and JSON data without handler im
     const help = scoutCommandHelp(["search", action], "test", f.env);
     expect(help.flags).toEqual([...data.flags, ...data.subcommands[action].flags]);
     expect(await f.query(["search", action, "--"])).toEqual(
-      help.flags!.map(flag => flag.name).filter(name => name.startsWith("--")).sort(),
+      required(help.flags, "help.flags").map(flag => flag.name).filter(name => name.startsWith("--")).sort(),
     );
   }
   expect(() => scoutCommandHelp(["missing-verb"], "test", f.env)).toThrow("unknown command");
@@ -226,11 +227,11 @@ test("memory proposal help and completion exclude unrelated memory flags", async
     proposals: "--scope=",
   })) {
     const expected = scoutGrammarFlags(spec);
-    expect(memory.subcommands![action]!.flags).toEqual(expected);
+    expect(required(memory.subcommands?.[action], "action").flags).toEqual(expected);
     const help = scoutCommandHelp(["memory", action], "test", f.env);
     expect(help.flags).toEqual([...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...expected]);
     expect(await f.query(["memory", action, "--"])).toEqual(
-      help.flags!.map(flag => flag.name).filter(name => name.startsWith("--")).sort(),
+      required(help.flags, "help.flags").map(flag => flag.name).filter(name => name.startsWith("--")).sort(),
     );
   }
 });
@@ -251,7 +252,7 @@ test("discovery honors instance homes without claiming or starting the instance"
   mutateScoutExtension("install", "sample", f.source, { ...env, OPENSCOUT_HOME: instanceRoot });
   const output: string[] = [];
   await runScoutDiscovery(["help", "sample", "--instance=dev", "--json"], "test", env, s => output.push(s));
-  expect(JSON.parse(output[0]!).name).toBe("sample");
+  expect(JSON.parse(output[0]).name).toBe("sample");
   expect(await scoutCompletionCandidates(["--instance", "dev", "sam"], 2, env)).toEqual(["sample"]);
   expect(await scoutCompletionCandidates(["--instance=dev", "sam"], 1, env)).toEqual(["sample"]);
   expect(() => readFileSync(join(f.root, ".openscout", "instance-registry", "claims", "dev.json"))).toThrow();
@@ -262,7 +263,7 @@ test("agent lifecycle help contains the exact human launcher help", () => {
   for (const name of ["desktop", "app", "install", "setup", "up"]) {
     const human = preflightLifecycle(["help", name]);
     expect(human).not.toBeNull();
-    expect(scoutCommandHelp([name], "test", { OPENSCOUT_EXTENSIONS_HOME: "/nonexistent" }).markdown).toBe(human!);
+    expect(scoutCommandHelp([name], "test", { OPENSCOUT_EXTENSIONS_HOME: "/nonexistent" }).markdown).toBe(required(human, "human"));
   }
 });
 
@@ -283,7 +284,7 @@ test("completion honors global help and structured help without treating query a
     const output: string[] = [];
     expect(await runScoutDiscovery(argv, "test", f.env, s => output.push(s))).toBe(true);
     if (argv.includes("--json")) {
-      const data = JSON.parse(output[0]!); expect(data.schemaVersion).toBe(1); expect(data.subcommands.fish).toBeDefined();
+      const data = JSON.parse(output[0]); expect(data.schemaVersion).toBe(1); expect(data.subcommands.fish).toBeDefined();
     } else expect(output[0]).toContain("Usage: scout completion zsh|bash|fish");
   }
   const output: string[] = [];

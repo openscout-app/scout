@@ -164,15 +164,15 @@ function createSyntheticZephyr9Adapter(): {
         const parseErrors: ObserveParseError[] = [];
 
         for (let i = 0; i < lines.length; i += 1) {
-          const line = lines[i]!;
+          const line = lines[i];
           const parts = line.split("|");
           if (parts.length < 5 || parts[0] !== "Z9FRAME") {
             parseErrors.push({ source: target.path, line: i + 1, message: "invalid Z9FRAME header" });
             continue;
           }
-          const seq = parts[1]!;
+          const seq = parts[1];
           const ts = Number(parts[2]);
-          const nativeType = parts[3]!;
+          const nativeType = parts[3];
           try {
             const payload = JSON.parse(parts.slice(4).join("|")) as {
               text?: string;
@@ -370,17 +370,17 @@ describe("8th synthetic harness acceptance test (zephyr-9 Bitter-Lesson gate)", 
     expect(desc.capabilities).toContain("decide.permission");
 
     // 2. observe emits bounded <= 512 B summaries, classifies unknown "quantum_checkpoint" as kind:"other"
-    const observed = await zephyr.observe!.observe({ path: logFile });
+    const observed = await zephyr.observe.observe({ path: logFile });
     expect(observed.parseErrors).toEqual([]);
     expect(observed.events).toHaveLength(4);
 
     for (const ev of observed.events) {
       expect(Buffer.byteLength(ev.summary, "utf8")).toBeLessThanOrEqual(MAX_OBSERVED_SUMMARY_BYTES);
     }
-    expect(observed.events[1]!.model).toBe("zephyr-ultra-99");
-    expect(observed.events[1]!.usage).toEqual({ inputTokens: 120, outputTokens: 45, totalTokens: 165 });
-    expect(observed.events[2]!.kind).toBe("other");
-    expect(observed.events[2]!.nativeType).toBe("quantum_checkpoint");
+    expect(observed.events[1].model).toBe("zephyr-ultra-99");
+    expect(observed.events[1].usage).toEqual({ inputTokens: 120, outputTokens: 45, totalTokens: 165 });
+    expect(observed.events[2].kind).toBe("other");
+    expect(observed.events[2].nativeType).toBe("quantum_checkpoint");
 
     // Live drift meter captures unknown record without dropping or throwing
     const drift = zephyr.getDriftSnapshot();
@@ -389,7 +389,7 @@ describe("8th synthetic harness acceptance test (zephyr-9 Bitter-Lesson gate)", 
     expect(drift.unknownByNativeType).toEqual({ quantum_checkpoint: 1 });
 
     // 3. rawRef resolves when untouched, detects adapter_mismatch, detects stale on mutation, not_found on delete
-    const quantumRef = observed.events[2]!.rawRef;
+    const quantumRef = observed.events[2].rawRef;
     const okRes = await zephyr.resolveRawRef(quantumRef);
     expect(okRes.ok).toBe(true);
     if (okRes.ok) {
@@ -401,17 +401,17 @@ describe("8th synthetic harness acceptance test (zephyr-9 Bitter-Lesson gate)", 
     expect(mismatch).toMatchObject({ ok: false, reason: "adapter_mismatch" });
 
     // 4. Full drive lifecycle: start -> send -> steer -> interrupt -> stop -> resume
-    const handle = await zephyr.drive!.start({ cwd: workDir, model: "zephyr-ultra-99" });
+    const handle = await zephyr.drive.start({ cwd: workDir, model: "zephyr-ultra-99" });
     expect(handle.model).toBe("zephyr-ultra-99");
-    const turn = await zephyr.drive!.send(handle.sessionId, { prompt: "verify drift" });
+    const turn = await zephyr.drive.send(handle.sessionId, { prompt: "verify drift" });
     expect(turn.output).toBe("zephyr-reply:verify drift");
-    const steered = await zephyr.drive!.steer!(handle.sessionId, { instruction: "stay concise" });
+    const steered = await zephyr.drive.steer(handle.sessionId, { instruction: "stay concise" });
     expect(steered?.status).toBe("steered");
-    await zephyr.drive!.interrupt!(handle.sessionId);
+    await zephyr.drive.interrupt(handle.sessionId);
     expect(sessions.get(handle.sessionId)?.interrupted).toBe(true);
-    await zephyr.drive!.stop(handle.sessionId);
+    await zephyr.drive.stop(handle.sessionId);
     expect(sessions.get(handle.sessionId)?.stopped).toBe(true);
-    const resumed = await zephyr.drive!.resume({ cwd: workDir, nativeSessionId: handle.nativeSessionId });
+    const resumed = await zephyr.drive.resume({ cwd: workDir, nativeSessionId: handle.nativeSessionId });
     expect(resumed.nativeSessionId).toBe(handle.nativeSessionId);
 
     // 5. decide port: refuses auto-approval, maps novel labels cleanly
@@ -548,11 +548,11 @@ describe("8th synthetic harness acceptance test (zephyr-9 Bitter-Lesson gate)", 
     const desc = await adapter.describe();
     expect(desc.models[0]?.id).toBe("zephyr-ultra-99");
 
-    const observed = await adapter.observe!.observe({ path: logFile });
+    const observed = await adapter.observe.observe({ path: logFile });
     expect(observed.events).toHaveLength(2);
-    expect(observed.events[0]!.kind).toBe("user");
-    expect(observed.events[1]!.kind).toBe("other");
-    expect(observed.events[1]!.nativeType).toBe("quantum_checkpoint");
+    expect(observed.events[0].kind).toBe("user");
+    expect(observed.events[1].kind).toBe("other");
+    expect(observed.events[1].nativeType).toBe("quantum_checkpoint");
 
     const decided = await adapter.resolveDecision(
       { id: "p1", sessionId: "s1", title: "Run tool" },

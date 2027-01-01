@@ -4,7 +4,23 @@ import type { queryMobileAgentDetail } from "./mobile/agents.ts";
 import type { queryTerminalSessions } from "./terminal-sessions.ts";
 import type { queryHeartrate } from "./activity.ts";
 
-type Pending = { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
+type Reads = {
+  fleet: typeof queryMobileFleet;
+  agentDetail: typeof queryMobileAgentDetail;
+  terminalSessions: typeof queryTerminalSessions;
+  heartrate: typeof queryHeartrate;
+};
+type ReadArgs = {
+  fleet: [options?: Parameters<Reads["fleet"]>[0]];
+  agentDetail: [options: string];
+  terminalSessions: [options: Parameters<Reads["terminalSessions"]>[0]];
+  heartrate: [];
+};
+export type MobileReadRequest = {
+  [K in keyof Reads]: { id: number; kind: K; options: ReadArgs[K][0] }
+}[keyof Reads];
+
+type Pending = { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
 
 /** One reader, a bounded queue, and no synchronous fallback on bridge failures. */
 export class MobileReadWorker {
@@ -23,11 +39,8 @@ export class MobileReadWorker {
     import.meta.url,
   ), private readonly requestTimeoutMs = 15_000, private readonly idleMs = 105_000) {}
 
-  read(kind: "fleet", options?: Parameters<typeof queryMobileFleet>[0]): Promise<ReturnType<typeof queryMobileFleet>>;
-  read(kind: "agentDetail", options: string): Promise<ReturnType<typeof queryMobileAgentDetail>>;
-  read(kind: "terminalSessions", options: Parameters<typeof queryTerminalSessions>[0]): Promise<ReturnType<typeof queryTerminalSessions>>;
-  read(kind: "heartrate"): Promise<ReturnType<typeof queryHeartrate>>;
-  read(kind: "fleet" | "heartrate" | "agentDetail" | "terminalSessions", options?: Parameters<typeof queryMobileFleet>[0] | Parameters<typeof queryTerminalSessions>[0] | string): Promise<any> {
+  read<K extends keyof Reads>(kind: K, ...args: ReadArgs[K]): Promise<ReturnType<Reads[K]>>;
+  read(kind: keyof Reads, options?: ReadArgs[keyof Reads][0]): Promise<unknown> {
     if (this.pending.size >= 32) return Promise.reject(new Error("Mobile read queue is full; try again shortly."));
     clearTimeout(this.idle);
     this.idle = undefined;
@@ -56,6 +69,7 @@ export class MobileReadWorker {
         if (this.worker === worker) this.close(new Error(`Mobile read worker exited (${code}).`));
       });
     }
+    const worker = this.worker;
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.close(new Error(
@@ -63,8 +77,8 @@ export class MobileReadWorker {
       )), this.requestTimeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.worker!.ref();
-        this.worker!.postMessage({ id, kind, options });
+        worker.ref();
+        worker.postMessage({ id, kind, options });
       } catch (error) {
         this.close(error instanceof Error ? error : new Error(String(error)));
       }

@@ -338,7 +338,7 @@ function renderLatest(snapshot: ScoutbotBrokerSnapshot, rawAgent: string, now: n
 
   const lines: string[] = [`Latest on ${agentLabel(agent)}:`];
   if (works.length > 0) {
-    lines.push(formatWorkRow(works[0]!));
+    lines.push(formatWorkRow(works[0]));
   } else {
     lines.push("· no active work in the broker snapshot");
   }

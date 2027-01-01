@@ -61,7 +61,7 @@ export interface VercelBoardDispatchSettings {
 }
 
 /** What the chain carries from step to step. */
-export interface VercelBoardDispatchState {
+interface VercelBoardDispatchState {
   agents: VercelBoardDispatchAgent[];
   /** The Board profile to claim as. Unset means the connection's own profile. */
   profile?: string;
@@ -97,7 +97,7 @@ const skip = (reason: string): VercelBoardDispatchStepResult => ({ result: "skip
 const pass = (extra: Omit<Extract<VercelBoardDispatchStepResult, { result: "pass" }>, "result"> = {}): VercelBoardDispatchStepResult => ({ result: "pass", ...extra });
 
 /** Written by the operator, as themselves or as Scout's own profile, and owned by them. */
-export function vercelBoardWrittenByOperator(config: Pick<VercelBoardConnectionConfig, "principal" | "profile">, by: { principal: string; profile: string | null } | null | undefined, owner: string): boolean {
+function vercelBoardWrittenByOperator(config: Pick<VercelBoardConnectionConfig, "principal" | "profile">, by: { principal: string; profile: string | null } | null | undefined, owner: string): boolean {
   return vercelBoardPrincipalOf(owner) === config.principal && by?.principal === config.principal && (by.profile === null || by.profile === config.profile);
 }
 
@@ -105,7 +105,7 @@ const roleAgents = (agents: VercelBoardDispatchAgent[], role: string) => agents.
   .map((agent, index) => ({ agent, index, rank: agent.roleRank?.[role] ?? Number.MAX_SAFE_INTEGER }))
   .sort((a, b) => a.rank - b.rank || a.index - b.index).map(entry => entry.agent);
 
-export const VERCEL_BOARD_BUILTIN_STEPS: Record<string, VercelBoardDispatchStep> = {
+const VERCEL_BOARD_BUILTIN_STEPS: Record<string, VercelBoardDispatchStep> = {
   manual: {
     kind: "terminal", summary: "Skip every task: the operator starts each claim.",
     skipsAll: "manual: the operator starts every claim in this channel",
@@ -249,7 +249,7 @@ export class VercelBoardDispatchOverlay extends VercelBoardDispatchRegistry {
 }
 
 /** The policy name a channel runs. A `selfServe` channel defaults to role-only, as before policies. */
-export function vercelBoardChannelPolicy(config: Pick<VercelBoardConnectionConfig, "dispatch" | "selfServe">, channel: string): string {
+function vercelBoardChannelPolicy(config: Pick<VercelBoardConnectionConfig, "dispatch" | "selfServe">, channel: string): string {
   return config.dispatch?.channels?.[channel]?.policy ?? (config.selfServe?.includes(channel) ? "role-only" : config.dispatch?.policy ?? "manual");
 }
 
@@ -289,7 +289,7 @@ export function vercelBoardChannelSwarm(config: Pick<VercelBoardConnectionConfig
 }
 
 /** Whether a task is one the operator planned through Scout: it carries the plan label. Authorship is the chain's to check. */
-export function vercelBoardPlanned(labels: Record<string, string>): boolean {
+function vercelBoardPlanned(labels: Record<string, string>): boolean {
   return !!labels[VERCEL_BOARD_LABELS.plan];
 }
 
@@ -313,7 +313,7 @@ export function vercelBoardChannelDispatchStatus(config: Pick<VercelBoardConnect
   return {
     channel, policy: own?.steps ? "custom" : vercelBoardChannelPolicy(config, channel), steps,
     guardsRemoved: claims ? VERCEL_BOARD_DEFAULT_GUARDS.filter(guard => !steps.includes(guard)) : [],
-    ...(relaxes(own?.trust) ? { trust: own!.trust } : {}),
+    ...(relaxes(own?.trust) ? { trust: own?.trust } : {}),
     ...(own?.labelTrust?.length ? { labelTrust: own.labelTrust } : {}),
     ...(own?.labels?.length ? { labels: own.labels } : {}),
     mirrored, swarm: vercelBoardChannelSwarm(config, channel),

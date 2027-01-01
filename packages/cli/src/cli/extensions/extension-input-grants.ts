@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -44,7 +45,7 @@ export function scoutExtensionInputBinding(extension: ScoutExtension, env: NodeJ
   const path = realpathSync(extension.root), info = lstatSync(path, { bigint: true });
   if (selection.uid !== process.getuid?.() || !info.isDirectory()) inputRefusal(extension.name, "selection_changed");
   let destination: ExtensionInputBinding["destination"];
-  try { destination = normalizeScoutExtensionDestination(selection.endpoint?.trim() || invocation.destinations[0]!.defaultUrl); }
+  try { destination = normalizeScoutExtensionDestination(selection.endpoint?.trim() || invocation.destinations[0].defaultUrl); }
   catch { inputRefusal(extension.name, "context_invalid"); }
   return { uid: selection.uid, home: selection.home, instance: selection.instance, instanceRoot: selection.instanceRoot,
     extensionRoot: { path, device: String(info.dev), inode: String(info.ino) }, verb: extension.name, treeDigest: receipt.treeDigest,
@@ -169,7 +170,7 @@ export function grantScoutExtensionInput(env: NodeJS.ProcessEnv, binding: Extens
     if (policy.audit.length + 1 + nextGrants.length > 1024) inputRefusal(binding.verb, "input_policy_invalid");
     policy.grants = nextGrants;
     policy.audit.push({ event: "grant", grantId: grant.id, treeDigest: binding.treeDigest, revision: ++policy.revision, at: grant.createdAt });
-    replacePolicy(path!, policy); return grant;
+    replacePolicy(required(path, "path"), policy); return grant;
   });
 }
 export function revokeScoutExtensionInputGrant(env: NodeJS.ProcessEnv, id: string): { id: string; revoked: boolean } {
@@ -179,6 +180,6 @@ export function revokeScoutExtensionInputGrant(env: NodeJS.ProcessEnv, id: strin
     if (!grant) return { id, revoked: false };
     policy.grants = policy.grants.filter(item => item.id !== id);
     policy.audit.push({ event: "revoke", grantId: id, treeDigest: grant?.binding.treeDigest ?? null, revision: ++policy.revision, at: new Date().toISOString() });
-    replacePolicy(path!, policy); return { id, revoked: !!grant };
+    replacePolicy(required(path, "path"), policy); return { id, revoked: !!grant };
   });
 }

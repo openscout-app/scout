@@ -3,32 +3,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { AdapterConfig } from "../../protocol/adapter.js";
-import { AcpAdapter } from "../acp/adapter.js";
+import { isRecord } from "../../protocol/normalizer.js";
+import { AcpAdapter, firstNonEmptyString, stringArray, stringValue } from "../acp/adapter.js";
 
 const DEVIN_ACP_ADAPTER_TYPE = "devin-acp";
 const DEFAULT_DEVIN_STARTUP_TIMEOUT_MS = 60_000;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function stringArray(value: unknown): string[] | null {
-  if (!Array.isArray(value)) return null;
-  const entries = value.filter((entry): entry is string => typeof entry === "string");
-  return entries.length === value.length ? entries : null;
-}
-
-function firstNonEmptyString(...values: Array<string | null | undefined>): string | null {
-  for (const value of values) {
-    const trimmed = value?.trim();
-    if (trimmed) return trimmed;
-  }
-  return null;
-}
 
 // GUI hosts and background brokers may not inherit the interactive shell's
 // PATH, so probe the install location Devin's own installer uses before

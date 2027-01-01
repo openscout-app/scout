@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -177,7 +178,7 @@ function startLiveSpineServer(options: {
 
   const server: LiveSpineServer = {
     dir,
-    port: tcpServer.port!,
+    port: required(tcpServer.port, "tcpServer"),
     baseUrl: `http://127.0.0.1:${tcpServer.port}`,
     socketPath,
     get kernel() {
@@ -348,10 +349,10 @@ afterEach(async () => {
     restoreEnvKey(key);
   }
   while (activeServers.length > 0) {
-    await activeServers.pop()!.close();
+    await required(activeServers.pop(), "activeServers").close();
   }
   while (tempDirs.length > 0) {
-    try { rmSync(tempDirs.pop()!, { recursive: true, force: true }); } catch {}
+    try { rmSync(required(tempDirs.pop(), "tempDirs"), { recursive: true, force: true }); } catch {}
   }
 });
 

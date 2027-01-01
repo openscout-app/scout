@@ -94,15 +94,15 @@ export function computeLatencySummary(samples: readonly number[]): LatencySummar
   const sorted = [...samples].sort((a, b) => a - b);
   const percentile = (p: number): number => {
     const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-    return Number(sorted[idx]!.toFixed(3));
+    return Number(sorted[idx].toFixed(3));
   };
   return {
     count: sorted.length,
-    minMs: Number(sorted[0]!.toFixed(3)),
+    minMs: Number(sorted[0].toFixed(3)),
     p50Ms: percentile(50),
     p95Ms: percentile(95),
     p99Ms: percentile(99),
-    maxMs: Number(sorted[sorted.length - 1]!.toFixed(3)),
+    maxMs: Number(sorted[sorted.length - 1].toFixed(3)),
   };
 }
 
@@ -194,7 +194,7 @@ export async function runAdapterContractKit(
       if (!refOk) errors.push(`rawRef round-trip failed (${refFailures} failures, ${result.events.length} events)`);
 
       if (fixture.mutateForStaleCheck && result.events.length > 0) {
-        const firstRef = result.events[0]!.rawRef;
+        const firstRef = result.events[0].rawRef;
         await fixture.mutateForStaleCheck();
         const staleRes = await guarded.resolveRawRef(firstRef);
         const staleOk = !staleRes.ok && (staleRes.reason === "stale" || staleRes.reason === "not_found");

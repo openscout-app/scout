@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -99,7 +100,7 @@ describe("external work context", () => {
 
     const custom = makeExternalContext();
     custom.sourceState = "custom-column:blocked-for-design";
-    custom.workflow!.stages![0]!.state = "provider-specific-failure";
+    required(required(custom.workflow).stages)[0].state = "provider-specific-failure";
     expect(validateCollaborationRecord(makeWorkItem({ state: "working", externalContext: custom }))).toEqual([]);
 
     expect(validateExternalWorkContext({ source: { adapterId: "other", instanceId: "remote", workItemId: "1" }, observedAt: 0 })).toEqual([]);
@@ -124,8 +125,8 @@ describe("external work context", () => {
     ]);
 
     const badWorkflow = makeExternalContext();
-    badWorkflow.workflow!.stages![1]!.id = "implementation-1";
-    badWorkflow.workflow!.humanAcceptance!.state = "complete" as never;
+    required(required(badWorkflow.workflow).stages)[1].id = "implementation-1";
+    required(required(badWorkflow.workflow).humanAcceptance).state = "complete" as never;
     const errors = validateExternalWorkContext(badWorkflow);
     expect(errors).toContain("externalContext.workflow.stages[1].id must be unique within the workflow");
     expect(errors).toContain("externalContext.workflow.activeStageId must reference a supplied stage");

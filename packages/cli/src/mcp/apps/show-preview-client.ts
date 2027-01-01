@@ -7,6 +7,7 @@
  * when the user presses Send. Removal and restoration get a receipt instead
  * of a publication preview, including on dry runs.
  */
+import { str } from "./ui-kit.ts";
 import type { CallToolResult, ToolInput } from "./host-bridge.ts";
 import { openCardLink, workLink } from "./work-link.ts";
 import { Card, age, empty, esc, header, plural, resultText, skeleton } from "./card.ts";
@@ -35,10 +36,6 @@ let notice: string | null = null;
 let sending = false;
 
 const card = new Card("Preview", draw);
-
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
 
 // All show calls share this resource. A host may replay the result without
 // the input; only the receipt can tell us whether anything actually changed.
@@ -127,7 +124,7 @@ function draw(): string {
   if (q) body += `<div class="c-q">${esc(q)}</div>`;
   const link = workLink({ workUrl: str(s.shared?.link) });
   if (link) body += `<div class="c-cap">Shared with ${esc(str(s.shared?.with) ?? "your team")}${s.shared?.expires ? ` until ${esc(new Date(s.shared.expires).toLocaleDateString())}` : ""}</div>`;
-  else if (str(s.shareError)) body += `<div class="c-cap">Not shared. ${esc(str(s.shareError)!)}</div>`;
+  else if (str(s.shareError)) body += `<div class="c-cap">Not shared. ${esc(str(s.shareError))}</div>`;
   const more = (s.questions?.length ?? 0) > 1 ? `${(s.questions?.length ?? 1) - 1} more question${(s.questions?.length ?? 2) > 2 ? "s" : ""}` : null;
   if (canvas) {
     return header("Preview", "Canvas") + body + canvasForm(s) + card.footer(notice ?? more, []);

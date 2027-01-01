@@ -110,11 +110,6 @@ export const REGISTRATION_KIND_VALUES = [
   "discovered",
 ] as const;
 export const RESOLVE_KIND_VALUES = ["resolved", "ambiguous", "unresolved"] as const;
-export const MESSAGE_ROUTE_KIND_VALUES = ["dm", "channel", "broadcast"] as const;
-export const MESSAGE_ROUTING_ERROR_VALUES = [
-  "missing_destination",
-  "multi_target_requires_explicit_channel",
-] as const;
 export const REPLY_MODE_VALUES = ["none", "inline", "notify"] as const;
 export const REPLY_DELIVERY_VALUES = ["none", "inline", "mcp_notification"] as const;
 export const LOCAL_AGENT_HARNESS_VALUES = SCOUT_LAUNCHABLE_HARNESSES;
@@ -313,11 +308,6 @@ export const projectPathInputSchema = z
   .string()
   .min(1)
   .describe("Project root to ask when you do not have a specific agent in mind; pair with harness when the capability matters. Scout resolves or creates the concrete worker and returns durable follow-up handles.")
-  .optional();
-
-export const mentionAgentIdsInputSchema = z
-  .array(z.string())
-  .describe("Exact Scout agent ids to target directly when you already know them")
   .optional();
 
 export const attachmentsInputSchema = z
@@ -1264,58 +1254,6 @@ export const followLinksSchema = z.object({
   swarm: z.string().nullable().optional().describe("Swarm board view for a plan envelope or a parent's fanned-out children. Share it as 'Follow the swarm'."),
 });
 
-export const sendRoutingAdviceSchema = z.object({
-  code: z.enum(MESSAGE_ROUTING_ERROR_VALUES),
-  summary: z.string(),
-  nextAction: z.string(),
-});
-
-export const sendResultSchema = z.object({
-  currentDirectory: z.string(),
-  senderId: z.string(),
-  mode: z.enum(["body_mentions", "explicit_targets", "target_label"]),
-  interaction: z.enum(["work", "message"]).optional(),
-  usedBroker: z.boolean(),
-  conversationId: z.string().nullable(),
-  messageId: z.string().nullable(),
-  flightId: z.string().nullable().optional(),
-  invocationId: z.string().nullable().optional(),
-  workId: z.string().nullable().optional(),
-  replyMode: z.enum(["notify", "none"]).nullable().optional(),
-  notification: z.object({
-    method: z.literal("notifications/scout/reply"),
-    status: z.enum(["scheduled", "not_scheduled"]),
-  }).nullable().optional(),
-  wake: z.boolean().optional(),
-  invokedTargetIds: z.array(z.string()),
-  unresolvedTargetIds: z.array(z.string()),
-  targetDiagnostic: z.object({}).catchall(z.unknown()).nullable(),
-  startSuggestion: startSuggestionSchema.nullable().optional(),
-  routingAdvice: sendRoutingAdviceSchema.nullable().optional(),
-  routeKind: z.enum(MESSAGE_ROUTE_KIND_VALUES).nullable(),
-  routingError: z.enum(MESSAGE_ROUTING_ERROR_VALUES).nullable(),
-  ids: followIdsSchema.optional(),
-  links: followLinksSchema.optional(),
-  followUrl: z.string().nullable().optional(),
-  waitCommand: z.string().optional(),
-  waitHint: z.string().optional(),
-});
-
-export const operatorSignalResultSchema = z.object({
-  currentDirectory: z.string(),
-  senderId: z.string(),
-  kind: z.enum(["notify", "consult"]),
-  status: z.enum(["recorded", "not_recorded"]),
-  blocking: z.literal(false),
-  replyExpectation: z.enum(["none", "optional"]),
-  notificationDelivery: z.enum(["unconfirmed", "not_attempted"]),
-  defaultAction: z.string().nullable(),
-  conversationId: z.string().nullable(),
-  messageId: z.string().nullable(),
-  signalId: z.string().nullable(),
-  routingError: z.string().nullable(),
-});
-
 export const nonBlankToolStringSchema = z.string().refine(
   (value) => value.trim().length > 0,
   { message: "Must contain non-whitespace text" },
@@ -1326,7 +1264,6 @@ export const completionIdentitySchema = z.object({
   flightId: z.string().min(1).regex(/\S/),
   revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
 });
-export const completionReplySchema = completionIdentitySchema.extend({ kind: z.enum(["progress", "final"]) });
 export const completionRequestSchema = z.object({ mode: z.literal("explicit") });
 export const completionRelationSchema = z.object({
   parentFlightId: nonBlankToolStringSchema,
@@ -1358,24 +1295,6 @@ export const replyContextSchema = z.object({
 export const currentReplyContextResultSchema = z.object({
   active: z.boolean(),
   context: replyContextSchema.nullable(),
-});
-
-export const replyResultSchema = z.object({
-  currentDirectory: z.string(),
-  senderId: z.string(),
-  usedBroker: z.boolean(),
-  conversationId: z.string().nullable(),
-  messageId: z.string().nullable(),
-  replyToMessageId: z.string().nullable(),
-  notifiedActorIds: z.array(z.string()),
-  routingError: z
-    .enum([
-      "missing_reply_context",
-      "unknown_conversation",
-      "unknown_reply_target",
-      "reply_target_conversation_mismatch",
-    ])
-    .nullable(),
 });
 
 export const cardCreateResultSchema = z.object({

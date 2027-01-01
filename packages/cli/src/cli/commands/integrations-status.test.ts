@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -6,7 +7,7 @@ import {
   EXPECTED_PLUGIN_VERSION,
   inspectHostIntegrations,
   renderIntegrationsStatus,
-} from "./integrations-status.ts";
+} from "../integrations-status-wiring.ts";
 
 function makeFixture() {
   const home = mkdtempSync(join(tmpdir(), "scout-integrations-status-"));
@@ -47,7 +48,7 @@ describe("inspectHostIntegrations", () => {
       resolveHost: (host) => (host === "antigravity" ? "/usr/local/bin/agy" : null),
       resolveBin: () => null,
     });
-    const splitAgy = splitReport.items.find((i) => i.id === "antigravity")!;
+    const splitAgy = required(splitReport.items.find((i) => i.id === "antigravity"), "splitReport.items.find");
     expect(splitAgy.status).toBe("duplicate");
     expect(splitAgy.driftReasons.some((r) => r.includes("scout-antigravity"))).toBe(true);
     expect(splitAgy.docUrl).toBe("https://openscout.app/agy/agents.md");
@@ -60,7 +61,7 @@ describe("inspectHostIntegrations", () => {
       resolveHost: (host) => (host === "antigravity" ? "/usr/local/bin/agy" : null),
       resolveBin: () => null,
     });
-    const cleanAgy = cleanReport.items.find((i) => i.id === "antigravity")!;
+    const cleanAgy = required(cleanReport.items.find((i) => i.id === "antigravity"), "cleanReport.items.find");
     expect(cleanAgy.status).toBe("healthy");
     expect(cleanAgy.installedVersion).toBe(EXPECTED_PLUGIN_VERSION);
     expect(cleanAgy.driftReasons).toEqual([]);
@@ -77,7 +78,7 @@ describe("inspectHostIntegrations", () => {
       resolveHost: (host) => (host === "antigravity" ? "/usr/local/bin/agy" : null),
       resolveBin: () => null,
     });
-    const agy = report.items.find((i) => i.id === "antigravity")!;
+    const agy = required(report.items.find((i) => i.id === "antigravity"), "report.items.find");
     expect(agy.status).toBe("stale");
     expect(agy.driftReasons.some((r) => r.includes("mcp_config.json"))).toBe(true);
     expect(agy.driftReasons.some((r) => r.includes("0.2.0"))).toBe(true);
@@ -94,7 +95,7 @@ describe("inspectHostIntegrations", () => {
       resolveHost: (host) => (host === "antigravity" ? "/usr/local/bin/agy" : null),
       resolveBin: () => null,
     });
-    const agy = report.items.find((i) => i.id === "antigravity")!;
+    const agy = required(report.items.find((i) => i.id === "antigravity"), "report.items.find");
     expect(agy.status).toBe("stale");
     expect(agy.driftReasons.some((r) => r.includes("OPENSCOUT_MCP_PROFILE"))).toBe(true);
   });
@@ -113,11 +114,11 @@ describe("inspectHostIntegrations", () => {
       resolveHost: () => null,
       resolveBin: () => null,
     });
-    const claude = report.items.find((i) => i.id === "claude")!;
+    const claude = required(report.items.find((i) => i.id === "claude"), "report.items.find");
     expect(claude.status).toBe("stale");
     expect(claude.driftReasons.some((r) => r.includes("scout@openscout-dev"))).toBe(true);
 
-    const cursor = report.items.find((i) => i.id === "cursor")!;
+    const cursor = required(report.items.find((i) => i.id === "cursor"), "report.items.find");
     expect(cursor.status).toBe("stale");
     expect(cursor.driftReasons.some((r) => r.includes("mcp.json"))).toBe(true);
   });

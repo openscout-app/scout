@@ -572,7 +572,7 @@ export function resolveAuthoritativeFlight(
   // If awaiting an explicit successor at maxEligibleGen and no strictly higher
   // generation exists, NEVER substitute an unrelated equal-generation flight.
   if (nextAwaited && maxEligibleGen <= nextAwaited.generation) {
-    const chainEligible = eligible.filter((c) => nextAwaited!.chainIds.has(c.id));
+    const chainEligible = eligible.filter((c) => nextAwaited.chainIds.has(c.id));
     if (chainEligible.length === 0) {
       tracker.awaitedReplacement = nextAwaited;
       return { winner: null, floorGeneration: floor, awaitedReplacement: nextAwaited };
@@ -580,7 +580,7 @@ export function resolveAuthoritativeFlight(
     chainEligible.sort((a, b) =>
       compareFlightCandidates(a, b, { preferredIds, trackedFlightId: tracker.trackedFlightId }),
     );
-    const winner = chainEligible[0]!;
+    const winner = chainEligible[0];
     tracker.awaitedReplacement = null;
     tracker.trackedFlightId = winner.id;
     tracker.trackedGeneration = winner.generation;
@@ -591,7 +591,7 @@ export function resolveAuthoritativeFlight(
   eligible.sort((a, b) =>
     compareFlightCandidates(a, b, { preferredIds, trackedFlightId: tracker.trackedFlightId }),
   );
-  const winner = eligible[0]!;
+  const winner = eligible[0];
   tracker.awaitedReplacement = null;
   tracker.trackedFlightId = winner.id;
   tracker.trackedGeneration = winner.generation;

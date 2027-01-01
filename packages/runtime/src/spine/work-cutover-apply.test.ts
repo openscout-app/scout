@@ -137,7 +137,7 @@ function withDb<T>(path: string, fn: (db: ReturnType<typeof openRuntimeSqliteDat
 }
 
 const countRows = (path: string, table: string): number =>
-  withDb(path, (db) => Number(db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n));
+  withDb(path, (db) => Number(db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).get().n));
 
 const tableExists = (path: string, table: string): boolean =>
   withDb(path, (db) => Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)));
@@ -310,7 +310,7 @@ describe("rollbackWorkCutover", () => {
 
     // Spine work written while it is authoritative: one change and one new item.
     withKernel(fixture, (kernel) => {
-      const rev = readWorkRow(kernel.writer.db, "w_plain")!.rev;
+      const rev = readWorkRow(kernel.writer.db, "w_plain").rev;
       executeWorkCommit(kernel.writer.db, {
         requesterId: "agent.a", idem: "after-1", intent: "after-1",
         changes: [
@@ -319,7 +319,7 @@ describe("rollbackWorkCutover", () => {
         ],
       });
     });
-    const head = withDb(fixture.spinePath, (db) => db.query<{ seq: number }>("SELECT MAX(seq) AS seq FROM log").get()!.seq);
+    const head = withDb(fixture.spinePath, (db) => db.query<{ seq: number }>("SELECT MAX(seq) AS seq FROM log").get().seq);
 
     const rolled = rollbackWorkCutover({ spinePath: fixture.spinePath, auxPath: fixture.auxPath, confirm: true, batchSize: 2 });
     expect(rolled.outcome).toBe("rolled_back");
@@ -386,7 +386,7 @@ describe("rollbackWorkCutover", () => {
     const fixture = makeFixture();
     expect(apply(fixture).outcome).toBe("applied");
     const digestOf = () => withDb(fixture.spinePath, (db) =>
-      db.query<{ digest: string }>("SELECT digest FROM work_legacy_map WHERE source = ? AND kind = 'work' AND old_id = 'w_plain'").get(WORK_CUTOVER_LEGACY_SOURCE)!.digest);
+      db.query<{ digest: string }>("SELECT digest FROM work_legacy_map WHERE source = ? AND kind = 'work' AND old_id = 'w_plain'").get(WORK_CUTOVER_LEGACY_SOURCE).digest);
     const firstDigest = digestOf();
     const rolled = rollbackWorkCutover({ spinePath: fixture.spinePath, confirm: true });
 

@@ -74,7 +74,16 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">function messagesPath(senderId) {
+<script type="module">function str(value) {
+	return typeof value === "string" ? value.trim() || null : null;
+}
+function esc(text) {
+	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+function scoutMark() {
+	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
+}
+function messagesPath(senderId) {
 	const id = typeof senderId === "string" ? senderId.trim() : "";
 	return id && id !== "." && id !== ".." ? `/messages/agent/${encodeURIComponent(id)}` : "/messages";
 }
@@ -422,12 +431,6 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 			root.style.setProperty(name, value);
 	}
 }
-function esc(text) {
-	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
-}
-function scoutMark() {
-	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
-}
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -674,9 +677,6 @@ var ready = false;
 var channel = null;
 var refreshing = false;
 var card = new Card("Messages", draw);
-function str(value) {
-	return typeof value === "string" && value.trim() ? value.trim() : null;
-}
 function when(m) {
 	for (const key of ["createdAt", "ts", "at", "updatedAt"]) {
 		const value = m[key];

@@ -92,7 +92,7 @@ function splitLine(line: string): [string, string] | null {
   if (!trimmed || trimmed.startsWith("#")) return null;
   const match = /^(\S+?)(?:\s*=\s*|\s+)(.*)$/u.exec(trimmed);
   if (!match) return null;
-  return [match[1]!.toLowerCase(), match[2]!.trim()];
+  return [match[1].toLowerCase(), match[2].trim()];
 }
 
 /** Arguments, with double-quoted ones kept whole. */
@@ -100,7 +100,7 @@ function splitArgs(value: string): string[] {
   const args: string[] = [];
   const pattern = /"([^"]*)"|(\S+)/gu;
   for (let match = pattern.exec(value); match; match = pattern.exec(value)) {
-    args.push(match[1] ?? match[2]!);
+    args.push(match[1] ?? match[2]);
   }
   return args;
 }
@@ -141,7 +141,7 @@ function isConcrete(pattern: string): boolean {
 /** A block that applies to every host: the preamble, or `Host *`. */
 function appliesToAll(block: Block | null): boolean {
   if (block === null) return false;
-  if (block.match) return block.match.length === 1 && block.match[0]!.toLowerCase() === "all";
+  if (block.match) return block.match.length === 1 && block.match[0].toLowerCase() === "all";
   return block.patterns.length === 0 || block.patterns.every((pattern) => pattern === "*");
 }
 
@@ -220,7 +220,7 @@ function listMatches(list: string, value: string): boolean {
  */
 function matchApplies(criteria: readonly string[], context: { name: string; hostName: string; user: string }): boolean | null {
   for (let index = 0; index < criteria.length; index++) {
-    const raw = criteria[index]!;
+    const raw = criteria[index];
     const negated = raw.startsWith("!");
     const keyword = (negated ? raw.slice(1) : raw).toLowerCase();
     if (keyword === "all") continue;

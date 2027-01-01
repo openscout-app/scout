@@ -27,8 +27,7 @@ import {
   normalizeSasWords,
   readMeshNodeTrust,
   readMeshTrustedPeers,
-  restoreMeshTrustedPeer,
-  revokeMeshTrustedPeer,
+  changeMeshPeerTrust,
 } from "./trust-service.ts";
 import {
   renderMeshEnrollmentSessions,
@@ -94,24 +93,21 @@ export function parseMeshPeerTier(value: string): TrustedPeerTier {
   throw new ScoutCliError(`invalid tier: ${value} — expected observe or control`);
 }
 
-function isFlag(token: string, flag: string): boolean {
-  return token === flag || token.startsWith(`${flag}=`);
-}
-
-function flagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
-  const current = args[index] ?? "";
-  if (current === flag) {
-    const value = args[index + 1];
-    if (!value) {
-      throw new ScoutCliError(`missing value for ${flag}`);
-    }
-    return { value, nextIndex: index + 1 };
+function trustArgs(command: string, args: string[], flags: Record<string, (value: string) => void>, yes?: () => void) {
+  const positional: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const token = args[index];
+    if (yes && (token === "--yes" || token === "-y")) { yes(); continue; }
+    if (!token.startsWith("--")) { positional.push(token); continue; }
+    const split = token.indexOf("=");
+    const flag = split < 0 ? token : token.slice(0, split);
+    const accept = flags[flag];
+    if (!accept) throw new ScoutCliError(`unknown flag for ${command}: ${token}`);
+    const value = split < 0 ? args[++index] : token.slice(split + 1);
+    if (split < 0 && !value) throw new ScoutCliError(`missing value for ${flag}`);
+    accept(value);
   }
-  const prefix = `${flag}=`;
-  if (current.startsWith(prefix)) {
-    return { value: current.slice(prefix.length), nextIndex: index };
-  }
-  throw new ScoutCliError(`missing value for ${flag}`);
+  return positional;
 }
 
 export type MeshGrantOptions = {
@@ -128,34 +124,11 @@ export function parseMeshGrantArgs(args: string[]): MeshGrantOptions {
   let keyId: string | undefined;
   let tier: TrustedPeerTier | undefined;
   let label: string | undefined;
-  const positional: string[] = [];
-
-  for (let index = 0; index < args.length; index += 1) {
-    const current = args[index] ?? "";
-    if (isFlag(current, "--key-id")) {
-      const parsed = flagValue(args, index, "--key-id");
-      keyId = parsed.value;
-      index = parsed.nextIndex;
-      continue;
-    }
-    if (isFlag(current, "--tier")) {
-      const parsed = flagValue(args, index, "--tier");
-      tier = parseMeshPeerTier(parsed.value);
-      index = parsed.nextIndex;
-      continue;
-    }
-    if (isFlag(current, "--label")) {
-      const parsed = flagValue(args, index, "--label");
-      label = parsed.value;
-      index = parsed.nextIndex;
-      continue;
-    }
-    if (current.startsWith("--")) {
-      throw new ScoutCliError(`unknown flag for mesh grant: ${current}`);
-    }
-    positional.push(current);
-  }
-
+  const positional = trustArgs("mesh grant", args, {
+    "--key-id": value => { keyId = value; },
+    "--tier": value => { tier = parseMeshPeerTier(value); },
+    "--label": value => { label = value; },
+  });
   keyId = keyId ?? positional[0];
   tier = tier ?? (positional[1] ? parseMeshPeerTier(positional[1]) : undefined);
   if (!keyId || !tier) {
@@ -169,33 +142,14 @@ export function parseMeshGrantArgs(args: string[]): MeshGrantOptions {
   return { keyId: normalizeMeshKeyIdInput(keyId), tier, ...(label ? { label } : {}) };
 }
 
-export type MeshRevokeOptions = {
-  keyId?: string;
-  fingerprint?: string;
-};
+export type MeshRevokeOptions = { keyId: string } | { fingerprint: string };
 
-/** `scout mesh revoke <key-id|osc1:fingerprint>` — fingerprint resolved via the peer list. */
-export function parseMeshRevokeArgs(args: string[]): MeshRevokeOptions {
-  return parseMeshKeyArgs("revoke", args);
-}
-
-/** `scout mesh restore <key-id|osc1:fingerprint>` — fingerprint resolved via the keys on hold. */
-export function parseMeshRestoreArgs(args: string[]): MeshRevokeOptions {
-  return parseMeshKeyArgs("restore", args);
-}
-
-function parseMeshKeyArgs(verb: "revoke" | "restore", args: string[]): MeshRevokeOptions {
-  const positional: string[] = [];
-  for (const current of args) {
-    if (current.startsWith("--")) {
-      throw new ScoutCliError(`unknown flag for mesh ${verb}: ${current}`);
-    }
-    positional.push(current);
-  }
+export function parseMeshKeyArgs(verb: "revoke" | "restore", args: string[]): MeshRevokeOptions {
+  const positional = trustArgs(`mesh ${verb}`, args, {});
   if (positional.length !== 1) {
     throw new ScoutCliError(`usage: scout mesh ${verb} <key-id|fingerprint>`);
   }
-  const target = positional[0]!.trim();
+  const target = positional[0].trim();
   if (FINGERPRINT_PATTERN.test(target.toLowerCase())) {
     return { fingerprint: target.toLowerCase() };
   }
@@ -215,37 +169,11 @@ export function parseMeshEnrollArgs(args: string[]): MeshEnrollOptions {
   let yes = false;
   let approveId: string | undefined;
   let confirmWords: string | undefined;
-  const positional: string[] = [];
-
-  for (let index = 0; index < args.length; index += 1) {
-    const current = args[index] ?? "";
-    if (isFlag(current, "--tier")) {
-      const parsed = flagValue(args, index, "--tier");
-      tier = parseMeshPeerTier(parsed.value);
-      index = parsed.nextIndex;
-      continue;
-    }
-    if (isFlag(current, "--approve")) {
-      const parsed = flagValue(args, index, "--approve");
-      approveId = parsed.value;
-      index = parsed.nextIndex;
-      continue;
-    }
-    if (isFlag(current, "--confirm-sas")) {
-      const parsed = flagValue(args, index, "--confirm-sas");
-      confirmWords = parsed.value;
-      index = parsed.nextIndex;
-      continue;
-    }
-    if (current === "--yes" || current === "-y") {
-      yes = true;
-      continue;
-    }
-    if (current.startsWith("--")) {
-      throw new ScoutCliError(`unknown flag for mesh enroll: ${current}`);
-    }
-    positional.push(current);
-  }
+  const positional = trustArgs("mesh enroll", args, {
+    "--tier": value => { tier = parseMeshPeerTier(value); },
+    "--approve": value => { approveId = value; },
+    "--confirm-sas": value => { confirmWords = value; },
+  }, () => { yes = true; });
 
   const modes = [approveId !== undefined, confirmWords !== undefined, positional.length > 0]
     .filter(Boolean).length;
@@ -271,7 +199,7 @@ export function parseMeshEnrollArgs(args: string[]): MeshEnrollOptions {
   if (positional.length > 1) {
     throw new ScoutCliError(`unexpected arguments for mesh enroll: ${positional.slice(1).join(" ")}`);
   }
-  const target = positional[0]!;
+  const target = positional[0];
   if (/^ssh:\/\//i.test(target)) {
     return { kind: "ssh", target, tier: tier ?? "control" };
   }
@@ -302,58 +230,24 @@ export async function runMeshGrantCommand(context: ScoutCommandContext, args: st
   context.output.writeValue(peer, (current) => renderMeshPeerGrant(current, "Granted"));
 }
 
-export async function runMeshRevokeCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.some((arg) => HELP_FLAGS.has(arg))) {
-    context.output.writeText(MESH_TRUST_HELP);
-    return;
-  }
-  const options = parseMeshRevokeArgs(args);
+export async function runMeshKeyCommand(context: ScoutCommandContext, verb: "revoke" | "restore", args: string[]) {
+  if (args.some(arg => HELP_FLAGS.has(arg))) return context.output.writeText(MESH_TRUST_HELP);
+  const options = parseMeshKeyArgs(verb, args);
   const brokerUrl = resolveScoutBrokerUrl();
-  // A key on hold can be revoked as well as an active one.
-  const keyId = await resolveMeshKeyId(options, async () => {
+  let keyId: string;
+  if ("keyId" in options) keyId = options.keyId;
+  else {
+    // A key on hold can be revoked as well as an active one. Only held keys can be restored.
     const { peers, held } = await readMeshTrustedPeers(brokerUrl);
-    return [...peers, ...held];
-  }, "trusted peer");
-
-  await revokeMeshTrustedPeer(brokerUrl, keyId);
-  context.output.writeValue({ keyId, state: "revoked" }, () => renderMeshPeerRevoked(keyId));
-}
-
-export async function runMeshRestoreCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.some((arg) => HELP_FLAGS.has(arg))) {
-    context.output.writeText(MESH_TRUST_HELP);
-    return;
+    const records = verb === "restore" ? held : [...peers, ...held];
+    const matches = records.filter(peer => peer.fingerprint.toLowerCase() === options.fingerprint);
+    if (!matches.length) throw new ScoutCliError(`no ${verb === "restore" ? "key on hold" : "trusted peer"} with fingerprint ${options.fingerprint}`);
+    if (matches.length > 1) throw new ScoutCliError(`fingerprint ${options.fingerprint} is ambiguous; use the full key ID`);
+    keyId = matches[0].keyId;
   }
-  const options = parseMeshRestoreArgs(args);
-  const brokerUrl = resolveScoutBrokerUrl();
-  const keyId = await resolveMeshKeyId(
-    options,
-    async () => (await readMeshTrustedPeers(brokerUrl)).held,
-    "key on hold",
-  );
-
-  await restoreMeshTrustedPeer(brokerUrl, keyId);
-  context.output.writeValue({ keyId, state: "restored" }, () => renderMeshPeerRestored(keyId));
-}
-
-/** Fingerprints are display-only; resolve one to the canonical key ID from the given records. */
-async function resolveMeshKeyId(
-  options: MeshRevokeOptions,
-  records: () => Promise<Array<{ keyId: string; fingerprint: string }>>,
-  noun: string,
-): Promise<string> {
-  if (options.keyId) {
-    return options.keyId;
-  }
-  const matches = (await records()).filter((peer) => peer.fingerprint.toLowerCase() === options.fingerprint);
-  if (matches.length !== 1) {
-    throw new ScoutCliError(
-      matches.length === 0
-        ? `no ${noun} with fingerprint ${options.fingerprint}`
-        : `fingerprint ${options.fingerprint} is ambiguous; use the full key ID`,
-    );
-  }
-  return matches[0]!.keyId;
+  await changeMeshPeerTrust(brokerUrl, verb, keyId);
+  const render = verb === "restore" ? renderMeshPeerRestored : renderMeshPeerRevoked;
+  context.output.writeValue({ keyId, state: verb + "d" }, () => render(keyId));
 }
 
 async function promptSasApproval(question: string): Promise<boolean> {
@@ -525,24 +419,13 @@ export type MeshTrustInstallGrantOptions = {
 
 export function parseMeshTrustInstallGrantArgs(args: string[]): MeshTrustInstallGrantOptions {
   let tier: TrustedPeerTier = "control";
-  const positional: string[] = [];
-  for (let index = 0; index < args.length; index += 1) {
-    const current = args[index] ?? "";
-    if (isFlag(current, "--tier")) {
-      const parsed = flagValue(args, index, "--tier");
-      tier = parseMeshPeerTier(parsed.value);
-      index = parsed.nextIndex;
-      continue;
-    }
-    if (current.startsWith("--")) {
-      throw new ScoutCliError(`unknown flag for trust install-grant: ${current}`);
-    }
-    positional.push(current);
-  }
+  const positional = trustArgs("trust install-grant", args, {
+    "--tier": value => { tier = parseMeshPeerTier(value); },
+  });
   if (positional.length !== 1) {
     throw new ScoutCliError("usage: scout mesh trust install-grant - [--tier observe|control]");
   }
-  return { source: positional[0]!, tier };
+  return { source: positional[0], tier };
 }
 
 function readCardSource(source: string): string {

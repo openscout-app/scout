@@ -226,6 +226,6 @@ describe("Spine declarative flight lifecycle state machine", () => {
       updatedAt: idx,
     }));
     const sorted = [...sample].sort((a, b) => compareFlightCandidates(a, b));
-    expect(TERMINAL_FLIGHT_STATES.has(sorted[0]!.state)).toBe(true);
+    expect(TERMINAL_FLIGHT_STATES.has(sorted[0].state)).toBe(true);
   });
 });

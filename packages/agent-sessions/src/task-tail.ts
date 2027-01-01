@@ -333,8 +333,8 @@ function decodeCursor(cursor: string): ParsedCursor {
   if (parts.length !== 4 || `${parts[0]}.${parts[1]}` !== CURSOR_PREFIX) {
     throw invalidCursor("Task-tail cursor has an unsupported format or version.");
   }
-  const body = parts[2]!;
-  const checksum = parts[3]!;
+  const body = parts[2];
+  const checksum = parts[3];
   if (!/^[A-Za-z0-9_-]+$/u.test(body) || !/^[A-Za-z0-9_-]+$/u.test(checksum)) {
     throw invalidCursor("Task-tail cursor is corrupt.");
   }
@@ -663,7 +663,7 @@ function partialFinalAssistantCandidate(
 
   const turnIdMatch = /"turn_id"\s*:\s*"((?:[^"\\]|\\.)*)"/u.exec(line.text.slice(marker.index));
   const turnId = turnIdMatch
-    ? decodeJsonStringSuffix(turnIdMatch[1]!) ?? currentTurnId
+    ? decodeJsonStringSuffix(turnIdMatch[1]) ?? currentTurnId
     : currentTurnId;
   const id = /"id"\s*:\s*"([^"\\]+)"/u.exec(line.text)?.[1]
     ?? derivedMessageId(taskId, "assistant", turnId, line.startOffset, text);
@@ -800,7 +800,7 @@ function dedupeCandidates(
       deduped.push(candidate);
       continue;
     }
-    if (candidate.priority > deduped[existingIndex]!.priority) {
+    if (candidate.priority > deduped[existingIndex].priority) {
       deduped[existingIndex] = candidate;
     }
   }
@@ -829,7 +829,7 @@ function truncateUtf8(text: string, maxBytes: number): string {
   let used = 0;
   const codePoints = Array.from(text);
   for (let index = codePoints.length - 1; index >= 0; index -= 1) {
-    const codePoint = codePoints[index]!;
+    const codePoint = codePoints[index];
     const size = Buffer.byteLength(codePoint, "utf8");
     if (used + size > contentBudget) {
       break;
@@ -852,7 +852,7 @@ function applyInitialOutputLimits(
   let outputTruncated = candidates.length > byCount.length;
 
   for (let index = byCount.length - 1; index >= 0; index -= 1) {
-    const candidate = byCount[index]!;
+    const candidate = byCount[index];
     const textBytes = Buffer.byteLength(candidate.message.text, "utf8");
     if (textBytes <= remainingBytes) {
       selected.unshift(candidate);

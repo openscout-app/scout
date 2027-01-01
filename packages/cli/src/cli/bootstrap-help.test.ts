@@ -10,8 +10,8 @@ afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, 
 
 test("doctor and setup human help selects before mixed readiness reports", () => {
   for (const [command, expected] of [["doctor", DOCTOR_HELP], ["setup", SETUP_HELP]]) {
-    for (const argv of [[command!, "--help"], [command!, "-h"], ["help", command!], ["--help", command!], ["relay", command!, "--help"], ["--instance", "dev", command!, "--help"], [command!, "--instance=dev", "-h"]]) {
-      expect(preflightLifecycle(argv), argv.join(" ")).toBe(expected!);
+    for (const argv of [[command, "--help"], [command, "-h"], ["help", command], ["--help", command], ["relay", command, "--help"], ["--instance", "dev", command, "--help"], [command, "--instance=dev", "-h"]]) {
+      expect(preflightLifecycle(argv), argv.join(" ")).toBe(expected);
     }
   }
 });

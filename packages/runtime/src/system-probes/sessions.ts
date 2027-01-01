@@ -41,7 +41,7 @@ function positiveInteger(value: number, fallback: number, max: number): number {
   return Number.isFinite(value) && value > 0 ? Math.min(max, Math.floor(value)) : fallback;
 }
 
-function normalizeScanKey(input: SessionFileScanKey): SessionFileScanKey {
+function normalizeScanKey(input: SessionFileScanKey) {
   return {
     home: resolve(input.home?.trim() || homedir()),
     workspaceRoot: input.workspaceRoot?.trim() ? resolve(input.workspaceRoot) : null,
@@ -140,9 +140,9 @@ async function scanSessionFilesLocal(input: SessionFileScanKey, ctx: ProbeCtx): 
   const normalized = normalizeScanKey(input);
   const cutoffMs = Date.now() - normalized.maxAgeDays * 24 * 60 * 60_000;
   const roots = [
-    ...claudeProjectRoots(normalized.home!).map((entry) => ({ ...entry, agent: "claude-code", maxDepth: 8, skipSubagents: true })),
-    { root: join(normalized.home!, ".codex"), agent: "codex", maxDepth: 8, skipSubagents: true },
-    { root: join(normalized.home!, ".openai-codex"), agent: "codex", maxDepth: 8, skipSubagents: true },
+    ...claudeProjectRoots(normalized.home).map((entry) => ({ ...entry, agent: "claude-code", maxDepth: 8, skipSubagents: true })),
+    { root: join(normalized.home, ".codex"), agent: "codex", maxDepth: 8, skipSubagents: true },
+    { root: join(normalized.home, ".openai-codex"), agent: "codex", maxDepth: 8, skipSubagents: true },
   ];
   const results: SessionFileRecord[] = [];
   const cap = Math.max(normalized.limit * 4, normalized.limit + 100);

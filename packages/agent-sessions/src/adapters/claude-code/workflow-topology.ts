@@ -1,6 +1,19 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  appendSourceRef,
+  isObject,
+  pathContains,
+  readJsonObject,
+  readText,
+  sourceRefId,
+  stableSegment,
+  statIsDirectory,
+  statIsFile,
+  statMtimeMs,
+  stringValue,
+} from "../jsonl-stream.js";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, normalize, relative, sep } from "node:path";
+import { basename, join, relative } from "node:path";
 import type {
   ObservedHarnessAgent,
   ObservedHarnessGroup,
@@ -86,67 +99,8 @@ const TOPOLOGY_SCHEMA_VERSION = "openscout.observed-harness-topology.v1" as cons
 const CLAUDE_WORKFLOW_TOPOLOGY_SOURCE = "claude-code-workflows";
 const DEFAULT_MAX_WORKFLOW_RUNS = 20;
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
 function numberValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function stableSegment(value: string): string {
-  return value.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "unknown";
-}
-
-function sourceRefId(kind: string, value: string): string {
-  return `${kind}:${stableSegment(value)}`;
-}
-
-function statIsDirectory(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function statIsFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function statMtimeMs(path: string): number {
-  try {
-    return statSync(path).mtimeMs;
-  } catch {
-    return 0;
-  }
-}
-
-function readText(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-}
-
-function readJsonObject(path: string): Record<string, unknown> | null {
-  const raw = readText(path);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return isObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 function parseJsonLines(path: string): ClaudeJsonEvent[] {
@@ -456,16 +410,6 @@ function assignedFileFromEvents(events: ClaudeJsonEvent[]): string | undefined {
   return undefined;
 }
 
-function normalizePathForCompare(path: string): string {
-  return normalize(path).replace(/[\\/]+$/u, "");
-}
-
-function pathContains(left: string, right: string): boolean {
-  const a = normalizePathForCompare(left);
-  const b = normalizePathForCompare(right);
-  return a === b || a.startsWith(`${b}${sep}`) || b.startsWith(`${a}${sep}`);
-}
-
 function stripKnownWebPrefix(value: string): string {
   return value.replace(/^packages\/web\/client\//u, "");
 }
@@ -567,16 +511,6 @@ function workflowMatchesOptions(run: WorkflowRun, options: ClaudeWorkflowTopolog
   ].filter((value): value is string => Boolean(value));
 
   return candidates.some((candidate) => pathContains(candidate, cwd));
-}
-
-function appendSourceRef(
-  sourceRefs: ObservedHarnessSourceRef[],
-  seen: Set<string>,
-  sourceRef: ObservedHarnessSourceRef,
-): void {
-  if (seen.has(sourceRef.id)) return;
-  seen.add(sourceRef.id);
-  sourceRefs.push(sourceRef);
 }
 
 function agentNameForFile(relativeFile: string | undefined, agentId: string): string {

@@ -77,7 +77,7 @@ export function assertNoSymlinkPath(
 
   let cursor = root;
   for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i]!;
+    const seg = segments[i];
     cursor = cursor === root ? `${root}${seg}` : `${cursor}${sep}${seg}`;
     const isLeaf = i === segments.length - 1;
     const st = lstatIfPresent(cursor);

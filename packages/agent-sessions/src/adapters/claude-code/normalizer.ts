@@ -240,8 +240,9 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
       case "error": {
         if (!this.currentTurn) return [];
         const events = this.closeOpenTurnBlocks("failed");
-        const message = typeof asRecord(event.error)?.message === "string"
-          ? String(asRecord(event.error)!.message)
+        const detail = asRecord(event.error)?.message;
+        const message = typeof detail === "string"
+          ? detail
           : typeof event.message === "string"
             ? event.message
             : "Unknown error";
@@ -589,12 +590,13 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
 
     const status = event.is_error ? "failed" : "completed";
     this.toolBlockMap.delete(toolCallId);
+    const turnId = this.currentTurn.id;
     const outputEvents = splitTextForSessionEvents<
       Extract<AgentSessionStreamEvent, { event: "block:action:output" }>
     >(output, (chunk) => ({
       event: "block:action:output" as const,
       sessionId: this.session.id,
-      turnId: this.currentTurn!.id,
+      turnId,
       blockId,
       output: chunk,
     }), MAX_SESSION_EVENT_UTF8_BYTES - ACTION_OUTPUT_EVENT_METADATA_RESERVE_UTF8_BYTES);
@@ -796,10 +798,11 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
   ): void {
     if (!text || !this.currentTurn) return;
     block.text += text;
+    const turnId = this.currentTurn.id;
     events.push(...splitTextForSessionEvents(text, (chunk) => ({
       event: "block:delta" as const,
       sessionId: this.session.id,
-      turnId: this.currentTurn!.id,
+      turnId,
       blockId: block.id,
       text: chunk,
     })));

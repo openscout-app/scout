@@ -7,7 +7,7 @@ export function mobilePatchPaths(name: string, input: string): string[] {
   if (name !== "apply_patch" && !(name === "exec" && input.includes("apply_patch("))) return [];
   const paths = new Set<string>();
   for (const match of input.matchAll(/^\*\*\* (?:Update|Add|Delete) File: ([^\r\n]+)$/gm)) {
-    const path = match[1]!.trim();
+    const path = match[1].trim();
     if (path && path.length <= 512) paths.add(path);
     if (paths.size === 8) break;
   }

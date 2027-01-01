@@ -92,7 +92,7 @@ export function parseSha256Manifest(text: string): Map<string, string> {
   const entries = new Map<string, string>();
   for (const line of text.split(/\r?\n/)) {
     const match = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(\S+)$/);
-    if (match) entries.set(match[2]!, match[1]!.toLowerCase());
+    if (match) entries.set(match[2], match[1].toLowerCase());
   }
   return entries;
 }

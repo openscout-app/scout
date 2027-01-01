@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
@@ -33,7 +34,7 @@ export function registerCodexCanvas(
         homeDir: resolvedHome,
       })
       : { ok: true, path: "", name, ext: format === "arc" ? ".json" : ".txt", kind: "text",
-          mime: "text/plain", size: Buffer.byteLength(content!), content };
+          mime: "text/plain", size: Buffer.byteLength(required(content, "canvas content")), content };
     if (!initialPreview.ok || initialPreview.kind === "binary") {
       throw new Error(("error" in initialPreview && initialPreview.error) || "Choose a text file or a supported image up to 512 KiB.");
     }

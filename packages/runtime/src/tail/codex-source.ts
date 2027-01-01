@@ -22,11 +22,14 @@ import {
 import {
   resolveTailDiscoveryCutoffMs,
   resolveTailDiscoveryLimit,
-  TAIL_METADATA_CACHE_LIMIT,
   TAIL_TOOL_CALL_STATE_LIMIT,
 } from "./lifecycle-policy.js";
-import { formatToolCall, formatToolResult, parseMaybeJson } from "./tool-format.js";
+import { clip, formatToolCall, formatToolResult, parseMaybeJson } from "./tool-format.js";
 import {
+  cacheMetadata,
+  parseTimestamp,
+  metadataRecord,
+  parseJsonRecord,
   readHeadBytes,
   visitAppendedLines,
   visitHeadLines,
@@ -45,11 +48,9 @@ import type {
 } from "./types.js";
 
 const SOURCE_NAME = "codex";
-const MAX_SUMMARY_LEN = 200;
 const TOOL_CALL_STATE_KEY = "codexToolCallsById";
 const TOOL_CALL_STATE_LIMIT = TAIL_TOOL_CALL_STATE_LIMIT;
 const HEAD_READ_BYTES = 512 * 1024;
-const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 
 type ShellWrite = { path: string; suffix?: true; append: boolean; bytes: number; sha256: string };
 type ShellCompletion = { type?: string; item?: {
@@ -131,22 +132,8 @@ function rememberMetadata(
   metadata: TranscriptMetadata | null,
   settledHead: Buffer | null,
 ): TranscriptMetadata | null {
-  metadataCache.delete(file.path);
-  metadataCache.set(file.path, { ...file, metadata, settledHead });
-  while (metadataCache.size > METADATA_CACHE_LIMIT) {
-    const oldest = metadataCache.keys().next().value;
-    if (!oldest) break;
-    metadataCache.delete(oldest);
-  }
+  cacheMetadata(metadataCache, { ...file, metadata, settledHead });
   return metadata;
-}
-
-function discoveryCutoffMs(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryCutoffMs(scope);
-}
-
-function discoveryLimit(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryLimit(scope);
 }
 
 /**
@@ -199,23 +186,6 @@ export async function discoverCodexProcesses(): Promise<DiscoveredProcess[]> {
   );
   out.sort((a, b) => a.pid - b.pid);
   return out;
-}
-
-function parseJsonRecord(line: string): Record<string, unknown> | null {
-  try {
-    const value = JSON.parse(line) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function metadataRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 }
 
 function readCodexMetadata(file: TranscriptFileStat): TranscriptMetadata | null {
@@ -322,7 +292,7 @@ function readCodexTitles(): { get(sessionId: string): string | null | undefined 
 function discoverCodexTranscripts(scope: TailDiscoveryScope, transcriptsOnly: boolean): DiscoveredTranscript[] {
   // Bounded transcript readers must not load the entire append-only title index.
   const titles = transcriptsOnly ? new Map<string, string | null>() : readCodexTitles();
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   const byPath = new Map<string, TranscriptFileStat>();
   for (const root of codexSessionRoots()) {
     for (const file of walkRecentFiles(root, cutoff, (name) => name.endsWith(".jsonl"), { followLinks: !transcriptsOnly })) {
@@ -330,7 +300,7 @@ function discoverCodexTranscripts(scope: TailDiscoveryScope, transcriptsOnly: bo
       if (!existing || file.mtimeMs > existing.mtimeMs) byPath.set(file.path, file);
     }
   }
-  const limit = discoveryLimit(scope);
+  const limit = resolveTailDiscoveryLimit(scope);
   const transcripts: DiscoveredTranscript[] = [];
   for (const file of [...byPath.values()].sort((a, b) => b.mtimeMs - a.mtimeMs)) {
     const transcript = codexTranscriptForFile(file, titles);
@@ -406,8 +376,7 @@ function rolloutInFolder(folder: string, threadId: string): string | null {
 /** Every folder under a root, by name only: no stat per rollout file. */
 function findRolloutByName(root: string, threadId: string): string | null {
   const stack = [root];
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
+  for (let dir; (dir = stack.pop()) !== undefined;) {
     const found = rolloutInFolder(dir, threadId);
     if (found) return found;
     let entries: Dirent[];
@@ -450,12 +419,7 @@ export function findCodexTranscript(threadId: string): DiscoveredTranscript | nu
   }
 }
 
-function clip(text: string, max = MAX_SUMMARY_LEN): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-}
-
-function stringifyValue(value: unknown, max = MAX_SUMMARY_LEN): string {
+function stringifyValue(value: unknown, max = 200): string {
   if (typeof value === "string") return clip(value, max);
   if (value == null) return "";
   try {
@@ -501,17 +465,6 @@ function rememberedToolCall(ctx: TailContext, payload: Record<string, unknown>):
   if (!call) return null;
   ctx.usesLine?.(call.lineOffset);
   return call.summary;
-}
-
-function parseTimestamp(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value < 1e12 ? value * 1000 : value;
-  }
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
 }
 
 function stableIdPart(value: string): string {
@@ -567,7 +520,7 @@ export function parseCodexHeartbeat(raw: string): { automationId: string; quiet:
     .replaceAll("&apos;", "'")
     .replaceAll("&amp;", "&");
   return {
-    automationId: match[1]!,
+    automationId: match[1],
     quiet: match[2] === "DONT_NOTIFY",
     text,
   };

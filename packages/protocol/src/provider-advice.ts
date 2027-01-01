@@ -271,7 +271,7 @@ function resolveSelfPool(
   if (identity.accountId) {
     const byAccount = matchingProvider.filter((pool) => pool.accountId === identity.accountId);
     if (byAccount.length === 1) {
-      return { resolution: "resolved", pool: byAccount[0]!, providerId, reason: "Matched execution provider and account." };
+      return { resolution: "resolved", pool: byAccount[0], providerId, reason: "Matched execution provider and account." };
     }
     if (byAccount.length > 1) {
       return { resolution: "ambiguous", pool: null, providerId, reason: `Multiple observed pools match ${providerId} account ${identity.accountId}.` };
@@ -280,11 +280,11 @@ function resolveSelfPool(
   if (identity.endpointId) {
     const byEndpoint = matchingProvider.filter((pool) => pool.endpointId === identity.endpointId);
     if (byEndpoint.length === 1) {
-      return { resolution: "resolved", pool: byEndpoint[0]!, providerId, reason: "Matched execution provider and endpoint." };
+      return { resolution: "resolved", pool: byEndpoint[0], providerId, reason: "Matched execution provider and endpoint." };
     }
   }
   if (matchingProvider.length === 1) {
-    return { resolution: "resolved", pool: matchingProvider[0]!, providerId, reason: `Matched sole observed pool for ${providerId}.` };
+    return { resolution: "resolved", pool: matchingProvider[0], providerId, reason: `Matched sole observed pool for ${providerId}.` };
   }
   return {
     resolution: "ambiguous",
@@ -342,7 +342,7 @@ export function buildProvidersStatus(input: {
     if (group.length > 1) {
       peers.push({
         providerId,
-        label: group[0]!.label,
+        label: group[0].label,
         availability: "unknown",
         pacing: "unknown",
         confidence: "unknown",
@@ -354,7 +354,7 @@ export function buildProvidersStatus(input: {
       });
       continue;
     }
-    const pool = group[0]!;
+    const pool = group[0];
     const summary = summarizePool(pool, now);
     const derived = deriveProviderPosture(summary);
     const independent = Boolean(
@@ -407,7 +407,7 @@ export function adviseProviderRoute(input: {
   const uniqueProviders: ProviderUsageForMapping["providers"] = [];
   for (const [key, list] of byProvider) {
     if (list.length !== 1) continue;
-    const pool = list[0]!;
+    const pool = list[0];
     uniqueProviders.push({
       id: key,
       label: pool.label,
@@ -612,7 +612,7 @@ export function evaluateQuotaWatch(input: {
         const matches = input.pools.filter(
           (pool) => normalizeRoutingProvider(pool.routingProviderId) === normalizeRoutingProvider(watch.providerId),
         );
-        return matches.length === 1 ? matches[0]! : null;
+        return matches.length === 1 ? matches[0] : null;
       })();
 
   if (!targetPool) {
@@ -655,8 +655,8 @@ export function evaluateQuotaWatch(input: {
   }
 
   // Evaluate every individual window; pick the tightest (lowest remaining).
-  const binding = [...eligible].sort((a, b) => a.percentRemaining - b.percentRemaining)[0]!;
-  if (recovery !== undefined ? binding.percentRemaining < recovery : binding.percentRemaining > watch.when.remainingBelow!) {
+  const binding = [...eligible].sort((a, b) => a.percentRemaining - b.percentRemaining)[0];
+  if (recovery !== undefined ? binding.percentRemaining < recovery : binding.percentRemaining > watch.when.remainingBelow) {
     return {
       kind: "pending",
       reason: `${binding.label} is at ${Math.round(binding.percentRemaining)}% remaining (threshold ${recovery !== undefined ? ">=" : "<="} ${recovery ?? watch.when.remainingBelow}%).`,

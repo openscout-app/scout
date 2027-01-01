@@ -33,7 +33,7 @@ describe("OTLP inspection sanitization (synthetic payloads)", () => {
     }]), 123, limits);
     expect(result.total).toBe(1);
     expect(result.rejected).toBe(0);
-    const record = result.observations[0]!;
+    const record = result.observations[0];
     expect(record.resource).toEqual({ "service.name": "claude-code", "session.id": "session-1" });
     expect(record.attributes).toEqual({ "session.id": "session-1", "gen_ai.usage.input_tokens": "9007199254740993" });
     expect(record.data.timeUnixNano).toBe("1789872335795123456");
@@ -52,8 +52,8 @@ describe("OTLP inspection sanitization (synthetic payloads)", () => {
       events: [{ name: secret, attributes: [attribute("exception.message", secret)] }],
       links: [{ attributes: [attribute("content", secret)] }],
     }]), 123, limits);
-    expect(result.observations[0]!.data.statusCode).toBe(2);
-    expect(result.observations[0]!.data.endTimeUnixNano).toBe("1789872335895123456");
+    expect(result.observations[0].data.statusCode).toBe(2);
+    expect(result.observations[0].data.endTimeUnixNano).toBe("1789872335895123456");
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
@@ -68,10 +68,10 @@ describe("OTLP inspection sanitization (synthetic payloads)", () => {
     expect(result.total).toBe(5);
     expect(result.rejected).toBe(2);
     expect(result.observations.map((x) => x.data.metricKind)).toEqual(["sum", "sum", "histogram"]);
-    expect(result.observations[0]!.data.asInt).toBe("9007199254740993");
-    expect(result.observations[0]!.data.aggregationTemporality).toBe(1);
-    expect(result.observations[2]!.data.aggregationTemporality).toBe(2);
-    expect(result.observations[2]!.data.count).toBe("7");
+    expect(result.observations[0].data.asInt).toBe("9007199254740993");
+    expect(result.observations[0].data.aggregationTemporality).toBe(1);
+    expect(result.observations[2].data.aggregationTemporality).toBe(2);
+    expect(result.observations[2].data.count).toBe("7");
     expect(JSON.stringify(result)).not.toContain(secret);
     expect(result.observations.every((x) => !("totalTokens" in x.data))).toBe(true);
   });
@@ -79,8 +79,8 @@ describe("OTLP inspection sanitization (synthetic payloads)", () => {
   test("unknown emitters receive no raw fallback", () => {
     const request = { resourceLogs: [{ resource: { attributes: [attribute("service.name", "unfamiliar"), attribute("user.email", secret)] }, scopeLogs: [{ scope: { name: secret, version: "1.2.3", attributes: [attribute("secret", secret)] }, logRecords: [{ body: { stringValue: secret }, attributes: [attribute("custom.prompt", secret)] }] }] }] };
     const result = sanitizeOtlpRequest("logs", request, 123, limits);
-    expect(result.observations[0]!.scope).toEqual({ version: "1.2.3" });
-    expect(result.observations[0]!.attributes).toEqual({});
+    expect(result.observations[0].scope).toEqual({ version: "1.2.3" });
+    expect(result.observations[0].attributes).toEqual({});
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
@@ -94,13 +94,13 @@ describe("OTLP inspection sanitization (synthetic payloads)", () => {
       attribute("tool_name", "read-file"),
       attribute("conversation.id", "not-examined"),
     ] }]), 123, { ...limits, maxAttributes: 6 });
-    expect(result.observations[0]!.attributes).toEqual({ tool_name: "read-file" });
+    expect(result.observations[0].attributes).toEqual({ tool_name: "read-file" });
   });
 
   test("canonical resource keys ignore attribute order and disallowed fields", () => {
     const a = sanitizeOtlpRequest("logs", syntheticRequest("logs", [{}]), 1, limits);
     const b = sanitizeOtlpRequest("logs", { resourceLogs: [{ resource: { attributes: [...resource.attributes].reverse() }, scopeLogs: [{ logRecords: [{}] }] }] }, 2, limits);
-    expect(a.observations[0]!.resourceKey).toBe(b.observations[0]!.resourceKey);
-    expect(a.observations[0]!.id).not.toBe(b.observations[0]!.id);
+    expect(a.observations[0].resourceKey).toBe(b.observations[0].resourceKey);
+    expect(a.observations[0].id).not.toBe(b.observations[0].id);
   });
 });

@@ -5,6 +5,7 @@ import { BrokerChatListening, ChatListeningError } from "./broker-chat-listening
 import { createRoomHttpSource, type RoomHttpGet, type RoomHttpPost } from "./room-listening-http-source.js";
 import { createListeningSessionObserver, endpointListeningFacing } from "./broker-chat-listening-binding.js";
 import { handleChatListeningRoute } from "./broker-chat-listening-routes.js";
+import type { ListeningDeliveryAdapter, NativeTurnObservation } from "./room-listening-delivery.js";
 import type { readHerdrTopology } from "./system-probes/herdr.js";
 
 /** All polling, credential custody and state serialization run in this process,
@@ -27,11 +28,11 @@ export function createRoomListeningService(options: {
     if (typeof health.nodeId !== "string" || !health.nodeId) throw new ChatListeningError("source_unavailable");
     return health.nodeId;
   }
-  async function readActor(id: string): Promise<any | null> {
+  async function readActor(id: string) {
     const response = await (options.fetcher ?? fetch)(new URL(`/v1/actor/${encodeURIComponent(id)}`, broker), { redirect: "error", signal: AbortSignal.timeout(3000) });
     if (response.status === 404) return null;
     if (!response.ok) throw new ChatListeningError("identity_unavailable");
-    const payload = await response.json() as { record?: unknown };
+    const payload = await response.json() as { record?: { kind?: unknown; metadata?: { cardless?: unknown } } };
     return payload?.record ?? null;
   }
   async function endpoints(endpointId?: string): Promise<import("@openscout/protocol").AgentEndpoint[]> {
@@ -65,7 +66,9 @@ export function createRoomListeningService(options: {
     }
     return items;
   }
-  async function nativeRequest(body: unknown): Promise<any> {
+  function nativeRequest(body: { endpointId?: string; action: "revive" | "steer"; sessionId?: string; token?: string; prompt: string }): ReturnType<ListeningDeliveryAdapter["submit"]>;
+  function nativeRequest(body: { endpointId: string }): Promise<NativeTurnObservation>;
+  async function nativeRequest(body: unknown): Promise<unknown> {
     const response = await (options.fetcher ?? fetch)(new URL("/v1/native-session-attention", broker), {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
       redirect: "error", signal: AbortSignal.timeout(5000),
@@ -88,7 +91,7 @@ export function createRoomListeningService(options: {
       const localNode = await nodeId();
       const live = (await endpoints())
         .filter(e => e.agentId === id && e.nodeId === localNode && ["idle", "active", "working", "waiting"].includes(e.state));
-      return live.length === 1 ? endpointListeningFacing(live[0]!) : undefined;
+      return live.length === 1 ? endpointListeningFacing(live[0]) : undefined;
     },
     observeSession: async binding => {
       if (binding.herdrSession && binding.pane) return createListeningSessionObserver({ herdr, nodeId: "", endpoints: () => [] })(binding);
@@ -117,7 +120,7 @@ export function createRoomListeningService(options: {
           && !hasRetiredEndpointRegistration(e)
           && (binding.mode === "session" || !["stopped", "superseded"].includes(e.state)));
         if (candidates.length !== 1) return { state: "unknown" };
-        const endpoint = candidates[0]!;
+        const endpoint = candidates[0];
         if (endpointListeningFacing(endpoint) === "operator" || endpoint.metadata?.placement !== "background") return { state: "unsupported" };
         const observed = await nativeRequest({ endpointId: endpoint.id });
         if (binding.mode === "session" && observed.sessionId && ![observed.sessionId, endpoint.sessionId].includes(binding.sessionId)) return { state: "gone" };

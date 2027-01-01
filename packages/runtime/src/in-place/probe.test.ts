@@ -245,7 +245,7 @@ describe("probeInPlaceConfirmed", () => {
     const result = probeInPlaceConfirmed({ sessionId: SESSION, harness, requireExactHarness: true }, {}, {
       sleep: async () => undefined,
       probe: async () => {
-        const reading = readings[Math.min(count++, readings.length - 1)]!;
+        const reading = readings[Math.min(count++, readings.length - 1)];
         if (reading instanceof Error) throw reading;
         return reading;
       },

@@ -167,7 +167,12 @@ label.h-agent:hover{background:var(--c-hover)}
 </head>
 <body>
 <div id="app"></div>
-<script type="module">function verificationTitle(view) {
+<script type="module">function required(value, label) {
+	if (value == null)
+		throw new Error(`Missing ${label}`);
+	return value;
+}
+function verificationTitle(view) {
 	const { selected, basis, laneHeadCommit } = view;
 	if (!selected) return "No checks recorded";
 	if (selected.status === "invalid") return "Invalid checkpoint";
@@ -868,10 +873,10 @@ async function inspectChecks() {
 function inspectionRow(item) {
 	if (item.kind !== "verification" || !item.ref || !card.can("tools") || item.ref.checkpointId !== includedCheckpoint()) return "";
 	const data = inspection?.result;
-	const panel = !inspection ? "" : !data ? '<p role="status">' + (data === null ? "Checkpoint unavailable" : "Reading checks…") + "</p>" : '<section class="v-body"><p class="v-meta">' + esc(verificationTitle(data)) + " · " + clock(data.asOf) + "</p>" + checkGrid(data.selected.checks, inspection.index, data.basis !== "latest") + "</section>";
+	const panel = !inspection ? "" : !data ? '<p role="status">' + (data === null ? "Checkpoint unavailable" : "Reading checks…") + "</p>" : '<section class="v-body"><p class="v-meta">' + esc(verificationTitle(data)) + " · " + clock(data.asOf) + "</p>" + checkGrid(data.selected?.checks ?? [], inspection.index, data.basis !== "latest") + "</section>";
 	return '<section class="h-checks"><button type="button" data-h="proof" class="c-btn" aria-expanded="' + Boolean(inspection) + '">' + (inspection ? "Hide checks" : "Inspect checks") + "</button>" + panel + "</section>";
 }
-bindCheckGrid(document.getElementById("app"), () => inspection?.result?.selected?.total ?? 0, (i) => {
+bindCheckGrid(required(document.getElementById("app"), "app root"), () => inspection?.result?.selected?.total ?? 0, (i) => {
 	if (!inspection?.result?.selected?.checks[i]) return;
 	inspection.index = i;
 	paint();
@@ -984,7 +989,7 @@ function offer() {
 	ask(`Hand Scout work item ${view.workId} to agent ${chosen.id}. Call ${call("offer", { workId: view.workId, ...content, contextHash: view.contextHash })}`);
 }
 var call = (action, args) => `execute(${JSON.stringify({ op: `handoff.${action}`, args, ...own() })})`;
-var offerArgs = () => ({ workId: view.workId, handoffId: view.offer.id });
+var offerArgs = () => ({ workId: view?.workId, handoffId: required(view?.offer, "handoff offer").id });
 async function ask(text) {
 	const sent = await card.say(text);
 	notice = sent ? "Asked in this chat." : "This chat did not take the message.";
@@ -1140,7 +1145,7 @@ function draw() {
 }
 document.addEventListener("change", (event) => {
 	const input = event.target, key = input?.dataset?.h ?? "";
-	if (busy || !view) return;
+	if (busy || !view || !input) return;
 	if (key.startsWith("to:"))
 		chosen = view.candidates.find((candidate) => candidate.id === input.value) ?? chosen;
 	else if (key.startsWith("item:")) {

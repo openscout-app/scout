@@ -153,7 +153,7 @@ function isGenericSessionDisplayName(name: string): boolean {
 
 /** Best human-readable label for a catalog agent entry. */
 export function actorCatalogLabel(entry: ActorIdentityCatalogEntry): string {
-  const handle = nonEmpty(entry.handle) ? stripLeadingAt(entry.handle!) : undefined;
+  const handle = entry.handle?.trim() ? stripLeadingAt(entry.handle) : undefined;
   const displayName = nonEmpty(entry.displayName);
   const definitionId = nonEmpty(entry.definitionId);
   if (displayName && !isGenericSessionDisplayName(displayName)) return displayName;
@@ -230,11 +230,11 @@ export function matchCatalogAgent(
   // Pass 1: exact match on agentId, stripped agentId, sessionId, handle, definitionId, or aliases.
   for (const candidate of lookupList) {
     const hits = indexed.filter((item) => item.keys.has(candidate));
-    if (hits.length === 1) return hits[0]!.entry;
+    if (hits.length === 1) return hits[0].entry;
     if (hits.length > 1) {
       const exactAgent = hits.find((item) => normalizeLookup(item.entry.agentId) === candidate);
       if (exactAgent) return exactAgent.entry;
-      return hits[0]!.entry;
+      return hits[0].entry;
     }
   }
 
@@ -249,7 +249,7 @@ export function matchCatalogAgent(
         }
         return false;
       });
-      if (hits.length === 1) return hits[0]!.entry;
+      if (hits.length === 1) return hits[0].entry;
     }
   }
 

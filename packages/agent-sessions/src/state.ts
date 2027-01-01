@@ -118,7 +118,7 @@ export function upsertUserMessage(
   if (clientIndex >= 0 && clientIndex !== idIndex) {
     return {
       messages: [...messages],
-      merged: messages[clientIndex]!,
+      merged: messages[clientIndex],
       conflict: true,
     };
   }
@@ -130,7 +130,7 @@ export function upsertUserMessage(
     };
   }
 
-  const existing = messages[idIndex]!;
+  const existing = messages[idIndex];
   if (
     existing.clientMessageId
     && cloned.clientMessageId

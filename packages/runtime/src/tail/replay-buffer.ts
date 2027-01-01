@@ -167,8 +167,10 @@ class CaptureQueue implements AsyncIterator<TailPublication> {
   setWatermark(watermark: number): void {
     this.watermark = watermark;
     // Pending attach work is bounded before W exists too; never erase failure.
-    while (this.queue[0] && this.queue[0].item.ordinal <= watermark)
-      this.bytes -= this.queue.shift()!.bytes;
+    while (this.queue[0] && this.queue[0].item.ordinal <= watermark) {
+      this.bytes -= this.queue[0].bytes;
+      this.queue.shift();
+    }
     this.armAge();
   }
 

@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { describe, expect, test } from "bun:test";
 
 import { parseGuideFlags, isGuideFlag } from "../bare-scout.ts";
@@ -12,8 +13,8 @@ const harnesses: GuideHarness[] = [
   { id: "pi", state: "missing", models: [], efforts: [] },
 ];
 const catalog: GuideCatalog = {
-  claude: { models: harnesses[0]!.models, efforts: harnesses[0]!.efforts },
-  codex: { models: harnesses[1]!.models, efforts: harnesses[1]!.efforts },
+  claude: { models: harnesses[0].models, efforts: harnesses[0].efforts },
+  codex: { models: harnesses[1].models, efforts: harnesses[1].efforts },
 };
 
 function stubAgent(choice: GuideAgentChoice): GuideAgent & { picks: GuideAgentChoice[] } {
@@ -38,7 +39,7 @@ async function run(name: string, args: string, agent: GuideAgent, saved: GuideAg
     setCli: value => { cli = value; },
     ...(choose ? { choose } : {}),
   };
-  const out = plain(await findGuideCommand(name)!.run(io));
+  const out = plain(await required(findGuideCommand(name), "findGuideCommand").run(io));
   expect(out.split("\n").every(row => Bun.stringWidth(row) <= 78)).toBe(true);
   return { out, cli };
 }
@@ -131,7 +132,7 @@ describe("/model and /effort", () => {
     const answers = [3, 2];
     const choose: GuideIO["choose"] = async (title, rows, initial) => {
       asked.push({ title, labels: rows.map(r => r.label), current: rows.filter(r => r.current).map(r => r.label), initial });
-      return answers.shift()!;
+      return required(answers.shift(), "answers.shift");
     };
     const { out } = await run("model", "", agent, [], choose);
     // The alias in use stays visible and marked; only ready Claude and Codex models are offered.
@@ -153,7 +154,7 @@ describe("/model and /effort", () => {
     const agent = stubAgent({ harness: "claude", model: "sonnet" });
     expect((await run("model", "", agent, [], async () => null)).out).toBe("Still answering with claude · sonnet.");
     const answers: Array<number | null> = [4, null];
-    expect((await run("model", "", agent, [], async () => answers.shift()!)).out).toBe("Still answering with claude · sonnet.");
+    expect((await run("model", "", agent, [], async () => required(answers.shift(), "answers.shift"))).out).toBe("Still answering with claude · sonnet.");
     expect(agent.picks).toEqual([]);
   });
 

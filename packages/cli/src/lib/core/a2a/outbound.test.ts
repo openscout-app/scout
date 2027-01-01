@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,7 +28,7 @@ describe("outbound A2A 1.0 client", () => {
     const result = await runOutboundA2AAsk({
       targetUrl: "https://example.org/task", body: "hello", replyMode: "inline", timeoutSeconds: 1,
       now: () => now, sleep: async ms => { events.push("sleep"); now += ms; },
-      onTask: receipt => { events.push(receipt.taskId!); },
+      onTask: receipt => { events.push(required(receipt.taskId, "receipt")); },
       fetchImpl: (async (_url: unknown, init?: RequestInit) => {
         const rpc = JSON.parse(String(init?.body));
         events.push(rpc.method);

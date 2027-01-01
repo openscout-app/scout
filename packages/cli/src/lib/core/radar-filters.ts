@@ -36,7 +36,7 @@ export function parseRadarSinceSeconds(rawValue: string): number {
     throw new ScoutCliError(`invalid --since duration: ${rawValue} (expected e.g. 30m, 2h, 24h, 7d)`);
   }
   const amount = Number(match[1]);
-  const unit = match[2]!.toLowerCase();
+  const unit = match[2].toLowerCase();
   const multiplier = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3_600 : 86_400;
   const seconds = Math.round(amount * multiplier);
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > RADAR_MAX_AGE_SECONDS_CAP) {

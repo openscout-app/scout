@@ -28,7 +28,7 @@ describe("cross-host session search", () => {
     const result = await searchSessionsOnMachine("mini-openscout", { query: "needle", harness: ["codex"], hours: 48, limit: 5 }, d);
     expect(calls).toEqual(["http://mini:43110/v1/mesh/knowledge/search?q=needle&harness=codex&hours=48&limit=5"]);
     expect(result).toMatchObject({ nodeId: mini.id, nodeName: "mini", local: false, hitCount: 1 });
-    expect(result.hits[0]!.title).toBe("Remote session");
+    expect(result.hits[0].title).toBe("Remote session");
   });
 
   test("answers the local host from its own index without a network hop", async () => {

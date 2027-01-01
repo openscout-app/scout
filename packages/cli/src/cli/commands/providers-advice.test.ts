@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,7 +78,7 @@ function makeContext() {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(required(tempDirs.pop(), "tempDirs.pop()"), { recursive: true, force: true });
   }
 });
 

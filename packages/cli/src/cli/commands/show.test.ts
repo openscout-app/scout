@@ -26,7 +26,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 function serveSocket(handler: (request: Request) => Response | Promise<Response>) {
-  server = Bun.serve({ unix: process.env.OPENSCOUT_BROKER_SOCKET_PATH!, fetch: handler });
+  server = Bun.serve({ unix: process.env.OPENSCOUT_BROKER_SOCKET_PATH, fetch: handler });
 }
 test("remove and restore use the selected show ID and support previews without publishing", async () => {
   const id = "52ae8692-7e4c-4f1d-93bd-1c13a55e644b";
@@ -61,7 +61,7 @@ test("show reports an idempotent preview as JSON and never reports an unconfirme
   const out: string[] = [];
   const context = createScoutCommandContext({ outputMode: "json", stdout: line => out.push(line) });
   await runShowCommand(context, ["--dry-run", "--remove", id]);
-  expect(JSON.parse(out[0]!)).toEqual(preview);
+  expect(JSON.parse(out[0])).toEqual(preview);
   const receipt = { ...preview, dryRun: false };
   for (const bad of [preview, {}, { ...receipt, id: "other" }, { ...receipt, removed: false }, { ...receipt, count: 0 }, { ...receipt, error: "failed" }]) {
     response = Response.json(bad);

@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +33,7 @@ function makeCtx(env: NodeJS.ProcessEnv = {}, outputMode: "plain" | "json" = "js
       writeText: (text: string) => {
         stdout.push(text);
       },
-      writeValue: (value: unknown, formatPlain?: (val: any) => string) => {
+      writeValue: <T>(value: T, formatPlain?: (val: T) => string) => {
         if (outputMode === "json") {
           stdout.push(JSON.stringify(value));
         } else {
@@ -47,7 +48,7 @@ function makeCtx(env: NodeJS.ProcessEnv = {}, outputMode: "plain" | "json" = "js
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = required(tempDirs.pop(), "tempDirs.pop");
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -77,13 +78,13 @@ describe("scout wag CLI command", () => {
     // 2. workload-id --create assigns an immutable wl_... ID.
     const w1 = makeCtx(env, "json");
     await runWagCommand(w1.ctx, ["workload-id", "reviewer", "--create"], deps);
-    const wl1 = JSON.parse(w1.stdout[0]!);
+    const wl1 = JSON.parse(w1.stdout[0]);
     expect(wl1.workloadId).toMatch(/^wl_[a-f0-9]{32}$/);
     expect(wl1.created).toBe(true);
 
     const w2 = makeCtx(env, "json");
     await runWagCommand(w2.ctx, ["workload-id", "reviewer"], deps);
-    const wl2 = JSON.parse(w2.stdout[0]!);
+    const wl2 = JSON.parse(w2.stdout[0]);
     expect(wl2.workloadId).toBe(wl1.workloadId);
 
     // Inherited Object.prototype property names like "constructor" must not spoof persisted workload IDs.
@@ -91,7 +92,7 @@ describe("scout wag CLI command", () => {
     await expect(runWagCommand(wCtorMissing.ctx, ["workload-id", "constructor"], deps)).rejects.toThrow("No workload ID recorded");
     const wCtorCreate = makeCtx(env, "json");
     await runWagCommand(wCtorCreate.ctx, ["workload-id", "constructor", "--create"], deps);
-    expect(JSON.parse(wCtorCreate.stdout[0]!).workloadId).toMatch(/^wl_[a-f0-9]{32}$/);
+    expect(JSON.parse(wCtorCreate.stdout[0]).workloadId).toMatch(/^wl_[a-f0-9]{32}$/);
 
     // 3. mint locally and verify offline against local JWKS.
     const m1 = makeCtx(env, "json");
@@ -100,13 +101,13 @@ describe("scout wag CLI command", () => {
       ["mint", "--sub", wl1.workloadId, "--aud", "http://127.0.0.1:43199", "--scope", "mcp:core", "--ttl", "120"],
       deps,
     );
-    const minted = JSON.parse(m1.stdout[0]!);
+    const minted = JSON.parse(m1.stdout[0]);
     expect(minted.assertion.split(".")).toHaveLength(3);
     expect(minted.exp - minted.iat).toBe(120);
 
     const v1 = makeCtx(env, "json");
     await runWagCommand(v1.ctx, ["verify", minted.assertion, "--aud", "http://127.0.0.1:43199"], deps);
-    const verified = JSON.parse(v1.stdout[0]!);
+    const verified = JSON.parse(v1.stdout[0]);
     expect(verified.ok).toBe(true);
     expect(verified.claims.sub).toBe(wl1.workloadId);
     expect(verified.claims.scope).toBe("mcp:core");
@@ -114,13 +115,13 @@ describe("scout wag CLI command", () => {
     // 4. rotate keeps previous key in JWKS so minted assertion still verifies.
     const r1 = makeCtx(env, "json");
     await runWagCommand(r1.ctx, ["rotate"], deps);
-    const rotated = JSON.parse(r1.stdout[0]!);
+    const rotated = JSON.parse(r1.stdout[0]);
     expect(rotated.activeKid).not.toBe(minted.kid);
     expect(rotated.graceKids).toContain(minted.kid);
 
     const j1 = makeCtx(env, "json");
     await runWagCommand(j1.ctx, ["jwks"], deps);
-    const jwks = JSON.parse(j1.stdout[0]!);
+    const jwks = JSON.parse(j1.stdout[0]);
     expect(jwks.keys).toHaveLength(2);
     expect("d" in jwks.keys[0]).toBe(false);
 
@@ -148,7 +149,7 @@ describe("scout wag CLI command", () => {
         }) as typeof fetch,
       },
     );
-    const hostedMinted = JSON.parse(mh.stdout[0]!);
+    const hostedMinted = JSON.parse(mh.stdout[0]);
     expect(hostedMinted.issuer).toBe(HOSTED_ISSUER);
     expect(hostedMinted.kid).toBe("hk-1234567890abcdef");
   });

@@ -42,7 +42,10 @@ export class SessionFiles {
       this.files.delete(path);
       this.files.set(path, { path, lastTouchedAt: touch.lastTouchedAt,
         state: prior?.state === "modified" || touch.state === "modified" ? "modified" : "read" });
-      if (this.files.size > 256) this.files.delete(this.files.keys().next().value!);
+      if (this.files.size > 256) {
+        const oldest = this.files.keys().next();
+        if (!oldest.done) this.files.delete(oldest.value);
+      }
     }
     return path;
   }
@@ -67,7 +70,7 @@ export class SessionFiles {
     } else if (event.tool === "apply_patch") {
       const patch = str(payload.input ?? obj(obj(e.raw).input).patch).slice(0, 32000);
       for (const m of patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)) {
-        changes.push({ path: m[1]!, preview: patch.slice(m.index + m[0].length, m.index + m[0].length + 4096).split("\n*** ")[0]!.trim() });
+        changes.push({ path: m[1], preview: patch.slice(m.index + m[0].length, m.index + m[0].length + 4096).split("\n*** ")[0].trim() });
         if (changes.length === 32) break;
       }
     }
@@ -196,6 +199,6 @@ async function gitBase(file: string, signal: AbortSignal) {
     }
     const match = /^100(?:644|755) blob ([a-f0-9]{40,64})\s+(\d+)\t/.exec(entry);
     if (match && Number(match[2]) <= maxBytes)
-      return { kind: "head" as const, text: decode(await git("cat-file", "blob", match[1]!)) };
+      return { kind: "head" as const, text: decode(await git("cat-file", "blob", match[1])) };
   } catch { /* No git history or too large. Keep the saved source available. */ }
 }

@@ -276,7 +276,7 @@ function parseSweepCommandArgs(subcommand: string | undefined, rest: string[]): 
     let connectionId: string | undefined;
     let state: WorkRunState | undefined;
     for (let i = 0; i < rest.length; i += 1) {
-      const arg = rest[i]!;
+      const arg = rest[i];
       if (arg === "--json") continue;
       if (arg === "--connection" || arg.startsWith("--connection=")) {
         const read = readFlagValue(rest, i, "--connection");
@@ -326,7 +326,7 @@ function parseSweepCommandArgs(subcommand: string | undefined, rest: string[]): 
     let dryRun = false;
 
     for (let i = 0; i < rest.length; i += 1) {
-      const arg = rest[i]!;
+      const arg = rest[i];
       if (arg === "--json") continue;
       if (arg === "--dry-run") {
         dryRun = true;
@@ -417,7 +417,7 @@ function parseSweepCommandArgs(subcommand: string | undefined, rest: string[]): 
     let decidedBy: string | undefined;
 
     for (let i = 0; i < rest.length; i += 1) {
-      const arg = rest[i]!;
+      const arg = rest[i];
       if (arg === "--json") continue;
       if (arg === "--page" || arg.startsWith("--page=")) {
         const read = readFlagValue(rest, i, "--page");
@@ -527,7 +527,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
   const positional: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--json") continue;
     if (arg === "--swarm") {
       swarm = true;
@@ -669,7 +669,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
       requestId = read.value.trim();
       i = read.nextIndex;
     } else if (/^--watch(-every|-anchor|-path)?(=|$)/.test(arg)) {
-      const flag = arg.split("=", 1)[0]!;
+      const flag = arg.split("=", 1)[0];
       const read = readFlagValue(args, i, flag);
       const value = read.value.trim();
       if (flag === "--watch") watch.setup = value;
@@ -753,7 +753,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
     let state: ParsedWorkRunsListCommand["state"];
     const listArgs = args.slice(1);
     for (let i = 0; i < listArgs.length; i += 1) {
-      const arg = listArgs[i]!;
+      const arg = listArgs[i];
       if (arg === "--json") continue;
       if (arg === "--swarm") {
         swarmOnly = true;
@@ -783,7 +783,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
     const positional: string[] = [];
     const refs: { base?: string; deployed?: string; usage?: boolean } = {};
     for (let i = 1; i < args.length; i++) {
-      const arg = args[i]!;
+      const arg = args[i];
       if (arg === "--usage") { refs.usage = true; continue; }
       if (arg === "--base" || arg === "--deployed") {
         const key = arg === "--base" ? "base" : "deployed";
@@ -810,7 +810,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
     let timeoutSeconds = 600;
     const waitArgs = args.slice(1);
     for (let i = 0; i < waitArgs.length; i += 1) {
-      const arg = waitArgs[i]!;
+      const arg = waitArgs[i];
       if (arg === "--json") continue;
       if (arg === "--timeout" || arg.startsWith("--timeout=")) {
         const read = readFlagValue(waitArgs, i, "--timeout");
@@ -838,7 +838,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
     let reason: string | undefined;
     const cancelArgs = args.slice(1);
     for (let i = 0; i < cancelArgs.length; i += 1) {
-      const arg = cancelArgs[i]!;
+      const arg = cancelArgs[i];
       if (arg === "--json") continue;
       if (arg === "--reason" || arg.startsWith("--reason=")) {
         const read = readFlagValue(cancelArgs, i, "--reason");
@@ -858,7 +858,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
     return { action: "work_cancel", id, reason };
   }
   // Implicit start when invoking `scout work --swarm "..."` or `scout work --spec ...`
-  if (group!.startsWith("-")) {
+  if (group.startsWith("-")) {
     return parseWorkStartArgs(args);
   }
   if (group !== "lifecycle") {

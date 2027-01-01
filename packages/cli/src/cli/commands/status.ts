@@ -64,7 +64,7 @@ export function renderStatusCommandHelp(): string {
 export function parseStatusCommandOptions(args: string[]): StatusOptions {
   const result: StatusOptions = { help: false, all: false };
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--help" || arg === "-h") return { ...result, help: true };
     if (arg === "--json") continue;
     if (arg === "--all") { result.all = true; continue; }
@@ -248,10 +248,11 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
   try {
     work = await readWorkStatuses(options);
   } catch (error) {
-    const canFallbackToRemote = Boolean(options.ref) && !hasLocalFilters
+    const { ref } = options;
+    const canFallbackToRemote = ref && !hasLocalFilters
       && error instanceof ScoutCliError
       && error.message.startsWith("no work found for ");
-    if (canFallbackToRemote && await tryRemoteTask(context, options.ref!)) return;
+    if (canFallbackToRemote && await tryRemoteTask(context, ref)) return;
     throw error;
   }
   const result = {

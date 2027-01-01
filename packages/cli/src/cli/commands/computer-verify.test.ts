@@ -203,8 +203,8 @@ describe("scout computer verify", () => {
 
       // Published screenshots + VERIFY.md to Scout Show
       expect(showCalls).toHaveLength(1);
-      expect(showCalls[0]!.title).toContain("[PASS]");
-      expect(showCalls[0]!.paths.length).toBe(3);
+      expect(showCalls[0].title).toContain("[PASS]");
+      expect(showCalls[0].paths.length).toBe(3);
       expect(texts.join("\n")).toContain("PASS:");
       expect(texts.join("\n")).toContain("http://127.0.0.1:43120/show/verify-pass-1");
     } finally {

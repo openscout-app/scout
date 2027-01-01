@@ -24,14 +24,14 @@ import {
   type VercelBoardMirroredMessage,
 } from "@openscout/protocol";
 
-export interface VercelBoardAttributionContext {
+interface VercelBoardAttributionContext {
   operatorPrincipal: string;
   custodianProfile?: string;
   reservedRoles?: readonly string[];
   operatorId?: string;
 }
 
-export interface VercelBoardMessageActorInput {
+interface VercelBoardMessageActorInput {
   actor: VercelBoardActorRef | null | undefined;
   labels?: Readonly<Record<string, string>>;
   /** True when the actor performed custodian/system plumbing (e.g. a hand-off claim/release). */
@@ -41,7 +41,7 @@ export interface VercelBoardMessageActorInput {
   scoutOwnerId?: string | null;
 }
 
-export interface VercelBoardTargetActorInput {
+interface VercelBoardTargetActorInput {
   target: string | null | undefined;
   scoutAgentId?: string | null;
   scoutOwnerId?: string | null;
@@ -60,7 +60,7 @@ function splitVercelBoardActor(actorId: string): { principal: string; profile: s
  * Adapter-owned attribution extractor for Vercel Board `VercelBoardActorRef`
  * records (message authors and hand-off actors).
  */
-export const vercelBoardActorRefAdapter: ActorAttributionAdapter<
+const vercelBoardActorRefAdapter: ActorAttributionAdapter<
   VercelBoardMessageActorInput,
   VercelBoardAttributionContext
 > = {
@@ -117,7 +117,7 @@ export const vercelBoardActorRefAdapter: ActorAttributionAdapter<
  * Adapter-owned attribution extractor for Vercel Board target actor strings
  * (`task.claim.actor`, `task.for`, `handoff.to`).
  */
-export const vercelBoardTargetActorAdapter: ActorAttributionAdapter<
+const vercelBoardTargetActorAdapter: ActorAttributionAdapter<
   VercelBoardTargetActorInput,
   VercelBoardAttributionContext
 > = {
@@ -125,7 +125,8 @@ export const vercelBoardTargetActorAdapter: ActorAttributionAdapter<
   extractClaim(input, context): ExternalActorClaim | null {
     const target = input.target?.trim();
     const explicitScoutAgent = input.scoutAgentId?.trim() || undefined;
-    if (!target && !explicitScoutAgent) return null;
+    const externalActorId = target || explicitScoutAgent;
+    if (!externalActorId) return null;
 
     const custodianProfile = context.custodianProfile ?? "scout";
     const parsed = target ? splitVercelBoardActor(target) : null;
@@ -138,7 +139,7 @@ export const vercelBoardTargetActorAdapter: ActorAttributionAdapter<
 
     return {
       adapter: VERCEL_BOARD_ADAPTER_ID,
-      externalActorId: target || explicitScoutAgent!,
+      externalActorId,
       ...(parsed ? { externalOwnerId: parsed.principal, externalProfile: parsed.profile } : {}),
       ...(explicitScoutAgent ? { scoutActorId: explicitScoutAgent } : {}),
       ...(input.scoutOwnerId ? { scoutOwnerId: input.scoutOwnerId } : {}),
@@ -153,7 +154,7 @@ export const vercelBoardTargetActorAdapter: ActorAttributionAdapter<
  * (`vercelBoardAgentProfile`) as lookup aliases, keeping Vercel profile syntax
  * strictly inside the Vercel Board adapter.
  */
-export function withVercelBoardProfileAliases(
+function withVercelBoardProfileAliases(
   catalog: ActorIdentityCatalog,
   reservedRoles: readonly string[] = VERCEL_BOARD_DEFAULT_ROLES,
 ): ActorIdentityCatalog {

@@ -129,7 +129,7 @@ export function resolveSessionTerminalSurface(
   const qualifiedHarnesses = new Set<string>();
   for (const ref of hints.sessionRefs ?? []) {
     const scoped = /^(?:session:)?([^:/\\]+):/u.exec(ref?.trim() ?? "");
-    const harness = scoped ? canonicalHarness(scoped[1]!) : null;
+    const harness = scoped ? canonicalHarness(scoped[1]) : null;
     if (harness) qualifiedHarnesses.add(harness);
   }
   // Conflicting scope hints cannot prove one target. Unknown/discovered
@@ -146,7 +146,7 @@ export function resolveSessionTerminalSurface(
     const surface = preferredHopSurface(session);
     if (surface) bySource.push({ session, surface, via: "sourceSessionId" });
   }
-  if (bySource.length > 0) return bySource.length === 1 ? bySource[0]! : null;
+  if (bySource.length > 0) return bySource.length === 1 ? bySource[0] : null;
 
   const byMetadata: SessionTerminalResolution[] = [];
   for (const session of registered) {
@@ -160,7 +160,7 @@ export function resolveSessionTerminalSurface(
     const surface = preferredHopSurface(session);
     if (surface) byMetadata.push({ session, surface, via: "metadata" });
   }
-  if (byMetadata.length > 0) return byMetadata.length === 1 ? byMetadata[0]! : null;
+  if (byMetadata.length > 0) return byMetadata.length === 1 ? byMetadata[0] : null;
 
   const byName: SessionTerminalResolution[] = [];
   for (const session of eligible) {
@@ -169,5 +169,5 @@ export function resolveSessionTerminalSurface(
     const preferred = sessionLevel.length > 0 ? sessionLevel : matches;
     for (const surface of preferred) byName.push({ session, surface, via: "sessionName" });
   }
-  return byName.length === 1 ? byName[0]! : null;
+  return byName.length === 1 ? byName[0] : null;
 }

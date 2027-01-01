@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -17,7 +18,7 @@ test("board_plan sends the plan as the resolved sender and says it is outward-fa
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
   try {
-    const tool = (await client.listTools()).tools.find(entry => entry.name === "vercel_board_plan")!;
+    const tool = required((await client.listTools()).tools.find(entry => entry.name === "vercel_board_plan"), "vercel_board_plan");
     expect(tool.description).toContain("OUTWARD-FACING");
     expect(tool.outputSchema?.properties).toHaveProperty("planId");
     const result = await client.callTool({ name: "vercel_board_plan", arguments: {
@@ -106,7 +107,7 @@ test("the dispatcher tool is read-only: it shows status or explains one task, an
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
   try {
-    const tool = (await client.listTools()).tools.find(entry => entry.name === "vercel_board_dispatcher")!;
+    const tool = required((await client.listTools()).tools.find(entry => entry.name === "vercel_board_dispatcher"), "vercel_board_dispatcher");
     expect(tool.annotations?.readOnlyHint).toBe(true);
     expect(Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties).sort()).toEqual(["connectionId", "taskId"]);
     expect((await client.callTool({ name: "vercel_board_dispatcher", arguments: { connectionId: "c1" } })).structuredContent).toMatchObject({ policy: "manual" });

@@ -130,7 +130,7 @@ export const herdrTerminalHost: TerminalHostAdapter = {
       const [serverBin, ...serverArgs] = buildHerdrStartServerCommand(sessionName);
       // The session server's env is every pane's env: a user-facing spawn.
       const spawnFailure = await spawnDetachedHerdrServer(
-        serverBin!,
+        serverBin,
         serverArgs,
         buildUserSpawnEnvironment(env) as NodeJS.ProcessEnv,
       );

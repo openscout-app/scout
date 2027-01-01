@@ -111,7 +111,8 @@ describe("Rex status parsing", () => {
 });
 
 describe("Rex tailnet reach", () => {
-  const tailscale = parseRexServerStatus(JSON.stringify(STATUS)).tailscale!;
+  const tailscale = parseRexServerStatus(JSON.stringify(STATUS)).tailscale;
+  if (!tailscale) throw new Error("Rex fixture has no tailnet");
 
   test("counts the owner's devices, not Rex's own node or other users", () => {
     expect(countRexTailnetDevices(tailscale, TAILNET)).toEqual({ audience: "you", total: 3, online: 2 });

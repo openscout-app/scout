@@ -25,7 +25,7 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -141,7 +141,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
     expect(caps.network.enforcement.trust).toBe("enforced");
     expect(caps.credentials.enforcement.trust).toBe("enforced");
 
-    const bridge = await egressSidecar.prepareAuthBridge!(spec);
+    const bridge = await egressSidecar.prepareAuthBridge(spec);
     const leaseDir = dirname(bridge.hostSocketPath);
     expect(existsSync(bridge.hostSocketPath)).toBe(true);
     if (process.platform !== "win32") {
@@ -150,11 +150,11 @@ describe("daemon sandbox egress sidecar wiring", () => {
     }
 
     // Duplicate preparation for the same lease/generation MUST fail without removing the live bridge directory.
-    await expect(egressSidecar.prepareAuthBridge!(spec)).rejects.toThrow();
+    await expect(egressSidecar.prepareAuthBridge(spec)).rejects.toThrow();
     expect(existsSync(bridge.hostSocketPath)).toBe(true);
 
     // Distinct agent on the exact same profile receives a distinct immutable wl_... subject.
-    const bridgeBeta = await egressSidecar.prepareAuthBridge!({
+    const bridgeBeta = await egressSidecar.prepareAuthBridge({
       ...spec,
       leaseId: "lease-sidecar-wire-2",
       agentId: "agent-beta",
@@ -167,7 +167,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
     // Missing trusted agentId on a WAG route fails closed.
     const { agentId: _omitted, ...specWithoutAgent } = spec;
     await expect(
-      egressSidecar.prepareAuthBridge!({ ...specWithoutAgent, leaseId: "lease-no-agent" }),
+      egressSidecar.prepareAuthBridge({ ...specWithoutAgent, leaseId: "lease-no-agent" }),
     ).rejects.toThrow("trusted agentId is required");
 
     // Symlinked bridgeRoot fails closed without mutating the target.
@@ -182,7 +182,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
       identityLocation: { directory: identityHome },
       env: {},
     });
-    await expect(symSidecar.prepareAuthBridge!({ ...spec, leaseId: "lease-sym" })).rejects.toThrow("symlinked sandbox bridge root");
+    await expect(symSidecar.prepareAuthBridge({ ...spec, leaseId: "lease-sym" })).rejects.toThrow("symlinked sandbox bridge root");
     if (process.platform !== "win32") {
       expect(statSync(realTarget).mode & 0o777).toBe(0o755);
     }
@@ -194,7 +194,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
 
     // One-shot cleanup: preparing bridge B for the same lease/generation after bridge A cleaned up,
     // then calling bridge A's cleanup a SECOND time MUST NOT remove bridge B's directory or socket.
-    const bridgeReplacement = await egressSidecar.prepareAuthBridge!(spec);
+    const bridgeReplacement = await egressSidecar.prepareAuthBridge(spec);
     expect(existsSync(bridgeReplacement.hostSocketPath)).toBe(true);
     await bridge.cleanup();
     expect(existsSync(bridgeReplacement.hostSocketPath)).toBe(true);
@@ -221,7 +221,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
       env: { TEAM_WAG_TOKEN: "oswid_must_never_leak_via_header" },
       dnsLookup: async () => [{ address: "198.51.100.10", family: 4 }],
     });
-    const headerOnlyBridge = await headerOnlySidecar.prepareAuthBridge!({
+    const headerOnlyBridge = await headerOnlySidecar.prepareAuthBridge({
       leaseId: "lease-header-rejected-wag",
       ownerNodeId: "node-1",
       generation: 1,
@@ -266,7 +266,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
     await headerOnlyBridge.cleanup();
 
     // Verify talkbackUpstreamUrl is wired through createDaemonOciEgressSidecar when spec.talkbackUrl is set.
-    const tbBridge = await egressSidecar.prepareAuthBridge!({
+    const tbBridge = await egressSidecar.prepareAuthBridge({
       ...spec,
       leaseId: "lease-tb-wired",
       talkbackUrl: "http://127.0.0.1:43110/talkback",
@@ -277,7 +277,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
 
     // Refuses WAG proxied route when executionMode='work' or omitted.
     await expect(
-      egressSidecar.prepareAuthBridge!({
+      egressSidecar.prepareAuthBridge({
         ...spec,
         leaseId: "lease-wag-on-work",
         executionMode: "work",
@@ -285,7 +285,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
     ).rejects.toThrow(/executionMode must be 'workload'/);
     const { executionMode: _omittedMode, ...specWithoutMode } = spec;
     await expect(
-      egressSidecar.prepareAuthBridge!({
+      egressSidecar.prepareAuthBridge({
         ...specWithoutMode,
         leaseId: "lease-wag-no-mode",
       }),
@@ -293,7 +293,7 @@ describe("daemon sandbox egress sidecar wiring", () => {
 
     // Refuses conflicting spec.workload vs profile-pinned config.workload.
     await expect(
-      egressSidecar.prepareAuthBridge!({
+      egressSidecar.prepareAuthBridge({
         ...spec,
         leaseId: "lease-wag-conflict-workload",
         workload: "hook:other",
@@ -309,28 +309,28 @@ describe("daemon sandbox egress sidecar wiring", () => {
     // and maximum-length (128-char) slugs round-trip cleanly when reopening the store.
     const legacyColonAgent = resolveOrCreateAgentWorkloadId("workload:build", { directory: identityHome });
     const maxLenSlug = `hook:${"a".repeat(123)}`; // 128 chars total (max valid workload slug)
-    const wlBridgeA = await egressSidecar.prepareAuthBridge!({
+    const wlBridgeA = await egressSidecar.prepareAuthBridge({
       ...spec,
       leaseId: "lease-wl-a",
       agentId: "shared-reviewer",
       executionMode: "workload",
       workload: "hook:pr-review",
     });
-    const wlBridgeB = await egressSidecar.prepareAuthBridge!({
+    const wlBridgeB = await egressSidecar.prepareAuthBridge({
       ...spec,
       leaseId: "lease-wl-b",
       agentId: "shared-reviewer",
       executionMode: "workload",
       workload: "issue-runner:default",
     });
-    const wlBridgeBuild = await egressSidecar.prepareAuthBridge!({
+    const wlBridgeBuild = await egressSidecar.prepareAuthBridge({
       ...spec,
       leaseId: "lease-wl-build",
       agentId: "workload:build",
       executionMode: "workload",
       workload: "build",
     });
-    const wlBridgeMax = await egressSidecar.prepareAuthBridge!({
+    const wlBridgeMax = await egressSidecar.prepareAuthBridge({
       ...spec,
       leaseId: "lease-wl-max",
       agentId: "shared-reviewer",

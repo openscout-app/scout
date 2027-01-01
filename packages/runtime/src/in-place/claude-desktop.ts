@@ -307,7 +307,7 @@ export async function deliverToClaudeDesktop(
     if (begun.result?.consent !== "active") await waitForConsent(connection.call, leaseId, now, sleep);
 
     const leased = async (method: string, params: Record<string, string>, failure: string) => {
-      const reply = await connection.call(method, { ...params, ...lease!, bundleId: CLAUDE_APP_BUNDLE_ID }, { timeoutMs: 15_000 });
+      const reply = await connection.call(method, { ...params, ...lease, bundleId: CLAUDE_APP_BUNDLE_ID }, { timeoutMs: 15_000 });
       if (!reply.ok) throw new ClaudeDesktopDeliveryError(`${failure}: ${reply.error ?? "no reason given"}`, !sent);
       return reply.result ?? {};
     };
@@ -345,7 +345,7 @@ export async function deliverToClaudeDesktop(
     > => {
       const reply = await connection.call(
         "composer.inspect",
-        { ...lease!, bundleId: CLAUDE_APP_BUNDLE_ID },
+        { ...lease, bundleId: CLAUDE_APP_BUNDLE_ID },
         { timeoutMs: 8_000 },
       ).catch(() => null);
       if (!reply) return { supported: false };

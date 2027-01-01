@@ -31,7 +31,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
 from . import PROTOCOL, __version__
 from .signing import (
@@ -528,7 +528,7 @@ def remote_endpoints(node: dict) -> list[str]:
 class GuestClient:
     """Signed requests to ONE paired machine's /v1/guest API over the pinned transport."""
 
-    def __init__(self, store: Store, endpoint_factory: Callable[..., Any] = PinnedEndpoint, machine: str | None = None):
+    def __init__(self, store: Store, endpoint_factory: Callable[..., PinnedEndpoint] = PinnedEndpoint, machine: str | None = None):
         state = store.state()
         known = machines(state)
         key = store.key()
@@ -709,7 +709,7 @@ class GuestClient:
                 return {**result, "machine": self.machine_id}
 
 
-def client_for_ask(store: Store, request_id: str, endpoint_factory: Callable[..., Any] = PinnedEndpoint) -> GuestClient:
+def client_for_ask(store: Store, request_id: str, endpoint_factory: Callable[..., PinnedEndpoint] = PinnedEndpoint) -> GuestClient:
     """The client for the machine a journaled ask was sent to; never another one."""
     entry = store.asks().get(request_id)
     if not entry:

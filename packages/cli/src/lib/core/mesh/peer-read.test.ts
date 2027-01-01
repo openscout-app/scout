@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, type MeshPeerReadAnswer, type NodeDefinition } from "@openscout/protocol";
 import { isMeshPeerTrustError, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
@@ -25,7 +26,7 @@ describe("peer reads through the local runtime", () => {
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ detail: "peer abc is not enrolled" });
     expect(wasReadByRuntime(response)).toBe(true);
-    const sent = new URL(seen.relayed[0]!, "http://local");
+    const sent = new URL(seen.relayed[0], "http://local");
     expect([sent.pathname, sent.searchParams.get("url"), sent.searchParams.get("path")])
       .toEqual(["/v1/mesh/peer-read", URL_A, "/v1/mesh/node-state?agentId=a%20b"]);
     expect(seen.clients).toBe(0);
@@ -89,8 +90,8 @@ describe("mesh overview through the local runtime", () => {
         if (url.pathname === "/v1/mesh/nodes") return Object.fromEntries(peers.map((node) => [node.id, node]));
         if (url.pathname === "/v1/trust/peers") return trusted;
         if (url.pathname === "/v1/mesh/node-state") return state("here");
-        const node = peers.find((candidate) => candidate.brokerUrl === url.searchParams.get("url"))!;
-        const path = url.searchParams.get("path")!;
+        const node = required(peers.find((candidate) => candidate.brokerUrl === url.searchParams.get("url")), "peers");
+        const path = required(url.searchParams.get("path"), "url");
         reads.push(`${node.id} ${path}`);
         return read(node.id, path);
       },
@@ -101,8 +102,8 @@ describe("mesh overview through the local runtime", () => {
   test("one read per machine tells both its state and that asks are allowed", async () => {
     const peers = ["a", "b", "c"].map((id) => peer(id, [SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY]));
     // No read answers until all three have started, so a sequential fan-out would time out.
-    let started = 0, release!: () => void;
-    const all = new Promise<void>((resolve) => { release = resolve; });
+    let started = 0;
+    const { promise: all, resolve: release } = Promise.withResolvers<void>();
     const { reads, machines } = await overview(peers, async (nodeId) => {
       if (++started === peers.length) release();
       await all;
@@ -115,7 +116,7 @@ describe("mesh overview through the local runtime", () => {
   test("the row is the same whether the machine states the tier or is asked", async () => {
     const rows = await Promise.all([[SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY], []].map(async (capabilities) =>
       overview([peer("a", capabilities)], (nodeId, path) => answered(path === "/v1/mesh/observers" ? {} : state(nodeId, capabilities.length ? { callerTier: "control" } : {})))));
-    expect(rows[0]!.machines).toEqual(rows[1]!.machines);
+    expect(rows[0].machines).toEqual(rows[1].machines);
     expect(rows.map((row) => row.reads.length)).toEqual([1, 2]);
   });
 

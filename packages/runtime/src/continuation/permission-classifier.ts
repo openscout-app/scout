@@ -133,7 +133,6 @@ export type PermissionClassifierOutcome = {
 
 export const DEFAULT_JEV_TIMEOUT_MS = 800;
 export const DEFAULT_LLM_TIMEOUT_MS = 1_200;
-export const DEFAULT_CLASSIFIER_COOLDOWN_MS = 60_000;
 export const DEFAULT_CLASSIFIER_CACHE_TTL_MS = 30_000;
 const MAX_CACHE_ENTRIES = 128;
 const CONSECUTIVE_TRANSIENT_ERRORS_FOR_COOLDOWN = 3;
@@ -525,7 +524,7 @@ export class PermissionClassifier {
     const schedule = status !== null && AUTH_BILLING_STATUSES.has(status)
       ? AUTH_BILLING_BACKOFF_MS
       : TRANSIENT_BACKOFF_MS;
-    const base = schedule[Math.min(backoffStep, schedule.length - 1)]!;
+    const base = schedule[Math.min(backoffStep, schedule.length - 1)];
     const jitter = Math.round(base * 0.1 * Math.max(0, Math.min(1, this.random())));
     return base + jitter;
   }
@@ -717,11 +716,7 @@ export class PermissionClassifier {
 
     const promise: Promise<PermissionClassifierOutcome> = (async () => {
       try {
-        const result = spec.wireFormat === "jev-systemone"
-          ? await this.callJevSystemOne(resolved, input, timeoutMs, startedAt)
-          : spec.wireFormat === "anthropic-messages"
-            ? await this.callAnthropic(resolved, input, timeoutMs, startedAt)
-            : await this.callOpenAiChat(resolved, input, timeoutMs, startedAt);
+        const result = await this.callProvider(resolved, input, timeoutMs, startedAt);
         if (!result) {
           const fallback = this.recordFailure(resolved.provider, resolved.model, new Error("empty or malformed classifier response"), this.now() - startedAt);
           return { classification: null, fallback };
@@ -770,11 +765,7 @@ export class PermissionClassifier {
     };
 
     try {
-      const classification = spec.wireFormat === "jev-systemone"
-        ? await this.callJevSystemOne(resolved, sample, timeoutMs, startedAt)
-        : spec.wireFormat === "anthropic-messages"
-          ? await this.callAnthropic(resolved, sample, timeoutMs, startedAt)
-          : await this.callOpenAiChat(resolved, sample, timeoutMs, startedAt);
+      const classification = await this.callProvider(resolved, sample, timeoutMs, startedAt);
       const latencyMs = Math.max(0, Math.round(this.now() - startedAt));
       if (!classification) {
         return {
@@ -808,121 +799,58 @@ export class PermissionClassifier {
     }
   }
 
-  private async callJevSystemOne(
+  private async callProvider(
     resolved: ResolvedActiveProvider,
     input: PermissionClassifierInput,
     timeoutMs: number,
     startedAt: number,
   ): Promise<PermissionClassification | null> {
-    const response = await this.fetchImpl(resolved.endpoint, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "content-type": "application/json",
-        ...(resolved.apiKey ? { authorization: `Bearer ${resolved.apiKey}` } : {}),
-      },
-      body: JSON.stringify(buildJevSystemOneRequest(input, resolved.model)),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) {
-      throw new ClassifierHttpError(
-        `TypeSafe Jev HTTP ${response.status}`,
-        response.status,
-        parseRetryAfterMs(response.headers?.get?.("retry-after"), this.now()),
-      );
+    const { provider, model, apiKey, endpoint } = resolved;
+    const { wireFormat, label } = CLASSIFIER_PROVIDERS[provider];
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    const anthropic = wireFormat === "anthropic-messages";
+    if (anthropic) headers["anthropic-version"] = "2023-06-01";
+    if (apiKey) {
+      if (anthropic) headers["x-api-key"] = apiKey;
+      else headers.authorization = `Bearer ${apiKey}`;
     }
-    const payload = await response.json();
-    return parseJevSystemOneResponse(payload, {
-      model: resolved.model,
-      latencyMs: this.now() - startedAt,
-    });
-  }
 
-  private async callOpenAiChat(
-    resolved: ResolvedActiveProvider,
-    input: PermissionClassifierInput,
-    timeoutMs: number,
-    startedAt: number,
-  ): Promise<PermissionClassification | null> {
-    const response = await this.fetchImpl(resolved.endpoint, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "content-type": "application/json",
-        ...(resolved.apiKey ? { authorization: `Bearer ${resolved.apiKey}` } : {}),
-      },
-      body: JSON.stringify({
-        model: resolved.model,
-        temperature: 0,
-        max_tokens: 120,
-        messages: [
-          { role: "system", content: CHAT_SYSTEM_PROMPT },
-          { role: "user", content: buildPermissionClassifierPrompt(input) },
-        ],
-      }),
+    let body;
+    if (wireFormat === "jev-systemone") {
+      body = buildJevSystemOneRequest(input, model);
+    } else {
+      const user = { role: "user", content: buildPermissionClassifierPrompt(input) };
+      body = {
+        model, temperature: 0, max_tokens: 120,
+        ...(anthropic
+          ? { system: CHAT_SYSTEM_PROMPT, messages: [user] }
+          : { messages: [{ role: "system", content: CHAT_SYSTEM_PROMPT }, user] }),
+      };
+    }
+    const response = await this.fetchImpl(endpoint, {
+      method: "POST", redirect: "error", headers, body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
       throw new ClassifierHttpError(
-        `${CLASSIFIER_PROVIDERS[resolved.provider].label} HTTP ${response.status}`,
-        response.status,
+        `${label} HTTP ${response.status}`, response.status,
         parseRetryAfterMs(response.headers?.get?.("retry-after"), this.now()),
       );
     }
     const payload = await response.json() as {
       choices?: Array<{ message?: { content?: unknown } }>;
-      model?: unknown;
-    };
-    const content = payload?.choices?.[0]?.message?.content;
-    if (typeof content !== "string") return null;
-    const model = typeof payload?.model === "string" && payload.model.trim() ? payload.model.trim() : resolved.model;
-    return parseJsonClassifierResponse(content, {
-      provider: resolved.provider,
-      model,
-      latencyMs: this.now() - startedAt,
-    });
-  }
-
-  private async callAnthropic(
-    resolved: ResolvedActiveProvider,
-    input: PermissionClassifierInput,
-    timeoutMs: number,
-    startedAt: number,
-  ): Promise<PermissionClassification | null> {
-    const response = await this.fetchImpl(resolved.endpoint, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "content-type": "application/json",
-        "anthropic-version": "2023-06-01",
-        ...(resolved.apiKey ? { "x-api-key": resolved.apiKey } : {}),
-      },
-      body: JSON.stringify({
-        model: resolved.model,
-        max_tokens: 120,
-        temperature: 0,
-        system: CHAT_SYSTEM_PROMPT,
-        messages: [{ role: "user", content: buildPermissionClassifierPrompt(input) }],
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) {
-      throw new ClassifierHttpError(
-        `Anthropic HTTP ${response.status}`,
-        response.status,
-        parseRetryAfterMs(response.headers?.get?.("retry-after"), this.now()),
-      );
-    }
-    const payload = await response.json() as {
       content?: Array<{ type?: unknown; text?: unknown }>;
       model?: unknown;
     };
-    const text = payload?.content?.find((block) => block?.type === "text" && typeof block.text === "string")?.text;
+    if (wireFormat === "jev-systemone") {
+      return parseJevSystemOneResponse(payload, { model, latencyMs: this.now() - startedAt });
+    }
+    const text = anthropic
+      ? payload?.content?.find(block => block?.type === "text" && typeof block.text === "string")?.text
+      : payload?.choices?.[0]?.message?.content;
     if (typeof text !== "string") return null;
-    const model = typeof payload?.model === "string" && payload.model.trim() ? payload.model.trim() : resolved.model;
     return parseJsonClassifierResponse(text, {
-      provider: "anthropic",
-      model,
+      provider, model: typeof payload?.model === "string" && payload.model.trim() || model,
       latencyMs: this.now() - startedAt,
     });
   }

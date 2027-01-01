@@ -142,9 +142,10 @@ function projectExpectedActorFields(
   actor: RuntimeActorIdentity | undefined,
   agent: AgentDefinition | undefined,
 ): Record<string, unknown> {
-  const id = (agent ?? actor)!.id;
-  const kind = (actor ?? agent)!.kind;
-  const displayName = (actor ?? agent)!.displayName;
+  const identity = actor ?? agent;
+  if (!identity) throw new Error("Missing actor identity");
+  const id = agent?.id ?? identity.id;
+  const { kind, displayName } = identity;
   const handle = actor?.handle ?? agent?.handle ?? null;
   const createdAt = actor?.createdAt ?? (agent as (AgentDefinition & { createdAt?: number }) | undefined)?.createdAt ?? null;
   return {
@@ -753,7 +754,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
             }
           }
           if (memberActorIds.length < pageLimit) break;
-          afterActorId = memberActorIds[memberActorIds.length - 1]!;
+          afterActorId = memberActorIds[memberActorIds.length - 1];
         }
 
         const memberUpdatedAt = conv.updatedAt ?? conv.createdAt ?? 0;
@@ -786,7 +787,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         }
       }
       if (convPage.length < pageLimit) break;
-      afterConvId = convPage[convPage.length - 1]!.id;
+      afterConvId = convPage[convPage.length - 1].id;
     }
 
     const watermark: Readonly<SpineShadowWatermark> = Object.freeze({
@@ -908,7 +909,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     let ignoredEntries = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
-      const entry = structuredClone(entries[idx]!);
+      const entry = structuredClone(entries[idx]);
       const entryNum = state.nextEntryIndex + idx;
       const entryKey = makeSourceEntryKey(state.idemPrefix, entryNum);
       if (entryNum < committedWatermark || idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {
@@ -952,12 +953,12 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
   private buildOverlayAccessors(overlay: SpineShadowBatchOverlay) {
     const readActor = (id: string): SpineRecordObject | null => {
-      if (overlay.actors.has(id)) return overlay.actors.get(id)!;
+      if (overlay.actors.has(id)) return overlay.actors.get(id) ?? null;
       return this.reader.get("actor", id).record;
     };
 
     const readDelivery = (id: string): SpineDeliveryRecord | null => {
-      if (overlay.deliveries.has(id)) return overlay.deliveries.get(id)!;
+      if (overlay.deliveries.has(id)) return overlay.deliveries.get(id) ?? null;
       return this.reader.get("delivery", id).record as SpineDeliveryRecord | null;
     };
 
@@ -989,7 +990,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     const readMember = (conversationId: string, actorId: string): SpineMemberRecord | null => {
       const convOverlay = overlay.membersByConversation.get(conversationId);
       if (convOverlay?.has(actorId)) {
-        return convOverlay.get(actorId)!;
+        return convOverlay.get(actorId) ?? null;
       }
       return this.reader.get("member", memberCompositeId(conversationId, actorId)).record as SpineMemberRecord | null;
     };
@@ -1020,7 +1021,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           }
         }
         if (page.length < pageLimit) break;
-        afterActorId = page[page.length - 1]!;
+        afterActorId = page[page.length - 1];
       }
       if (convOverlay) {
         for (const [actorId, rec] of convOverlay) {
@@ -1049,7 +1050,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       listMemberActorIdsForConversation,
       readConversation: (conversationId: string): SpineConversationRecord | null => {
         if (overlay.conversationsById.has(conversationId)) {
-          return overlay.conversationsById.get(conversationId)!;
+          return overlay.conversationsById.get(conversationId) ?? null;
         }
         return this.reader.get("conversation", conversationId).record as SpineConversationRecord | null;
       },
@@ -1102,7 +1103,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     }
 
     for (let idx = 0; idx < entries.length; idx += 1) {
-      const entry = entries[idx]!;
+      const entry = entries[idx];
       const makeIdem = (kind: string, id: string): string => this.nextIdem(prefix, kind, id);
       const mapped = this.translateEntry(entry, makeIdem, accessors);
       if (mapped.length === 0) {
@@ -1181,7 +1182,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         return hasPrimaryReceipt("flight.put", entry.kind, entry.flight.id);
       case "deliveries.record":
         return entry.deliveries.length > 0
-          && hasPrimaryReceipt("delivery.put", entry.kind, entry.deliveries[0]!.id);
+          && hasPrimaryReceipt("delivery.put", entry.kind, entry.deliveries[0].id);
       case "delivery.status.update":
         return hasPrimaryReceipt("delivery.put", entry.kind, entry.deliveryId);
       default:
@@ -1206,7 +1207,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       const hasPrimaryReceipt = (op: SpineCommand["op"], kind: string, id: string): boolean => (
         this.reader.hasReceipt(op, makeDeterministicShadowIdem(idemPrefix, entryNum, 0, kind, id))
       );
-      if (this.entryHasCommittedReceipt(entries[idx]!, hasPrimaryReceipt)) {
+      if (this.entryHasCommittedReceipt(entries[idx], hasPrimaryReceipt)) {
         return idx;
       }
     }
@@ -1795,8 +1796,9 @@ function projectSpineMemberFields(
 
 function normalizeSpineMessage(record: SpineRecordObject, reader: SpineReaderPool): Record<string, unknown> {
   const { seq: _s, bodyBytes: _bb, bodyRef, ...rest } = record;
-  if (bodyRef && typeof bodyRef === "object" && (bodyRef as SpineBlobRef).refOnly && (bodyRef as SpineBlobRef).sha256) {
-    const hydrated = reader.readBlob((bodyRef as SpineBlobRef).sha256!);
+  const ref = bodyRef as SpineBlobRef | undefined;
+  if (ref?.refOnly && ref.sha256) {
+    const hydrated = reader.readBlob(ref.sha256);
     return { ...rest, body: hydrated };
   }
   return rest;

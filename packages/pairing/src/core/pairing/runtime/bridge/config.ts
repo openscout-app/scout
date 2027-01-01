@@ -7,7 +7,6 @@
 
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { homedir } from "os";
 import { loadLocalConfig, resolvePairingPort, resolveOpenScoutPairingHome } from "@openscout/runtime/config";
 
 // ---------------------------------------------------------------------------

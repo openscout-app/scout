@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { CHECKPOINT_SCHEMA } from "@openscout/protocol";
 import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -82,7 +83,7 @@ test("board_read returns the board with each card's claim and web link, and is r
     readBoard: async (boardId, query) => { reads.push({ boardId, query }); return board; },
     resolveWorkUrl: workId => `http://scout.test/work/${workId}`,
   }, async client => {
-    const tool = (await client.listTools()).tools.find(entry => entry.name === "board_read")!;
+    const tool = required((await client.listTools()).tools.find(entry => entry.name === "board_read"), "client");
     expect(tool.annotations?.readOnlyHint).toBe(true);
     expect((tool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(SCOUT_BOARD_APP_URI);
     const result = await client.callTool({ name: "board_read", arguments: {} });
@@ -113,7 +114,7 @@ test("board_read exposes swarm readiness, lane head, upstream context and attemp
     await client.listTools();
     const result = await client.callTool({ name: "board_read", arguments: {} });
     expect(result.structuredContent).toMatchObject({ cards: [{ swarm }] });
-    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    const text = (result.content as Array<{ text: string }>)[0].text;
     expect(text).toContain("readiness=waiting");
     expect(text).toContain("unmetNeeds=work-0");
     expect(text).toContain(`laneHeadCommit=${checkpoint.headCommit}`);
@@ -159,7 +160,7 @@ test("board_plan posts a single graph and task_checkpoint publishes the caller's
     expect(result.structuredContent).toMatchObject({ ...planned, localHost: null, tasks: [
       { ...build, harness: "codex", model: null, summary: null, host: null }, { ...check, harness: null, model: null, summary: null, host: null },
     ] });
-    expect((result.content as Array<{ text: string }>)[0]!.text).toContain("build (work-1)");
+    expect((result.content as Array<{ text: string }>)[0].text).toContain("build (work-1)");
     expect((await client.callTool({ name: "task_checkpoint", arguments: { ...publish, verification: {} } })).isError).toBe(true);
     const published = await client.callTool({ name: "task_checkpoint", arguments: publish });
     expect(published.isError).not.toBe(true);
@@ -191,7 +192,7 @@ test("board_plan says who does each task, its scope and its host, and opens the 
   const asked: unknown[] = [];
   const planWorkSwarm = async (body: unknown) => { asked.push(body); return answer; };
   await withTools({ planWorkSwarm, readHosts: async () => ({ localId: "workstation-mesh", nodes }) }, async client => {
-    const tool = (await client.listTools()).tools.find(entry => entry.name === "board_plan")!;
+    const tool = required((await client.listTools()).tools.find(entry => entry.name === "board_plan"), "client");
     expect((tool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
     const { structuredContent } = await client.callTool({ name: "board_plan", arguments: request });
     expect(structuredContent).toMatchObject({
@@ -206,7 +207,7 @@ test("board_plan says who does each task, its scope and its host, and opens the 
   });
   // The plan is saved by then, so a failed lookup costs only the host names. Codex has no card for it.
   await withTools({ planWorkSwarm, codex: true, readHosts: async () => { throw new Error("offline"); } }, async client => {
-    expect((await client.listTools()).tools.find(entry => entry.name === "board_plan")!._meta).toBeUndefined();
+    expect(required((await client.listTools()).tools.find(entry => entry.name === "board_plan"), "await")._meta).toBeUndefined();
     const { structuredContent, isError } = await client.callTool({ name: "board_plan", arguments: request });
     expect(isError).toBeFalsy();
     expect(structuredContent).toMatchObject({ localHost: null, tasks: [{ host: null }, { host: null }, { host: null }] });
@@ -224,7 +225,7 @@ test("claim and checkpoint preserve HTTP 409 prerequisites and lane heads, inclu
   }, async client => {
     const claim = await client.callTool({ name: "task_claim", arguments: { workId: "work-1" } });
     expect(claim.isError).toBe(true);
-    expect(JSON.parse((claim.content as Array<{ text: string }>)[0]!.text)).toMatchObject(unmet);
+    expect(JSON.parse((claim.content as Array<{ text: string }>)[0].text)).toMatchObject(unmet);
     for (const [requestId, conflict] of Object.entries({
       needs: unmet, stale: { ...head, currentHeadCommit: checkpoint.headCommit }, empty: { ...head, currentHeadCommit: null },
     })) {
@@ -233,7 +234,7 @@ test("claim and checkpoint preserve HTTP 409 prerequisites and lane heads, inclu
       } });
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject(conflict);
-      expect(JSON.parse((result.content as Array<{ text: string }>)[0]!.text)).toMatchObject(conflict);
+      expect(JSON.parse((result.content as Array<{ text: string }>)[0].text)).toMatchObject(conflict);
     }
   });
 });
@@ -284,7 +285,7 @@ test("task_claim reports a held item as a tool error that names the holder", asy
     await client.listTools();
     const result = await client.callTool({ name: "task_claim", arguments: { workId: "work-1" } });
     expect(result.isError).toBe(true);
-    expect(JSON.parse((result.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+    expect(JSON.parse((result.content as Array<{ text: string }>)[0].text)).toMatchObject({
       senderId: "agent.builder", code: "work_claim_held", retryAfterMs: 4_000, holder: { claimantId: "agent.other" },
     });
   });
@@ -294,7 +295,7 @@ test("task_claim does not hide a failure that is not a claim conflict", async ()
   await withTools({ claim: async () => { throw new Error("runtime is not reachable"); } }, async client => {
     const result = await client.callTool({ name: "task_claim", arguments: { workId: "work-1" } });
     expect(result.isError).toBe(true);
-    expect((result.content as Array<{ text: string }>)[0]!.text).toContain("runtime is not reachable");
+    expect((result.content as Array<{ text: string }>)[0].text).toContain("runtime is not reachable");
   });
 });
 
@@ -314,7 +315,7 @@ test("the board page refreshes through an app-only snapshot that returns the sam
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
   try {
-    const tool = (await client.listTools()).tools.find(entry => entry.name === "scout_board_snapshot")!;
+    const tool = required((await client.listTools()).tools.find(entry => entry.name === "scout_board_snapshot"), "client");
     expect((tool._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility).toEqual(["app"]);
     const result = await client.callTool({ name: "scout_board_snapshot", arguments: { boardId: "delivery", filter: "claimed", perColumn: 2, column: "doing", cursor: "next" } });
     expect(result.structuredContent).toMatchObject({ filter: "claimed", board: { id: "delivery" }, cards: [{ workId: "work-1", url: null }] });
@@ -400,7 +401,7 @@ test("Codex keeps lean handoffs while the directory exposes only the local revie
         expect(instructions).toContain("scout-swarm/SKILL.md");
         expect(instructions).not.toContain("work_start");
       }
-      const checks = (await client.listTools()).tools.find(t => t.name === "checkpoint_review")!;
+      const checks = required((await client.listTools()).tools.find(t => t.name === "checkpoint_review"), "client");
       expect(checks.inputSchema.properties).toHaveProperty("workId");
       expect(checks.inputSchema.properties).not.toHaveProperty("showId");
       const daily = describeLocalMcpProfile("codex", {}).tools;

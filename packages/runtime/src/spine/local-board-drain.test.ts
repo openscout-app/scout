@@ -63,7 +63,7 @@ test("all settled states validate; identical titles never drive promotion or own
   }
   expect(first.records[2]?.waitingOn?.label).toBe("condition");
   expect(first.records[4]?.waitingOn?.label).toBe("failure");
-  const key = first.mappings[0]!.oldId;
+  const key = first.mappings[0].oldId;
   const verifiedPromotions = new Map([[key, { sourceInstance: "one", workId: "existing", expectedRev: 0 }]]);
   const plan = planLocalBoardDrain(db, { ...opts, verifiedPromotions });
   expect(plan.records[0]?.id).toBe("existing");
@@ -88,24 +88,24 @@ test("staged replay preserves private channels, redacted threads, ordered batch 
   const tasks = await board.createBatch({ id: "batch", channel: "c", tasks: [
     { text: "next", needs: ["first"] }, { text: "before", key: "first" },
   ] });
-  const { claim } = await board.claim(tasks[1]!.id, 60);
-  await board.complete(tasks[1]!.id, claim, "done");
+  const { claim } = await board.claim(tasks[1].id, 60);
+  await board.complete(tasks[1].id, claim, "done");
   const writer = stage();
   const plan = executeLocalBoardDrain(db, opts, writer);
   expect(JSON.stringify(plan)).not.toContain("deleted secret");
   expect(JSON.stringify(plan)).not.toContain(claim.token);
   expect(plan.conversations).toContainEqual(expect.objectContaining({ title: "empty", visibility: "private" }));
-  expect(plan.messages[1]).toMatchObject({ actorId: "actor", createdAt: 1234, replyToMessageId: plan.messages[0]!.id,
-    threadRootMessageId: plan.tombstones[0]!.messageId, metadata: { localBoard: { labels: { topic: "x" }, noSync: false } } });
+  expect(plan.messages[1]).toMatchObject({ actorId: "actor", createdAt: 1234, replyToMessageId: plan.messages[0].id,
+    threadRootMessageId: plan.tombstones[0].messageId, metadata: { localBoard: { labels: { topic: "x" }, noSync: false } } });
   expect(plan.clients[0]?.messageId).toBe(plan.tombstones[0]?.messageId);
   expect(plan.archive[0]?.payload).toBeNull();
   expect(plan.events.map(e => e.kind)).toEqual(["created", "created", "claimed", "done", "reopened"]);
   const [batch, next, before] = plan.records;
-  expect(workSwarmRootOf(batch)?.taskWorkIds).toEqual([next!.id, before!.id]);
+  expect(workSwarmRootOf(batch)?.taskWorkIds).toEqual([next.id, before.id]);
   const log = writer.db.query<{ id: string }>("SELECT id FROM log WHERE coll='work_event' ORDER BY seq").all();
   expect(log.map(row => row.id)).toEqual(plan.events.map(event => event.id));
-  expect(readWorkRow(writer.db, next!.id)?.needs).toEqual([before!.id]);
-  expect(plan.readiness.get(next!.id)?.blocked).toBe(false);
+  expect(readWorkRow(writer.db, next.id)?.needs).toEqual([before.id]);
+  expect(plan.readiness.get(next.id)?.blocked).toBe(false);
   const head = writer.head();
   executeLocalBoardDrain(db, opts, writer);
   expect(writer.head()).toEqual(head);

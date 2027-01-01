@@ -383,15 +383,15 @@ export function startFileServer(options: {
               ? options.resolvePeerAddress(req)
               : bunServer.requestIP(req)?.address;
             return route(req, new URL(req.url), bridge, peerAddress);
-          } catch (err: any) {
-            console.error(`[fileserver] ${req.url} →`, err.message);
+          } catch (err) {
+            console.error(`[fileserver] ${req.url} →`, err instanceof Error ? err.message : String(err));
             return new Response("Internal error", { status: 500 });
           }
         },
       });
       console.log(`[fileserver] http://${hostname}:${port}`);
-    } catch (err: any) {
-      console.error(`[fileserver] failed to start: ${err.message}`);
+    } catch (err) {
+      console.error(`[fileserver] failed to start: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

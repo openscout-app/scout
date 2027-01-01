@@ -72,7 +72,7 @@ Examples:
 ${RECORD_SEARCH_HELP}`;
 
 function takeFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
-  const current = args[index]!;
+  const current = args[index];
   if (current.startsWith(`${flag}=`)) {
     return { value: current.slice(flag.length + 1), nextIndex: index };
   }
@@ -95,7 +95,7 @@ function parseHarnessList(args: string[]): { harness: string[]; rest: string[] }
   const harness: string[] = [];
   const rest: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
-    const current = args[i]!;
+    const current = args[i];
     if (current === "--harness" || current.startsWith("--harness=")) {
       const taken = takeFlagValue(args, i, "--harness");
       harness.push(taken.value);
@@ -240,7 +240,7 @@ async function runIndex(context: ScoutCommandContext, args: string[]): Promise<v
   let force = false;
 
   for (let i = 0; i < rest.length; i += 1) {
-    const current = rest[i]!;
+    const current = rest[i];
     if (current === "--source" || current.startsWith("--source=")) {
       const taken = takeFlagValue(rest, i, "--source");
       source = taken.value;
@@ -392,7 +392,7 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
   let stale = false;
 
   for (let i = 0; i < rest.length; i += 1) {
-    const current = rest[i]!;
+    const current = rest[i];
     if (current === "--source" || current.startsWith("--source=")) {
       const taken = takeFlagValue(rest, i, "--source");
       source = taken.value;
@@ -547,7 +547,7 @@ export function queryLocalSessionHistory(q: string, {
   harness = [], project, limit = 20, windowHours, offset = 0, ftsMode,
 }: { harness?: string[]; project?: string; limit?: number; windowHours?: number; offset?: number; ftsMode?: "and" | "or" } = {}) {
   const facets: Record<string, string | string[]> = {};
-  if (harness.length === 1) facets.harness = harness[0]!;
+  if (harness.length === 1) facets.harness = harness[0];
   else if (harness.length > 1) facets.harness = harness;
   if (project) facets.project = project;
 

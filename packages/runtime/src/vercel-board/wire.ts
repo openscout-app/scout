@@ -19,7 +19,7 @@ export interface VercelBoardWireTask {
   reason: string | null;
 }
 
-export interface VercelBoardWireBlock {
+interface VercelBoardWireBlock {
   schema: string;
   version: number;
   data: unknown;
@@ -58,13 +58,25 @@ export interface VercelBoardWireEvent {
   actor?: { id: string; handle?: string; name?: string };
 }
 
-export class VercelBoardWireError extends Error {
+class VercelBoardWireError extends Error {
   constructor(message: string) { super(`vercel_board_invalid_response: ${message}`); }
 }
 
-const record = (value: unknown, what: string): Record<string, any> => {
+export function boardObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
+}
+
+export function boardActor(value: unknown): VercelBoardWireMessage["by"] {
+  const by = boardObject(value);
+  if (typeof by?.actor === "string" && typeof by.principal === "string")
+    return { actor: by.actor, principal: by.principal, profile: typeof by.profile === "string" ? by.profile : null };
+}
+
+export const safeInteger = (value: unknown): value is number => Number.isSafeInteger(value);
+
+const record = (value: unknown, what: string): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new VercelBoardWireError(`${what} is not an object`);
-  return value as Record<string, any>;
+  return value as Record<string, unknown>;
 };
 const id = (value: unknown, what: string): string => {
   if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
@@ -78,16 +90,17 @@ const text = (value: unknown, what: string, max = 20_000): string => {
 };
 const nullableText = (value: unknown, what: string): string | null => value === null || value === undefined ? null : text(value, what, 4000);
 
-export function parseVercelBoardTask(value: unknown): VercelBoardWireTask {
+function parseVercelBoardTask(value: unknown): VercelBoardWireTask {
   const t = record(value, "task");
-  if (!VERCEL_BOARD_TASK_STATES.includes(t.state)) throw new VercelBoardWireError("task.state is unknown");
-  if (!Number.isSafeInteger(t.epoch) || t.epoch < 0) throw new VercelBoardWireError("task.epoch is not a count");
+  const state = VERCEL_BOARD_TASK_STATES.find(value => value === t.state);
+  if (!state) throw new VercelBoardWireError("task.state is unknown");
+  if (!safeInteger(t.epoch) || t.epoch < 0) throw new VercelBoardWireError("task.epoch is not a count");
   const needs = t.needs === undefined ? [] : t.needs;
   if (!Array.isArray(needs) || needs.length > 100) throw new VercelBoardWireError("task.needs is not a list");
   const claim = t.claim ? record(t.claim, "task.claim") : null;
   const blocked = t.blocked ? record(t.blocked, "task.blocked") : null;
   return {
-    state: t.state,
+    state,
     owner: text(t.owner, "task.owner", 600),
     by: text(t.by ?? t.owner, "task.by", 700),
     for: t.for === null || t.for === undefined ? null : text(t.for, "task.for", 700),
@@ -105,14 +118,14 @@ export function parseVercelBoardMessage(value: unknown): VercelBoardWireMessage 
   const m = record(value, "message");
   const labels = m.labels === undefined ? {} : record(m.labels, "message.labels");
   for (const [key, label] of Object.entries(labels)) if (typeof label !== "string") throw new VercelBoardWireError(`label ${key} is not a string`);
-  if (m.version !== undefined && (!Number.isSafeInteger(m.version) || m.version < 0)) throw new VercelBoardWireError("message.version is not a count");
-  const by = m.by && typeof m.by === "object" ? m.by : undefined;
+  if (m.version !== undefined && (!safeInteger(m.version) || m.version < 0)) throw new VercelBoardWireError("message.version is not a count");
+  const by = boardActor(m.by);
   const blocks = Array.isArray(m.blocks)
     ? m.blocks.flatMap((entry: unknown): VercelBoardWireBlock[] => {
         if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
         const b = entry as Record<string, unknown>;
-        if (typeof b.schema !== "string" || !b.schema || !Number.isSafeInteger(b.version) || (b.version as number) < 1) return [];
-        return [{ schema: b.schema, version: b.version as number, data: b.data }];
+        if (typeof b.schema !== "string" || !b.schema || !safeInteger(b.version) || b.version < 1) return [];
+        return [{ schema: b.schema, version: b.version, data: b.data }];
       })
     : undefined;
   return {
@@ -129,23 +142,23 @@ export function parseVercelBoardMessage(value: unknown): VercelBoardWireMessage 
     ...(typeof m.createdAt === "string" ? { createdAt: m.createdAt } : {}),
     ...(typeof m.editedAt === "string" || m.editedAt === null ? { editedAt: m.editedAt } : {}),
     version: m.version ?? 0,
-    ...(Number.isSafeInteger(m.revision) ? { revision: m.revision } : {}),
-    ...(by && typeof by.actor === "string" && typeof by.principal === "string"
-      ? { by: { actor: by.actor, principal: by.principal, profile: typeof by.profile === "string" ? by.profile : null } } : {}),
+    ...(safeInteger(m.revision) ? { revision: m.revision } : {}),
+    ...(by ? { by } : {}),
     ...(m.task ? { task: parseVercelBoardTask(m.task) } : {}),
   };
 }
 
 export function parseVercelBoardEvent(value: unknown): VercelBoardWireEvent {
   const e = record(value, "event");
+  const actor = boardObject(e.actor);
   return {
     cursor: id(e.cursor, "event.cursor"),
     type: text(e.type, "event.type", 64),
     ...(typeof e.createdAt === "string" ? { createdAt: e.createdAt } : {}),
-    payload: e.payload && typeof e.payload === "object" ? e.payload : {},
+    payload: boardObject(e.payload) ?? {},
     ...(e.message ? { message: parseVercelBoardMessage(e.message) } : {}),
-    ...(e.actor && typeof e.actor === "object" && typeof e.actor.id === "string" && e.actor.id.length <= 700
-      ? { actor: { id: e.actor.id, ...(typeof e.actor.handle === "string" ? { handle: e.actor.handle.slice(0, 200) } : {}), ...(typeof e.actor.name === "string" ? { name: e.actor.name.slice(0, 200) } : {}) } } : {}),
+    ...(actor && typeof actor.id === "string" && actor.id.length <= 700
+      ? { actor: { id: actor.id, ...(typeof actor.handle === "string" ? { handle: actor.handle.slice(0, 200) } : {}), ...(typeof actor.name === "string" ? { name: actor.name.slice(0, 200) } : {}) } } : {}),
   };
 }
 

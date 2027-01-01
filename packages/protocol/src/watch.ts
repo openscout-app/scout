@@ -103,7 +103,7 @@ const RESERVED_NAMES = new Set(["__proto__", "prototype", "constructor"]);
 export function parseWatchEvery(value: unknown): { ok: true; every: string; everyMs: number } | { ok: false; error: string } {
   const match = typeof value === "string" ? EVERY_PATTERN.exec(value.trim()) : null;
   if (!match) return { ok: false, error: `every must be an interval such as "30m", "1h" or "1d"` };
-  const unit = match[2]!.toLowerCase() as keyof typeof EVERY_UNIT_MS;
+  const unit = match[2].toLowerCase() as keyof typeof EVERY_UNIT_MS;
   const everyMs = Number(match[1]) * EVERY_UNIT_MS[unit];
   if (everyMs < WATCH_LIMITS.everyMinMs || everyMs > WATCH_LIMITS.everyMaxMs) {
     return { ok: false, error: "every must be between 5m and 30d" };
@@ -209,7 +209,7 @@ function parseInstructions(raw: unknown, errors: string[]): WatchInstructions | 
     return null;
   }
   const entries = raw && typeof raw === "object" && !Array.isArray(raw) ? Object.entries(raw) : [];
-  const [kind, value] = entries.length === 1 ? entries[0]! : [];
+  const [kind, value] = entries.length === 1 ? entries[0] : [];
   if ((kind === "file" || kind === "skill") && typeof value === "string" && value.trim()) {
     const error = kind === "file" ? projectPathError(value.trim(), "instructions file") : null;
     if (!error) return kind === "file" ? { file: value.trim() } : { skill: value.trim() };
@@ -251,7 +251,7 @@ export function resolveWatchSetup(
   setups: Readonly<Record<string, WatchSetup>>,
 ): { ok: true; watch: ResolvedWatchSetup } | { ok: false; error: string } {
   const { setup: name, ...changes } = attachment;
-  const defined = Object.prototype.hasOwnProperty.call(setups, name) ? setups[name]! : null;
+  const defined = Object.prototype.hasOwnProperty.call(setups, name) ? setups[name] : null;
   if (!defined && name !== WATCH_DEFAULT_SETUP) {
     const known = [...new Set([WATCH_DEFAULT_SETUP, ...Object.keys(setups)])].sort();
     return { ok: false, error: `no watcher setup "${name}" in crew.json. Known setups: ${known.join(", ")}.` };
@@ -331,7 +331,7 @@ export function parseWatchAnswer(output: string | undefined | null): WatchAnswer
   const candidates = [output];
   const start = output.lastIndexOf("{\"outcome\"");
   if (start >= 0) candidates.push(output.slice(start, output.lastIndexOf("}") + 1));
-  for (const match of output.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)) candidates.push(match[1]!);
+  for (const match of output.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)) candidates.push(match[1]);
   for (const text of candidates.reverse()) {
     let value: Record<string, unknown>;
     try {

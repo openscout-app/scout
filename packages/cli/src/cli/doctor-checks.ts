@@ -1,3 +1,4 @@
+import { required } from "./errors.ts";
 import { ALL_AUTO_MCP_HOSTS } from "./commands/host-setup.ts";
 import { resolveHostPath, type ScoutMcpInstallHost } from "./commands/mcp-install.ts";
 import { directScoutServers, inspectScoutPlugins } from "./mcp-install-wiring.ts";
@@ -213,7 +214,7 @@ export function doctorMeshVersionsCheck(overview: ScoutMeshOverview | null, erro
   const matching = peers.filter((machine) => machine.drift === "match").length;
   const unknown = peers.length - drifted.length - matching;
   const list = drifted.slice(0, 4).map((machine) =>
-    `${machine.host} ${machine.drift} (${formatScoutNodeBuild(machine.build!, { commit: machine.drift === "different" })})`).join(", ");
+    `${machine.host} ${machine.drift} (${formatScoutNodeBuild(required(machine.build, "machine.build"), { commit: machine.drift === "different" })})`).join(", ");
   const update = [
     drifted.some((machine) => machine.drift === "ahead") ? "here" : "",
     drifted.some((machine) => machine.drift === "behind") ? "on each machine that is behind" : "",
@@ -348,10 +349,10 @@ export function doctorPostQuantumCheck(
     peersWithoutPqKey: listing.peers.filter((peer) => !peer.revokedAt && peer.postQuantum === false).map((peer) => peer.label),
   });
   if (!pq.strict) {
-    return { name, state: "impaired", detail: brief(missing[0]!), next: `unset ${pq.classicalAllowedBy?.split("=")[0] ?? "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO"} and restart Scout once every peer runs a post-quantum Scout release` };
+    return { name, state: "impaired", detail: brief(missing[0]), next: `unset ${pq.classicalAllowedBy?.split("=")[0] ?? "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO"} and restart Scout once every peer runs a post-quantum Scout release` };
   }
   if (pq.refusals.length > 0) {
-    return { name, state: "impaired", detail: brief(pq.refusals[0]!.message + (pq.refusals.length > 1 ? ` (+${pq.refusals.length - 1} more)` : "")), next: "scout mesh doctor" };
+    return { name, state: "impaired", detail: brief(pq.refusals[0].message + (pq.refusals.length > 1 ? ` (+${pq.refusals.length - 1} more)` : "")), next: "scout mesh doctor" };
   }
   return {
     name, state: "working",
@@ -518,7 +519,7 @@ export async function runDoctorCheck(
 ): Promise<DoctorCheck> {
   const command = input.command ?? [...doctorWorkerCommand(), "__doctor-check", name];
   return new Promise(resolve => {
-    const child = spawn(command[0]!, command.slice(1), {
+    const child = spawn(command[0], command.slice(1), {
       cwd: input.cwd, env: input.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32",
     });
     let stdout = "";

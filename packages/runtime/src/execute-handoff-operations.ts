@@ -63,7 +63,7 @@ async function asExecuteError<T>(work: () => T | Promise<T>): Promise<T> {
   }
 }
 
-export function createHandoffExecuteOperations(handoffs: Pick<BrokerWorkHandoffService, "view" | "apply" | "previewRecipient">): ExecuteOperation<any, any, any>[] {
+export function createHandoffExecuteOperations(handoffs: Pick<BrokerWorkHandoffService, "view" | "apply" | "previewRecipient">) {
   const operation = <T extends { workId: string }>(
     action: WorkHandoffRequest["action"], summary: string, inputSchema: z.ZodType<T>,
   ): ExecuteOperation<T> => ({

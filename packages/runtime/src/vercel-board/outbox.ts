@@ -5,7 +5,7 @@ import { VercelBoardReadOnlyError } from "./read-only.js";
 import type { PlanFollow, VercelBoardOutboxRow, VercelBoardStore } from "./store.js";
 import type { VercelBoardWireMessage } from "./wire.js";
 
-export type VercelBoardPostRequest = { channel?: string; re?: string; text: string; labels?: Record<string, string>; noSync?: boolean; profile?: string };
+type VercelBoardPostRequest = { channel?: string; re?: string; text: string; labels?: Record<string, string>; noSync?: boolean; profile?: string };
 export type VercelBoardPlanBatchRequest = { channel: string; tasks: VercelBoardPlanTask[]; noSync?: boolean };
 
 /** A Board client `id` from a Scout ID: the same Scout write always carries the same `id`. */
@@ -64,9 +64,9 @@ export class VercelBoardOutbox {
 
   private async waitFor<T>(lane: string, clientId: string): Promise<T> {
     await this.serial(lane, () => this.drain(lane, clientId));
-    const row = this.deps.store.outboxRow(this.deps.connection.id, clientId)!;
-    if (row.state === "done") return row.response as T;
-    if (row.state === "failed") throw new VercelBoardOutboxError("refused", row.error ?? "The board refused the write.");
+    const row = this.deps.store.outboxRow(this.deps.connection.id, clientId);
+    if (row?.state === "done") return row.response as T;
+    if (row?.state === "failed") throw new VercelBoardOutboxError("refused", row.error ?? "The board refused the write.");
     throw new VercelBoardOutboxError("outcome_unknown", "The write was sent and no answer came back. It stays queued and is checked by its id before any resend.");
   }
 

@@ -29,7 +29,7 @@ function serveFakeRelay(socketPath: string): Promise<Fake> {
     socket.on("data", (chunk: string) => {
       buffer += chunk;
       for (let at = buffer.indexOf("\n"); at >= 0; at = buffer.indexOf("\n")) {
-        const m = JSON.parse(buffer.slice(0, at)) as Record<string, any>;
+        const m = JSON.parse(buffer.slice(0, at)) as { id: unknown; op: string; token: string; targetId: number; method: string; url: string; params: { url: string; expression: string } };
         buffer = buffer.slice(at + 1);
         fake.ops.push(m.op);
         if (m.op === "hello") {
@@ -131,24 +131,24 @@ describe("scout-desktop browser adapter", () => {
 
     const opened = await adapter.execute(request("open", { url: "http://localhost:3000/settings" }));
     expect(opened).toMatchObject({ ok: true, url: "http://localhost:3000/settings", title: "Navigated", data: { tabId: "7" } });
-    expect(fake!.methods[0]).toBe("Page.navigate");
+    expect(fake?.methods[0]).toBe("Page.navigate");
 
     const snapshot = await adapter.execute(request("snapshot"));
     expect(snapshot).toMatchObject({ ok: true, title: "Navigated", data: { tabId: "7", elementCount: 1 } });
-    expect(fake!.connections).toBe(1);
-    expect(fake!.ops.filter((op) => op === "hello")).toHaveLength(1);
-    expect(fake!.ops.filter((op) => op === "attach")).toHaveLength(1);
+    expect(fake?.connections).toBe(1);
+    expect(fake?.ops.filter((op) => op === "hello")).toHaveLength(1);
+    expect(fake?.ops.filter((op) => op === "attach")).toHaveLength(1);
 
     await new Promise((resolve) => setTimeout(resolve, 120));
     await adapter.execute(request("tabs"));
-    expect(fake!.connections).toBe(2);
+    expect(fake?.connections).toBe(2);
   });
 
   test("opens a new tab when asked, and lists tabs by id", async () => {
     const adapter = await start();
     const opened = await adapter.execute(request("open", { url: "https://example.com/", newTab: true }));
     expect(opened).toMatchObject({ ok: true, title: "Opened", data: { tabId: "8" } });
-    expect(fake!.ops).toContain("open");
+    expect(fake?.ops).toContain("open");
     const tabs = await adapter.execute(request("tabs"));
     expect(tabs.data).toEqual({ tabs: [{ id: "7", title: "Opened", url: "https://example.com/", active: true, driver: null }] });
   });
@@ -158,7 +158,7 @@ describe("scout-desktop browser adapter", () => {
     expect(await adapter.execute(request("click", { selector: "#save" }))).toMatchObject({ ok: true, data: { tabId: "7" } });
     expect(await adapter.execute(request("fill", { selector: "input", text: "hi" }))).toMatchObject({ ok: true });
     expect(await adapter.execute(request("resize", { viewport: { width: 390, height: 844, mobile: true } }))).toMatchObject({ ok: true, viewport: { width: 390 } });
-    expect(fake!.methods).toEqual(["Runtime.evaluate", "Runtime.evaluate", "Emulation.setDeviceMetricsOverride"]);
+    expect(fake?.methods).toEqual(["Runtime.evaluate", "Runtime.evaluate", "Emulation.setDeviceMetricsOverride"]);
   });
 
   test("writes the app's capture of the tab for a screenshot", async () => {

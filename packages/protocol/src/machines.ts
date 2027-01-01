@@ -399,10 +399,10 @@ export function groupMachineEvidence(
   const parent: number[] = [];
   const find = (index: number): number => {
     let root = index;
-    while (parent[root] !== root) root = parent[root]!;
+    while (parent[root] !== root) root = parent[root];
     let cursor = index;
     while (parent[cursor] !== root) {
-      const next = parent[cursor]!;
+      const next = parent[cursor];
       parent[cursor] = root;
       cursor = next;
     }
@@ -436,13 +436,11 @@ export function groupMachineEvidence(
   });
 
   const groups = new Map<number, MachineEvidenceGroup>();
-  const groupOrder: number[] = [];
   const ensureGroup = (root: number): MachineEvidenceGroup => {
     const existing = groups.get(root);
     if (existing) return existing;
     const created: MachineEvidenceGroup = { identityKeys: [], evidence: [], seedIndices: [] };
     groups.set(root, created);
-    groupOrder.push(root);
     return created;
   };
 
@@ -450,11 +448,10 @@ export function groupMachineEvidence(
     const group = ensureGroup(find(index));
     for (const key of keys.durable) pushKey(group.identityKeys, key);
     if (index < evidenceOffset) group.seedIndices.push(index);
-    else group.evidence.push(evidence[index - evidenceOffset]!);
+    else group.evidence.push(evidence[index - evidenceOffset]);
   });
 
-  return groupOrder
-    .map((root) => groups.get(root)!)
+  return [...groups.values()]
     // A seed with no fresh evidence is a machine nobody saw this pass. It stays
     // on record (the caller keeps it), but it is not a result of this scan.
     .filter((group) => group.evidence.length > 0)

@@ -1,11 +1,11 @@
 // Pure Echo normalizer for SCO-042 conformance self-tests.
 // No process, filesystem, network, or environment access.
 
+import { recordValue } from "../../protocol/normalizer.js";
 import type {
   Action,
   AgentSessionStreamEvent,
   Block,
-  Session,
   Turn,
 } from "../../protocol/primitives.js";
 import type {
@@ -32,8 +32,29 @@ export type EchoNormalizerOptions = {
 type EchoHarnessPayload =
   | { type: "prompt"; text: string; requireApproval?: boolean }
   | { type: "approval_decision"; decision: "approve" | "deny"; blockId?: string }
-  | { type: "interrupt" }
-  | { type: "unknown"; [key: string]: unknown };
+  | { type: "interrupt" };
+
+function parsePayload(value: unknown): EchoHarnessPayload | undefined {
+  const raw = recordValue(value);
+  if (!raw) return;
+  switch (raw.type) {
+    case "prompt":
+      return {
+        type: raw.type,
+        text: typeof raw.text === "string" ? raw.text : "",
+        requireApproval: typeof raw.requireApproval === "boolean" ? raw.requireApproval : undefined,
+      };
+    case "approval_decision":
+      if (raw.decision !== "approve" && raw.decision !== "deny") return;
+      return { type: raw.type, decision: raw.decision, blockId: typeof raw.blockId === "string" ? raw.blockId : undefined };
+    case "interrupt":
+      return { type: raw.type };
+  }
+}
+
+function assertNever(value: never): never {
+  throw new Error("Unexpected Echo payload: " + String(value));
+}
 
 /**
  * Deterministic Echo normalizer. Records drive the turn lifecycle without timers.
@@ -42,33 +63,37 @@ type EchoHarnessPayload =
  */
 export class EchoEventNormalizer implements HarnessEventNormalizer {
   private readonly context: HarnessEventNormalizerContext;
-  private readonly session: Session;
-  private turnOpenFlag = false;
-  private currentTurnId: string | null = null;
-  private pendingApprovalBlockId: string | null = null;
-  private interrupted = false;
+  private pending: { turnId: string; actionId: string } | null = null;
   private requireApproval: boolean;
 
   constructor(context: HarnessEventNormalizerContext, options: EchoNormalizerOptions = {}) {
     this.context = context;
     this.requireApproval = options.requireApproval === true;
-    this.session = {
-      id: context.sessionId,
-      name: options.sessionName ?? "echo",
-      adapterType: "echo",
-      status: "active",
-    };
   }
 
   get turnOpen(): boolean {
-    return this.turnOpenFlag;
+    return this.pending !== null;
   }
 
   ingest(record: AdapterReplayRecord): readonly AgentSessionStreamEvent[] {
-    if (record.source === "adapter_control") {
-      return this.ingestControl(record);
+    const input = record.source === "adapter_control"
+      ? record.event === "interrupt" ? { type: "interrupt" as const }
+        : record.event === "prompt_accepted" ? { type: "prompt" as const, text: recordValue(record.payload)?.text }
+        : undefined
+      : record.payload;
+    const event = parsePayload(input);
+    if (!event) return [];
+    switch (event.type) {
+      case "prompt":
+        this.requireApproval = event.requireApproval ?? this.requireApproval;
+        return this.runCompletedTurn(event.text);
+      case "approval_decision":
+        return this.handleApproval(event.decision, event.blockId);
+      case "interrupt":
+        return this.pending ? this.endTurn(this.pending.turnId, "stopped") : [];
+      default:
+        return assertNever(event);
     }
-    return this.ingestHarness(record.payload);
   }
 
   finishReplay(): readonly AgentSessionStreamEvent[] {
@@ -76,56 +101,7 @@ export class EchoEventNormalizer implements HarnessEventNormalizer {
     return [];
   }
 
-  private ingestControl(
-    record: Extract<AdapterReplayRecord, { source: "adapter_control" }>,
-  ): readonly AgentSessionStreamEvent[] {
-    switch (record.event) {
-      case "interrupt":
-        this.interrupted = true;
-        if (this.turnOpenFlag && this.currentTurnId) {
-          return this.endTurn(this.currentTurnId, "stopped");
-        }
-        return [];
-      case "prompt_accepted": {
-        const text = typeof record.payload === "object" && record.payload !== null
-          && typeof (record.payload as { text?: unknown }).text === "string"
-          ? (record.payload as { text: string }).text
-          : "";
-        return this.runCompletedTurn(text);
-      }
-      default:
-        return [];
-    }
-  }
-
-  private ingestHarness(payload: unknown): readonly AgentSessionStreamEvent[] {
-    const record = (payload ?? {}) as EchoHarnessPayload;
-    if (!record || typeof record !== "object") {
-      return [];
-    }
-
-    switch (record.type) {
-      case "prompt":
-        if (typeof record.requireApproval === "boolean") {
-          this.requireApproval = record.requireApproval;
-        }
-        return this.runCompletedTurn(typeof record.text === "string" ? record.text : "");
-      case "approval_decision":
-        return this.handleApproval(record.decision, record.blockId);
-      case "interrupt":
-        this.interrupted = true;
-        if (this.turnOpenFlag && this.currentTurnId) {
-          return this.endTurn(this.currentTurnId, "stopped");
-        }
-        return [];
-      default:
-        // Unknown source records do not terminate replay (SCO-042-C007).
-        return [];
-    }
-  }
-
   private runCompletedTurn(text: string): readonly AgentSessionStreamEvent[] {
-    this.interrupted = false;
     const events: AgentSessionStreamEvent[] = [];
     const turnId = this.context.nextId("turn");
     const sessionId = this.context.sessionId;
@@ -138,14 +114,7 @@ export class EchoEventNormalizer implements HarnessEventNormalizer {
       startedAt: this.context.now(),
       blocks: [],
     };
-    this.currentTurnId = turnId;
-    this.turnOpenFlag = true;
     events.push({ event: "turn:start", sessionId, turn });
-
-    if (this.interrupted) {
-      events.push(...this.endTurn(turnId, "stopped"));
-      return events;
-    }
 
     // Reasoning
     const reasoningId = this.context.nextId("block");
@@ -242,7 +211,7 @@ export class EchoEventNormalizer implements HarnessEventNormalizer {
           risk: "low",
         },
       });
-      this.pendingApprovalBlockId = actionId;
+      this.pending = { turnId, actionId };
       // Leave turn open for a later approval_decision record.
       return events;
     }
@@ -284,9 +253,9 @@ export class EchoEventNormalizer implements HarnessEventNormalizer {
     decision: "approve" | "deny",
     blockId?: string,
   ): readonly AgentSessionStreamEvent[] {
-    const turnId = this.currentTurnId;
-    const actionId = blockId ?? this.pendingApprovalBlockId;
-    if (!turnId || !actionId || !this.turnOpenFlag) {
+    const turnId = this.pending?.turnId;
+    const actionId = blockId ?? this.pending?.actionId;
+    if (!turnId || !actionId) {
       return [];
     }
 
@@ -303,7 +272,6 @@ export class EchoEventNormalizer implements HarnessEventNormalizer {
       });
       events.push(this.blockEnd(sessionId, turnId, actionId, "failed"));
       events.push(...this.endTurn(turnId, "completed"));
-      this.pendingApprovalBlockId = null;
       return events;
     }
 
@@ -330,7 +298,6 @@ export class EchoEventNormalizer implements HarnessEventNormalizer {
     });
     events.push(this.blockEnd(sessionId, turnId, actionId, "completed"));
     events.push(...this.endTurn(turnId, "completed"));
-    this.pendingApprovalBlockId = null;
     return events;
   }
 
@@ -338,9 +305,7 @@ export class EchoEventNormalizer implements HarnessEventNormalizer {
     turnId: string,
     status: "completed" | "stopped" | "failed",
   ): AgentSessionStreamEvent[] {
-    this.turnOpenFlag = false;
-    this.currentTurnId = null;
-    this.pendingApprovalBlockId = null;
+    this.pending = null;
     return [{
       event: "turn:end",
       sessionId: this.context.sessionId,

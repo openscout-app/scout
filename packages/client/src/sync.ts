@@ -17,22 +17,11 @@ export function newest<T = unknown>(current: VersionedEntry<T> | undefined, inco
   return { entry: current, changed: false };
 }
 
-const COLLECTION_CANONICAL: Record<string, string> = {
-  node: "nodes", nodes: "nodes",
-  actor: "actors", actors: "actors",
-  endpoint: "endpoints", endpoints: "endpoints",
-  conversation: "conversations", conversations: "conversations",
-  member: "members", members: "members",
-  message: "messages", messages: "messages",
-  invocation: "invocations", invocations: "invocations",
-  flight: "flights", flights: "flights",
-  delivery: "deliveries", deliveries: "deliveries",
-  decision: "decisions", decisions: "decisions",
-  grant: "grants", grants: "grants",
-  show: "shows", shows: "shows",
-  quota_observation: "quota_observations", quota_observations: "quota_observations",
-};
-const canonicalCollection = (collection: string): string => COLLECTION_CANONICAL[collection] ?? collection;
+const singularCollections = new Set([
+  "node", "actor", "endpoint", "conversation", "member", "message", "invocation",
+  "flight", "delivery", "decision", "grant", "show", "quota_observation",
+]);
+const canonicalCollection = (name: string) => singularCollections.has(name) ? name + "s" : name;
 const slotKey = (collection: string, id: string): string => `${canonicalCollection(collection)}\0${id}`;
 
 export class MonotonicRecordStore {
@@ -211,29 +200,29 @@ export class SpineSyncEngine {
   }
 
   private notifyWaiters(): void {
-    if (this.seqValue === null || this.waiters.length === 0) return;
-    this.waiters = this.waiters.filter((w) => (this.seqValue! >= w.targetSeq ? (w.resolve(), false) : true));
+    const seq = this.seqValue;
+    if (seq === null) return;
+    this.waiters = this.waiters.filter((w) => (seq >= w.targetSeq ? (w.resolve(), false) : true));
   }
 
   private async bootstrap(signal: AbortSignal, resync: boolean, gen: number): Promise<SyncBaselineInfo> {
-    for (let attempt = 0; attempt < 4; attempt += 1) {
+    retry: for (let attempt = 0; attempt < 4; attempt += 1) {
       if (signal.aborted || gen !== this.runGeneration) throw new SpineTransportError("SpineSyncEngine stopped", { aborted: true });
       const staged = new MonotonicRecordStore();
-      let baselineSeq: number | null = null, baselineStore: string | null = null, provenanceFailed = false;
+      let baselineSeq: number | null = null, baselineStore: string | null = null;
 
       if (this.opts.mounted.length === 0) {
         const { head, meta } = await this.client.head({ signal });
         baselineSeq = isValidSeq(meta.seq) ? meta.seq : isValidSeq(head.seq) ? head.seq : null;
         baselineStore = trimStore(meta.store) ?? trimStore(head.storeEpoch);
       } else {
-        for (const [idx, spec] of this.opts.mounted.entries()) {
+        for (const spec of this.opts.mounted) {
           const page = spec.load ? await spec.load(this.client, signal) : await this.client.list(spec.collection, spec.params, { signal });
           // Fail closed: every mounted page must carry valid trimmed Scout-Store and safe non-negative Scout-Seq.
           const pageStore = trimStore(page.meta.store);
-          if (!pageStore || !isValidSeq(page.meta.seq)) { provenanceFailed = true; break; }
-          if (baselineStore === null) baselineStore = pageStore;
-          else if (pageStore !== baselineStore) { provenanceFailed = true; break; }
-          if (idx === 0) baselineSeq = page.meta.seq;
+          baselineStore ??= pageStore;
+          if (!pageStore || pageStore !== baselineStore || !isValidSeq(page.meta.seq)) continue retry;
+          baselineSeq ??= page.meta.seq;
 
           const getId = spec.getId ?? defaultId;
           for (const item of page.items) {
@@ -247,15 +236,14 @@ export class SpineSyncEngine {
         }
       }
 
-      const validStore = trimStore(baselineStore);
-      if (provenanceFailed || !validStore || !isValidSeq(baselineSeq)) continue;
+      if (!baselineStore || !isValidSeq(baselineSeq)) continue;
       if (signal.aborted || gen !== this.runGeneration) throw new SpineTransportError("SpineSyncEngine stopped", { aborted: true });
 
-      const epochChanged = this.storeEpochValue !== null && this.storeEpochValue !== validStore;
+      const epochChanged = this.storeEpochValue !== null && this.storeEpochValue !== baselineStore;
       this.store.replaceAll(staged);
       this.seqValue = baselineSeq;
-      this.storeEpochValue = validStore;
-      const info: SyncBaselineInfo = { seq: baselineSeq, storeEpoch: validStore, resync: resync || epochChanged };
+      this.storeEpochValue = baselineStore;
+      const info: SyncBaselineInfo = { seq: baselineSeq, storeEpoch: baselineStore, resync: resync || epochChanged };
       this.opts.onSynced?.(info);
       this.notifyWaiters();
       return info;
@@ -264,37 +252,38 @@ export class SpineSyncEngine {
   }
 
   private async tailLoop(signal: AbortSignal, gen: number): Promise<void> {
+    const active = () => !signal.aborted && gen === this.runGeneration;
     const initialRetryMs = this.opts.initialRetryMs ?? 100;
     const maxRetryMs = this.opts.maxRetryMs ?? 5_000;
     const jitterRatio = Math.min(1, Math.max(0, this.opts.jitterRatio ?? 0.2));
 
-    while (!signal.aborted && gen === this.runGeneration) {
+    while (active()) {
       try {
         const stream = this.client.streamChanges({
           after: this.seqValue ?? 0, storeEpoch: this.storeEpochValue ?? undefined, signal, reconnect: true,
           initialRetryMs, maxRetryMs, jitterRatio, onReconnect: this.opts.onReconnect,
         });
         for await (const event of stream) {
-          if (signal.aborted || gen !== this.runGeneration) return;
+          if (!active()) return;
           const applied = await this.applyChangeEvent(event, signal, gen);
-          if (signal.aborted || gen !== this.runGeneration) return;
+          if (!active()) return;
           if (this.seqValue === null || event.seq > this.seqValue) this.seqValue = event.seq;
           this.opts.onChange?.(event, applied);
           this.notifyWaiters();
         }
         return;
       } catch (error) {
-        if (signal.aborted || gen !== this.runGeneration || (error instanceof SpineTransportError && error.aborted)) return;
+        if (!active() || (error instanceof SpineTransportError && error.aborted)) return;
         if (error instanceof CursorExpiredError || error instanceof StoreEpochMismatchError) {
           const reason: SyncResyncReason = error instanceof CursorExpiredError ? "cursor_expired" : "store_epoch_mismatch";
           this.opts.onResync?.({ reason, error, previousSeq: this.seqValue, previousStore: this.storeEpochValue });
           let resyncAttempt = 0;
-          while (!signal.aborted && gen === this.runGeneration) {
+          while (active()) {
             try {
               await this.bootstrap(signal, true, gen);
               break;
             } catch (resyncErr) {
-              if (signal.aborted || gen !== this.runGeneration || (resyncErr instanceof SpineTransportError && resyncErr.aborted)) return;
+              if (!active() || (resyncErr instanceof SpineTransportError && resyncErr.aborted)) return;
               const err = resyncErr instanceof Error ? resyncErr : new Error(String(resyncErr));
               this.opts.onError?.(err);
               if (!(resyncErr instanceof SpineTransportError && resyncErr.retryable)) return;

@@ -406,15 +406,15 @@ describe("internal tail subscribers", () => {
     const offsets = [__testing.watcherOffset(sessionKey) ?? 0];
     await __testing.pumpWatcher(sessionKey);
     offsets.push(__testing.watcherOffset(sessionKey) ?? 0);
-    expect(offsets[1]! - offsets[0]!).toBeGreaterThan(__testing.watcherReadBytes);
-    expect(offsets[1]! - offsets[0]!).toBeLessThanOrEqual(__testing.watcherDrainBytes);
+    expect(offsets[1] - offsets[0]).toBeGreaterThan(__testing.watcherReadBytes);
+    expect(offsets[1] - offsets[0]).toBeLessThanOrEqual(__testing.watcherDrainBytes);
     while ((offsets.at(-1) ?? 0) < Buffer.byteLength(body)) {
       await __testing.pumpWatcher(sessionKey);
       offsets.push(__testing.watcherOffset(sessionKey) ?? 0);
     }
 
     expect(offsets.slice(1).every((offset, index) => (
-      offset - offsets[index]! <= __testing.watcherDrainBytes
+      offset - offsets[index] <= __testing.watcherDrainBytes
     ))).toBe(true);
     const emitted = __testing.snapshotSessionEvents("bounded-read-session", "test", events.length);
     expect(emitted).toHaveLength(2_000);
@@ -680,7 +680,7 @@ describe("internal tail subscribers", () => {
       );
       expect(coldDue).toHaveLength(__testing.cadence.idleBatchSize);
 
-      __testing.setWatcherCadence(sessionKeys.at(-1)!, {
+      __testing.setWatcherCadence(sessionKeys.at(-1), {
         lastObservedChangeAt: now + __testing.cadence.idleIntervalMs,
       });
       expect(__testing.selectWatchersForCurrentDemand(
@@ -760,7 +760,7 @@ describe("internal tail subscribers", () => {
       // while lastAttemptAt rotates them behind the untouched healthy watcher.
       const tick1 = now + __testing.cadence.idleIntervalMs;
       await __testing.pumpWatchersForCurrentDemand(tick1);
-      expect(__testing.watcherLastPumpAt(failingKeys[0]!)).toBe(now);
+      expect(__testing.watcherLastPumpAt(failingKeys[0])).toBe(now);
 
       // Tick 2 must select and pump the healthy watcher instead of starving it.
       const tick2 = tick1 + __testing.cadence.idleIntervalMs;
@@ -1203,8 +1203,8 @@ test("discovery joins the newest registry status by native id, and clears missin
   ]);
   expect(joined).toMatchObject({ status: "shell", statusUpdatedAt: 200,
     waitingFor: " permission ", attention: { source: "registry", kind: "ask", reason: " permission ", since: 200 } });
-  expect(joinClaudeRegistryStatus([joined!], [record(3, 300, "busy")])[0]?.attention).toBeNull();
-  expect(joinClaudeRegistryStatus([joined!], [])[0]).toMatchObject({
+  expect(joinClaudeRegistryStatus([joined], [record(3, 300, "busy")])[0]?.attention).toBeNull();
+  expect(joinClaudeRegistryStatus([joined], [])[0]).toMatchObject({
     status: null, statusUpdatedAt: null, waitingFor: null, attention: null,
   });
   expect(joinClaudeRegistryStatus([{ ...transcript, source: "codex" }], [record(1, 200, "busy")])[0]?.status).toBeUndefined();

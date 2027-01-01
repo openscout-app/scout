@@ -301,29 +301,29 @@ export async function handleIntegrationSetupRoute(ctx: BrokerRouteContext): Prom
       } else if (method === "GET" && url.pathname === "/v1/integrations/setup") {
         json(response, 200, { integrations: integrationSetupService.list() });
       } else if (method === "GET" && match?.[2] === "/manifest") {
-        json(response, 200, integrationSetupService.manifest(decodeURIComponent(match[1]!)));
+        json(response, 200, integrationSetupService.manifest(decodeURIComponent(match[1])));
       } else if (method === "GET" && match && !match[2]) {
-        json(response, 200, integrationSetupService.get(decodeURIComponent(match[1]!)));
+        json(response, 200, integrationSetupService.get(decodeURIComponent(match[1])));
       } else if (method === "POST" && match?.[2] === "/events") {
         if (!integrationSlackEvents) throw new IntegrationSetupError("events_unavailable", "Slack event persistence is unavailable.", 503);
-        json(response, 200, integrationSlackEvents.request(decodeURIComponent(match[1]!), await readRequestBody(request)));
+        json(response, 200, integrationSlackEvents.request(decodeURIComponent(match[1]), await readRequestBody(request)));
       } else if (method === "POST" && match?.[2] === "/deliver") {
         if (!integrationSlackDelivery) throw new IntegrationSetupError("delivery_unavailable", "Project Slack delivery is unavailable.", 503);
-        const result = await integrationSlackDelivery.deliver(decodeURIComponent(match[1]!), await readRequestBody(request), payload =>
+        const result = await integrationSlackDelivery.deliver(decodeURIComponent(match[1]), await readRequestBody(request), payload =>
           brokerService.deliver ? brokerService.deliver(payload) : deliveryAcceptanceService.accept(payload));
         json(response, result.kind === "delivery" ? 202 : result.kind === "question" ? 409 : 422, result);
       } else if (method === "POST" && match?.[2] === "/rebind") {
-        json(response, 200, integrationSetupService.rebind(decodeURIComponent(match[1]!), await readRequestBody(request)));
+        json(response, 200, integrationSetupService.rebind(decodeURIComponent(match[1]), await readRequestBody(request)));
       } else if (method === "POST" && match?.[2] === "/verify") {
-        json(response, 200, integrationSetupService.verify(decodeURIComponent(match[1]!), await readRequestBody(request)));
+        json(response, 200, integrationSetupService.verify(decodeURIComponent(match[1]), await readRequestBody(request)));
       } else if (method === "POST" && match?.[2] === "/lifecycle") {
-        json(response, 200, integrationSetupService.setLifecycle(decodeURIComponent(match[1]!), await readRequestBody(request)));
+        json(response, 200, integrationSetupService.setLifecycle(decodeURIComponent(match[1]), await readRequestBody(request)));
       } else if (method === "POST" && match?.[2] === "/worker") {
-        json(response, 200, integrationSetupService.workerRequest(decodeURIComponent(match[1]!), await readRequestBody(request)));
+        json(response, 200, integrationSetupService.workerRequest(decodeURIComponent(match[1]), await readRequestBody(request)));
       } else if (method === "POST" && match?.[2] === "/credentials") {
-        json(response, 200, await integrationSetupService.attachCredentials(decodeURIComponent(match[1]!), await readRequestBody(request)));
+        json(response, 200, await integrationSetupService.attachCredentials(decodeURIComponent(match[1]), await readRequestBody(request)));
       } else if (method === "POST" && match?.[2] === "/resume") {
-        json(response, 200, integrationSetupService.resume(decodeURIComponent(match[1]!), await readRequestBody(request)));
+        json(response, 200, integrationSetupService.resume(decodeURIComponent(match[1]), await readRequestBody(request)));
       } else {
         json(response, 404, { error: "not_found" });
       }
@@ -429,7 +429,7 @@ export async function handleHostWebRoute(ctx: BrokerRouteContext): Promise<boole
         maxBytes: 16 * 1024, requireJsonContentType: true,
       }));
       if (!parsed.success) {
-        const issue = parsed.error.issues[0]!;
+        const issue = parsed.error.issues[0];
         json(response, 400, { error: "invalid_announcement", detail: `${issue.path.join(".") || "body"}: ${issue.message}` });
         return true;
       }

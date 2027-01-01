@@ -1,3 +1,4 @@
+import { required } from "./errors.ts";
 import { warmCompletionHook } from "./test-fixtures/warm-completion-hook.ts";
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -53,7 +54,7 @@ for (const shell of ["bash", "zsh"] as const) {
   const executable = shell === "bash" ? "/bin/bash" : Bun.which("zsh") ?? Bun.which("/bin/zsh");
   test.skipIf(executable === null)(`${shell} script parses and completes real registry tokens${executable === null ? " (zsh unavailable: not on PATH or /bin/zsh)" : ""}`, async () => {
     const file = join(root, `${shell}-completion`); writeFileSync(file, renderScoutCompletion(shell));
-    expect((await run(executable!, ["-n", file])).code).toBe(0);
+    expect((await run(required(executable, "executable"), ["-n", file])).code).toBe(0);
     const tests = shell === "bash" ? [
       `source "$1"; COMP_WORDS=(scout extensions in); COMP_CWORD=2; _scout; printf '%s\\n' "\${COMPREPLY[@]}"`,
       `source "$1"; COMP_WORDS=(scout mesh approvals w); COMP_CWORD=3; _scout; printf '%s\\n' "\${COMPREPLY[@]}"`,
@@ -68,9 +69,9 @@ for (const shell of ["bash", "zsh"] as const) {
       `compdef() { :; }; compadd() { shift; print -rl -- "$@"; }; source "$1"; words=(scout --instance dev ext); CURRENT=4; _scout`,
     ];
     for (const [i, script] of tests.entries()) {
-      const result = await run(executable!, ["-c", script, "fixture", file]);
+      const result = await run(required(executable, "executable"), ["-c", script, "fixture", file]);
       expect(result.stderr).toBe(""); expect(result.code).toBe(0);
-      expect(result.stdout.trim()).toBe(["install", "watch", "--harness", "--after", "extensions"][i]!);
+      expect(result.stdout.trim()).toBe(["install", "watch", "--harness", "--after", "extensions"][i]);
     }
   });
 }

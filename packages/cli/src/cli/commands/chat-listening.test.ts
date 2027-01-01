@@ -10,9 +10,9 @@ const dirs: string[] = [];
 afterEach(async () => { globalThis.fetch = originalFetch; for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "scout-listening-cli-")); dirs.push(root);
-  const outputs: string[] = [], requests: { url: string; body: any }[] = [];
+  const outputs: string[] = [], requests: { url: string; body: Record<string, unknown> }[] = [];
   const context = createScoutCommandContext({ cwd: "/tmp/first", env: { OPENSCOUT_CHAT_HOME: root, OPENSCOUT_LISTENING_URL: "http://127.0.0.1:1" }, stdout: text => outputs.push(text), outputMode: "json" });
-  globalThis.fetch = (async (url: any, init: RequestInit) => {
+  globalThis.fetch = (async (url: RequestInfo | URL, init: RequestInit) => {
     requests.push({ url: String(url), body: JSON.parse(init.body as string) });
     return new Response(JSON.stringify(String(url).includes("/participate")
       ? { ok: true, conversationId: "room", actorId: "apia", credential: { token: "secret" }, space: { slug: "home" } }

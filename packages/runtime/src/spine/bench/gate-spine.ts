@@ -187,15 +187,15 @@ export function runSpineGate(options: RunSpineGateOptions = {}): SpineGateReport
     }
 
     // 3. Verify EXPLAIN QUERY PLAN zero-full-scan on EVERY indexed read query
-    const firstReceipt = manifest.samples.receipts[0]!;
+    const firstReceipt = manifest.samples.receipts[0];
     const queryPlans = auditQueryPlans(
       readerDb,
       readerQueries.indexedReadQueries({
         conversationId: manifest.hotConversationId,
-        messageId: manifest.samples.messageIds[0]!,
-        actorId: manifest.samples.activeEndpointActorIds[0] ?? manifest.samples.actorIds[0]!,
-        flightId: manifest.samples.flightIds[0]!,
-        invocationId: manifest.samples.invocationIds[0]!,
+        messageId: manifest.samples.messageIds[0],
+        actorId: manifest.samples.activeEndpointActorIds[0] ?? manifest.samples.actorIds[0],
+        flightId: manifest.samples.flightIds[0],
+        invocationId: manifest.samples.invocationIds[0],
         requesterId: firstReceipt.requesterId,
         requestId: firstReceipt.requestId,
         idem: firstReceipt.idem,

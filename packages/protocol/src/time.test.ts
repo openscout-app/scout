@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -48,7 +49,7 @@ describe("time primitives", () => {
   });
 
   test("formats epoch milliseconds as ISO strings", () => {
-    expect(toIso(epochMs(1_712_345_678_901)!)).toBe("2024-04-05T19:34:38.901Z");
+    expect(toIso(required(epochMs(1_712_345_678_901)))).toBe("2024-04-05T19:34:38.901Z");
   });
 
   test("brands duration milliseconds", () => {

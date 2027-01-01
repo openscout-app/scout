@@ -79,176 +79,60 @@ function hasNonEmpty(value: string | undefined): boolean {
   return Boolean(value?.trim());
 }
 
+function signal(harness: CodingAgentHarness, key: string, test = hasNonEmpty): CodingAgentHostSignalDescriptor {
+  return { harness, signal: key, matches: env => test(env[key]) };
+}
+
 /**
  * Vendor-documented subprocess/host signals for the coding-agent harnesses Scout routes.
  * Order matters: Scout binding wins, then Herdr, then vendor-native signals, then OPENSCOUT_HARNESS.
  */
 export const VENDOR_HARNESS_SIGNALS: readonly CodingAgentHostSignalDescriptor[] = [
-  {
-    harness: "antigravity",
-    signal: "ANTIGRAVITY_AGENT",
-    matches: (env) => isTruthyFlag(env.ANTIGRAVITY_AGENT),
-  },
-  {
-    harness: "antigravity",
-    signal: "ANTIGRAVITY_CONVERSATION_ID",
-    matches: (env) => hasNonEmpty(env.ANTIGRAVITY_CONVERSATION_ID),
-  },
+  signal("antigravity", "ANTIGRAVITY_AGENT", isTruthyFlag),
+  signal("antigravity", "ANTIGRAVITY_CONVERSATION_ID"),
   // Grok Bot (com.anysphere.sand) runs on an Anysphere/Cursor shell that sets
   // CURSOR_AGENT=1, so detect Grok signals before Cursor to avoid misattribution.
-  {
-    harness: "grok",
-    signal: "GROK_AGENT",
-    matches: (env) => isActiveAgentFlag(env.GROK_AGENT),
-  },
-  {
-    harness: "grok",
-    signal: "GROK_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.GROK_SESSION_ID),
-  },
+  signal("grok", "GROK_AGENT", isActiveAgentFlag),
+  signal("grok", "GROK_SESSION_ID"),
   {
     harness: "grok",
     signal: "__CFBundleIdentifier",
     matches: (env) => env.__CFBundleIdentifier?.trim().toLowerCase() === "com.anysphere.sand",
   },
-  {
-    harness: "cursor",
-    signal: "CURSOR_AGENT",
-    matches: (env) => isTruthyFlag(env.CURSOR_AGENT),
-  },
-  {
-    harness: "claude",
-    signal: "CLAUDECODE",
-    matches: (env) => isTruthyFlag(env.CLAUDECODE),
-  },
-  {
-    harness: "claude",
-    signal: "CLAUDE_CODE_CHILD_SESSION",
-    matches: (env) => isTruthyFlag(env.CLAUDE_CODE_CHILD_SESSION),
-  },
-  {
-    harness: "claude",
-    signal: "CLAUDE_CODE_REMOTE",
-    matches: (env) => isTruthyFlag(env.CLAUDE_CODE_REMOTE),
-  },
-  {
-    harness: "claude",
-    signal: "CLAUDE_CODE_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.CLAUDE_CODE_SESSION_ID),
-  },
-  {
-    harness: "claude",
-    signal: "CLAUDE_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.CLAUDE_SESSION_ID),
-  },
-  {
-    harness: "claude",
-    signal: "CLAUDE_CODE_REMOTE_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.CLAUDE_CODE_REMOTE_SESSION_ID),
-  },
-  {
-    harness: "codex",
-    signal: "CODEX_THREAD_ID",
-    matches: (env) => hasNonEmpty(env.CODEX_THREAD_ID),
-  },
-  {
-    harness: "codex",
-    signal: "OPENSCOUT_CODEX_THREAD_ID",
-    matches: (env) => hasNonEmpty(env.OPENSCOUT_CODEX_THREAD_ID),
-  },
-  {
-    harness: "codex",
-    signal: "CODEX_CI",
-    matches: (env) => isTruthyFlag(env.CODEX_CI),
-  },
-  {
-    harness: "codex",
-    signal: "CODEX_SANDBOX",
-    matches: (env) => hasNonEmpty(env.CODEX_SANDBOX),
-  },
-  {
-    harness: "opencode",
-    signal: "OPENCODE",
-    matches: (env) => isTruthyFlag(env.OPENCODE),
-  },
-  {
-    harness: "opencode",
-    signal: "OPENCODE_CLIENT",
-    matches: (env) => hasNonEmpty(env.OPENCODE_CLIENT),
-  },
-  {
-    harness: "opencode",
-    signal: "OPENCODE_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.OPENCODE_SESSION_ID),
-  },
-  {
-    harness: "kimi",
-    signal: "KIMI_AGENT",
-    matches: (env) => isActiveAgentFlag(env.KIMI_AGENT),
-  },
-  {
-    harness: "kimi",
-    signal: "KIMI_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.KIMI_SESSION_ID),
-  },
-  {
-    harness: "kimi",
-    signal: "KIMI_CODE_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.KIMI_CODE_SESSION_ID),
-  },
-  {
-    harness: "pi",
-    signal: "PI_AGENT",
-    matches: (env) => isActiveAgentFlag(env.PI_AGENT),
-  },
-  {
-    harness: "pi",
-    signal: "PI_CODING_AGENT",
-    matches: (env) => isActiveAgentFlag(env.PI_CODING_AGENT),
-  },
-  {
-    harness: "pi",
-    signal: "PI_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.PI_SESSION_ID),
-  },
-  {
-    harness: "flue",
-    signal: "FLUE_AGENT",
-    matches: (env) => isActiveAgentFlag(env.FLUE_AGENT),
-  },
-  {
-    harness: "flue",
-    signal: "FLUE_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.FLUE_SESSION_ID),
-  },
-  {
-    harness: "devin",
-    signal: "DEVIN_AGENT",
-    matches: (env) => isActiveAgentFlag(env.DEVIN_AGENT),
-  },
-  {
-    harness: "devin",
-    signal: "DEVIN_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.DEVIN_SESSION_ID),
-  },
+  signal("cursor", "CURSOR_AGENT", isTruthyFlag),
+  signal("claude", "CLAUDECODE", isTruthyFlag),
+  signal("claude", "CLAUDE_CODE_CHILD_SESSION", isTruthyFlag),
+  signal("claude", "CLAUDE_CODE_REMOTE", isTruthyFlag),
+  signal("claude", "CLAUDE_CODE_SESSION_ID"),
+  signal("claude", "CLAUDE_SESSION_ID"),
+  signal("claude", "CLAUDE_CODE_REMOTE_SESSION_ID"),
+  signal("codex", "CODEX_THREAD_ID"),
+  signal("codex", "OPENSCOUT_CODEX_THREAD_ID"),
+  signal("codex", "CODEX_CI", isTruthyFlag),
+  signal("codex", "CODEX_SANDBOX"),
+  signal("opencode", "OPENCODE", isTruthyFlag),
+  signal("opencode", "OPENCODE_CLIENT"),
+  signal("opencode", "OPENCODE_SESSION_ID"),
+  signal("kimi", "KIMI_AGENT", isActiveAgentFlag),
+  signal("kimi", "KIMI_SESSION_ID"),
+  signal("kimi", "KIMI_CODE_SESSION_ID"),
+  signal("pi", "PI_AGENT", isActiveAgentFlag),
+  signal("pi", "PI_CODING_AGENT", isActiveAgentFlag),
+  signal("pi", "PI_SESSION_ID"),
+  signal("flue", "FLUE_AGENT", isActiveAgentFlag),
+  signal("flue", "FLUE_SESSION_ID"),
+  signal("devin", "DEVIN_AGENT", isActiveAgentFlag),
+  signal("devin", "DEVIN_SESSION_ID"),
   {
     // Devin CLI exports CHISEL_SESSION_DB (its session database path) into the
     // shells it spawns. Require a devin-scoped value so an unrelated chisel
     // variable cannot misattribute the host.
     harness: "devin",
     signal: "CHISEL_SESSION_DB",
-    matches: (env) => hasNonEmpty(env.CHISEL_SESSION_DB) && env.CHISEL_SESSION_DB!.includes("devin"),
+    matches: (env) => env.CHISEL_SESSION_DB?.includes("devin") ?? false,
   },
-  {
-    harness: "hermes",
-    signal: "HERMES_AGENT",
-    matches: (env) => isActiveAgentFlag(env.HERMES_AGENT),
-  },
-  {
-    harness: "hermes",
-    signal: "HERMES_SESSION_ID",
-    matches: (env) => hasNonEmpty(env.HERMES_SESSION_ID),
-  },
+  signal("hermes", "HERMES_AGENT", isActiveAgentFlag),
+  signal("hermes", "HERMES_SESSION_ID"),
 ];
 
 /**

@@ -177,11 +177,12 @@ async function processName(pid: number): Promise<string> {
   return (await run(["ps", "-o", "comm=", "-p", String(pid)])).trim();
 }
 
-type ClaudeSessionFile = { sessionId?: string; cwd?: string; tmux?: string; name?: string; kind?: string };
+type ClaudeSessionFile = { sessionId: string; cwd?: string };
 
 async function readClaudeSessionFile(pid: number): Promise<ClaudeSessionFile | null> {
   try {
-    return JSON.parse(await readFile(join(homedir(), ".claude", "sessions", `${pid}.json`), "utf8")) as ClaudeSessionFile;
+    const file = JSON.parse(await readFile(join(homedir(), ".claude", "sessions", `${pid}.json`), "utf8")) as Partial<ClaudeSessionFile> | null;
+    return file?.sessionId ? { sessionId: file.sessionId, cwd: file.cwd } : null;
   } catch {
     return null;
   }
@@ -249,21 +250,22 @@ async function waitForClaudeSessionFile(pid: number, budgetMs = 3000): Promise<C
   const deadline = Date.now() + budgetMs;
   for (;;) {
     const file = await readClaudeSessionFile(pid);
-    if (file?.sessionId || Date.now() >= deadline) return file?.sessionId ? file : null;
+    if (file || Date.now() >= deadline) return file;
     await Bun.sleep(100);
   }
 }
 
 async function claudeIdentity(pid: number, harnessPid: number, file: ClaudeSessionFile): Promise<PeerIdentity> {
+  const { sessionId } = file;
   const env = withoutInheritedSession((await readProcessEnvironment(harnessPid)) ?? {});
   return {
     pid,
     harnessPid,
     harness: "claude",
     processName: await processName(harnessPid),
-    sessionId: file.sessionId!,
+    sessionId,
     cwd: file.cwd ?? env.PWD ?? null,
-    env: { ...env, CLAUDE_CODE_SESSION_ID: file.sessionId! },
+    env: { ...env, CLAUDE_CODE_SESSION_ID: sessionId },
   };
 }
 
@@ -312,7 +314,7 @@ export async function resolvePeerIdentity(pid: number): Promise<PeerIdentity> {
     let current = await parentPid(pid);
     for (let depth = 0; current && depth < 4; depth += 1) {
       const file = await readClaudeSessionFile(current);
-      if (file?.sessionId) return claudeIdentity(pid, current, file);
+      if (file) return claudeIdentity(pid, current, file);
       current = await parentPid(current);
     }
   }

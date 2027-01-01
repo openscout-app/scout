@@ -58,7 +58,7 @@ export async function createModernScoutHandler(principal: McpEventPrincipal, leg
 
 export function eventBrokerClient(client: RuntimeHttpClient): EventBrokerCall {
   return async body => {
-    const payload = await client.request('/v1/mcp-events', body);
+    const payload = await client.request<{ result: unknown; error?: { code?: number; message?: string; data?: string | Record<string, unknown> } }>('/v1/mcp-events', body);
     if (payload.error) throw new McpEventError(payload.error.code ?? -32603, payload.error.message ?? 'Scout event service error', payload.error.data);
     return payload.result;
   };

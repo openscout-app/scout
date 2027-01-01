@@ -220,7 +220,7 @@ describe("live watch streaming in runtime", () => {
       });
       expect(deltaIgnored).toBeNull();
 
-      ingestLiveTailEvent(toolEvent!);
+      ingestLiveTailEvent(toolEvent);
       expect(received).toHaveLength(1);
       expect(received[0]?.id).toBe("acp-live:antigravity:ag-session-42:1");
       expect(received[0]?.project).toBe("demo-repo");

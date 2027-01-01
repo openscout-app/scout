@@ -89,7 +89,7 @@ export type ProviderUsageFormatOptions = {
 
 export function providerLabel(id: string, label: string | null): string {
   const normalized = id.trim().toLowerCase();
-  if (PROVIDER_LABELS[normalized]) return PROVIDER_LABELS[normalized]!;
+  if (PROVIDER_LABELS[normalized]) return PROVIDER_LABELS[normalized];
   const source = label ?? id;
   return source
     .split(/[-_\s]+/u)

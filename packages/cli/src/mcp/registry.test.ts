@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,7 +66,7 @@ function copyFixtureRepo(fixture: string): void {
   }
 }
 
-function editJson(path: string, mutate: (value: any) => void): void {
+function editJson(path: string, mutate: (value: { profiles: { cli: string }; mcpServers: Record<string, { args?: string[]; env?: Record<string, string>; type?: string; url?: string }> }) => void): void {
   const value = JSON.parse(readFileSync(path, "utf8"));
   mutate(value);
   writeFileSync(path, JSON.stringify(value, null, 2));
@@ -180,19 +181,19 @@ test("rejects wrong package identity, wrong runtime/transport, reordered argv, u
   expect(validateRegistryServerDescriptor(wrongName, pkg).ok).toBe(false);
 
   const wrongPkg = structuredClone(server);
-  (wrongPkg.packages as Array<Record<string, unknown>>)[0]!.identifier = "openscout";
+  (wrongPkg.packages as Array<Record<string, unknown>>)[0].identifier = "openscout";
   expect(validateRegistryServerDescriptor(wrongPkg, pkg).ok).toBe(false);
 
   const wrongRuntime = structuredClone(server);
-  (wrongRuntime.packages as Array<Record<string, unknown>>)[0]!.runtimeHint = "npx";
+  (wrongRuntime.packages as Array<Record<string, unknown>>)[0].runtimeHint = "npx";
   expect(validateRegistryServerDescriptor(wrongRuntime, pkg).ok).toBe(false);
 
   const wrongStdioTransport = structuredClone(server);
-  (wrongStdioTransport.packages as Array<Record<string, unknown>>)[0]!.transport = { type: "sse" };
+  (wrongStdioTransport.packages as Array<Record<string, unknown>>)[0].transport = { type: "sse" };
   expect(validateRegistryServerDescriptor(wrongStdioTransport, pkg).ok).toBe(false);
 
   const reorderedArgs = structuredClone(server);
-  (reorderedArgs.packages as Array<Record<string, unknown>>)[0]!.packageArguments = [
+  (reorderedArgs.packages as Array<Record<string, unknown>>)[0].packageArguments = [
     { type: "named", name: "--profile", value: "default" },
     { type: "positional", value: "mcp" },
   ];
@@ -201,7 +202,7 @@ test("rejects wrong package identity, wrong runtime/transport, reordered argv, u
   expect(reorderedResult.errors.some((error) => error.includes('place positional "mcp" first'))).toBe(true);
 
   const unsupportedProfile = structuredClone(server);
-  (unsupportedProfile.packages as Array<Record<string, unknown>>)[0]!.packageArguments = [
+  (unsupportedProfile.packages as Array<Record<string, unknown>>)[0].packageArguments = [
     { type: "positional", value: "mcp" },
     { type: "named", name: "--profile", value: "nonexistent-group" },
   ];
@@ -210,14 +211,14 @@ test("rejects wrong package identity, wrong runtime/transport, reordered argv, u
   expect(profileResult.errors.some((error) => error.includes("Invalid MCP profile"))).toBe(true);
 
   const unknownFlag = structuredClone(server);
-  (unknownFlag.packages as Array<Record<string, unknown>>)[0]!.packageArguments = [
+  (unknownFlag.packages as Array<Record<string, unknown>>)[0].packageArguments = [
     { type: "positional", value: "mcp" },
     { type: "named", name: "--bogus-flag" },
   ];
   expect(validateRegistryServerDescriptor(unknownFlag, pkg).ok).toBe(false);
 
   const badEnvProfile = structuredClone(server);
-  (badEnvProfile.packages as Array<Record<string, unknown>>)[0]!.environmentVariables = [
+  (badEnvProfile.packages as Array<Record<string, unknown>>)[0].environmentVariables = [
     { name: "OPENSCOUT_MCP_PROFILE", value: "full,git" },
   ];
   expect(validateRegistryServerDescriptor(badEnvProfile, pkg).ok).toBe(false);
@@ -227,7 +228,7 @@ test("rejects wrong package identity, wrong runtime/transport, reordered argv, u
   expect(validateRegistryServerDescriptor(versionMismatch, pkg).ok).toBe(false);
 
   const packageVersionMismatch = structuredClone(server);
-  (packageVersionMismatch.packages as Array<Record<string, unknown>>)[0]!.version = "0.8.3";
+  (packageVersionMismatch.packages as Array<Record<string, unknown>>)[0].version = "0.8.3";
   expect(validateRegistryServerDescriptor(packageVersionMismatch, pkg).ok).toBe(false);
 });
 
@@ -335,7 +336,7 @@ test("in-process CLI runner returns 0 for clean checkout, 1 for bad server.json 
 });
 
 type Pkg = Record<string, unknown>;
-const stdioPackage = (server: Record<string, unknown>) => (server.packages as Pkg[])[0]!;
+const stdioPackage = (server: Record<string, unknown>) => (server.packages as Pkg[])[0];
 
 const SERVER_FIXTURES: Array<{
   name: string;
@@ -482,7 +483,7 @@ for (const fixture of SERVER_FIXTURES) {
       expect(result.ok).toBe(true);
     } else {
       expect(result.ok).toBe(false);
-      expect(result.errors.join("\n")).toMatch(fixture.match!);
+      expect(result.errors.join("\n")).toMatch(required(fixture.match, "fixture"));
     }
   });
 }
@@ -514,7 +515,7 @@ const PLUGIN_FIXTURES: Array<{ name: string; mutate: (root: string) => void; mat
     name: "stale environment profile in one generated config",
     mutate: (root) =>
       editJson(join(root, "plugins/claude-code/.mcp.json"), (config) => {
-        config.mcpServers["scout-local"].env.OPENSCOUT_MCP_PROFILE = "default,chat,routing,operator,apps";
+        required(config.mcpServers["scout-local"].env, "profile environment").OPENSCOUT_MCP_PROFILE = "default,chat,routing,operator,apps";
       }),
     match: /plugins\/claude-code\/\.mcp\.json: effective profile "default,chat,routing,operator,apps" .* is stale/,
   },

@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { BrokerRequestReceipts } from "../../../../runtime/src/broker-request-receipts.ts";
 import { sharedMcpDiagnosticsHeaders, probeSharedMcpServer } from "@openscout/runtime/extensions";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -38,7 +39,7 @@ function localDay(ms: number): string {
 
 /** Writes a thread's rollout where Codex files it, by the date in the thread id. */
 function writeRollout(home: string, threadId: string, lines: string[]): string {
-  const directory = join(home, "sessions", localDay(uuidV7Time(threadId)!));
+  const directory = join(home, "sessions", localDay(required(uuidV7Time(threadId), "uuidV")));
   mkdirSync(directory, { recursive: true });
   const rollout = join(directory, `rollout-2026-11-15T01-00-00-${threadId}.jsonl`);
   writeFileSync(rollout, lines.join("\n"));
@@ -67,7 +68,7 @@ function stubIdentity(overrides: Partial<PeerIdentity> = {}): (pid: number) => P
 
 /** A runtime that answers every request and records each POST body. */
 function recordingRuntime() {
-  const bodies: any[] = [];
+  const bodies: { caption: string; caller: { actorId: string; metadata: { sessionId: string; harness: string }; currentDirectory: string } }[] = [];
   const server = Bun.serve({
     port: 0, hostname: "127.0.0.1",
     fetch: async (request) => {
@@ -230,7 +231,7 @@ describe("shared tool definitions", () => {
   });
 
   test("contaminated launcher env never leaks into session_rename(self=true), show visibility (omitting options.env), or per-session identity", async () => {
-    const recorded: Array<{ path: string; body: any; signed: boolean }> = [];
+    const recorded: Array<{ path: string; body: { caption: string; caller: { actorId: string; currentDirectory: string } }; signed: boolean }> = [];
     const keyDir = mkdtempSync(join(tmpdir(), "scout-shared-attr-key-"));
     const keyPath = join(keyDir, "launcher.key");
     writeFileSync(keyPath, "a1".repeat(32), { mode: 0o600 });
@@ -326,7 +327,7 @@ describe("shared tool definitions", () => {
   test("concurrent calls on two connections each see their own session", async () => {
     // The runtime holds every request open and records what each call sent,
     // so calls from both connections are suspended at the same time.
-    const bodies: any[] = [];
+    const bodies: { caption: string; caller: { actorId: string; metadata: { sessionId: string; harness: string }; currentDirectory: string } }[] = [];
     let open = 0;
     let maxOpen = 0;
     const runtime = Bun.serve({
@@ -492,7 +493,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
     });
     const clients = await Promise.all([0, 1, 2].map(async () => {
       const client = new Client({ name: "test", version: "0" });
-      await client.connect(new StreamableHTTPClientTransport(new URL(handle!.url)));
+      await client.connect(new StreamableHTTPClientTransport(new URL(required(handle, "handle").url)));
       return client;
     }));
     const lists = await Promise.all(clients.map((c) => c.listTools()));
@@ -525,7 +526,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
         jsonrpc: "2.0", id: 1, method: "initialize",
         params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } },
       });
-      const session = { "mcp-session-id": initialized.headers.get("mcp-session-id")!, "mcp-protocol-version": "2025-06-18" };
+      const session = { "mcp-session-id": required(initialized.headers.get("mcp-session-id"), "initialized"), "mcp-protocol-version": "2025-06-18" };
       expect(await initialized.text()).toStartWith(": open\n\n");
       await rpc(handle.url, { jsonrpc: "2.0", method: "notifications/initialized" }, session);
 
@@ -537,15 +538,15 @@ describe.if(process.platform === "darwin")("shared server", () => {
       }, session);
       const response = await Promise.race([call, Bun.sleep(3_000).then(() => null)]);
       expect(response).not.toBeNull();
-      expect(response!.headers.get("content-type")).toStartWith("text/event-stream");
-      const reader = response!.body!.getReader();
+      expect(required(response, "response").headers.get("content-type")).toStartWith("text/event-stream");
+      const reader = required(response?.body, "body").getReader();
       const decoder = new TextDecoder();
       expect(decoder.decode((await reader.read()).value)).toBe(": open\n\n");
 
       release();
       let rest = "";
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) rest += decoder.decode(chunk.value);
-      const message = JSON.parse(rest.split("\n").find((line) => line.startsWith("data: "))!.slice("data: ".length));
+      const message = JSON.parse(required(rest.split("\n").find((line) => line.startsWith("data: ")), "rest").slice("data: ".length));
       expect(message).toMatchObject({ jsonrpc: "2.0", id: 2 });
     } finally {
       release();
@@ -575,16 +576,16 @@ describe.if(process.platform === "darwin")("shared server", () => {
       const { client } = await connectClient(handle.url);
       // Codex lists tools before any thread is known; that is process-scoped.
       expect((await client.listTools()).tools.length).toBeGreaterThan(0);
-      expect(handle.connections()[0]!.thread).toBeNull();
+      expect(handle.connections()[0].thread).toBeNull();
 
       await client.callTool({ name: "show", arguments: { path: "/work/shot.png", caption: "a" }, _meta: codexMeta(THREAD, "turn-2") });
-      const caller = runtime.bodies.at(-1).caller;
+      const caller = runtime.bodies[runtime.bodies.length - 1].caller;
       expect([caller.metadata.sessionId, caller.metadata.harness, caller.currentDirectory]).toEqual([THREAD, "codex", "/work/latest-turn"]);
 
-      const [listed] = await (await fetch(handle.url.replace("/mcp", "/sessions"), { headers: sharedMcpDiagnosticsHeaders(directory, handle.port, "/sessions") })).json() as any[];
+      const [listed] = await (await fetch(handle.url.replace("/mcp", "/sessions"), { headers: sharedMcpDiagnosticsHeaders(directory, handle.port, "/sessions") })).json() as Record<string, unknown>[];
       expect(listed).toMatchObject({ harness: "codex", sessionId: THREAD, cwd: "/work/latest-turn" });
       // The MCP session id authorizes requests; /sessions never shows it.
-      expect(JSON.stringify(listed)).not.toContain(handle.connections()[0]!.id);
+      expect(JSON.stringify(listed)).not.toContain(handle.connections()[0].id);
 
       // A call that names another thread is refused, and nothing reaches the runtime.
       const posts = runtime.bodies.length;
@@ -612,7 +613,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
       // The first call names a turn the rollout doesn't hold yet, so its
       // lookup is still waiting when the second call arrives.
       const first = Promise.allSettled([client.callTool({ name: "show", arguments: { path: "/work/a.png", caption: "a" }, _meta: codexMeta(THREAD, "turn-3") })]);
-      expect(await waitUntil(() => handle!.connections()[0]?.thread?.id === THREAD, 5_000)).toBe(true);
+      expect(await waitUntil(() => required(handle, "handle").connections()[0]?.thread?.id === THREAD, 5_000)).toBe(true);
       const second = Promise.allSettled([client.callTool({ name: "show", arguments: { path: "/work/b.png", caption: "b" }, _meta: codexMeta(OTHER_THREAD, "turn-b") })]);
       const secondResults = await second;
       appendFileSync(rollout, `${JSON.stringify({ type: "turn_context", payload: { turn_id: "turn-3", cwd: "/work/thread-a-3" } })}\n`);
@@ -620,7 +621,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
       expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
       expect(String((results[1] as PromiseRejectedResult).reason)).toMatch(/belongs to Codex thread/);
       expect(runtime.bodies.map((body) => [body.caller.metadata.sessionId, body.caller.currentDirectory])).toEqual([[THREAD, "/work/thread-a-3"]]);
-      expect(handle.connections()[0]!.thread!.id).toBe(THREAD);
+      expect(required(handle.connections()[0].thread, "handle").id).toBe(THREAD);
       await client.close();
     } finally {
       runtime.stop();
@@ -653,7 +654,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   test("a session id works only from the process that opened it", async () => {
     handle = await start({ log: () => {} });
     const { client } = await connectClient(handle.url);
-    const sessionId = handle.connections()[0]!.id;
+    const sessionId = handle.connections()[0].id;
     const script = `const r = await fetch(${JSON.stringify(handle.url)}, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": ${JSON.stringify(sessionId)} }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }); process.stdout.write(String(r.status));`;
     const other = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([
@@ -702,8 +703,8 @@ describe.if(process.platform === "darwin")("shared server", () => {
   test("drops an idle Codex connection; Codex gets 404 and starts over", async () => {
     handle = await start({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity() });
     const { client } = await connectClient(handle.url);
-    const sessionId = handle.connections()[0]!.id;
-    expect(await waitUntil(() => handle!.connections().length === 0, 3_000)).toBe(true);
+    const sessionId = handle.connections()[0].id;
+    expect(await waitUntil(() => required(handle, "handle").connections().length === 0, 3_000)).toBe(true);
     expect((await rpc(handle.url, { jsonrpc: "2.0", id: 9, method: "tools/list" }, { "mcp-session-id": sessionId })).status).toBe(404);
     // Still a client: it reconnects on its next call, so a draining server stays up for it.
     const stats = await (await fetch(handle.url.replace(/\/mcp$/, "/stats"), { headers: sharedMcpDiagnosticsHeaders(directory, handle.port, "/stats") })).json() as { clientPids: number[] };
@@ -818,7 +819,7 @@ describe("event stream opening", () => {
   test("a client that leaves cancels the transport's stream", async () => {
     let cancelled: unknown;
     const source = new ReadableStream<Uint8Array>({ cancel(reason) { cancelled = reason; } });
-    const reader = openEventStream(new Response(source, { headers: eventStream })).body!.getReader();
+    const reader = required(openEventStream(new Response(source, { headers: eventStream })).body, "openEventStream").getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toBe(": open\n\n");
     await reader.cancel("client left");
     expect(cancelled).toBe("client left");

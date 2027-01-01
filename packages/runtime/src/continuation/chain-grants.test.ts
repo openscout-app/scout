@@ -44,7 +44,7 @@ describe("chain grant walk", () => {
 
   test("a chain deeper than the walk looks is not covered", () => {
     const agents = Array.from({ length: 11 }, (_, index) => `a${index}`);
-    const flights = agents.slice(1).map((agent, index) => flight(agents[index]!, agent));
+    const flights = agents.slice(1).map((agent, index) => flight(agents[index], agent));
     const grants = [grant({ agentId: "a0" })];
     expect(findChainGrant(grants, view(flights), "a8", 2_000)?.path).toHaveLength(9);
     expect(findChainGrant(grants, view(flights), "a10", 2_000)).toBeNull();

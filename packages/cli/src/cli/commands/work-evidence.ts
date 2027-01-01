@@ -32,7 +32,7 @@ export async function workEvidence(cwd: string, workId: string, base: string, de
   const fields = raw.split("\0");
   const matches: string[] = [];
   for (let i = 0; i + 1 < fields.length && i < 400; i += 2) {
-    if (fields[i + 1]!.split("\n").some(line => line.trim() === workId)) matches.push(fields[i]!.trim());
+    if (fields[i + 1].split("\n").some(line => line.trim() === workId)) matches.push(fields[i].trim());
   }
   const commits = [];
   for (const sha of matches.slice(0, 20)) {

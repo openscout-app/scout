@@ -676,7 +676,7 @@ export class SpineBenchQueries {
     let truncatedByBytes = false;
 
     for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i]!;
+      const row = rows[i];
       assertSafeSeq("message.seq", row.seq, false);
       let itemJson = JSON.stringify(row);
       let itemBytes = Buffer.byteLength(itemJson, "utf8");
@@ -757,7 +757,7 @@ export class SpineBenchQueries {
     let truncatedByBytes = false;
 
     for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i]!;
+      const row = rows[i];
       assertSafeSeq("conversation.last_seq", row.last_seq, true);
       const itemJson = JSON.stringify(row);
       const itemBytes = Buffer.byteLength(itemJson, "utf8");
@@ -830,7 +830,7 @@ export class SpineBenchQueries {
     let truncatedByBytes = false;
 
     for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i]!;
+      const row = rows[i];
       assertSafeSeq("log.seq", row.seq, false);
       const key = `${row.coll}\u0000${row.id}`;
       let refOnly = false;
@@ -880,8 +880,8 @@ export class SpineBenchQueries {
           const sep = row.id.includes("\u0000") ? "\u0000" : ":";
           const parts = row.id.split(sep);
           if (parts.length >= 3) {
-            const requesterId = parts[0]!;
-            const operation = parts[1]!;
+            const requesterId = parts[0];
+            const operation = parts[1];
             const requestId = parts.slice(2).join(sep);
             const receipt = this.receiptLookupStmt.get(requesterId, operation, requestId);
             if (receipt) {

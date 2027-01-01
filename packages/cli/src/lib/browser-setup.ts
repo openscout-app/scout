@@ -50,8 +50,8 @@ export async function companionFolder(dryRun: boolean, guide?: (text: string) =>
   if (!override && companionBuilt(output)) return output;
   let root = cli;
   while (dirname(root) !== root && !existsSync(join(root, ".git"))) root = dirname(root);
-  const repository = NATIVE_CANDIDATE_SOURCE_REPOSITORIES[0]!;
-  const sibling = resolve(root, "..", repository.split("/").at(-1)!, "packages/browser-companion");
+  const repository = NATIVE_CANDIDATE_SOURCE_REPOSITORIES[0];
+  const sibling = resolve(root, "..", repository.slice(repository.lastIndexOf("/") + 1), "packages/browser-companion");
   let source = override ? resolve(override) : dirname(root) !== root && existsSync(sibling) ? sibling : "";
   if (source && companionBuilt(source)) return source;
   if (source && companionBuilt(join(source, "dist"))) return join(source, "dist");

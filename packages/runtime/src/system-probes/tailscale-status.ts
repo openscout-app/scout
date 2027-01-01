@@ -188,7 +188,7 @@ function isExplicitFilePath(candidate: string): boolean {
 function formatProbeError(error: unknown): string {
   if (error instanceof ProbeCommandError) {
     const stderr = error.stderr?.trim();
-    if (stderr) return stderr.split(/\r?\n/)[0]!;
+    if (stderr) return stderr.split(/\r?\n/)[0];
     return error.message;
   }
   return error instanceof Error ? error.message : String(error);

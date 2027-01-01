@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
+import { metadataRecord, parseJsonRecord, nestedRecord, readHeadBytes, discoveryDirectoryEntries } from "./transcript-files.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -18,7 +18,7 @@ import {
   resolveTailDiscoveryCutoffMs,
   resolveTailDiscoveryLimit,
 } from "./lifecycle-policy.js";
-import { formatToolCall, formatToolResult } from "./tool-format.js";
+import { clip, formatToolCall, formatToolResult } from "./tool-format.js";
 import { resolveTailThinkingMode } from "../user-config.js";
 import type {
   DiscoveredProcess,
@@ -37,7 +37,6 @@ function openReadonlySqlite(path: string): Database {
 }
 
 const SOURCE_NAME = "devin";
-const MAX_SUMMARY_LEN = 200;
 const HEAD_READ_BYTES = 8 * 1024;
 const SESSION_META_CACHE_LIMIT = 4;
 
@@ -52,14 +51,6 @@ type SessionDbCache = {
 };
 
 const sessionDbCache = new Map<string, SessionDbCache>();
-
-function discoveryCutoffMs(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryCutoffMs(scope);
-}
-
-function discoveryLimit(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryLimit(scope);
-}
 
 function defaultCliRoot(): string {
   return join(homedir(), ".local", "share", "devin", "cli");
@@ -110,47 +101,9 @@ export async function discoverDevinProcesses(): Promise<DiscoveredProcess[]> {
   return out;
 }
 
-function metadataRecord(value: unknown): JsonRecord | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as JsonRecord
-    : null;
-}
-
-function parseJsonRecord(text: string): JsonRecord | null {
-  try {
-    return metadataRecord(JSON.parse(text));
-  } catch {
-    return null;
-  }
-}
-
 function stringValue(record: JsonRecord | null | undefined, key: string): string | null {
   const value = record?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function nestedRecord(record: JsonRecord | null | undefined, key: string): JsonRecord | null {
-  return metadataRecord(record?.[key]);
-}
-
-function readFileHead(filePath: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, "r");
-    const buffer = new Uint8Array(HEAD_READ_BYTES);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-    return Buffer.from(buffer.subarray(0, bytesRead)).toString("utf8");
-  } catch {
-    return "";
-  } finally {
-    if (fd != null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
 }
 
 function sessionIdFromPath(filePath: string): string {
@@ -158,7 +111,7 @@ function sessionIdFromPath(filePath: string): string {
 }
 
 function peekSessionId(filePath: string): string | null {
-  const head = readFileHead(filePath);
+  const head = (readHeadBytes(filePath, HEAD_READ_BYTES)?.toString("utf8") ?? "");
   const match = /"session_id"\s*:\s*"([^"]+)"/u.exec(head);
   const sessionId = match?.[1]?.trim();
   return sessionId || null;
@@ -233,7 +186,7 @@ function loadSessionMetadata(dbPath: string): Map<string, DevinSessionMeta> {
 }
 
 function listRecentTranscriptFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   const entries = discoveryDirectoryEntries(root);
 
   const found: TranscriptFileStat[] = [];
@@ -251,7 +204,7 @@ function listRecentTranscriptFiles(root: string, scope: TailDiscoveryScope): Tra
   }
   return found
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, discoveryLimit(scope));
+    .slice(0, resolveTailDiscoveryLimit(scope));
 }
 
 function discoverDevinTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
@@ -271,11 +224,6 @@ function discoverDevinTranscripts(scope: TailDiscoveryScope): DiscoveredTranscri
       size: file.size,
     };
   });
-}
-
-function clip(text: string, max = MAX_SUMMARY_LEN): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 }
 
 function parseTimestamp(value: unknown): number | null {

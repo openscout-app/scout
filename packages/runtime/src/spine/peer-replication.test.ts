@@ -23,10 +23,10 @@ function makeKernel(nodeId = NODE): SpineKernel {
 
 afterEach(() => {
   while (kernels.length > 0) {
-    try { kernels.pop()!.close(); } catch {}
+    try { kernels.pop().close(); } catch {}
   }
   while (tempDirs.length > 0) {
-    try { rmSync(tempDirs.pop()!, { recursive: true, force: true }); } catch {}
+    try { rmSync(tempDirs.pop(), { recursive: true, force: true }); } catch {}
   }
 });
 
@@ -196,7 +196,7 @@ describe("peer change stream", () => {
     for (let i = 100; i <= 300; i++) putConversation(k, String(i), "shared");
     for (const id of ["100", "300"]) putMember(k, id, "a");
     const snapshot = peerSnapshotEntries(k.reader, NODE, k.reader.head().seq);
-    const first = snapshot.next().value!;
+    const first = snapshot.next().value;
     for (const id of ["100", "300"]) postMessage(k, "m" + id, id);
     const rows = [first, ...snapshot];
     expect(new Set(rows.filter(e => e.coll === "conversation").map(e => e.id)).size).toBe(201);
@@ -247,7 +247,7 @@ describe("peer change stream", () => {
     const handle = open(kernel);
     const { frames, reader } = await readFrames(handle.stream, (f) => f.some((x) => x.event === "snapshot-end"));
 
-    expect(frames[0]!.event).toBe("snapshot-begin");
+    expect(frames[0].event).toBe("snapshot-begin");
     expect(keys(frames, "snapshot").sort()).toEqual([
       "actor:agent-a",
       "conversation:c-shared",
@@ -256,7 +256,7 @@ describe("peer change stream", () => {
       `node:${NODE}`,
     ].sort());
     const head = kernel.reader.head();
-    const end = frames.find((f) => f.event === "snapshot-end")!;
+    const end = frames.find((f) => f.event === "snapshot-end");
     expect(end.id).toBe(`${head.storeId}:${head.storeEpoch}:${head.seq}`);
     expect(end.data.seq).toBe(head.seq);
 
@@ -264,7 +264,7 @@ describe("peer change stream", () => {
     postMessage(kernel, "m-shared-2", "c-shared");
     const live = await readFramesFrom(reader, (f) => f.some((x) => x.event === "change"));
     expect(keys(live, "change")).toEqual(["message:m-shared-2"]);
-    expect((live.find((f) => f.event === "change")!.data.record as { body: string }).body).toBe("body of m-shared-2");
+    expect((live.find((f) => f.event === "change").data.record as { body: string }).body).toBe("body of m-shared-2");
     handle.close();
   });
 
@@ -280,7 +280,7 @@ describe("peer change stream", () => {
     const handle = open(kernel, { after: head.seq, storeId: head.storeId, storeEpoch: head.storeEpoch });
     const { frames } = await readFrames(handle.stream, (f) => f.some((x) => x.event === "cursor" && x.data.seq === tail));
     expect(keys(frames, "change")).toEqual(["message:m-shared-2"]);
-    expect(frames.at(-1)!.event).toBe("cursor");
+    expect(frames.at(-1).event).toBe("cursor");
     handle.close();
   });
 
@@ -312,7 +312,7 @@ describe("peer change stream", () => {
     postMessage(kernel, "m-big", "c-shared", { body: big });
     const handle = open(kernel, { after: head.seq, storeId: head.storeId, storeEpoch: head.storeEpoch });
     const { frames } = await readFrames(handle.stream, (f) => f.some((x) => x.event === "change"));
-    expect((frames.find((f) => f.event === "change")!.data.record as { body: string }).body).toBe(big);
+    expect((frames.find((f) => f.event === "change").data.record as { body: string }).body).toBe(big);
     handle.close();
   });
 });
@@ -335,7 +335,7 @@ describe("peer mirror", () => {
   const store = { storeId: "store_b", storeEpoch: 1 };
   function begin(mirror: SpinePeerMirror, peer: string, ref: typeof store) {
     const enrollmentToken = mirror.enrollmentToken(peer);
-    const syncGen = mirror.beginSnapshot(peer, ref, { enrollmentToken, previous: mirror.readCursor(peer) })!;
+    const syncGen = mirror.beginSnapshot(peer, ref, { enrollmentToken, previous: mirror.readCursor(peer) });
     return { enrollmentToken, syncGen };
   }
 
@@ -394,7 +394,7 @@ describe("peer mirror", () => {
     expect(mirror.applyAdapterPage({ ...page, scope: "b", entries })).toBe(true);
     const abort = new AbortController();
     const stream = mirror.stream(abort.signal);
-    const original = entries[999]!;
+    const original = entries[999];
     expect(mirror.applyAdapterPage({ ...page, from: "1", to: "2", entries: [
       { ...original, op: "del", rev: 2 }, original, { ...original, rev: 3 },
     ] })).toBe(true);

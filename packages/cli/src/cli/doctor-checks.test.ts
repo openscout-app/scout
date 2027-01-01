@@ -1,3 +1,4 @@
+import { required } from "./errors.ts";
 import { createScoutCommandContext } from "./context.ts";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -122,8 +123,8 @@ test("native connected timeout remains inconclusive, while observed failure and 
     status: { reachable: true, healthOk: false, healthState: "timed_out", runtimeFreshness: { state: "current" } },
   } as unknown as Parameters<typeof doctorNativeCheck>[0];
   expect(doctorNativeCheck(report).state).toBe("inconclusive");
-  expect(doctorNativeCheck({ ...report, status: { ...report.status!, healthState: "degraded" } }).state).toBe("impaired");
-  expect(doctorNativeCheck({ ...report, status: { ...report.status!, runtimeFreshness: { ...report.status!.runtimeFreshness!, state: "stale" } } }).state).toBe("impaired");
+  expect(doctorNativeCheck({ ...report, status: { ...required(report.status, "report.status"), healthState: "degraded" } }).state).toBe("impaired");
+  expect(doctorNativeCheck({ ...report, status: { ...required(report.status, "report.status"), runtimeFreshness: { ...required(report.status?.runtimeFreshness, "runtimeFreshness"), state: "stale" } } }).state).toBe("impaired");
 });
 
 test("bridge doctor names dir and the rejected pair together without resolving or printing credentials", () => {

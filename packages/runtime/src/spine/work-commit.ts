@@ -54,7 +54,7 @@ import { createHash } from "node:crypto";
 import type { CollaborationEvent, WorkItemRecord } from "@openscout/protocol";
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import { fullLogKeyHeld, spineLogKey } from "./log-keys.js";
-import { SpineError } from "./types.js";
+import { requireSpineValue, SpineError } from "./types.js";
 import {
   canonicalWorkJson,
   resolveExpectedSpineRev,
@@ -368,7 +368,7 @@ function planChange(db: ControlPlaneSqliteDatabase, nodeId: string, change: Work
   const current = readWorkRow(db, id);
   const currentRev = current?.rev ?? 0;
   const mappedRev = change.expectedRevision === undefined ? undefined : resolveExpectedSpineRev(current, change.expectedRevision, id);
-  const expectedRev = change.expectedRev ?? mappedRev!;
+  const expectedRev = change.expectedRev ?? mappedRev;
   if (expectedRev !== currentRev) {
     throw new WorkCommitError(
       409,
@@ -393,7 +393,7 @@ function planChange(db: ControlPlaneSqliteDatabase, nodeId: string, change: Work
   for (const kind of WORK_EDGE_KINDS) {
     if (change[kind] === undefined) continue;
     const explicit = normalizeWorkEdgeSet(change[kind], kind);
-    if (edges[kind] !== undefined && !sameWorkEdgeSet(edges[kind]!, explicit)) {
+    if (edges[kind] !== undefined && !sameWorkEdgeSet(edges[kind], explicit)) {
       throw invalid(`Work ${id} supplies ${kind} twice with different targets.`, { id, kind });
     }
     edges[kind] = explicit;
@@ -437,7 +437,7 @@ function planReopens(
       now,
     };
     if (!reopensFeedbackTargets(context)) continue;
-    const source = planned.get(change.record.id)!;
+    const source = requireSpineValue(planned.get(change.record.id), "work plan");
     const targets = nextEdges(source).feedsBackTo;
     const records = new Map<string, WorkItemRecord>();
     for (const targetId of targets) {
@@ -461,11 +461,11 @@ function planReopens(
         summary: `Reopened by feedback from ${source.id}.`,
         metadata: { workSwarmFeedback: { fromWorkId: source.id, transition: context.transition } },
       });
-      const current = existing ? existing.current : readWorkRow(db, reopened.id)!;
+      const current = existing ? existing.current : readWorkRow(db, reopened.id);
       // Reopening never touches edges: the node arrays the decode restored only repeat work_edge.
       const { work } = encodeWorkRecord(reopened, {
         authorityNodeId: nodeId,
-        shareMode: existing?.work.shareMode ?? current!.shareMode,
+        shareMode: existing?.work.shareMode ?? requireSpineValue(current, "feedback target").shareMode,
       });
       if (existing) {
         existing.work = work;
@@ -474,7 +474,7 @@ function planReopens(
       } else {
         planned.set(reopened.id, {
           id: reopened.id,
-          expectedRev: current!.rev,
+          expectedRev: requireSpineValue(current, "feedback target").rev,
           current,
           work,
           edges: {},
@@ -525,7 +525,7 @@ function writePlan(
       if (error instanceof Error && /UNIQUE constraint failed: log\.idem/.test(error.message)) throw expired();
       throw error;
     }
-    lastSeq = db.query<{ seq: number }>(LAST_SEQ_SQL).get()!.seq;
+    lastSeq = requireSpineValue(db.query<{ seq: number }>(LAST_SEQ_SQL).get(), "seq").seq;
   };
 
   const works: WorkCommitWorkResult[] = [];
@@ -543,7 +543,7 @@ function writePlan(
   for (const { plan, edgeKinds } of decisions) {
     for (const kind of edgeKinds) {
       db.query(DELETE_EDGE_SET_SQL).run(plan.id, kind);
-      for (const target of plan.edges[kind]!) db.query(INSERT_EDGE_SQL).run(plan.id, kind, target);
+      for (const target of requireSpineValue(plan.edges[kind], "edge set")) db.query(INSERT_EDGE_SQL).run(plan.id, kind, target);
     }
   }
   const eventIds: string[] = [];
@@ -563,15 +563,15 @@ function writePlan(
     eventIds,
     reopenedWorkIds: decisions.filter(({ plan }) => plan.reopened).map(({ plan }) => plan.id),
   };
-  const receiptSeq = lastSeq ?? db.query<{ seq: number }>(HEAD_SEQ_SQL).get()!.seq;
+  const receiptSeq = lastSeq ?? requireSpineValue(db.query<{ seq: number }>(HEAD_SEQ_SQL).get(), "seq").seq;
   db.query(RECEIPT_INSERT_SQL).run(
     context.receiptRequester,
     WORK_COMMIT_OPERATION,
     context.idem,
     context.intentHash,
     receiptSeq,
-    works[0]!.id,
-    works[0]!.rev,
+    works[0].id,
+    works[0].rev,
     JSON.stringify(result),
     Date.now(),
   );
@@ -639,7 +639,7 @@ export function applyWorkMigrationPreflightInTx(db: ControlPlaneSqliteDatabase):
   db.query("INSERT INTO work_migration (singleton, phase) VALUES (1, ?1) ON CONFLICT(singleton) DO NOTHING")
     .run(WORK_MIGRATION_INITIAL_PHASE);
   const state = readWorkMigrationState(db);
-  const workRows = db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work").get()!.n;
+  const workRows = requireSpineValue(db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work").get(), "n").n;
   const nestedEdgeWorkIds = db.query<{ id: string }>(
     `SELECT id FROM work WHERE json_type(data_json,'$.metadata.workSwarmNode.needs') IS NOT NULL
       OR json_type(data_json,'$.metadata.workSwarmNode.feedsBackTo') IS NOT NULL ORDER BY id`,
@@ -647,7 +647,7 @@ export function applyWorkMigrationPreflightInTx(db: ControlPlaneSqliteDatabase):
   const danglingEdgeSourceIds = db.query<{ id: string }>(
     "SELECT DISTINCT source_id AS id FROM work_edge WHERE source_id NOT IN (SELECT id FROM work) ORDER BY source_id",
   ).all().map((row) => row.id);
-  const legacyMapRows = db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work_legacy_map").get()!.n;
+  const legacyMapRows = requireSpineValue(db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work_legacy_map").get(), "n").n;
   return {
     ...state,
     schemaVersion,
@@ -772,7 +772,7 @@ export function setWorkMigrationPhaseInTx(
     throw invalid("reverseWatermark is recorded only when entering or staying in rolled_back.", { nextPhase });
   }
   if (nextPhase === "rolled_back") {
-    const head = db.query<{ seq: number }>(HEAD_SEQ_SQL).get()!.seq;
+    const head = requireSpineValue(db.query<{ seq: number }>(HEAD_SEQ_SQL).get(), "seq").seq;
     const next = opts.reverseWatermark === undefined
       ? (from === "rolled_back" ? current.reverseWatermark : head)
       : assertWatermark(opts.reverseWatermark, "reverseWatermark");

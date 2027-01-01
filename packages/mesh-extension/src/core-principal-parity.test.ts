@@ -23,8 +23,11 @@ const cases: Record<string, Record<string, unknown>> = {
 const EXTERNAL_SESSION_TOOLS = new Set(["session_attach", "session_get", "session_poll", "session_ack"]);
 const actorTools = new Set(["session_attach", "session_get", "session_poll", "session_ack", "whoami",
   "feedback_send", "message_inbox", "broker_feed", "reply", "ask", "work_update", "work_move", "work_review"]);
-function stdioIdentity(name: string, calls: any[], result: any): unknown {
-  if (name === "whoami") return result.structuredContent?.defaultSenderId;
+type Input = Record<string, unknown> & { reporter?: { agentId: string }; principal?: McpEventPrincipal; caller?: { actorId: string } };
+type HttpCall = { path: string; query: Record<string, string>; body: Input };
+type Result = Awaited<ReturnType<Client["callTool"]>>;
+function stdioIdentity(name: string, calls: Input[], result: Result): unknown {
+  if (name === "whoami") return (result.structuredContent as Input | undefined)?.defaultSenderId;
   const input = calls[0];
   if (EXTERNAL_SESSION_TOOLS.has(name)) return input?.ownerId;
   if (name === "feedback_send") return input?.reporter?.agentId;
@@ -33,8 +36,8 @@ function stdioIdentity(name: string, calls: any[], result: any): unknown {
   if (name === "work_update" || name === "work_move" || name === "work_review") return input?.actorId;
   return input?.senderId;
 }
-function httpIdentity(name: string, calls: any[], result: any): unknown {
-  if (name === "whoami") return result.structuredContent?.defaultSenderId;
+function httpIdentity(name: string, calls: HttpCall[], result: Result): unknown {
+  if (name === "whoami") return (result.structuredContent as Input | undefined)?.defaultSenderId;
   if (EXTERNAL_SESSION_TOOLS.has(name)) return calls[0]?.body?.ownerId;
   if (name === "feedback_send") return calls[0]?.body?.principal?.agentId;
   if (name === "message_inbox") return calls[0]?.query?.participantId;
@@ -43,7 +46,7 @@ function httpIdentity(name: string, calls: any[], result: any): unknown {
   if (name === "reply") return calls.find(c => c.path === "/v1/messages/reply")?.body?.senderId;
   return calls.find(c => c.path === "/v1/deliver")?.body?.caller?.actorId;
 }
-async function connect(server: any) {
+async function connect(server: Pick<ReturnType<CoreHttpAdapter["server"]>, "connect">) {
   const client = new Client({ name: "principal-parity", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(a), server.connect(b)]);
@@ -54,7 +57,7 @@ test("all core SDK tools retain authenticated identity across HTTP and relay-con
   expect(Object.keys(cases).sort()).toEqual([...SCOUT_MCP_CORE_TOOL_NAMES].sort());
   for (const actor of ["principal-a", "principal-b"]) {
     const principal: McpEventPrincipal = { kind: actor === "principal-a" ? "oauth" : "agent_token", ...(actor === "principal-a" ? { userId: "user-a" } : {}), id: `identity-${actor}`, ownerKey: `owner-${actor}`, node: "fixture-node", agentId: actor };
-    const httpCalls: any[] = [], stdioCalls: any[] = [];
+    const httpCalls: HttpCall[] = [], stdioCalls: Input[] = [];
     const snapshot = { agents: { target: { id: "target", displayName: "target" } }, actors: {},
       conversations: { c: { id: "c", participantIds: [actor, "target"], visibility: "private" } }, messages: { m: { id: "m", actorId: "target", conversationId: "c" } },
       flights: {}, collaborationRecords: { w: { id: "w", kind: "work_item", title: "Work", state: "open", ownerId: actor, nextMoveOwnerId: actor, createdById: actor, createdAt: 1, updatedAt: 1 } } };
@@ -63,7 +66,7 @@ test("all core SDK tools retain authenticated identity across HTTP and relay-con
       const body = request.method === "GET" ? { path: new URL(request.url).pathname } : await request.json(); stdioCalls.push(body); return Response.json({ sessionId: "s", ok: true });
     } });
     const origin = `http://127.0.0.1:${broker.port}`;
-    const record = (result: any) => async (input: any) => { stdioCalls.push(input); return result; };
+    const record = (result: unknown) => async (input: Input) => { stdioCalls.push(input); return result; };
     const stdio = createScoutMcpServer({ defaultCurrentDirectory: "/fixture", env: { OPENSCOUT_BROKER_URL: origin, OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "0" },
       toolFilter: name => SCOUT_MCP_CORE_TOOL_NAMES.includes(name as never),
       // This is the same identity binding used by the relay's factory caller:
@@ -84,10 +87,10 @@ test("all core SDK tools retain authenticated identity across HTTP and relay-con
         reviewWorkMove: record({ status: "confirmed", station: "done" }),
         retryWorkItem: record({ workId: "w", attempt: 1, requestId: "r", invocationId: "i", flightId: "f" }),
         readWorkLifecycles: record({ lifecycles:[{lifecycle:{id:"default",name:"Default",version:1,stations:[{id:"doing",name:"Doing",state:"working"}]}}],position:{workId:"w",lifecycleId:"default",station:"doing",stationName:"Doing",state:"working",reviewPending:false,revision:1,next:[]}, moves: [] }),
-      } as any,
+      } as unknown as NonNullable<Parameters<typeof createScoutMcpServer>[0]>["dependencies"],
     });
-    const http = new CoreHttpAdapter({ principal, currentDirectory: "/fixture", client: new RuntimeHttpClient({ brokerUrl: origin, fetch: (async (input: any, init: any) => {
-      const url = new URL(input), body = init.body ? JSON.parse(init.body) : undefined;
+    const http = new CoreHttpAdapter({ principal, currentDirectory: "/fixture", client: new RuntimeHttpClient({ brokerUrl: origin, fetch: (async (input: URL, init: RequestInit = {}) => {
+      const url = new URL(input), body = init.body ? JSON.parse(String(init.body)) : undefined;
       httpCalls.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), body });
       const result = url.pathname === "/v1/snapshot" ? snapshot : url.pathname === "/v1/node" ? { nodeId: "fixture-node", capabilities: ["ask-reply/1"] }
         : url.pathname.endsWith("/collect") ? { id: "r", status: "saved" } : url.pathname === "/v1/messages" && !body ? []

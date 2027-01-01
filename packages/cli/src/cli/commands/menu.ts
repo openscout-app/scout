@@ -25,7 +25,6 @@ import {
   SCOUT_DESK_BUNDLE_ID,
   SCOUT_DESK_EXECUTABLE_NAME,
   SCOUT_DESK_HELPER_NAME,
-  SCOUT_DESK_HELPER_NAMES,
   SCOUT_DESKTOP_APP_NAMES,
   scoutDesktopHelperPaths,
 } from "../../lib/host/app-identity.ts";

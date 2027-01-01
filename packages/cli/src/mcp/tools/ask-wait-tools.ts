@@ -130,7 +130,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
   ): Promise<RadarTargetHint | null> {
     if (ctx.remotePrincipal) return null;
     if (ctx.deps.scoutAskHandler !== defaultScoutAskHandler && !ctx.hasCustomBrokerSectionDeps) return null;
-    if (!ctx.deps.readSessionRadar) return null;
+    const { readSessionRadar } = ctx.deps;
+    if (!readSessionRadar) return null;
     const rawAgent = targetAgentId?.trim() || "";
     const bareAgent = rawAgent.split(".")[0] || "";
     const rawSession = targetSessionId?.trim().replace(/^session:/i, "") || "";
@@ -145,7 +146,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       radarCache,
       "local-radar",
       RADAR_HINT_TTL_MS,
-      async () => (await ctx.deps.readSessionRadar!({ limit: 80 }, env)).sessions ?? [],
+      async () => (await readSessionRadar({ limit: 80 }, env)).sessions ?? [],
       false,
       4,
     ).catch(() => null);
@@ -415,8 +416,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       const effectiveProfile = profile ?? promotedProfile ?? undefined;
       const targetTo = promotedProfile ? undefined : rawTargetTo;
       const harness = normalizeScoutLaunchableHarness(inputHarness) ?? undefined;
-      const shouldResolveRole = Boolean(
-        role?.trim()
+      const requestedRole = role?.trim();
+      const shouldResolveRole = requestedRole
         && !targetTo
         && !runtime
         && !harness
@@ -424,14 +425,13 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         && !operator
         && !ref
         && !predecessor
-        && !channel,
-      );
+        && !channel;
       const crewResolution = shouldResolveRole
         ? await (ctx.deps.resolveCrewRole ?? ((r, o) => resolveCliCrewRoleForAsk(r, {
             currentDirectory: o.currentDirectory,
             env: o.env,
             loadMeshOverview: ctx.deps.loadMeshOverview,
-          })))(role!.trim(), {
+          })))(requestedRole, {
             currentDirectory: resolvedCurrentDirectory,
             env: ctx.call().env,
           })
@@ -626,6 +626,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       let transientFallbackTrigger: unknown = null;
       let outcomeUncertain = false;
       if (!structuredContent) {
+        const requesterSessionId = resolveExplicitSessionId(ctx.call().env);
         const askCommand: ScoutAskCommand = {
           requestId: effectiveRequestId,
           ...(runContract ? { runContract } : {}),
@@ -674,7 +675,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           ...(workItem ? { workItem } : {}),
           ...(labels ? { labels } : {}),
           ...(channel ? { channel } : {}),
-          ...(resolveExplicitSessionId(ctx.call().env) ? { requesterSessionId: resolveExplicitSessionId(ctx.call().env)! } : {}),
+          ...(requesterSessionId ? { requesterSessionId } : {}),
           ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
           ...(resolvedReplyToSessionHarness ? { replyToSessionHarness: resolvedReplyToSessionHarness } : {}),
           ...(resolvedReplyToRootSessionId ? { replyToRootSessionId: resolvedReplyToRootSessionId } : {}),
@@ -689,8 +690,9 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           } : undefined,
         };
         const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(brokerUrl, askCommand);
-        const reconcileReceipt = ctx.deps.reconcileRequestReceipt
-          ? () => ctx.deps.reconcileRequestReceipt!(effectiveRequestId, resolveReconcileRequesterId())
+        const { reconcileRequestReceipt } = ctx.deps;
+        const reconcileReceipt = reconcileRequestReceipt
+          ? () => reconcileRequestReceipt(effectiveRequestId, resolveReconcileRequesterId())
           : ctx.deps.scoutAskHandler === defaultScoutAskHandler
             ? () => recoverScoutAskRequestReceipt(brokerUrl, {
                 requestId: effectiveRequestId,
@@ -1010,7 +1012,6 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
     const channelName = hint.channel
       ?? (targetId?.startsWith("channel:") ? targetId.slice("channel:".length) : null);
     const flightId = receipt.ids.flightId ?? null;
-    const isFlightless = !flightId && receipt.ok;
 
     const resolvedHarnessRaw = isOperator
       ? "scout"
@@ -1052,6 +1053,11 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       ?? (hDisplay ? `${hDisplay} session` : null)
       ?? "Scout";
 
+    const common = {
+      project, harness: resolvedHarnessRaw, host, since: now,
+      lead: null, wait: null, parts: [], questions: [], latest: [],
+      workUrl: followArtifacts.links.work,
+    };
     if (!receipt.ok) {
       const errLine = receipt.state === "ambiguous"
         ? (receipt.candidates?.length
@@ -1059,32 +1065,23 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           : "Ambiguous target")
         : firstSentence(receipt.next?.reason ?? receipt.error?.message, 96) ?? "Not sent";
       return {
+        ...common,
         key: `failed:${receipt.ids.messageId ?? now}`,
         flightId: null,
         kind: "task",
         title: cleanTitle(hint.workTitle) ?? recipientTitle,
         name: shortAgent && shortAgent !== recipientTitle ? shortAgent : null,
         actor: actor && actor !== recipientTitle ? actor : null,
-        project,
-        harness: resolvedHarnessRaw,
-        host,
         mark: "failed",
         status: errLine,
-        lead: null,
         onYou: false,
-        since: now,
         canCancel: false,
-        wait: null,
         said: (receipt.next?.reason ?? receipt.error?.message)?.slice(0, 600) ?? null,
-        parts: [],
-        questions: [],
-        latest: [],
-        workUrl: followArtifacts.links.work,
         followUrl: followArtifacts.followUrl,
       };
     }
 
-    if (isFlightless) {
+    if (!flightId) {
       const msgKey = `note:${receipt.ids.messageId ?? `${now}-${Math.random().toString(36).slice(2, 7)}`}`;
       const preview = firstSentence(hint.body, 76);
       const status = hint.cancel
@@ -1099,27 +1096,18 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
                 ? "Posted"
                 : "FYI sent";
       return {
+        ...common,
         key: msgKey,
         flightId: null,
         kind: "note",
         title: recipientTitle,
         name: shortAgent && shortAgent !== recipientTitle ? shortAgent : null,
         actor: actor && actor !== recipientTitle ? actor : null,
-        project,
-        harness: resolvedHarnessRaw,
-        host,
         mark: hint.cancel ? "cancelled" : "done",
         status,
-        lead: null,
         onYou: false,
-        since: now,
         canCancel: false,
-        wait: null,
         said: hint.cancel ? null : (hint.body?.trim().slice(0, 600) || null),
-        parts: [],
-        questions: [],
-        latest: [],
-        workUrl: followArtifacts.links.work,
         followUrl: followArtifacts.links.observe ?? followArtifacts.links.chat ?? followArtifacts.followUrl,
       };
     }
@@ -1145,27 +1133,18 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             : "Sent";
 
     return {
-      key: flightId!,
+      ...common,
+      key: flightId,
       flightId,
       kind: "task",
       title: taskTitle,
       name: shortAgent && shortAgent !== taskTitle ? shortAgent : null,
       actor: actor && actor !== taskTitle ? actor : null,
-      project,
-      harness: resolvedHarnessRaw,
-      host,
       mark,
       status,
-      lead: null,
       onYou: isOperator && mark === "waiting",
-      since: now,
       canCancel: mark === "starting" && !isOperator,
-      wait: null,
       said: mark === "done" ? (receipt.reply?.trim().slice(0, 600) || null) : null,
-      parts: [],
-      questions: [],
-      latest: [],
-      workUrl: followArtifacts.links.work,
       followUrl: followArtifacts.followUrl,
     };
   }
@@ -1284,7 +1263,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       senderId,
       targetSessionId,
       targetAgentId,
-      targetLabel,
+      targetLabel = "",
       replyToSessionId,
       labels,
       workItem,
@@ -1571,7 +1550,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           senderId: resolvedSenderId,
           targetAgentId: null,
           targetSessionId: null,
-          targetLabel: targetLabel!.trim(),
+          targetLabel: targetLabel.trim(),
           replyToSessionId: resolvedReplyToSessionId ?? null,
           usedBroker: true,
           awaited: shouldAwait,
@@ -1585,7 +1564,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           flightId: null,
           output: null,
           unresolvedTargetId: null,
-          unresolvedTargetLabel: targetLabel!.trim(),
+          unresolvedTargetLabel: targetLabel.trim(),
           workItem: null,
           workId: null,
           workUrl: null,
@@ -1602,7 +1581,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
 
       const result = await ctx.deps.askQuestion({
         senderId: resolvedSenderId,
-        targetLabel: targetLabel!.trim(),
+        targetLabel: targetLabel.trim(),
         body,
         workItem,
         channel,
@@ -1649,7 +1628,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             currentDirectory: resolvedCurrentDirectory,
             senderId: resolvedSenderId,
             targetAgentId: result.flight.targetAgentId ?? null,
-            targetLabel: targetLabel!.trim(),
+            targetLabel: targetLabel.trim(),
             conversationId: result.conversationId ?? null,
             messageId: result.messageId ?? null,
             bindingRef: result.bindingRef ? `ref:${result.bindingRef}` : null,
@@ -1674,7 +1653,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         senderId: resolvedSenderId,
         targetAgentId: result.flight?.targetAgentId ?? null,
         targetSessionId: null,
-        targetLabel: targetLabel!.trim(),
+        targetLabel: targetLabel.trim(),
         replyToSessionId: resolvedReplyToSessionId ?? null,
         usedBroker: result.usedBroker,
         awaited: shouldAwait,

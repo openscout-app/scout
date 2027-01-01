@@ -588,26 +588,18 @@ function normalizeBaseUrl(baseUrl: string): string {
   }
 }
 
-function requestHeaders(options: ScoutBrokerJsonRequestOptions<any>): Record<string, string> {
+function requestHeaders(options: ScoutBrokerJsonRequestOptions<unknown>): Record<string, string> {
   const headers: Record<string, string> = {
     accept: "application/json",
     ...(options.headers ?? {}),
   };
-  if (options.body !== undefined && !("content-type" in lowercaseKeys(headers))) {
+  if (options.body !== undefined && !Object.keys(headers).some(key => key.toLowerCase() === "content-type")) {
     headers["content-type"] = "application/json";
   }
   return headers;
 }
 
-function lowercaseKeys(value: Record<string, string>): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const key of Object.keys(value)) {
-    result[key.toLowerCase()] = value[key] ?? "";
-  }
-  return result;
-}
-
-function requestBody(options: ScoutBrokerJsonRequestOptions<any>): string | undefined {
+function requestBody(options: ScoutBrokerJsonRequestOptions<unknown>): string | undefined {
   return options.body === undefined ? undefined : JSON.stringify(options.body);
 }
 

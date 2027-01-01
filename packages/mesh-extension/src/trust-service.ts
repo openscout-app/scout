@@ -180,7 +180,7 @@ export async function resolveMeshEnrollPeerUrls(
     throw new Error(`peer "${trimmed}" matches multiple mesh nodes (${ids}); pass the node ID or full URL`);
   }
   if (matches.length === 1) {
-    const urls = httpMeshUrlsForNode(matches[0]!);
+    const urls = httpMeshUrlsForNode(matches[0]);
     if (urls.length > 0) {
       return urls;
     }
@@ -219,33 +219,14 @@ export async function readMeshTrustedPeers(
   return { peers: payload.peers, held: Array.isArray(payload.held) ? payload.held : [] };
 }
 
-export async function revokeMeshTrustedPeer(
-  brokerUrl: string,
-  keyId: string,
-  fetchImpl: MeshTrustFetch = runtimeFetch,
-): Promise<void> {
-  await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/trust/revoke"), {
-    method: "POST",
-    body: { keyId },
-  });
-}
-
-/** Take a key off hold so the runtime can send under it again — `scout mesh restore`. */
-export async function restoreMeshTrustedPeer(
-  brokerUrl: string,
-  keyId: string,
-  fetchImpl: MeshTrustFetch = runtimeFetch,
-): Promise<void> {
-  await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/trust/restore"), {
-    method: "POST",
-    body: { keyId },
-  });
+export async function changeMeshPeerTrust(brokerUrl: string, action: "revoke" | "restore", keyId: string): Promise<void> {
+  await requestJson(runtimeFetch, brokerUrlFor(brokerUrl, `/v1/trust/${action}`), { method: "POST", body: { keyId } });
 }
 
 /** Adjust an existing peer's tier (and optionally label) — `scout mesh grant`. */
 export async function grantMeshTrustedPeer(
   brokerUrl: string,
-  input: { keyId: string; tier: TrustedPeerTier; label?: string },
+  input: { keyId: string; tier: TrustedPeerTier; label?: string } | MeshEnrollmentHandshake["grant"] & { tier: TrustedPeerTier },
   fetchImpl: MeshTrustFetch = runtimeFetch,
 ): Promise<TrustedPeerRecord> {
   const payload = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/trust/grant"), {
@@ -593,9 +574,5 @@ export async function confirmMeshEnrollment(
       );
     }
   }
-  const payload = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/trust/grant"), {
-    method: "POST",
-    body: { ...handshake.grant, tier: handshake.tier },
-  }) as { peer: TrustedPeerRecord };
-  return payload.peer;
+  return grantMeshTrustedPeer(brokerUrl, { ...handshake.grant, tier: handshake.tier }, fetchImpl);
 }

@@ -404,7 +404,7 @@ export function evaluatePrincipalAccess(policies: readonly PrincipalPolicy[], pr
       if (!rule.actions.includes(target.action)) continue;
       // An unknown fact cannot satisfy an allow or be used to evade a deny.
       if (!dimensions.every(([list, key]) => !rule[list] || (resolved[key] === undefined
-        ? rule.effect === "deny" : rule[list]!.includes(resolved[key]!)))) continue;
+        ? rule.effect === "deny" : rule[list].includes(resolved[key])))) continue;
       if (rule.effect === "deny") return "deny";
       allowed = true;
     }

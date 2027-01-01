@@ -4,7 +4,7 @@ import { RoutingStore, readRoutingBrokerSource, refreshRoutingIndex, resolveRout
 import type { ObservedSessionRadarRow } from "@openscout/protocol";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
 
 export const ROUTE_HELP = `scout where — advisory local topic routing (does not dispatch or report live status)
@@ -24,17 +24,17 @@ export function parseRouteCommand(args: string[]) {
   const options: { machine?: string; kind?: RouteKind; explain?: boolean; full?: boolean; outcome?: "used" | "corrected" | "rejected"; target?: string; correctedTo?: string } = {};
   const text: string[] = [];
   let command = "query";
-  if (["index", "status", "feedback"].includes(args[0] ?? "")) command = args[0]!;
+  if (["index", "status", "feedback"].includes(args[0] ?? "")) command = args[0];
   const rest = command === "query" ? args : args.slice(1);
   for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i]!;
+    const arg = rest[i];
     if (arg === "--") { text.push(...rest.slice(i + 1)); break; }
     if (arg === "--explain" && command === "query") { options.explain = true; continue; }
     if (arg === "--full" && command === "index") { options.full = true; continue; }
     if (!arg.startsWith("-")) { text.push(arg); continue; }
     const [flag, ...inline] = arg.split("=");
     const valid = command === "query" ? ["--machine", "--kind"] : command === "feedback" ? ["--outcome", "--target", "--corrected-to"] : [];
-    if (!valid.includes(flag!)) throw new ScoutCliError(`Unexpected where option: ${arg}`);
+    if (!valid.includes(flag)) throw new ScoutCliError(`Unexpected where option: ${arg}`);
     const value = (inline.length ? inline.join("=") : rest[++i])?.trim();
     if (!value || value.startsWith("--")) throw new ScoutCliError(`Missing value for ${flag}`);
     if (flag === "--machine") options.machine = value;
@@ -148,7 +148,7 @@ export async function runRouteCommand(context: ScoutCommandContext, args: string
     } else if (command === "status") {
       context.output.writeValue(routingStatus(store), (r) => JSON.stringify(r, null, 2));
     } else if (command === "feedback") {
-      store.feedback({ query, outcome: options.outcome!, chosenTarget: options.target, correctedTo: options.correctedTo });
+      store.feedback({ query, outcome: required(options.outcome, "options.outcome"), chosenTarget: options.target, correctedTo: options.correctedTo });
       context.output.writeValue({ recorded: true }, () => "Where feedback recorded.");
     } else {
       const resolved = resolveRoute(store, query, options);

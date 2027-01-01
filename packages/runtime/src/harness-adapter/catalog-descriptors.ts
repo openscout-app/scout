@@ -65,75 +65,27 @@ export interface BrokerRuntimeProfile {
   execution: InvocationExecutionPreference & { session: "new" };
 }
 
+function profile(
+  id: ScoutReservedRuntimeProfileId, displayName: string, harness: AgentHarness,
+  supportsReasoningEffort: boolean, model?: string,
+): BrokerRuntimeProfile {
+  return { id, displayName, supportsReasoningEffort, execution: { harness, ...(model ? { model } : {}), session: "new" } };
+}
+
 export const BROKER_RUNTIME_PROFILES: Readonly<
   Record<ScoutReservedRuntimeProfileId, BrokerRuntimeProfile>
 > = {
-  antigravity: {
-    id: "antigravity",
-    displayName: "Antigravity",
-    supportsReasoningEffort: true,
-    execution: { harness: "antigravity", session: "new" },
-  },
-  carbon: {
-    id: "carbon",
-    displayName: "Carbon",
-    supportsReasoningEffort: true,
-    execution: { harness: "antigravity", model: "gemini-4-carbon", session: "new" },
-  },
-  neon: {
-    id: "neon",
-    displayName: "Neon",
-    supportsReasoningEffort: true,
-    execution: { harness: "antigravity", model: "gemini-4-neon", session: "new" },
-  },
-  fable: {
-    id: "fable",
-    displayName: "Fable",
-    supportsReasoningEffort: true,
-    execution: { harness: "claude", model: "fable", session: "new" },
-  },
-  kimi: {
-    id: "kimi",
-    displayName: "Kimi",
-    supportsReasoningEffort: false,
-    execution: { harness: "kimi", session: "new" },
-  },
-  grok: {
-    id: "grok",
-    displayName: "Grok",
-    supportsReasoningEffort: false,
-    execution: { harness: "grok", session: "new" },
-  },
-  opus: {
-    id: "opus",
-    displayName: "Opus",
-    supportsReasoningEffort: true,
-    execution: { harness: "claude", model: "opus", session: "new" },
-  },
-  oc: {
-    id: "oc",
-    displayName: "OpenCode",
-    supportsReasoningEffort: false,
-    execution: { harness: "opencode", session: "new" },
-  },
-  opencode: {
-    id: "opencode",
-    displayName: "OpenCode",
-    supportsReasoningEffort: false,
-    execution: { harness: "opencode", session: "new" },
-  },
-  deepseek: {
-    id: "deepseek",
-    displayName: "DeepSeek Flash",
-    supportsReasoningEffort: false,
-    execution: { harness: "opencode", model: "opencode-go/deepseek-v4.1-flash", session: "new" },
-  },
-  dsf: {
-    id: "dsf",
-    displayName: "DeepSeek Flash",
-    supportsReasoningEffort: false,
-    execution: { harness: "opencode", model: "opencode-go/deepseek-v4.1-flash", session: "new" },
-  },
+  antigravity: profile("antigravity", "Antigravity", "antigravity", true),
+  carbon: profile("carbon", "Carbon", "antigravity", true, "gemini-4-carbon"),
+  neon: profile("neon", "Neon", "antigravity", true, "gemini-4-neon"),
+  fable: profile("fable", "Fable", "claude", true, "fable"),
+  kimi: profile("kimi", "Kimi", "kimi", false),
+  grok: profile("grok", "Grok", "grok", false),
+  opus: profile("opus", "Opus", "claude", true, "opus"),
+  oc: profile("oc", "OpenCode", "opencode", false),
+  opencode: profile("opencode", "OpenCode", "opencode", false),
+  deepseek: profile("deepseek", "DeepSeek Flash", "opencode", false, "opencode-go/deepseek-v4.1-flash"),
+  dsf: profile("dsf", "DeepSeek Flash", "opencode", false, "opencode-go/deepseek-v4.1-flash"),
 };
 
 export const CODEX_EXECUTABLE_BINARY_NAME = "codex";
@@ -151,7 +103,7 @@ export const DEFAULT_HARNESS_CATALOG_SUPPORT: HarnessCatalogSupport = {
   tunnels: false,
   onboarding: true,
 };
-const DEFAULT_SUPPORT = DEFAULT_HARNESS_CATALOG_SUPPORT;
+const CLI_SUPPORT = { ...DEFAULT_HARNESS_CATALOG_SUPPORT, workspace: true, collaboration: true };
 
 /**
  * Derive a readiness config from the harness auth model
@@ -195,11 +147,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "anthropic"],
     featured: true,
     order: 1,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-    },
+    support: { ...CLI_SUPPORT },
     install: {
       binary: "claude",
       requires: ["node"],
@@ -227,11 +175,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "xai", "grok"],
     featured: true,
     order: 2,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-    },
+    support: { ...CLI_SUPPORT },
     install: {
       binary: "grok",
       requires: ["curl"],
@@ -261,11 +205,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "openai"],
     featured: true,
     order: 3,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-    },
+    support: { ...CLI_SUPPORT },
     install: {
       binary: "codex",
       requires: ["node"],
@@ -300,12 +240,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "xai", "acp"],
     featured: true,
     order: 3,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
+    support: { ...CLI_SUPPORT, files: true },
     install: {
       binary: "grok",
       macos: "curl -fsSL https://x.ai/cli/install.sh | bash",
@@ -317,10 +252,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       defaultTransport: "grok_acp",
     },
     capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "grok-acp",
-      transport: "acp_stdio",
-    },
+    metadata: { adapterType: "grok-acp", transport: "acp_stdio" },
   },
   {
     name: "kimi",
@@ -331,12 +263,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "kimi", "moonshot", "acp"],
     featured: true,
     order: 4,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
+    support: { ...CLI_SUPPORT, files: true },
     install: {
       binary: "kimi",
       requires: ["curl"],
@@ -355,10 +282,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       defaultTransport: "kimi_acp",
     },
     capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "kimi-acp",
-      transport: "acp_stdio",
-    },
+    metadata: { adapterType: "kimi-acp", transport: "acp_stdio" },
   },
   {
     name: "opencode",
@@ -375,12 +299,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "opencode", "acp"],
     featured: true,
     order: 4,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
+    support: { ...CLI_SUPPORT, files: true },
     install: {
       binary: "opencode",
       requires: ["curl"],
@@ -397,10 +316,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       defaultTransport: "opencode_acp",
     },
     capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "opencode-acp",
-      transport: "acp_stdio",
-    },
+    metadata: { adapterType: "opencode-acp", transport: "acp_stdio" },
   },
   {
     name: "cursor",
@@ -411,12 +327,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "cursor", "acp"],
     featured: true,
     order: 4,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
+    support: { ...CLI_SUPPORT, files: true },
     install: {
       binary: "cursor-agent",
       requires: ["curl"],
@@ -434,10 +345,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       defaultTransport: "cursor_acp",
     },
     capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "cursor-acp",
-      transport: "acp_stdio",
-    },
+    metadata: { adapterType: "cursor-acp", transport: "acp_stdio" },
   },
   {
     name: "antigravity",
@@ -449,7 +357,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "google", "gemini", "acp"],
     featured: true,
     order: 4,
-    support: { ...DEFAULT_SUPPORT, workspace: true, collaboration: true, files: true },
+    support: { ...CLI_SUPPORT, files: true },
     install: {
       binary: "agy",
       macos: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
@@ -477,12 +385,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "devin", "cognition", "acp"],
     featured: true,
     order: 4,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
+    support: { ...CLI_SUPPORT, files: true },
     install: {
       binary: "devin",
       requires: ["curl"],
@@ -496,10 +399,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
       defaultTransport: "devin_acp",
     },
     capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "devin-acp",
-      transport: "acp_stdio",
-    },
+    metadata: { adapterType: "devin-acp", transport: "acp_stdio" },
   },
   {
     name: "flue",
@@ -509,12 +409,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["agent-runtime", "cli", "orchestration"],
     featured: true,
     order: 5,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
+    support: { ...CLI_SUPPORT, files: true },
     install: {
       binary: "flue",
       requires: ["bun"],
@@ -542,12 +437,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     tags: ["coding", "cli", "pi"],
     featured: true,
     order: 6,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
+    support: { ...CLI_SUPPORT, files: true },
     install: {
       binary: "pi",
       requires: ["node"],

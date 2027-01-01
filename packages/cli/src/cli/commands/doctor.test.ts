@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -146,7 +147,7 @@ describe("scout doctor exit codes and output contract", () => {
       const result = await runDoctorFixture(mode, ["--json"]);
       expect(result.exitCode, result.stderr).toBe(expectedExit);
       const lines = result.stdout.trim().split("\n").filter(Boolean);
-      const complete = JSON.parse(lines.at(-1)!) as Record<string, unknown>;
+      const complete = JSON.parse(required(lines.at(-1), "lines.at(-1)")) as Record<string, unknown>;
       expect(complete.phase).toBe("complete");
       for (const [key, name] of Object.entries({ runtimes: "runtimes", native: "native", identity: "mesh-identity", meshVersions: "mesh-versions",
         probes: "probes", pq: "post-quantum", wired: "wired" })) {
@@ -165,7 +166,7 @@ describe("scout doctor --host", () => {
     expect(result.exitCode, result.stderr).toBe(0);
     const lines = result.stdout.trim().split("\n").filter(Boolean);
     expect(lines).toHaveLength(1);
-    const inventory = JSON.parse(lines[0]!) as { schema: string; verdict: string; facets: Record<string, unknown> };
+    const inventory = JSON.parse(lines[0]) as { schema: string; verdict: string; facets: Record<string, unknown> };
     expect(inventory.schema).toBe("scout.host.inventory/v2");
     expect(inventory.verdict).toBe("ok");
     expect(Object.keys(inventory.facets)).toEqual(["cli", "runtime", "identity", "account", "mesh", "shared-mcp", "config", "desktop", "desk", "computer", "web", "pairing", "browser-companion", "retired"]);
@@ -195,7 +196,7 @@ describe("scout doctor --host", () => {
 
   test("scout doctor --json carries the host check", async () => {
     const result = await runDoctorFixture("ready", ["--json"]);
-    const complete = JSON.parse(result.stdout.trim().split("\n").filter(Boolean).at(-1)!) as Record<string, unknown>;
+    const complete = JSON.parse(required(result.stdout.trim().split("\n").filter(Boolean).at(-1), "result")) as Record<string, unknown>;
     expect((complete.host as { name: string }).name).toBe("host");
   });
 });
@@ -230,7 +231,7 @@ SENSITIVE = "never-copy-this-value"
 `);
     const { codexCapabilityReport, renderCodexCapabilityReport } = await import("../codex-capability-report.ts");
     const result = await codexCapabilityReport(home, {
-      ...process.env, CODEX_HOME: home, OPENSCOUT_CLI_BIN: process.execPath, OPENSCOUT_CODEX_BIN: Bun.which("codex")!,
+      ...process.env, CODEX_HOME: home, OPENSCOUT_CLI_BIN: process.execPath, OPENSCOUT_CODEX_BIN: required(Bun.which("codex"), "Bun.which(\"codex\")"),
     });
     expect(JSON.stringify(result)).not.toContain("never-copy-this-value");
     expect(await Bun.file(marker).exists()).toBe(false);

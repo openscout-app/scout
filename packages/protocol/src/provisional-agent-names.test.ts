@@ -77,7 +77,7 @@ describe("provisional agent names", () => {
         "/Users/you/dev/openscout",
         "codex",
         index,
-      ])]!;
+      ])];
       counts.set(name, (counts.get(name) ?? 0) + 1);
     }
 

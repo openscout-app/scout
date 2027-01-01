@@ -30,7 +30,7 @@ export function parseDurationMs(raw: string): number {
   const trimmed = raw.trim().toLowerCase();
   const match = trimmed.match(/^(\d+(?:\.\d+)?)(ms|s|m|h)?$/);
   if (!match) throw new ScoutCliError(`invalid duration: ${raw} (expected e.g. 15m, 90s, 1h)`);
-  const amount = Number.parseFloat(match[1]!);
+  const amount = Number.parseFloat(match[1]);
   const unit = match[2] ?? "m";
   const multiplier = unit === "ms" ? 1 : unit === "s" ? 1_000 : unit === "h" ? 3_600_000 : 60_000;
   return Math.round(amount * multiplier);
@@ -67,7 +67,7 @@ async function runCalloutSubcommand(context: ScoutCommandContext, rawArgs: strin
   const words: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     const nextValue = () => {
       const value = args[++i];
       if (value === undefined || value.startsWith("--")) throw new ScoutCliError(DESK_USAGE);
@@ -141,7 +141,7 @@ async function runLooseEndSubcommand(context: ScoutCommandContext, rawArgs: stri
   const words: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     const nextValue = () => {
       const value = args[++i];
       if (value === undefined || value.startsWith("--")) throw new ScoutCliError(DESK_USAGE);
@@ -195,7 +195,7 @@ async function runRoutinesSubcommand(context: ScoutCommandContext, rawArgs: stri
   let runId: string | undefined;
 
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
+    const arg = args[i];
     const nextValue = () => {
       const value = args[++i];
       if (value === undefined || value.startsWith("--")) throw new ScoutCliError(DESK_USAGE);

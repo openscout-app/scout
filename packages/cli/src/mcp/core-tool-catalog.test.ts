@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -66,7 +67,7 @@ test("CLI and MCP announce send the same options and report broker status", asyn
     expect(lines.pop()).toContain("scout announce");
     await expect(run(context, ["Ready", "--cue", "bad"])).rejects.toThrow("cue");
     await run(context, [" Ready ", "--cue", "done", "--priority", "urgent", "--source", "build", "--voice", "one", "--json"]);
-    expect(JSON.parse(lines.pop()!)).toEqual(result);
+    expect(JSON.parse(required(lines.pop(), "lines"))).toEqual(result);
     const input = { text: "Ready", cue: "done", priority: "urgent", source: "build", voiceId: "one" };
     await withClient({ env }, async client => {
       const response = await client.callTool({ name: "announce", arguments: input });
@@ -87,8 +88,8 @@ test("mcp:core catalog matches the tools the hosted bridge registers", () =>
 
     expect([...registered.keys()].sort()).toEqual(SCOUT_MCP_CORE_TOOL_CATALOG.map((tool) => tool.name).sort());
     for (const entry of SCOUT_MCP_CORE_TOOL_CATALOG) {
-      const tool = registered.get(entry.name)!;
-      const portable = portableTools.find(candidate => candidate.name === entry.name)!;
+      const tool = required(registered.get(entry.name), "registered");
+      const portable = required(portableTools.find(candidate => candidate.name === entry.name), "portableTools");
       expect(portable.description).toBe(tool.description ?? "");
       expect({ name: entry.name, title: tool.title }).toEqual({ name: entry.name, title: entry.title });
       expect({ name: entry.name, readOnly: tool.annotations?.readOnlyHint === true })
@@ -96,16 +97,16 @@ test("mcp:core catalog matches the tools the hosted bridge registers", () =>
       expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
       expect(entry.name.length).toBeLessThanOrEqual(64);
     }
-    const portableFeedback = portableTools.find(tool => tool.name === "feedback_send")!;
-    for (const tool of [registered.get("feedback_send")!, portableFeedback]) {
+    const portableFeedback = required(portableTools.find(tool => tool.name === "feedback_send"), "portableTools");
+    for (const tool of [required(registered.get("feedback_send"), "feedback tool"), portableFeedback]) {
       expect(tool.inputSchema).toMatchObject({ properties: { noteOnly: { type: "boolean" } } });
     }
-    const ask = registered.get("ask")!;
-    const portableAsk = portableTools.find(tool => tool.name === "ask")!;
-    expect(ask.inputSchema).toMatchObject({ properties: { on: { description: portableAsk.inputSchema.properties.on!.description } } });
-    expect(portableAsk.inputSchema.properties.on!.description).toContain("e.g. build-host");
+    const ask = required(registered.get("ask"), "registered");
+    const portableAsk = required(portableTools.find(tool => tool.name === "ask"), "portableTools");
+    expect(ask.inputSchema).toMatchObject({ properties: { on: { description: required(portableAsk.inputSchema.properties.on, "portableAsk").description } } });
+    expect(required(portableAsk.inputSchema.properties.on, "portableAsk").description).toContain("e.g. build-host");
     for (const name of ["attachDiff", "attachFiles"] as const) {
-      const description = portableAsk.inputSchema.properties[name]!.description;
+      const description = required(portableAsk.inputSchema.properties[name], "portableAsk").description;
       expect(description).toContain("local clients only");
       expect(ask.inputSchema).toMatchObject({ properties: { [name]: { description } } });
     }
@@ -122,9 +123,9 @@ const NOT_TOOLS = new Set(["host_agent_unsupported", "task_claimed"]);
 // A word that is one of the describing tool's own arguments (`query`, `wait`) names that argument.
 function mentionedTools(text: string, ownArguments: ReadonlySet<string> = new Set()): string[] {
   const names = [...text.matchAll(/\b([a-z]+_[a-z_]+)\b|`([a-z]+)`|\b([a-z]+)\(|\b(?:[Uu]se|[Cc]all) ([a-z]+)\b/g)]
-    .map(match => match[1] ?? match[2] ?? match[3] ?? match[4]!)
+    .map(match => match[1] ?? match[2] ?? match[3] ?? match[4])
     .filter(name => !NOT_TOOLS.has(name) && !ownArguments.has(name));
-  return [...new Set(names.filter(name => catalog.includes(name) || (name.includes("_") && toolPrefixes.has(name.split("_")[0]!))))];
+  return [...new Set(names.filter(name => catalog.includes(name) || (name.includes("_") && toolPrefixes.has(name.split("_")[0]))))];
 }
 
 test.each([
@@ -344,7 +345,7 @@ test("harness allowlists and attached-session prompts use the default local tool
       ensureAwake: true, stream: false, createdAt: 1, metadata,
       context: { scoutMessageAttachments: [{ id: "a", mediaType: "text/plain", url: "http://example.test/a" }] },
     }, "scoutbot");
-    const names = [...prompt.matchAll(/`([a-z_]+)`|\bUse ([a-z]+_[a-z_]+) with/g)].map(match => match[1] ?? match[2]!);
+    const names = [...prompt.matchAll(/`([a-z_]+)`|\bUse ([a-z]+_[a-z_]+) with/g)].map(match => match[1] ?? match[2]);
     expect(names).toContain("attachment_read");
     expect(names).toContain("reply");
     for (const name of names) expect({ name, registered: registered.has(name) }).toEqual({ name, registered: true });

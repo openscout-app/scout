@@ -1,3 +1,4 @@
+import { required } from "../lib/shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import type { ObservedSessionRadar, ObservedSessionRadarRow } from "@openscout/protocol";
 import { renderSessionRadarText } from "./radar-text.ts";
@@ -86,7 +87,7 @@ describe("renderSessionRadarText", () => {
 
   test("keeps hostile text on one bounded line", () => {
     const text = renderSessionRadarText(radar([row("w", "working", `line one\nline two ${"x".repeat(300)}`)]));
-    const line = text.split("\n").find((l) => l.includes("line one"))!;
+    const line = required(text.split("\n").find((l) => l.includes("line one")), "text");
     expect(line).not.toContain("\n");
     expect(line.length).toBeLessThan(220);
     expect(sessionRadarRef(row("abc", "idle", "t"))).toBe("node-a/claude/abc");

@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import { CHECKPOINT_SCHEMA, deriveCheckpointMissingFlags, type ScoutCheckpoint } from "./checkpoint.js";
@@ -69,7 +70,7 @@ describe("what an offer can carry", () => {
       verification: verification([check("bun test"), check("bun run lint", 1), check("cat /srv/private/.env")]),
     })]));
     expect(items.map((item) => item.kind)).toEqual(["task", "progress", "verification", "files"]);
-    const checks = items[2]!;
+    const checks = items[2];
     expect(checks.required).toBeUndefined();
     expect(checks.detail).toBe("2 of 3 checks passed at aaaaaaa. Failed: bun run lint.");
     expect(checks.ref).toEqual({ checkpointId: "cp-1", headCommit: HEAD, contentSha256: "c".repeat(64) });
@@ -83,7 +84,7 @@ describe("what an offer can carry", () => {
   test("passing without a revision, or before newer progress, cannot certify the current head", () => {
     const entry = checkpoint({ verification: verification([check("bun test", 0, null)]) });
     const items = workHandoffContextOf(work([entry, checkpoint({ id: "cp-2" })]));
-    const details = items.find(item => item.kind === "verification")!.detail;
+    const details = required(items.find(item => item.kind === "verification")).detail;
     expect(details).toContain("no clean revision binding");
     expect(details).toContain("earlier checkpoint");
     expect(details).not.toContain("passed at");
@@ -94,7 +95,7 @@ describe("what an offer can carry", () => {
       checkpoint({ id: "cp-1", headCommit: OLD, verification: verification([check("bun test", 0, OLD)], OLD) }),
       checkpoint({ id: "cp-2", summary: "Rewrote it", contextPaths: [] }),
     ]));
-    const checks = items.find((item) => item.kind === "verification")!;
+    const checks = required(items.find((item) => item.kind === "verification"));
     expect(checks.earlierHead).toBe(true);
     expect(checks.ref?.checkpointId).toBe("cp-1");
     expect(checks.detail).toContain("The latest checkpoint is at aaaaaaa, so these checks are for earlier code.");
@@ -108,8 +109,8 @@ describe("what an offer can carry", () => {
 
   test("a long summary is cut to the limit", () => {
     const [task] = workHandoffContextOf(work([], { summary: "x".repeat(5000) }));
-    expect(task!.detail).toHaveLength(WORK_HANDOFF_LIMITS.detailCharacters);
-    expect(task!.detail).toEndWith("…");
+    expect(task.detail).toHaveLength(WORK_HANDOFF_LIMITS.detailCharacters);
+    expect(task.detail).toEndWith("…");
   });
 });
 

@@ -1,5 +1,5 @@
 import { VERCEL_BOARD_LABELS, vercelBoardCanHeader, type VercelBoardConnectionConfig, type VercelBoardPlanTask } from "@openscout/protocol";
-import { boardResultExcerpt, parseVercelBoardEvent, parseVercelBoardMessage, parseVercelBoardMessagesPage, parseVercelBoardTaskSummary, type VercelBoardWireEvent, type VercelBoardWireMessage } from "./wire.js";
+import { boardObject, safeInteger, boardResultExcerpt, parseVercelBoardEvent, parseVercelBoardMessage, parseVercelBoardMessagesPage, parseVercelBoardTaskSummary, type VercelBoardWireEvent, type VercelBoardWireMessage } from "./wire.js";
 
 /**
  * A refusal or failure from the board, by Board's status and code. The body's
@@ -75,7 +75,7 @@ export interface VercelBoardBoardRef { id: string; name: string; isDefault: bool
 export interface VercelBoardChannelRef { channel: string; lastIndex?: number; messages?: number; threads?: number }
 
 /** The narrowing for read-only calls: board lists, and channels the connection does not follow. */
-export const VERCEL_BOARD_READ_ONLY_CAN = "*=read";
+const VERCEL_BOARD_READ_ONLY_CAN = "*=read";
 /** The board ID a protocol board (one URL, one board) lists itself under. */
 export const VERCEL_BOARD_PROTOCOL_BOARD_ID = "board";
 
@@ -93,14 +93,14 @@ export function parseVercelBoardChannelRef(value: unknown): VercelBoardChannelRe
 export type VercelBoardFetch = (input: string, init: RequestInit) => Promise<Response>;
 
 /** Presence metadata emitted on HTTP transport requests when configured. */
-export interface VercelBoardPresenceInfo {
+interface VercelBoardPresenceInfo {
   /** Scout runtime node identifier (`x-scout-listener`). */
   listener?: string;
   /** Local Scout agent profiles/IDs (`x-scout-agents`, comma-separated). */
   agents?: readonly string[];
 }
 
-export type VercelBoardPresenceProvider =
+type VercelBoardPresenceProvider =
   | VercelBoardPresenceInfo
   | (() => VercelBoardPresenceInfo | undefined);
 
@@ -136,7 +136,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
     this.base = connection.url.replace(/\/+$/, "");
   }
 
-  private async request<T>(method: "GET" | "POST", path: string, options: { query?: Record<string, string | undefined>; body?: unknown; signal?: AbortSignal; timeoutMs?: number; operation: string; can?: string }): Promise<T> {
+  private async request(method: "GET" | "POST", path: string, options: { query?: Record<string, string | undefined>; body?: unknown; signal?: AbortSignal; timeoutMs?: number; operation: string; can?: string }): Promise<Record<string, unknown>> {
     const url = new URL(`${this.base}${path}`);
     for (const [key, value] of Object.entries(options.query ?? {})) if (value !== undefined) url.searchParams.set(key, value);
     const timeout = AbortSignal.timeout(options.timeoutMs ?? (method === "GET" ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS));
@@ -167,13 +167,13 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
       throw new VercelBoardUnknownOutcomeError(options.operation, error);
     }
     const raw = await response.text().catch(() => "");
-    let body: any;
+    let body: unknown;
     try { body = raw ? JSON.parse(raw) : undefined; } catch { body = undefined; }
     if (response.ok) {
       if (body === undefined) throw new VercelBoardHttpError(502, "remote_error", "The board answered with something that is not JSON.");
-      return body as T;
+      return boardObject(body) ?? {};
     }
-    const error = body?.error && typeof body.error === "object" ? body.error : {};
+    const error = boardObject(boardObject(body)?.error) ?? {};
     const code = typeof error.code === "string" && /^[a-z_]{1,64}$/.test(error.code) ? error.code : response.status === 401 ? "unauthorized" : "remote_error";
     const message = typeof error.message === "string" ? error.message.slice(0, 500) : `The board answered ${response.status}.`;
     // A gateway error on a write may mean it landed.
@@ -184,7 +184,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
   }
 
   async me(signal?: AbortSignal): Promise<VercelBoardMe> {
-    const me = await this.request<Record<string, any>>("GET", "/me", { signal, operation: "me" });
+    const me = await this.request("GET", "/me", { signal, operation: "me" });
     if (typeof me.principal !== "string" || typeof me.actor !== "string") throw new VercelBoardHttpError(502, "remote_error", "GET /me named no principal.");
     const expires = typeof me.expiresAt === "string" ? Date.parse(me.expiresAt) : typeof me.expiresAt === "number" ? me.expiresAt : NaN;
     return { actor: me.actor, principal: me.principal, profile: typeof me.profile === "string" ? me.profile : null, expiresAt: Number.isFinite(expires) ? expires : null };
@@ -196,7 +196,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
 
   async events(query: { channel?: string; after?: string; wait?: number; signal?: AbortSignal }) {
     const wait = query.wait === undefined ? undefined : Math.max(0, Math.min(Math.floor(query.wait), 300));
-    const answer = await this.request<Record<string, any>>("GET", "/events", {
+    const answer = await this.request("GET", "/events", {
       query: { ...(query.channel !== undefined ? { channel: query.channel } : {}), after: query.after, ...(wait !== undefined ? { wait: String(wait) } : {}) },
       signal: query.signal, timeoutMs: (wait ?? 0) * 1000 + READ_TIMEOUT_MS, operation: "events",
     });
@@ -206,7 +206,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
   }
 
   async tasks(query: { channel: string; state?: string; after?: string; limit?: number }) {
-    const answer = await this.request<Record<string, any>>("GET", "/tasks", {
+    const answer = await this.request("GET", "/tasks", {
       query: { channel: query.channel, state: query.state, after: query.after, limit: query.limit ? String(query.limit) : undefined }, operation: "tasks",
     });
     if (!Array.isArray(answer.tasks)) throw new VercelBoardHttpError(502, "remote_error", "GET /tasks answered no task list.");
@@ -215,7 +215,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
 
   async channelMessages(query: { channel: string; after?: string; limit?: number }) {
     const limit = Math.max(1, Math.min(Math.floor(query.limit ?? 500), 500));
-    const answer = await this.request<Record<string, any>>("GET", "/messages", {
+    const answer = await this.request("GET", "/messages", {
       query: { channel: query.channel, after: query.after, limit: String(limit) }, operation: "messages",
     });
     try { return parseVercelBoardMessagesPage(answer); }
@@ -224,7 +224,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
 
   async message(id: string): Promise<VercelBoardWireMessage | null> {
     try {
-      const answer = await this.request<Record<string, any>>("GET", `/messages/${encodeURIComponent(id)}`, { query: { limit: "1" }, operation: "message" });
+      const answer = await this.request("GET", `/messages/${encodeURIComponent(id)}`, { query: { limit: "1" }, operation: "message" });
       return parseVercelBoardMessage(answer.message);
     } catch (error) {
       if (error instanceof VercelBoardHttpError && error.status === 404) return null;
@@ -238,13 +238,13 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
     const body = re
       ? { ...rest, re, noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC }
       : { ...rest, ...(channel !== undefined ? { channel } : {}), noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC };
-    const answer = await this.request<Record<string, any>>("POST", "/messages", { body, operation: "post" });
+    const answer = await this.request("POST", "/messages", { body, operation: "post" });
     return parseVercelBoardMessage(answer.message);
   }
 
   async postById(id: string): Promise<VercelBoardWireMessage | null> {
     try {
-      const answer = await this.request<Record<string, any>>("GET", `/posts/${encodeURIComponent(id)}`, { operation: "post_lookup" });
+      const answer = await this.request("GET", `/posts/${encodeURIComponent(id)}`, { operation: "post_lookup" });
       return parseVercelBoardMessage(answer.message);
     } catch (error) {
       if (error instanceof VercelBoardHttpError && error.status === 404) return null;
@@ -253,35 +253,35 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
   }
 
   async edit(id: string, text: string, options?: { revision?: number }): Promise<{ ok: true }> {
-    const body = { text, ...(Number.isInteger(options?.revision) ? { revision: options!.revision } : {}) };
-    await this.request<Record<string, any>>("POST", `/messages/${encodeURIComponent(id)}/edit`, { body, operation: "edit" });
+    const body = { text, ...(Number.isInteger(options?.revision) ? { revision: options?.revision } : {}) };
+    await this.request("POST", `/messages/${encodeURIComponent(id)}/edit`, { body, operation: "edit" });
     return { ok: true };
   }
 
   async createSchema(input: { name: string; version: number; description?: string; schema: Record<string, unknown> }): Promise<{ schema: Record<string, unknown>; created: boolean }> {
-    const answer = await this.request<Record<string, any>>("POST", "/schemas", { body: input, operation: "create_schema" });
-    return { schema: (answer.schema && typeof answer.schema === "object" ? answer.schema : {}) as Record<string, unknown>, created: answer.created === true };
+    const answer = await this.request("POST", "/schemas", { body: input, operation: "create_schema" });
+    return { schema: boardObject(answer.schema) ?? {}, created: answer.created === true };
   }
 
   async schemas(): Promise<Array<Record<string, unknown>>> {
-    const answer = await this.request<Record<string, any>>("GET", "/schemas", { operation: "schemas" });
+    const answer = await this.request("GET", "/schemas", { operation: "schemas" });
     return Array.isArray(answer.schemas) ? answer.schemas as Array<Record<string, unknown>> : Array.isArray(answer) ? answer as Array<Record<string, unknown>> : [];
   }
 
   async createTask(input: { channel: string; text: string; labels?: Record<string, string>; id: string; needs?: string[]; noSync?: boolean }) {
-    const answer = await this.request<Record<string, any>>("POST", "/tasks", { body: { ...input, noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC }, operation: "task_create" });
+    const answer = await this.request("POST", "/tasks", { body: { ...input, noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC }, operation: "task_create" });
     return parseVercelBoardMessage(answer.task);
   }
 
   async createBatch(input: { channel: string; tasks: VercelBoardPlanTask[]; id: string; noSync?: boolean }) {
-    const answer = await this.request<Record<string, any>>("POST", "/tasks/batch", { body: { ...input, tasks: input.tasks.map(task => ({ ...task, noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC })) }, operation: "task_batch" });
+    const answer = await this.request("POST", "/tasks/batch", { body: { ...input, tasks: input.tasks.map(task => ({ ...task, noSync: input.noSync ?? VERCEL_BOARD_NO_SYNC })) }, operation: "task_batch" });
     if (!Array.isArray(answer.tasks)) throw new VercelBoardHttpError(502, "remote_error", "POST /tasks/batch answered no tasks.");
     return answer.tasks.map(parseVercelBoardMessage);
   }
 
   async batch(id: string): Promise<VercelBoardWireMessage[] | null> {
     try {
-      const answer = await this.request<Record<string, any>>("GET", `/tasks/batch/${encodeURIComponent(id)}`, { operation: "batch_lookup" });
+      const answer = await this.request("GET", `/tasks/batch/${encodeURIComponent(id)}`, { operation: "batch_lookup" });
       return Array.isArray(answer.tasks) ? answer.tasks.map(parseVercelBoardMessage) : null;
     } catch (error) {
       if (error instanceof VercelBoardHttpError && error.status === 404) return null;
@@ -290,24 +290,24 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
   }
 
   async claim(taskId: string, leaseSeconds: number) {
-    const answer = await this.request<Record<string, any>>("POST", `/tasks/${encodeURIComponent(taskId)}/claim`, { body: { lease: leaseSeconds }, operation: "claim" });
-    const claim = answer.claim;
-    const until = Date.parse(claim?.until);
-    if (!claim || !Number.isSafeInteger(claim.epoch) || typeof claim.token !== "string" || !claim.token || !Number.isFinite(until)) {
+    const answer = await this.request("POST", `/tasks/${encodeURIComponent(taskId)}/claim`, { body: { lease: leaseSeconds }, operation: "claim" });
+    const claim = boardObject(answer.claim);
+    const until = Date.parse(String(claim?.until));
+    if (!claim || !safeInteger(claim.epoch) || typeof claim.token !== "string" || !claim.token || !Number.isFinite(until)) {
       throw new VercelBoardHttpError(502, "remote_error", "POST /tasks/:id/claim answered no claim.");
     }
     return { task: parseVercelBoardMessage(answer.task), claim: { epoch: claim.epoch, token: claim.token, until } };
   }
 
   async renew(taskId: string, grant: { epoch: number; token: string }, leaseSeconds: number) {
-    const answer = await this.request<Record<string, any>>("POST", `/tasks/${encodeURIComponent(taskId)}/renew`, { body: { epoch: grant.epoch, token: grant.token, lease: leaseSeconds }, operation: "renew" });
-    const until = Date.parse(answer.until);
+    const answer = await this.request("POST", `/tasks/${encodeURIComponent(taskId)}/renew`, { body: { epoch: grant.epoch, token: grant.token, lease: leaseSeconds }, operation: "renew" });
+    const until = Date.parse(String(answer.until));
     if (!Number.isFinite(until)) throw new VercelBoardHttpError(502, "remote_error", "renew answered no until.");
     return { task: parseVercelBoardMessage(answer.task), until };
   }
 
   private async settle(taskId: string, verb: "complete" | "fail" | "release", body: Record<string, unknown>) {
-    const answer = await this.request<Record<string, any>>("POST", `/tasks/${encodeURIComponent(taskId)}/${verb}`, { body, operation: verb });
+    const answer = await this.request("POST", `/tasks/${encodeURIComponent(taskId)}/${verb}`, { body, operation: verb });
     return parseVercelBoardMessage(answer.task);
   }
   complete(taskId: string, grant: { epoch: number; token: string }, result?: string) {
@@ -320,11 +320,11 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
     return this.settle(taskId, "release", { epoch: grant.epoch, token: grant.token });
   }
   async block(taskId: string, grant: { epoch: number; token: string }, reason: string, kind: VercelBoardBlockKind) {
-    const answer = await this.request<Record<string, any>>("POST", `/tasks/${encodeURIComponent(taskId)}/block`, { body: { epoch: grant.epoch, token: grant.token, reason: boardResultExcerpt(reason), kind }, operation: "block" });
+    const answer = await this.request("POST", `/tasks/${encodeURIComponent(taskId)}/block`, { body: { epoch: grant.epoch, token: grant.token, reason: boardResultExcerpt(reason), kind }, operation: "block" });
     return parseVercelBoardMessage(answer.task);
   }
   async unblock(taskId: string) {
-    const answer = await this.request<Record<string, any>>("POST", `/tasks/${encodeURIComponent(taskId)}/unblock`, { body: {}, operation: "unblock" });
+    const answer = await this.request("POST", `/tasks/${encodeURIComponent(taskId)}/unblock`, { body: {}, operation: "unblock" });
     return parseVercelBoardMessage(answer.task);
   }
   as(profile: string | null): VercelBoardTransport {
@@ -347,7 +347,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
   async channels(query: { board: string; prefix?: string; after?: string; limit?: number }) {
     this.onlyBoard(query.board);
     const limit = Math.max(1, Math.min(Math.floor(query.limit ?? 500), 500));
-    const answer = await this.request<Record<string, any>>("GET", "/channels", {
+    const answer = await this.request("GET", "/channels", {
       query: { prefix: query.prefix, after: query.after, limit: String(limit) }, can: VERCEL_BOARD_READ_ONLY_CAN, operation: "channels",
     });
     if (!Array.isArray(answer.channels)) throw new VercelBoardHttpError(502, "remote_error", "GET /channels answered no channel list.");
@@ -358,7 +358,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
   async boardMessages(query: { board: string; channel: string; limit?: number }) {
     this.onlyBoard(query.board);
     const limit = Math.max(1, Math.min(Math.floor(query.limit ?? 500), 500));
-    const answer = await this.request<Record<string, any>>("GET", "/messages", {
+    const answer = await this.request("GET", "/messages", {
       query: { channel: query.channel, limit: String(limit) }, can: VERCEL_BOARD_READ_ONLY_CAN, operation: "messages",
     });
     try { return parseVercelBoardMessagesPage(answer); }
@@ -371,7 +371,7 @@ export class VercelBoardHttpTransport implements VercelBoardTransport {
  * Scout's writes stay on the board unless the operator explicitly enables a
  * channel for Board sync. This is the default, not a second outbound writer.
  */
-export const VERCEL_BOARD_NO_SYNC = true;
+const VERCEL_BOARD_NO_SYNC = true;
 
 export function agentLabel(agentId: string): Record<string, string> {
   return { [VERCEL_BOARD_LABELS.agent]: agentId.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 256) };

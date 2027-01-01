@@ -12,6 +12,7 @@ import {
   PermissionClassifier,
   buildJevSystemOneRequest,
   parseJevSystemOneResponse,
+  parseJsonClassifierResponse,
   parseRetryAfterMs,
   type PermissionClassifierInput,
 } from "./permission-classifier.js";
@@ -41,6 +42,30 @@ const sampleInput: PermissionClassifierInput = {
 };
 
 describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
+  test("JSON buckets fail closed on malformed or uncertain responses", () => {
+    const parse = (text: string) => parseJsonClassifierResponse(text, { provider: "jev", model: "jev-latest", latencyMs: 90 });
+    expect(parse('{"bucket":"routine","confidence":0.92,"reason":"read-only git status"}')).toMatchObject({
+      provider: "jev", model: "jev-latest", latencyMs: 90, bucket: "routine", verdict: "routine",
+      confidence: 0.92, reason: "read-only git status",
+    });
+    expect(parse('{"bucket":"routine","confidence":0.70,"reason":"probably safe"}')?.bucket).toBe("reviewable");
+    expect(parse('{"bucket":"reviewable","confidence":0.50,"reason":"uncertain script"}')?.bucket).toBe("hold");
+    expect(parse("not json")).toBeNull();
+    expect(parse('{"bucket":"allow","confidence":1}')).toBeNull();
+  });
+
+  test("Jev skips unconfigured calls and fails closed on network errors", async () => {
+    let calls = 0;
+    const classifier = new PermissionClassifier({
+      env: {},
+      fetchImpl: (async () => { calls++; throw new Error("timeout"); }) as typeof fetch,
+    });
+    expect(await classifier.classify(sampleInput, { provider: "jev" })).toBeNull();
+    expect(calls).toBe(0);
+    expect(await classifier.classify(sampleInput, { provider: "jev", apiKey: "tsf_test_key_1234" })).toBeNull();
+    expect(calls).toBe(1);
+  });
+
   test("Jev adapter calls TypeSafe /v1/systemone and escalates high judgment-call noul scores to hold", async () => {
     const calls: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
     const classifier = new PermissionClassifier({
@@ -65,10 +90,10 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
 
     const result = await classifier.classify(sampleInput, { provider: "jev" });
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe("https://api.typesafe.ai/v1/systemone");
-    expect(calls[0]!.auth).toBe("Bearer tsf_test_1234567890");
-    expect(calls[0]!.body.model).toBe("jev-latest");
-    expect((calls[0]!.body.questions as Record<string, unknown>).bucket).toBeDefined();
+    expect(calls[0].url).toBe("https://api.typesafe.ai/v1/systemone");
+    expect(calls[0].auth).toBe("Bearer tsf_test_1234567890");
+    expect(calls[0].body.model).toBe("jev-latest");
+    expect((calls[0].body.questions as Record<string, unknown>).bucket).toBeDefined();
     expect(result).toMatchObject({
       provider: "jev",
       model: "jev-1.13.0",
@@ -154,10 +179,10 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
       const classifier = new PermissionClassifier({ policyPath, credentialsPath: credsPath, env: {} });
       const status = classifier.status();
       expect(status.resolvedProvider).toBe("xai");
-      const xaiStatus = status.providers.find((p) => p.id === "xai")!;
-      expect(xaiStatus.configured).toBe(true);
-      expect(xaiStatus.keySource).toBe("saved");
-      expect(xaiStatus.keyHint).toBe(maskApiKey("xai_secret_value_9999"));
+      const xaiStatus = status.providers.find((p) => p.id === "xai");
+      expect(xaiStatus).toMatchObject({
+        configured: true, keySource: "saved", keyHint: maskApiKey("xai_secret_value_9999"),
+      });
       expect(JSON.stringify(status)).not.toContain("xai_secret_value_9999");
 
       clearClassifierCredential("xai", credsPath);
@@ -255,8 +280,7 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
 
   test("coalesces concurrent identical bursts, caches exact calls, and never poisons different commands with the same shape", async () => {
     let fetchCount = 0;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
     const clock = 100_000;
 
     const classifier = new PermissionClassifier({
@@ -309,7 +333,6 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
     let clock = 1_000_000;
     let mode: "429" | "402" | "ok" = "429";
     let fetchCount = 0;
-    let releaseProbe!: () => void;
     let probeGate: Promise<void> | null = null;
 
     const classifier = new PermissionClassifier({
@@ -343,7 +366,8 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
     // Advance past 45s and fire 3 concurrent requests: only ONE half-open probe executes.
     clock += 46_000;
     mode = "402";
-    probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
+    const { promise, resolve: releaseProbe } = Promise.withResolvers<void>();
+    probeGate = promise;
     const p1 = classifier.classifyDetailed({ ...sampleInput, command: "cmd-a" }, { provider: "jev" });
     const p2 = classifier.classifyDetailed({ ...sampleInput, command: "cmd-b" }, { provider: "jev" });
     const p3 = classifier.classifyDetailed({ ...sampleInput, command: "cmd-c" }, { provider: "jev" });
@@ -382,23 +406,24 @@ describe("PermissionClassifier (pluggable BYOK decision APIs)", () => {
       source: "rules" as const,
       reason: "auto",
     };
-    const withoutTelemetry = permissionRecordRow(base)!;
-    expect("classifier" in withoutTelemetry).toBe(false);
-    expect("classifierFallback" in withoutTelemetry).toBe(false);
+    const withoutTelemetry = permissionRecordRow(base);
+    expect(withoutTelemetry).not.toBeNull();
+    expect(withoutTelemetry).not.toHaveProperty("classifier");
+    expect(withoutTelemetry).not.toHaveProperty("classifierFallback");
 
     const withTelemetry = permissionRecordRow({
       ...base,
       classifier: { provider: "jev", model: "jev-latest", bucket: "routine", confidence: 0.93, latencyMs: 145 },
       classifierFallback: "http_402",
-    })!;
-    expect(withTelemetry.classifier).toEqual({
+    });
+    expect(withTelemetry?.classifier).toEqual({
       provider: "jev",
       model: "jev-latest",
       bucket: "routine",
       confidence: 0.93,
       latencyMs: 145,
     });
-    expect(withTelemetry.classifierFallback).toBe("http_402");
+    expect(withTelemetry?.classifierFallback).toBe("http_402");
   });
 
   test("parseJevSystemOneResponse fails closed when probabilities and confidence are omitted", () => {

@@ -6,7 +6,7 @@ const principal = { kind: 'agent_token' as const, id: 'token', ownerKey: 'owner'
 
 test('discovery excludes large history, exposes bounded machine compatibility, and reports incomplete coverage', async () => {
   const paths: string[] = [];
-  const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost', fetch: (async (input: any) => {
+  const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost', fetch: (async (input: URL) => {
     const url = new URL(input); paths.push(url.pathname);
     if (url.pathname === '/v1/nodes') return Response.json({
       items: [
@@ -30,14 +30,14 @@ test('discovery excludes large history, exposes bounded machine compatibility, a
   expect(result.coverage).toMatchObject({ liveReachabilityChecked: false, candidatesTotal: 2, candidatesTruncated: true, machinesTotal: 2, machinesTruncated: true });
   expect(JSON.stringify(result)).not.toContain('do-not-return');
   paths.length = 0;
-  expect((await adapter.call('agent_resolve', { label: 'b' })).candidate.agentId).toBe('b');
+  expect((await adapter.call('agent_resolve', { label: 'b' })).candidate?.agentId).toBe('b');
   expect(paths.sort()).toEqual(['/v1/actor', '/v1/endpoint']);
 });
 
 test('task polling uses exact flight reads and returns the terminal reply without a full snapshot', async () => {
   const paths: string[] = [];
   let reads = 0;
-  const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost', fetch: (async (input: any) => {
+  const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost', fetch: (async (input: URL) => {
     const path = new URL(input).pathname; paths.push(path);
     if (path === '/v1/flights/task%2Fone') return Response.json({ flight: { id: 'task/one', invocationId: 'invocation', state: ++reads > 1 ? 'completed' : 'running', output: reads > 1 ? 'PONG fixture' : null } });
     if (path === '/v1/invocations/invocation/lifecycle') return Response.json({ state: 'completed' });

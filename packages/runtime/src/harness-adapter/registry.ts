@@ -148,7 +148,7 @@ export class HarnessAdapterRegistry {
   }
 
   list(): GuardedHarnessAdapter[] {
-    return this.listIds().map((id) => this.adapters.get(id)!);
+    return [...this.adapters.values()].sort((a, b) => a.id.localeCompare(b.id));
   }
 
   async describeAll(): Promise<HarnessDescription[]> {

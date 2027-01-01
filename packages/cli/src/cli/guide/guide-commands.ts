@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 /**
  * The guide's slash commands: one registry, grouped by the question each
  * answers. A command reads what Scout already knows and returns toned lines;
@@ -12,18 +13,15 @@
  *   a key before they do it.
  */
 
-import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import { PROMPT_DEFAULT_MODELS, type PromptHarness } from "@openscout/runtime/harnesses";
-import type { ProviderQuotaRead } from "@openscout/protocol";
 
 import type { ScoutCommandContext } from "../context.ts";
-import { buildProviderUsageReport, readProviderUsage, type ProviderUsageReport } from "../commands/providers.ts";
+import { readProviderUsage, type ProviderUsageReport } from "../commands/providers.ts";
 import {
   guideAsk, guideAuth, guideFailed, guideFeedback, guideHosts, guideNow, guideProjects,
   guideSearch, guideSkills, guideWaiting, type GuideActionDependencies,
 } from "./guide-actions.ts";
-import { line, lines, plain, renderCommandList, t, type GuideGroup, type Line } from "./guide-frame.ts";
+import { line, lines, plain, t, type GuideGroup, type Line } from "./guide-frame.ts";
 import {
   guideChoiceLabel, isGuideHarness, resolveGuideModel, saveGuideChoice,
   type GuideAgent, type GuideAgentChoice, type GuideCatalog,
@@ -143,8 +141,9 @@ export function guideCatalog(harnesses: GuideHarness[]): GuideCatalog {
 }
 
 function pick(io: GuideIO, next: GuideAgentChoice, note?: string): Line[] {
-  const before = io.agent!.get();
-  io.agent!.set(next);
+  const agent = required(io.agent, "io.agent");
+  const before = agent.get();
+  agent.set(next);
   (io.deps.saveChoice ?? saveGuideChoice)(next);
   io.setCli?.(["scout", `--model ${next.model}`, ...(next.effort ? [`--effort ${next.effort}`] : [])].join(" "));
   const out: Line[] = [[t("Next answers come from "), t(guideChoiceLabel(next), "ember"), t(".")]];
@@ -203,14 +202,15 @@ async function chooseModel(io: GuideIO, harnesses: GuideHarness[], catalog: Guid
     label: o.model, group: o.harness,
     current: o.harness === current.harness && o.model === current.model,
   }));
-  const index = await io.choose!("Model", rows, Math.max(0, rows.findIndex(row => row.current)));
+  const choose = required(io.choose, "io.choose").bind(io);
+  const index = await choose("Model", rows, Math.max(0, rows.findIndex(row => row.current)));
   if (index === null) return kept();
-  const chosen = options[index]!;
+  const chosen = options[index];
   const levels = catalog[chosen.harness]?.efforts ?? [];
   let effort: string | undefined;
   if (levels.length) {
     const { rows: levelRows, initial } = effortRows({ ...chosen }, levels, current);
-    const level = await io.choose!(`Effort for ${chosen.model}`, levelRows, initial);
+    const level = await choose(`Effort for ${chosen.model}`, levelRows, initial);
     if (level === null) return kept();
     effort = level === 0 ? undefined : levels[level - 1];
   }
@@ -232,7 +232,7 @@ export async function guideEffort(io: GuideIO): Promise<Line[]> {
       const { effort: _drop, ...rest } = current;
       return pick(io, rest);
     }
-    return pick(io, { ...current, effort: levels[level - 1]! });
+    return pick(io, { ...current, effort: levels[level - 1] });
   }
   if (!wanted) {
     return [
@@ -384,5 +384,3 @@ export function suggestGuideCommand(name: string, commands: GuideCommand[] = GUI
   const key = name.toLowerCase();
   return commands.find(c => c.id.startsWith(key)) ?? commands.find(c => key.startsWith(c.id));
 }
-
-export const guideCommandList = (commands: GuideCommand[] = GUIDE_COMMANDS) => renderCommandList(commands);

@@ -15,15 +15,15 @@ export type OperationBrokerFetch = (
  */
 export function registerOperationTools(
   server: McpServer,
-  operations: readonly OperationDefinition<any, any>[],
+  operations: readonly OperationDefinition[],
   brokerRequest: OperationBrokerFetch,
   options: {
     enrichInput?: (
-      operation: OperationDefinition<any, any>,
+      operation: OperationDefinition,
       input: Record<string, unknown>,
     ) => Promise<Record<string, unknown>> | Record<string, unknown>;
     toolMetaFor?: (
-      operation: OperationDefinition<any, any>,
+      operation: OperationDefinition,
     ) => Record<string, unknown> | undefined;
   } = {},
 ): void {
@@ -34,7 +34,7 @@ export function registerOperationTools(
       {
         title: operation.title,
         description: operation.description,
-        inputSchema: operation.input as any,
+        inputSchema: operation.input,
         annotations: {
           readOnlyHint: operation.annotations.readOnly,
           idempotentHint: operation.annotations.idempotent,

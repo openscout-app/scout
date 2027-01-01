@@ -202,7 +202,7 @@ function carriesCredential(url: URL): boolean {
   const written = `${url.search}${url.hash}`;
   return [written, decodeURIComponent(written)].some((text) =>
     [...text.matchAll(/[?&#;]([^=?&#;]+)=([^?&#;]*)/g)].some(([, name, value]) => {
-      const key = name!.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const key = name.toLowerCase().replace(/[^a-z0-9]/g, "");
       // `code=true` asks an authorize page to show its code; it is not one.
       return Boolean(value) && !(key === "code" && value === "true") && CREDENTIAL_PARAM_RE.test(key);
     }));

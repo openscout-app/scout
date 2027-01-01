@@ -15,11 +15,12 @@ export async function completeScoutExtension(extension: ScoutExtension, words: s
   // A caller holding an earlier result cannot bypass revocation or an update.
   const current = findScoutExtension(extension.name, env);
   if (!current || current.refused) return [];
-  if (!current.complete) return current.completion ?? [];
+  const { complete } = current;
+  if (!complete) return current.completion ?? [];
   if (words.length > 64 || words.some(w => w.length > 2048 || w.includes("\0"))) return [];
   return new Promise(resolve => {
     let output = Buffer.alloc(0), finished = false;
-    const child = spawn(current.complete!, words, { shell: false, detached: process.platform !== "win32",
+    const child = spawn(complete, words, { shell: false, detached: process.platform !== "win32",
       cwd: join(current.root, current.name),
       env: scoutExtensionEnv({ env, extension: current, cliVersion, outputMode: "plain", brokerUrl: env.OPENSCOUT_BROKER_URL?.trim() ?? "" }),
       stdio: ["ignore", "pipe", "ignore"] });
@@ -32,7 +33,7 @@ export async function completeScoutExtension(extension: ScoutExtension, words: s
       finished = true; clearTimeout(timer); stop(); child.stdout?.destroy(); resolve(result);
     };
     const timer = setTimeout(() => finish([]), SCOUT_COMPLETION_TIMEOUT_MS);
-    child.stdout!.on("data", (chunk: Buffer) => {
+    child.stdout.on("data", (chunk: Buffer) => {
       if (output.length + chunk.length > MAX_OUTPUT) finish([]);
       else output = Buffer.concat([output, chunk]);
     });
@@ -49,8 +50,8 @@ export async function completeScoutExtension(extension: ScoutExtension, words: s
 export async function scoutCompletionCandidates(words: string[], cursor: number, env: NodeJS.ProcessEnv = process.env, cliVersion = "unknown"): Promise<string[]> {
   if (!Number.isInteger(cursor) || cursor < 0 || cursor >= words.length || words.length > 64
     || words.some(w => w.length > 2048 || /[\0\r\n]/.test(w))) return [];
-  words = words.slice(0, cursor + 1);
-  const prefix = words.pop()!;
+  const prefix = words[cursor];
+  words = words.slice(0, cursor);
   let grammar: ScoutCommandGrammar | undefined;
   let command: string | undefined, expectValue: string | undefined, positional = false, helpMode = false;
   let flags = scoutGrammarFlags(SCOUT_GLOBAL_FLAGS);

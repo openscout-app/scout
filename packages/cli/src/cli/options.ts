@@ -92,8 +92,6 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   noDirectFallback?: boolean;
 };
 
-export type ScoutImplicitAskCommandOptions = ScoutAskCommandOptions;
-
 export type ScoutWatchCommandOptions = ContextRootOptions & {
   agentName: string | null;
   channel?: string;
@@ -136,12 +134,6 @@ export type ScoutCardCreateCommandOptions = ContextRootOptions & {
   requesterId: string | null;
   noInput?: boolean;
   oneTimeUse?: boolean;
-};
-
-export type ScoutMonitorCommandOptions = ContextRootOptions & {
-  channel?: string;
-  limit: number;
-  intervalMs: number;
 };
 
 export type ScoutDoctorCommandOptions = ContextRootOptions & {
@@ -222,10 +214,6 @@ function appendLabelValues(target: string[], value: string): void {
   }
 }
 
-function flagNameFor(current: string, flagNames: readonly string[]): string | null {
-  return flagNames.find((flag) => current === flag || current.startsWith(`${flag}=`)) ?? null;
-}
-
 function resolveInputFilePath(
   currentDirectory: string,
   filePath: string,
@@ -274,112 +262,6 @@ function shouldInferCurrentProjectAskTarget(input: {
     && Boolean(input.harness || input.model || input.reasoningEffort || input.role || input.session);
 }
 
-type NaturalLanguageAskTarget =
-  | {
-      kind: "existing_handle";
-      handle: string;
-      message: string;
-    }
-  | {
-      kind: "runtime_profile";
-      profile: string;
-      reasoningEffort?: string;
-      message: string;
-    }
-  | {
-      kind: "runtime_spec";
-      literal: string;
-      harness: string;
-      model?: string;
-      reasoningEffort?: string;
-      message: string;
-    };
-
-function parseNaturalLanguageAskTarget(
-  input: string,
-  options: { allowMissingMessage?: boolean } = {},
-): NaturalLanguageAskTarget | null {
-  const trimmed = input.trim();
-  if (/^agent\b/i.test(trimmed)) {
-    const match = trimmed.match(/^agent\s+(.+?)\s+to(?:\s+(.+))?$/i);
-    if (!match) {
-      throw new ScoutCliError(
-        'existing-target asks use "agent <name> to <request>"',
-      );
-    }
-    const handle = normalizeAgentSelectorSegment(match[1] ?? "");
-    const message = (match[2] ?? "").trim();
-    if (!handle || (!message && !options.allowMissingMessage)) {
-      throw new ScoutCliError(
-        'existing-target asks use "agent <name> to <request>"',
-      );
-    }
-    return { kind: "existing_handle", handle, message };
-  }
-
-  const leadingToken = trimmed.match(/^(\S+)(?:\s+|$)([\s\S]*)$/u);
-  const runtimeToken = leadingToken?.[1] ?? "";
-  const runtimeCandidate = runtimeToken.includes("/")
-    || (normalizeScoutLaunchableHarness(runtimeToken) && !normalizeReservedRuntimeProfileId(runtimeToken))
-    ? parseScoutRuntimeSpec(runtimeToken)
-    : null;
-  if (runtimeCandidate?.ok) {
-    const message = (leadingToken?.[2] ?? "").replace(/^to\b[\s,;:-]*/i, "").trim();
-    if (!message && !options.allowMissingMessage) {
-      throw new ScoutCliError(`runtime ${runtimeToken} requires a request`);
-    }
-    return {
-      kind: "runtime_spec",
-      literal: runtimeToken,
-      ...runtimeCandidate.value,
-      message,
-    };
-  }
-  if (runtimeCandidate && !runtimeCandidate.ok) {
-    throw new ScoutCliError(runtimeCandidate.error);
-  }
-
-  const firstToken = trimmed.match(/^([A-Za-z][A-Za-z0-9_-]*)(.*)$/s);
-  const profile = firstToken
-    ? normalizeReservedRuntimeProfileId(firstToken[1] ?? "")
-    : null;
-  if (!profile) {
-    return null;
-  }
-
-  let remainder = (firstToken?.[2] ?? "").replace(/^[\s,;:-]+/, "");
-  let reasoningEffort: string | undefined;
-  const withEffort = remainder.match(/^with\s+(\S+)\s+effort\b[\s,;:-]*/i);
-  if (withEffort) {
-    const normalized = normalizeRuntimeProfileReasoningEffort(withEffort[1] ?? "");
-    if (!normalized) {
-      throw new ScoutCliError(`invalid runtime profile effort: ${withEffort[1]}`);
-    }
-    reasoningEffort = normalized;
-    remainder = remainder.slice(withEffort[0].length);
-  } else {
-    const effortToken = remainder.match(/^(\S+)(?:\s+|$)/);
-    const normalized = effortToken
-      ? normalizeRuntimeProfileReasoningEffort(effortToken[1] ?? "")
-      : null;
-    if (normalized && effortToken) {
-      reasoningEffort = normalized;
-      remainder = remainder.slice(effortToken[0].length);
-    }
-  }
-
-  const message = remainder.replace(/^to\b[\s,;:-]*/i, "").trim();
-  if (!message && !options.allowMissingMessage) {
-    throw new ScoutCliError(`runtime profile ${profile} requires a request`);
-  }
-  return {
-    kind: "runtime_profile",
-    profile,
-    ...(reasoningEffort ? { reasoningEffort } : {}),
-    message,
-  };
-}
-
 function parseRuntimeProfileFlag(value: string): string {
   const reserved = normalizeReservedRuntimeProfileId(value);
   if (reserved) return reserved;
@@ -423,18 +305,6 @@ function mergeRuntimeDimension(
   return explicitValue ?? literalValue;
 }
 
-function mergeRuntimeProfileReasoningEffort(
-  flagEffort: string | undefined,
-  naturalEffort: string | undefined,
-): string | undefined {
-  if (flagEffort && naturalEffort && flagEffort !== naturalEffort) {
-    throw new ScoutCliError(
-      `runtime_conflict: conflicting runtime profile efforts: --effort ${flagEffort} and natural-language effort ${naturalEffort}`,
-    );
-  }
-  return naturalEffort ?? flagEffort;
-}
-
 function rejectUnsupportedRuntimeProfileEffort(
   profile: string,
   reasoningEffort: string | undefined,
@@ -445,38 +315,6 @@ function rejectUnsupportedRuntimeProfileEffort(
       `reasoning_effort_harness_mismatch: ${profile} runtime profile does not support reasoning effort through its ACP transport`,
     );
   }
-}
-
-const SCOUT_MENTION_PATTERN = /(^|[\s([{'"`])@([A-Za-z0-9][A-Za-z0-9._/:-]*(?:#[A-Za-z0-9][A-Za-z0-9._/:-]*)?(?:\?[A-Za-z0-9][A-Za-z0-9._/:-]*)?)(?=$|[\s)\]}",.!?:;'"`])/g;
-
-type MentionMatch = {
-  label: string;
-  start: number;
-  end: number;
-};
-
-function extractMentionTargets(input: string): MentionMatch[] {
-  const matches: MentionMatch[] = [];
-
-  for (const match of input.matchAll(SCOUT_MENTION_PATTERN)) {
-    const fullMatch = match[0];
-    const prefix = match[1] ?? "";
-    const label = match[2] ?? "";
-    const start = match.index ?? 0;
-    matches.push({
-      label,
-      start: start + prefix.length,
-      end: start + fullMatch.length,
-    });
-  }
-
-  return matches;
-}
-
-function stripMention(input: string, mention: MentionMatch): string {
-  const before = input.slice(0, mention.start);
-  const after = input.slice(mention.end);
-  return `${before}${after}`.replace(/\s+/g, " ").trim();
 }
 
 export function parseSetupCommandOptions(
@@ -496,7 +334,7 @@ export function parseWhoCommandOptions(
   let all = false;
   let limit: number | undefined;
   for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index]!;
+    const current = parsed.args[index];
     if (current === "--machine" || current.startsWith("--machine=")) {
       const flag = parseFlagValue(parsed.args, index, "--machine");
       if (!flag.value.trim() || flag.value.startsWith("--")) missingFlagValue("--machine");
@@ -579,11 +417,6 @@ export function parseDoctorCommandOptions(
   };
 }
 
-function parseAskFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
-  if (args[index] === flag && (!args[index + 1]?.trim() || args[index + 1]!.startsWith("--"))) missingFlagValue(flag);
-  return parseFlagValue(args, index, flag);
-}
-
 export function parseAskCommandOptions(
   args: string[],
   defaultCurrentDirectory: string,
@@ -602,14 +435,9 @@ export function parseAskCommandOptions(
   let runtimeProfile: string | undefined;
   let runtimeLiteral: string | undefined;
   let role: string | undefined;
-  let runtimeLiteralModel: string | undefined;
-  let runtimeLiteralHarness: string | undefined;
-  let runtimeLiteralEffort: string | undefined;
+  let literal: ReturnType<typeof parseRuntimeLiteralFlag> | undefined;
   let model: string | undefined;
   let reasoningEffort: string | undefined;
-  let explicitHarnessFlag = false;
-  let explicitModelFlag = false;
-  let explicitEffortFlag = false;
   let targetRef: string | undefined;
   let projectPath: string | undefined;
   let rawProjectPath: string | undefined;
@@ -643,268 +471,253 @@ export function parseAskCommandOptions(
   for (let index = 0; index < parsed.args.length; index += 1) {
     const current = parsed.args[index] ?? "";
     if (current === "--") { messageParts.push(...parsed.args.slice(index + 1)); break; }
+    const [flag] = current.split("=", 1);
     if (current.startsWith("-")) {
-      const flag = current.split("=", 1)[0]!;
       if (!remoteFlags.has(flag)) incompatible.add(flag);
       if (replyMode && (flag === "--reply-mode" || flag === "--no-wait")) incompatible.add("multiple reply modes");
       if (timeoutSeconds && flag === "--timeout") incompatible.add("multiple --timeout values");
     }
-    const taskBoolean = ({ "--operator": "operator", "--fyi": "fyi", "--notify": "notify", "--cancel": "cancel", "--steer": "steer", "--permission": "permission" } as const)[current as "--operator"];
-    if (taskBoolean) { task[taskBoolean] = true; continue; }
-    const taskValue = ["--continue", "--default-action", "--window", "--option", "--because", "--skill", "--callback", "--image", "--decision", "--subject"].find(flag => current === flag || current.startsWith(`${flag}=`));
-    if (taskValue) {
-      const value = parseAskFlagValue(parsed.args, index, taskValue);
-      if (!value.value.trim() || value.value.startsWith("--")) missingFlagValue(taskValue);
-      if (taskValue === "--continue") { if (task.continue) throw new ScoutCliError("--continue may appear only once"); task.continue = value.value.trim().replace(/^ref:/, ""); }
-      if (taskValue === "--default-action") task.defaultAction = value.value;
-      if (taskValue === "--window") task.window = Number(value.value);
-      if (taskValue === "--option") (task.options ??= []).push(value.value);
-      if (taskValue === "--skill") {
+    const take = () => {
+      if (current !== flag) return current.slice(flag.length + 1);
+      const value = parsed.args[++index];
+      if (!value?.trim() || value.startsWith("--")) missingFlagValue(flag);
+      return value;
+    };
+    const required = () => {
+      const value = take();
+      if (!value.trim() || value.startsWith("--")) missingFlagValue(flag);
+      return value;
+    };
+    switch (current) {
+      case "--operator": task.operator = true; continue;
+      case "--fyi": task.fyi = true; continue;
+      case "--notify": task.notify = true; continue;
+      case "--cancel": task.cancel = true; continue;
+      case "--steer": task.steer = true; continue;
+      case "--permission": task.permission = true; continue;
+    }
+    switch (flag) {
+      case "--continue": {
+        const value = required();
+        if (task.continue) throw new ScoutCliError("--continue may appear only once");
+        task.continue = value.trim().replace(/^ref:/, "");
+        continue;
+      }
+      case "--default-action": task.defaultAction = required(); continue;
+      case "--window": task.window = Number(required()); continue;
+      case "--option": (task.options ??= []).push(required()); continue;
+      case "--because": task.because = required(); continue;
+      case "--skill": {
+        const value = required();
         if (task.skill) throw new ScoutCliError("--skill may appear only once");
-        task.skill = value.value;
+        task.skill = value;
+        continue;
       }
-      if (taskValue === "--because") task.because = value.value;
-      if (taskValue === "--subject") {
+      case "--subject": {
+        const value = required();
         if (task.subject) throw new ScoutCliError("--subject may appear only once");
-        try { task.subject = parseTaskSubject(value.value); } catch (error) { throw new ScoutCliError((error as Error).message); }
+        try { task.subject = parseTaskSubject(value); } catch (error) { throw new ScoutCliError((error as Error).message); }
+        continue;
       }
-      if (taskValue === "--callback") {
+      case "--callback": {
+        const value = required();
         if (callbackFile) throw new ScoutCliError("--callback may appear only once");
-        callbackFile = resolveInputFilePath(parsed.currentDirectory, value.value);
+        callbackFile = resolveInputFilePath(parsed.currentDirectory, value);
+        continue;
       }
-      if (taskValue === "--image") image = resolveInputFilePath(parsed.currentDirectory, value.value);
-      if (taskValue === "--decision") {
+      case "--image": image = resolveInputFilePath(parsed.currentDirectory, required()); continue;
+      case "--decision": {
+        const value = required();
         if (decisionFile) throw new ScoutCliError("--decision may appear only once");
-        const hash = value.value.lastIndexOf("#");
+        const hash = value.lastIndexOf("#");
         decisionFile = hash > 0
-          ? `${resolveInputFilePath(parsed.currentDirectory, value.value.slice(0, hash))}${value.value.slice(hash)}`
-          : resolveInputFilePath(parsed.currentDirectory, value.value);
+          ? `${resolveInputFilePath(parsed.currentDirectory, value.slice(0, hash))}${value.slice(hash)}`
+          : resolveInputFilePath(parsed.currentDirectory, value);
+        continue;
       }
-      index = value.nextIndex; continue;
     }
-    if (current === "--completion" || current.startsWith("--completion=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--completion");
-      if (value.value !== "explicit") throw new ScoutCliError("--completion must be explicit");
+    if (flag === "--completion") {
+      const value = take();
+      if (value !== "explicit") throw new ScoutCliError("--completion must be explicit");
       completion = { mode: "explicit" };
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--join-to" || current.startsWith("--join-to=")
-      || current === "--continue-for" || current.startsWith("--continue-for=")) {
-      const flag = current.startsWith("--join-to") ? "--join-to" : "--continue-for";
-      const value = parseAskFlagValue(parsed.args, index, flag);
+    if (flag === "--join-to" || flag === "--continue-for") {
+      const value = take();
       if (relation) throw new ScoutCliError("--join-to and --continue-for are mutually exclusive and may appear only once");
-      if (!value.value.trim()) throw new ScoutCliError(`${flag} requires a parent flight id`);
-      relation = { kind: flag === "--join-to" ? "joined" : "continuation", parentFlightId: value.value.trim() };
-      index = value.nextIndex;
+      if (!value.trim()) throw new ScoutCliError(`${flag} requires a parent flight id`);
+      relation = { kind: flag === "--join-to" ? "joined" : "continuation", parentFlightId: value.trim() };
       continue;
     }
-    if (current === "--run-contract" || current.startsWith("--run-contract=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--run-contract");
-      runContract = value.value;
-      index = value.nextIndex;
+    if (flag === "--run-contract") {
+      runContract = take();
       continue;
     }
-    if (current === "--request-id" || current.startsWith("--request-id=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--request-id");
-      requestId = value.value.trim();
+    if (flag === "--request-id") {
+      const value = take();
+      requestId = value.trim();
       if (!requestId || requestId.length > 256) throw new ScoutCliError("--request-id must contain 1 to 256 characters");
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--as" || current.startsWith("--as=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--as");
-      agentName = value.value;
-      index = value.nextIndex;
+    if (flag === "--as") {
+      agentName = take();
       continue;
     }
-    if (current === "--to" || current.startsWith("--to=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--to");
-      if (!value.value.trim() || value.value.startsWith("--")) missingFlagValue("--to");
-      const sessionId = nativeSessionUuid(value.value);
-      const target = sessionId ? `session:${sessionId}` : value.value;
+    if (flag === "--to") {
+      const value = required();
+      const sessionId = nativeSessionUuid(value);
+      const target = sessionId ? `session:${sessionId}` : value;
       targetLabel ??= target;
       targets.push(target);
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--profile" || current.startsWith("--profile=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--profile");
-      runtimeProfile = parseRuntimeProfileFlag(value.value);
-      index = value.nextIndex;
+    if (flag === "--profile") {
+      const value = take();
+      runtimeProfile = parseRuntimeProfileFlag(value);
       continue;
     }
-    if (current === "--runtime" || current.startsWith("--runtime=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--runtime");
-      const runtime = parseRuntimeLiteralFlag(value.value);
-      runtimeLiteral = value.value;
-      runtimeLiteralHarness = runtime.harness;
-      runtimeLiteralModel = runtime.model;
-      runtimeLiteralEffort = runtime.reasoningEffort;
-      index = value.nextIndex;
+    if (flag === "--runtime") {
+      const value = take();
+      literal = parseRuntimeLiteralFlag(value);
+      runtimeLiteral = value;
       continue;
     }
-    if (current === "--role" || current.startsWith("--role=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--role");
-      role = value.value.trim();
+    if (flag === "--role") {
+      const value = take();
+      role = value.trim();
       if (!role) missingFlagValue("--role");
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--model" || current.startsWith("--model=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--model");
-      model = value.value.trim();
-      explicitModelFlag = true;
+    if (flag === "--model") {
+      const value = take();
+      model = value.trim();
       if (!model) missingFlagValue("--model");
-      index = value.nextIndex;
       continue;
     }
-    const effortFlag = flagNameFor(current, ["--effort", "--reasoning-effort"]);
-    if (effortFlag) {
-      const value = parseAskFlagValue(parsed.args, index, effortFlag);
-      reasoningEffort = parseRuntimeProfileEffortFlag(value.value);
-      explicitEffortFlag = true;
-      index = value.nextIndex;
+    if (flag === "--effort" || flag === "--reasoning-effort") {
+      const value = take();
+      reasoningEffort = parseRuntimeProfileEffortFlag(value);
       continue;
     }
-    if (current === "--ref" || current.startsWith("--ref=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--ref");
+    if (flag === "--ref") {
+      const value = take();
       if (targetRef) throw new ScoutCliError("--ref may appear only once");
-      targetRef = value.value.replace(/^ref:/, "");
+      targetRef = value.replace(/^ref:/, "");
       task.ref = targetRef;
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--project" || current.startsWith("--project=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--project");
-      rawProjectPath = value.value;
-      projectPath = resolveInputFilePath(parsed.currentDirectory, value.value);
-      index = value.nextIndex;
+    if (flag === "--project") {
+      const value = take();
+      rawProjectPath = value;
+      projectPath = resolveInputFilePath(parsed.currentDirectory, value);
       continue;
     }
-    if (current === "--on" || current.startsWith("--on=") || current === "--host" || current.startsWith("--host=")) {
-      const flag = current.startsWith("--host") ? "--host" : "--on";
-      const value = parseAskFlagValue(parsed.args, index, flag);
-      if (!value.value.trim() || value.value.startsWith("--")) missingFlagValue(flag);
-      onHost = value.value.trim();
-      index = value.nextIndex;
+    if (flag === "--on" || flag === "--host") {
+      const value = required();
+      onHost = value.trim();
       continue;
     }
-    if (current === "--channel" || current.startsWith("--channel=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--channel");
-      channel = value.value;
-      index = value.nextIndex;
+    if (flag === "--channel") {
+      channel = take();
       continue;
     }
-    if (current === "--harness" || current.startsWith("--harness=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--harness");
-      harness = normalizeScoutLaunchableHarness(value.value) ?? value.value;
-      explicitHarnessFlag = true;
-      index = value.nextIndex;
+    if (flag === "--harness") {
+      const value = take();
+      harness = normalizeScoutLaunchableHarness(value) ?? value;
       continue;
     }
-    if (current === "--alias-project" || current.startsWith("--alias-project=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--alias-project");
-      aliasProject = resolveInputFilePath(parsed.currentDirectory, value.value);
-      index = value.nextIndex;
+    if (flag === "--alias-project") {
+      const value = take();
+      aliasProject = resolveInputFilePath(parsed.currentDirectory, value);
       continue;
     }
-    if (current === "--alias-host" || current.startsWith("--alias-host=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--alias-host");
-      aliasHost = value.value;
-      index = value.nextIndex;
+    if (flag === "--alias-host") {
+      aliasHost = take();
       continue;
     }
-    if (current === "--session" || current.startsWith("--session=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--session");
+    if (flag === "--session") {
+      const value = take();
       session = mergeAskSessionPreference(
         session,
-        parseAskSessionPreference(value.value),
+        parseAskSessionPreference(value),
       );
-      index = value.nextIndex;
       continue;
     }
     if (current === "--new") {
       session = mergeAskSessionPreference(session, "new");
       continue;
     }
-    if (current === "--timeout" || current.startsWith("--timeout=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--timeout");
-      const parsedTimeout = Number(value.value);
+    if (flag === "--timeout") {
+      const value = take();
+      const parsedTimeout = Number(value);
       if (!Number.isInteger(parsedTimeout) || parsedTimeout <= 0 || parsedTimeout > MAX_INLINE_ASK_TIMEOUT_SECONDS) {
-        throw new ScoutCliError(`invalid timeout: ${value.value} (must be between 1 and ${MAX_INLINE_ASK_TIMEOUT_SECONDS} seconds)`);
+        throw new ScoutCliError(`invalid timeout: ${value} (must be between 1 and ${MAX_INLINE_ASK_TIMEOUT_SECONDS} seconds)`);
       }
       timeoutSeconds = parsedTimeout;
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--reply-mode" || current.startsWith("--reply-mode=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--reply-mode");
-      if (value.value !== "inline" && value.value !== "notify" && value.value !== "none") {
-        throw new ScoutCliError(`invalid reply mode: ${value.value}`);
+    if (flag === "--reply-mode") {
+      const value = take();
+      if (value !== "inline" && value !== "notify" && value !== "none") {
+        throw new ScoutCliError(`invalid reply mode: ${value}`);
       }
-      replyMode = value.value;
-      index = value.nextIndex;
+      replyMode = value;
       continue;
     }
     if (current === "--no-wait") {
       replyMode = "none";
       continue;
     }
-    if (current === "--sandbox" || current.startsWith("--sandbox=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--sandbox");
-      const trimmed = value.value.trim();
+    if (flag === "--sandbox") {
+      const value = take();
+      const trimmed = value.trim();
       if (trimmed !== "none" && !validateSandboxProfileName(trimmed)) {
-        throw new ScoutCliError(`invalid sandbox profile: ${value.value}`);
+        throw new ScoutCliError(`invalid sandbox profile: ${value}`);
       }
       if (sandbox && sandbox.profile !== trimmed) {
         throw new ScoutCliError(`conflicting sandbox profile: ${sandbox.profile} and ${trimmed}`);
       }
       sandbox = { profile: trimmed };
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--execution-mode" || current.startsWith("--execution-mode=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--execution-mode");
-      const trimmed = value.value.trim();
+    if (flag === "--execution-mode") {
+      const value = take();
+      const trimmed = value.trim();
       if (!isExecutionMode(trimmed)) {
-        throw new ScoutCliError(`invalid execution mode: ${value.value} (expected work or workload)`);
+        throw new ScoutCliError(`invalid execution mode: ${value} (expected work or workload)`);
       }
       if (executionMode && executionMode !== trimmed) {
         throw new ScoutCliError(`conflicting execution mode: ${executionMode} and ${trimmed}`);
       }
       executionMode = trimmed;
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--workload" || current.startsWith("--workload=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--workload");
-      const trimmed = value.value.trim();
+    if (flag === "--workload") {
+      const value = take();
+      const trimmed = value.trim();
       if (!validateWorkloadSlug(trimmed)) {
-        throw new ScoutCliError(`invalid workload slug: ${value.value}`);
+        throw new ScoutCliError(`invalid workload slug: ${value}`);
       }
       if (workload && workload !== trimmed) {
         throw new ScoutCliError(`conflicting workload slug: ${workload} and ${trimmed}`);
       }
       workload = trimmed;
-      index = value.nextIndex;
       continue;
     }
-    if (current === "--placement" || current.startsWith("--placement=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--placement");
+    if (flag === "--placement") {
+      const value = take();
       if (
-        value.value !== "background"
-        && value.value !== "foreground"
-        && value.value !== "attached"
-        && value.value !== "sandboxed"
+        value !== "background"
+        && value !== "foreground"
+        && value !== "attached"
+        && value !== "sandboxed"
       ) {
-        throw new ScoutCliError(`invalid placement: ${value.value}`);
+        throw new ScoutCliError(`invalid placement: ${value}`);
       }
-      if (placement && placement !== value.value) {
-        throw new ScoutCliError(`conflicting placement: ${placement} and ${value.value}`);
+      if (placement && placement !== value) {
+        throw new ScoutCliError(`conflicting placement: ${placement} and ${value}`);
       }
-      placement = value.value;
-      index = value.nextIndex;
+      placement = value;
       continue;
     }
     if (current === "--foreground" || current === "--background") {
@@ -915,21 +728,17 @@ export function parseAskCommandOptions(
       placement = requested;
       continue;
     }
-    const labelFlag = flagNameFor(current, ["--label", "--labels"]);
-    if (labelFlag) {
-      const value = parseAskFlagValue(parsed.args, index, labelFlag);
-      appendLabelValues(labels, value.value);
-      index = value.nextIndex;
+    if (flag === "--label" || flag === "--labels") {
+      const value = take();
+      appendLabelValues(labels, value);
       continue;
     }
-    const fileFlag = flagNameFor(current, ["--prompt-file", "--body-file"]);
-    if (fileFlag) {
+    if (flag === "--prompt-file" || flag === "--body-file") {
       if (promptFile) {
         throw new ScoutCliError("prompt file was provided more than once");
       }
-      const value = parseAskFlagValue(parsed.args, index, fileFlag);
-      promptFile = resolveInputFilePath(parsed.currentDirectory, value.value);
-      index = value.nextIndex;
+      const value = take();
+      promptFile = resolveInputFilePath(parsed.currentDirectory, value);
       continue;
     }
     if (current === "--attach-diff") {
@@ -948,27 +757,23 @@ export function parseAskCommandOptions(
       attachDiff = rev;
       continue;
     }
-    if (current === "--attach-file" || current.startsWith("--attach-file=")) {
-      const value = parseAskFlagValue(parsed.args, index, "--attach-file");
-      if (!value.value.trim() || value.value.startsWith("--")) missingFlagValue("--attach-file");
-      attachFiles.push(value.value.trim());
-      index = value.nextIndex;
+    if (flag === "--attach-file") {
+      const value = required();
+      attachFiles.push(value.trim());
       continue;
     }
-    if (current === "--a2a-token" || current.startsWith("--a2a-token=")) {
+    if (flag === "--a2a-token") {
       if (a2aToken) throw new ScoutCliError("--a2a-token may appear only once");
-      const value = parseAskFlagValue(parsed.args, index, "--a2a-token");
-      if (!value.value.trim()) missingFlagValue("--a2a-token");
-      a2aToken = value.value.trim();
-      index = value.nextIndex;
+      const value = take();
+      if (!value.trim()) missingFlagValue("--a2a-token");
+      a2aToken = value.trim();
       continue;
     }
-    if (current === "--a2a-issuer" || current.startsWith("--a2a-issuer=")) {
+    if (flag === "--a2a-issuer") {
       if (a2aIssuer) throw new ScoutCliError("--a2a-issuer may appear only once");
-      const value = parseAskFlagValue(parsed.args, index, "--a2a-issuer");
-      if (!value.value.trim()) missingFlagValue("--a2a-issuer");
-      a2aIssuer = value.value.trim();
-      index = value.nextIndex;
+      const value = take();
+      if (!value.trim()) missingFlagValue("--a2a-issuer");
+      a2aIssuer = value.trim();
       continue;
     }
     if (current.startsWith("-")) throw new ScoutCliError(unknownScoutFlagMessage("ask", current));
@@ -978,9 +783,11 @@ export function parseAskCommandOptions(
 
   // Only the first positional before -- can designate a remote recipient.
   const looksRemote = (value: string) => /^https?:\/\//i.test(value.trim());
-  if (firstMessageIndex !== undefined && looksRemote(messageParts[0]!) && !/\s/.test(messageParts[0]!.trim())) {
+  const firstPart = messageParts[0]?.trim();
+  if (firstMessageIndex !== undefined && firstPart && looksRemote(firstPart) && !/\s/.test(firstPart)) {
     if (targetLabel) incompatible.add("--to");
-    targetLabel = messageParts.shift()!.trim();
+    messageParts.shift();
+    targetLabel = firstPart;
     targets.push(targetLabel);
   }
   let message = messageParts.join(" ").trim();
@@ -1003,9 +810,12 @@ export function parseAskCommandOptions(
   } else if (a2aToken || a2aIssuer) {
     throw new ScoutCliError("--a2a-token and --a2a-issuer require a remote A2A URL.");
   }
-  harness = mergeRuntimeDimension("harness", harness, runtimeLiteralHarness);
-  model = mergeRuntimeDimension("model", model, runtimeLiteralModel);
-  reasoningEffort = mergeRuntimeDimension("reasoning effort", reasoningEffort, runtimeLiteralEffort);
+  const explicitHarnessFlag = harness !== undefined;
+  const explicitModelFlag = model !== undefined;
+  const explicitEffortFlag = reasoningEffort !== undefined;
+  harness = mergeRuntimeDimension("harness", harness, literal?.harness);
+  model = mergeRuntimeDimension("model", model, literal?.model);
+  reasoningEffort = mergeRuntimeDimension("reasoning effort", reasoningEffort, literal?.reasoningEffort);
   // Make `--to fable` / `--to @Fable` just work as a launch profile when no explicit --profile is set.
   if (
     !runtimeProfile
@@ -1075,10 +885,10 @@ export function parseAskCommandOptions(
       const rewritten = [...args];
       for (let index = 0; index < args.length; index++) {
         if (args[index] === "--context-root") { index++; continue; }
-        if (args[index]!.startsWith("--context-root=")) continue;
+        if (args[index].startsWith("--context-root=")) continue;
         if (parsedIndex++ !== firstMessageIndex) continue;
-        const rest = args[index]!.slice(positional[1]!.length + 1).trimStart();
-        rewritten.splice(index, 1, "--to", positional[1]!, ...(rest ? [rest] : []));
+        const rest = args[index].slice(positional[1].length + 1).trimStart();
+        rewritten.splice(index, 1, "--to", positional[1], ...(rest ? [rest] : []));
         break;
       }
       throw new ScoutCliError(`positional recipients were removed; use ${renderScoutCommand("ask", rewritten)}`);
@@ -1177,11 +987,26 @@ export function parseAskCommandOptions(
 }
 
 /** The shortcut has exactly the same validation and task semantics as ask. */
-export function parseImplicitAskCommandOptions(
-  args: string[],
-  defaultCurrentDirectory: string,
-): ScoutImplicitAskCommandOptions {
-  return parseAskCommandOptions(args, defaultCurrentDirectory);
+export const parseImplicitAskCommandOptions = parseAskCommandOptions;
+
+// Only value flags consume the next token. Bare switches and positionals
+// must still match the original token, including any "=" suffix.
+function* commandTokens(args: string[]) {
+  const rest = args.values();
+  for (const current of rest) {
+    const [flag] = current.split("=", 1);
+    const take = (): string => {
+      if (current !== flag) return current.slice(flag.length + 1);
+      return rest.next().value || missingFlagValue(flag);
+    };
+    yield { current, flag, take };
+  }
+}
+
+function positiveCount(value: string, label: "limit" | "latest count"): number {
+  const count = Number.parseInt(value, 10);
+  if (!Number.isFinite(count) || count <= 0) throw new ScoutCliError(`invalid ${label}: ${value}`);
+  return count;
 }
 
 export function parseWatchCommandOptions(
@@ -1196,41 +1021,13 @@ export function parseWatchCommandOptions(
   let limit: number | undefined;
   let once = false;
 
-  for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index] ?? "";
-    if (current === "--as" || current.startsWith("--as=")) {
-      const value = parseFlagValue(parsed.args, index, "--as");
-      agentName = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--channel" || current.startsWith("--channel=")) {
-      const value = parseFlagValue(parsed.args, index, "--channel");
-      channel = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--conversation" || current.startsWith("--conversation=")) {
-      const value = parseFlagValue(parsed.args, index, "--conversation");
-      conversationId = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--since" || current.startsWith("--since=")) {
-      const value = parseFlagValue(parsed.args, index, "--since");
-      since = parseSinceTimestamp(value.value);
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--limit" || current.startsWith("--limit=")) {
-      const value = parseFlagValue(parsed.args, index, "--limit");
-      const parsedLimit = Number.parseInt(value.value, 10);
-      if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
-        throw new ScoutCliError(`invalid limit: ${value.value}`);
-      }
-      limit = parsedLimit;
-      index = value.nextIndex;
-      continue;
+  for (const { current, flag, take } of commandTokens(parsed.args)) {
+    switch (flag) {
+      case "--as": agentName = take(); continue;
+      case "--channel": channel = take(); continue;
+      case "--conversation": conversationId = take(); continue;
+      case "--since": since = parseSinceTimestamp(take()); continue;
+      case "--limit": limit = positiveCount(take(), "limit"); continue;
     }
     if (current === "--once") {
       once = true;
@@ -1264,23 +1061,10 @@ export function parseChannelCommandOptions(
   let latest: number | undefined;
   let markRead = false;
 
-  for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index] ?? "";
-    if (current === "--channel" || current.startsWith("--channel=")) {
-      const value = parseFlagValue(parsed.args, index, "--channel");
-      channel = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--latest" || current.startsWith("--latest=")) {
-      const value = parseFlagValue(parsed.args, index, "--latest");
-      const parsedLimit = Number.parseInt(value.value, 10);
-      if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
-        throw new ScoutCliError(`invalid latest count: ${value.value}`);
-      }
-      latest = parsedLimit;
-      index = value.nextIndex;
-      continue;
+  for (const { current, flag, take } of commandTokens(parsed.args)) {
+    switch (flag) {
+      case "--channel": channel = take(); continue;
+      case "--latest": latest = positiveCount(take(), "latest count"); continue;
     }
     if (current === "--mark-read" || current === "--read" || current === "--clear") {
       markRead = true;
@@ -1319,30 +1103,12 @@ export function parseInboxCommandOptions(
   let latest = 10;
   let since: number | undefined;
 
-  for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index] ?? "";
-    if (current === "--as" || current.startsWith("--as=")) {
-      const value = parseFlagValue(parsed.args, index, "--as");
-      agentName = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--latest" || current.startsWith("--latest=") || current === "--limit" || current.startsWith("--limit=")) {
-      const flag = current === "--limit" || current.startsWith("--limit=") ? "--limit" : "--latest";
-      const value = parseFlagValue(parsed.args, index, flag);
-      const parsedLimit = Number.parseInt(value.value, 10);
-      if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
-        throw new ScoutCliError(`invalid latest count: ${value.value}`);
-      }
-      latest = parsedLimit;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--since" || current.startsWith("--since=")) {
-      const value = parseFlagValue(parsed.args, index, "--since");
-      since = parseSinceTimestamp(value.value);
-      index = value.nextIndex;
-      continue;
+  for (const { flag, take } of commandTokens(parsed.args)) {
+    switch (flag) {
+      case "--as": agentName = take(); continue;
+      case "--limit":
+      case "--latest": latest = positiveCount(take(), "latest count"); continue;
+      case "--since": since = parseSinceTimestamp(take()); continue;
     }
     unexpectedArgs("inbox", args);
   }
@@ -1368,41 +1134,13 @@ export function parseLatestCommandOptions(
   let limit = 12;
   let messages = false;
 
-  for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index] ?? "";
-    if (current === "--agent" || current.startsWith("--agent=")) {
-      const value = parseFlagValue(parsed.args, index, "--agent");
-      agentId = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--actor" || current.startsWith("--actor=")) {
-      const value = parseFlagValue(parsed.args, index, "--actor");
-      actorId = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--channel" || current.startsWith("--channel=")) {
-      const value = parseFlagValue(parsed.args, index, "--channel");
-      channel = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--conversation" || current.startsWith("--conversation=")) {
-      const value = parseFlagValue(parsed.args, index, "--conversation");
-      conversationId = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--limit" || current.startsWith("--limit=")) {
-      const value = parseFlagValue(parsed.args, index, "--limit");
-      const parsedLimit = Number.parseInt(value.value, 10);
-      if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
-        throw new ScoutCliError(`invalid limit: ${value.value}`);
-      }
-      limit = parsedLimit;
-      index = value.nextIndex;
-      continue;
+  for (const { current, flag, take } of commandTokens(parsed.args)) {
+    switch (flag) {
+      case "--agent": agentId = take(); continue;
+      case "--actor": actorId = take(); continue;
+      case "--channel": channel = take(); continue;
+      case "--conversation": conversationId = take(); continue;
+      case "--limit": limit = positiveCount(take(), "limit"); continue;
     }
     if (current === "--messages") {
       messages = true;
@@ -1444,70 +1182,23 @@ export function parseCardCreateCommandOptions(
   let noInput = false;
   let oneTimeUse = false;
 
-  for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index] ?? "";
-    if (current === "--name" || current.startsWith("--name=")) {
-      const value = parseFlagValue(parsed.args, index, "--name");
-      agentName = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--display-name" || current.startsWith("--display-name=")) {
-      const value = parseFlagValue(parsed.args, index, "--display-name");
-      displayName = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--harness" || current.startsWith("--harness=")) {
-      const value = parseFlagValue(parsed.args, index, "--harness");
-      harness = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--model" || current.startsWith("--model=")) {
-      const value = parseFlagValue(parsed.args, index, "--model");
-      model = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--provider" || current.startsWith("--provider=")) {
-      const value = parseFlagValue(parsed.args, index, "--provider");
-      provider = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--reasoning-effort" || current.startsWith("--reasoning-effort=")) {
-      const value = parseFlagValue(parsed.args, index, "--reasoning-effort");
-      reasoningEffort = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--effort" || current.startsWith("--effort=")) {
-      const value = parseFlagValue(parsed.args, index, "--effort");
-      reasoningEffort = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--permission-profile" || current.startsWith("--permission-profile=")) {
-      const value = parseFlagValue(parsed.args, index, "--permission-profile");
-      permissionProfile = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--as" || current.startsWith("--as=")) {
-      const value = parseFlagValue(parsed.args, index, "--as");
-      requesterId = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--path" || current.startsWith("--path=")) {
-      const value = parseFlagValue(parsed.args, index, "--path");
-      if (projectPath) {
-        throw new ScoutCliError("project path was provided more than once");
+  for (const { current, flag, take } of commandTokens(parsed.args)) {
+    switch (flag) {
+      case "--name": agentName = take(); continue;
+      case "--display-name": displayName = take(); continue;
+      case "--harness": harness = take(); continue;
+      case "--model": model = take(); continue;
+      case "--provider": provider = take(); continue;
+      case "--reasoning-effort":
+      case "--effort": reasoningEffort = take(); continue;
+      case "--permission-profile": permissionProfile = take(); continue;
+      case "--as": requesterId = take(); continue;
+      case "--path": {
+        const value = take();
+        if (projectPath) throw new ScoutCliError("project path was provided more than once");
+        projectPath = resolve(value);
+        continue;
       }
-      projectPath = resolve(value.value);
-      index = value.nextIndex;
-      continue;
     }
     if (current === "--no-input") {
       noInput = true;
@@ -1543,55 +1234,6 @@ export function parseCardCreateCommandOptions(
   };
 }
 
-export function parseMonitorCommandOptions(
-  args: string[],
-  defaultCurrentDirectory: string,
-): ScoutMonitorCommandOptions {
-  const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
-  let channel: string | undefined;
-  let limit = 12;
-  let intervalMs = 1_500;
-
-  for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index] ?? "";
-    if (current === "--channel" || current.startsWith("--channel=")) {
-      const value = parseFlagValue(parsed.args, index, "--channel");
-      channel = value.value;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--limit" || current.startsWith("--limit=")) {
-      const value = parseFlagValue(parsed.args, index, "--limit");
-      const parsedLimit = Number.parseInt(value.value, 10);
-      if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
-        throw new ScoutCliError(`invalid limit: ${value.value}`);
-      }
-      limit = parsedLimit;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--interval" || current.startsWith("--interval=")) {
-      const value = parseFlagValue(parsed.args, index, "--interval");
-      const parsedInterval = Number.parseInt(value.value, 10);
-      if (!Number.isFinite(parsedInterval) || parsedInterval < 250) {
-        throw new ScoutCliError(`invalid interval: ${value.value}`);
-      }
-      intervalMs = parsedInterval;
-      index = value.nextIndex;
-      continue;
-    }
-    unexpectedArgs("monitor", args);
-  }
-
-  return {
-    currentDirectory: parsed.currentDirectory,
-    args: parsed.args,
-    channel,
-    limit,
-    intervalMs,
-  };
-}
-
 /** Optional interpretation of a read command's facts. */
 export type ScoutInterpretOptions = {
   /** Who interprets. Absent: facts only, no inference. */
@@ -1603,22 +1245,26 @@ export type ScoutInterpretOptions = {
 
 const INTERPRET_FLAGS = [["--interpret", "interpret"], ["--question", "question"], ["--runtime", "runtime"]] as const;
 
-/** Reads one interpretation flag into `into`. Returns the last index used, or null when it is another flag. */
-function takeInterpretFlag(args: string[], index: number, into: ScoutInterpretOptions): number | null {
-  const current = args[index] ?? "";
-  const match = INTERPRET_FLAGS.find(([flag]) => current === flag || current.startsWith(`${flag}=`));
-  if (!match) return null;
-  const [flag, key] = match;
-  if (into[key] !== undefined) {
-    throw new ScoutCliError(`${flag} may appear only once`);
+// Radar and peek share host aliases, interpretation and single-use value flags.
+function* observationFlags(args: string[], interpretation: ScoutInterpretOptions) {
+  const seen = new Set<string>();
+  for (const { current, flag, take } of commandTokens(args)) {
+    const host = flag === "--host" || flag === "--machine" || flag === "--on";
+    const key = host ? "--on" : flag;
+    const once = () => {
+      if (seen.has(key)) throw new ScoutCliError(`${flag} may appear only once`);
+      seen.add(key);
+      return take();
+    };
+    const text = (prefix = "-") => {
+      const value = once().trim();
+      if (!value || value.startsWith(prefix)) missingFlagValue(flag);
+      return value;
+    };
+    const interpret = INTERPRET_FLAGS.find(([name]) => name === flag);
+    if (interpret) interpretation[interpret[1]] = text();
+    else yield { current, flag: key, once, text };
   }
-  const value = parseFlagValue(args, index, flag);
-  const trimmed = value.value.trim();
-  if (!trimmed || trimmed.startsWith("-")) {
-    missingFlagValue(flag);
-  }
-  into[key] = trimmed;
-  return value.nextIndex;
 }
 
 function requireInterpretForItsFlags(options: ScoutInterpretOptions): void {
@@ -1671,120 +1317,48 @@ export function parseRadarCommandOptions(
   let limit: number | undefined;
   let json = false;
 
-  for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index] ?? "";
-    if (current === "--active") {
-      activeOnly = true;
-      continue;
+  for (const { current, flag, once, text } of observationFlags(parsed.args, interpretation)) {
+    switch (current) {
+      case "--active": activeOnly = true; continue;
+      case "--all": all = true; continue;
+      case "--all-hosts": allHosts = true; continue;
+      case "--json": json = true; continue;
     }
-    if (current === "--all") {
-      all = true;
-      continue;
+    switch (flag) {
+      case "--on": on = text(); break;
+      case "--since": {
+        const value = once();
+        if (!value.trim() || value.startsWith("-")) missingFlagValue(flag);
+        maxAgeSeconds = parseRadarSinceSeconds(value);
+        break;
+      }
+      case "--project": {
+        const value = once();
+        if (!value.trim() || value.startsWith("--")) missingFlagValue(flag);
+        rawProject = value.trim();
+        break;
+      }
+      case "--query":
+      case "--model": {
+        const isQuery = flag === "--query";
+        const value = text(isQuery ? "--" : "-");
+        if (value.length > (isQuery ? 300 : 96) || /[\x00-\x1f]/u.test(value)) {
+          throw new ScoutCliError("invalid " + flag.slice(2) + " filter");
+        }
+        if (isQuery) query = value;
+        else model = value;
+        break;
+      }
+      case "--limit": {
+        const value = once();
+        limit = Number(value);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+          throw new ScoutCliError("invalid limit: " + value + " (expected an integer between 1 and 100)");
+        }
+        break;
+      }
+      default: unexpectedArgs("radar", args);
     }
-    if (current === "--all-hosts") {
-      allHosts = true;
-      continue;
-    }
-    if (current === "--json") {
-      json = true;
-      continue;
-    }
-    const interpretIndex = takeInterpretFlag(parsed.args, index, interpretation);
-    if (interpretIndex !== null) {
-      index = interpretIndex;
-      continue;
-    }
-    if (current === "--since" || current.startsWith("--since=")) {
-      if (maxAgeSeconds !== undefined) {
-        throw new ScoutCliError("--since may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--since");
-      if (!value.value.trim() || value.value.startsWith("-")) {
-        missingFlagValue("--since");
-      }
-      maxAgeSeconds = parseRadarSinceSeconds(value.value);
-      index = value.nextIndex;
-      continue;
-    }
-    if (
-      current === "--on"
-      || current.startsWith("--on=")
-      || current === "--host"
-      || current.startsWith("--host=")
-      || current === "--machine"
-      || current.startsWith("--machine=")
-    ) {
-      const flag = current.startsWith("--host") ? "--host" : current.startsWith("--machine") ? "--machine" : "--on";
-      if (on !== undefined) {
-        throw new ScoutCliError(`${flag} may appear only once`);
-      }
-      const value = parseFlagValue(parsed.args, index, flag);
-      const trimmed = value.value.trim();
-      if (!trimmed || trimmed.startsWith("-")) {
-        missingFlagValue(flag);
-      }
-      on = trimmed;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--project" || current.startsWith("--project=")) {
-      if (rawProject !== undefined) {
-        throw new ScoutCliError("--project may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--project");
-      if (!value.value.trim() || value.value.startsWith("--")) {
-        missingFlagValue("--project");
-      }
-      rawProject = value.value.trim();
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--query" || current.startsWith("--query=")) {
-      if (query !== undefined) {
-        throw new ScoutCliError("--query may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--query");
-      const trimmed = value.value.trim();
-      if (!trimmed || trimmed.startsWith("--")) {
-        missingFlagValue("--query");
-      }
-      if (trimmed.length > 300 || /[\x00-\x1f]/u.test(trimmed)) {
-        throw new ScoutCliError("invalid query filter");
-      }
-      query = trimmed;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--model" || current.startsWith("--model=")) {
-      if (model !== undefined) {
-        throw new ScoutCliError("--model may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--model");
-      const trimmed = value.value.trim();
-      if (!trimmed || trimmed.startsWith("-")) {
-        missingFlagValue("--model");
-      }
-      if (trimmed.length > 96 || /[\x00-\x1f]/u.test(trimmed)) {
-        throw new ScoutCliError("invalid model filter");
-      }
-      model = trimmed;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--limit" || current.startsWith("--limit=")) {
-      if (limit !== undefined) {
-        throw new ScoutCliError("--limit may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--limit");
-      const parsedLimit = Number(value.value);
-      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
-        throw new ScoutCliError(`invalid limit: ${value.value} (expected an integer between 1 and 100)`);
-      }
-      limit = parsedLimit;
-      index = value.nextIndex;
-      continue;
-    }
-    unexpectedArgs("radar", args);
   }
 
   if (allHosts && on !== undefined) {
@@ -1831,101 +1405,29 @@ export function parsePeekCommandOptions(
   let json = false;
   const interpretation: ScoutInterpretOptions = {};
 
-  for (let index = 0; index < parsed.args.length; index += 1) {
-    const current = parsed.args[index] ?? "";
-    if (current === "--watch") {
-      watch = true;
-      continue;
-    }
-    if (current === "--json") {
-      json = true;
-      continue;
-    }
-    if (
-      current === "--on"
-      || current.startsWith("--on=")
-      || current === "--host"
-      || current.startsWith("--host=")
-      || current === "--machine"
-      || current.startsWith("--machine=")
-    ) {
-      const flag = current.startsWith("--host") ? "--host" : current.startsWith("--machine") ? "--machine" : "--on";
-      if (on !== undefined) {
-        throw new ScoutCliError(`${flag} may appear only once`);
+  for (const { current, flag, once, text } of observationFlags(parsed.args, interpretation)) {
+    if (current === "--watch") { watch = true; continue; }
+    if (current === "--json") { json = true; continue; }
+    switch (flag) {
+      case "--on": on = text(); break;
+      case "--harness": harness = text(); break;
+      case "--node": nodeId = text(); break;
+      case "--until": {
+        const value = once();
+        until = WATCH_CONDITION_VALUES.find(condition => condition === value.trim());
+        if (!until) throw new ScoutCliError("invalid --until condition: " + value + " (expected idle, changed, or blocked)");
+        break;
       }
-      const value = parseFlagValue(parsed.args, index, flag);
-      const trimmed = value.value.trim();
-      if (!trimmed || trimmed.startsWith("-")) {
-        missingFlagValue(flag);
-      }
-      on = trimmed;
-      index = value.nextIndex;
-      continue;
+      case "--timeout":
+        explicitTimeout = Number(once());
+        if (!Number.isFinite(explicitTimeout) || explicitTimeout <= 0 || explicitTimeout > 3_600) {
+          throw new ScoutCliError("--timeout must be a positive number of seconds (up to 3600)");
+        }
+        break;
+      default:
+        if (current.startsWith("-") || ref !== undefined) unexpectedArgs("peek", args);
+        ref = current;
     }
-    if (current === "--harness" || current.startsWith("--harness=")) {
-      if (harness !== undefined) {
-        throw new ScoutCliError("--harness may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--harness");
-      const trimmed = value.value.trim();
-      if (!trimmed || trimmed.startsWith("-")) {
-        missingFlagValue("--harness");
-      }
-      harness = trimmed;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--node" || current.startsWith("--node=")) {
-      if (nodeId !== undefined) {
-        throw new ScoutCliError("--node may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--node");
-      const trimmed = value.value.trim();
-      if (!trimmed || trimmed.startsWith("-")) {
-        missingFlagValue("--node");
-      }
-      nodeId = trimmed;
-      index = value.nextIndex;
-      continue;
-    }
-    const interpretIndex = takeInterpretFlag(parsed.args, index, interpretation);
-    if (interpretIndex !== null) {
-      index = interpretIndex;
-      continue;
-    }
-    if (current === "--until" || current.startsWith("--until=")) {
-      if (until !== undefined) {
-        throw new ScoutCliError("--until may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--until");
-      const normalized = value.value.trim() as ObservedSessionWatchCondition;
-      if (!WATCH_CONDITION_VALUES.includes(normalized)) {
-        throw new ScoutCliError(`invalid --until condition: ${value.value} (expected idle, changed, or blocked)`);
-      }
-      until = normalized;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current === "--timeout" || current.startsWith("--timeout=")) {
-      if (explicitTimeout !== undefined) {
-        throw new ScoutCliError("--timeout may appear only once");
-      }
-      const value = parseFlagValue(parsed.args, index, "--timeout");
-      const parsedTimeout = Number(value.value);
-      if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0 || parsedTimeout > 3_600) {
-        throw new ScoutCliError("--timeout must be a positive number of seconds (up to 3600)");
-      }
-      explicitTimeout = parsedTimeout;
-      index = value.nextIndex;
-      continue;
-    }
-    if (current.startsWith("-")) {
-      unexpectedArgs("peek", args);
-    }
-    if (ref !== undefined) {
-      unexpectedArgs("peek", args);
-    }
-    ref = current;
   }
 
   if (!ref) {

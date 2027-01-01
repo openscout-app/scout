@@ -22,7 +22,6 @@ import {
 } from "./internal/conversation-ids.ts";
 import { compact, resolveHarnessLogPath, resolveHarnessSessionId } from "./internal/paths.ts";
 import {
-  EPOCH_MILLISECONDS_FLOOR,
   EPOCH_MS_ARMS,
   LATEST_AGENT_ENDPOINT_JOIN,
   latestPerConversationArmsSql,
@@ -31,7 +30,7 @@ import {
   sqlEpochArmRange,
   sqlEpochArmSince,
   sqlTimestampMsExpression,
-  transientBrokerWorkingStatusPredicate,
+  transientBrokerWorkingStatusPredicate
 } from "./internal/sql-helpers.ts";
 import { querySessionTaskLinksForConversations } from "./internal/session-task-links.ts";
 import type { MobileSessionSummary } from "./types/mobile.ts";
@@ -518,7 +517,7 @@ function projectSessionConversationRows(
 
     const preview = previewByIndex.get(index)?.body ?? null;
     const identityFields = conversationIdentityFields(r, conversationMetadata);
-    const taskLink = taskLinks[index]!;
+    const taskLink = taskLinks[index];
 
     return [{
       id: r.id,
@@ -711,7 +710,7 @@ export function querySessionConversationPage(limit: number): SessionConversation
     const walked = recent.slice(0, walkSize);
     const seen = new Set(walked.map((row) => row.conversation_id));
     if (walked.length === walkSize && seen.size >= limit) {
-      const boundary = walked[walkSize - 1]!.ts;
+      const boundary = walked[walkSize - 1].ts;
       const extra = database.prepare(SESSION_RECENCY_BOUNDARY_SQL).all(boundary) as Array<{ id: string }>;
       candidateIds = [...new Set([...seen, ...extra.map((row) => row.id)])];
     }

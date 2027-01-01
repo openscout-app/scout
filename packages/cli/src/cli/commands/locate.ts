@@ -16,11 +16,11 @@ export function parseLocateOptions(args: string[]): RouteContextInput {
   const input: RouteContextInput = { query: "" };
   const parts: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
+    const arg = args[i];
     if (arg === "--") { parts.push(...args.slice(i + 1)); break; }
     if (!arg.startsWith("-")) { parts.push(arg); continue; }
     const [flag, ...inline] = arg.split("=");
-    if (!["--machine", "--project", "--agent"].includes(flag!)) throw new ScoutCliError(`Unexpected locate option: ${arg}`);
+    if (!["--machine", "--project", "--agent"].includes(flag)) throw new ScoutCliError(`Unexpected locate option: ${arg}`);
     const value = (inline.length ? inline.join("=") : args[++i])?.trim();
     if (!value || value.startsWith("--")) throw new ScoutCliError(`Missing value for ${flag}`);
     if (flag === "--machine") input.machine = value;

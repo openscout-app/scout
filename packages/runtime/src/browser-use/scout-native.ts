@@ -264,7 +264,7 @@ function canonicalizePathPreservingCase(
 
 function readUIntBEBounded(buf: Buffer, offset: number, byteSize: number): number | null {
   if (offset < 0 || byteSize <= 0 || offset + byteSize > buf.length) return null;
-  if (byteSize === 1) return buf[offset]!;
+  if (byteSize === 1) return buf[offset];
   if (byteSize === 2) return buf.readUInt16BE(offset);
   if (byteSize === 4) return buf.readUInt32BE(offset);
   if (byteSize === 8) {
@@ -299,7 +299,7 @@ function hasBinaryPlistMagic(buf: Buffer): boolean {
 function isStrictSevenBitAscii(buf: Buffer, start: number, count: number): boolean {
   const end = start + count;
   for (let i = start; i < end; i += 1) {
-    if (buf[i]! >= 0x80) return false;
+    if (buf[i] >= 0x80) return false;
   }
   return true;
 }
@@ -332,8 +332,8 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
   if (!hasBinaryPlistMagic(buf)) return null;
 
   const trailerOffset = buf.length - 32;
-  const offsetIntSize = buf[trailerOffset + 6]!;
-  const objectRefSize = buf[trailerOffset + 7]!;
+  const offsetIntSize = buf[trailerOffset + 6];
+  const objectRefSize = buf[trailerOffset + 7];
   if (![1, 2, 4, 8].includes(offsetIntSize) || ![1, 2, 4, 8].includes(objectRefSize)) {
     return null;
   }
@@ -361,12 +361,12 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
 
   const readCountAndStart = (pos: number): { count: number; dataStart: number } | null => {
     if (pos < 8 || pos >= offsetTableOffset) return null;
-    const low = buf[pos]! & 0x0f;
+    const low = buf[pos] & 0x0f;
     if (low < 0x0f) {
       return { count: low, dataStart: pos + 1 };
     }
     if (pos + 1 >= offsetTableOffset) return null;
-    const intMarker = buf[pos + 1]!;
+    const intMarker = buf[pos + 1];
     if ((intMarker & 0xf0) !== 0x10) return null;
     const intBytes = 1 << (intMarker & 0x0f);
     if (intBytes > 8 || pos + 2 + intBytes > offsetTableOffset) return null;
@@ -378,7 +378,7 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
   const readStringObject = (ref: number): string | null => {
     const pos = objectOffset(ref);
     if (pos === null) return null;
-    const type = (buf[pos]! & 0xf0) >> 4;
+    const type = (buf[pos] & 0xf0) >> 4;
     if (type !== 0x5 && type !== 0x6) return null;
     const header = readCountAndStart(pos);
     if (!header) return null;
@@ -407,7 +407,7 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
     if (validated.has(ref)) return true;
     const pos = objectOffset(ref);
     if (pos === null) return false;
-    const marker = buf[pos]!;
+    const marker = buf[pos];
     const hi = (marker & 0xf0) >> 4;
     const lo = marker & 0x0f;
     visiting.add(ref);
@@ -495,7 +495,7 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
 
   const rootPos = objectOffset(topObject);
   if (rootPos === null) return null;
-  if (((buf[rootPos]! & 0xf0) >> 4) !== 0x0d) return null;
+  if (((buf[rootPos] & 0xf0) >> 4) !== 0x0d) return null;
   const dictHeader = readCountAndStart(rootPos);
   if (!dictHeader) return null;
   const keysEnd = dictHeader.dataStart + dictHeader.count * objectRefSize;
@@ -562,7 +562,7 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
 
   const skipWsAndComments = (): boolean => {
     while (pos < len) {
-      const ch = text[pos]!;
+      const ch = text[pos];
       if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
         pos += 1;
         continue;
@@ -620,7 +620,7 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
     const body = selfClosing ? inside.slice(0, -1) : inside;
     const match = body.match(/^([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/);
     if (!match) return null;
-    const name = match[1]!;
+    const name = match[1];
     const attrs = match[2]?.trim() ?? "";
     if (attrs) {
       if (!allowVersionAttr || name !== "plist") return null;
@@ -742,7 +742,7 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
         if (value === null) return null;
         const intMatch = value.match(/^\s*([+-])?(0x[0-9a-fA-F]+|[0-9]+)\s*$/);
         if (!intMatch) return null;
-        let parsedInt = BigInt(intMatch[2]!);
+        let parsedInt = BigInt(intMatch[2]);
         if (intMatch[1] === "-") parsedInt = -parsedInt;
         if (parsedInt < -9223372036854775808n || parsedInt > 9223372036854775807n) return null;
         return { kind: "other" };
@@ -810,32 +810,20 @@ function enclosingAppBundlePath(binPath: string): string | null {
 function readEnclosingAppBundleInfo(
   binPath: string,
   readFileSyncImpl?: (path: string) => Buffer | string,
-): { hasAppBundle: boolean; appBundle: string | null; plistPresent: boolean; bundleId: string | null } {
+): { appBundle: string; plistPresent: boolean; bundleId: string | null } | null {
   const appBundle = enclosingAppBundlePath(binPath);
-  if (!appBundle) {
-    return { hasAppBundle: false, appBundle: null, plistPresent: false, bundleId: null };
-  }
+  if (!appBundle) return null;
   const plistPath = join(appBundle, "Contents", "Info.plist");
   let raw: Buffer | string;
   try {
     raw = readFileSyncImpl ? readFileSyncImpl(plistPath) : readFileSync(plistPath);
   } catch {
-    return { hasAppBundle: true, appBundle, plistPresent: false, bundleId: null };
+    return { appBundle, plistPresent: false, bundleId: null };
   }
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, "utf8");
-  if (hasBinaryPlistMagic(buf)) {
-    return {
-      hasAppBundle: true,
-      appBundle,
-      plistPresent: true,
-      bundleId: parseBinaryPlistBundleId(buf),
-    };
-  }
   return {
-    hasAppBundle: true,
-    appBundle,
-    plistPresent: true,
-    bundleId: parseXmlPlistBundleId(buf),
+    appBundle, plistPresent: true,
+    bundleId: hasBinaryPlistMagic(buf) ? parseBinaryPlistBundleId(buf) : parseXmlPlistBundleId(buf),
   };
 }
 
@@ -907,8 +895,8 @@ export function classifyMacOsAppBundle(
 
   for (const candidate of [trimmed, resolvedPath, canonicalPath]) {
     const info = readEnclosingAppBundleInfo(candidate, options.readFileSync);
-    if (info.hasAppBundle) {
-      const appBundle = info.appBundle!;
+    if (info) {
+      const appBundle = info.appBundle;
       if (!info.plistPresent) {
         return {
           state: "unknown",
@@ -1027,7 +1015,7 @@ export function resolveChromeBinary(
     if (platform !== "darwin") return candidate;
     const binary = canonicalizePathPreservingCase(candidate);
     const info = readEnclosingAppBundleInfo(binary);
-    if (!info.appBundle || info.bundleId?.toLowerCase() !== "com.google.chrome") continue;
+    if (!info || info.bundleId?.toLowerCase() !== "com.google.chrome") continue;
     if (binary !== join(info.appBundle, "Contents", "MacOS", "Google Chrome")) continue;
     try {
       if (!lstatSync(binary).isFile()) continue;
@@ -1604,7 +1592,7 @@ async function readMacProfileOwner(dir: string): Promise<{ pid: number; bundleId
   if (pid === null) return null;
   try {
     const bin = decodeDarwinExecutablePath(nativeDarwinProcessSource().executable(pid));
-    if (bin) return { pid, bundleId: readEnclosingAppBundleInfo(bin).bundleId };
+    if (bin) return { pid, bundleId: readEnclosingAppBundleInfo(bin)?.bundleId ?? null };
   } catch {
     // No native process information. Leave this profile alone.
   }
@@ -1723,10 +1711,7 @@ export const SNAPSHOT_SCRIPT = `(() => {
   };
 })()`;
 
-export function buildClickScript(selector?: string, label?: string): string {
-  return `(() => {
-    ${READABLE_VALUE_SCRIPT}
-    const query = ${JSON.stringify({ selector: selector ?? null, label: label ?? null })};
+const ELEMENT_QUERY_SCRIPT = `
     const visible = (el) => {
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return false;
@@ -1749,6 +1734,13 @@ export function buildClickScript(selector?: string, label?: string): string {
       visit(document);
       return out;
     };
+`;
+
+export function buildClickScript(selector?: string, label?: string): string {
+  return `(() => {
+    ${READABLE_VALUE_SCRIPT}
+    const query = ${JSON.stringify({ selector: selector ?? null, label: label ?? null })};
+    ${ELEMENT_QUERY_SCRIPT}
     const labelledByText = (el) => {
       const ids = (el.getAttribute("aria-labelledby") || "").trim().split(/\\s+/).filter(Boolean);
       if (!ids.length) return "";
@@ -1824,28 +1816,7 @@ export function buildClickScript(selector?: string, label?: string): string {
 export function buildFillScript(selector: string | undefined, label: string | undefined, text: string): string {
   return `(() => {
     const query = ${JSON.stringify({ selector: selector ?? null, label: label ?? null, text })};
-    const visible = (el) => {
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) return false;
-      const s = getComputedStyle(el);
-      return s.visibility !== "hidden" && s.display !== "none";
-    };
-    const queryAllDeep = (sel) => {
-      const out = [];
-      const seen = new Set();
-      const visit = (root) => {
-        try {
-          for (const el of root.querySelectorAll(sel)) {
-            if (!seen.has(el)) { seen.add(el); out.push(el); }
-          }
-        } catch {}
-        for (const el of root.querySelectorAll("*")) {
-          if (el.shadowRoot) visit(el.shadowRoot);
-        }
-      };
-      visit(document);
-      return out;
-    };
+    ${ELEMENT_QUERY_SCRIPT}
     const associatedLabel = (el) => {
       const parts = [];
       if (el.labels && el.labels.length) {
@@ -2358,29 +2329,26 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     throw new Error(`Managed Chrome launched with profile '${safeName}' (--remote-debugging-port=0) but verified DevToolsActivePort (port + wsPath) did not respond.`);
   }
 
-  function expectedPageWsPathForTargetId(targetId: string | undefined): string | null {
-    if (typeof targetId !== "string") return null;
-    const id = targetId.trim();
-    if (!id || id !== targetId || /[\s/?#\\\x00-\x1f\x7f]/.test(id)) return null;
-    return `/devtools/page/${id}`;
+  type PageTarget = CdpTarget & { webSocketDebuggerUrl: string };
+
+  function verifiedPage(target: CdpTarget, port: number): PageTarget | null {
+    const { id, webSocketDebuggerUrl } = target;
+    if (typeof id !== "string" || !id || id.trim() !== id || /[\s/?#\\\x00-\x1f\x7f]/.test(id)) return null;
+    const path = `/devtools/page/${id}`;
+    if (!wsUrlMatchesEndpoint(webSocketDebuggerUrl, port, path)) return null;
+    return { ...target, webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, path) };
   }
 
-  async function listPageTargets(port: number): Promise<CdpTarget[]> {
+  async function listPageTargets(port: number): Promise<PageTarget[]> {
     const response = await fetchImpl(`http://127.0.0.1:${port}/json/list`, {
       signal: AbortSignal.timeout(3_000),
     });
     if (!response.ok) throw new Error(`Chrome CDP /json/list returned HTTP ${response.status}`);
     const targets = (await response.json()) as CdpTarget[];
-    const verified: CdpTarget[] = [];
-    for (const t of targets) {
-      if (t.type !== "page" || !t.webSocketDebuggerUrl) continue;
-      const expectedWsPath = expectedPageWsPathForTargetId(t.id);
-      if (!expectedWsPath) continue;
-      if (!wsUrlMatchesEndpoint(t.webSocketDebuggerUrl, port, expectedWsPath)) continue;
-      verified.push({
-        ...t,
-        webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, expectedWsPath),
-      });
+    const verified: PageTarget[] = [];
+    for (const target of targets) {
+      const page = target.type === "page" && verifiedPage(target, port);
+      if (page) verified.push(page);
     }
     return verified;
   }
@@ -2389,7 +2357,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     port: number,
     request: BrowserActionRequest,
     pickOptions: { allowFallbackToFirst?: boolean } = {},
-  ): Promise<CdpTarget> {
+  ): Promise<PageTarget> {
     let normalizedTabId: string | undefined;
     if (request.tabId !== undefined) {
       const validated = validateBrowserTabId(request.tabId);
@@ -2420,10 +2388,10 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         throw new Error(`No open tab matches URL '${normalizedUrl}'.`);
       }
     }
-    return targets[0]!;
+    return targets[0];
   }
 
-  async function openNewTab(port: number, url: string): Promise<CdpTarget> {
+  async function openNewTab(port: number, url: string): Promise<PageTarget> {
     const encoded = encodeURIComponent(url);
     for (const method of ["PUT", "GET"] as const) {
       try {
@@ -2432,11 +2400,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           signal: AbortSignal.timeout(5_000),
         });
         if (res.ok) {
-          const target = (await res.json()) as CdpTarget;
-          const expectedWsPath = expectedPageWsPathForTargetId(target.id);
-          if (expectedWsPath && wsUrlMatchesEndpoint(target.webSocketDebuggerUrl, port, expectedWsPath)) {
-            return { ...target, webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, expectedWsPath) };
-          }
+          const page = verifiedPage(await res.json() as CdpTarget, port);
+          if (page) return page;
         }
       } catch {
         // try fallback method
@@ -2449,8 +2414,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
   const connectCdp = options.connectCdp ?? ((wsUrl: string) => CdpSession.connect(wsUrl));
 
-  async function withPage<T>(target: CdpTarget, fn: (session: CdpSessionLike) => Promise<T>): Promise<T> {
-    const session = await connectCdp(target.webSocketDebuggerUrl!);
+  async function withPage<T>(target: PageTarget, fn: (session: CdpSessionLike) => Promise<T>): Promise<T> {
+    const session = await connectCdp(target.webSocketDebuggerUrl);
     try {
       return await fn(session);
     } finally {
@@ -2678,29 +2643,24 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     lease: BrowserLease | undefined,
     at: number,
   ): Promise<BrowserReceipt> {
+    const receipt = { action: request.action, adapter: "scout-native", mode, leaseId: lease?.leaseId, at } as const;
     if (mode === "managed" && cdp.verifiedManaged !== true) {
       return {
+        ...receipt,
         ok: false,
-        action: request.action,
-        adapter: "scout-native",
         mode: "managed",
-        leaseId: lease?.leaseId,
         url: request.url,
         controlAvailable: false,
         error: "Refusing managed CDP action because managed profile ownership could not be verified.",
         data: { code: "unverified_managed_cdp_ownership", cdpPort: cdp.port },
-        at,
       };
     }
 
     if (request.action === "tabs") {
       const targets = await listPageTargets(cdp.port);
       return {
+        ...receipt,
         ok: true,
-        action: "tabs",
-        adapter: "scout-native",
-        mode,
-        leaseId: lease?.leaseId,
         controlAvailable: true,
         data: {
           cdpPort: cdp.port,
@@ -2709,7 +2669,6 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           ...(profileMeta.profileScope ? { profileScope: profileMeta.profileScope } : {}),
           tabs: targets.map((t, idx) => ({ id: t.id, title: t.title, url: t.url, active: idx === 0 })),
         },
-        at,
       };
     }
 
@@ -2717,27 +2676,21 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       if (request.scope === "browser") {
         if (mode === "regular") {
           return {
+            ...receipt,
             ok: false,
-            action: "close",
-            adapter: "scout-native",
             mode: "regular",
-            leaseId: lease?.leaseId,
             controlAvailable: true,
             error: "Refusing to close the user's regular Chrome browser; close individual tabs or quit Chrome directly.",
-            at,
           };
         }
         if (cdp.verifiedManaged !== true) {
           return {
+            ...receipt,
             ok: false,
-            action: "close",
-            adapter: "scout-native",
             mode: "managed",
-            leaseId: lease?.leaseId,
             controlAvailable: false,
             error: "Refusing Browser.close over CDP because managed profile ownership could not be verified.",
             data: { code: "unverified_managed_cdp_ownership", cdpPort: cdp.port },
-            at,
           };
         }
         if (cdp.wsUrl) {
@@ -2749,14 +2702,10 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           }
           verifiedManagedPorts.delete(cdp.port);
           return {
+            ...receipt,
             ok: true,
-            action: "close",
-            adapter: "scout-native",
-            mode,
-            leaseId: lease?.leaseId,
             controlAvailable: true,
             data: { closed: "browser", cdpPort: cdp.port },
-            at,
           };
         }
       }
@@ -2765,16 +2714,12 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         signal: AbortSignal.timeout(3_000),
       });
       return {
+        ...receipt,
         ok: true,
-        action: "close",
-        adapter: "scout-native",
-        mode,
-        leaseId: lease?.leaseId,
         url: target.url,
         title: target.title,
         controlAvailable: true,
         data: { closed: "tab", tabId: target.id },
-        at,
       };
     }
 
@@ -2791,11 +2736,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         }>(SNAPSHOT_SCRIPT),
       );
       return {
+        ...receipt,
         ok: true,
-        action: "snapshot",
-        adapter: "scout-native",
-        mode,
-        leaseId: lease?.leaseId,
         url: snapshot.url,
         title: snapshot.title,
         viewport: snapshot.viewport,
@@ -2806,63 +2748,27 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           elementCount: snapshot.elements.length,
           ...(profileMeta.profileScope ? { profileScope: profileMeta.profileScope } : {}),
         },
-        at,
       };
     }
 
-    if (request.action === "click") {
+    if (request.action === "click" || request.action === "fill") {
+      const click = request.action === "click";
+      const script = click ? buildClickScript(request.selector, request.label)
+        : buildFillScript(request.selector, request.label, request.text ?? "");
       const retryMs = options.interactionRetryMs ?? 1_500;
       const pollMs = Math.max(10, options.interactionRetryPollMs ?? 150);
-      const script = buildClickScript(request.selector, request.label);
       const result = await withPage(target, async (session) => {
         const deadline = Date.now() + Math.max(0, retryMs);
-        let latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; text?: string; candidates?: unknown[] }>(script);
-        while (!latest.ok && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, pollMs));
-          latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; text?: string; candidates?: unknown[] }>(script);
+        for (;;) {
+          const latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string }>(script);
+          if (latest.ok || !(Date.now() < deadline)) return latest;
+          await new Promise(resolve => setTimeout(resolve, pollMs));
         }
-        return latest;
       });
       return {
-        ok: result.ok,
-        action: "click",
-        adapter: "scout-native",
-        mode,
-        leaseId: lease?.leaseId,
-        url: result.url ?? target.url,
-        title: result.title ?? target.title,
-        controlAvailable: true,
-        data: result,
-        error: result.ok ? undefined : (result.error ?? "Click failed"),
-        at,
-      };
-    }
-
-    if (request.action === "fill") {
-      const retryMs = options.interactionRetryMs ?? 1_500;
-      const pollMs = Math.max(10, options.interactionRetryPollMs ?? 150);
-      const script = buildFillScript(request.selector, request.label, request.text ?? "");
-      const result = await withPage(target, async (session) => {
-        const deadline = Date.now() + Math.max(0, retryMs);
-        let latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; candidates?: unknown[] }>(script);
-        while (!latest.ok && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, pollMs));
-          latest = await session.evaluate<{ ok: boolean; error?: string; url?: string; title?: string; tagName?: string; candidates?: unknown[] }>(script);
-        }
-        return latest;
-      });
-      return {
-        ok: result.ok,
-        action: "fill",
-        adapter: "scout-native",
-        mode,
-        leaseId: lease?.leaseId,
-        url: result.url ?? target.url,
-        title: result.title ?? target.title,
-        controlAvailable: true,
-        data: result,
-        error: result.ok ? undefined : (result.error ?? "Fill failed"),
-        at,
+        ...receipt, ok: result.ok, controlAvailable: true,
+        url: result.url ?? target.url, title: result.title ?? target.title, data: result,
+        error: result.ok ? undefined : (result.error ?? (click ? "Click failed" : "Fill failed")),
       };
     }
 
@@ -2880,17 +2786,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         }
       });
       return {
+        ...receipt,
         ok: true,
-        action: "resize",
-        adapter: "scout-native",
-        mode,
-        leaseId: lease?.leaseId,
         url: target.url,
         title: target.title,
         viewport: request.reset ? undefined : request.viewport,
         controlAvailable: true,
         data: { reset: Boolean(request.reset), tabId: target.id },
-        at,
       };
     }
 
@@ -2911,30 +2813,22 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       await mkdir(dirname(outPath), { recursive: true });
       await writeFile(outPath, bytes);
       return {
+        ...receipt,
         ok: true,
-        action: "screenshot",
-        adapter: "scout-native",
-        mode,
-        leaseId: lease?.leaseId,
         url: shot.url,
         title: shot.title,
         controlAvailable: true,
         artifactPath: outPath,
         data: { bytes: bytes.length, tabId: target.id },
-        at,
       };
     }
 
     return {
+      ...receipt,
       ok: false,
-      action: request.action,
-      adapter: "scout-native",
-      mode,
-      leaseId: lease?.leaseId,
       url: target.url,
       controlAvailable: true,
       error: `Action '${request.action}' is not supported by scout-native.`,
-      at,
     };
   }
 
@@ -3092,21 +2986,19 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
     async execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt> {
       const at = now();
+      const receipt = { action: request.action, adapter: "scout-native", leaseId: lease?.leaseId, at } as const;
 
       if (request.tabId !== undefined) {
         const validatedTabId = validateBrowserTabId(request.tabId);
         if (!validatedTabId.ok) {
           return {
+            ...receipt,
             ok: false,
-            action: request.action,
-            adapter: "scout-native",
             mode: request.mode ?? lease?.mode ?? "managed",
-            leaseId: lease?.leaseId,
             url: request.url,
             controlAvailable: false,
             error: validatedTabId.error,
             data: { code: "invalid_tab_id" },
-            at,
           };
         }
       }
@@ -3124,15 +3016,12 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           || lease?.profileScope === "personal")
       ) {
         return {
+          ...receipt,
           ok: false,
-          action: "close",
-          adapter: "scout-native",
           mode: "regular",
-          leaseId: lease?.leaseId,
           controlAvailable: false,
           error: "Refusing to close the user's regular Chrome browser; close individual tabs or quit Chrome directly.",
           data: { code: "regular_browser_close_refused" },
-          at,
         };
       }
 
@@ -3143,11 +3032,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         ]);
         const activeManagedProfile = discovered.managed.find((p) => p.active)?.name ?? null;
         return {
+          ...receipt,
           ok: true,
-          action: "profiles",
-          adapter: "scout-native",
           mode: "managed",
-          leaseId: lease?.leaseId,
           controlAvailable: true,
           data: {
             ...(discovered.accessHint ? { code: "chrome_access_denied", next: discovered.accessHint } : {}),
@@ -3163,7 +3050,6 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
               ? { available: true, port: regularCdp.port, profileIsolationVerified: false }
               : { available: false },
           },
-          at,
         };
       }
 
@@ -3196,11 +3082,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           const resolved = await resolveRegularProfileForRequest(request, regularProfiles);
           if (!resolved.match || resolved.error) {
             return {
+              ...receipt,
               ok: false,
-              action: request.action,
-              adapter: "scout-native",
               mode: "regular",
-              leaseId: lease?.leaseId,
               url: request.url,
               controlAvailable: false,
               error: resolved.error ?? "Could not resolve regular Chrome profile.",
@@ -3208,7 +3092,6 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                 ...(resolved.code ? { code: resolved.code } : {}),
                 regularProfiles,
               },
-              at,
             };
           }
 
@@ -3219,11 +3102,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
           if (profileScope === "personal" && !personalAuthorized) {
             return {
+              ...receipt,
               ok: false,
-              action: request.action,
-              adapter: "scout-native",
               mode: "regular",
-              leaseId: lease?.leaseId,
               url: request.url,
               controlAvailable: false,
               error: `Personal Chrome profile '${profileMatch.name}' (${profileMatch.directory}) requires explicit permission (pass allowPersonalProfile: true or hold a personal-profile lease). Omit profile or use '${scoutProfileDirectory}' for Scout-scoped browsing.`,
@@ -3232,7 +3113,6 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                 profile: profileMatch,
                 suggestedProfile: scoutProfileDirectory,
               },
-              at,
             };
           }
 
@@ -3243,28 +3123,22 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           if (request.action === "open") {
             if (!request.url) {
               return {
+                ...receipt,
                 ok: false,
-                action: "open",
-                adapter: "scout-native",
                 mode: "regular",
-                leaseId: lease?.leaseId,
                 controlAvailable: false,
                 error: "browser open requires a url.",
-                at,
               };
             }
             const validatedUrl = validateBrowserUrl(request.url);
             if (!validatedUrl.ok) {
               return {
+                ...receipt,
                 ok: false,
-                action: "open",
-                adapter: "scout-native",
                 mode: "regular",
-                leaseId: lease?.leaseId,
                 url: request.url,
                 controlAvailable: false,
                 error: validatedUrl.error,
-                at,
               };
             }
             const opener = options.openRegularUrl ?? defaultOpenRegularUrl;
@@ -3272,26 +3146,21 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             const profileName = profileMatch.name;
             if (!profileDirectory) {
               return {
+                ...receipt,
                 ok: false,
-                action: "open",
-                adapter: "scout-native",
                 mode: "regular",
-                leaseId: lease?.leaseId,
                 url: validatedUrl.url,
                 controlAvailable: false,
                 error: "Regular Chrome open requires a resolved profile directory.",
-                at,
               };
             }
             await opener(validatedUrl.url, { profileDirectory, profileName, profileScope });
             const regularCdp = await findRegularChromeRemoteDebugging();
             const regularCdpAuthorized = Boolean(regularCdp && personalAuthorized);
             return {
+              ...receipt,
               ok: true,
-              action: "open",
-              adapter: "scout-native",
               mode: "regular",
-              leaseId: lease?.leaseId,
               url: validatedUrl.url,
               controlAvailable: regularCdpAuthorized,
               data: {
@@ -3305,21 +3174,17 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                   : `Opened in regular Chrome (${profileScope} profile '${profileName ?? profileDirectory}'). ${unavailable.message}`,
                 ...(regularCdpAuthorized ? {} : { code: unavailable.code, next: unavailable.message }),
               },
-              at,
             };
           }
 
           if (request.action === "close" && request.scope === "browser") {
             return {
+              ...receipt,
               ok: false,
-              action: "close",
-              adapter: "scout-native",
               mode: "regular",
-              leaseId: lease?.leaseId,
               controlAvailable: false,
               error: "Refusing to close the user's regular Chrome browser; close individual tabs or quit Chrome directly.",
               data: { code: "regular_browser_close_refused" },
-              at,
             };
           }
 
@@ -3327,11 +3192,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           if (regularCdp) {
             if (!personalAuthorized) {
               return {
+                ...receipt,
                 ok: false,
-                action: request.action,
-                adapter: "scout-native",
                 mode: "regular",
-                leaseId: lease?.leaseId,
                 url: request.url,
                 controlAvailable: false,
                 error:
@@ -3343,7 +3206,6 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                   ...(profileMatch.directory ? { profileDirectory: profileMatch.directory } : {}),
                   profileScope,
                 },
-                at,
               };
             }
             return await executeCdpAction(
@@ -3361,11 +3223,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           }
 
           return {
+            ...receipt,
             ok: false,
-            action: request.action,
-            adapter: "scout-native",
             mode: "regular",
-            leaseId: lease?.leaseId,
             url: request.url,
             controlAvailable: false,
             error: unavailable.message,
@@ -3375,23 +3235,19 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
               ...(profileMatch.directory ? { profileDirectory: profileMatch.directory } : {}),
               profileScope,
             },
-            at,
           };
         } catch (error) {
           const path = (error as NodeJS.ErrnoException)?.path;
           const hint = path && (path === chromeUserDataDir || path.startsWith(chromeUserDataDir + "/"))
             ? chromeAccessHint(error, platform, env) : undefined;
           return {
+            ...receipt,
             ok: false,
-            action: request.action,
-            adapter: "scout-native",
             mode: "regular",
-            leaseId: lease?.leaseId,
             url: request.url,
             controlAvailable: false,
             error: hint ?? (error instanceof Error ? error.message : String(error)),
             ...(hint ? { data: { code: "chrome_access_denied", next: hint } } : {}),
-            at,
           };
         }
       }
@@ -3406,16 +3262,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           profileName = validateManagedProfileName(profileName);
         } catch (error) {
           return {
+            ...receipt,
             ok: false,
-            action: request.action,
-            adapter: "scout-native",
             mode: "managed",
-            leaseId: lease?.leaseId,
             url: request.url,
             controlAvailable: false,
             error: error instanceof Error ? error.message : `Invalid managed Chrome profile name: '${profileName}'.`,
             data: { code: "invalid_managed_profile" },
-            at,
           };
         }
         if (request.action === "open" && request.mode === undefined && !existingProfileDir(supportDir, profileName, platform)) {
@@ -3431,16 +3284,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           const regularMatch = matchRegularProfile(profileName, regularProfiles).match;
           if (regularMatch) {
             return {
+              ...receipt,
               ok: false,
-              action: "open",
-              adapter: "scout-native",
               mode: "managed",
-              leaseId: lease?.leaseId,
               url: request.url,
               controlAvailable: true,
               error: `Profile '${profileName}' is a regular Chrome profile (${regularMatch.directory}), not a managed Chrome profile. Pass mode: "regular" to open it in regular Chrome, or pass mode: "managed" to create a new managed profile.`,
               data: { regularProfile: regularMatch },
-              at,
             };
           }
         }
@@ -3450,28 +3300,22 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         if (request.action === "open") {
           if (!request.url) {
             return {
+              ...receipt,
               ok: false,
-              action: "open",
-              adapter: "scout-native",
               mode: "managed",
-              leaseId: lease?.leaseId,
               controlAvailable: true,
               error: "browser open requires a url.",
-              at,
             };
           }
           const validatedUrl = validateBrowserUrl(request.url);
           if (!validatedUrl.ok) {
             return {
+              ...receipt,
               ok: false,
-              action: "open",
-              adapter: "scout-native",
               mode: "managed",
-              leaseId: lease?.leaseId,
               url: request.url,
               controlAvailable: false,
               error: validatedUrl.error,
-              at,
             };
           }
           const safeUrl = validatedUrl.url;
@@ -3479,7 +3323,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           const isAgentSpace = request.screen !== "live";
           const keepBackground = request.background ?? isAgentSpace;
           const cdp = await ensureCdpReady(profileName, explicitProfile, safeUrl, keepBackground, request.windowBounds);
-          let target: CdpTarget;
+          let target: PageTarget;
           if (!wasRunning) {
             target = await pickTarget(cdp.port, { ...request, url: safeUrl }, { allowFallbackToFirst: true });
           } else if (request.newTab) {
@@ -3563,11 +3407,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             );
           });
           return {
+            ...receipt,
             ok: true,
-            action: "open",
-            adapter: "scout-native",
             mode: "managed",
-            leaseId: lease?.leaseId,
             url: pageInfo.url || safeUrl,
             title: pageInfo.title,
             controlAvailable: true,
@@ -3578,7 +3420,6 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
               // The browser process, so the agent screen can take this instance alone.
               ...(await profilePid(profileName)),
             },
-            at,
           };
         }
 
@@ -3591,41 +3432,32 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             const staleOrColliding = dir ? await readDevToolsActivePortInfo(dir) : null;
             if (staleOrColliding && (platform === "darwin" || await probeCdpPort(staleOrColliding.port))) {
               return {
+                ...receipt,
                 ok: false,
-                action: "close",
-                adapter: "scout-native",
                 mode: "managed",
-                leaseId: lease?.leaseId,
                 controlAvailable: false,
                 error: `Refusing to close unverified or colliding CDP endpoint on port ${staleOrColliding.port} for profile '${profileName}'.`,
                 data: { code: "unverified_managed_cdp_ownership", cdpPort: staleOrColliding.port, profile: profileName },
-                at,
               };
             }
             return {
+              ...receipt,
               ok: true,
-              action: "close",
-              adapter: "scout-native",
               mode: "managed",
-              leaseId: lease?.leaseId,
               controlAvailable: false,
               data: {
                 closed: request.scope === "browser" ? "browser" : "tab",
                 alreadyClosed: true,
                 profile: profileName,
               },
-              at,
             };
           }
           return {
+            ...receipt,
             ok: false,
-            action: request.action,
-            adapter: "scout-native",
             mode: "managed",
-            leaseId: lease?.leaseId,
             controlAvailable: false,
             error: `Managed Chrome is not running for profile '${profileName}'. Call scua_browser_open first.`,
-            at,
           };
         }
 
@@ -3639,15 +3471,12 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         );
       } catch (error) {
         return {
+          ...receipt,
           ok: false,
-          action: request.action,
-          adapter: "scout-native",
           mode: "managed",
-          leaseId: lease?.leaseId,
           url: request.url,
           controlAvailable: false,
           error: error instanceof Error ? error.message : String(error),
-          at,
         };
       }
     },

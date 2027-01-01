@@ -1,5 +1,4 @@
 import {
-  LOCAL_AGENT_HARNESS_VALUES,
   type SearchableAgentState,
   type SearchRegistrationKind,
   normalizeSearchableAgentState,
@@ -519,15 +518,9 @@ export function exactCandidateMatches(
   ].some((value) => normalizeSearchValue(value) === normalizedQuery);
 }
 
-export const relaySetupCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadResolvedRelayAgents>>>>();
-export const brokerDirectoryCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof requireScoutDirectory>>>>();
-export const rosterTagsCache = new Map<string, TtlCacheEntry<Map<string, AgentRosterTag>>>();
-
-export function clearMcpDirectoryReadCaches(): void {
-  relaySetupCache.clear();
-  brokerDirectoryCache.clear();
-  rosterTagsCache.clear();
-}
+const relaySetupCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadResolvedRelayAgents>>>>();
+const brokerDirectoryCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof requireScoutDirectory>>>>();
+const rosterTagsCache = new Map<string, TtlCacheEntry<Map<string, AgentRosterTag>>>();
 
 export async function loadScoutAgentDirectoryWithRoster(
   currentDirectory: string,

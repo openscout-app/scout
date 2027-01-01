@@ -38,7 +38,6 @@ import {
   isTrackedEnvelope,
   TRPCError,
   transformTRPCResponse,
-  type AnyRouter,
   type TrackedEnvelope,
 } from "@trpc/server";
 import { parseTRPCMessage } from "@trpc/server/rpc";
@@ -46,16 +45,14 @@ import { isObservable, observableToAsyncIterable } from "@trpc/server/observable
 import { SOCKET_LIMIT, socketPressure } from "./socket-pressure.ts";
 import type { ServerWebSocket } from "bun";
 
-import { realpathSync } from "fs";
-import { homedir } from "os";
 import type { SessionState } from "@openscout/agent-sessions";
 import { agentNotificationForSessionAttention, pushDeliveryForLevel } from "@openscout/runtime/agent-notification-builders";
 import { broadcastApnsAlertToActiveMobileDevices } from "@openscout/runtime/mobile-push";
 
 import { log } from "./log.ts";
 import type { Bridge } from "./bridge.ts";
-import { resolveConfig } from "./config.ts";
-import { handleRPC, type BridgeServerOptions } from "./server.ts";
+import { resolveMobileCurrentDirectory } from "./workspace.ts";
+import { logBridgeEvent } from "./server.ts";
 import { bridgeRouter, lookupMobileInboxItemForEvent, queryMobileInboxItems, type MobileInboxItem } from "./router.ts";
 import {
   createLiveActivityWatcher,
@@ -98,7 +95,6 @@ export interface BridgeContext {
 /** Per-socket state, same role as in server.ts but extended for tRPC. */
 interface SocketState {
   pressure: ReturnType<typeof socketPressure>;
-  credentialBinding?: object;
   lifetimeTimer?: ReturnType<typeof setTimeout>;
   /** Unsubscribe from bridge event stream. */
   unsub?: () => void;
@@ -106,46 +102,19 @@ interface SocketState {
   brokerWatchAbort?: AbortController;
   /** Noise encryption transport (when secure=true). */
   transport?: SecureTransport;
-  /** Short device ID derived from the remote peer's public key. */
-  deviceId?: string;
-  /** True only for encrypted mobile WebSocket/relay transport. */
-  secureTransport?: boolean;
-  /** True only when the phone key was already paired before this connection. */
-  trustedPeer?: boolean;
-  /** Capability scope for trusted peers (e.g. browser-paired devices cannot call terminal/remote RPCs). */
-  peerScope?: TrustedPeerScope;
   /** Abort controller for the connection lifetime — aborts all subscriptions on close. */
   abortController: AbortController;
   /** Per-request abort controllers keyed by tRPC message id. */
   abortControllers: Map<string | number, AbortController>;
-  /** tRPC context resolved after handshake (or immediately in plaintext). */
-  ctx?: BridgeContext;
-  /** Whether the Noise handshake is complete (always true in plaintext mode). */
-  ready: boolean;
-  /** Verified equality with this host's own Noise key; never request metadata. */
-  localService?: boolean;
-  /** Queue of raw messages received before handshake completes (secure mode). */
-  pendingMessages: string[];
-  /** Active subscription iterators keyed by tRPC message id. */
-  activeSubscriptions: Map<string | number, AbortController>;
+  /** Only a verified match against the host's own Noise key can be local. */
+  admission:
+    | { kind: "pending"; messages: string[] }
+    | { kind: "local" | "remote" | "plaintext"; ctx: BridgeContext };
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function resolveCurrentDirectory(): string {
-  // Mirrors resolveMobileCurrentDirectory from server.ts.
-  try {
-    const config = resolveConfig();
-    const configuredRoot = config.workspace?.root;
-    if (!configuredRoot) return process.cwd();
-    const expanded = configuredRoot.replace(/^~/, homedir());
-    return realpathSync(expanded);
-  } catch {
-    return process.cwd();
-  }
-}
 
 let loggedMissingApnsCredentials = false;
 
@@ -327,7 +296,7 @@ export function startBridgeServerTRPC(options: {
     pairRequests = createPendingPairRequestStore({ statePath: pairRequestStatePath(localConfigHome()) });
     mountPairingRoutes(ingress, {
       options: { webPort: port, resolvePeerAddress: c => requestPeers.get(c.req.raw) },
-      currentDirectory: resolveCurrentDirectory(), pendingPairRequests: pairRequests,
+      currentDirectory: resolveMobileCurrentDirectory(), pendingPairRequests: pairRequests,
       shellStateCache: { invalidate() {} },
     });
     pairingIngress = ingress;
@@ -353,7 +322,7 @@ export function startBridgeServerTRPC(options: {
     const counters = relayDiagnostics(bridge);
     let directAdmittedPeers = 0;
     for (const state of socketState.values()) {
-      if (state.ready) directAdmittedPeers++;
+      if (state.admission.kind !== "pending") directAdmittedPeers++;
       else counters.pendingHandshakes++;
     }
     counters.activeRPCs += directRequests + ingressRequests;
@@ -398,87 +367,65 @@ export function startBridgeServerTRPC(options: {
   // tRPC message dispatcher — runs on decrypted/plaintext JSON strings
   // -------------------------------------------------------------------------
 
-  function createSender(ws: ServerWebSocket<unknown>, state: SocketState) {
-    /** Send a tRPC response frame. Encrypts if a SecureTransport is active. */
-    return (data: unknown) => {
-      const json = JSON.stringify(
-        bridgeRouter
-          ? transformTRPCResponse(bridgeRouter._def._config, data as any)
-          : data,
-      );
-      if (state.transport) {
-        state.transport.send(json);
-      } else {
-        state.pressure.send(json);
-      }
-    };
-  }
-
-  async function handleTRPCMessage(ws: ServerWebSocket<unknown>, state: SocketState, text: string) {
+  async function handleTRPCMessage(state: SocketState, text: string) {
     directRequests++;
-    try { await dispatchMessage(ws, state, text); }
+    try { await dispatchMessage(state, text); }
     finally { directRequests--; }
   }
 
-  async function dispatchMessage(
-    ws: ServerWebSocket<unknown>,
-    state: SocketState,
-    text: string,
-  ) {
-    const send = createSender(ws, state);
+  async function dispatchMessage(state: SocketState, text: string) {
+    const { admission } = state;
+    if (admission.kind === "pending") {
+      admission.messages.push(text);
+      return;
+    }
+    const { ctx } = admission;
+    const sendFrame = (value: unknown) => {
+      const frame = JSON.stringify(value);
+      if (state.transport) state.transport.send(frame);
+      else state.pressure.send(frame);
+    };
+    const send = (data: Parameters<typeof transformTRPCResponse>[1]) =>
+      sendFrame(transformTRPCResponse(bridgeRouter._def._config, data));
     try {
       const request = JSON.parse(text);
       if (request.method === "pairing/opportunity") {
         // This local JSON-RPC control is not a tRPC result envelope.
-        const sendControl = (value: unknown) => {
-          const frame = JSON.stringify(value);
-          if (state.transport) state.transport.send(frame); else state.pressure.send(frame);
-        };
         const {action, windowId, binding} = request.params ?? {};
         const requestAction = ["request-open", "request-read", "request-cancel"].includes(action);
         const validBinding = binding && typeof binding.requestId === "string"
           && /^[a-zA-Z0-9._:-]{1,128}$/.test(binding.requestId)
           && (binding.authorityStamp === undefined || (typeof binding.authorityStamp === "string" && /^[a-f0-9]{64}$/.test(binding.authorityStamp)))
           && (binding.publicKey === undefined || (typeof binding.publicKey === "string" && /^[a-f0-9]{64}$/.test(binding.publicKey)));
-        if (!state.localService || !options.pairingControl || !["open", "cancel", "request-open", "request-read", "request-cancel"].includes(action)
+        if (admission.kind !== "local" || !options.pairingControl || !["open", "cancel", "request-open", "request-read", "request-cancel"].includes(action)
           || (requestAction && !validBinding)
           || (windowId !== undefined && typeof windowId !== "string")) {
-          sendControl({id: request.id, error: {code: -32001, message: "Local pairing control requires the host identity"}});
+          sendFrame({id: request.id, error: {code: -32001, message: "Local pairing control requires the host identity"}});
         } else {
-          try { sendControl({id: request.id, result: options.pairingControl(action, windowId, binding)}); }
-          catch (error) { log.error("pairing", `Local pairing control failed: ${String(error)}`); sendControl({id: request.id, error: {code: -32000, message: "Pairing authority unavailable"}}); }
+          try { sendFrame({id: request.id, result: options.pairingControl(action, windowId, binding)}); }
+          catch (error) { log.error("pairing", `Local pairing control failed: ${String(error)}`); sendFrame({id: request.id, error: {code: -32000, message: "Pairing authority unavailable"}}); }
         }
         return;
       }
-    } catch { /* Normal dispatcher handles invalid JSON. */ }
 
-    // If the router isn't loaded, fall back to the legacy RPC handler.
-    if (!bridgeRouter) {
-      await handleLegacyFallback(ws, state, text);
-      return;
-    }
-
-    try {
-      const msgJSON = JSON.parse(text);
-      const msgs = Array.isArray(msgJSON) ? msgJSON : [msgJSON];
+      const msgs = Array.isArray(request) ? request : [request];
 
       for (const raw of msgs) {
         log.debug("rpc:req", `→ ${raw.params?.path ?? raw.method ?? "?"}`);
         const parsed = parseTRPCMessage(raw, bridgeRouter._def._config.transformer);
-        const { id, method } = parsed;
+        const { id, method, jsonrpc } = parsed;
+        if (id == null) continue;
 
         // -- subscription.stop ------------------------------------------------
         if (method === "subscription.stop") {
-          state.abortControllers.get(id!)?.abort();
-          state.abortControllers.delete(id!);
+          state.abortControllers.get(id)?.abort();
+          state.abortControllers.delete(id);
           continue;
         }
 
-        if (id == null) continue;
-
-        const type = method as "query" | "mutation" | "subscription";
-        const { path, lastEventId } = (parsed as any).params ?? {};
-        let { input } = (parsed as any).params ?? {};
+        const type = method;
+        const { path, lastEventId } = parsed.params;
+        let { input } = parsed.params;
 
         // Inject lastEventId into input for tracked subscriptions.
         if (lastEventId !== undefined) {
@@ -493,7 +440,7 @@ export function startBridgeServerTRPC(options: {
         if (state.abortControllers.has(id)) {
           send({
             id,
-            jsonrpc: (parsed as any).jsonrpc,
+            jsonrpc,
             error: getErrorShape({
               config: bridgeRouter._def._config,
               error: new TRPCError({ code: "BAD_REQUEST", message: `Duplicate id ${id}` }),
@@ -519,7 +466,7 @@ export function startBridgeServerTRPC(options: {
             router: bridgeRouter,
             path,
             getRawInput: () => Promise.resolve(input),
-            ctx: state.ctx!,
+            ctx,
             type,
             signal: abortController.signal,
             batchIndex: 0,
@@ -539,7 +486,7 @@ export function startBridgeServerTRPC(options: {
 
             send({
               id,
-              jsonrpc: (parsed as any).jsonrpc,
+              jsonrpc,
               result: { type: "data", data: result },
             });
             state.abortControllers.delete(id);
@@ -592,14 +539,14 @@ export function startBridgeServerTRPC(options: {
                   const error = getTRPCErrorFromUnknown(raced);
                   send({
                     id,
-                    jsonrpc: (parsed as any).jsonrpc,
+                    jsonrpc,
                     error: getErrorShape({
-                      config: bridgeRouter!._def._config,
+                      config: bridgeRouter._def._config,
                       error,
                       type,
                       path,
                       input,
-                      ctx: state.ctx,
+                      ctx,
                     }),
                   });
                   break;
@@ -617,7 +564,7 @@ export function startBridgeServerTRPC(options: {
                   const eventData = envelope[1];
                   send({
                     id,
-                    jsonrpc: (parsed as any).jsonrpc,
+                    jsonrpc,
                     result: {
                       type: "data",
                       id: eventId,
@@ -629,25 +576,25 @@ export function startBridgeServerTRPC(options: {
 
                 send({
                   id,
-                  jsonrpc: (parsed as any).jsonrpc,
+                  jsonrpc,
                   result: { type: "data", data: value },
                 });
               }
 
               await iterator.return?.();
-              send({ id, jsonrpc: (parsed as any).jsonrpc, result: { type: "stopped" } });
+              send({ id, jsonrpc, result: { type: "stopped" } });
             } catch (cause) {
               const error = getTRPCErrorFromUnknown(cause);
               send({
                 id,
-                jsonrpc: (parsed as any).jsonrpc,
+                jsonrpc,
                 error: getErrorShape({
-                  config: bridgeRouter!._def._config,
+                  config: bridgeRouter._def._config,
                   error,
                   type,
                   path,
                   input,
-                  ctx: state.ctx,
+                  ctx,
                 }),
               });
               abortController.abort();
@@ -658,19 +605,19 @@ export function startBridgeServerTRPC(options: {
           })();
 
           // Signal that the subscription has started.
-          send({ id, jsonrpc: (parsed as any).jsonrpc, result: { type: "started" } });
+          send({ id, jsonrpc, result: { type: "started" } });
         } catch (cause) {
           const error = getTRPCErrorFromUnknown(cause);
           send({
             id,
-            jsonrpc: (parsed as any).jsonrpc,
+            jsonrpc,
             error: getErrorShape({
               config: bridgeRouter._def._config,
               error,
               type,
               path,
               input,
-              ctx: state.ctx,
+              ctx,
             }),
           });
           state.abortControllers.delete(id);
@@ -682,49 +629,16 @@ export function startBridgeServerTRPC(options: {
       const error = new TRPCError({ code: "PARSE_ERROR", cause });
       send({
         id: null,
-        error: bridgeRouter
-          ? getErrorShape({
-              config: bridgeRouter._def._config,
-              error,
-              type: "unknown",
-              path: undefined,
-              input: undefined,
-              ctx: undefined,
-            })
-          : { code: -32700, message: "Parse error" },
+        error: getErrorShape({
+          config: bridgeRouter._def._config,
+          error,
+          type: "unknown",
+          path: undefined,
+          input: undefined,
+          ctx: undefined,
+        }),
       });
     }
-  }
-
-  // -------------------------------------------------------------------------
-  // Legacy RPC fallback — used when router.ts hasn't been created yet.
-  // Delegates to the existing handleRPC from server.ts so the phone can
-  // connect using the old { id, method, params } wire format.
-  // -------------------------------------------------------------------------
-
-  async function handleLegacyFallback(
-    ws: ServerWebSocket<unknown>,
-    state: SocketState,
-    text: string,
-  ) {
-    const sendRaw = (json: string) => {
-      if (state.transport) {
-        state.transport.send(json);
-      } else {
-        state.pressure.send(json);
-      }
-    };
-
-    let req: { id: string; method: string; params?: unknown };
-    try {
-      req = JSON.parse(text);
-    } catch {
-      sendRaw(JSON.stringify({ id: null, error: { code: -32700, message: "Parse error" } }));
-      return;
-    }
-
-    const res = await handleRPC(bridge, req, { deviceId: state.deviceId, secureTransport: state.secureTransport, trustedPeer: state.trustedPeer, credentialBinding: state.credentialBinding });
-    sendRaw(JSON.stringify(res));
   }
 
   // -------------------------------------------------------------------------
@@ -756,7 +670,7 @@ export function startBridgeServerTRPC(options: {
 
     // Subscribe to future events.
     state.unsub = bridge.onEvent((sequenced) => {
-      logBridgeEvent(sequenced.event, sequenced.seq);
+      logBridgeEvent(sequenced.event, sequenced.seq, "evt");
       sendEvent(
         JSON.stringify({ seq: sequenced.seq, event: sequenced.event }),
       );
@@ -852,9 +766,7 @@ export function startBridgeServerTRPC(options: {
           pressure: socketPressure(ws, limits.backpressureBytes),
           abortController: new AbortController(),
           abortControllers: new Map(),
-          activeSubscriptions: new Map(),
-          ready: false,
-          pendingMessages: [],
+          admission: { kind: "pending", messages: [] },
         };
 
         socketState.set(ws, state);
@@ -886,14 +798,11 @@ export function startBridgeServerTRPC(options: {
                 // to the paired-device list (trustOnComplete is false here).
                 const trusted = pubHex === ownPublicKeyHex
                   || (readyInfo.wasTrustedPeer && isTrustedPeer(pubHex));
-                state.localService = pubHex === ownPublicKeyHex;
-                state.deviceId = pubHex.slice(0, 16);
-                state.secureTransport = true;
-                state.trustedPeer = trusted;
-                state.peerScope = state.localService ? "full" : (trustedPeerScope(pubHex) ?? "full");
+                const localService = pubHex === ownPublicKeyHex;
+                const deviceId = pubHex.slice(0, 16);
                 log.info(
                   "server-trpc",
-                  `secure handshake complete (peer: ${pubHex.slice(0, 12)}..., trusted: ${trusted}, device: ${state.deviceId})`,
+                  `secure handshake complete (peer: ${pubHex.slice(0, 12)}..., trusted: ${trusted}, device: ${deviceId})`,
                 );
                 if (!trusted) {
                   log.warn(
@@ -904,47 +813,32 @@ export function startBridgeServerTRPC(options: {
                   return;
                 }
 
-                if (!state.localService) {
+                let credentialBinding: object | undefined;
+                if (!localService) {
                   try {
-                    state.credentialBinding = createCredentialBinding(bridge, pubHex,
+                    credentialBinding = createCredentialBinding(bridge, pubHex,
                       () => ws.readyState === WebSocket.OPEN && !state.abortController.signal.aborted
                         && state.transport === transport && transport.isReady());
                   } catch { ws.close(4003, "Credential authority unavailable; reconnect"); return; }
                 }
 
-                // Build tRPC context now that we know the peer.
-                state.ctx = {
-                  bridge,
-                  deviceId: state.deviceId,
-                  credentialBinding: state.credentialBinding,
-                  cwd: resolveCurrentDirectory(),
-                  secureTransport: true,
-                  trustedPeer: trusted,
-                  peerScope: state.peerScope,
+                const pending = state.admission;
+                if (pending.kind !== "pending") return;
+                state.admission = {
+                  kind: localService ? "local" : "remote",
+                  ctx: {
+                    bridge, deviceId, credentialBinding,
+                    cwd: resolveMobileCurrentDirectory(),
+                    secureTransport: true,
+                    trustedPeer: true,
+                    peerScope: localService ? "full" : (trustedPeerScope(pubHex) ?? "full"),
+                  },
                 };
-                state.ready = true;
-
-                // Push bridge events through the encrypted channel.
                 subscribeBridgeEvents(ws, state);
-
-                // Drain any messages that arrived after handshake completion
-                // but were queued because `ready` wasn't set yet.
-                for (const pending of state.pendingMessages) {
-                  handleTRPCMessage(ws, state, pending);
-                }
-                state.pendingMessages = [];
+                for (const message of pending.messages) handleTRPCMessage(state, message);
               },
 
-              onMessage: (message) => {
-                // Decrypted message from the peer.
-                if (!state.ready) {
-                  // Shouldn't happen — handshake must complete before
-                  // application messages arrive — but be safe.
-                  state.pendingMessages.push(message);
-                  return;
-                }
-                handleTRPCMessage(ws, state, message);
-              },
+              onMessage: message => { handleTRPCMessage(state, message); },
 
               onError: (err) => {
                 log.error("trns:cry", `secure transport error: ${err.message}`);
@@ -962,15 +856,10 @@ export function startBridgeServerTRPC(options: {
           state.transport = transport;
         } else {
           // --- Plaintext mode -----------------------------------------------
-          state.ctx = {
-            bridge,
-            deviceId: undefined,
-            cwd: resolveCurrentDirectory(),
-            secureTransport: false,
-            trustedPeer: false,
+          state.admission = {
+            kind: "plaintext",
+            ctx: { bridge, deviceId: undefined, cwd: resolveMobileCurrentDirectory(), secureTransport: false, trustedPeer: false },
           };
-          state.ready = true;
-
           subscribeBridgeEvents(ws, state);
         }
       },
@@ -989,7 +878,7 @@ export function startBridgeServerTRPC(options: {
         } else {
           // Plaintext — dispatch directly.
           const text = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
-          handleTRPCMessage(ws, state, text);
+          handleTRPCMessage(state, text);
         }
       },
 
@@ -1018,7 +907,7 @@ export function startBridgeServerTRPC(options: {
   noteBridgeActivity.set(bridge, idle.activity);
   bridgeDiagnostics.set(bridge, diagnostics);
   const mode = secure ? "secure (Noise)" : "plaintext";
-  const routerStatus = bridgeRouter ? "tRPC router loaded" : "legacy RPC fallback";
+  const routerStatus = "tRPC router loaded";
   log.info("srv", `listening on ws://localhost:${port} (${mode}, ${routerStatus})`);
   console.log(`[bridge-trpc] listening on ws://localhost:${port} (${mode}, ${routerStatus})`);
 
@@ -1037,41 +926,6 @@ export function startBridgeServerTRPC(options: {
 }
 
 // ---------------------------------------------------------------------------
-// Event logging — same as server.ts
-// ---------------------------------------------------------------------------
-
-function logBridgeEvent(event: unknown, seq: number): void {
-  if (!event || typeof event !== "object") return;
-  const e = event as Record<string, unknown>;
-  const eventType = (e.event as string) ?? "unknown";
-  const sessionId = (e.sessionId ?? (e.session as any)?.id ?? "") as string;
-  const shortSession = sessionId ? sessionId.slice(0, 20) : "";
-
-  switch (eventType) {
-    case "session:update":
-      log.info("evt", `↓ session:update ${shortSession} status=${(e.session as any)?.status ?? "?"}`, { seq });
-      break;
-    case "turn:start":
-      log.info("evt", `↓ turn:start ${shortSession} turn=${e.turnId ?? "?"}`, { seq });
-      break;
-    case "turn:end":
-      log.info("evt", `↓ turn:end ${shortSession} turn=${e.turnId ?? "?"}`, { seq });
-      break;
-    case "block:start":
-      log.debug("event", `[trpc] block:start ${shortSession} type=${(e.block as any)?.type ?? "?"}`, { seq });
-      break;
-    case "block:delta":
-      // Too noisy — skip.
-      break;
-    case "block:end":
-      log.debug("event", `[trpc] block:end ${shortSession}`, { seq });
-      break;
-    default:
-      log.info("evt", `↓ ${eventType} ${shortSession}`, { seq });
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Utilities
 // ---------------------------------------------------------------------------
 
@@ -1080,6 +934,6 @@ function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
     !!value &&
     typeof value === "object" &&
     !Array.isArray(value) &&
-    typeof (value as any)[Symbol.asyncIterator] === "function"
+    Symbol.asyncIterator in value && typeof value[Symbol.asyncIterator] === "function"
   );
 }

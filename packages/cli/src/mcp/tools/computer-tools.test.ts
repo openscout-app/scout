@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -117,7 +118,7 @@ describe("MCP scua_* tools", () => {
 
       const statusRes = await client.callTool({ name: "scua_status", arguments: {} });
       expect(statusRes.isError).toBe(false);
-      const statusPayload = JSON.parse((statusRes.content as Array<{ text: string }>)[0]!.text);
+      const statusPayload = JSON.parse((statusRes.content as Array<{ text: string }>)[0].text);
       expect(statusPayload.agentConnected).toBe(true);
       expect(statusPayload.startHint).toBeUndefined();
 
@@ -126,21 +127,21 @@ describe("MCP scua_* tools", () => {
         arguments: { task: "Verify settings", targets: ["com.google.Chrome"] },
       });
       expect(driveRes.isError).toBe(false);
-      expect(JSON.parse((driveRes.content as Array<{ text: string }>)[0]!.text).leaseId).toBe("lease-1");
+      expect(JSON.parse((driveRes.content as Array<{ text: string }>)[0].text).leaseId).toBe("lease-1");
 
       const noteRes = await client.callTool({
         name: "scua_drive_note",
         arguments: { line: "Checking robots.txt", leaseId: "lease-1" },
       });
       expect(noteRes.isError).toBe(false);
-      expect(JSON.parse((noteRes.content as Array<{ text: string }>)[0]!.text).data.line).toBe("Checking robots.txt");
+      expect(JSON.parse((noteRes.content as Array<{ text: string }>)[0].text).data.line).toBe("Checking robots.txt");
 
       const layerOpenRes = await client.callTool({
         name: "scua_layer_open",
         arguments: { bundleId: "com.google.Chrome", leaseId: "lease-1" },
       });
       expect(layerOpenRes.isError).toBe(false);
-      expect(JSON.parse((layerOpenRes.content as Array<{ text: string }>)[0]!.text).action).toBe("layer_open");
+      expect(JSON.parse((layerOpenRes.content as Array<{ text: string }>)[0].text).action).toBe("layer_open");
       expect((await client.callTool({ name: "scua_layer_status", arguments: {} })).isError).toBe(false);
 
       const layerSnapRes = await client.callTool({
@@ -148,14 +149,14 @@ describe("MCP scua_* tools", () => {
         arguments: { out: "/tmp/layer-snap.png" },
       });
       expect(layerSnapRes.isError).toBe(false);
-      expect(JSON.parse((layerSnapRes.content as Array<{ text: string }>)[0]!.text).outputPath).toBe("/tmp/layer-snap.png");
+      expect(JSON.parse((layerSnapRes.content as Array<{ text: string }>)[0].text).outputPath).toBe("/tmp/layer-snap.png");
 
       const actRes = await client.callTool({
         name: "scua_act",
         arguments: { kind: "click", x: 10, y: 20, clickCount: 3, button: "center" },
       });
       expect(actRes.isError).toBe(false);
-      expect(JSON.parse((actRes.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      expect(JSON.parse((actRes.content as Array<{ text: string }>)[0].text)).toMatchObject({
         action: "click", data: { clickCount: 3, button: "center" },
       });
       for (const invalid of [{ clickCount: 0 }, { clickCount: 2.5 }, { clickCount: 4 }, { button: "middle" }]) {
@@ -185,12 +186,12 @@ describe("MCP scua_* tools", () => {
       expect(snap.isError).toBe(false);
       const snapContent = snap.content as Block[];
       expect(snapContent).toHaveLength(2);
-      expect(JSON.parse(snapContent[0]!.text!).outputPath).toBe(big);
+      expect(JSON.parse(required(snapContent[0].text, "snapContent")).outputPath).toBe(big);
       expect(snapContent[1]).toMatchObject({ type: "image", mimeType: "image/jpeg" });
-      expect(Buffer.from(snapContent[1]!.data!, "base64").length).toBeLessThanOrEqual(ARTIFACT_PREVIEW_IMAGE_CAP);
-      const snapPreview = (snap.structuredContent as Structured).preview!;
+      expect(Buffer.from(required(snapContent[1].data, "snapContent"), "base64").length).toBeLessThanOrEqual(ARTIFACT_PREVIEW_IMAGE_CAP);
+      const snapPreview = (snap.structuredContent as Structured).preview;
       expect(snapPreview).toMatchObject({ kind: "image", downscaled: true, sourceWidth: 800, sourceHeight: 400 });
-      expect(snapPreview.dataUri).toBe(`data:image/jpeg;base64,${snapContent[1]!.data}`);
+      expect(snapPreview?.dataUri).toBe(`data:image/jpeg;base64,${snapContent[1].data}`);
       expect(readFileSync(big).equals(bigPng)).toBe(true);
 
       const small = join(dir, "shot.png");
@@ -261,12 +262,12 @@ describe("MCP scua_* tools", () => {
 
       const failed = await client.callTool({ name: "scua_drive_note", arguments: { line: "fail" } });
       expect(failed.isError).toBe(true);
-      const failedReceipt = JSON.parse((failed.content as Array<{ text: string }>)[0]!.text);
+      const failedReceipt = JSON.parse((failed.content as Array<{ text: string }>)[0].text);
       expect(failedReceipt).toMatchObject({ ok: false, action: "drive_note", error: "Unsupported method drive.touch" });
 
       const trimmed = await client.callTool({ name: "scua_drive_note", arguments: { line: "x".repeat(260) } });
       expect(trimmed.isError).toBe(false);
-      expect(JSON.parse((trimmed.content as Array<{ text: string }>)[0]!.text).data).toEqual({ line: "x".repeat(200), truncated: true, status: "driving" });
+      expect(JSON.parse((trimmed.content as Array<{ text: string }>)[0].text).data).toEqual({ line: "x".repeat(200), truncated: true, status: "driving" });
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
@@ -280,27 +281,27 @@ describe("MCP scua_* tools", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const { tools } = await client.listTools();
-      const begin = tools.find((tool) => tool.name === "scua_drive_begin")!;
+      const begin = required(tools.find((tool) => tool.name === "scua_drive_begin"), "tools");
       expect(Object.keys(begin.inputSchema.properties ?? {})).toEqual(expect.arrayContaining(["targets", "tiers", "screen"]));
       for (const phrase of ["agent-screen", "tiers is read", "act (pointer, keys, text)", "live", "data.consent", "pending until they decide", "scoped_lease_required", "host_agent_unsupported"]) {
         expect(begin.description, phrase).toContain(phrase);
       }
       for (const tool of tools) expect(tool.description ?? "", tool.name).not.toMatch(/broker/i);
       for (const name of ["open", "place", "share", "close", "status", "snapshot", "pip"]) {
-        const layer = tools.find((tool) => tool.name === `scua_layer_${name}`)!;
+        const layer = required(tools.find((tool) => tool.name === `scua_layer_${name}`), "tools");
         expect(Object.keys(layer.inputSchema.properties ?? {}), name).toContain("leaseId");
         expect(layer.description, name).toContain("Without a lease the call is refused (scoped_lease_required)");
       }
       // Moving an app's windows is said plainly, with where they go and that they come back.
       for (const name of ["open", "place"]) {
-        const layer = tools.find((tool) => tool.name === `scua_layer_${name}`)!;
+        const layer = required(tools.find((tool) => tool.name === `scua_layer_${name}`), "tools");
         expect(Object.keys(layer.inputSchema.properties ?? {}), name).toContain("apps");
         for (const phrase of ["open windows", "move to the agent's own screen", "go back when the run ends"]) expect(layer.description, `${name}: ${phrase}`).toContain(phrase);
       }
       const placed = await client.callTool({ name: "scua_layer_place", arguments: { apps: ["com.apple.mail"], leaseId: "lease-1" } });
-      expect(JSON.parse((placed.content as Array<{ text: string }>)[0]!.text).data).toEqual({ apps: ["com.apple.mail"], leaseId: "lease-1" });
+      expect(JSON.parse((placed.content as Array<{ text: string }>)[0].text).data).toEqual({ apps: ["com.apple.mail"], leaseId: "lease-1" });
       const byProfile = await client.callTool({ name: "scua_layer_place", arguments: { profile: "agent-browser" } });
-      expect(JSON.parse((byProfile.content as Array<{ text: string }>)[0]!.text).data).toEqual({ profile: "agent-browser" });
+      expect(JSON.parse((byProfile.content as Array<{ text: string }>)[0].text).data).toEqual({ profile: "agent-browser" });
       for (const bad of [{}, { apps: [] }, { apps: ["a", "b", "c", "d", "e"] }, { apps: "com.apple.mail" }, { profile: "" }]) {
         expect((await client.callTool({ name: "scua_layer_place", arguments: bad })).isError, JSON.stringify(bad)).toBe(true);
       }
@@ -308,7 +309,7 @@ describe("MCP scua_* tools", () => {
       for (const tool of tools) expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/driveToken|revealDriveToken/);
 
       const scoped = await client.callTool({ name: "scua_drive_begin", arguments: { task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" } });
-      expect(JSON.parse((scoped.content as Array<{ text: string }>)[0]!.text).data).toEqual({ task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" });
+      expect(JSON.parse((scoped.content as Array<{ text: string }>)[0].text).data).toEqual({ task: "Read mail", targets: ["com.apple.mail"], tiers: ["read", "act"], screen: "agent" });
       // targets is required: a begin that names none is refused before the client is asked.
       expect(begin.inputSchema.required).toEqual(expect.arrayContaining(["task", "targets"]));
       for (const bad of [{ targets: undefined }, { targets: [] }, { tiers: ["admin"] }, { screen: "both" }, { targets: "com.apple.mail" }]) {
@@ -326,10 +327,10 @@ describe("MCP scua_* tools", () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "test-client", version: "0.0.1" });
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    const data = (result: Awaited<ReturnType<typeof client.callTool>>) => JSON.parse((result.content as Array<{ text: string }>)[0]!.text).data;
+    const data = (result: Awaited<ReturnType<typeof client.callTool>>) => JSON.parse((result.content as Array<{ text: string }>)[0].text).data;
     try {
       const { tools } = await client.listTools();
-      const tool = (name: string) => tools.find((entry) => entry.name === name)!;
+      const tool = (name: string) => required(tools.find((entry) => entry.name === name), "tools");
       const properties = (name: string) => (tool(name).inputSchema.properties ?? {}) as Record<string, { enum?: string[] }>;
       expect(properties("scua_drive_begin").joinRole?.enum).toEqual(["watch", "act"]);
       expect(Object.keys(properties("scua_drive_begin"))).toContain("joinScreen");
@@ -375,7 +376,7 @@ describe("MCP scua_* tools", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const { tools } = await client.listTools();
-      const keys = (name: string) => Object.keys(tools.find((tool) => tool.name === name)!.inputSchema.properties ?? {}).sort();
+      const keys = (name: string) => Object.keys(required(tools.find((tool) => tool.name === name), "tools").inputSchema.properties ?? {}).sort();
       expect(keys("scua_screenshot")).toEqual(["bundleId", "leaseId", "outputPath", "pid", "windowId"]);
       expect(keys("scua_windows")).toEqual(["bundleId", "leaseId", "pid"]);
       expect(keys("scua_focus")).toEqual(["bundleId", "launch", "leaseId", "pid", "windowId"]);
@@ -390,10 +391,10 @@ describe("MCP scua_* tools", () => {
       // A refusal from the client is an error to the caller, with the client's sentence.
       const act = await client.callTool({ name: "scua_act", arguments: { kind: "ocr", bundleId: "com.apple.mail" } });
       expect(act.isError).toBe(true);
-      expect(JSON.parse((act.content as Array<{ text: string }>)[0]!.text).error).toBe(refusal);
+      expect(JSON.parse((act.content as Array<{ text: string }>)[0].text).error).toBe(refusal);
       const status = await client.callTool({ name: "scua_layer_status", arguments: {} });
       expect(status.isError).toBe(true);
-      expect(JSON.parse((status.content as Array<{ text: string }>)[0]!.text).handoff.code).toBe("scoped_lease_required");
+      expect(JSON.parse((status.content as Array<{ text: string }>)[0].text).handoff.code).toBe("scoped_lease_required");
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
@@ -434,7 +435,7 @@ describe("MCP scua_* tools", () => {
     try {
       for (const [name, args, said] of removed) {
         const result = await client.callTool({ name, arguments: args });
-        const text = (result.content as Array<{ text: string }>)[0]!.text;
+        const text = (result.content as Array<{ text: string }>)[0].text;
         expect(result.isError, `${name} ${JSON.stringify(args)}`).toBe(true);
         expect(text, `${name} ${JSON.stringify(args)}`).toContain(`${said} Nothing was run. (invalid_params)`);
       }
@@ -443,7 +444,7 @@ describe("MCP scua_* tools", () => {
       for (const tool of tools) {
         const result = await client.callTool({ name: tool.name, arguments: { notAnInput: 1 } });
         expect(result.isError, tool.name).toBe(true);
-        expect((result.content as Array<{ text: string }>)[0]!.text, tool.name).toContain("notAnInput is not an input of this tool. Nothing was run. (invalid_params)");
+        expect((result.content as Array<{ text: string }>)[0].text, tool.name).toContain("notAnInput is not an input of this tool. Nothing was run. (invalid_params)");
       }
       expect(asked).toEqual([]);
       // title is still the label of the element for ax_press and ax_set.
@@ -468,7 +469,7 @@ describe("MCP scua_* tools", () => {
     try {
       const res = await client.callTool({ name: "scua_status", arguments: {} });
       expect(res.isError).toBe(true);
-      const payload = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+      const payload = JSON.parse((res.content as Array<{ text: string }>)[0].text);
       expect(payload.agentConnected).toBe(false);
       expect(payload.startHint).toContain("scout computer start");
       expect(payload.startHint).toContain("direct=true");

@@ -554,24 +554,24 @@ export function memoryRadarSha256Hex(input: Uint8Array): string {
   for (let offset = 0; offset < paddedLength; offset += 64) {
     for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4, false);
     for (let i = 16; i < 64; i += 1) {
-      const w15 = w[i - 15]!;
-      const w2 = w[i - 2]!;
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
       const s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3);
       const s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10);
-      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
     }
-    let a = state[0]!;
-    let b = state[1]!;
-    let c = state[2]!;
-    let d = state[3]!;
-    let e = state[4]!;
-    let f = state[5]!;
-    let g = state[6]!;
-    let h = state[7]!;
+    let a = state[0];
+    let b = state[1];
+    let c = state[2];
+    let d = state[3];
+    let e = state[4];
+    let f = state[5];
+    let g = state[6];
+    let h = state[7];
     for (let i = 0; i < 64; i += 1) {
       const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
       const ch = (e & f) ^ (~e & g);
-      const t1 = (h + s1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const t1 = (h + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
       const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
       const maj = (a & b) ^ (a & c) ^ (b & c);
       const t2 = (s0 + maj) >>> 0;
@@ -584,14 +584,14 @@ export function memoryRadarSha256Hex(input: Uint8Array): string {
       b = a;
       a = (t1 + t2) >>> 0;
     }
-    state[0] = (state[0]! + a) >>> 0;
-    state[1] = (state[1]! + b) >>> 0;
-    state[2] = (state[2]! + c) >>> 0;
-    state[3] = (state[3]! + d) >>> 0;
-    state[4] = (state[4]! + e) >>> 0;
-    state[5] = (state[5]! + f) >>> 0;
-    state[6] = (state[6]! + g) >>> 0;
-    state[7] = (state[7]! + h) >>> 0;
+    state[0] = (state[0] + a) >>> 0;
+    state[1] = (state[1] + b) >>> 0;
+    state[2] = (state[2] + c) >>> 0;
+    state[3] = (state[3] + d) >>> 0;
+    state[4] = (state[4] + e) >>> 0;
+    state[5] = (state[5] + f) >>> 0;
+    state[6] = (state[6] + g) >>> 0;
+    state[7] = (state[7] + h) >>> 0;
   }
 
   let hex = "";

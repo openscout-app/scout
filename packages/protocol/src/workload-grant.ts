@@ -170,9 +170,9 @@ function parseIpv6Groups(raw: string): number[] | null {
   if (ipv4Suffix) {
     const octets = ipv4Suffix.slice(1).map(Number);
     if (octets.some((n) => n < 0 || n > 255)) return null;
-    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
-    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
-    addr = `${addr.slice(0, ipv4Suffix.index!)}:${hi}:${lo}`;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, ipv4Suffix.index)}:${hi}:${lo}`;
   }
   const halves = addr.split("::");
   if (halves.length > 2) return null;
@@ -209,14 +209,14 @@ export function isPrivateOrLocalHostname(hostname: string): boolean {
     const isIpv4Mapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
     const isIpv4Translated = groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0);
     if (isIpv4Mapped || isIpv4Translated || allZeroPrefix) {
-      const a = (groups[6]! >> 8) & 0xff;
-      const b = groups[6]! & 0xff;
+      const a = (groups[6] >> 8) & 0xff;
+      const b = groups[6] & 0xff;
       if (isBlockedIpv4Octets(a, b)) return true;
     }
     // Unique local fc00::/7, link-local fe80::/10, multicast ff00::/8
-    if ((groups[0]! & 0xfe00) === 0xfc00) return true;
-    if ((groups[0]! & 0xffc0) === 0xfe80) return true;
-    if ((groups[0]! & 0xff00) === 0xff00) return true;
+    if ((groups[0] & 0xfe00) === 0xfc00) return true;
+    if ((groups[0] & 0xffc0) === 0xfe80) return true;
+    if ((groups[0] & 0xff00) === 0xff00) return true;
   }
   return false;
 }
@@ -459,9 +459,9 @@ export function decodeWorkloadGrant(
   if (parts.length !== 3) {
     throw new WorkloadGrantError("malformed_workload_grant", "workload grant must have three JWS segments");
   }
-  const headerBytes = base64UrlToBytes(parts[0]!);
-  const payloadBytes = base64UrlToBytes(parts[1]!);
-  const signature = base64UrlToBytes(parts[2]!);
+  const headerBytes = base64UrlToBytes(parts[0]);
+  const payloadBytes = base64UrlToBytes(parts[1]);
+  const signature = base64UrlToBytes(parts[2]);
   if (!headerBytes || !payloadBytes || !signature || signature.length === 0) {
     throw new WorkloadGrantError("malformed_workload_grant", "invalid base64url encoding in workload grant");
   }
@@ -482,7 +482,7 @@ export function decodeWorkloadGrant(
   return {
     header,
     claims,
-    signingInput: `${parts[0]!}.${parts[1]!}`,
+    signingInput: `${parts[0]}.${parts[1]}`,
     signature,
   };
 }

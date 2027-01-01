@@ -22,9 +22,9 @@ const kernels: SpineKernel[] = [];
 
 afterEach(() => {
   while (kernels.length) {
-    try { kernels.pop()!.close(); } catch {}
+    try { kernels.pop().close(); } catch {}
   }
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) rmSync(dirs.pop(), { recursive: true, force: true });
 });
 
 function createKernel(): SpineKernel {
@@ -58,9 +58,9 @@ describe("Spine message body compaction", () => {
     post(kernel, "msg_empty", "");
     post(kernel, "msg_blob", large);
     expect(rows(kernel).map(({ id, body }) => [id, body])).toEqual([["msg_inline", ""], ["msg_empty", ""], ["msg_blob", null]]);
-    expect(kernel.reader.get("message", "msg_inline").record!.body).toBe("hello \"there\"\né");
-    expect(kernel.reader.get("message", "msg_empty").record!.body).toBe("");
-    expect(kernel.reader.get("message", "msg_blob", { hydrateBlob: true }).record!.body === large).toBe(true);
+    expect(kernel.reader.get("message", "msg_inline").record.body).toBe("hello \"there\"\né");
+    expect(kernel.reader.get("message", "msg_empty").record.body).toBe("");
+    expect(kernel.reader.get("message", "msg_blob", { hydrateBlob: true }).record.body === large).toBe(true);
     expect(kernel.writer.db.query<{ body: string | null }>(`SELECT ${spineInlineBodySql("m")} AS body FROM message m ORDER BY seq`).all())
       .toEqual([{ body: "hello \"there\"\né" }, { body: "" }, { body: null }]);
   });

@@ -188,16 +188,16 @@ describe("replaying a transcript that changed", () => {
     writeFileSync(`${path}.next`, jsonl([claudeRecord(0, { text: "other" })]) + shared + jsonl([claudeRecord(20)]));
     renameSync(`${path}.next`, path);
     const { events } = await continued(claude, before.kept);
-    expect(events[0]!.summary).toBe("other");
+    expect(events[0].summary).toBe("other");
   });
 
   test("a Codex result loses its command label once the call leaves the window", async () => {
     writeFileSync(path, jsonl([0, 1, 2, 3].map(codexRecord)));
     const before = await replayTranscript(request(codex, { lineLimit: 4 }));
-    expect(before.events.at(-1)!.summary).toContain("ls 0");
+    expect(before.events.at(-1).summary).toContain("ls 0");
     appendFileSync(path, jsonl([codexRecord(5)]));
     const { events } = await continued(codex, before.kept, { lineLimit: 4 });
-    expect(events[2]!.summary).not.toContain("ls 0");
+    expect(events[2].summary).not.toContain("ls 0");
   });
 
   test("a prompt takes the model of the reply before it, while that reply is in the window", async () => {

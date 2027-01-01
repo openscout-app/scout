@@ -34,7 +34,7 @@ export class RuntimeHttpClient {
       return response;
     } finally { clearTimeout(timer); }
   }
-  async request(path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
+  async request<T = Record<string, unknown>>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const url = new URL(path, this.origin);
     if (path.length > 16 * 1024 || url.origin !== this.origin || !path.startsWith('/v1/') && path !== '/health') throw new Error('invalid runtime API path');
     const text = body === undefined ? '' : JSON.stringify(body), method = body === undefined ? 'GET' : 'POST';
@@ -63,14 +63,10 @@ export class RuntimeHttpClient {
         if (refusal) throw new TaskClosedError(refusal, refusal.reason === 'already_answered'
           ? 'task already has a final reply' : `task is already ${refusal.reason}`);
       }
-      const rawCode = typeof parsedBody?.code === 'string'
-        ? parsedBody.code
-        : typeof (parsedBody?.error as Record<string, unknown> | undefined)?.code === 'string'
-          ? String((parsedBody?.error as Record<string, unknown>).code)
-          : typeof parsedBody?.error === 'string'
-            ? parsedBody.error
-            : undefined;
-      const safeCode = rawCode && SAFE_RUNTIME_ERROR_CODES.has(rawCode) ? rawCode : undefined;
+      const error = parsedBody?.error;
+      const code = typeof parsedBody?.code === 'string' ? parsedBody.code
+        : error && typeof error === 'object' && 'code' in error ? error.code : error;
+      const safeCode = typeof code === 'string' && SAFE_RUNTIME_ERROR_CODES.has(code) ? code : undefined;
       throw new RuntimeHttpError(response.status, safeCode);
     }
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));

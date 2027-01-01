@@ -201,8 +201,8 @@ export function parseScoutSearchSinceMs(raw: string | undefined, now = Date.now(
 
   const rel = /^(\d+)\s*([smhdw])$/i.exec(trimmed);
   if (rel) {
-    const amount = Number.parseInt(rel[1]!, 10);
-    const unit = RELATIVE_SINCE_UNITS_MS[rel[2]!.toLowerCase()];
+    const amount = Number.parseInt(rel[1], 10);
+    const unit = RELATIVE_SINCE_UNITS_MS[rel[2].toLowerCase()];
     if (Number.isFinite(amount) && amount > 0 && unit) {
       return now - amount * unit;
     }
@@ -625,8 +625,9 @@ export function matchAndScoreSearchCandidate(
     matchedOn.add("node");
     score += 25;
   }
-  if (filters.project) {
-    const projectHit = project.includes(filters.project) || projects.some((p) => p.includes(filters.project!));
+  const projectFilter = filters.project;
+  if (projectFilter) {
+    const projectHit = project.includes(projectFilter) || projects.some((p) => p.includes(projectFilter));
     if (!projectHit) return { matched: false, score: 0, matchedOn: [] };
     matchedOn.add("project");
     score += 25;

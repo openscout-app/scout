@@ -15,7 +15,7 @@ import {
   brokerPersonActorIds,
 } from "./broker-attribution.js";
 import type { RuntimeHttpRequestLike } from "./portable-types.js";
-import { json, notFound, readRequestBody } from "./broker-http-helpers.js";
+import { json, readRequestBody } from "./broker-http-helpers.js";
 import type {
   ManagedLocalSessionAttachBody,
   ManagedLocalSessionDetachBody,
@@ -42,99 +42,90 @@ export async function handleSessionFollowupQueueRoute(ctx: BrokerRouteContext): 
   const { request, response, url, method, access, denyRemoteMutation, forwardedNodeId } = ctx;
   const { deps, nodeId, operatorActorId, currentAttributionSnapshot } = ctx.services;
 
-  const sessionQueueGetMatch = method === "GET" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
-  const sessionQueuePostMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
+  const queueMatch = method === "GET" || method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
   const sessionQueueDrainMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup\/drain$/) : null;
   const sessionQueueDeleteMatch = method === "DELETE" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup\/([^/]+)$/) : null;
-  if (sessionQueueGetMatch || sessionQueuePostMatch || sessionQueueDrainMatch || sessionQueueDeleteMatch) {
-    const denyQueueMutation = (): boolean => {
-      if (denyRemoteMutation()) return true;
-      const ctx = request.transportContext;
-      if (ctx?.guest || ctx?.scoped || ctx?.peer || access.restricted()) {
-        json(response, 403, { error: "forbidden" });
-        return true;
-      }
-      if (forwardedNodeId) {
-        json(response, 403, { error: "followup_queue_local_only" });
-        return true;
-      }
-      return false;
-    };
-    if (!sessionQueueGetMatch && denyQueueMutation()) return true;
-    if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return true; }
-    const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch ?? sessionQueueDrainMatch ?? sessionQueueDeleteMatch)![1]!);
-    try {
-      if (sessionQueueGetMatch) {
-        json(response, 200, {
-          sessionId,
-          items: deps.followupQueueService.list(sessionId, {
-            includeSettled: url.searchParams.get("includeSettled") === "1",
-          }),
-        });
-        return true;
-      }
-      if (sessionQueueDeleteMatch) {
-        const itemId = decodeURIComponent(sessionQueueDeleteMatch[2]!);
-        const cancelled = deps.followupQueueService.cancel(sessionId, itemId, "operator_cancelled");
-        if (!cancelled) {
-          json(response, 404, { error: "followup_not_found", message: `No queued follow-up ${itemId} for session ${sessionId}.` });
-          return true;
-        }
-        json(response, 200, { cancelled: true, item: cancelled });
-        return true;
-      }
-      if (sessionQueueDrainMatch) {
-        if (!deps.drainSessionFollowupQueue) {
-          json(response, 503, { error: "followup_dispatch_unavailable", message: "Follow-up dispatcher is unavailable on this runtime." });
-          return true;
-        }
-        const outcome = await deps.drainSessionFollowupQueue(sessionId, { onlyIfIdle: false });
-        json(response, outcome.reason === "delivery_failed" ? 502 : 200, outcome);
-        return true;
-      }
-      if (sessionQueuePostMatch) {
-        const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
-        const isOperator = brokerAttributionRequiresOperator(request.transportContext);
-        const requestedActorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
-        const personActorIds = brokerPersonActorIds(currentAttributionSnapshot());
-        const claimsPersonActor = requestedActorId === "operator"
-          || requestedActorId === operatorActorId
-          || personActorIds.has(requestedActorId);
-        if (!isOperator && (claimsPersonActor || !requestedActorId)) {
-          json(response, 403, { error: "forbidden", message: "Verified local operator credentials are required to queue follow-ups as the operator." });
-          return true;
-        }
-        const actorId = isOperator ? (requestedActorId || operatorActorId) : requestedActorId;
-        const result = deps.followupQueueService.enqueue({
-          sessionId,
-          hostNodeId: typeof input.hostNodeId === "string" ? input.hostNodeId : nodeId,
-          requestId: typeof input.requestId === "string" ? input.requestId : "",
-          body: typeof input.body === "string" ? input.body : "",
-          actorId,
-          shareId: typeof input.shareId === "string" ? input.shareId : undefined,
-        });
-        let drainOutcome: import("./presence-fleet/followup-queue.js").DispatchFollowupResult | undefined;
-        if (!result.replayed && deps.drainSessionFollowupQueue) {
-          drainOutcome = await deps.drainSessionFollowupQueue(sessionId, { onlyIfIdle: true });
-        }
-        json(response, 200, {
-          ...result,
-          ...(drainOutcome?.dispatched ? { dispatched: true, item: drainOutcome.item ?? result.item, dispatchReceipt: drainOutcome.receipt } : { dispatched: false }),
-        });
-        return true;
-      }
-      notFound(response);
-    } catch (error) {
-      if (error instanceof FollowupQueueError) {
-        json(response, error.status, { error: error.code, message: error.message });
-        return true;
-      }
-      json(response, 500, { error: "followup_queue_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+  const queue = queueMatch ?? sessionQueueDrainMatch ?? sessionQueueDeleteMatch;
+  if (!queue) return false;
+  if (method !== "GET") {
+    if (denyRemoteMutation()) return true;
+    const ctx = request.transportContext;
+    if (ctx?.guest || ctx?.scoped || ctx?.peer || access.restricted()) {
+      json(response, 403, { error: "forbidden" });
+      return true;
     }
-    return true;
+    if (forwardedNodeId) {
+      json(response, 403, { error: "followup_queue_local_only" });
+      return true;
+    }
   }
-
-  return false;
+  if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return true; }
+  const sessionId = decodeURIComponent(queue[1]);
+  try {
+    if (method === "GET") {
+      json(response, 200, {
+        sessionId,
+        items: deps.followupQueueService.list(sessionId, {
+          includeSettled: url.searchParams.get("includeSettled") === "1",
+        }),
+      });
+      return true;
+    }
+    if (sessionQueueDeleteMatch) {
+      const itemId = decodeURIComponent(sessionQueueDeleteMatch[2]);
+      const cancelled = deps.followupQueueService.cancel(sessionId, itemId, "operator_cancelled");
+      if (!cancelled) {
+        json(response, 404, { error: "followup_not_found", message: `No queued follow-up ${itemId} for session ${sessionId}.` });
+        return true;
+      }
+      json(response, 200, { cancelled: true, item: cancelled });
+      return true;
+    }
+    if (sessionQueueDrainMatch) {
+      if (!deps.drainSessionFollowupQueue) {
+        json(response, 503, { error: "followup_dispatch_unavailable", message: "Follow-up dispatcher is unavailable on this runtime." });
+        return true;
+      }
+      const outcome = await deps.drainSessionFollowupQueue(sessionId, { onlyIfIdle: false });
+      json(response, outcome.reason === "delivery_failed" ? 502 : 200, outcome);
+      return true;
+    }
+    const input = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 128 * 1024 });
+    const isOperator = brokerAttributionRequiresOperator(request.transportContext);
+    const requestedActorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
+    const personActorIds = brokerPersonActorIds(currentAttributionSnapshot());
+    const claimsPersonActor = requestedActorId === "operator"
+      || requestedActorId === operatorActorId
+      || personActorIds.has(requestedActorId);
+    if (!isOperator && (claimsPersonActor || !requestedActorId)) {
+      json(response, 403, { error: "forbidden", message: "Verified local operator credentials are required to queue follow-ups as the operator." });
+      return true;
+    }
+    const actorId = isOperator ? (requestedActorId || operatorActorId) : requestedActorId;
+    const result = deps.followupQueueService.enqueue({
+      sessionId,
+      hostNodeId: typeof input.hostNodeId === "string" ? input.hostNodeId : nodeId,
+      requestId: typeof input.requestId === "string" ? input.requestId : "",
+      body: typeof input.body === "string" ? input.body : "",
+      actorId,
+      shareId: typeof input.shareId === "string" ? input.shareId : undefined,
+    });
+    let drainOutcome: import("./presence-fleet/followup-queue.js").DispatchFollowupResult | undefined;
+    if (!result.replayed && deps.drainSessionFollowupQueue) {
+      drainOutcome = await deps.drainSessionFollowupQueue(sessionId, { onlyIfIdle: true });
+    }
+    json(response, 200, {
+      ...result,
+      ...(drainOutcome?.dispatched ? { dispatched: true, item: drainOutcome.item ?? result.item, dispatchReceipt: drainOutcome.receipt } : { dispatched: false }),
+    });
+  } catch (error) {
+    if (error instanceof FollowupQueueError) {
+      json(response, error.status, { error: error.code, message: error.message });
+      return true;
+    }
+    json(response, 500, { error: "followup_queue_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+  }
+  return true;
 }
 
 export async function handleTerminalSessionRoute(ctx: BrokerRouteContext): Promise<boolean> {
@@ -197,6 +188,16 @@ export async function handleTerminalSessionRoute(ctx: BrokerRouteContext): Promi
   return false;
 }
 
+async function controlBody(request: RuntimeHttpRequestLike, maxBytes: number): Promise<Record<string, unknown>> {
+  const body = await readRequestBody<unknown>(request, { maxBytes }).catch(() => ({}));
+  return body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
+}
+
+const steerStatuses = new Map([
+  ["not_found", 404], ["remote_unreachable", 502], ["invalid_prompt", 400],
+  ["ui_policy_denied", 403], ["external_cloud_approval_required", 403],
+]);
+
 export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promise<boolean> {
   const { request, response, url, method, access, forwardedNodeId, mayUseControlRoute } = ctx;
   const { deps, operatorActorId, currentAttributionSnapshot } = ctx.services;
@@ -222,16 +223,13 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
         json(response, 403, { ok: false, flightId: activeFlightCancelMatch[1] ?? "", code: "forbidden" });
         return true;
       }
-      const id = decodeURIComponent(activeFlightCancelMatch[1]!);
+      const id = decodeURIComponent(activeFlightCancelMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid flight id");
       if (!deps.cancelFlight) {
         json(response, 503, { ok: false, flightId: id, code: "unconfirmed", detail: "Flight cancellation is unavailable on this runtime." });
         return true;
       }
-      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
-      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
-        ? (rawBody as Record<string, unknown>)
-        : {};
+      const body = await controlBody(request, 16 * 1024);
       const reason = typeof body.reason === "string" && body.reason.trim().length > 0 ? body.reason.trim() : undefined;
       const force = body.force === true ? true : undefined;
       const invocationId = typeof body.invocationId === "string" && body.invocationId.trim().length > 0
@@ -259,71 +257,52 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
 
   const flightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/steer$/) : null;
   const meshFlightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/steer$/) : null;
-  const activeFlightSteerMatch = flightSteerMatch ?? meshFlightSteerMatch;
-  if (activeFlightSteerMatch) {
+  const sessionSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/steer$/) : null;
+  const meshSessionSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/sessions\/([^/]+)\/steer$/) : null;
+  const steer = flightSteerMatch ?? meshFlightSteerMatch ?? sessionSteerMatch ?? meshSessionSteerMatch;
+  if (steer) {
+    const rawId = steer[1];
+    const mesh = Boolean(meshFlightSteerMatch || meshSessionSteerMatch);
+    const session = Boolean(sessionSteerMatch || meshSessionSteerMatch);
+    const kind = session ? "session" : "flight";
+    const failure = { ok: false, steered: false, method: null, transport: null };
     try {
-      const attribution = steerAttribution(Boolean(meshFlightSteerMatch));
+      const attribution = steerAttribution(mesh);
       if (!attribution) {
         json(response, 403, { ok: false, steered: false, code: "forbidden" });
         return true;
       }
-      const id = decodeURIComponent(activeFlightSteerMatch[1]!);
-      if (!id || id.length > 1024) throw new TypeError("invalid flight id");
-      if (!deps.steerFlight) {
+      const id = decodeURIComponent(rawId);
+      if (!id || id.length > 1024) throw new TypeError(`invalid ${kind} id`);
+      const steerTarget = session ? deps.steerSession : deps.steerFlight;
+      if (!steerTarget) {
         json(response, 503, {
-          ok: false,
-          steered: false,
-          flightId: id,
-          code: "steer_unsupported",
-          method: null,
-          transport: null,
-          detail: "Flight steering is unavailable on this runtime.",
+          ...failure, [`${kind}Id`]: id, code: "steer_unsupported",
+          detail: `${session ? "Session" : "Flight"} steering is unavailable on this runtime.`,
         });
         return true;
       }
-      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
-      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
-        ? (rawBody as Record<string, unknown>)
-        : {};
+      const body = await controlBody(request, 64 * 1024);
       const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
       if (!prompt) {
         json(response, 400, {
-          ok: false,
-          steered: false,
-          flightId: id,
-          code: "invalid_prompt",
-          method: null,
-          transport: null,
-          reason: "invalid_prompt",
-          detail: "A non-empty prompt is required to steer a flight.",
+          ...failure, [`${kind}Id`]: id, code: "invalid_prompt", reason: "invalid_prompt",
+          detail: `A non-empty prompt is required to steer a ${kind}.`,
         });
         return true;
       }
-      const result = await deps.steerFlight(id, {
-        prompt, attribution,
-        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
-        allowRemoteForward: Boolean(flightSteerMatch),
-      });
-      const status = result.ok
-        ? 200
-        : result.code === "not_found"
-          ? 404
-          : result.code === "remote_unreachable"
-            ? 502
-            : result.code === "invalid_prompt"
-              ? 400
-              : result.code === "ui_policy_denied" || result.code === "external_cloud_approval_required"
-                ? 403
-                : 409;
-      json(response, status, result);
+      const host = session && typeof body.host === "string" && body.host.trim();
+      const requestId = typeof body.requestId === "string" && body.requestId.trim();
+      const options = {
+        prompt, attribution, allowRemoteForward: !mesh,
+        ...(requestId ? { requestId } : {}),
+        ...(host ? { host } : {}),
+      };
+      const result = await steerTarget.bind(deps)(id, options);
+      json(response, result.ok ? 200 : steerStatuses.get(result.code) ?? 409, result);
     } catch (error) {
       json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
-        ok: false,
-        steered: false,
-        flightId: activeFlightSteerMatch[1] ?? "",
-        code: "steer_failed",
-        method: null,
-        transport: null,
+        ...failure, [`${kind}Id`]: rawId, code: "steer_failed",
         detail: error instanceof Error ? error.message : String(error),
       });
     }
@@ -340,7 +319,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
         json(response, 403, { ok: false, interrupted: false, sessionId: activeSessionInterruptMatch[1] ?? "", code: "forbidden" });
         return true;
       }
-      const id = decodeURIComponent(activeSessionInterruptMatch[1]!);
+      const id = decodeURIComponent(activeSessionInterruptMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
       if (!deps.interruptSession) {
         json(response, 503, {
@@ -354,10 +333,7 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
         });
         return true;
       }
-      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
-      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
-        ? (rawBody as Record<string, unknown>)
-        : {};
+      const body = await controlBody(request, 16 * 1024);
       const reason = typeof body.reason === "string" && body.reason.trim().length > 0 ? body.reason.trim() : undefined;
       const force = body.force === true ? true : undefined;
       const host = typeof body.host === "string" && body.host.trim().length > 0 ? body.host.trim() : undefined;
@@ -392,88 +368,13 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
     return true;
   }
 
-  const sessionSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/steer$/) : null;
-  const meshSessionSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/sessions\/([^/]+)\/steer$/) : null;
-  const activeSessionSteerMatch = sessionSteerMatch ?? meshSessionSteerMatch;
-  if (activeSessionSteerMatch) {
-    try {
-      const attribution = steerAttribution(Boolean(meshSessionSteerMatch));
-      if (!attribution) {
-        json(response, 403, { ok: false, steered: false, code: "forbidden" });
-        return true;
-      }
-      const id = decodeURIComponent(activeSessionSteerMatch[1]!);
-      if (!id || id.length > 1024) throw new TypeError("invalid session id");
-      if (!deps.steerSession) {
-        json(response, 503, {
-          ok: false,
-          steered: false,
-          sessionId: id,
-          code: "steer_unsupported",
-          method: null,
-          transport: null,
-          detail: "Session steering is unavailable on this runtime.",
-        });
-        return true;
-      }
-      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
-      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
-        ? (rawBody as Record<string, unknown>)
-        : {};
-      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-      if (!prompt) {
-        json(response, 400, {
-          ok: false,
-          steered: false,
-          sessionId: id,
-          code: "invalid_prompt",
-          method: null,
-          transport: null,
-          reason: "invalid_prompt",
-          detail: "A non-empty prompt is required to steer a session.",
-        });
-        return true;
-      }
-      const host = typeof body.host === "string" && body.host.trim().length > 0 ? body.host.trim() : undefined;
-      const result = await deps.steerSession(id, {
-        prompt, attribution,
-        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
-        ...(host ? { host } : {}),
-        allowRemoteForward: Boolean(sessionSteerMatch),
-      });
-      const status = result.ok
-        ? 200
-        : result.code === "not_found"
-          ? 404
-          : result.code === "remote_unreachable"
-            ? 502
-            : result.code === "invalid_prompt"
-              ? 400
-              : result.code === "ui_policy_denied" || result.code === "external_cloud_approval_required"
-                ? 403
-                : 409;
-      json(response, status, result);
-    } catch (error) {
-      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
-        ok: false,
-        steered: false,
-        sessionId: activeSessionSteerMatch[1] ?? "",
-        code: "steer_failed",
-        method: null,
-        transport: null,
-        detail: error instanceof Error ? error.message : String(error),
-      });
-    }
-    return true;
-  }
-
   const sessionControlGetMatch = method === "GET" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/control$/) : null;
   if (sessionControlGetMatch) {
     if (!mayUseControlRoute(false) || access.restricted()) {
       json(response, 403, { ok: false, code: "forbidden" });
       return true;
     }
-    const id = decodeURIComponent(sessionControlGetMatch[1]!);
+    const id = decodeURIComponent(sessionControlGetMatch[1]);
     if (!deps.listSessionControl) {
       json(response, 503, { ok: false, code: "session_control_unavailable" });
       return true;
@@ -494,16 +395,13 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
       json(response, 403, { action: "none", code: "forbidden" });
       return true;
     }
-    const id = decodeURIComponent(sessionHookClaimMatch[1]!);
+    const id = decodeURIComponent(sessionHookClaimMatch[1]);
     if (!deps.claimSessionHookControl) {
       json(response, 200, { action: "none" });
       return true;
     }
     try {
-      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
-      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
-        ? (rawBody as Record<string, unknown>)
-        : {};
+      const body = await controlBody(request, 16 * 1024);
       const rawEvent = body.event;
       const event = rawEvent === "post_tool_use" || rawEvent === "stop" || rawEvent === "interrupt"
         ? rawEvent
@@ -537,12 +435,9 @@ export async function handleSessionControlRoute(ctx: BrokerRouteContext): Promis
   const activeSessionControlMatch = sessionControlMatch ?? meshSessionControlMatch;
   if (activeSessionControlMatch) {
     try {
-      const id = decodeURIComponent(activeSessionControlMatch[1]!);
+      const id = decodeURIComponent(activeSessionControlMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
-      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
-      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
-        ? (rawBody as Record<string, unknown>)
-        : {};
+      const body = await controlBody(request, 64 * 1024);
       const callerSessionId = typeof body.callerSessionId === "string" && body.callerSessionId.trim()
         ? body.callerSessionId.trim()
         : undefined;

@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { resolveCallerSessionEnv } from "../../lib/session-env.ts";
@@ -20,7 +20,7 @@ export function parsePostArgs(args: string[]): { text?: string; textFile?: strin
   // Accept both `--flag value` and `--flag=value`.
   args = args.flatMap(arg => /^--(file|link|text-file)=/.test(arg) ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg]);
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
+    const arg = args[index];
     const value = () => { const next = args[++index]; if (next === undefined || next.startsWith("--")) throw new ScoutCliError(USAGE); return next; };
     if (arg === "--file") parsed.file = value();
     else if (arg === "--link") parsed.links.push(value());
@@ -34,14 +34,10 @@ export function parsePostArgs(args: string[]): { text?: string; textFile?: strin
   return parsed;
 }
 
-export function callerHarness(env: NodeJS.ProcessEnv): string | undefined {
-  return resolveCallerSessionEnv(env).harness;
-}
-
 export async function runPostCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) { context.output.writeText(POST_HELP); return; }
   const parsed = parsePostArgs(args);
-  const text = parsed.text ?? await readFile(resolve(context.cwd, parsed.textFile!), "utf8");
+  const text = parsed.text ?? await readFile(resolve(context.cwd, required(parsed.textFile, "parsed.textFile")), "utf8");
   const agentId = await resolveScoutSenderId(null, context.cwd, context.env);
   const { sessionId, harness } = resolveCallerSessionEnv(context.env);
   const baseUrl = resolveScoutBrokerUrl();

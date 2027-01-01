@@ -445,6 +445,7 @@ function readStatus(raw: unknown): NativeScoutdDoctorReport["status"] {
   const status = isRecord(raw.status) ? raw.status : raw;
   const health = isRecord(status.health) ? status.health : {};
   const runtimeFreshness = isRecord(status.runtimeFreshness) ? status.runtimeFreshness : null;
+  const freshnessState = readString(runtimeFreshness?.state);
 
   return {
     label: readString(status.label),
@@ -462,9 +463,9 @@ function readStatus(raw: unknown): NativeScoutdDoctorReport["status"] {
     brokerUrl: readString(status.brokerUrl),
     brokerSocketPath: readString(status.brokerSocketPath),
     scoutdStatePath: readString(status.scoutdStatePath),
-    runtimeFreshness: runtimeFreshness && readString(runtimeFreshness.state)
+    runtimeFreshness: runtimeFreshness && freshnessState
       ? {
-          state: readString(runtimeFreshness.state)!,
+          state: freshnessState,
           intentional: readBoolean(runtimeFreshness.intentional),
           basis: readString(runtimeFreshness.basis),
           reasonCode: readString(runtimeFreshness.reasonCode),

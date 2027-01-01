@@ -102,10 +102,10 @@ export function sessionDiscoveryDependencies(
 function actionsFor(terminal: TerminalSessionRecord | undefined, session: ObservedSession | undefined, origin: string) {
   const actions: Array<{ kind: "open" | "attach"; label: string; url: string }> = [];
   if (session && !session.identity) actions.push({ kind: "open", label: "Open session", url: new URL(`/sessions/${encodeURIComponent(session.id)}`, origin).href });
-  for (const surface of terminal?.surfaces ?? []) {
+  if (terminal) for (const surface of terminal.surfaces ?? []) {
     if (surface.state !== "live" && surface.state !== "detached") continue;
     const id = terminalSurfaceIdForSurface(surface);
-    const params = new URLSearchParams({ session: terminal!.id });
+    const params = new URLSearchParams({ session: terminal.id });
     actions.push({ kind: "attach", label: "Attach terminal", url: new URL(`/terminal/s/${encodeURIComponent(id)}?${params}`, origin).href });
     if (actions.length >= 3) break;
   }

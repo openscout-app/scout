@@ -277,7 +277,7 @@ describe("runtime-read radar and brief helpers", () => {
     });
     expect(radarResult).toEqual(radar);
     expect(calls[0]?.method).toBe("GET");
-    expect(Object.fromEntries(calls[0]!.url.searchParams)).toEqual({
+    expect(Object.fromEntries(calls[0].url.searchParams)).toEqual({
       project: "scout",
       activeOnly: "1",
       limit: "10",
@@ -303,7 +303,7 @@ describe("runtime-read radar and brief helpers", () => {
 describe("scout radar and scout peek commands", () => {
   test("renders scannable radar table in plain mode and exact JSON in --json mode", async () => {
     const radar = makeRadar({ totalMatched: 5, truncated: true });
-    radar.sessions[1]!.delivery = { via: "claude-channel", state: "blocked" };
+    radar.sessions[1].delivery = { via: "claude-channel", state: "blocked" };
     mockBrokerFetch(() => Response.json(radar));
 
     const plain = createMemoryContext("plain");
@@ -323,7 +323,7 @@ describe("scout radar and scout peek commands", () => {
 
     const json = createMemoryContext("json");
     await runRadarCommand(json.context, []);
-    expect(JSON.parse(json.lines[0]!)).toEqual(radar);
+    expect(JSON.parse(json.lines[0])).toEqual(radar);
 
     expect(renderObservedSessionRadar(makeRadar({ sessions: [], availability: "not_scanned" }))).toContain(
       "has not scanned",
@@ -364,7 +364,7 @@ describe("scout radar and scout peek commands", () => {
     await runPeekCommand(json.context, ["tlm"], {
       readBrief: async () => brief,
     });
-    expect(JSON.parse(json.lines[0]!)).toEqual(brief);
+    expect(JSON.parse(json.lines[0])).toEqual(brief);
 
     const longIntent = "Rune showed its window in 0.76 seconds versus 2.22 for Electron. It also reached the workspace first in this series, reversing the earlier result. Checking once more with the normal launcher.";
     const withModel = renderObservedSessionBrief(makeBrief({ model: "gpt-6.3-astra", latestIntent: longIntent }));
@@ -395,7 +395,7 @@ describe("scout radar and scout peek commands", () => {
       },
       readBrief: async (_ctx, opts) => {
         selectors.push(opts);
-        const next = frames[Math.min(pollIndex, frames.length - 1)]!;
+        const next = frames[Math.min(pollIndex, frames.length - 1)];
         pollIndex += 1;
         return next;
       },
@@ -524,7 +524,7 @@ describe("scout radar and scout peek commands", () => {
   });
 
   test("disambiguates duplicate linked agent handles in radar table with copy-pasteable native session ids", () => {
-    const base = makeRadar().sessions[0]!;
+    const base = makeRadar().sessions[0];
     const rendered = renderObservedSessionRadar(
       makeRadar({
         totalMatched: 3,
@@ -730,14 +730,14 @@ describe("scout radar and scout peek commands", () => {
 
     // A peer's field with line breaks stays on its own line: it cannot print a section of its own.
     const forged = "main\n\nCan't see: none";
-    const working = fleet.workingNow[0]!;
+    const working = fleet.workingNow[0];
     const hostile = renderObservedSessionFleetRadar({
       ...fleet,
       workingNow: [{ ...working, host: forged, branch: forged, files: [forged], activity: { ...working.activity, activeTool: forged } }],
     });
     expect(hostile.split("\n").filter((line) => line.startsWith("Can't see"))).toEqual(["Can't see (2):"]);
     const one = makeRadar();
-    const row = one.sessions[0]!;
+    const row = one.sessions[0];
     const hostileTable = renderObservedSessionRadar({
       ...one,
       sessions: [{ ...row, identity: { ...row.identity, harness: forged }, links: [{ kind: "agent", id: forged }] }],
@@ -759,7 +759,7 @@ describe("scout radar and scout peek commands", () => {
     await runRadarCommand(json.context, ["--all-hosts"], {
       readFleetRadar: async () => fleet,
     });
-    expect(JSON.parse(json.lines[0]!)).toEqual(fleet);
+    expect(JSON.parse(json.lines[0])).toEqual(fleet);
   });
 
   test("waitForTailStreamActivity wakes promptly on tail.event SSE frames instead of sleeping full interval", async () => {

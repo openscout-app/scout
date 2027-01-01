@@ -21,15 +21,13 @@
 // Faithful harness: opencode serve loads the project's .opencode config,
 // plugins, MCP servers, and LSP from cwd automatically.
 
-import { BaseAdapter } from "../../protocol/adapter.js";
-import type { AdapterConfig } from "../../protocol/adapter.js";
+import { recordValue } from "../../protocol/normalizer.js";
+import { StreamingAdapter, type AdapterConfig } from "../../protocol/adapter.js";
 import type {
   Action,
   Block,
-  BlockStatus,
   Prompt,
   Turn,
-  TurnStatus,
 } from "../../protocol/primitives.js";
 import {
   spawnHarnessProcess,
@@ -37,24 +35,31 @@ import {
 } from "../../runtime/process.js";
 import { scoutUserSpawnEnvironment } from "../../scout-state-paths.js";
 
+function sessionIdFromResponse(value: unknown): string {
+  const id = recordValue(value)?.id;
+  if (typeof id !== "string" || !id) throw new Error("OpenCode returned a session without an ID");
+  return id;
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Adapter
 // ---------------------------------------------------------------------------
 
-export class OpenCodeAdapter extends BaseAdapter {
+export class OpenCodeAdapter extends StreamingAdapter {
   readonly type = "opencode";
 
   private serverProcess: HarnessProcess | null = null;
   private serverPort: number = 0;
   private serverUrl: string = "";
-  private currentTurn: Turn | null = null;
-  private blockIndex = 0;
   private openCodeSessionId: string | null = null;
   private eventSource: AbortController | null = null;
 
   // Track blocks by part ID.
   private blockByPartId = new Map<string, Block>();
-  private lastSeenRole: string | null = null;
 
   constructor(config: AdapterConfig) {
     super(config);
@@ -157,7 +162,6 @@ export class OpenCodeAdapter extends BaseAdapter {
       return;
     }
 
-    this.blockIndex = 0;
     this.blockByPartId.clear();
 
     const turn: Turn = {
@@ -249,9 +253,9 @@ export class OpenCodeAdapter extends BaseAdapter {
 
     if (resume) {
       const res = await fetch(`${this.serverUrl}/session`, { signal });
-      const sessions = (await res.json()) as any[];
-      if (sessions.length > 0) {
-        this.openCodeSessionId = sessions[0].id;
+      const sessions: unknown = await res.json();
+      if (Array.isArray(sessions) && sessions.length) {
+        this.openCodeSessionId = sessionIdFromResponse(sessions[0]);
         return;
       }
     }
@@ -263,8 +267,7 @@ export class OpenCodeAdapter extends BaseAdapter {
       body: JSON.stringify({}),
       signal,
     });
-    const session = (await res.json()) as any;
-    this.openCodeSessionId = session.id;
+    this.openCodeSessionId = sessionIdFromResponse(await res.json());
   }
 
   // ---------------------------------------------------------------------------
@@ -311,8 +314,8 @@ export class OpenCodeAdapter extends BaseAdapter {
           }
         }
       }
-    } catch (err: any) {
-      if (err.name !== "AbortError") {
+    } catch (err) {
+      if (recordValue(err)?.name !== "AbortError") {
         // Reconnect on error.
         setTimeout(() => {
           if (!signal.aborted) this.readSSE(url, signal);
@@ -325,13 +328,14 @@ export class OpenCodeAdapter extends BaseAdapter {
   // SSE event handling
   // ---------------------------------------------------------------------------
 
-  private handleSSEEvent(event: any): void {
-    const type: string = event.type ?? "";
-    const props = event.properties ?? {};
+  private handleSSEEvent(value: unknown): void {
+    const event = recordValue(value);
+    const props = recordValue(event?.properties);
+    if (!props) return;
 
-    switch (type) {
+    switch (event?.type) {
       case "session.status": {
-        const status = props.status?.type;
+        const status = recordValue(props.status)?.type;
         if (status === "idle" && this.currentTurn) {
           // Turn completed — session went from busy to idle.
           this.closeOpenBlocks();
@@ -341,19 +345,19 @@ export class OpenCodeAdapter extends BaseAdapter {
       }
 
       case "message.part.updated": {
-        this.handlePartUpdated(props);
+        this.handlePartUpdated(recordValue(props.part));
         break;
       }
 
       case "message.updated": {
-        const info = props.info;
-        if (info?.role === "assistant" && info?.modelID) {
-          (this.session as any).model = info.modelID;
+        const info = recordValue(props.info);
+        if (info?.role === "assistant" && typeof info.modelID === "string" && info.modelID) {
+          this.session.model = info.modelID;
         }
         if (info?.role === "assistant" && info.id && (info.tokens || typeof info.cost === "number")) {
           this.session.providerMeta = {
             ...this.session.providerMeta, provider: info.providerID, usageTurnId: info.id,
-            usage: { ...info.tokens, estimatedUsd: info.cost },
+            usage: { ...recordValue(info.tokens), estimatedUsd: info.cost },
           };
           this.emit("event", { event: "session:update", session: { ...this.session } });
         }
@@ -364,166 +368,64 @@ export class OpenCodeAdapter extends BaseAdapter {
     }
   }
 
-  private handlePartUpdated(props: any): void {
-    if (!this.currentTurn) return;
-
-    const part = props.part;
-    if (!part) return;
-
-    const partId: string = part.id ?? "";
-    const partType: string = part.type ?? "";
-
-    switch (partType) {
-      case "text": {
-        let block = this.blockByPartId.get(partId);
-        if (!block) {
-          block = this.startBlock(this.currentTurn, {
-            type: "text",
-            text: part.text ?? "",
-            status: "streaming",
-          });
-          this.blockByPartId.set(partId, block);
-        } else {
-          // Updated text — emit delta.
-          this.emit("event", {
-            event: "block:delta",
-            sessionId: this.session.id,
-            turnId: this.currentTurn.id,
-            blockId: block.id,
-            text: part.text ?? "",
-          });
-        }
-        break;
+  private handlePartUpdated(part: Record<string, unknown> | undefined): void {
+    const turn = this.currentTurn;
+    if (!turn || !part) return;
+    const id = text(part.id) ?? "";
+    let block = this.blockByPartId.get(id);
+    if (part.type === "text" || part.type === "thinking") {
+      const content = text(part.text) ?? "";
+      if (block) {
+        this.emit("event", {
+          event: "block:delta", sessionId: this.session.id, turnId: turn.id, blockId: block.id, text: content,
+        });
+      } else {
+        this.blockByPartId.set(id, this.startBlock(turn, {
+          type: part.type === "text" ? "text" : "reasoning", text: content, status: "streaming",
+        }));
       }
+      return;
+    }
+    if (part.type !== "tool") return;
 
-      case "thinking": {
-        let block = this.blockByPartId.get(partId);
-        if (!block) {
-          block = this.startBlock(this.currentTurn, {
-            type: "reasoning",
-            text: part.text ?? "",
-            status: "streaming",
-          });
-          this.blockByPartId.set(partId, block);
-        } else {
-          this.emit("event", {
-            event: "block:delta",
-            sessionId: this.session.id,
-            turnId: this.currentTurn.id,
-            blockId: block.id,
-            text: part.text ?? "",
-          });
-        }
-        break;
+    const state = recordValue(part.state);
+    const output = text(state?.output) ?? "";
+    const completed = state?.status === "completed";
+    if (!block) {
+      const toolName = text(part.tool) ?? "unknown";
+      const input = recordValue(state?.input) ?? {};
+      const status = completed ? "completed" : "running";
+      let action: Action;
+      if (["edit", "write", "multi_edit"].includes(toolName)) {
+        action = {
+          kind: "file_change", path: text(input.filePath) ?? text(input.file_path) ?? "",
+          diff: output, status, output,
+        };
+      } else if (toolName === "bash") {
+        const exitCode = recordValue(state?.metadata)?.exitCode;
+        action = {
+          kind: "command", command: text(input.command) ?? "",
+          exitCode: typeof exitCode === "number" ? exitCode : undefined, status, output,
+        };
+      } else {
+        action = {
+          kind: "tool_call", toolName, toolCallId: text(part.callID) ?? id,
+          input: state?.input ?? {}, status, output,
+        };
       }
+      block = this.startBlock(turn, { type: "action", action, status: completed ? "completed" : "streaming" });
+      this.blockByPartId.set(id, block);
+      if (!completed) return;
+    }
 
-      case "step-start": {
-        // New reasoning/execution step — informational.
-        break;
-      }
-
-      case "step-finish": {
-        // Step completed. Close streaming blocks from this step.
-        break;
-      }
-
-      case "tool": {
-        let block = this.blockByPartId.get(partId);
-        const state = part.state ?? {};
-        const toolName: string = part.tool ?? "unknown";
-        const callId: string = part.callID ?? partId;
-
-        if (!block) {
-          // New tool use.
-          let action: Action;
-          const input = state.input ?? {};
-          const output: string = state.output ?? "";
-
-          if (toolName === "edit" || toolName === "write" || toolName === "multi_edit") {
-            action = {
-              kind: "file_change",
-              path: input.filePath ?? input.file_path ?? "",
-              diff: output,
-              status: state.status === "completed" ? "completed" : "running",
-              output,
-            };
-          } else if (toolName === "bash") {
-            action = {
-              kind: "command",
-              command: input.command ?? "",
-              exitCode: state.metadata?.exitCode,
-              status: state.status === "completed" ? "completed" : "running",
-              output,
-            };
-          } else {
-            action = {
-              kind: "tool_call",
-              toolName,
-              toolCallId: callId,
-              input,
-              status: state.status === "completed" ? "completed" : "running",
-              output,
-            };
-          }
-
-          block = this.startBlock(this.currentTurn, {
-            type: "action",
-            action,
-            status: state.status === "completed" ? "completed" : "streaming",
-          });
-          this.blockByPartId.set(partId, block);
-
-          if (state.status === "completed") {
-            if (output) {
-              this.emit("event", {
-                event: "block:action:output",
-                sessionId: this.session.id,
-                turnId: this.currentTurn.id,
-                blockId: block.id,
-                output,
-              });
-            }
-            this.emit("event", {
-              event: "block:action:status",
-              sessionId: this.session.id,
-              turnId: this.currentTurn.id,
-              blockId: block.id,
-              status: state.status === "error" ? "failed" : "completed",
-            });
-            this.emitBlockEnd(this.currentTurn, block, state.status === "error" ? "failed" : "completed");
-          }
-        } else {
-          // Updated tool — emit output delta and status change.
-          const output: string = state.output ?? "";
-          if (output) {
-            this.emit("event", {
-              event: "block:action:output",
-              sessionId: this.session.id,
-              turnId: this.currentTurn.id,
-              blockId: block.id,
-              output,
-            });
-          }
-
-          if (state.status === "completed" || state.status === "error") {
-            this.emit("event", {
-              event: "block:action:status",
-              sessionId: this.session.id,
-              turnId: this.currentTurn.id,
-              blockId: block.id,
-              status: state.status === "error" ? "failed" : "completed",
-            });
-            this.emitBlockEnd(this.currentTurn, block, state.status === "error" ? "failed" : "completed");
-          }
-        }
-        break;
-      }
+    const target = { sessionId: this.session.id, turnId: turn.id, blockId: block.id };
+    if (output) this.emit("event", { event: "block:action:output", ...target, output });
+    if (completed || state?.status === "error") {
+      const status = completed ? "completed" : "failed";
+      this.emit("event", { event: "block:action:status", ...target, status });
+      this.emitBlockEnd(turn, block, status);
     }
   }
-
-  // ---------------------------------------------------------------------------
-  // Helpers
-  // ---------------------------------------------------------------------------
 
   private closeOpenBlocks(): void {
     if (!this.currentTurn) return;
@@ -533,57 +435,6 @@ export class OpenCodeAdapter extends BaseAdapter {
       }
     }
     this.blockByPartId.clear();
-  }
-
-  private startBlock(turn: Turn, partial: Record<string, unknown> & { type: string; status: BlockStatus }): Block {
-    const block: Block = {
-      ...partial,
-      id: crypto.randomUUID(),
-      turnId: turn.id,
-      index: this.blockIndex++,
-    } as Block;
-
-    turn.blocks.push(block);
-
-    this.emit("event", {
-      event: "block:start",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      block,
-    });
-
-    return block;
-  }
-
-  private emitBlockEnd(turn: Turn, block: Block, status: BlockStatus): void {
-    this.emit("event", {
-      event: "block:end",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      blockId: block.id,
-      status,
-    });
-  }
-
-  private emitError(turn: Turn, message: string): void {
-    const block = this.startBlock(turn, {
-      type: "error",
-      message,
-      status: "completed",
-    });
-    this.emitBlockEnd(turn, block, "completed");
-  }
-
-  private endTurn(turn: Turn, status: TurnStatus): void {
-    turn.status = status;
-    turn.endedAt = new Date().toISOString();
-    this.currentTurn = null;
-    this.emit("event", {
-      event: "turn:end",
-      sessionId: this.session.id,
-      turnId: turn.id,
-      status,
-    });
   }
 }
 

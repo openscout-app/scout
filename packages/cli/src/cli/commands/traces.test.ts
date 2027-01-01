@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +26,7 @@ afterEach(() => {
   if (prevSupport === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
   else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupport;
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(required(tempDirs.pop(), "tempDirs.pop()"), { recursive: true, force: true });
   }
 });
 

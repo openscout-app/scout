@@ -260,23 +260,18 @@ function setSafeProp<T>(target: Record<string, T>, key: string, value: T): void 
   });
 }
 
-function cloneBinding(binding: CrewRoleBinding): CrewRoleBinding {
+// Project only binding fields: a resolved base also carries source and profile.
+function cloneBinding(base: CrewRoleBinding, override: CrewRolePartialOverride = {}): CrewRoleBinding {
+  const fallback = override.fallback ?? base.fallback;
+  const pool = override.pool ?? base.pool;
+  const host = override.host ?? base.host;
+  const note = override.note ?? base.note;
   return {
-    runtime: binding.runtime,
-    ...(binding.fallback ? { fallback: [...binding.fallback] } : {}),
-    ...(binding.pool !== undefined ? { pool: binding.pool } : {}),
-    ...(binding.host !== undefined ? { host: binding.host } : {}),
-    ...(binding.note !== undefined ? { note: binding.note } : {}),
-  };
-}
-
-function clonePartialBinding(binding: CrewRolePartialOverride): CrewRolePartialOverride {
-  return {
-    ...(binding.runtime !== undefined ? { runtime: binding.runtime } : {}),
-    ...(binding.fallback ? { fallback: [...binding.fallback] } : {}),
-    ...(binding.pool !== undefined ? { pool: binding.pool } : {}),
-    ...(binding.host !== undefined ? { host: binding.host } : {}),
-    ...(binding.note !== undefined ? { note: binding.note } : {}),
+    runtime: override.runtime ?? base.runtime,
+    ...(fallback ? { fallback: [...fallback] } : {}),
+    ...(pool !== undefined ? { pool } : {}),
+    ...(host !== undefined ? { host } : {}),
+    ...(note !== undefined ? { note } : {}),
   };
 }
 
@@ -289,8 +284,7 @@ function sanitizeRoleBinding(
     preset?: string;
     allowPartial?: boolean;
   },
-): { binding: CrewRolePartialOverride | null; issues: CrewConfigIssue[] } {
-  const issues: CrewConfigIssue[] = [];
+): CrewRolePartialOverride | CrewConfigIssue {
   const issue = (code: CrewConfigIssueCode, message: string): CrewConfigIssue => ({
     source: meta.source,
     path: meta.path,
@@ -301,101 +295,51 @@ function sanitizeRoleBinding(
   });
 
   if (!isPlainRecord(raw)) {
-    issues.push(issue("invalid_role_binding", `role "${meta.role}" must be an object`));
-    return { binding: null, issues };
+    return issue("invalid_role_binding", `role "${meta.role}" must be an object`);
   }
 
-  const cleaned: Record<string, unknown> = {};
-  for (const [key, value] of safeOwnEntries(raw)) {
-    setSafeProp(cleaned, key, value);
-  }
-
-  let runtime: string | undefined;
-  if (cleaned.runtime !== undefined) {
-    if (typeof cleaned.runtime !== "string" || !cleaned.runtime.trim()) {
-      issues.push(issue("invalid_runtime_spec", `role "${meta.role}" has an empty or non-string runtime`));
-      return { binding: null, issues };
+  const { runtime, fallback, pool, host, note } = Object.fromEntries(safeOwnEntries(raw));
+  const binding: CrewRolePartialOverride = {};
+  const role = `role "${meta.role}"`;
+  if (runtime !== undefined) {
+    if (typeof runtime !== "string" || !runtime.trim()) {
+      return issue("invalid_runtime_spec", `${role} has an empty or non-string runtime`);
     }
-    const trimmed = cleaned.runtime.trim();
-    const parsed = parseScoutRuntimeSpec(trimmed);
-    if (!parsed.ok) {
-      issues.push(issue("invalid_runtime_spec", `role "${meta.role}" has invalid runtime "${trimmed}": ${parsed.error}`));
-      return { binding: null, issues };
-    }
-    runtime = trimmed;
+    binding.runtime = runtime.trim();
+    const parsed = parseScoutRuntimeSpec(binding.runtime);
+    if (!parsed.ok) return issue("invalid_runtime_spec", `${role} has invalid runtime "${binding.runtime}": ${parsed.error}`);
   } else if (!meta.allowPartial) {
-    issues.push(issue("invalid_role_binding", `role "${meta.role}" is missing a runtime`));
-    return { binding: null, issues };
+    return issue("invalid_role_binding", `${role} is missing a runtime`);
   }
 
-  let fallback: string[] | undefined;
-  if (cleaned.fallback !== undefined) {
-    if (!Array.isArray(cleaned.fallback)) {
-      issues.push(issue("invalid_role_binding", `role "${meta.role}" fallback must be an array of RuntimeSpec strings`));
-      return { binding: null, issues };
-    }
-    const nextFallback: string[] = [];
-    for (const item of cleaned.fallback) {
+  if (fallback !== undefined) {
+    if (!Array.isArray(fallback)) return issue("invalid_role_binding", `${role} fallback must be an array of RuntimeSpec strings`);
+    binding.fallback = [];
+    for (const item of fallback) {
       if (typeof item !== "string" || !item.trim()) {
-        issues.push(issue("invalid_runtime_spec", `role "${meta.role}" contains an empty or non-string fallback entry`));
-        return { binding: null, issues };
+        return issue("invalid_runtime_spec", `${role} contains an empty or non-string fallback entry`);
       }
       const trimmed = item.trim();
       const parsed = parseScoutRuntimeSpec(trimmed);
-      if (!parsed.ok) {
-        issues.push(issue("invalid_runtime_spec", `role "${meta.role}" has invalid fallback runtime "${trimmed}": ${parsed.error}`));
-        return { binding: null, issues };
-      }
-      nextFallback.push(trimmed);
-    }
-    fallback = nextFallback;
-  }
-
-  let pool: number | undefined;
-  if (cleaned.pool !== undefined) {
-    if (typeof cleaned.pool !== "number" || !Number.isSafeInteger(cleaned.pool) || cleaned.pool < 1) {
-      issues.push(issue("invalid_role_binding", `role "${meta.role}" pool must be a positive integer`));
-      return { binding: null, issues };
-    }
-    pool = cleaned.pool;
-  }
-
-  let host: string | undefined;
-  if (cleaned.host !== undefined) {
-    if (typeof cleaned.host !== "string" || !cleaned.host.trim()) {
-      issues.push(issue("invalid_role_binding", `role "${meta.role}" host must be a non-empty string`));
-      return { binding: null, issues };
-    }
-    host = cleaned.host.trim();
-  }
-
-  let note: string | undefined;
-  if (cleaned.note !== undefined) {
-    if (typeof cleaned.note !== "string") {
-      issues.push(issue("invalid_role_binding", `role "${meta.role}" note must be a string`));
-      return { binding: null, issues };
-    }
-    const trimmed = cleaned.note.trim();
-    if (trimmed) {
-      note = trimmed;
+      if (!parsed.ok) return issue("invalid_runtime_spec", `${role} has invalid fallback runtime "${trimmed}": ${parsed.error}`);
+      binding.fallback.push(trimmed);
     }
   }
-
-  if (runtime === undefined && fallback === undefined && pool === undefined && host === undefined && note === undefined) {
-    issues.push(issue("invalid_role_binding", `role "${meta.role}" defines no valid fields`));
-    return { binding: null, issues };
+  if (pool !== undefined) {
+    if (typeof pool !== "number" || !Number.isSafeInteger(pool) || pool < 1) {
+      return issue("invalid_role_binding", `${role} pool must be a positive integer`);
+    }
+    binding.pool = pool;
   }
-
-  return {
-    binding: {
-      ...(runtime !== undefined ? { runtime } : {}),
-      ...(fallback !== undefined ? { fallback } : {}),
-      ...(pool !== undefined ? { pool } : {}),
-      ...(host !== undefined ? { host } : {}),
-      ...(note !== undefined ? { note } : {}),
-    },
-    issues,
-  };
+  if (host !== undefined) {
+    if (typeof host !== "string" || !host.trim()) return issue("invalid_role_binding", `${role} host must be a non-empty string`);
+    binding.host = host.trim();
+  }
+  if (note !== undefined) {
+    if (typeof note !== "string") return issue("invalid_role_binding", `${role} note must be a string`);
+    if (note.trim()) binding.note = note.trim();
+  }
+  return Object.keys(binding).length ? binding : issue("invalid_role_binding", `${role} defines no valid fields`);
 }
 
 export interface SanitizedCrewLayer {
@@ -542,10 +486,8 @@ export function sanitizeCrewLayer(
           role: normalizedRole,
           allowPartial: meta.allowPartialRoles,
         });
-        issues.push(...sanitized.issues);
-        if (sanitized.binding) {
-          setSafeProp(roles, normalizedRole, sanitized.binding);
-        }
+        if ("code" in sanitized) issues.push(sanitized);
+        else setSafeProp(roles, normalizedRole, sanitized);
       }
     }
   }
@@ -618,10 +560,8 @@ export function sanitizeCrewLayer(
             preset: presetName,
             allowPartial: false,
           });
-          issues.push(...sanitized.issues);
-          if (sanitized.binding?.runtime) {
-            setSafeProp(presetRoles, normalizedRole, sanitized.binding as CrewRoleBinding);
-          }
+          if ("code" in sanitized) issues.push(sanitized);
+          else if (sanitized.runtime) setSafeProp(presetRoles, normalizedRole, { ...sanitized, runtime: sanitized.runtime });
         }
         setSafeProp(presets, presetName, {
           roles: presetRoles,
@@ -659,7 +599,7 @@ export function sanitizeCrewConfig(
   const roles: Record<string, CrewRoleBinding> = {};
   for (const [role, binding] of Object.entries(layer.roles)) {
     if (binding.runtime) {
-      setSafeProp(roles, role, cloneBinding(binding as CrewRoleBinding));
+      setSafeProp(roles, role, { ...binding, runtime: binding.runtime });
     }
   }
   return {
@@ -686,35 +626,6 @@ export interface MergedCrewResult {
   issues: CrewConfigIssue[];
 }
 
-function mergeRoleOverride(
-  base: CrewRoleBinding,
-  override: CrewRolePartialOverride,
-): CrewRoleBinding {
-  return {
-    runtime: override.runtime ?? base.runtime,
-    ...(override.fallback !== undefined
-      ? { fallback: [...override.fallback] }
-      : base.fallback !== undefined
-        ? { fallback: [...base.fallback] }
-        : {}),
-    ...(override.pool !== undefined
-      ? { pool: override.pool }
-      : base.pool !== undefined
-        ? { pool: base.pool }
-        : {}),
-    ...(override.host !== undefined
-      ? { host: override.host }
-      : base.host !== undefined
-        ? { host: base.host }
-        : {}),
-    ...(override.note !== undefined
-      ? { note: override.note }
-      : base.note !== undefined
-        ? { note: base.note }
-        : {}),
-  };
-}
-
 export function mergeCrewLayers(input: {
   global: CrewConfig;
   project?: SanitizedCrewLayer | null;
@@ -722,17 +633,7 @@ export function mergeCrewLayers(input: {
 }): MergedCrewResult {
   const issues: CrewConfigIssue[] = [];
   const presets: Record<string, CrewPreset> = {};
-  for (const [name, preset] of Object.entries(input.global.presets ?? {})) {
-    const clonedRoles: Record<string, CrewRoleBinding> = {};
-    for (const [role, binding] of Object.entries(preset.roles)) {
-      setSafeProp(clonedRoles, role, cloneBinding(binding));
-    }
-    setSafeProp(presets, name, {
-      roles: clonedRoles,
-      ...(preset.note ? { note: preset.note } : {}),
-    });
-  }
-  for (const [name, preset] of Object.entries(input.project?.presets ?? {})) {
+  for (const [name, preset] of Object.entries({ ...input.global.presets, ...input.project?.presets })) {
     const clonedRoles: Record<string, CrewRoleBinding> = {};
     for (const [role, binding] of Object.entries(preset.roles)) {
       setSafeProp(clonedRoles, role, cloneBinding(binding));
@@ -763,7 +664,7 @@ export function mergeCrewLayers(input: {
   applyPreset(input.global.activePreset);
   for (const [role, binding] of Object.entries(input.global.roles)) {
     const existing = roles[role];
-    const merged = existing ? mergeRoleOverride(existing, binding) : cloneBinding(binding);
+    const merged = existing ? cloneBinding(existing, binding) : cloneBinding(binding);
     setSafeProp(roles, role, {
       ...merged,
       role,
@@ -780,7 +681,7 @@ export function mergeCrewLayers(input: {
   for (const [role, override] of Object.entries(input.project?.roles ?? {})) {
     const existing = roles[role];
     if (existing) {
-      const merged = mergeRoleOverride(existing, clonePartialBinding(override));
+      const merged = cloneBinding(existing, override);
       setSafeProp(roles, role, {
         ...merged,
         role,
@@ -789,7 +690,7 @@ export function mergeCrewLayers(input: {
       });
     } else if (override.runtime) {
       setSafeProp(roles, role, {
-        ...cloneBinding(override as CrewRoleBinding),
+        ...cloneBinding({ runtime: override.runtime }, override),
         role,
         source: "project",
         profile: getCrewSlotProfile(role),

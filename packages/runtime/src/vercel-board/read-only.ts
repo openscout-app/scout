@@ -9,7 +9,7 @@ export const VERCEL_BOARD_WRITE_OPERATIONS = [
   "ensureChannel", "post", "edit", "createSchema", "createTask", "createBatch",
   "claim", "renew", "complete", "fail", "release", "block", "unblock", "labels",
 ] as const;
-export type VercelBoardWriteOperation = (typeof VERCEL_BOARD_WRITE_OPERATIONS)[number];
+type VercelBoardWriteOperation = (typeof VERCEL_BOARD_WRITE_OPERATIONS)[number];
 
 /**
  * A write refused because the connection is read-only. It is a 403 from the

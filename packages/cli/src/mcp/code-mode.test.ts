@@ -1,3 +1,14 @@
+type FlightPage = { flights: { id: string; waitingOnKind?: string }[]; totalMatched: number; ownerScope: string; ownerId: string; truncated: boolean };
+type BriefResult = Record<string, unknown> & {
+  coverage: { status: string; sections: Record<string, string>; timedOut: string[] };
+  flights: FlightPage;
+};
+type ClientResult = {
+  me: Record<string, string>; flights: FlightPage;
+  sessions: { nodeId: string; sessions: { nativeSessionId: string }[] };
+};
+
+import { required } from "../lib/shared/errors.ts";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -215,7 +226,7 @@ async function connectTestServer(options: {
   onAskCalled?: () => void;
   askHandlerImpl?: NonNullable<Parameters<typeof createScoutMcpServer>[0]["dependencies"]>["scoutAskHandler"];
   defaultCurrentDirectory?: string;
-  agentsOverride?: Array<Record<string, unknown>>;
+  agentsOverride?: import("./schemas.ts").ScoutMcpAgentCandidate[];
   emptyProviders?: boolean;
   readNormalizedSessionImpl?: (input: Record<string, unknown>) => Promise<NormalizedSession>;
   readSessionRawSliceImpl?: (input: { rawRef: SessionRawRef; nodeId?: string }) => Promise<SessionRawSlice>;
@@ -262,7 +273,7 @@ async function connectTestServer(options: {
           await new Promise((resolve) => setTimeout(resolve, options.searchAgentsDelayMs));
         }
         if (options.agentsOverride) {
-          return options.agentsOverride as any;
+          return options.agentsOverride;
         }
         return [
           {
@@ -283,7 +294,7 @@ async function connectTestServer(options: {
             projectRoot: "/secret/project/root",
             transport: "codex_app_server",
             sessionId: "secret-session-id",
-          } as any,
+          },
         ];
       },
       readSessionRadar: async () => makeRadar(),
@@ -315,10 +326,11 @@ async function connectTestServer(options: {
         if (readOpts.refresh) options.onRefreshRequested?.();
         if (options.emptyProviders) {
           return {
+            ...makeUsageReport(claudeRem, codexRem),
             generatedAt: NOW,
             providers: [],
             windows: [],
-          } as any;
+          };
         }
         return makeUsageReport(claudeRem, codexRem);
       },
@@ -362,7 +374,7 @@ async function connectTestServer(options: {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(required(tempDirs.pop(), "tempDirs"), { recursive: true, force: true });
   }
 });
 
@@ -458,7 +470,7 @@ describe("providers and query MCP tools", () => {
       // Zero-arg `{}` returns bounded local brief strictly scoped to enabled grants (only whoami here).
       const zeroArg = await harness.client.callTool({ name: "query", arguments: {} });
       expect(zeroArg.isError).not.toBe(true);
-      const brief = zeroArg.structuredContent as Record<string, any>;
+      const brief = zeroArg.structuredContent as BriefResult;
       expect(brief.ok).toBe(true);
       expect(brief.mode).toBe("brief");
       expect(brief.schema).toBe("scout.query-brief/v1");
@@ -655,7 +667,7 @@ describe("providers and query MCP tools", () => {
         now: NOW,
       });
       expect(remaining).toHaveLength(1);
-      expect(remaining[0]!.status).toBe("active");
+      expect(remaining[0].status).toBe("active");
     } finally {
       await harness.close();
     }
@@ -1119,26 +1131,26 @@ describe("providers and query MCP tools", () => {
       ]);
       expect(resOne.isError).not.toBe(true);
       expect(resTwo.isError).not.toBe(true);
-      const valOne = (resOne.structuredContent as { value: any }).value;
-      const valTwo = (resTwo.structuredContent as { value: any }).value;
+      const valOne = (resOne.structuredContent as { value: ClientResult }).value;
+      const valTwo = (resTwo.structuredContent as { value: ClientResult }).value;
 
       expect(valOne.me.defaultSenderId).toBe("client-one");
       expect(valOne.me.explicitAgentId).toBe("client-one");
       expect(valOne.me.explicitSessionId).toBe("sess-one");
       expect(valOne.me.currentDirectory).toBe("/tmp/client-one");
       expect(valOne.sessions.nodeId).toBe("node-one");
-      expect(valOne.sessions.sessions.map((s: any) => s.nativeSessionId)).toEqual(["nat-one"]);
+      expect(valOne.sessions.sessions.map((s) => s.nativeSessionId)).toEqual(["nat-one"]);
       expect(valOne.flights.ownerScope).toBe("session");
-      expect(valOne.flights.flights.map((f: any) => f.id)).toEqual(["flt-one"]);
+      expect(valOne.flights.flights.map((f) => f.id)).toEqual(["flt-one"]);
 
       expect(valTwo.me.defaultSenderId).toBe("client-two");
       expect(valTwo.me.explicitAgentId).toBe("client-two");
       expect(valTwo.me.explicitSessionId).toBe("sess-two");
       expect(valTwo.me.currentDirectory).toBe("/tmp/client-two");
       expect(valTwo.sessions.nodeId).toBe("node-two");
-      expect(valTwo.sessions.sessions.map((s: any) => s.nativeSessionId)).toEqual(["nat-two"]);
+      expect(valTwo.sessions.sessions.map((s) => s.nativeSessionId)).toEqual(["nat-two"]);
       expect(valTwo.flights.ownerScope).toBe("session");
-      expect(valTwo.flights.flights.map((f: any) => f.id)).toEqual(["flt-two"]);
+      expect(valTwo.flights.flights.map((f) => f.id)).toEqual(["flt-two"]);
 
       // Neither broker was ever asked for the unscoped /v1/snapshot endpoint.
       expect(seenPathsOne.some((p) => p.startsWith("/v1/snapshot"))).toBe(false);
@@ -1584,7 +1596,7 @@ describe("providers and query MCP tools", () => {
         },
       });
       expect(res.isError).not.toBe(true);
-      const val = (res.structuredContent as { value: any }).value;
+      const val = (res.structuredContent as { value: Record<string, FlightPage> }).value;
 
       // Backend received both the state filter and exact flightId filter.
       expect(seenFilters.some((f) => f.state === "failed")).toBe(true);
@@ -1625,10 +1637,10 @@ describe("providers and query MCP tools", () => {
         arguments: { code: `return await scout.flights({ flightId: "flt-agent-only" });` },
       });
       expect(res.isError).not.toBe(true);
-      const val = (res.structuredContent as { value: any }).value;
+      const val = (res.structuredContent as { value: FlightPage }).value;
       expect(val.ownerScope).toBe("agent");
       expect(val.ownerId).toBe("agent-caller-1");
-      expect(val.flights.map((f: any) => f.id)).toEqual(["flt-agent-only"]);
+      expect(val.flights.map((f) => f.id)).toEqual(["flt-agent-only"]);
     } finally {
       await agentOnlyHarness.close();
     }
@@ -1659,7 +1671,7 @@ describe("providers and query MCP tools", () => {
         arguments: { code: `return await scout.flights({ state: "failed", limit: 10 });` },
       });
       expect(res.isError).not.toBe(true);
-      const val = (res.structuredContent as { value: any }).value;
+      const val = (res.structuredContent as { value: FlightPage }).value;
       // Must NOT report 250 (unfiltered total); must report observed 200 + truncated: true.
       expect(val.totalMatched).toBe(200);
       expect(val.truncated).toBe(true);
@@ -1691,7 +1703,7 @@ describe("providers and query MCP tools", () => {
         arguments: { code: `return await scout.flights({ state: "failed", limit: 10 });` },
       });
       expect(res.isError).not.toBe(true);
-      const val = (res.structuredContent as { value: any }).value;
+      const val = (res.structuredContent as { value: FlightPage }).value;
       expect(val.totalMatched).toBe(1);
       expect(val.truncated).toBe(false);
     } finally {
@@ -1749,10 +1761,10 @@ describe("providers and query MCP tools", () => {
           arguments: { code: `return await scout.flights();` },
         });
         expect(res.isError).not.toBe(true);
-        const val = (res.structuredContent as { value: any }).value;
+        const val = (res.structuredContent as { value: FlightPage }).value;
         expect(brokerAHits).toBe(0);
         expect(brokerBHits).toBe(1);
-        expect(val.flights.map((f: any) => f.id)).toEqual(["flt-from-b"]);
+        expect(val.flights.map((f) => f.id)).toEqual(["flt-from-b"]);
       } finally {
         await explicitBrokerHarness.close();
       }
@@ -1773,10 +1785,10 @@ describe("providers and query MCP tools", () => {
           arguments: { code: `return await scout.flights();` },
         });
         expect(res.isError).not.toBe(true);
-        const val = (res.structuredContent as { value: any }).value;
+        const val = (res.structuredContent as { value: FlightPage }).value;
         expect(brokerAHits).toBe(0);
         expect(brokerBHits).toBe(2);
-        expect(val.flights.map((f: any) => f.id)).toEqual(["flt-from-b"]);
+        expect(val.flights.map((f) => f.id)).toEqual(["flt-from-b"]);
       } finally {
         await inverseBrokerHarness.close();
       }
@@ -1806,7 +1818,7 @@ describe("providers and query MCP tools", () => {
         "wait",
       ]);
 
-      const queryTool = listed.tools.find((t) => t.name === "query")!;
+      const queryTool = required(listed.tools.find((t) => t.name === "query"), "listed");
       expect(queryTool.description).toContain("Promise.all([scout.agents(");
       expect(queryTool.description).toContain("`{}`");
 
@@ -1818,7 +1830,7 @@ describe("providers and query MCP tools", () => {
       });
       expect(performance.now() - started).toBeLessThan(170);
       expect(partialRes.isError).not.toBe(true);
-      const partial = partialRes.structuredContent as Record<string, any>;
+      const partial = partialRes.structuredContent as BriefResult;
       expect(partial.mode).toBe("brief");
       expect(partial.next).toBeUndefined();
       expect(partial.coverage.status).toBe("partial");
@@ -1834,7 +1846,7 @@ describe("providers and query MCP tools", () => {
         },
       });
       expect(joinedRes.isError).not.toBe(true);
-      expect((joinedRes.structuredContent as { value: any }).value).toEqual({
+      expect((joinedRes.structuredContent as { value: unknown }).value).toEqual({
         agents: ["codex-reviewer"],
         sessions: 1,
       });
@@ -1886,10 +1898,10 @@ describe("providers and query MCP tools", () => {
         arguments: { to: "ambiguous-name", body: "check this" },
       });
       expect(ambig.isError).not.toBe(true);
-      const ambigData = ambig.structuredContent as Record<string, any>;
+      const ambigData = ambig.structuredContent as { state: string; candidates: { selector: string }[] };
       expect(ambigData.state).toBe("ambiguous");
       expect(ambigData.candidates).toHaveLength(3);
-      expect(ambigData.candidates.map((c: any) => c.selector)).toEqual(["reviewer.alpha", "id:rev-b", "id:rev-c"]);
+      expect(ambigData.candidates.map((c) => c.selector)).toEqual(["reviewer.alpha", "id:rev-b", "id:rev-c"]);
       const ambigText = (ambig.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
       expect(ambigText).toContain("reviewer.alpha");
       expect(ambigText).toContain("id:rev-b");
@@ -1903,7 +1915,7 @@ describe("providers and query MCP tools", () => {
           attachFiles: ["notes.txt"],
         },
       });
-      const splicedData = spliced.structuredContent as Record<string, any>;
+      const splicedData = spliced.structuredContent as { ok: boolean; contextSplice: { items: { label: string }[]; bundleSha256: string } };
       expect(splicedData.ok).toBe(true);
       expect(splicedData.contextSplice).toBeDefined();
       expect(splicedData.contextSplice.items).toHaveLength(1);
@@ -1921,7 +1933,7 @@ describe("providers and query MCP tools", () => {
           attachFiles: [".env"],
         },
       });
-      const blockedData = blocked.structuredContent as Record<string, any>;
+      const blockedData = blocked.structuredContent as { ok: boolean; error?: { code: string; message: string } };
       expect(blockedData.ok).toBe(false);
       expect(blockedData.error?.code).toBe("invalid_request");
       expect(blockedData.error?.message).toMatch(/secret or credential file/u);
@@ -1940,7 +1952,7 @@ describe("providers and query MCP tools", () => {
           attachFiles: ["notes.txt"],
         },
       });
-      const pinnedReadData = pinnedRead.structuredContent as Record<string, any>;
+      const pinnedReadData = pinnedRead.structuredContent as { ok: boolean; error?: { code: string; message: string } };
       expect(pinnedReadData.ok).toBe(true);
       expect(capturedBodies.at(-1)).toContain("hello spliced context");
       expect(capturedBodies.at(-1)).not.toContain("OTHER WORKSPACE MARKER");
@@ -1956,7 +1968,7 @@ describe("providers and query MCP tools", () => {
           attachFiles: ["notes.txt"],
         },
       });
-      const remoteBlockedData = remoteBlocked.structuredContent as Record<string, any>;
+      const remoteBlockedData = remoteBlocked.structuredContent as { ok: boolean; error?: { code: string; message: string } };
       expect(remoteBlockedData.ok).toBe(false);
       expect(remoteBlockedData.error?.code).toBe("invalid_request");
       expect(remoteBlockedData.error?.message).toMatch(/Remote A2A URL/u);
@@ -2079,8 +2091,8 @@ describe("providers and query MCP tools", () => {
       await parityClient.connect(ct);
       try {
         const res = await parityClient.callTool({ name: "query", arguments: {} });
-        const brief = res.structuredContent as Record<string, any>;
-        expect(brief.flights.flights.map((f: any) => f.id)).toEqual(["flt-mine"]);
+        const brief = res.structuredContent as BriefResult;
+        expect(brief.flights.flights.map((f) => f.id)).toEqual(["flt-mine"]);
         expect(brief.flights.totalMatched).toBe(1);
         expect(brief.coverage.sections.sessions).toBe("unavailable");
         expect(brief.coverage.status).toBe("partial");
@@ -2157,7 +2169,7 @@ describe("providers and query MCP tools", () => {
           arguments: {},
         });
         expect(briefRes.isError).not.toBe(true);
-        const brief = briefRes.structuredContent as Record<string, any>;
+        const brief = briefRes.structuredContent as BriefResult;
         expect(brief.flights).toBeUndefined();
         expect(brief.coverage.sections.flights).toBe("unavailable");
         expect(brief.coverage.status).toBe("partial");
@@ -2169,7 +2181,7 @@ describe("providers and query MCP tools", () => {
     // 9. Production zero-arg query({}) consumes GET /v1/brief in ONE round trip, runs whoami in parallel
     // (slow sender never starves broker sections), finds exact flightId beyond 200-item pagination without
     // widening scope, and projects waitingOnKind + metadata.labels identically to runtime /v1/brief.
-    const manyFlights: Record<string, any> = {};
+    const manyFlights: Record<string, ScoutFlightRecord & { startedAt: number }> = {};
     for (let i = 0; i < 210; i += 1) {
       manyFlights[`flt-seq-${i}`] = {
         id: `flt-seq-${i}`,
@@ -2211,7 +2223,7 @@ describe("providers and query MCP tools", () => {
         snapshot: () => ({ nodes: {}, conversations: {} }),
         recentEvents: () => [],
         collaborationRecord: () => undefined,
-        flightForInvocation: (invId: string) => Object.values(manyFlights).find((f: any) => f.invocationId === invId),
+        flightForInvocation: (invId: string) => Object.values(manyFlights).find((f) => f.invocationId === invId),
         upsertAgentIdentity: () => {},
         upsertEndpoint: () => {},
       },
@@ -2273,7 +2285,7 @@ describe("providers and query MCP tools", () => {
       try {
         // 9a. Tight 80ms budget: whoami times out at 150ms, yet /v1/brief agents/sessions/flights still succeed in ONE request!
         const res = await unifiedClient.callTool({ name: "query", arguments: { timeoutMs: 80 } });
-        const brief = res.structuredContent as Record<string, any>;
+        const brief = res.structuredContent as BriefResult;
         expect(seenUnifiedPaths.filter((p) => p.startsWith("/v1/brief"))).toHaveLength(1);
         expect(seenUnifiedPaths.some((p) => p.startsWith("/v1/snapshot"))).toBe(false);
         expect(brief.coverage.sections.whoami).toBe("timed_out");
@@ -2296,7 +2308,7 @@ describe("providers and query MCP tools", () => {
           },
         });
         expect(lookupRes.isError).not.toBe(true);
-        const lookupVal = (lookupRes.structuredContent as { value: any }).value;
+        const lookupVal = (lookupRes.structuredContent as { value: Record<string, FlightPage> }).value;
         expect(lookupVal.oldest.flights).toHaveLength(1);
         expect(lookupVal.oldest.flights[0]).toMatchObject({
           id: "flt-seq-0",
@@ -2316,8 +2328,8 @@ describe("providers and query MCP tools", () => {
     // 10. Pre-flightIdFiltered exact broker compatibility (ownership: "exact" without flightIdFiltered: true):
     // recovers flights within 200 via bounded session-scoped compat read and fails closed beyond 200.
     const sortedMany = Object.values(manyFlights)
-      .filter((f: any) => f.metadata?.requesterSessionId === "sess-a")
-      .sort((a: any, b: any) => b.startedAt - a.startedAt);
+      .filter((f) => f.metadata?.requesterSessionId === "sess-a")
+      .sort((a, b) => b.startedAt - a.startedAt);
     const prevGenHarness = await connectTestServer({
       profile: "lean",
       sessionId: "sess-a",
@@ -2339,7 +2351,7 @@ describe("providers and query MCP tools", () => {
         arguments: { code: `return await scout.flights({ flightId: "flt-seq-208" });` },
       });
       expect(within200.isError).not.toBe(true);
-      expect((within200.structuredContent as { value: any }).value.flights.map((f: any) => f.id)).toEqual(["flt-seq-208"]);
+      expect((within200.structuredContent as { value: FlightPage }).value.flights.map((f) => f.id)).toEqual(["flt-seq-208"]);
 
       const beyond200 = await prevGenHarness.client.callTool({
         name: "query",
@@ -2442,7 +2454,7 @@ describe("providers and query MCP tools", () => {
           arguments: { code: `return await scout.flights({ flightId: "flt-nonexistent" });` },
         });
         expect(exact200Miss.isError).not.toBe(true);
-        expect((exact200Miss.structuredContent as { value: any }).value.flights).toEqual([]);
+        expect((exact200Miss.structuredContent as { value: FlightPage }).value.flights).toEqual([]);
 
         // Initial page empty with truncated=true triggers compat read and recovers flight.
         legacyMode = "initial-empty-truncated";
@@ -2451,7 +2463,7 @@ describe("providers and query MCP tools", () => {
           arguments: { code: `return await scout.flights({ flightId: ${JSON.stringify(sortedMany[0].id)} });` },
         });
         expect(recoveredTrunc.isError).not.toBe(true);
-        expect((recoveredTrunc.structuredContent as { value: any }).value.flights.map((f: any) => f.id)).toEqual([sortedMany[0].id]);
+        expect((recoveredTrunc.structuredContent as { value: FlightPage }).value.flights.map((f) => f.id)).toEqual([sortedMany[0].id]);
 
         // Compat page capped at 50 with truncated=true and no totalMatched fails closed.
         legacyMode = "compat-50-truncated";
@@ -2629,7 +2641,7 @@ describe("providers and query MCP tools", () => {
         const t0 = performance.now();
         const res = await slowClient.callTool({ name: "query", arguments: { timeoutMs: 80 } });
         expect(performance.now() - t0).toBeLessThan(350);
-        const brief = res.structuredContent as Record<string, any>;
+        const brief = res.structuredContent as BriefResult;
         expect(brief.coverage.status).toBe("partial");
         expect(brief.coverage.sections.providers).toBe("timed_out");
         const pollUntil = performance.now() + 250;
@@ -2649,7 +2661,7 @@ describe("providers and query MCP tools", () => {
         slowStage = "aliases-and-providers-slow";
         const prevSlowStarted = startedSlowRequests;
         const res2 = await slowClient.callTool({ name: "query", arguments: { timeoutMs: 120 } });
-        const brief2 = res2.structuredContent as Record<string, any>;
+        const brief2 = res2.structuredContent as BriefResult;
         expect(brief2.coverage.sections.agents).toBe("timed_out");
         expect(brief2.coverage.sections.providers).toBe("timed_out");
         const pollUntil2 = performance.now() + 250;
@@ -2669,7 +2681,7 @@ describe("providers and query MCP tools", () => {
         // /v1/provider-quotas MUST abort cleanly with 0 completions.
         slowStage = "modern-brief-providers-slow";
         const res3 = await slowClient.callTool({ name: "query", arguments: { timeoutMs: 80 } });
-        const brief3 = res3.structuredContent as Record<string, any>;
+        const brief3 = res3.structuredContent as BriefResult;
         expect(brief3.coverage.sections.agents).toBe("ok");
         expect(brief3.coverage.sections.sessions).toBe("ok");
         expect(brief3.coverage.sections.flights).toBe("ok");
@@ -2709,7 +2721,7 @@ describe("providers and query MCP tools", () => {
     try {
       const unscopedRes = await unscopedHarness.client.callTool({ name: "query", arguments: {} });
       expect(unscopedRes.isError).not.toBe(true);
-      const unscopedBrief = unscopedRes.structuredContent as Record<string, any>;
+      const unscopedBrief = unscopedRes.structuredContent as BriefResult;
       expect(unscopedBrief.flights.ownerScope).toBe("unavailable");
       expect(unscopedBrief.coverage.sections.flights).toBe("unscoped");
       expect(unscopedBrief.coverage.status).toBe("partial");
@@ -2741,7 +2753,7 @@ describe("providers and query MCP tools", () => {
           routable: true,
           harness: "codex",
           model: "gpt-6.3-astra",
-          workspace: "sandbox-app",
+          workspace: "sandbox-app", projectRoot: null, transport: null,
           node: "node-local",
         },
         {
@@ -2757,7 +2769,7 @@ describe("providers and query MCP tools", () => {
           routable: true,
           harness: "claude",
           model: "sonnet-4-6",
-          workspace: "sandbox-app",
+          workspace: "sandbox-app", projectRoot: null, transport: null,
           node: "node-local",
         },
       ],
@@ -2975,7 +2987,7 @@ describe("query session operations", () => {
         records: 1,
       });
       expect(normalizedCalls[0]).toMatchObject({ ref: "sess-a", turns: 3 });
-      expect(rawCalls[0]!.rawRef).toEqual(rawRef);
+      expect(rawCalls[0].rawRef).toEqual(rawRef);
     } finally {
       await harness.close();
     }

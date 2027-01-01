@@ -14,11 +14,17 @@ import {
 import {
   resolveTailDiscoveryCutoffMs,
   resolveTailDiscoveryLimit,
-  TAIL_METADATA_CACHE_LIMIT,
   TAIL_TOOL_CALL_STATE_LIMIT,
 } from "./lifecycle-policy.js";
-import { formatToolCall, formatToolResult } from "./tool-format.js";
-import { walkRecentFiles, type TranscriptFileStat } from "./transcript-files.js";
+import { clip, formatToolCall, formatToolResult } from "./tool-format.js";
+import {
+  cacheMetadata,
+  parseTimestamp,
+  parseJsonRecord,
+  metadataRecord as recordValue,
+  walkRecentFiles,
+  type TranscriptFileStat,
+} from "./transcript-files.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -30,8 +36,6 @@ import type {
 } from "./types.js";
 
 const SOURCE_NAME = "kimi";
-const MAX_SUMMARY_LEN = 200;
-const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 const TOOL_CALL_STATE_KEY = "kimiToolCallSummaries";
 const TOOL_CALL_STATE_LIMIT = TAIL_TOOL_CALL_STATE_LIMIT;
 
@@ -52,28 +56,6 @@ const metadataCache = new Map<string, KimiTranscriptMetadataCacheEntry>();
 
 function trimmedString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function recordValue(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function parseJsonRecord(line: string): Record<string, unknown> | null {
-  try {
-    return recordValue(JSON.parse(line));
-  } catch {
-    return null;
-  }
-}
-
-function discoveryCutoffMs(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryCutoffMs(scope);
-}
-
-function discoveryLimit(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryLimit(scope);
 }
 
 function kimiSessionsRoot(): string {
@@ -114,10 +96,10 @@ export async function discoverKimiProcesses(): Promise<DiscoveredProcess[]> {
 }
 
 function walkRecentKimiWireFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   return walkRecentFiles(root, cutoff, (name) => name === "wire.jsonl")
     .sort((left, right) => right.mtimeMs - left.mtimeMs)
-    .slice(0, discoveryLimit(scope));
+    .slice(0, resolveTailDiscoveryLimit(scope));
 }
 
 function readKimiTranscriptMetadata(file: TranscriptFileStat): KimiTranscriptMetadata {
@@ -164,13 +146,7 @@ function readKimiTranscriptMetadata(file: TranscriptFileStat): KimiTranscriptMet
     sessionId: agentId === "main" ? parentSessionId : `${parentSessionId}:${agentId}`,
     title,
   };
-  metadataCache.delete(file.path);
-  metadataCache.set(file.path, { ...file, stateMtimeMs, stateSize, ...metadata });
-  while (metadataCache.size > METADATA_CACHE_LIMIT) {
-    const oldest = metadataCache.keys().next().value;
-    if (!oldest) break;
-    metadataCache.delete(oldest);
-  }
+  cacheMetadata(metadataCache, { ...file, stateMtimeMs, stateSize, ...metadata });
   return metadata;
 }
 
@@ -198,22 +174,6 @@ function discoverKimiTranscripts(scope: TailDiscoveryScope): DiscoveredTranscrip
       size: file.size,
     };
   });
-}
-
-function clip(text: string, max = MAX_SUMMARY_LEN): string {
-  const flat = text.replace(/\s+/gu, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-}
-
-function parseTimestamp(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value < 1e12 ? value * 1000 : value;
-  }
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
 }
 
 function contentText(content: unknown): string {

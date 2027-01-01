@@ -43,7 +43,7 @@ const GUIDE_FLAG_NAMES: Record<string, "harness" | "model" | "effort" | "continu
 
 /** True when a bare `scout` was given only guide flags: `scout --model opus --effort high`. */
 export function isGuideFlag(arg: string | undefined): boolean {
-  return Boolean(arg && GUIDE_FLAG_NAMES[arg.split("=")[0]!]);
+  return Boolean(arg && GUIDE_FLAG_NAMES[arg.split("=")[0]]);
 }
 
 /**
@@ -55,7 +55,7 @@ export function isGuideFlag(arg: string | undefined): boolean {
 export function isGuideQuestion(args: string[]): boolean {
   if (!args.length || args.some(arg => arg.startsWith("-") || arg.startsWith("@"))) return false;
   const words = args.join(" ").trim().split(/\s+/);
-  return words.length > 1 || words[0]!.endsWith("?");
+  return words.length > 1 || words[0].endsWith("?");
 }
 
 /**
@@ -67,11 +67,11 @@ export function parseGuideFlags(args: string[]): GuideFlags {
   const words: string[] = [];
   let literal = false;
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--") { words.push(...args.slice(index + 1)); literal = true; break; }
     if (!arg.startsWith("-")) { words.push(arg); continue; }
     const [name, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
-    const key = GUIDE_FLAG_NAMES[name!];
+    const key = GUIDE_FLAG_NAMES[name];
     if (!key) throw new Error(`The guide takes --model, --effort, --harness and --continue; ${arg} is not one of them. Commands come first: scout <command>.`);
     if (key === "continue") { flags.continue = true; continue; }
     const value = (inline ?? args[++index])?.trim();

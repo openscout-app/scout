@@ -7,10 +7,9 @@
  * `server/db/types/mobile.ts`.
  */
 
-import type { AgentRosterTag, AgentRun, FlightSessionTraceEntry, MessageAttachment } from "@openscout/protocol";
+import type { AgentRosterTag, AgentRun, FlightSessionTraceEntry } from "@openscout/protocol";
 
 import type { AgentSummaryState, WorkAttention } from "./common.ts";
-import type { WorkMaterialsInventory } from "./work-materials.ts";
 
 export type WebTerminalSurfaceDescriptor = {
   backend: "tmux" | "zellij" | "herdr";
@@ -136,16 +135,6 @@ export type WebMessage = {
     participants: string[];
     lastActiveAt: number;
   };
-};
-
-/**
- * One message as GET /api/messages serves it: a durable projection row, or a
- * live broker message, which also carries its attachments and may leave
- * `metadata` out.
- */
-export type WebServedMessage = Omit<WebMessage, "metadata"> & {
-  metadata?: Record<string, unknown> | null;
-  attachments?: MessageAttachment[];
 };
 
 export type WebBrokerRouteAttempt = {
@@ -303,25 +292,6 @@ export type WebMeshOpsItem = {
   } | null;
 };
 
-/**
- * A mesh host (broker `nodes` row) with a runtime-session rollup, so the
- * board can show every known machine — including ones with no current work.
- */
-export type WebMeshOpsHost = {
-  nodeId: string;
-  /** Short display name (host_name first label, else the node name). */
-  label: string;
-  hostName: string | null;
-  brokerUrl: string | null;
-  tailnetName: string | null;
-  lastSeenAt: number | null;
-  registeredAt: number | null;
-  /** Sessions in the mesh-ops lookback window on this host. */
-  sessionCount: number;
-  liveSessionCount: number;
-  lastActivityAt: number | null;
-};
-
 export type WebFlight = {
   id: string;
   invocationId: string;
@@ -431,11 +401,6 @@ export type WebWorkDetail = WebWorkItem & {
   timeline: WebWorkTimelineItem[];
   primaryInvocation: WebWorkInvocation | null;
   allFlights: WebFlight[];
-};
-
-/** GET /api/work/:id — the work item plus what it touched. */
-export type WebWorkDetailResponse = WebWorkDetail & {
-  inventory: WorkMaterialsInventory;
 };
 
 export type WebFleetActivity = WebActivityItem & {

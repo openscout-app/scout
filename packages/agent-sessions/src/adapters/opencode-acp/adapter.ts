@@ -4,7 +4,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { AdapterConfig } from "../../protocol/adapter.js";
-import { AcpAdapter } from "../acp/adapter.js";
+import { isRecord } from "../../protocol/normalizer.js";
+import { AcpAdapter, firstNonEmptyString, stringArray, stringValue } from "../acp/adapter.js";
 import { registerSecretValue } from "../../secret-redaction.js";
 
 const DEFAULT_OPENCODE_ARGS = ["acp"];
@@ -18,32 +19,6 @@ const OPENCODE_CONFIG_CONTENT_ENV = "OPENCODE_CONFIG_CONTENT";
 const OPENCODE_API_KEY_ENV = "OPENCODE_API_KEY";
 /** Scout namespaces provider keys as SCOUT_*, mirroring SCOUT_XAI_API_KEY. */
 const SCOUT_OPENCODE_API_KEY_ENV = "SCOUT_OPENCODE_API_KEY";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function stringArray(value: unknown): string[] | null {
-  if (!Array.isArray(value)) {
-    return null;
-  }
-  const entries = value.filter((entry): entry is string => typeof entry === "string");
-  return entries.length === value.length ? entries : null;
-}
-
-function firstNonEmptyString(...values: Array<string | null | undefined>): string | null {
-  for (const value of values) {
-    const trimmed = value?.trim();
-    if (trimmed) {
-      return trimmed;
-    }
-  }
-  return null;
-}
 
 // GUI hosts and background brokers may not inherit the interactive shell's
 // PATH, so probe the install locations OpenCode's own installers use before

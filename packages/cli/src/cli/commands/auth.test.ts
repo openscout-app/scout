@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -254,7 +255,7 @@ describe("scout auth login", () => {
     const run = harness({ json: true });
     await runAuthCommand(run.context, ["login"], run.deps);
     expect(run.lines).toHaveLength(1);
-    expect(JSON.parse(run.lines[0]!)).toEqual({ signedIn: true, login: "arach", label: "Scout CLI on mini", keyWhere: keyWhere() });
+    expect(JSON.parse(run.lines[0])).toEqual({ signedIn: true, login: "arach", label: "Scout CLI on mini", keyWhere: keyWhere() });
   });
 
   test("--key keeps the paste path: checked with the host, then saved", async () => {
@@ -276,7 +277,7 @@ describe("scout auth status and logout", () => {
     await fileDistKeyStore(support).write(KEY);
     const signedIn = harness({ json: true });
     await runAuthCommand(signedIn.context, ["status"], signedIn.deps);
-    expect(JSON.parse(signedIn.lines[0]!)).toMatchObject({ signedIn: true, state: "signed_in", login: "arach", keyWhere: keyWhere() });
+    expect(JSON.parse(signedIn.lines[0])).toMatchObject({ signedIn: true, state: "signed_in", login: "arach", keyWhere: keyWhere() });
     expect(signedIn.lines[0]).not.toContain(KEY);
   });
 
@@ -304,7 +305,7 @@ describe("scout web through scout auth", () => {
   test("scout web login at a terminal is the browser sign-in", async () => {
     const run = harness();
     await runWebCommand(run.context, ["login"], run.deps);
-    expect(run.requests[0]!.url).toBe(`${HOST}/v1/cli/device/code`);
+    expect(run.requests[0].url).toBe(`${HOST}/v1/cli/device/code`);
     expect(savedKey()).toBe(KEY);
   });
 });
@@ -359,7 +360,7 @@ describe("scout auth host fleet identity", () => {
 
     const statusRun = harness({ json: true });
     await runAuthCommand(statusRun.context, ["status"], statusRun.deps);
-    const statusJson = JSON.parse(statusRun.lines[0]!) as { fleet: { connected: boolean; node: string; relayUrl: string } };
+    const statusJson = JSON.parse(statusRun.lines[0]) as { fleet: { connected: boolean; node: string; relayUrl: string } };
     expect(statusJson.fleet).toMatchObject({
       connected: true,
       node: "arts-mini",
@@ -375,7 +376,7 @@ describe("scout auth host fleet identity", () => {
     // Logout --all revokes on openscout.app and removes host credential
     const revokedUrls: string[] = [];
     const hardLogout = harness();
-    const baseFetch = hardLogout.deps.fetchImpl!;
+    const baseFetch = required(hardLogout.deps.fetchImpl, "hardLogout.deps.fetchImpl");
     hardLogout.deps.fetchImpl = async (input, init) => {
       const url = String(input);
       if (url.endsWith("/v1/cli/device/host") && init?.method === "DELETE") {
@@ -421,9 +422,9 @@ describe("scout auth login for apps", () => {
   test("--label names the key, drops the web install hint, and is recorded", async () => {
     const run = harness({ polls: [{ status: 200, body: { ...APPROVED.body, label: "Scout on mini" } }] });
     await runAuthCommand(run.context, ["login", "--label", "Scout on mini"], run.deps);
-    expect(run.requests[0]!.body).toEqual({ label: "Scout on mini" });
+    expect(run.requests[0].body).toEqual({ label: "Scout on mini" });
     expect(run.lines.join("\n")).not.toContain("Next:");
-    expect(accountRecord()!.accountKey).toEqual({ present: true, where: keyWhere(), label: "Scout on mini" });
+    expect(required(accountRecord(), "accountRecord").accountKey).toEqual({ present: true, where: keyWhere(), label: "Scout on mini" });
   });
 
   test("--label is reduced to printable ASCII, at most 80 characters", async () => {
@@ -431,7 +432,7 @@ describe("scout auth login for apps", () => {
     expect(sanitizeLoginLabel("x".repeat(200))).toHaveLength(80);
     const run = harness();
     await runAuthCommand(run.context, ["login", `--label=Scout on mini \u{1F680}${"y".repeat(100)}`], run.deps);
-    const sent = (run.requests[0]!.body as { label: string }).label;
+    const sent = (run.requests[0].body as { label: string }).label;
     expect(sent.startsWith("Scout on mini y")).toBe(true);
     expect(sent).toHaveLength(80);
     expect(/^[\x20-\x7e]+$/.test(sent)).toBe(true);
@@ -450,7 +451,7 @@ describe("scout auth login for apps", () => {
   test("--owner sends the email and says where the request went when the host names it back", async () => {
     const run = harness({ grant: { status: 200, body: { ...GRANT, owner: "you@example.com" } } });
     await runAuthCommand(run.context, ["login", "--owner", " You@Example.com "], run.deps);
-    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "you@example.com" });
+    expect(run.requests[0].body).toEqual({ label: "Scout CLI on mini", owner: "you@example.com" });
     expect(run.prompts.join("\n")).toContain("Sent to the Scout app signed in as you@example.com, if there is one.");
     expect(run.prompts.join("\n")).not.toContain("git's user.email");
     expect(savedKey()).not.toBeNull();
@@ -464,7 +465,7 @@ describe("scout auth login for apps", () => {
       for (const flags of [[], ["--no-owner"]]) {
         const run = harness();
         await runAuthCommand(run.context, ["login", ...flags], run.deps);
-        expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini" });
+        expect(run.requests[0].body).toEqual({ label: "Scout CLI on mini" });
         expect(run.prompts.join("\n")).not.toContain("dev@example.com");
       }
     } finally {
@@ -478,7 +479,7 @@ describe("scout auth login for apps", () => {
   test("--code sends the app code and asks for one tap", async () => {
     const run = harness({ grant: { status: 200, body: { ...GRANT, routed: true } } });
     await runAuthCommand(run.context, ["login", "--code", "bcdfghjk"], run.deps);
-    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", invite: "BCDF-GHJK" });
+    expect(run.requests[0].body).toEqual({ label: "Scout CLI on mini", invite: "BCDF-GHJK" });
     expect(run.prompts.join("\n")).toContain("Tap Approve there.");
   });
 
@@ -535,7 +536,7 @@ describe("scout auth login for apps", () => {
     const run = harness({ json: true, polls: [APPROVED_WITH_HOST] });
     await runAuthCommand(run.context, ["login", "--node", "mini"], run.deps);
     expect(run.lines).toHaveLength(1);
-    expect(JSON.parse(run.lines[0]!)).toEqual({
+    expect(JSON.parse(run.lines[0])).toEqual({
       signedIn: true,
       login: "arach",
       label: "Scout CLI on mini",
@@ -639,14 +640,14 @@ describe("the local account record", () => {
   test("an enrolled host is recorded without its credential, and the enroll hint goes away", async () => {
     const run = harness({ polls: [APPROVED_WITH_HOST] });
     await runAuthCommand(run.context, ["login", "--node", "mini"], run.deps);
-    expect(accountRecord()!.host).toEqual({ enrolled: true, node: "mini", relayUrl: DEFAULT_OPENSCOUT_MESH_RELAY_URL, credentialId: "cred-9" });
+    expect(required(accountRecord(), "accountRecord").host).toEqual({ enrolled: true, node: "mini", relayUrl: DEFAULT_OPENSCOUT_MESH_RELAY_URL, credentialId: "cred-9" });
     expect(readFileSync(localAccountRecordPath(support), "utf8")).not.toContain(HOST_TOKEN);
     expect(run.lines.join("\n")).not.toContain("enrolled for cross-host reach");
 
     // Signing in again without --node keeps the enrollment and doesn't ask for it.
     const again = harness();
     await runAuthCommand(again.context, ["login"], again.deps);
-    expect(accountRecord()!.host.enrolled).toBe(true);
+    expect(required(accountRecord(), "accountRecord").host.enrolled).toBe(true);
     expect(again.lines.join("\n")).not.toContain("enrolled for cross-host reach");
   });
 
@@ -732,7 +733,7 @@ describe("the local account record", () => {
     });
     const run = harness({ json: true });
     await runAuthCommand(run.context, ["status"], run.deps);
-    const status = JSON.parse(run.lines[0]!) as { desktop: unknown };
+    const status = JSON.parse(run.lines[0]) as { desktop: unknown };
     expect(status.desktop).toEqual({ connected: true, computerId: "computer-1", label: "Scout Desktop on mini" });
     expect(accountRecord()).toMatchObject({ login: "arach", accountKey: { present: true, where: keyWhere(), label: "mini" } });
 

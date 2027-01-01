@@ -58,7 +58,7 @@ export function checkResolutionLine(topic: string, candidate: RouteCandidate, no
 export function parseCheckSince(value: string, now = Date.now()): number {
   const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/i.exec(value);
   const units: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
-  const duration = match ? Number(match[1]) * units[match[2]!.toLowerCase()]! : NaN;
+  const duration = match ? Number(match[1]) * units[match[2].toLowerCase()] : NaN;
   if (!Number.isFinite(duration) || duration <= 0 || duration > now) throw new Error(`invalid since duration: ${value}`);
   return now - duration;
 }

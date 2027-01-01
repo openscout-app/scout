@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import { can, evaluatePrincipalAccess, parsePolicyPrincipal, parsePrincipalPolicy, parsePrincipalSelector } from "./access-evaluator.js";
@@ -47,8 +48,8 @@ async function signEs256Raw(
       keys: [{
         kty: "EC",
         crv: "P-256",
-        x: pubJwk.x!,
-        y: pubJwk.y!,
+        x: required(pubJwk.x),
+        y: required(pubJwk.y),
         kid,
         use: "sig",
         alg: "ES256",
@@ -82,7 +83,7 @@ async function signEdDsaGrant(
       keys: [{
         kty: "OKP",
         crv: "Ed25519",
-        x: pubJwk.x!,
+        x: required(pubJwk.x),
         kid: header.kid,
         use: "sig",
         alg: "EdDSA",
@@ -166,7 +167,7 @@ describe("workload-grant protocol contract", () => {
 
     // A JWK whose key_ops excludes "verify" must not be used for verification.
     const noVerifyJwks: WorkloadGrantJwks = {
-      keys: [{ ...jwks.keys[0]!, key_ops: ["sign"] }],
+      keys: [{ ...jwks.keys[0], key_ops: ["sign"] }],
     };
     await expect(
       verifyWorkloadGrantWithJwks(token, noVerifyJwks, {

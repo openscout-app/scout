@@ -1,4 +1,13 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  firstString,
+  isObject,
+  sourceRefId,
+  stableSegment,
+  statIsDirectory,
+  statIsFile,
+  stringValue,
+} from "../jsonl-stream.js";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import type {
@@ -53,14 +62,6 @@ const CWD_KEYS = new Set([
   "working_directory",
 ]);
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
 function stringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map((entry) => stringValue(entry)).filter((entry): entry is string => Boolean(entry));
@@ -70,36 +71,12 @@ function keyToken(key: string): string {
   return key.replace(/[^a-zA-Z0-9_]/g, "").toLowerCase();
 }
 
-function stableSegment(value: string): string {
-  return value.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "unknown";
-}
-
-function sourceRefId(kind: string, value: string): string {
-  return `${kind}:${stableSegment(value)}`;
-}
-
 function readJsonObject(path: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
     return isObject(parsed) ? parsed : null;
   } catch {
     return null;
-  }
-}
-
-function statIsDirectory(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function statIsFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
   }
 }
 
@@ -191,14 +168,6 @@ function asMemberEntries(value: unknown): Array<{ key: string; value: Record<str
   }
 
   return [];
-}
-
-function firstString(record: Record<string, unknown>, keys: string[]): string | undefined {
-  for (const key of keys) {
-    const value = stringValue(record[key]);
-    if (value) return value;
-  }
-  return undefined;
 }
 
 function firstStringDeepForKeys(

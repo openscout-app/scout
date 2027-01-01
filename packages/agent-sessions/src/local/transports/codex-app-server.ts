@@ -1,3 +1,4 @@
+import { deferred } from "../../protocol/adapter.js";
 import { appendBoundedLog } from "../bounded-log.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
@@ -1167,7 +1168,9 @@ export class CodexAppServerTransport {
   }
 
   /** Strict live-only write. No ensureStarted, fallback, attach, or thread load. */
-  submitExisting(prompt: string, expectedTurnId?: string): Promise<any> {
+  submitExisting(prompt: string): Promise<TurnStartResult>;
+  submitExisting(prompt: string, expectedTurnId?: string): Promise<unknown>;
+  submitExisting(prompt: string, expectedTurnId?: string): Promise<unknown> {
     if (!this.isAlive() || !this.threadId || this.connection?.mode === "attached") throw new Error("native_not_owned_live");
     return this.request(expectedTurnId ? "turn/steer" : "turn/start", {
       threadId: this.threadId, input: expectedTurnId ? this.textInput(prompt) : this.firstInput(prompt),
@@ -1367,7 +1370,7 @@ export class CodexAppServerTransport {
     const startupRpcTimeoutMs = this.options.controlRequestTimeoutMs ?? timeoutMs;
     const timer = setTimeout(() => controller.abort(new CodexAppServerControlError({ method: "startup", phase: startupPhase, timeoutMs })), timeoutMs);
     this.startupSignal = controller.signal;
-    let startup!: Promise<void>;
+    let startup: Promise<void> | undefined;
     startup = (async () => {
       try {
         await waitForStartup(this.startSession(controller.signal, setPhase, startupRpcTimeoutMs), controller.signal);
@@ -2226,8 +2229,7 @@ export class CodexAppServerClient {
       await this.transport.submitExisting(prompt, observed.turnId);
       return { accepted: true, evidence: "codex_turn_steer_accepted" };
     }
-    let turn!: ActiveTurn;
-    const completion = new Promise<string>((resolve, reject) => { turn = this.createActiveTurn(resolve, reject); });
+    const { turn, completion } = this.createActiveTurn();
     void completion.catch(() => undefined);
     try {
       const response = await this.transport.submitExisting(prompt);
@@ -2257,10 +2259,7 @@ export class CodexAppServerClient {
         throw new Error(`Codex app-server session for ${this.options.agentName} has no active thread.`);
       }
 
-      let turn!: ActiveTurn;
-      const outputPromise = new Promise<string>((resolve, reject) => {
-        turn = this.createActiveTurn(resolve, reject, onDelta);
-      });
+      const { turn, completion: outputPromise } = this.createActiveTurn(onDelta);
       const submission = this.transport.startTurn(prompt, observe).then((response) => {
         this.bindAcknowledgedTurn(turn, response.turn.id);
       }, (error: unknown) => {
@@ -2300,10 +2299,7 @@ export class CodexAppServerClient {
         throw new Error(`Codex app-server session for ${this.options.agentName} already has an active turn.`);
       }
 
-      let turn!: ActiveTurn;
-      const completion = new Promise<string>((resolve, reject) => {
-        turn = this.createActiveTurn(resolve, reject, onDelta);
-      });
+      const { turn, completion } = this.createActiveTurn(onDelta);
       // This path intentionally does not await the final reply. Keep the
       // completion promise observed while notifications finish the turn.
       void completion.catch(() => undefined);
@@ -2342,10 +2338,8 @@ export class CodexAppServerClient {
       throw new Error(`Codex has not confirmed the active turn for ${this.options.agentName}; inspect the original submission before steering.`);
     }
 
-    let watcher!: ReturnType<CodexAppServerClient["addTurnWatcher"]>;
-    const completion = new Promise<string>((resolve, reject) => {
-      watcher = this.addTurnWatcher(activeTurn, resolve, reject, timeoutMs);
-    });
+    const { promise: completion, resolve, reject } = deferred<string>();
+    const watcher = this.addTurnWatcher(activeTurn, resolve, reject, timeoutMs);
     const submission = this.transport.steerTurn(prompt, activeTurn.turnId, observe).catch((error: unknown) => {
       this.removeTurnWatcher(activeTurn, watcher);
       throw error;
@@ -2493,15 +2487,12 @@ export class CodexAppServerClient {
     return Boolean(this.threadId) && this.transport.currentDurableThreadId === this.threadId;
   }
 
-  private createActiveTurn(
-    resolve: (output: string) => void,
-    reject: (error: Error) => void,
-    onDelta?: (delta: string) => void,
-  ): ActiveTurn {
+  private createActiveTurn(onDelta?: (delta: string) => void) {
     if (this.activeTurn) {
       throw new Error(`Codex app-server session for ${this.options.agentName} already has an active turn.`);
     }
 
+    const { promise: completion, resolve, reject } = deferred<string>();
     const turn: ActiveTurn = {
       threadId: this.threadId,
       beforeAcknowledgement: [],
@@ -2517,7 +2508,7 @@ export class CodexAppServerClient {
 
     this.liveRevision++;
     this.activeTurn = turn;
-    return turn;
+    return { turn, completion };
   }
 
   private addTurnWatcher(
@@ -2602,8 +2593,8 @@ export class CodexAppServerClient {
       this.accountPlan = metadataString(metadataRecord(params, "rateLimits"), "planType") ?? this.accountPlan;
       return;
     }
-    if (method === "item/started" && (params.item as any)?.type === "contextCompaction") this.attentionUnsafe = true;
-    if (method === "item/completed" && (params.item as any)?.type === "contextCompaction") { this.attentionUnsafe = false; this.liveRevision++; }
+    if (method === "item/started" && metadataRecord(params, "item")?.type === "contextCompaction") this.attentionUnsafe = true;
+    if (method === "item/completed" && metadataRecord(params, "item")?.type === "contextCompaction") { this.attentionUnsafe = false; this.liveRevision++; }
     if (method === "turn/started") {
       if (!this.activeTurn) { this.attentionUnsafe = true; this.liveRevision++; }
       return;

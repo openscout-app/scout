@@ -1,35 +1,4 @@
-export type KnowledgeStatus = {
-  enabled?: boolean;
-  message?: string;
-  storage?: { sqliteBytes: number; walBytes: number; qmdBytes: number; totalBytes: number; maxBytes: number };
-  generatedAt: number;
-  paths: {
-    knowledgeRoot: string;
-    qmdRoot: string;
-    sqlitePath: string;
-  };
-  collections: number;
-  readyCollections: number;
-  chunks: number;
-  activeJobs: Array<{
-    id: string;
-    source: string;
-    state: string;
-    progress: {
-      discovered?: number;
-      extracted?: number;
-      indexed?: number;
-      failed?: number;
-    };
-    updatedAt: number;
-    error?: string;
-  }>;
-  sqliteBytes: number;
-  /** Set while the server runs a session index (absent on older servers). */
-  indexing?: { startedAt: number } | null;
-  /** Outcome of the server's most recent session index run. */
-  lastIndex?: { finishedAt: number; ok: boolean; error?: string } | null;
-};
+
 
 export type PortablePath = {
   root: string;
@@ -66,77 +35,6 @@ export type KnowledgeHit = {
   facets: Record<string, string | string[]>;
 };
 
-export type SearchResponse = {
-  q: string;
-  /** "basic" = index-free scan of recent transcripts (no index yet, or still building). */
-  mode?: "index" | "basic" | "off";
-  hits: KnowledgeHit[];
-  basic?: {
-    scannedFiles: number;
-    totalFiles: number;
-    truncated: boolean;
-  };
-  status: KnowledgeStatus;
-};
-
-export type IndexedSession = {
-  collectionId: string;
-  title: string;
-  harness: string;
-  project: string;
-  transcriptPath: string;
-  qmdPath: string;
-  records: number;
-  documents: number;
-  chunks: number;
-  bytes: number;
-  mtimeMs: number;
-  skipped?: boolean;
-  error?: string;
-};
-
-export type IndexResponse = {
-  result: {
-    days: number;
-    discovered: number;
-    indexed: number;
-    failed: number;
-    sessions: IndexedSession[];
-  };
-  status: KnowledgeStatus;
-};
-
-/** POST /api/knowledge/sessions/index with `background: true`. */
-export type IndexStartResponse = {
-  started?: boolean;
-  indexing?: KnowledgeStatus["indexing"];
-  lastIndex?: KnowledgeStatus["lastIndex"];
-  /** Present when an older server ran the index to completion before answering. */
-  status?: KnowledgeStatus;
-};
-
-export type WorktreeIndexResponse = {
-  result: {
-    repoRoot: string;
-    branch: string;
-    files: number;
-    chunks: number;
-    skipped: number;
-    clean: boolean;
-    collectionId: string;
-    qmdPath: string;
-    indexedFiles: Array<{
-      path: string;
-      state: "staged" | "unstaged" | "untracked";
-      chunks: number;
-      bytes: number;
-      skipped?: boolean;
-      reason?: string;
-    }>;
-  };
-  status: KnowledgeStatus;
-};
-
 /** Defaults the UI and API clients should use unless the operator opts in later. */
 export const KNOWLEDGE_SEARCH_DEFAULTS = {
   /** Lookback when building the session index. */
@@ -147,12 +45,6 @@ export const KNOWLEDGE_SEARCH_DEFAULTS = {
   hitLimit: 60,
   /** Debounce between query keystrokes before re-running. */
   debounceMs: 180,
-};
-
-export type KnowledgeFacetValue = {
-  key: string;
-  value: string;
-  count: number;
 };
 
 export type KnowledgeSourcePreviewRecord = {
@@ -167,21 +59,6 @@ export type KnowledgeSourcePreviewRecord = {
   matched?: boolean;
   matchCount?: number;
   matchTerms?: string[];
-};
-
-export type KnowledgeSourcePreview = {
-  path: string;
-  sourcePath: PortablePath;
-  harness: string;
-  sessionId?: string;
-  requestedRange?: [number, number];
-  previewRange: [number, number];
-  records: KnowledgeSourcePreviewRecord[];
-  recordsRead: number;
-  truncatedBefore: boolean;
-  truncatedAfter: boolean;
-  query?: string;
-  queryTerms?: string[];
 };
 
 export type HighlightPart = {
@@ -220,16 +97,6 @@ export function transcriptSessionId(
 ): string | null {
   if (!ref) return null;
   return normalizeSessionRef(ref.sessionId) ?? normalizeSessionRef(pathLabel(ref.path));
-}
-
-export function transcriptTailQuery(
-  ref: Extract<KnowledgeSourceRef, { kind: "harness_transcript" }> | null | undefined,
-): string | null {
-  const sessionId = transcriptSessionId(ref);
-  if (!sessionId) return null;
-  const range = ref?.recordRange;
-  if (!range) return sessionId;
-  return `${sessionId}|records ${range[0]}..${range[1]}`;
 }
 
 export function facetText(hit: KnowledgeHit, key: string): string {
@@ -311,11 +178,6 @@ export function resultSessionGoal(hit: KnowledgeHit): string {
   const sessionId = transcriptSessionId(firstTranscriptRef(hit));
   if (sessionId) return sessionId.length > 18 ? `${sessionId.slice(0, 16)}…` : sessionId;
   return "Session match";
-}
-
-/** @deprecated Prefer resultSessionGoal / resultMomentHeadline */
-export function resultHeadline(hit: KnowledgeHit): string {
-  return resultSessionGoal(hit);
 }
 
 /** Primary role for a moment (single label, not a multi-role dump). */
@@ -467,12 +329,6 @@ export function resultWhere(hit: KnowledgeHit): string {
   return firstTranscriptRef(hit) ? "conversation" : "";
 }
 
-export function resultRecordRange(hit: KnowledgeHit): string {
-  const range = firstTranscriptRef(hit)?.recordRange;
-  if (!range) return "";
-  return `records ${range[0]}–${range[1]}`;
-}
-
 function facetList(hit: KnowledgeHit, key: string, limit = 3): string[] {
   const value = hit.facets[key];
   const values = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
@@ -500,46 +356,6 @@ export function resultRoutingContext(hit: KnowledgeHit): ResultRoutingContext {
     role: resultRoleLabel(hit),
     where: resultWhere(hit),
   };
-}
-
-/**
- * Moment-row details under a session header.
- * Omits redundant "Matched …" / generic "conversation" — those are implied by search + grouping.
- */
-export function resultMomentBits(hit: KnowledgeHit): string[] {
-  const bits: string[] = [];
-  const turn = resultTurnLabel(hit);
-  if (turn) bits.push(turn);
-  const role = resultPrimaryRole(hit);
-  if (role) bits.push(role);
-  const where = resultWhere(hit);
-  if (where && where !== "conversation") bits.push(where);
-
-  const tools = facetList(hit, "toolName", 2);
-  if (tools.length === 1) bits.push(tools[0]!);
-  if (tools.length > 1) bits.push(tools.join(", "));
-
-  const seen = new Set<string>();
-  return bits.filter((bit) => {
-    const key = bit.toLowerCase();
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
-/** @deprecated Prefer resultMomentBits under session groups */
-export function resultDetailBits(hit: KnowledgeHit, query: string): string[] {
-  const bits = resultMomentBits(hit);
-  const reason = matchReason(hit, query);
-  if (reason && !bits.some((bit) => bit.toLowerCase().includes("match"))) bits.push(reason);
-  return bits;
-}
-
-export function shortSnippet(hit: KnowledgeHit, query: string, maxLen = 140): string {
-  const full = displaySnippet(hit, query);
-  if (full.length <= maxLen) return full;
-  return `${full.slice(0, maxLen - 1).replace(/\s+\S*$/u, "").trimEnd()}…`;
 }
 
 function findWordMatchIndex(text: string, term: string): number {
@@ -848,7 +664,7 @@ export function groupHitsBySession(hits: KnowledgeHit[]): SessionSearchResult[] 
       return left.score - right.score;
     });
     // Keep ranking's top hit as "best" for auto-select, not necessarily earliest turn.
-    const best = groups.get(collectionId)?.[0] ?? moments[0]!;
+    const best = groups.get(collectionId)?.[0] ?? moments[0];
     return {
       collectionId,
       best,
@@ -910,15 +726,6 @@ export type SearchTimeWindowValue = (typeof SEARCH_TIME_WINDOW_OPTIONS)[number][
 
 export type SearchTimeWindow = SearchTimeWindowValue | "all";
 
-/** Order in which source-kind chips appear in the filter row. */
-export const SEARCH_SOURCE_KIND_ORDER: readonly string[] = [
-  "sessions",
-  "skills",
-  "mcp",
-  "codebase",
-  "context_pack",
-];
-
 /** User-visible filter state shared by the search surface and the URL. */
 export type SearchFilters = {
   query: string;
@@ -935,16 +742,6 @@ export const EMPTY_SEARCH_FILTERS: SearchFilters = {
   project: [],
   timeWindow: "all",
 };
-
-export function createEmptySearchFilters(): SearchFilters {
-  return {
-    query: "",
-    sourceKinds: [],
-    harness: [],
-    project: [],
-    timeWindow: "all",
-  };
-}
 
 function isTimeWindowValue(value: string | null | undefined): value is SearchTimeWindowValue {
   if (!value) return false;

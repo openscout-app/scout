@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -233,8 +234,7 @@ test("modern bridge routing is gated and legacy or unversioned clients stay lega
 });
 
 test("newer protocol requests use the legacy server when Events is disabled", async () => {
-  let finish!: (value: McpWorkerBoundEnvelope) => void;
-  const response = new Promise<McpWorkerBoundEnvelope>((resolve) => { finish = resolve; });
+  const { promise: response, resolve: finish } = Promise.withResolvers<McpWorkerBoundEnvelope>();
   const relay = Bun.serve({
     port: 0,
     fetch(request, server) {
@@ -264,7 +264,7 @@ test("newer protocol requests use the legacy server when Events is disabled", as
   try {
     const result = await response;
     expect(result.kind).toBe("mcp_response");
-    expect(JSON.parse(result.payload!).result.serverInfo).toBeDefined();
+    expect(JSON.parse(required(result.payload, "result")).result.serverInfo).toBeDefined();
   } finally { await bridge.close(); relay.stop(true); }
 });
 
@@ -303,7 +303,7 @@ test("inventory uses an authenticated, fixed read and never relays local account
     for (let i = 0; i < 100 && frames.length < 2; i++) await Bun.sleep(10);
     expect(frames[0]).toMatchObject({ id: "untrusted", status: 403 });
     expect(sent).toEqual([["POST", { principal }]]);
-    expect(JSON.parse(frames[1]!.payload!)).toMatchObject({ bridgeKind: "cli", inventory: { schema: HOST_INVENTORY_SCHEMA } });
+    expect(JSON.parse(required(frames[1].payload, "frames"))).toMatchObject({ bridgeKind: "cli", inventory: { schema: HOST_INVENTORY_SCHEMA } });
     expect(JSON.stringify(frames)).not.toContain("omit");
   } finally { await bridge.close(); relay.stop(true); }
 });
@@ -324,8 +324,7 @@ test("bridge limits in-flight reads, drops duplicates and rejects oversized stre
   const frames: McpWorkerBoundEnvelope[] = [];
   let reads = 0;
   let request: ((id: string) => void) | undefined;
-  let release!: () => void;
-  const pending = new Promise<void>(resolve => { release = resolve; });
+  const { promise: pending, resolve: release } = Promise.withResolvers<void>();
   const valid = { schema: HOST_INVENTORY_SCHEMA, summary: { identity: "consistent", catalog: mcpCatalogStamp() }, nextAction: null };
   const relay = Bun.serve({
     hostname: "127.0.0.1", port: 0,
@@ -369,12 +368,12 @@ test("bridge limits in-flight reads, drops duplicates and rejects oversized stre
     release();
     await until(() => frames.length === 5);
     expect(frames.filter(f => f.id === "one")).toHaveLength(1);
-    expect(JSON.parse(frames.find(f => f.id === "one")!.payload!)).toMatchObject({ inventory: valid, catalog: { toolCount: 1 } });
+    expect(JSON.parse(required(frames.find(f => f.id === "one")?.payload, "payload"))).toMatchObject({ inventory: valid, catalog: { toolCount: 1 } });
     for (const id of ["one", "declared", "streamed"]) {
       const count = frames.length;
-      request!(id);
+      required(request, "request")(id);
       await until(() => frames.length > count);
-      expect(JSON.parse(frames.at(-1)!.payload!).inventory).toBeNull();
+      expect(JSON.parse(required(frames.at(-1)?.payload, "payload")).inventory).toBeNull();
     }
     expect(reads).toBe(7);
   } finally { release(); await bridge.close(); relay.stop(true); }
@@ -415,7 +414,7 @@ test("CLI bridge stops on 4006, reports credential_expired once and does not rec
       toolNames: [], env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:9" }, log: (line) => lines.push(line),
       onTerminalClose: (info) => closes.push({ status: info.status, code: info.code }),
     });
-    sockets[0]!.listeners.get("close")!({ code: 4006, reason: "Credential expired" });
+    required(sockets[0].listeners.get("close"), "sockets")({ code: 4006, reason: "Credential expired" });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(closes).toEqual([{ status: "credential_expired", code: 4006 }]);
     expect(lines.filter((line) => line.includes("credential_expired (4006)"))).toHaveLength(1);

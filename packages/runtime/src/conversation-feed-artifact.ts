@@ -27,20 +27,7 @@ export const NATIVE_READ_FEED_MAX_REDIRECTS = 160;
 
 const MAX_TRUNCATABLE_FIELD_BYTES = 4 * 1024;
 
-type TruncatableItemKey =
-  | "preview"
-  | "projectRoot"
-  | "title"
-  | "agentName"
-  | "authorityNodeName"
-  | "currentBranch"
-  | "alias"
-  | "naturalKey"
-  | "model"
-  | "effort"
-  | "harness";
-
-const TRUNCATION_ORDER: readonly TruncatableItemKey[] = [
+const TRUNCATION_ORDER = [
   "preview",
   "projectRoot",
   "title",
@@ -52,7 +39,7 @@ const TRUNCATION_ORDER: readonly TruncatableItemKey[] = [
   "model",
   "effort",
   "harness",
-];
+] as const satisfies readonly (keyof ConversationProjectionItem)[];
 
 const NON_TRUNCATABLE_IDENTITY_KEYS = [
   "feedId",
@@ -110,7 +97,7 @@ export class ConversationFeedArtifactSizeError extends Error {
   }
 }
 
-function encodedBytes(value: unknown): number {
+export function encodedBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
@@ -129,7 +116,7 @@ function safeUtf16Prefix(value: string, end: number): string {
   return value.slice(0, safeEnd);
 }
 
-function truncateUtf8(value: string, maximumBytes: number): string {
+export function truncateUtf8(value: string, maximumBytes: number): string {
   if (Buffer.byteLength(value, "utf8") <= maximumBytes) return value;
   const ellipsis = "…";
   const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8");
@@ -372,13 +359,13 @@ function readExistingCursor(path: string): ProjectionCursor | null {
   }
 }
 
-function writeAtomically(path: string, contents: string): void {
+export function writeArtifactAtomically(path: string, contents: string, mode?: number): void {
   const directory = dirname(path);
   const temporaryPath = join(
     directory,
     `.${basename(path)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
   );
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(directory, { recursive: true, mode });
   try {
     writeFileSync(temporaryPath, contents, {
       encoding: "utf8",
@@ -416,7 +403,7 @@ export class ConversationFeedArtifactPublisher {
     }
 
     const { artifact, contents } = encodedNativeReadFeedArtifact(snapshot);
-    writeAtomically(this.outputPath, contents);
+    writeArtifactAtomically(this.outputPath, contents);
     this.#publishedCursor = {
       projectionId: snapshot.projectionId,
       sequence: snapshot.sequence,

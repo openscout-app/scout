@@ -69,8 +69,8 @@ describe("Seam 2: v2-invocation-bridge (zero-LLM real-stdio subprocess mocks)", 
       );
 
       expect(r1.output).toBe("ACK:SEAM2_TOKEN");
-      expect(r1.externalSessionId).toBeTruthy();
-      expect(observed).toContain(r1.externalSessionId!);
+      if (!r1.externalSessionId) throw new Error("Missing native session id");
+      expect(observed).toContain(r1.externalSessionId);
 
       // Close live handle completely and invoke again with externalSessionId -> cold resume remembers token!
       const v2SessionId = String(r1.metadata?.v2SessionId);
@@ -183,20 +183,12 @@ describe("Seam 2: v2-invocation-bridge (zero-LLM real-stdio subprocess mocks)", 
         allowContinue = false;
       }, 250);
 
-      let caught: Error | null = null;
-      try {
-        await invokeLocalEndpointViaV2(
-          makeEndpoint({ cwd: dir, transport: "claude_stream_json" }),
-          makeInvocation({ task: "[[HANG]]" }),
-          { shouldContinue: () => allowContinue },
-          { runtime },
-        );
-      } catch (err) {
-        caught = err as Error;
-      }
-
-      expect(caught).not.toBeNull();
-      expect(caught!.message).toContain("cancelled:");
+      await expect(invokeLocalEndpointViaV2(
+        makeEndpoint({ cwd: dir, transport: "claude_stream_json" }),
+        makeInvocation({ task: "[[HANG]]" }),
+        { shouldContinue: () => allowContinue },
+        { runtime },
+      )).rejects.toThrow("cancelled:");
     } finally {
       await runtime.shutdown();
       if (prevBin === undefined) delete process.env.OPENSCOUT_CLAUDE_BIN;

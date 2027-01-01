@@ -85,7 +85,7 @@ export async function handleConversationReadRoute(ctx: BrokerRouteContext): Prom
   if (conversationThreadsMatch) {
     if (denyRemoteMutation()) return true;
     try {
-      const id = decodeURIComponent(conversationThreadsMatch[1]!);
+      const id = decodeURIComponent(conversationThreadsMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
       const peek = runtime.peek?.();
       // listConversationThreads only reads; copy the registry only without a live view.
@@ -118,13 +118,13 @@ export async function handleConversationReadRoute(ctx: BrokerRouteContext): Prom
   if (conversationReadMatch) {
     if (denyRemoteMutation()) return true;
     try {
-      const id = decodeURIComponent(conversationReadMatch[1]!);
+      const id = decodeURIComponent(conversationReadMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
       const conversation = brokerService.readConversationById
         ? await brokerService.readConversationById(id)
         : (() => {
             const allConversations = runtime.peek?.()?.conversations ?? runtime.snapshot().conversations;
-            return Object.hasOwn(allConversations, id) ? allConversations[id]! : null;
+            return Object.hasOwn(allConversations, id) ? allConversations[id] : null;
           })();
       json(response, conversation ? 200 : 404, conversation ? { conversation } : { error: "conversation_not_found" });
     } catch (error) {
@@ -194,7 +194,7 @@ export async function handleConversationRoute(ctx: BrokerRouteContext): Promise<
   const messageReadMatch = method === "GET" ? url.pathname.match(/^\/v1\/messages\/([^/]+)$/) : null;
   if (messageReadMatch) {
     try {
-      const id = decodeURIComponent(messageReadMatch[1]!);
+      const id = decodeURIComponent(messageReadMatch[1]);
       if (!id || id.length > 1024) throw new TypeError("invalid message id");
       if (!deps.readMessage) throw new Error("Message storage is unavailable.");
       const message = await deps.readMessage(id);
@@ -308,7 +308,7 @@ export async function handleConversationRoute(ctx: BrokerRouteContext): Promise<
       if (typeof body.actorId !== "string" || !body.actorId.trim() || typeof body.isOperator !== "boolean") throw new ChatQuestionError(400, "Invalid question response identity.");
       const actorId = attributedActorId(body.actorId);
       const isOperator = body.isOperator && brokerAttributionRequiresOperator(request.transportContext);
-      const record = await respondToChatQuestion(decodeURIComponent(conversationQuestionMatch[1]!), decodeURIComponent(conversationQuestionMatch[2]!), actorId, isOperator, body.change);
+      const record = await respondToChatQuestion(decodeURIComponent(conversationQuestionMatch[1]), decodeURIComponent(conversationQuestionMatch[2]), actorId, isOperator, body.change);
       json(response, 200, { ok: true, record });
     } catch (error) {
       if (error instanceof ChatQuestionError) json(response, error.status, { error: error.message, status: error.status });
@@ -324,7 +324,7 @@ export async function handleConversationRoute(ctx: BrokerRouteContext): Promise<
       if (typeof body.actorId !== "string" || !body.actorId.trim() || typeof body.messageId !== "string" || typeof body.canModerate !== "boolean") throw new Error("Invalid message correction request.");
       const actorId = attributedActorId(body.actorId);
       const canModerate = body.canModerate && brokerAttributionRequiresOperator(request.transportContext);
-      const message = await correctChatMessage(decodeURIComponent(conversationCorrectionsMatch[1]!), body.messageId, actorId, canModerate, body.change);
+      const message = await correctChatMessage(decodeURIComponent(conversationCorrectionsMatch[1]), body.messageId, actorId, canModerate, body.change);
       json(response, 200, { ok: true, message });
     } catch (error) {
       if (error instanceof ChatMessageCorrectionError) json(response, error.status, { error: error.message, status: error.status });
@@ -338,7 +338,7 @@ export async function handleConversationRoute(ctx: BrokerRouteContext): Promise<
       if (!updateConversationPins) throw new Error("Channel pins are unavailable.");
       const body = await readRequestBody<{ actorId?: unknown; change?: unknown }>(request);
       if (typeof body.actorId !== "string" || !body.actorId.trim()) throw new Error("actorId is required");
-      const conversation = await updateConversationPins(decodeURIComponent(conversationPinsMatch[1]!), attributedActorId(body.actorId), body.change);
+      const conversation = await updateConversationPins(decodeURIComponent(conversationPinsMatch[1]), attributedActorId(body.actorId), body.change);
       json(response, conversation ? 200 : 404, conversation ? { ok: true, conversation } : { error: "unknown conversation" });
     } catch (error) { badRequest(response, error); }
     return true;
@@ -347,7 +347,7 @@ export async function handleConversationRoute(ctx: BrokerRouteContext): Promise<
   if (agentThreadingMatch) {
     try {
       if (!agentThreadingSettings) throw new Error("Agent threading is unavailable; update the runtime.");
-      const agentId = decodeURIComponent(agentThreadingMatch[1]!);
+      const agentId = decodeURIComponent(agentThreadingMatch[1]);
       if (method === "GET") {
         json(response, 200, await readAgentThreadingSettings(agentId, agentThreadingSettings));
       } else {
@@ -367,7 +367,7 @@ export async function handleConversationRoute(ctx: BrokerRouteContext): Promise<
       if (!setThreadArchived) throw new Error("Thread archiving is unavailable; update the runtime.");
       const body = await readRequestBody<{ archived?: unknown; dryRun?: unknown }>(request);
       if (body.archived !== undefined && typeof body.archived !== "boolean") throw new Error("archived must be true or false");
-      const result = await setThreadArchived(decodeURIComponent(conversationArchiveMatch[1]!), body.archived !== false, { dryRun: body.dryRun === true, localNodeId: nodeId });
+      const result = await setThreadArchived(decodeURIComponent(conversationArchiveMatch[1]), body.archived !== false, { dryRun: body.dryRun === true, localNodeId: nodeId });
       json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
     } catch (error) { badRequest(response, error); }
     return true;
@@ -378,7 +378,7 @@ export async function handleConversationRoute(ctx: BrokerRouteContext): Promise<
       if (!setConversationThreading) throw new Error("Conversation threading is unavailable; update the runtime.");
       const body = await readRequestBody<{ threading?: unknown; dryRun?: unknown }>(request);
       if (!("threading" in body)) throw new Error("threading is required: \"fork\", \"off\" or null");
-      const result = await setConversationThreading(decodeURIComponent(conversationThreadingMatch[1]!), body.threading, { dryRun: body.dryRun === true, localNodeId: nodeId });
+      const result = await setConversationThreading(decodeURIComponent(conversationThreadingMatch[1]), body.threading, { dryRun: body.dryRun === true, localNodeId: nodeId });
       json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
     } catch (error) { badRequest(response, error); }
     return true;

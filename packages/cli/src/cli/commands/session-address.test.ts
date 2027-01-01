@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { AgentEndpoint } from "@openscout/protocol";
 import { createRuntimeRegistrySnapshot } from "@openscout/runtime";
@@ -101,7 +102,7 @@ describe("scout session address: this session", () => {
     const attached = await self(CODEX_ENV, [neighbour, thread]);
     expect(attached).toMatchObject({ status: "resolved", count: 1 });
     expect(attached.addresses[0]).toMatchObject({ actorId: "codex-thread", reachability: "live" });
-    expect(attached.addresses[0]!.address).toMatch(/^sess\.[0-9a-f]{20}@here$/u);
+    expect(attached.addresses[0].address).toMatch(/^sess\.[0-9a-f]{20}@here$/u);
     expect((await self(CODEX_ENV, [neighbour, mailbox])).addresses.map((entry) => entry.actorId)).toEqual(["lead"]);
     expect((await self(CODEX_ENV, [mailbox, thread])).addresses.map((entry) => entry.actorId)).toEqual(["codex-thread"]);
   });
@@ -118,8 +119,8 @@ describe("scout session address: this session", () => {
     });
     const result = await self(WORKER_ENV, [relayCopy, worker]);
     expect(result).toMatchObject({ status: "resolved", count: 1 });
-    expect(result.addresses[0]!.actorId).toBe("session-worker");
-    expect((await self(WORKER_ENV, [relayCopy])).addresses[0]!.actorId).toBe("session-worker.project.here");
+    expect(result.addresses[0].actorId).toBe("session-worker");
+    expect((await self(WORKER_ENV, [relayCopy])).addresses[0].actorId).toBe("session-worker.project.here");
   });
 
   test("a managed worker resolves before its first turn records a harness id", async () => {
@@ -151,7 +152,7 @@ describe("scout session address: this session", () => {
     });
     const result = await self(CODEX_ENV, [twin("twin-a"), twin("twin-b")]);
     expect(result).toMatchObject({ status: "ambiguous", count: 0, addresses: [] });
-    expect(result.candidates!.map((entry) => entry.actorId).sort()).toEqual(["twin-a", "twin-b"]);
+    expect(required(result.candidates, "result.candidates").map((entry) => entry.actorId).sort()).toEqual(["twin-a", "twin-b"]);
   });
 
   test("the same agent id on another host is not this session", async () => {
@@ -183,7 +184,7 @@ describe("scout session address: explicit selectors", () => {
       const result = JSON.parse(await address(CODEX_ENV, all, [selector])) as Payload;
       expect(result).toMatchObject({ scope: "selector", count: 1, addresses: [{ actorId: "folder-agent" }] });
       expect(result.status).toBeUndefined();
-      const roundTrip = JSON.parse(await address(CODEX_ENV, all, [result.addresses[0]!.address])) as Payload;
+      const roundTrip = JSON.parse(await address(CODEX_ENV, all, [result.addresses[0].address])) as Payload;
       expect(roundTrip.addresses).toEqual(result.addresses);
     }
     const ending = JSON.parse(await address(CODEX_ENV, all, ["ended-agent"])) as Payload;

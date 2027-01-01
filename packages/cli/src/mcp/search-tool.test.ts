@@ -1,3 +1,7 @@
+type SearchPage = Record<string, unknown> & {
+  results: (Record<string, unknown> & { projects: string[]; matchedOn: string[]; detail: string })[];
+  coverage: { scopes: Record<string, string> }; candidates: { handle: string }[];
+};
 import { describe, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -107,7 +111,7 @@ describe("unified MCP search tool", () => {
               startWork: "scout ask --on laptop-host --project /Users/dev/scout --harness codex",
             },
           ],
-        }),
+        } as unknown as import("../lib/core/mesh/overview.ts").ScoutMeshOverview),
         readSessionRadar: async () => ({
           schema: OBSERVED_SESSION_RADAR_SCHEMA,
           nodeId: "build-host",
@@ -155,7 +159,7 @@ describe("unified MCP search tool", () => {
       // Zero-arg search({}) returns default overview across agents + hosts + sessions
       const empty = await client.callTool({ name: "search", arguments: {} });
       expect(empty.isError).toBeFalsy();
-      const emptyData = empty.structuredContent as any;
+      const emptyData = empty.structuredContent as SearchPage;
       expect(emptyData.scopes).toEqual(["agents", "hosts", "sessions"]);
       expect(emptyData.query).toEqual([]);
       expect(emptyData.results.length).toBeGreaterThanOrEqual(4);
@@ -164,7 +168,7 @@ describe("unified MCP search tool", () => {
         name: "search",
         arguments: { scope: ["agent", "machine"], query: ["scout", "laptop"] },
       });
-      const data = multi.structuredContent as any;
+      const data = multi.structuredContent as SearchPage;
       expect(data.scopes).toEqual(["agents", "hosts"]);
       expect(data.query).toEqual(["scout", "laptop"]);
       expect(data.coverage.scopes).toEqual({
@@ -173,15 +177,15 @@ describe("unified MCP search tool", () => {
         hosts: "checked",
         rooms: "not_requested",
       });
-      expect(data.results.some((r: any) => r.kind === "agent" && r.handle === "scout-laptop" && r.address === "@scout-laptop.main.node:laptop-host")).toBe(true);
-      expect(data.results.some((r: any) => r.kind === "host" && r.address === "laptop-host" && r.projects.includes("/Users/dev/scout"))).toBe(true);
+      expect(data.results.some((r) => r.kind === "agent" && r.handle === "scout-laptop" && r.address === "@scout-laptop.main.node:laptop-host")).toBe(true);
+      expect(data.results.some((r) => r.kind === "host" && r.address === "laptop-host" && r.projects.includes("/Users/dev/scout"))).toBe(true);
 
       const filtered = await client.callTool({
         name: "search",
         arguments: { scope: "agents", filters: { harness: "claude", state: "active" } },
       });
-      const filteredData = filtered.structuredContent as any;
-      expect(filteredData.results.map((r: any) => r.handle)).toEqual(["talkie"]);
+      const filteredData = filtered.structuredContent as SearchPage;
+      expect(filteredData.results.map((r) => r.handle)).toEqual(["talkie"]);
       expect(filteredData.results[0].matchedOn).toContain("harness");
       expect(filteredData.results[0].matchedOn).toContain("state");
 
@@ -190,7 +194,7 @@ describe("unified MCP search tool", () => {
         name: "search",
         arguments: { scope: "sessions", query: ["oauth", "codex"], since: "1h" },
       });
-      const sessionsData = sessions.structuredContent as any;
+      const sessionsData = sessions.structuredContent as SearchPage;
       expect(sessionsData.coverage.scopes.sessions).toBe("checked");
       expect(sessionsData.results).toHaveLength(1);
       expect(sessionsData.results[0]).toMatchObject({
@@ -208,7 +212,7 @@ describe("unified MCP search tool", () => {
         name: "search",
         arguments: { scope: "rooms", query: "general" },
       });
-      expect((rooms.structuredContent as any).coverage.scopes.rooms).toBe("unavailable");
+      expect((rooms.structuredContent as SearchPage).coverage.scopes.rooms).toBe("unavailable");
 
       // Legacy agent_search remains 100% backwards-compatible with strict outputSchema
       const legacy = await client.callTool({
@@ -216,7 +220,7 @@ describe("unified MCP search tool", () => {
         arguments: { query: "talkie" },
       });
       expect(legacy.isError).toBeFalsy();
-      expect((legacy.structuredContent as any).candidates[0].handle).toBe("talkie");
+      expect((legacy.structuredContent as SearchPage).candidates[0].handle).toBe("talkie");
     } finally {
       await client.close();
       await server.close();
@@ -283,7 +287,7 @@ describe("unified MCP search tool", () => {
               startWork: "scout ask --on workstation-1 --project /Users/example/private-workspace/scout",
             },
           ],
-        } as any),
+        } as unknown as import("../lib/core/mesh/overview.ts").ScoutMeshOverview),
         readSessionRadar: async () => ({
           schema: OBSERVED_SESSION_RADAR_SCHEMA,
           scannedAt: now,
@@ -329,7 +333,7 @@ describe("unified MCP search tool", () => {
     await Promise.all([server.connect(b), client.connect(a)]);
     try {
       const res = await client.callTool({ name: "search", arguments: {} });
-      const data = res.structuredContent as any;
+      const data = res.structuredContent as SearchPage;
       expect(data.currentDirectory).toBeUndefined();
       const serialized = JSON.stringify(data);
       expect(serialized).not.toContain("PRIVATE TITLE");
@@ -338,9 +342,9 @@ describe("unified MCP search tool", () => {
       expect(serialized).not.toContain("PRIVATE BLOCKER");
       expect(serialized).not.toContain("/Users/example/private-workspace");
 
-      const agy = data.results.find((r: any) => r.kind === "session" && r.harness === "antigravity");
+      const agy = data.results.find((r) => r.kind === "session" && r.harness === "antigravity");
       expect(agy).toMatchObject({ address: null, routable: false, project: "demo" });
-      const codex = data.results.find((r: any) => r.kind === "session" && r.harness === "codex");
+      const codex = data.results.find((r) => r.kind === "session" && r.harness === "codex");
       expect(codex).toMatchObject({ address: "id:reviewer.workstation-1", routable: true, project: "scout" });
     } finally {
       await client.close();
@@ -450,7 +454,7 @@ describe("unified MCP search tool", () => {
         arguments: { query: "website on remote-box" },
       });
       expect(res.isError).toBeFalsy();
-      const data = res.structuredContent as any;
+      const data = res.structuredContent as SearchPage;
       expect(radarCalls).toContain("remote-box");
       expect(data.results[0]).toMatchObject({
         kind: "session",

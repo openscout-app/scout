@@ -150,8 +150,8 @@ describe("OpenCode SQLite store", () => {
     expect(beta).toMatchObject({ transcriptPath: dbPath, parentSessionId: "ses_alpha", size: 0 });
 
     // Both sessions share one file, but each fingerprints its own rows.
-    expect(OpenCodeSource.readStoreState?.(alpha!)).toMatchObject({ size: 3, watchPath: `${dbPath}-wal` });
-    expect(OpenCodeSource.readStoreState?.(beta!)).toMatchObject({ size: 0 });
+    expect(OpenCodeSource.readStoreState?.(alpha)).toMatchObject({ size: 3, watchPath: `${dbPath}-wal` });
+    expect(OpenCodeSource.readStoreState?.(beta)).toMatchObject({ size: 0 });
   });
 
   test("maps user text, reasoning, tool calls, tool results and assistant text", () => {
@@ -161,7 +161,7 @@ describe("OpenCode SQLite store", () => {
     seedTurns(db, "ses_alpha", now - 5_000);
     db.close();
 
-    const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0]!;
+    const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0];
     const events = parse(transcript);
 
     expect(events.map((event) => [event.kind, event.summary])).toEqual([
@@ -194,7 +194,7 @@ describe("OpenCode SQLite store", () => {
     }, now);
     db.close();
 
-    const transcript = OpenCodeSource.findTranscript!("ses_live")!;
+    const transcript = OpenCodeSource.findTranscript("ses_live");
     expect(parse(transcript).map((event) => event.kind)).toEqual(["tool"]);
   });
 
@@ -205,10 +205,10 @@ describe("OpenCode SQLite store", () => {
     db.close();
 
     expect(OpenCodeSource.discoverTranscripts([])).toEqual([]);
-    const found = OpenCodeSource.findTranscript!("ses_archive");
+    const found = OpenCodeSource.findTranscript("ses_archive");
     expect(found).toMatchObject({ sessionId: "ses_archive", transcriptPath: dbPath, cwd: "/fixture/archive" });
-    expect(parse(found!).some((event) => event.summary === "Two fixture files: alpha and beta")).toBe(true);
-    expect(OpenCodeSource.findTranscript!("ses_absent")).toBeNull();
+    expect(parse(found).some((event) => event.summary === "Two fixture files: alpha and beta")).toBe(true);
+    expect(OpenCodeSource.findTranscript("ses_absent")).toBeNull();
   });
 
   test("reads OpenCode 1.x SQLite tables when session_v2 is absent", () => {
@@ -225,7 +225,7 @@ describe("OpenCode SQLite store", () => {
     db.query("INSERT INTO part VALUES ('prt_b', 'msg_b', 'ses_v1', ?, ?, ?)").run(now - 800, now - 700, JSON.stringify({ type: "text", text: "Reply from 1.x" }));
     db.close();
 
-    const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0]!;
+    const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0];
     expect(transcript).toMatchObject({ sessionId: "ses_v1", transcriptPath: dbPath, size: 4 });
     expect(parse(transcript).map((event) => [event.kind, event.summary])).toEqual([
       ["user", "Hello from 1.x"],
@@ -235,7 +235,7 @@ describe("OpenCode SQLite store", () => {
 
   test("keeps the JSON storage tree for older installs and prefers SQLite for a migrated session", () => {
     const now = Date.now();
-    const storageRoot = process.env.OPENSCOUT_TAIL_OPENCODE_STORAGE_ROOT!;
+    const storageRoot = process.env.OPENSCOUT_TAIL_OPENCODE_STORAGE_ROOT;
     const writeJsonSession = (id: string) => {
       mkdirSync(join(storageRoot, "session", "global"), { recursive: true });
       mkdirSync(join(storageRoot, "message", id), { recursive: true });
@@ -249,12 +249,12 @@ describe("OpenCode SQLite store", () => {
     // No database at all: the JSON tree is still read.
     let transcripts = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
     expect(transcripts.map((transcript) => transcript.sessionId)).toEqual(["ses_json"]);
-    const jsonPath = transcripts[0]!.transcriptPath;
+    const jsonPath = transcripts[0].transcriptPath;
     expect(jsonPath.endsWith("ses_json.json")).toBe(true);
-    expect(OpenCodeSource.readStoreState?.(transcripts[0]!)).toBeUndefined();
-    const parsed = OpenCodeSource.parseFile?.(readFileSync(jsonPath, "utf8"), context(transcripts[0]!));
+    expect(OpenCodeSource.readStoreState?.(transcripts[0])).toBeUndefined();
+    const parsed = OpenCodeSource.parseFile?.(readFileSync(jsonPath, "utf8"), context(transcripts[0]));
     expect((Array.isArray(parsed) ? parsed : [])[0]?.summary).toBe("From the JSON tree");
-    expect(OpenCodeSource.findTranscript!("ses_json")?.transcriptPath).toBe(jsonPath);
+    expect(OpenCodeSource.findTranscript("ses_json")?.transcriptPath).toBe(jsonPath);
 
     // The same session migrated into SQLite is read from SQLite only.
     const db = createV2Store(dbPath);
@@ -264,14 +264,14 @@ describe("OpenCode SQLite store", () => {
     transcripts = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
     expect(transcripts).toHaveLength(1);
     expect(transcripts[0]?.transcriptPath).toBe(dbPath);
-    expect(parse(transcripts[0]!)[0]?.summary).toBe("From SQLite");
+    expect(parse(transcripts[0])[0]?.summary).toBe("From SQLite");
   });
 
   test("an unreadable store reports unavailable instead of throwing", () => {
     writeFileSync(dbPath, "not a database");
     expect(OpenCodeSource.discoverTranscripts([])).toEqual([]);
     expect(OpenCodeSource.discoveryAvailability?.()).toBe("unavailable");
-    expect(OpenCodeSource.findTranscript!("ses_any")).toBeNull();
+    expect(OpenCodeSource.findTranscript("ses_any")).toBeNull();
     const transcript: DiscoveredTranscript = {
       source: "opencode", transcriptPath: dbPath, sessionId: "ses_any", cwd: null, project: "", harness: "unattributed", mtimeMs: 0, size: 0,
     };
@@ -315,8 +315,8 @@ describe("OpenCode SQLite store", () => {
     expect(transcripts.map((transcript) => transcript.sessionId)).toEqual(["ses_v2_only", "ses_migrated", "ses_v1_only"]);
     expect(OpenCodeSource.discoveryAvailability?.()).toBe("available");
 
-    const migrated = transcripts.find((transcript) => transcript.sessionId === "ses_migrated")!;
-    const v1Only = transcripts.find((transcript) => transcript.sessionId === "ses_v1_only")!;
+    const migrated = transcripts.find((transcript) => transcript.sessionId === "ses_migrated");
+    const v1Only = transcripts.find((transcript) => transcript.sessionId === "ses_v1_only");
     expect(migrated).toMatchObject({ title: "Migrated v2 title", size: 1 });
     expect(v1Only).toMatchObject({ title: "V1 only title", size: 2 });
 
@@ -324,10 +324,10 @@ describe("OpenCode SQLite store", () => {
     expect(parse(v1Only).map((event) => event.summary)).toEqual(["Preserved v1 turn"]);
     expect(OpenCodeSource.readStoreState?.(v1Only)).toMatchObject({ size: 2 });
 
-    const foundV1 = OpenCodeSource.findTranscript!("ses_v1_archive");
+    const foundV1 = OpenCodeSource.findTranscript("ses_v1_archive");
     expect(foundV1).toMatchObject({ sessionId: "ses_v1_archive", title: "V1 archive", size: 2 });
-    expect(parse(foundV1!).map((event) => event.summary)).toEqual(["Archived v1 turn"]);
-    expect(OpenCodeSource.findTranscript!("ses_migrated")).toMatchObject({ title: "Migrated v2 title", size: 1 });
+    expect(parse(foundV1).map((event) => event.summary)).toEqual(["Archived v1 turn"]);
+    expect(OpenCodeSource.findTranscript("ses_migrated")).toMatchObject({ title: "Migrated v2 title", size: 1 });
   });
 
   test("v2 discovery ranks sessions by effective turn activity before applying SQL LIMIT", () => {
@@ -398,8 +398,8 @@ describe("OpenCode SQLite store", () => {
     db.close();
 
     const discovered = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
-    const alpha = discovered.find((transcript) => transcript.sessionId === "ses_alpha")!;
-    const beta = discovered.find((transcript) => transcript.sessionId === "ses_beta")!;
+    const alpha = discovered.find((transcript) => transcript.sessionId === "ses_alpha");
+    const beta = discovered.find((transcript) => transcript.sessionId === "ses_beta");
     expect(alpha.transcriptPath).toBe(beta.transcriptPath);
 
     // Install an active watcher ONLY for Alpha.
@@ -504,7 +504,7 @@ describe("OpenCode SQLite store", () => {
     addRow(db, "ses_memo", "msg_m1", 1, "user", { text: "Memo survives contention", time: { created: now } }, now);
 
     try {
-      const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0]!;
+      const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0];
       let parseCalls = 0;
       const contentiousSource = {
         ...OpenCodeSource,
@@ -514,12 +514,12 @@ describe("OpenCode SQLite store", () => {
             // Fingerprint already succeeded; hold an exclusive lock during the turn read.
             db.exec("BEGIN EXCLUSIVE");
             try {
-              return OpenCodeSource.parseFile!(text, ctx);
+              return OpenCodeSource.parseFile(text, ctx);
             } finally {
               db.exec("ROLLBACK");
             }
           }
-          return OpenCodeSource.parseFile!(text, ctx);
+          return OpenCodeSource.parseFile(text, ctx);
         },
       };
 
@@ -581,8 +581,8 @@ describe("OpenCode SQLite store", () => {
 
     try {
       const discovered = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
-      const transcriptA = discovered.find((transcript) => transcript.sessionId === "ses_reconcile_a")!;
-      const transcriptB = discovered.find((transcript) => transcript.sessionId === "ses_reconcile_b")!;
+      const transcriptA = discovered.find((transcript) => transcript.sessionId === "ses_reconcile_a");
+      const transcriptB = discovered.find((transcript) => transcript.sessionId === "ses_reconcile_b");
 
       // Case 1: fingerprint succeeds during seedTail, then turn read hits SQLITE_BUSY.
       let parseCallsA = 0;
@@ -593,12 +593,12 @@ describe("OpenCode SQLite store", () => {
           if (parseCallsA === 1) {
             db.exec("BEGIN EXCLUSIVE");
             try {
-              return OpenCodeSource.parseFile!(text, ctx);
+              return OpenCodeSource.parseFile(text, ctx);
             } finally {
               db.exec("ROLLBACK");
             }
           }
-          return OpenCodeSource.parseFile!(text, ctx);
+          return OpenCodeSource.parseFile(text, ctx);
         },
       };
 
@@ -682,7 +682,7 @@ describe("OpenCode SQLite store", () => {
     addRow(db, "ses_hist_merge", "msg_hm1", 1, "user", { text: "Opening turn", time: { created: now } }, now);
 
     try {
-      const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0]!;
+      const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0];
       const key = await tail.installWatcher({
         source: OpenCodeSource,
         process: context(transcript).process,
@@ -728,8 +728,8 @@ describe("OpenCode SQLite store", () => {
     addRow(db, "ses_beta", "msg_b1", 1, "user", { text: "Beta asks", time: { created: now } }, now);
 
     const discovered = await OpenCodeTailSource.discoverTranscripts([]);
-    const alpha = discovered.find((transcript) => transcript.sessionId === "ses_alpha")!;
-    const beta = discovered.find((transcript) => transcript.sessionId === "ses_beta")!;
+    const alpha = discovered.find((transcript) => transcript.sessionId === "ses_alpha");
+    const beta = discovered.find((transcript) => transcript.sessionId === "ses_beta");
     expect(await OpenCodeTailSource.discoverTranscripts([])).toEqual(discovered);
     const proc = context(alpha).process;
     const alphaKey = await tail.installWatcher({ source: OpenCodeTailSource, process: proc, transcript: alpha });
@@ -754,7 +754,7 @@ describe("OpenCode SQLite store", () => {
     expect(tail.snapshotSessionEvents("ses_beta", "opencode", 50).map((event) => event.summary)).toEqual(["Beta asks"]);
     // A same-count rewrite must invalidate the cached page and fingerprint.
     addRow(db, "ses_beta", "msg_b1", 1, "user", { text: "Updated" }, now + 100);
-    expect(await OpenCodeTailSource.readStoreState!(beta)).toMatchObject({ size: 1, mtimeMs: now + 100 });
+    expect(await OpenCodeTailSource.readStoreState(beta)).toMatchObject({ size: 1, mtimeMs: now + 100 });
     expect((await OpenCodeTailSource.discoverTranscripts([]))[0]?.sessionId).toBe("ses_beta");
     db.close();
   });

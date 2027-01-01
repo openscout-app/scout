@@ -1,4 +1,7 @@
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { normalize, sep } from "node:path";
+import type { ObservedHarnessSourceRef } from "../protocol/primitives.js";
+import { isRecord as isObject, stringValue } from "../protocol/normalizer.js";
 
 export const DEFAULT_JSONL_CHUNK_BYTES = 64 * 1024;
 export const DEFAULT_MAX_JSONL_LINE_BYTES = 512 * 1024;
@@ -114,8 +117,8 @@ function isAsciiWhitespace(byte: number): boolean {
 function trimBufferSlice(buf: Buffer): Buffer {
   let start = 0;
   let end = buf.length;
-  while (start < end && isAsciiWhitespace(buf[start]!)) start += 1;
-  while (end > start && isAsciiWhitespace(buf[end - 1]!)) end -= 1;
+  while (start < end && isAsciiWhitespace(buf[start])) start += 1;
+  while (end > start && isAsciiWhitespace(buf[end - 1])) end -= 1;
   return start === 0 && end === buf.length ? buf : buf.subarray(start, end);
 }
 
@@ -356,7 +359,7 @@ export function hasUnescapedToken(buf: Buffer, token: Buffer): boolean {
 
 export function hasAnyBuffer(buf: Buffer, tokens: readonly Buffer[]): boolean {
   for (let i = 0; i < tokens.length; i += 1) {
-    if (buf.indexOf(tokens[i]!) !== -1) return true;
+    if (buf.indexOf(tokens[i]) !== -1) return true;
   }
   return false;
 }
@@ -467,7 +470,7 @@ export function scanJsonHeaderFields(
   const result: JsonHeaderFields = {};
   const limit = Math.min(buf.length, maxScanBytes);
   let i = 0;
-  while (i < limit && isAsciiWhitespace(buf[i]!)) i += 1;
+  while (i < limit && isAsciiWhitespace(buf[i])) i += 1;
   if (i >= limit || buf[i] !== 0x7b) return result;
 
   let depth = 0;
@@ -476,7 +479,7 @@ export function scanJsonHeaderFields(
   let expectingValue = false;
 
   while (i < limit) {
-    const b = buf[i]!;
+    const b = buf[i];
     if (b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a) {
       i += 1;
       continue;
@@ -548,7 +551,7 @@ export function scanJsonHeaderFields(
       let hasEscape = false;
       let closed = false;
       while (pos < limit) {
-        const ch = buf[pos]!;
+        const ch = buf[pos];
         if (ch === 0x5c) {
           hasEscape = true;
           pos += 2;
@@ -629,16 +632,16 @@ export function extractJsonStringProperty(buf: Buffer, keyToken: Buffer): string
     offset = idx + keyToken.length;
     if (idx > 0 && buf[idx - 1] === 0x5c) continue;
     let pos = offset;
-    while (pos < buf.length && isAsciiWhitespace(buf[pos]!)) pos += 1;
+    while (pos < buf.length && isAsciiWhitespace(buf[pos])) pos += 1;
     if (pos >= buf.length || buf[pos] !== 0x3a) continue;
     pos += 1;
-    while (pos < buf.length && isAsciiWhitespace(buf[pos]!)) pos += 1;
+    while (pos < buf.length && isAsciiWhitespace(buf[pos])) pos += 1;
     if (pos >= buf.length || buf[pos] !== 0x22) continue;
     const strStart = pos + 1;
     let strEnd = strStart;
     let hasEscape = false;
     while (strEnd < buf.length) {
-      const b = buf[strEnd]!;
+      const b = buf[strEnd];
       if (b === 0x5c) {
         hasEscape = true;
         strEnd += 2;
@@ -663,4 +666,85 @@ export function extractJsonStringProperty(buf: Buffer, keyToken: Buffer): string
     }
     return undefined;
   }
+}
+
+export { isObject, stringValue };
+
+export function stableSegment(value: string): string {
+  return value.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "unknown";
+}
+
+export function sourceRefId(kind: string, value: string): string {
+  return `${kind}:${stableSegment(value)}`;
+}
+
+export function statIsDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function statIsFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function statMtimeMs(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+export function readText(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+export function readJsonObject(path: string): Record<string, unknown> | null {
+  const raw = readText(path);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizePathForCompare(path: string): string {
+  return normalize(path).replace(/[\\/]+$/u, "");
+}
+
+export function pathContains(left: string, right: string): boolean {
+  const a = normalizePathForCompare(left);
+  const b = normalizePathForCompare(right);
+  return a === b || a.startsWith(`${b}${sep}`) || b.startsWith(`${a}${sep}`);
+}
+
+export function appendSourceRef(
+  sourceRefs: ObservedHarnessSourceRef[],
+  seen: Set<string>,
+  sourceRef: ObservedHarnessSourceRef,
+): void {
+  if (seen.has(sourceRef.id)) return;
+  seen.add(sourceRef.id);
+  sourceRefs.push(sourceRef);
+}
+
+export function firstString(record: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = stringValue(record[key]);
+    if (value) return value;
+  }
+  return undefined;
 }

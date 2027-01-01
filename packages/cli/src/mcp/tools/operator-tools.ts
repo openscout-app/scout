@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 import { resolve } from "node:path";
 import { createTextContent } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
@@ -93,7 +94,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       ...(input.project ? { project: input.project } : {}),
       sender: {
         name: input.senderName?.trim() || caller?.actorId || ctx.call().env.OPENSCOUT_AGENT?.trim() || "Scout",
-        ...((caller?.actorId || ctx.call().env.OPENSCOUT_AGENT?.trim()) ? { agentId: (caller?.actorId || ctx.call().env.OPENSCOUT_AGENT?.trim())! } : {}),
+        ...((caller?.actorId || ctx.call().env.OPENSCOUT_AGENT?.trim()) ? { agentId: (caller?.actorId || ctx.call().env.OPENSCOUT_AGENT?.trim()) } : {}),
       },
       ...(input.target ? { target: input.target } : {}),
       ...(input.payload ? { payload: input.payload } : {}),
@@ -147,7 +148,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       throw new Error("show requires either `path` or `paths`");
     }
     const currentDirectory = callerDirectory(input);
-    const rawPaths = input.paths && input.paths.length > 0 ? input.paths : [input.path!];
+    const rawPaths = input.paths && input.paths.length > 0 ? input.paths : [required(input.path, "path")];
     const resolved = await resolveShowInputs({
       paths: rawPaths,
       cwd: currentDirectory,

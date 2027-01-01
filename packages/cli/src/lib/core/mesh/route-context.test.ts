@@ -1,3 +1,4 @@
+import { required } from "../../shared/errors.ts";
 import { expect, test } from "bun:test";
 import type { NodeDefinition } from "@openscout/protocol";
 import type { MeshNodeStateReport } from "@openscout/runtime/mesh";
@@ -7,7 +8,7 @@ const node = { id: "mini-id", name: "mini", hostName: "mini.local" } as NodeDefi
 function fixture(address: string | null = "sess.0123456789abcdef0123@mini"): RouteContextDeps {
   const report: MeshNodeStateReport = {
     kind: "mesh-node-state", version: 1, nodeId: node.id, meshId: null, name: node.name,
-    hostName: node.hostName!, capabilities: [], observedAt: 123,
+    hostName: required(node.hostName, "node"), capabilities: [], observedAt: 123,
     workload: { total: 2, working: 1, available: 1, offline: 0, truncated: false },
     roster: [
       { id: "a", title: "Reviewer", role: null, projectRoot: "/scout", state: "working", statusLabel: "working", lastSeenAt: 123 },
@@ -25,7 +26,7 @@ function fixture(address: string | null = "sess.0123456789abcdef0123@mini"): Rou
 
 test("one read retains distinct sessions, grounded remote addresses and payload evidence", async () => {
   const result = await loadRouteContext({ query: "permissions", machine: "mini" }, fixture());
-  const machine = result.machines[0]!;
+  const machine = result.machines[0];
   if (machine.status !== "available") throw new Error("missing machine");
   expect(machine.candidates[0]?.id).toBe("a");
   expect(machine.candidates[0]?.matchedTerms).toEqual(["permissions"]);
@@ -39,7 +40,7 @@ test("one read retains distinct sessions, grounded remote addresses and payload 
 test("older, malformed and wrong-authority addresses never produce a continuation", async () => {
   for (const address of [null, "native-id", "sess.0123456789abcdef0123@archie"]) {
     const result = await loadRouteContext({ query: "reviewer" }, fixture(address));
-    const machine = result.machines[0]!;
+    const machine = result.machines[0];
     if (machine.status !== "available") throw new Error("missing machine");
     expect(machine.candidates[0]?.sessions[0]?.continuation).toBeNull();
   }
@@ -51,15 +52,15 @@ test("cardless sessions expose the same grounded continuation and work evidence"
     const read = deps.live;
     deps.live = async (scope) => {
       const result = await read(scope);
-      const machine = result.machines[0]!;
+      const machine = result.machines[0];
       if (machine.status === "ok") machine.report.roster = [];
       return result;
     };
     const result = await loadRouteContext({ query: "permissions", machine: "mini", projectRoot: "/scout", agentId: "a" }, deps);
-    const machine = result.machines[0]!;
+    const machine = result.machines[0];
     if (machine.status !== "available") throw new Error("missing machine");
     expect(machine.candidates).toEqual([]);
-    const session = machine.unlinkedSessions[0]!;
+    const session = machine.unlinkedSessions[0];
     expect(session.matchedTerms).toEqual(["permissions"]);
     expect(session.work[0]?.id).toBe("w");
     expect(session.continuation).toEqual(address?.endsWith("@mini") ? { to: `session:${address}` } : null);
@@ -72,7 +73,7 @@ test("scope is sent upstream and enforced against old peers ignoring filters", a
   deps.live = async (scope) => { expect(scope).toEqual({ machine: "mini", projectRoot: "/scout", agentId: "a" }); return read(scope); };
   deps.history = (_query, scope) => { expect(scope).toEqual({ nodeIds: ["mini-id"], projectRoot: "/scout", agentId: "a" }); return []; };
   const result = await loadRouteContext({ query: "permissions", machine: "mini", projectRoot: "/scout", agentId: "a" }, deps);
-  const machine = result.machines[0]!;
+  const machine = result.machines[0];
   if (machine.status !== "available") throw new Error("missing machine");
   expect(machine.candidates.map((c) => c.id)).toEqual(["a"]);
   // Preserve the source total so the reader sees that this was a bounded view.
@@ -96,13 +97,13 @@ test("duplicate machine matches and truncated coverage remain visible", async ()
   const read = deps.live;
   deps.live = async (scope) => {
     const result = await read(scope);
-    const first = result.machines[0]!;
+    const first = result.machines[0];
     if (first.status === "ok") first.report.sessions.truncated = true;
     return { ...result, machines: [first, { node, nodeId: "mini-2", nodeName: "mini", local: false, status: "unavailable", error: "no answer" }] };
   };
   const result = await loadRouteContext({ query: "permissions", machine: "mini" }, deps);
   expect(result.machines).toHaveLength(2);
-  const first = result.machines[0]!;
+  const first = result.machines[0];
   if (first.status !== "available") throw new Error("missing machine");
   expect(first.coverage.sessions.truncated).toBe(true);
   expect(result.machines[1]?.status).toBe("unavailable");

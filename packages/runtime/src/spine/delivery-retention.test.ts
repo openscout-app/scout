@@ -27,9 +27,9 @@ const kernels: SpineKernel[] = [];
 
 afterEach(() => {
   while (kernels.length) {
-    try { kernels.pop()!.close(); } catch {}
+    try { kernels.pop().close(); } catch {}
   }
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) rmSync(dirs.pop(), { recursive: true, force: true });
 });
 
 function createKernel(): { kernel: SpineKernel; path: string } {
@@ -143,7 +143,7 @@ describe("Spine delivery retention", () => {
     deliveryPut(kernel, "del_a", "running", OLD);
     deliveryPut(kernel, "del_a", "completed", OLD + 1);
     deliveryPut(kernel, "del_keep", "pending", OLD);
-    const head = kernel.reader.changes({ after: 0, limit: 100 }).changes.at(-1)!.seq;
+    const head = kernel.reader.changes({ after: 0, limit: 100 }).changes.at(-1).seq;
     const heads: number[] = [];
     kernel.writer.subscribeHead((seq) => heads.push(seq));
 
@@ -151,7 +151,7 @@ describe("Spine delivery retention", () => {
     const after = kernel.reader.changes({ after: head, limit: 100 }).changes;
     expect(after).toHaveLength(1);
     expect(after[0]).toMatchObject({ coll: "delivery", id: "del_a", op: "del", rev: 3 });
-    expect(heads).toEqual([after[0]!.seq]);
+    expect(heads).toEqual([after[0].seq]);
     expect(kernel.reader.get("delivery", "del_a").record).toBeNull();
 
     // A later write to the same id continues from the tombstone's rev.

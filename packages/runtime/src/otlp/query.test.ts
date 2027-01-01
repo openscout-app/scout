@@ -191,9 +191,9 @@ describe("OTLP query & store aggregation helpers", () => {
     const sessions = listObservedSessions(records);
     expect(sessions).toHaveLength(2);
     // Sorted by most recent activity first
-    expect(sessions[0]!.id).toBe("codex-sess-1");
-    expect(sessions[0]!.harness).toBe("codex");
-    expect(sessions[0]!.tokens).toEqual({
+    expect(sessions[0].id).toBe("codex-sess-1");
+    expect(sessions[0].harness).toBe("codex");
+    expect(sessions[0].tokens).toEqual({
       input: 800,
       output: 200,
       cacheRead: 0,
@@ -201,16 +201,16 @@ describe("OTLP query & store aggregation helpers", () => {
       reasoning: 150,
       total: 1150,
     });
-    expect(sessions[0]!.costUsd).toBe(0.05); // delta: 0.02 + 0.03
-    expect(sessions[0]!.toolCalls).toBe(1);
-    expect(sessions[0]!.toolErrors).toBe(1);
-    expect(sessions[0]!.errorSpans).toBe(1);
-    expect(sessions[0]!.models).toEqual(["gpt-5.4"]);
+    expect(sessions[0].costUsd).toBe(0.05); // delta: 0.02 + 0.03
+    expect(sessions[0].toolCalls).toBe(1);
+    expect(sessions[0].toolErrors).toBe(1);
+    expect(sessions[0].errorSpans).toBe(1);
+    expect(sessions[0].models).toEqual(["gpt-5.4"]);
 
-    expect(sessions[1]!.id).toBe("claude-sess-1");
-    expect(sessions[1]!.harness).toBe("claude");
-    expect(sessions[1]!.pid).toBe(4242);
-    expect(sessions[1]!.tokens).toEqual({
+    expect(sessions[1].id).toBe("claude-sess-1");
+    expect(sessions[1].harness).toBe("claude");
+    expect(sessions[1].pid).toBe(4242);
+    expect(sessions[1].tokens).toEqual({
       input: 1200,
       output: 300,
       cacheRead: 500,
@@ -218,10 +218,10 @@ describe("OTLP query & store aggregation helpers", () => {
       reasoning: 0,
       total: 2000,
     });
-    expect(sessions[1]!.costUsd).toBe(0.09); // cumulative: max(0.04, 0.09)
-    expect(sessions[1]!.toolCalls).toBe(2);
-    expect(sessions[1]!.toolErrors).toBe(1);
-    expect(sessions[1]!.models).toEqual(["claude-sonnet-4-6"]);
+    expect(sessions[1].costUsd).toBe(0.09); // cumulative: max(0.04, 0.09)
+    expect(sessions[1].toolCalls).toBe(2);
+    expect(sessions[1].toolErrors).toBe(1);
+    expect(sessions[1].models).toEqual(["claude-sonnet-4-6"]);
   });
 
   test("aggregates per-harness counts, tokens, cost, and tool metrics", () => {
@@ -234,8 +234,8 @@ describe("OTLP query & store aggregation helpers", () => {
 
     const aggregates = aggregateByHarness(records);
     expect(aggregates).toHaveLength(2);
-    const codex = aggregates.find((a) => a.harness === "codex")!;
-    const claude = aggregates.find((a) => a.harness === "claude")!;
+    const codex = aggregates.find((a) => a.harness === "codex");
+    const claude = aggregates.find((a) => a.harness === "claude");
 
     expect(codex.sessionCount).toBe(1);
     expect(codex.tokensTotal).toBe(1150);
@@ -264,17 +264,17 @@ describe("OTLP query & store aggregation helpers", () => {
 
     const claudeEvents = store.querySessionEvents("claude-sess-1", { limit: 10 });
     expect(claudeEvents).toHaveLength(5);
-    expect(claudeEvents[0]!.eventName).toBe("claude_code.api_request");
-    expect(claudeEvents[0]!.tokens).toEqual({ input: 1200, output: 300, cacheRead: 500 });
+    expect(claudeEvents[0].eventName).toBe("claude_code.api_request");
+    expect(claudeEvents[0].tokens).toEqual({ input: 1200, output: 300, cacheRead: 500 });
     const editEvent = claudeEvents.find((e) => e.toolName === "Edit");
     expect(editEvent).toBeDefined();
-    expect(editEvent!.isError).toBe(true);
-    expect(editEvent!.errorType).toBe("permission_denied");
+    expect(editEvent.isError).toBe(true);
+    expect(editEvent.errorType).toBe("permission_denied");
 
     const codexTracesOnly = querySessionEvents(store.listRecent(), "codex-sess-1", { signals: ["traces"] });
     expect(codexTracesOnly).toHaveLength(1);
-    expect(codexTracesOnly[0]!.toolName).toBe("shell");
-    expect(codexTracesOnly[0]!.durationMs).toBe(300);
-    expect(codexTracesOnly[0]!.isError).toBe(true);
+    expect(codexTracesOnly[0].toolName).toBe("shell");
+    expect(codexTracesOnly[0].durationMs).toBe(300);
+    expect(codexTracesOnly[0].isError).toBe(true);
   });
 });

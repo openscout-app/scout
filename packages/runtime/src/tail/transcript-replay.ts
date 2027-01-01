@@ -141,7 +141,7 @@ async function continueReplay(
 
   const spans = splitLineSpans(appended.bytes, appended.bytesStart, kept.resume.anchor.length);
   const inherited = inheritedModels(request, kept.lines);
-  const parsed = parseLines(request, spans, kept.lines.at(-1)!.sequence + 1, kept.parserState);
+  const parsed = parseLines(request, spans, kept.lines[kept.lines.length - 1].sequence + 1, kept.parserState);
   if (!parsed) return null;
   const lines = [...kept.lines, ...parsed];
 
@@ -198,16 +198,16 @@ async function readReplay(
 
     const parserState: Record<string, unknown> = {};
     const parsed = parseLines(request, windowed, 0, parserState);
-    const events = parsed ? null : parseWithoutKeeping(request, windowed);
+    const events = parsed ? [] : parseWithoutKeeping(request, windowed);
     const enough = parsed
       ? windowSuffices(request, parsed, 0, file.size, lineLimit, readBytes)
-      : eventsSuffice(request, events!, windowed.length, file.size, lineLimit, readBytes);
+      : eventsSuffice(request, events, windowed.length, file.size, lineLimit, readBytes);
     const wider = enough ? null : widerWindow(request, lineLimit, readBytes);
     if (wider) {
       ({ lineLimit, readBytes } = wider);
       continue;
     }
-    if (!parsed) return { events: events!, kept: null };
+    if (!parsed) return { events, kept: null };
     const resume = resumeAfter(bytes, bytesStart);
     return finishReplay(request, file, {
       window: parsed,
@@ -290,7 +290,7 @@ function windowStart(lines: readonly ReplayLine[], size: number, lineLimit: numb
     let high = lines.length;
     while (low < high) {
       const middle = (low + high) >> 1;
-      if (lines[middle]!.start > byteFrom) high = middle;
+      if (lines[middle].start > byteFrom) high = middle;
       else low = middle + 1;
     }
   }
@@ -309,7 +309,7 @@ function windowSuffices(
   if (quota === null || (readBytes >= size && lines.length - from < lineLimit)) return true;
   let matching = 0;
   for (let index = lines.length - 1; index >= from; index -= 1) {
-    if (lines[index]!.event && ++matching >= quota) return true;
+    if (lines[index].event && ++matching >= quota) return true;
   }
   return false;
 }
@@ -370,7 +370,7 @@ function parseLine(
     end: span.end,
     sequence,
     event: event ? wantedEvent(request, event) : null,
-    named: model ? { model, sessionId: event!.sessionId } : null,
+    named: model ? { model, sessionId: event.sessionId } : null,
     leansOn,
   };
 }
@@ -390,6 +390,7 @@ async function alignWindow(
   lines: readonly ReplayLine[],
   inherited: (event: TailEvent) => string | null,
 ): Promise<ReplayLine[] | null> {
+  if (!request.source.atLineOffset) return null;
   const first = lines[0]?.sequence ?? 0;
   const aligned: ReplayLine[] = [];
   for (const [index, kept] of lines.entries()) {
@@ -407,7 +408,7 @@ async function alignWindow(
       line = alone;
     }
     const event = line.event
-      ? request.source.atLineOffset!(line.event, index, { ...request.context, lineOffset: index })
+      ? request.source.atLineOffset(line.event, index, { ...request.context, lineOffset: index })
       : null;
     aligned.push(event === line.event ? line : { ...line, event });
   }
@@ -452,7 +453,7 @@ function applyModels(
 /** Parsing records the newest model a transcript names; a kept line has to do the same. */
 function noteNewestModel(request: TranscriptReplayRequest, lines: readonly ReplayLine[]): void {
   for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const named = lines[index]!.named;
+    const named = lines[index].named;
     if (!named) continue;
     rememberTranscriptModel(request.source.name, named.sessionId, named.model, request.context.transcript);
     return;

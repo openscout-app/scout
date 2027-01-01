@@ -64,7 +64,7 @@ async function config(args: string[], json = false): Promise<string> {
   return lines.join("\n");
 }
 
-function readChangeLog(): Array<Record<string, any>> {
+function readChangeLog(): Array<Record<string, unknown>> {
   const path = join(home, "settings-changes.jsonl");
   if (!existsSync(path)) return [];
   return readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));

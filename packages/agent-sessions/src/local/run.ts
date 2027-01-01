@@ -223,14 +223,14 @@ export async function run(options: RunOptions): Promise<RunResult> {
     for (const name of caps.apiKeyEnv) env[name] = "";
   }
 
-  const ownCwd = options.cwd ? null : await mkdtemp(join(tmpdir(), "scout-run-"));
+  const cwd = options.cwd ?? await mkdtemp(join(tmpdir(), "scout-run-"));
   const sessionId = `run-${randomUUID()}`;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let client: Awaited<ReturnType<typeof createLocalAgentClient>> | undefined;
   try {
     client = await createLocalAgentClient({
       harness,
-      cwd: options.cwd ?? ownCwd!,
+      cwd,
       sessionId,
       env,
       ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
@@ -264,6 +264,6 @@ export async function run(options: RunOptions): Promise<RunResult> {
   } finally {
     await client?.close().catch(() => undefined);
     if (harness === "codex") await removeLocalCodexSessionFiles(sessionId).catch(() => undefined);
-    if (ownCwd) await rm(ownCwd, { recursive: true, force: true }).catch(() => undefined);
+    if (options.cwd == null) await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
   }
 }

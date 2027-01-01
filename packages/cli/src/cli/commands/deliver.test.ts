@@ -20,7 +20,7 @@ function makeContext(mode: "plain" | "json" = "json") {
     output: {
       mode,
       writeText: (text: string) => { lastText += `${text}\n`; },
-      writeValue: (value: unknown, render?: (v: any) => string) => {
+      writeValue: <T>(value: T, render?: (v: T) => string) => {
         lastValue = value;
         lastText += mode === "json" ? `${JSON.stringify(value)}\n` : `${render ? render(value) : String(value)}\n`;
       },

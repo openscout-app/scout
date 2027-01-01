@@ -20,7 +20,7 @@ test("the window tools list, place, distribute and undo", async () => {
   const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
   try {
     const listed = await call("scua_wm_windows", { query: "safari" }) as { content: Array<{ text: string }> };
-    expect(JSON.parse(listed.content[0]!.text).windows).toEqual([window]);
+    expect(JSON.parse(listed.content[0].text).windows).toEqual([window]);
     await call("scua_wm_place", { query: "safari", slot: "left" });
     await call("scua_wm_distribute", { windowIds: [9, 7], region: "right" });
     await call("scua_wm_undo", {});

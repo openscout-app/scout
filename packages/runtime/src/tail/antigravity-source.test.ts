@@ -52,7 +52,7 @@ test("Antigravity discovery and history preserve native identity across conversa
       ["user", "Question", 7], ["tool", "list_files", 7], ["assistant", "Answer", 7], ["user", "Question", 7],
     ]);
     expect(b?.events[0].pid).toBeLessThan(0);
-    const resumed = { ...discovery, processes: [{ ...processes[0]!, pid: 9, nativeSessionId: second }] };
+    const resumed = { ...discovery, processes: [{ ...processes[0], pid: 9, nativeSessionId: second }] };
     expect((await readTailEventsForSession(second, { discovery: resumed }))?.events[0]?.pid).toBe(9);
     expect((await readTailEventsForSession(first, { discovery: resumed }))?.events[0]?.pid).toBeLessThan(0);
     expect(JSON.stringify(a?.events)).not.toContain("private");
@@ -73,7 +73,7 @@ test("Antigravity discovery and history preserve native identity across conversa
       __testing.clearWatchers();
     }
     await __testing.refreshDiscovery([{ ...AntigravitySource, discoverProcesses: () => processes }]);
-    const reply = a!.events.at(-1)!;
+    const reply = a.events.at(-1);
     __testing.pushEvent({ ...reply, id: "hidden", ts: reply.ts + 1, source: "codex", kind: "tool" });
     expect((await caller.tail.recent({ plain: true, limit: 1 })).events).toEqual([]);
     const visible = await caller.tail.recent({ plain: true, limit: 1, transcripts: true });
@@ -288,7 +288,7 @@ test("live Tail and history pair parallel Antigravity calls across a watcher res
       + line(8, { type: "PLANNER_RESPONSE", tool_calls: [planner.tool_calls[1]] })
       + line(9, result("Showing lines 2-5 of 10\nAPI_TOKEN=fixture-unregistered-secret\nfile body")));
     await __testing.pumpWatcher(watcher);
-    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    const history = (await readTailEventsForSession(sessionId, { discovery })).events;
     const [message, command, file, finished, failed] = history;
     expect(history.map(e => e.kind)).toEqual(["assistant", "tool", "tool", "tool-result", "tool-result",
       "assistant", "tool", "tool", "tool-result", "tool-result", "tool", "tool-result"]);
@@ -308,9 +308,9 @@ test("live Tail and history pair parallel Antigravity calls across a watcher res
     expect(history[9]?.raw).not.toHaveProperty("tool_use_id");
     expect(live.map(e => [e.id, e.summary])).toEqual(history.slice(3).map(e => [e.id, e.summary]));
     expect(JSON.stringify(history)).not.toContain("private");
-    __testing.pushEvent(message!);
-    __testing.pushEvent(command!);
-    __testing.pushEvent(file!);
+    __testing.pushEvent(message);
+    __testing.pushEvent(command);
+    __testing.pushEvent(file);
     const recent = await brokerRouter.createCaller({}).tail.recent({ sources: ["antigravity"], limit: 20 });
     expect(recent.events.map(e => e.id)).toEqual(history.map(e => e.id));
   } finally {
@@ -365,7 +365,7 @@ test("long Antigravity assistant replies preserve full raw.content instead of tr
   };
   try {
     writeFileSync(path, lines);
-    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    const history = (await readTailEventsForSession(sessionId, { discovery })).events;
     const reply = history.find((e) => e.kind === "assistant");
     const toolResult = history.find((e) => e.kind === "tool-result");
     const replyContent = (reply?.raw as { content?: string } | undefined)?.content ?? "";
@@ -440,7 +440,7 @@ test("expands Antigravity @[Quote] pills from Picked element accessible name met
   };
   try {
     writeFileSync(path, lines);
-    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    const history = (await readTailEventsForSession(sessionId, { discovery })).events;
     expect(history).toHaveLength(3);
     expect(history[0]?.summary).toBe(
       "> TypeError: cannot read properties of undefined (reading 'sessions')\nCan you explain why this failed?",
@@ -536,7 +536,7 @@ test("hardens Antigravity @[Quote] expansion against empty names, positional hol
 
   try {
     writeFileSync(path, lines);
-    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    const history = (await readTailEventsForSession(sessionId, { discovery })).events;
     expect(history).toHaveLength(3);
 
     const firstContent = (history[0]?.raw as { content?: string })?.content ?? "";
@@ -616,7 +616,7 @@ test("redacts registered secrets spanning 64,000-char and 1,000-char truncation 
 
   try {
     writeFileSync(path, lines);
-    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    const history = (await readTailEventsForSession(sessionId, { discovery })).events;
     expect(history).toHaveLength(2);
 
     const assistantContent = (history[0]?.raw as { content?: string })?.content ?? "";

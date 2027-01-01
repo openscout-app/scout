@@ -142,8 +142,7 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
 
       // 4. GET /v1/changes
       if (method === "GET" && pathname === "/v1/changes") {
-        const afterParam = url.searchParams.get("after");
-        const after = afterParam === null ? 0 : parseOptionalInt(afterParam, "after")!;
+        const after = parseOptionalInt(url.searchParams.get("after"), "after") ?? 0;
         const limit = parseOptionalInt(url.searchParams.get("limit"), "limit");
         const maxBytes = parseOptionalInt(url.searchParams.get("maxBytes"), "maxBytes");
         const headerStore = parseStoreHeader(request.headers.get("scout-store"));
@@ -226,13 +225,13 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
       if (method === "GET" && pathname.startsWith("/v1/")) {
         const segments = pathname.slice("/v1/".length).split("/").filter(Boolean);
         if (segments.length === 1 || segments.length === 2) {
-          const collectionSegment = decodePathSegment(segments[0]!);
+          const collectionSegment = decodePathSegment(segments[0]);
           const collection = (segments.length === 1 && collectionSegment === "node")
             ? null
             : resolveSpineCollection(collectionSegment);
           if (collection && (allowV2 || SPINE_V1_COLLECTIONS.some(c => c === collection))) {
             if (segments.length === 2) {
-              const id = decodePathSegment(segments[1]!);
+              const id = decodePathSegment(segments[1]);
               const hydrateBlob = url.searchParams.get("hydrate") === "1"
                 || url.searchParams.get("hydrate") === "true";
               const point = deps.reader.get(collection, id, { hydrateBlob });
@@ -363,7 +362,7 @@ export function isSpineRoutePath(pathname: string, allowV2 = false): boolean {
   const segments = clean.slice("/v1/".length).split("/").filter(Boolean);
   if (segments.length < 1 || segments.length > 2) return false;
   try {
-    const first = decodeURIComponent(segments[0]!);
+    const first = decodeURIComponent(segments[0]);
     // Reserve bare `/v1/node` for the public signed node card in broker-http-router.ts.
     if (segments.length === 1 && first === "node") return false;
     const collection = resolveSpineCollection(first);

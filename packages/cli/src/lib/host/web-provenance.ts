@@ -169,7 +169,7 @@ export async function readWebServerStatus(deps: WebProvenanceDeps): Promise<WebS
     observedBy: control ? "runtime" : "process-table",
     url: control?.webUrl ?? `http://127.0.0.1:${port}`,
     port,
-    pid: control ? control.pid : web.processes.length === 1 ? web.processes[0]!.pid : null,
+    pid: control ? control.pid : web.processes.length === 1 ? web.processes[0].pid : null,
     managed: control?.managed ?? null,
     provenance: details.provenance,
     entry: details.entry,

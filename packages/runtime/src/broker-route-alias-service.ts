@@ -126,7 +126,7 @@ function inferProjectRoot(snapshot: RuntimeSnapshot, directory: string): string 
       { candidates: roots },
     );
   }
-  const longest = matches[0]!;
+  const longest = matches[0];
   if (matches.filter((candidate) => candidate.length === longest.length).length > 1) {
     throw new BrokerRouteAliasError(
       "ambiguous_alias_scope",
@@ -413,7 +413,7 @@ export class BrokerRouteAliasService {
     }
     return {
       ownerRealmId: this.options.ownerRealmId,
-      projectKey: projectKey!,
+      projectKey: projectKey,
       projectRoot,
       nodeId,
     };
@@ -431,10 +431,10 @@ export class BrokerRouteAliasService {
         candidates: matches.map((node) => node.id),
       });
     }
-    if (matches[0]!.id !== this.options.nodeId) {
-      throw new BrokerRouteAliasError("not_authorized", `alias management for node ${matches[0]!.id} must be forwarded to that node's authoritative broker`);
+    if (matches[0].id !== this.options.nodeId) {
+      throw new BrokerRouteAliasError("not_authorized", `alias management for node ${matches[0].id} must be forwarded to that node's authoritative broker`);
     }
-    return matches[0]!.id;
+    return matches[0].id;
   }
 
   private canonicalTarget(target: ScoutRouteTarget | undefined, self: "session" | "agent" | undefined, caller?: ScoutCallerContext): RouteAliasTarget {
@@ -461,10 +461,10 @@ export class BrokerRouteAliasService {
       if (matches.length !== 1) {
         throw new BrokerRouteAliasError("alias_session_not_reachable", `session ${target.sessionId} resolves to ${matches.length} broker endpoints; use one exact broker-known session`);
       }
-      if (sessionTerminal(matches[0]) || isStaleLocalEndpoint(this.options.runtimeSnapshot(), matches[0]!)) {
+      if (sessionTerminal(matches[0]) || isStaleLocalEndpoint(this.options.runtimeSnapshot(), matches[0])) {
         throw new BrokerRouteAliasError("alias_session_not_reachable", `session ${target.sessionId} is terminal or no longer reachable`);
       }
-      return this.sessionTarget(matches[0]!, target.sessionId);
+      return this.sessionTarget(matches[0], target.sessionId);
     }
     const resolution = resolveBrokerRouteTarget(this.options.runtimeSnapshot(), { target }, {
       preferLocalNodeId: this.options.nodeId,
@@ -494,14 +494,14 @@ export class BrokerRouteAliasService {
     if (endpoints.length !== 1) {
       throw new BrokerRouteAliasError("not_authorized", "broker cannot prove one exact attached session for this caller");
     }
-    if (sessionTerminal(endpoints[0]) || isStaleLocalEndpoint(snapshot, endpoints[0]!)) {
+    if (sessionTerminal(endpoints[0]) || isStaleLocalEndpoint(snapshot, endpoints[0])) {
       throw new BrokerRouteAliasError("alias_session_not_reachable", "attached session is terminal or no longer reachable");
     }
     const sessionId = claimedSession
-      || metadataString(endpoints[0]!.metadata, "sessionId")
-      || metadataString(endpoints[0]!.metadata, "runtimeSessionId");
+      || metadataString(endpoints[0].metadata, "sessionId")
+      || metadataString(endpoints[0].metadata, "runtimeSessionId");
     if (!sessionId) throw new BrokerRouteAliasError("not_authorized", "attached endpoint has no broker-known exact session id");
-    return this.sessionTarget(endpoints[0]!, sessionId);
+    return this.sessionTarget(endpoints[0], sessionId);
   }
 
   private sessionTarget(endpoint: AgentEndpoint, sessionId: string): RouteAliasTarget {

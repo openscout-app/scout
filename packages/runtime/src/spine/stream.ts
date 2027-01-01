@@ -279,7 +279,7 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
               return;
             }
             if (pendingIndex < pendingChanges.length) {
-              const change = pendingChanges[pendingIndex++]!;
+              const change = pendingChanges[pendingIndex++];
               if (pendingIndex === pendingChanges.length) {
                 cursor = pendingLastSeq;
               }

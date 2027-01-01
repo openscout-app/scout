@@ -92,6 +92,9 @@ function model(value: unknown, path: string, errors: string[]): ScoutOwnedRuntim
     ? undefined
     : effortList(input.reasoningEfforts, `${path}.reasoningEfforts`, errors);
   const defaultEffort = input.defaultReasoningEffort == null ? null : text(input.defaultReasoningEffort);
+  const description = text(input.description);
+  const family = text(input.family);
+  const version = text(input.version);
   const contextWindowTokens = input.contextWindowTokens;
   if (contextWindowTokens !== undefined && (!Number.isInteger(contextWindowTokens) || Number(contextWindowTokens) <= 0)) {
     errors.push(`${path}.contextWindowTokens must be a positive integer`);
@@ -104,9 +107,9 @@ function model(value: unknown, path: string, errors: string[]): ScoutOwnedRuntim
     label,
     enabled: input.enabled,
     ...(input.default === true ? { default: true } : {}),
-    ...(text(input.description) ? { description: text(input.description)! } : {}),
-    ...(text(input.family) ? { family: text(input.family)! } : {}),
-    ...(text(input.version) ? { version: text(input.version)! } : {}),
+    ...(description ? { description } : {}),
+    ...(family ? { family } : {}),
+    ...(version ? { version } : {}),
     ...(Number.isInteger(contextWindowTokens) && Number(contextWindowTokens) > 0
       ? { contextWindowTokens: Number(contextWindowTokens) }
       : {}),

@@ -1,3 +1,4 @@
+import { required } from "./errors.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -194,15 +195,15 @@ describe("the terminal route fence", () => {
     await send(baseUrl, "POST /v1/roles/assignments", { assignedById: "operator" });
     await send(baseUrl, "POST /v1/messages", { actorId: "builder-agent", body: "x" });
     await send(baseUrl, "POST /v1/agents", { actorId: "operator" });
-    const [deliver, named, role, agent, registration] = seen.map(entry => entry.body!);
-    const sender = deliver!.requesterId as string;
+    const [deliver, named, role, agent, registration] = seen.map(entry => entry.body);
+    const sender = required(deliver, "deliver").requesterId as string;
     expect(sender).not.toBe("operator");
     expect(sender).toContain("acme-app");
     expect(deliver).toMatchObject({ caller: { actorId: sender }, targetAgentId: "operator", body: "hi operator" });
-    expect(named!.actorId).toBe(sender);
-    expect(role!.assignedById).toBe(sender);
-    expect(agent!.actorId).toBe("builder-agent");
-    expect(registration!.actorId).toBe("operator");
+    expect(required(named, "named").actorId).toBe(sender);
+    expect(required(role, "role").assignedById).toBe(sender);
+    expect(required(agent, "agent").actorId).toBe("builder-agent");
+    expect(required(registration, "registration").actorId).toBe("operator");
     expect(seen.every(entry => !entry.signed)).toBe(true);
   });
 
@@ -227,14 +228,14 @@ describe("the terminal route fence", () => {
     for (const [field, paths] of Object.entries(fields)) for (const path of paths) {
       await send(baseUrl, `POST /v1/${path}`, { [field]: "operator", targetAgentId: "operator",
         ...(field === "senderId" ? { ref: "f" } : {}), ...(path.endsWith("/read-cursors") ? { operation: "preferences" } : {}) });
-      const body = seen.at(-1)!.body!;
+      const body = required(seen.at(-1)?.body, "body");
       expect(body[field], path).toContain("acme-app");
       expect(body.targetAgentId).toBe("operator");
     }
     // Shows and posts carry the sender as caller.actorId.
     for (const path of ["shows", "posts"]) {
       await send(baseUrl, `POST /v1/${path}`, { caller: { actorId: "operator", currentDirectory: "/tmp/acme-app" }, targetAgentId: "operator" });
-      const body = seen.at(-1)!.body!;
+      const body = required(seen.at(-1)?.body, "body");
       expect((body.caller as { actorId: string }).actorId, path).toContain("acme-app");
       expect(body.targetAgentId).toBe("operator");
     }
@@ -249,8 +250,8 @@ describe("the terminal route fence", () => {
     await send(baseUrl, "POST /v1/deliver", { requesterId: "operator", execution: { sandbox: { profile: "none" } } });
     const deliveries = seen.filter(entry => entry.path === "/v1/deliver");
     expect(deliveries[0]).toMatchObject({ signed: true, body: { requesterId: "operator", caller: { actorId: "operator" } } });
-    expect(deliveries[1]!.signed).toBe(false);
-    expect(deliveries[1]!.body!.requesterId).not.toBe("operator");
+    expect(deliveries[1].signed).toBe(false);
+    expect(required(deliveries[1]?.body, "body").requesterId).not.toBe("operator");
   });
 
   const terminalScope = (baseUrl: string) => ({

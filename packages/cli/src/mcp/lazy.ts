@@ -74,7 +74,7 @@ export function lazyClient<T extends object>(load: () => Promise<T>, known: Part
       if (!method) {
         method = async (...args) => {
           const loaded = await open() as Record<string, (...args: unknown[]) => unknown>;
-          return loaded[key]!(...args);
+          return loaded[key](...args);
         };
         methods.set(key, method);
       }

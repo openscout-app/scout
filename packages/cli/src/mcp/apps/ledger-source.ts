@@ -18,9 +18,9 @@ const HOUR = 60 * 60_000;
 const CACHE_MAX = 500;
 
 /** One value per key, for as long as `ttl` says. A failed read is not kept. */
-function cached<T>(ttl: (value: T) => number, load: (key: string, ...rest: any[]) => Promise<T>) {
+function cached<T, Args extends unknown[] = []>(ttl: (value: T) => number, load: (key: string, ...rest: Args) => Promise<T>) {
   const cache = new Map<string, TtlCacheEntry<T>>();
-  return (key: string, ...rest: unknown[]): Promise<T> => cachedWithTtl(cache, key, READ_TIMEOUT_MS, async () => {
+  return (key: string, ...rest: Args): Promise<T> => cachedWithTtl(cache, key, READ_TIMEOUT_MS, async () => {
     const value = await load(key, ...rest);
     const entry = cache.get(key);
     if (entry) entry.expiresAt = Date.now() + ttl(value);
@@ -36,7 +36,7 @@ function build(baseUrl: string): LedgerReads {
   const spine = createCliSpineClient(baseUrl, { timeoutMs: READ_TIMEOUT_MS });
   const read = <T>(path: string) => brokerReadJson<T>(baseUrl, path, AbortSignal.timeout(READ_TIMEOUT_MS));
   // Work records are read through their conversation: the runtime has no read by work id.
-  const titles = cached<string | null>((title) => (title ? 10 * 60_000 : 30_000), async (workId, conversationId: string) => {
+  const titles = cached<string | null, [conversationId: string]>((title) => (title ? 10 * 60_000 : 30_000), async (workId, conversationId: string) => {
     const query = new URLSearchParams({ conversationId, kind: "work_item", limit: "50" });
     const records = await read<Array<{ id?: string; title?: string }>>(`/v1/collaboration/records?${query}`);
     return (Array.isArray(records) ? records : []).find((record) => record.id === workId)?.title?.trim() || null;
@@ -61,7 +61,7 @@ function build(baseUrl: string): LedgerReads {
       const pool = canonical.length ? canonical : items;
       return pool.find((flight) => !isDone(phaseOf(flight.state)))
         ?? [...pool].sort((a, b) => (b.completedAt ?? b.startedAt ?? 0) - (a.completedAt ?? a.startedAt ?? 0))[0]
-        ?? pool[0]!;
+        ?? pool[0];
     }),
 
     workTitle: async (workId, conversationId) => (conversationId ? titles(workId, conversationId) : null),

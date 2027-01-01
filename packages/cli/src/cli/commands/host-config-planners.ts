@@ -163,7 +163,7 @@ export function planHermesMcpConfig(
   // Find end of top-level `mcp_servers:` section (next non-empty, non-comment column-0 line).
   let sectionEnd = lines.length;
   for (let i = sectionIdx + 1; i < lines.length; i++) {
-    const line = lines[i]!;
+    const line = lines[i];
     if (line.trim() === "" || /^\s*#/.test(line)) continue;
     if (!/^\s/.test(line)) {
       sectionEnd = i;
@@ -175,7 +175,7 @@ export function planHermesMcpConfig(
   const childRe = new RegExp(`^  ${serverKey}:\\s*(#.*)?$`);
   let childStart = -1;
   for (let i = sectionIdx + 1; i < sectionEnd; i++) {
-    if (childRe.test(lines[i]!)) {
+    if (childRe.test(lines[i])) {
       childStart = i;
       break;
     }
@@ -184,7 +184,7 @@ export function planHermesMcpConfig(
   if (childStart !== -1) {
     let childEnd = sectionEnd;
     for (let i = childStart + 1; i < sectionEnd; i++) {
-      const line = lines[i]!;
+      const line = lines[i];
       if (line.trim() === "" || /^\s*#/.test(line)) continue;
       const indent = line.match(/^(\s*)/)?.[1]?.length ?? 0;
       if (indent <= 2) {
@@ -206,7 +206,7 @@ export function planHermesMcpConfig(
 
   // Insert right after the last non-blank line inside `mcp_servers:`.
   let insertAt = sectionEnd;
-  while (insertAt > sectionIdx + 1 && lines[insertAt - 1]!.trim() === "") {
+  while (insertAt > sectionIdx + 1 && lines[insertAt - 1].trim() === "") {
     insertAt -= 1;
   }
   const nextLines = [...lines.slice(0, insertAt), ...blockLines, ...lines.slice(insertAt)];

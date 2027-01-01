@@ -125,7 +125,7 @@ describe("exact session Tail history", () => {
   }
   test("finds an old Claude session by its file name", async () => {
     const sessionId = "c6470ea2-9ad0-468c-ab7a-8f916e5cd43d";
-    const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-work-project");
+    const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-work-project");
     mkdirSync(project, { recursive: true });
     const path = join(project, `${sessionId}.jsonl`);
     writeFileSync(path, JSON.stringify({
@@ -149,7 +149,7 @@ describe("exact session Tail history", () => {
     process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT = root;
     try {
       const parentId = "9b1f63d2-5c1e-4c55-8d0e-0c3a7a4f2e11";
-      const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-work-project");
+      const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT, "-work-project");
       const subagents = join(project, parentId, "subagents");
       mkdirSync(subagents, { recursive: true });
       const parentPath = join(project, `${parentId}.jsonl`);
@@ -183,7 +183,7 @@ describe("Codex history outside the discovery window", () => {
   test("finds a finished Codex thread that discovery no longer lists", async () => {
     const createdAt = Date.UTC(2026, 9, 11, 21, 16, 16);
     const threadId = uuidV7At(createdAt, "a1b2c3d4e5f6a7b8c9d0");
-    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!;
+    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
     writeCodexRollout(join(root, ...localDayFolder(createdAt)), threadId, ["read the diff", "review done"]);
 
     const result = await readTailEventsForSession(threadId, { discovery: emptyDiscovery(), includeAllSources: true });
@@ -196,7 +196,7 @@ describe("Codex history outside the discovery window", () => {
 
   test("finds a rollout filed under an unexpected day by walking folder names", async () => {
     const threadId = uuidV7At(Date.UTC(2026, 9, 11, 21, 16, 16), "f0e1d2c3b4a5968778695a4b");
-    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!;
+    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
     writeCodexRollout(join(root, "2025", "01", "02"), threadId, ["filed elsewhere"]);
 
     const result = await readTailEventsForSession(threadId, { discovery: emptyDiscovery(), includeAllSources: true });
@@ -260,7 +260,7 @@ describe("Codex source isolation and replay contract", () => {
   });
 
   test("an explicit Tail root stays exclusive even when another Codex store exists", () => {
-    const explicit = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!;
+    const explicit = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
     process.env.CODEX_HOME = join(fixtureRoot, "other-codex");
     mkdirSync(join(process.env.CODEX_HOME, "sessions"), { recursive: true });
     expect(codexSessionRoots()).toEqual([explicit]);
@@ -285,14 +285,14 @@ describe("Codex source isolation and replay contract", () => {
 
   test("an exact read merges the transcript opening with a watcher suffix and keeps classified buffered copies", async () => {
     const thread = uuidV7At(Date.UTC(2026, 9, 11), "aabbccdd333333333333");
-    writeCodexRollout(process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!, thread, ["first", "second", "third"]);
+    writeCodexRollout(process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT, thread, ["first", "second", "third"]);
     const replay = await readTailEventsForSession(thread, { discovery: emptyDiscovery(), includeAllSources: true, limit: 10 });
-    const assistants = replay!.events.filter(event => event.kind === "assistant");
+    const assistants = replay.events.filter(event => event.kind === "assistant");
     expect(assistants).toHaveLength(3);
     const buffered = assistants.slice(1).map((event, i) => ({ ...event, id: `watcher:${i}` }));
     __testing.setSessionBuffer(thread, buffered);
     const merged = await readTailEventsForSession(thread, { discovery: emptyDiscovery(), includeAllSources: true, limit: 10 });
-    const mergedAssistants = merged!.events.filter(event => event.kind === "assistant");
+    const mergedAssistants = merged.events.filter(event => event.kind === "assistant");
     expect(mergedAssistants.map(event => event.summary)).toEqual(["first", "second", "third"]);
     expect(mergedAssistants.slice(1)).toEqual(buffered);
   });
@@ -306,7 +306,7 @@ describe("Codex source isolation and replay contract", () => {
 
 test("Codex filename lookup accepts complete UUIDs beyond the old 019 prefix", () => {
   const thread = "aabbccdd-1234-4567-89ab-123456789abc";
-  const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!;
+  const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
   mkdirSync(root, { recursive: true });
   const path = join(root, `rollout-2026-10-11T21-16-16-${thread}.jsonl`);
   writeFileSync(path, JSON.stringify({ timestamp: "2026-10-11T21:16:20.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "reply without session_meta" }] } }) + "\n");

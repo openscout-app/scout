@@ -19,11 +19,9 @@ import type {
   CoreDecision,
   CoreDecisionRequest,
   DecisionResponder,
-  DriveMessageInput,
   DriveResumeInput,
   DriveSessionHandle,
   DriveStartInput,
-  DriveSteerInput,
   DriveTurnResult,
   HarnessAdapter,
   HarnessCapability,
@@ -314,7 +312,6 @@ type JsonRpcMessage = {
 interface ActiveAcpSession {
   readonly sessionId: string;
   nativeSessionId: string | null;
-  readonly cwd: string;
   model?: string;
   readonly child: ChildProcessWithoutNullStreams;
   readonly decoder: StringDecoder;
@@ -928,7 +925,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
     extraEnv?: Readonly<Record<string, string>>,
     resumeNativeSessionId?: string,
     model?: string,
-  ): Promise<ActiveAcpSession> {
+  ): Promise<DriveSessionHandle> {
     if (!manifest.binary) {
       throw new Error(`Harness "${manifest.id}" manifest has no binary configured for ACP drive`);
     }
@@ -949,16 +946,12 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         },
       }) as ChildProcessWithoutNullStreams;
 
-      let resolveExit!: () => void;
-      const exitPromise = new Promise<void>((resolve) => {
-        resolveExit = resolve;
-      });
+      const { promise: exitPromise, resolve: resolveExit } = Promise.withResolvers<void>();
 
       const createdSession: ActiveAcpSession = {
         sessionId,
         // Never pre-populate before session/new or session/load completes and validates.
         nativeSessionId: null,
-        cwd,
         model,
         child,
         decoder: new StringDecoder("utf8"),
@@ -1128,7 +1121,10 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       }
 
       sessions.set(sessionId, createdSession);
-      return createdSession;
+      return {
+        sessionId, nativeSessionId: createdSession.nativeSessionId, cwd,
+        ...(createdSession.model ? { model: createdSession.model } : {}),
+      };
     } catch (error) {
       if (session) {
         await cleanupSession(session, {
@@ -1143,152 +1139,82 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
     }
   }
 
+  function open(input: DriveStartInput | DriveResumeInput, nativeId?: string) {
+    localSessionCounter += 1;
+    const id = input.sessionId?.trim() || `${manifest.id}-session-${localSessionCounter}`;
+    return spawnAcpSession(input.cwd, id, input.env, nativeId, input.model);
+  }
+
+  async function prompt(sessionId: string, text: string, steer: boolean, timeoutMs?: number): Promise<DriveTurnResult> {
+    const session = sessions.get(sessionId);
+    if (!session || session.closed || !session.nativeSessionId) {
+      throw new Error(`No active ACP session "${sessionId}" for harness "${manifest.id}"`);
+    }
+    if (session.activeTurn) {
+      throw new Error(`ACP session "${sessionId}" already has an in-flight turn`);
+    }
+    const turnState = { chunks: [] as string[] };
+    session.activeTurn = turnState;
+    try {
+      const result = await callRpc(
+        session,
+        "session/prompt",
+        {
+          sessionId: session.nativeSessionId,
+          prompt: [{ type: "text", text }],
+          ...(steer ? { steer } : {}),
+        },
+        timeoutMs,
+      );
+      const stopReason = asRecord(result).stopReason;
+      return {
+        sessionId: session.sessionId,
+        nativeSessionId: session.nativeSessionId,
+        output: extractTextFromPromptResult(result, turnState.chunks),
+        status: mapStopReasonToTurnStatus(result, steer ? "steered" : "completed"),
+        ...(session.model ? { model: session.model } : {}),
+        ...(typeof stopReason === "string" ? { metadata: { stopReason } } : {}),
+      };
+    } catch (error) {
+      if (session.activeTurn === turnState) {
+        session.activeTurn = null;
+      }
+      if (error instanceof Error && /timed out/i.test(error.message)) {
+        // Send session/cancel and invalidate/tear down the timed-out session so late
+        // chunks from the timed-out turn can never contaminate a subsequent prompt.
+        try {
+          sendJsonRpc(session, {
+            method: "session/cancel",
+            params: { sessionId: session.nativeSessionId },
+          });
+        } catch {
+          // ignore if stdin closed
+        }
+        await cleanupSession(session, {
+          waitForExit: true,
+          graceMs: 250,
+          reason: error.message,
+        });
+      }
+      throw error;
+    } finally {
+      if (session.activeTurn === turnState) {
+        session.activeTurn = null;
+      }
+    }
+  }
+
   const drivePort: HarnessDrivePort | undefined =
     manifest.transport === "acp-stdio" && manifest.binary
       ? {
-          async start(input: DriveStartInput): Promise<DriveSessionHandle> {
-            localSessionCounter += 1;
-            const sessionId = input.sessionId?.trim() || `${manifest.id}-session-${localSessionCounter}`;
-            const session = await spawnAcpSession(input.cwd, sessionId, input.env, undefined, input.model);
-            return {
-              sessionId: session.sessionId,
-              nativeSessionId: session.nativeSessionId!,
-              cwd: session.cwd,
-              ...(session.model ? { model: session.model } : {}),
-            };
+          start: input => open(input),
+          async resume(input) {
+            const id = typeof input.nativeSessionId === "string" ? input.nativeSessionId.trim() : "";
+            if (!id) throw new Error(`ACP resume for harness "${manifest.id}" requires a non-empty nativeSessionId`);
+            return open(input, id);
           },
-
-          async resume(input: DriveResumeInput): Promise<DriveSessionHandle> {
-            const requestedNativeId = typeof input.nativeSessionId === "string" ? input.nativeSessionId.trim() : "";
-            if (!requestedNativeId) {
-              throw new Error(`ACP resume for harness "${manifest.id}" requires a non-empty nativeSessionId`);
-            }
-            localSessionCounter += 1;
-            const sessionId = input.sessionId?.trim() || `${manifest.id}-session-${localSessionCounter}`;
-            const session = await spawnAcpSession(
-              input.cwd,
-              sessionId,
-              input.env,
-              requestedNativeId,
-              input.model,
-            );
-            return {
-              sessionId: session.sessionId,
-              nativeSessionId: session.nativeSessionId!,
-              cwd: session.cwd,
-              ...(session.model ? { model: session.model } : {}),
-            };
-          },
-
-          async send(sessionId: string, input: DriveMessageInput): Promise<DriveTurnResult> {
-            const session = sessions.get(sessionId);
-            if (!session || session.closed || !session.nativeSessionId) {
-              throw new Error(`No active ACP session "${sessionId}" for harness "${manifest.id}"`);
-            }
-            if (session.activeTurn) {
-              throw new Error(`ACP session "${sessionId}" already has an in-flight turn`);
-            }
-            const turnState = { chunks: [] as string[] };
-            session.activeTurn = turnState;
-            try {
-              const result = await callRpc(
-                session,
-                "session/prompt",
-                {
-                  sessionId: session.nativeSessionId,
-                  prompt: [{ type: "text", text: input.prompt }],
-                },
-                input.timeoutMs ?? manifest.requestTimeoutMs,
-              );
-              const stopReason = asRecord(result).stopReason;
-              return {
-                sessionId: session.sessionId,
-                nativeSessionId: session.nativeSessionId,
-                output: extractTextFromPromptResult(result, turnState.chunks),
-                status: mapStopReasonToTurnStatus(result, "completed"),
-                ...(session.model ? { model: session.model } : {}),
-                ...(typeof stopReason === "string" ? { metadata: { stopReason } } : {}),
-              };
-            } catch (error) {
-              if (session.activeTurn === turnState) {
-                session.activeTurn = null;
-              }
-              if (error instanceof Error && /timed out/i.test(error.message)) {
-                // Send session/cancel and invalidate/tear down the timed-out session so late
-                // chunks from the timed-out turn can never contaminate a subsequent prompt.
-                try {
-                  sendJsonRpc(session, {
-                    method: "session/cancel",
-                    params: { sessionId: session.nativeSessionId },
-                  });
-                } catch {
-                  // ignore if stdin closed
-                }
-                await cleanupSession(session, {
-                  waitForExit: true,
-                  graceMs: 250,
-                  reason: error.message,
-                });
-              }
-              throw error;
-            } finally {
-              if (session.activeTurn === turnState) {
-                session.activeTurn = null;
-              }
-            }
-          },
-
-          async steer(sessionId: string, input: DriveSteerInput): Promise<DriveTurnResult> {
-            const session = sessions.get(sessionId);
-            if (!session || session.closed || !session.nativeSessionId) {
-              throw new Error(`No active ACP session "${sessionId}" for harness "${manifest.id}"`);
-            }
-            if (session.activeTurn) {
-              throw new Error(`ACP session "${sessionId}" already has an in-flight turn`);
-            }
-            const turnState = { chunks: [] as string[] };
-            session.activeTurn = turnState;
-            try {
-              const result = await callRpc(session, "session/prompt", {
-                sessionId: session.nativeSessionId,
-                prompt: [{ type: "text", text: input.instruction }],
-                steer: true,
-              });
-              const stopReason = asRecord(result).stopReason;
-              return {
-                sessionId: session.sessionId,
-                nativeSessionId: session.nativeSessionId,
-                output: extractTextFromPromptResult(result, turnState.chunks),
-                status: mapStopReasonToTurnStatus(result, "steered"),
-                ...(session.model ? { model: session.model } : {}),
-                ...(typeof stopReason === "string" ? { metadata: { stopReason } } : {}),
-              };
-            } catch (error) {
-              if (session.activeTurn === turnState) {
-                session.activeTurn = null;
-              }
-              if (error instanceof Error && /timed out/i.test(error.message)) {
-                try {
-                  sendJsonRpc(session, {
-                    method: "session/cancel",
-                    params: { sessionId: session.nativeSessionId },
-                  });
-                } catch {
-                  // ignore
-                }
-                await cleanupSession(session, {
-                  waitForExit: true,
-                  graceMs: 250,
-                  reason: error.message,
-                });
-              }
-              throw error;
-            } finally {
-              if (session.activeTurn === turnState) {
-                session.activeTurn = null;
-              }
-            }
-          },
+          send: (id, input) => prompt(id, input.prompt, false, input.timeoutMs ?? manifest.requestTimeoutMs),
+          steer: (id, input) => prompt(id, input.instruction, true),
 
           async interrupt(sessionId: string): Promise<void> {
             const session = sessions.get(sessionId);

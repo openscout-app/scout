@@ -65,7 +65,7 @@ export function scoutExtensionTreeDigest(directory: string): ScoutExtensionTreeD
           stablePath(path, before);
         }
         const after = names(path);
-        if (after.length !== children.length || after.some((name, i) => !name.equals(children[i]!))) throw changed();
+        if (after.length !== children.length || after.some((name, i) => !name.equals(children[i]))) throw changed();
       } else {
         if (before.size > BigInt(MAX_BYTES - bytes)) throw new Error("extension tree exceeds 32 MiB");
         const size = Number(before.size);

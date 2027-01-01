@@ -94,10 +94,10 @@ class LocalDirFakeSandboxProvider implements SandboxProvider {
   }
 
   async exec(handle: SandboxHandle, input: SandboxExecInput): Promise<SandboxProcess> {
-    const root = this.workspaces.get(handle.resourceId)!;
+    const root = this.workspaces.get(handle.resourceId);
     const cwd = input.cwd === "/workspace" ? join(root, "workspace") : input.cwd ?? root;
     const [cmd, ...args] = input.command;
-    return spawnSandboxProcess(cmd!, args, {
+    return spawnSandboxProcess(cmd, args, {
       cwd,
       env: { ...process.env, ...(input.env ?? {}) },
       stdin: input.stdin,
@@ -105,14 +105,14 @@ class LocalDirFakeSandboxProvider implements SandboxProvider {
   }
 
   async copyIn(handle: SandboxHandle, input: { tarPath: string; to: string }): Promise<void> {
-    const root = this.workspaces.get(handle.resourceId)!;
+    const root = this.workspaces.get(handle.resourceId);
     const target = input.to === "/workspace" ? join(root, "workspace") : join(root, input.to);
     await mkdir(target, { recursive: true });
     await execSystemFile("tar", ["-xf", input.tarPath, "-C", target], { cwd: root, timeoutMs: 30_000 });
   }
 
   async copyOut(handle: SandboxHandle, input: { from: string; toHostPath: string; maxBytes: number }): Promise<SandboxCopyReceipt> {
-    const root = this.workspaces.get(handle.resourceId)!;
+    const root = this.workspaces.get(handle.resourceId);
     const mapped = input.from.startsWith("/") ? join(root, input.from.slice(1)) : join(root, input.from);
     const source = existsSync(mapped) ? mapped : input.from;
     await copyFile(source, input.toHostPath);
@@ -138,7 +138,7 @@ class LocalDirFakeSandboxProvider implements SandboxProvider {
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 });
@@ -188,7 +188,7 @@ describe("executeSandboxedTurn", () => {
           ],
         }),
         captureBundleInSandbox: async (handle, arg) => {
-          const root = provider.workspaces.get(handle.resourceId)!;
+          const root = provider.workspaces.get(handle.resourceId);
           const ws = join(root, "workspace");
           await git(ws, ["config", "user.name", "Sandbox Agent"]);
           await git(ws, ["config", "user.email", "sbx@openscout.local"]);
@@ -219,7 +219,7 @@ describe("executeSandboxedTurn", () => {
         "merge-base",
         "--is-ancestor",
         baseCommit,
-        result.receipt.workspace.resultCommit!,
+        result.receipt.workspace.resultCommit,
       ]);
 
       // Lease transitioned cleanly to released and container was destroyed.
@@ -310,7 +310,7 @@ describe("executeSandboxedTurn", () => {
         expect(result.ok).toBe(true);
         expect(result.receipt.outcome).toBe("captured");
         expect(result.receipt.workspace.resultCommit).toBeTruthy();
-        await git(repoDir, ["merge-base", "--is-ancestor", baseCommit, result.receipt.workspace.resultCommit!]);
+        await git(repoDir, ["merge-base", "--is-ancestor", baseCommit, result.receipt.workspace.resultCommit]);
         expect(store.get(result.receipt.leaseId)?.state).toBe("released");
       } finally {
         store.close();
@@ -344,7 +344,7 @@ describe("executeSandboxedTurn", () => {
         store: store1,
         buildCommand: ({ leaseId }) => {
           // Simulate reclaimer bumping generation while executor is running.
-          const current = store1.get(leaseId)!;
+          const current = store1.get(leaseId);
           store1.transition(leaseId, current.generation, {
             state: "orphaned_with_changes",
             bumpGeneration: true,
@@ -485,7 +485,7 @@ describe("executeSandboxedTurn", () => {
     providerSlowStop.stop = async (handle) => {
       providerSlowStop.stopped.push(handle.resourceId);
       // Simulate clock advancing past stale grace window and another owner taking over & preserving the resource.
-      const live = store2.get(handle.leaseId)!;
+      const live = store2.get(handle.leaseId);
       const takeover = store2.claimForReclaim({
         leaseId: handle.leaseId,
         expectedGeneration: live.generation,
@@ -494,7 +494,7 @@ describe("executeSandboxedTurn", () => {
         now: live.lastHeartbeatAt + 120_000,
       });
       expect(takeover).not.toBeNull();
-      store2.transition(handle.leaseId, takeover!.generation, {
+      store2.transition(handle.leaseId, takeover.generation, {
         state: "orphaned_with_changes",
         bumpGeneration: true,
         error: "Preserved by second owner",
@@ -561,7 +561,7 @@ describe("executeSandboxedTurn", () => {
     let reclaimerSawDestroying = false;
     let reclaimerAction: string | undefined;
     providerSlowDestroy.destroy = async (handle, opts) => {
-      const live = store4.get(handle.leaseId)!;
+      const live = store4.get(handle.leaseId);
       reclaimerSawDestroying = live.state === "destroying";
       // While destroy is pending, a second reclaimer arriving past the stale grace window
       // must reconcile destruction (destroy_clean -> released), NEVER declare preserve_dirty.

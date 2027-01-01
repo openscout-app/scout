@@ -121,8 +121,8 @@ export function createMockSpineServer(opts?: {
   };
 
   const commit: MockSpineServer["commit"] = ({ collection, id, op = "upsert", record, idem, forceRefOnly }) => {
-    if (idem && idemMap.has(idem)) {
-      const existing = idemMap.get(idem)!;
+    const existing = idem && idemMap.get(idem);
+    if (existing) {
       return { seq: existing.seq, record: existing.record, deduplicated: true };
     }
     seq += 1;
@@ -196,7 +196,7 @@ export function createMockSpineServer(opts?: {
       const slice = matching.slice(0, limit);
       return json({
         changes: slice.map(formatChangePayload),
-        nextAfter: slice.length > 0 ? slice[slice.length - 1]!.seq : after,
+        nextAfter: slice.at(-1)?.seq ?? after,
         hasMore: matching.length > limit,
       });
     }
@@ -310,7 +310,7 @@ export function createMockSpineServer(opts?: {
 
     const parts = path.split("/").filter(Boolean);
     if (req.method === "GET" && parts[0] === "v1" && parts.length === 2) {
-      const collection = decodeURIComponent(parts[1]!);
+      const collection = decodeURIComponent(parts[1] ?? "");
       const allowed = INDEXED_FILTERS[collection] ?? new Set<string>();
       const filters: Array<[string, string]> = [];
       for (const [key, val] of url.searchParams.entries()) {
@@ -331,13 +331,13 @@ export function createMockSpineServer(opts?: {
       const limit = Math.min(500, Number(url.searchParams.get("limit") ?? "50"));
       const page = rows.slice(0, limit);
       const hasMore = rows.length > limit;
-      const nextBefore = hasMore && page.length > 0 ? String(page[page.length - 1]!.seq) : undefined;
+      const nextBefore = hasMore ? page.at(-1)?.seq.toString() : undefined;
       return json({ items: page, nextBefore, hasMore });
     }
 
     if (req.method === "GET" && parts[0] === "v1" && parts.length === 3) {
-      const collection = decodeURIComponent(parts[1]!);
-      const id = decodeURIComponent(parts[2]!);
+      const collection = decodeURIComponent(parts[1] ?? "");
+      const id = decodeURIComponent(parts[2] ?? "");
       getCalls.push({ collection, id });
       const record = getCol(collection).get(id);
       if (!record) return json({ message: `Record ${collection}/${id} not found` }, 404);

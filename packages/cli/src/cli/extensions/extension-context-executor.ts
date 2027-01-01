@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 /** Internal dormant executor. The public entry owns product authorization.
  * Dependencies are explicit internal capabilities, not CLI/env-selected loaders.
  * No endpoint number acquires a second owner. The source is borrowed for spawn
@@ -39,7 +40,7 @@ export async function executeScoutExtensionContext(input: {
   const onClose=()=>{
     // A final cooperative yield can outlive a child that read the whole frame.
     // Preserve completed kernel delivery; cancel only genuinely pending bytes.
-    if(!delivered&&channel!.parent.stats.writeBytes<input.wire.byteLength)cancel();
+    if(!delivered&&required(channel, "channel").parent.stats.writeBytes<input.wire.byteLength)cancel();
   };
   const forward=(signal:NodeJS.Signals)=>{child?.kill(signal);if(!delivered)cancel();};
   const interrupt=()=>{if(!delivered)cancel();}; // Ctrl-C already reaches the foreground process group.
@@ -51,7 +52,7 @@ export async function executeScoutExtensionContext(input: {
     input.signal?.addEventListener("abort",cancel,{once:true});
     try {child=spawnChild(input.command,[...input.args],{env:input.env,cwd:input.cwd,stdio:scoutExtensionContextStdio(channel.source.fd)});}
     finally {channel.source.close();} // Before ANY await, on success and throw alike.
-    closed=new Promise<Status>(resolveExit=>child!.once("close",(code,signal)=>resolveExit({code,signal})));
+    closed=new Promise<Status>(resolveExit=>required(child, "child").once("close",(code,signal)=>resolveExit({code,signal})));
     child.on("error",onError); child.on("close",onClose);
     process.on("SIGTERM",forward);process.on("SIGHUP",forward);process.on("SIGINT",interrupt);
     await channel.parent.write(input.wire,{timeoutMs:EXTENSION_CONTEXT_DELIVERY_TIMEOUT_MS,signal:abort.signal});
@@ -70,7 +71,7 @@ export async function executeScoutExtensionContext(input: {
       finally {
         try {if(child&&!completed) {
           // Also covers a listener-setup failure after successful spawn.
-          const reaped=closed??new Promise<Status>(done=>child!.once("close",(code,signal)=>done({code,signal})));
+          const reaped=closed??new Promise<Status>(done=>required(child, "child").once("close",(code,signal)=>done({code,signal})));
           await stopScoutExtensionContextChild(child,reaped);
         }} finally {
           child?.off("error",onError);child?.off("close",onClose);

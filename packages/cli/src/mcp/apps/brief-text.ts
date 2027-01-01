@@ -54,7 +54,7 @@ function repeats(text: string, shown: string): boolean {
 
 /** Whether one text is the other, or the other cut short. */
 export function sameText(a: string | null, b: string | null): boolean {
-  return Boolean(a && b) && (repeats(a!, b!) || repeats(b!, a!));
+  return Boolean(a && b && (repeats(a, b) || repeats(b, a)));
 }
 
 /** What `text` adds to words already shown above it. Null when it only repeats them. */
@@ -145,7 +145,7 @@ export function briefSteps(actions: unknown[], folders?: Folders): BriefStep[] {
     if (!row.tool || (row.target && row.target !== row.text)) return { ...base, verb: "", text: row.text, prose: true };
     const verb = verbOf(row.kind, row.tool), word = verb[status === "running" ? 1 : status === "failed" ? 2 : 0];
     if (isRedacted(row.text)) return { ...base, verb: word, text: `redacted ${verb[3]}`, prose: true, vague: true };
-    const tool = row.tool.split("__").at(-1)!, named = verb[0] === "Used";
+    const tool = row.tool.split("__").at(-1) ?? row.tool, named = verb[0] === "Used";
     if (!row.detailed) return named || verb[3] === "query" ? { ...base, verb: word, text: tool, prose: false } : { ...base, verb: word, text: `a ${verb[3]}`, prose: true, vague: true };
     const target = shortPaths(row.text, folders);
     return { ...base, verb: word, text: named ? `${tool} ${target}` : target, prose: row.kind === "subagent" };
@@ -161,7 +161,7 @@ export function commandName(command: string): string {
   const run = command.replace(CHANGE_FOLDER, "").replace(GIT_OPTIONS, "git ");
   if (/^(?:set|for|while|until|if|case|export|function)\s|^[({[]/.test(run)) return "a script";
   const words: string[] = [];
-  for (const word of run.split(/\s(?:&&|\|\|?|<<)|;/)[0]!.split(" ")) {
+  for (const word of run.split(/\s(?:&&|\|\|?|<<)|;/)[0].split(" ")) {
     if (!words.length && /^\w+=/.test(word)) continue;
     if (words.length === 3 || /^[-"'$<>(]/.test(word)) break;
     words.push(word.startsWith("@") ? word : word.replace(/^.*\/(?=.)/, ""));
@@ -181,8 +181,8 @@ export function briefNotice(raw: string | null | undefined, errored: boolean, fo
   hit = read(/^Awaiting approval for ([^:]+)(?:: ([^]+))?$/);
   if (hit) return { label: `Approve ${hit[1]}?`, text: hit[2] ?? "", tone: "ask" };
   hit = read(/^Awaiting (?:answer|choice)(?: \([^)]*\))?: ([^]+)$/);
-  if (hit) return { label: "Question for you", text: hit[1]!, tone: "ask" };
+  if (hit) return { label: "Question for you", text: hit[1], tone: "ask" };
   hit = read(/^Blocker: ([^]+)$/);
-  if (hit) return { label: "Blocked", text: hit[1]!, tone: "ask" };
+  if (hit) return { label: "Blocked", text: hit[1], tone: "ask" };
   return { label: null, text: line, tone: errored ? "bad" : "ask" };
 }

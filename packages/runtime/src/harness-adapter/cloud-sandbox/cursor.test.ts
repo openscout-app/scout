@@ -162,8 +162,7 @@ test("oversize frames fail closed and abort cancels a stalled reader without pol
 });
 
 test("launch idempotencyKey deduplicates slow in-flight and settled retries while allowing distinct launches", async () => {
-  let releaseFirstFetch!: () => void;
-  const slowGate = new Promise<void>(resolve => { releaseFirstFetch = resolve; });
+  const { promise: slowGate, resolve: releaseFirstFetch } = Promise.withResolvers<void>();
   const seen: Request[] = [];
   const client = cursorCloudSandbox(connection, env, async (url, init) => {
     const request = new Request(url, init);
@@ -188,7 +187,7 @@ test("launch idempotencyKey deduplicates slow in-flight and settled retries whil
   const [firstResult, retryResult] = await Promise.all([first, inFlightRetry]);
   expect(retryResult).toEqual(firstResult);
   expect(seen).toHaveLength(1);
-  expect(seen[0]!.headers.get("idempotency-key")).toBe("launch-key-1");
+  expect(seen[0].headers.get("idempotency-key")).toBe("launch-key-1");
 
   // Post-completion retry returns cached launch without another POST
   const settledRetry = await client.launch({ ...input, name: "demo", idempotencyKey: "launch-key-1" });

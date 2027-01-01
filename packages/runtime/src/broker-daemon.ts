@@ -1994,7 +1994,7 @@ const deliveryRouter = new BrokerDeliveryRouter({
         { candidates: matches.map((candidate) => candidate.id) },
       );
     }
-    const authority = matches[0]!;
+    const authority = matches[0];
     if (authority.id === nodeId) return null;
     if (authority.meshId !== meshId || !authority.brokerUrl) {
       throw new BrokerRouteAliasError(
@@ -2537,7 +2537,7 @@ async function recordScoutDispatchDurably(
         { kind: "deliveries.record", deliveries },
       ],
       async () => {
-        await runtime.commitMessage(syntheticMessage!, deliveries);
+        await runtime.commitMessage(syntheticMessage, deliveries);
       },
     );
     return { record, message: syntheticMessage, entries: [...appended, ...messageEntries] };
@@ -5663,15 +5663,15 @@ function resolveChainAgent(reference: string): { agentId: string; sessionId?: st
     .map(endpoint => endpoint.sessionId!))];
   const withSession = (agentId: string) => {
     const sessions = liveSessions(agentId);
-    return sessions.length === 1 ? { agentId, sessionId: sessions[0]! } : { agentId };
+    return sessions.length === 1 ? { agentId, sessionId: sessions[0] } : { agentId };
   };
   if (view.agents[reference] || endpoints.some(endpoint => endpoint.agentId === reference)) return withSession(reference);
   const bySession = agentsForSession(chainView(), reference);
-  if (bySession.length === 1) return { agentId: bySession[0]!, sessionId: reference };
+  if (bySession.length === 1) return { agentId: bySession[0], sessionId: reference };
   const name = reference.replace(/^@/, "").toLowerCase();
   const named = Object.values(agentDirectory(view.agents)).filter(agent =>
     [agent.handle, agent.selector, agent.displayName].some(value => typeof value === "string" && value.replace(/^@/, "").toLowerCase() === name));
-  return named.length === 1 ? withSession(named[0]!.id) : null;
+  return named.length === 1 ? withSession(named[0].id) : null;
 }
 
 /** Stops a chain: cancels the active flights its agents run for each other, and interrupts their sessions. */
@@ -6121,7 +6121,7 @@ const forwardOwnerRequest: NonNullable<BrokerHttpRouterDeps["forwardRouteAliasRe
       },
     };
   }
-  const authority = matches[0]!;
+  const authority = matches[0];
   if (authority.id === nodeId) return null;
   if (authority.meshId !== meshId) {
     return { status: 403, body: { error: "not_authorized", detail: "alias authority is outside the local owner realm" } };
@@ -6196,7 +6196,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     },
   },
   workPageAvailable: () => projection.statusSnapshot().state === "ready",
-  resolveTaskSkill: async (name, host) => (await targetSkills(homedir(), { name, host }, forwardOwnerRequest))[0]!,
+  resolveTaskSkill: async (name, host) => (await targetSkills(homedir(), { name, host }, forwardOwnerRequest))[0],
   taskAsk: payload => taskService.ask(payload),
   recoverTaskFollowup: (actor, requestId) => taskService.recoverFollowup(actor, requestId),
   withTaskImage: (message, image, commit) => {
@@ -6846,7 +6846,7 @@ const roomConveneService = new RoomConveneService({
       ...(spec.sessionId ? { targetSessionId: spec.sessionId } : {}),
       ensureAwake: true,
       ...(spec.harness || spec.model
-        ? { execution: { ...(spec.harness ? { harness: spec.harness as any } : {}), ...(spec.model ? { model: spec.model } : {}) } }
+        ? { execution: { ...(spec.harness ? { harness: spec.harness as AgentHarness } : {}), ...(spec.model ? { model: spec.model } : {}) } }
         : {}),
       labels: ["room-convene", `convene:${request.conveneId}`],
     });
@@ -9233,7 +9233,7 @@ const routeRequest = createBrokerHttpRouter({
         const wanted = label.replace(/^@/, "");
         const matches = Object.values(agents).filter((agent) =>
           agent.handle === wanted || agent.selector === label || agent.selector === `@${wanted}` || agent.defaultSelector === `@${wanted}`);
-        return matches.length === 1 ? matches[0]!.id : undefined;
+        return matches.length === 1 ? matches[0].id : undefined;
       },
       nodeId,
       findOperatorDirectConversation: (agentId) => findDirectConversation(runtime.peek(), operatorActorId, agentId),

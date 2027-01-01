@@ -1,3 +1,4 @@
+import { required } from "../errors.ts";
 import {expect,test} from "bun:test";
 import {join} from "node:path";
 import {currentExtensionChannelCoordinate} from "../../../../runtime/src/extension-channel-qualification.ts";
@@ -15,6 +16,6 @@ const faults:Record<RunnerFault,string>={"stale-second-close":"reclaimed descrip
 for(const [fault,message] of Object.entries(faults)) measured(`actual context runner sensitivity: ${fault}`,async()=>{
  const child=Bun.spawn([process.execPath,join(import.meta.dir,"../../../../../scripts/extension-numeric-spike/runner-witness.ts"),fault],{stdout:"pipe",stderr:"pipe",env:{PATH:process.env.PATH}});
  const timer=setTimeout(()=>child.kill("SIGKILL"),20000);
- try{const [out,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);expect(code).toBe(1);expect(err).toBe("");expect(JSON.parse(out.trim().split("\n").at(-1)!)).toMatchObject({event:"failure",fault});expect(out).toContain(message);}
+ try{const [out,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);expect(code).toBe(1);expect(err).toBe("");expect(JSON.parse(required(out.trim().split("\n").at(-1), "out.trim().split(\"\\n\").at(-1)"))).toMatchObject({event:"failure",fault});expect(out).toContain(message);}
  finally{clearTimeout(timer);if(child.exitCode===null)child.kill("SIGKILL");await child.exited;}
 },30000);

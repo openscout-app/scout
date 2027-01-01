@@ -1,3 +1,4 @@
+import { required } from "../../lib/shared/errors.ts";
 /**
  * One Scout MCP process for every local harness session.
  *
@@ -130,7 +131,7 @@ export function createLagSampler(intervalMs = 50, keep = 1200) {
     },
     summary: () => {
       const sorted = [...samples].sort((a, b) => a - b);
-      const at = (q: number) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]! : 0;
+      const at = (q: number) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : 0;
       return { p50: +at(0.5).toFixed(2), p99: +at(0.99).toFixed(2), max: +(sorted.at(-1) ?? 0).toFixed(2), samples: sorted.length };
     },
   };
@@ -379,7 +380,7 @@ export async function startSharedScoutMcpServer(options: SharedMcpServerOptions 
       scope: {
         lifetime: lifetime.signal,
         flights: new Set(),
-        notify: (params) => server!.notification({ method: "notifications/scout/reply", params }),
+        notify: (params) => required(server, "connected MCP server").notification({ method: "notifications/scout/reply", params }),
       },
     };
     if (modern) {
@@ -402,7 +403,7 @@ export async function startSharedScoutMcpServer(options: SharedMcpServerOptions 
         return jsonRpcError(503, -32603, "Local MCP Events unavailable; use initialize for legacy tools");
       } finally {
         lifetime.abort();
-        const remaining = modernInFlight.get(peerPid)! - 1;
+        const remaining = (modernInFlight.get(peerPid) ?? 1) - 1;
         if (remaining) modernInFlight.set(peerPid, remaining);
         else modernInFlight.delete(peerPid);
       }
@@ -422,7 +423,7 @@ export async function startSharedScoutMcpServer(options: SharedMcpServerOptions 
       onsessioninitialized: (id) => {
         const now = Date.now();
         connection = {
-          id, transport, server: server!, lifetime, identity, context, thread: null,
+          id, transport, server: server, lifetime, identity, context, thread: null,
           openedAt: now, lastRequestAt: now, requests: 1, inFlight: 0,
         };
         connections.set(id, connection);
@@ -543,7 +544,7 @@ export async function startSharedScoutMcpServer(options: SharedMcpServerOptions 
       }
     }
   };
-  const port = httpServer.port!;
+  const port = required(httpServer.port, "HTTP port");
   const keyFile = sharedMcpKeyFile(resolveOpenScoutStateDirectory(baseEnv), port);
   try { publishLoopbackKey(keyFile, diagnostics.key); }
   catch (error) { lag.stop(); httpServer.stop(true); throw error; }

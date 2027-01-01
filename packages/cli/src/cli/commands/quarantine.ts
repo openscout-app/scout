@@ -62,7 +62,7 @@ export function parseQuarantineCommandOptions(args: string[]): QuarantineOptions
   const positional: string[] = [];
   let listFlags = false;
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--json") { result.json = true; continue; }
     if (arg.startsWith("--")) {
       const separator = arg.indexOf("=");

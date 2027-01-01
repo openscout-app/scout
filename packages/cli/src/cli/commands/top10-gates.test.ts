@@ -231,9 +231,9 @@ describe("Top 10 CLI gates (G2, G7, G8)", () => {
       const cursorStep = buildUninstallPlan(makeDeps(), { deleteData: false }).steps.find(
         (s) => s.id === "integration:mcp:cursor",
       );
-      expect(cursorStep).toBeDefined();
+      if (!cursorStep?.run) throw new Error("Expected Cursor uninstall step");
       saveCursor({ command: "other", args: ["serve"] });
-      const outcome = await cursorStep!.run!();
+      const outcome = await cursorStep.run();
       expect(outcome.status).toBe("skipped");
       const preserved = JSON.parse(readFileSync(cursorFile, "utf8")) as {
         mcpServers: { scout?: { command?: string } };

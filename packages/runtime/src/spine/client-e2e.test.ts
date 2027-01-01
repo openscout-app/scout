@@ -115,7 +115,7 @@ function startLiveSpineHarness(nodeId = "node_e2e_1"): LiveSpineHarness {
 
 afterEach(async () => {
   while (activeHarnesses.length > 0) {
-    await activeHarnesses.pop()!.close();
+    await activeHarnesses.pop().close();
   }
 });
 
@@ -250,7 +250,7 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
     expect(firstDelta.nextAfter).toBe(6);
 
     const restDelta = await udsClient.changes({
-      after: firstDelta.nextAfter!,
+      after: firstDelta.nextAfter,
       limit: 50,
       storeEpoch: hHttp.head.storeEpoch,
     });
@@ -313,7 +313,7 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
 
       await reader1;
       expect(received1.map((e) => e.id)).toEqual([`n_${mode}_1`, `n_${mode}_2`, `n_${mode}_3`]);
-      const resumeSeq = received1[2]!.seq;
+      const resumeSeq = received1[2].seq;
 
       // Commit #4 and #5 while disconnected.
       for (let i = 4; i <= 5; i += 1) {

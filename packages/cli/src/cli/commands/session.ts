@@ -27,9 +27,6 @@ import {
   sendGhosttyPrompt,
   stopProcessGracefully,
   type LiveHarnessProcess,
-  deliverInPlace,
-  type DeliverInPlaceDeps,
-  type InPlaceDelivery,
   wrapUserSpawnPaneCommand,
 } from "@openscout/runtime/harnesses";
 import {
@@ -56,7 +53,7 @@ import type { ObservedSessionMaterials } from "@openscout/protocol";
 import { scoutBrokerPaths } from "@openscout/protocol";
 import { attachScoutManagedLocalSession, ensureScoutCodexChatWork } from "../../lib/core/broker/service.ts";
 import { interruptScoutSession, steerScoutSession } from "../../lib/core/broker/flights.ts";
-import { loadScoutBrokerContextResult, loadScoutLiveSessionContext } from "../../lib/core/broker/transport.ts";
+import { loadScoutBrokerContextResult } from "../../lib/core/broker/transport.ts";
 import { isConfirmedBrokerAbsentError, requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveHerdrAgentName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
@@ -264,7 +261,7 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
   let limit = 20;
   const positional: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--all") {
       all = true;
     } else if (arg === "--limit") {
@@ -285,7 +282,7 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
   const { node, snapshot } = broker.context;
   const endpoints = Object.values(snapshot.endpoints);
 
-  const selector = positional[0]?.trim() || null;
+  const selector = positional[0]?.trim() ?? "";
   if (!all && !selector) {
     context.output.writeValue(await resolveSelfSessionAddress(context, snapshot, node.id, limit), renderSessionAddresses);
     return;
@@ -298,7 +295,7 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
   } else {
     scope = "selector";
     selected = endpoints.filter((endpoint) =>
-      endpoint.agentId === selector || endpointMatchesTargetSessionAddress(snapshot, endpoint, selector!)
+      endpoint.agentId === selector || endpointMatchesTargetSessionAddress(snapshot, endpoint, selector)
     );
   }
 
@@ -1257,8 +1254,6 @@ async function runSessionForkAction(context: ScoutCommandContext, args: string[]
   let last = false;
   let all = false;
   let promptFile: string | undefined;
-  let draft = false;
-  let requestReply = false;
   const positionals: string[] = [];
 
   for (let index = 0; index < args.length; index += 1) {
@@ -1360,7 +1355,7 @@ const TRANSFER_DETACHED_FLAG = "--internal-detached";
 function parseSessionTransferOptions(args: string[]): SessionTransferOptions {
   const options: SessionTransferOptions = { dryRun: false, reattach: true, detached: false };
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--dry-run") options.dryRun = true;
     else if (arg === "--no-reattach") options.reattach = false;
     else if (arg === TRANSFER_DETACHED_FLAG) options.detached = true;
@@ -1493,7 +1488,7 @@ async function runSessionTransferAction(context: ScoutCommandContext, args: stri
   // decides where the harness finds its sessions.
   const carriedEnv = Object.fromEntries(
     ["HOME", "PATH", "CLAUDE_CONFIG_DIR", "GROK_HOME", "CODEX_HOME"]
-      .flatMap((key) => context.env[key] ? [[key, context.env[key]!]] : []),
+      .flatMap((key) => context.env[key] ? [[key, context.env[key]]] : []),
   );
   createTmuxSession(context, { tmuxSession, cwd: live.cwd, resumeCommand: absoluteResume, env: carriedEnv });
   const pane = readTmuxPaneOf(context, tmuxSession);
@@ -1563,7 +1558,7 @@ async function runSessionSendAction(context: ScoutCommandContext, args: string[]
   const positionals: string[] = [];
 
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--request-reply") {
       requestReply = true;
     } else if (arg === "--draft") {
@@ -1613,7 +1608,7 @@ async function runSessionInterruptAction(context: ScoutCommandContext, args: str
   let reason: string | undefined;
   const positionals: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--on" || arg === "--host") {
       const value = args[index + 1]?.trim();
       if (!value) throw new ScoutCliError(`${arg} requires a host name`);
@@ -1672,7 +1667,7 @@ async function runSessionSteerAction(context: ScoutCommandContext, args: string[
   let promptFile: string | undefined;
   const positionals: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--on" || arg === "--host") {
       const value = args[index + 1]?.trim();
       if (!value) throw new ScoutCliError(`${arg} requires a host name`);

@@ -5,7 +5,15 @@ import { queryMobileAgentDetail } from "./mobile/agents.ts";
 import { queryTerminalSessions } from "./terminal-sessions.ts";
 import { queryHeartrate } from "./activity.ts";
 
-parentPort!.on("message", ({ id, kind, options }) => {
+import type { MobileReadRequest } from "./mobile-read.ts";
+
+function assertNever(kind: never): never {
+  throw new Error(`Unknown mobile read: ${kind}`);
+}
+
+const port = parentPort;
+if (!port) throw new Error("Mobile reader requires a worker thread");
+port.on("message", ({ id, kind, options }: MobileReadRequest) => {
   try {
     let value: unknown;
     switch (kind) {
@@ -13,10 +21,10 @@ parentPort!.on("message", ({ id, kind, options }) => {
       case "heartrate": value = queryHeartrate(); break;
       case "agentDetail": value = queryMobileAgentDetail(options); break;
       case "terminalSessions": value = queryTerminalSessions(options); break;
-      default: throw new Error(`Unknown mobile read: ${kind}`);
+      default: assertNever(kind);
     }
-    parentPort!.postMessage({ id, value });
+    port.postMessage({ id, value });
   } catch (error) {
-    parentPort!.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
+    port.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
   }
 });

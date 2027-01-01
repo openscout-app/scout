@@ -251,7 +251,7 @@ function firstAtOrAfter(entries: readonly ContinuationAuditEntry[], since: numbe
   let high = entries.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
-    if (entries[mid]!.at < since) low = mid + 1;
+    if (entries[mid].at < since) low = mid + 1;
     else high = mid;
   }
   return low;
@@ -373,7 +373,7 @@ export function readPermissionLog(query: PermissionLogQuery = {}, path = continu
   const rows: PermissionRecordRow[] = [];
   const entries = readContinuationAudit(path, query.since ?? 0);
   for (let index = entries.length - 1; index >= 0 && rows.length < limit; index--) {
-    const row = permissionRecordRow(entries[index]!);
+    const row = permissionRecordRow(entries[index]);
     if (row && rowMatches(row, query)) rows.push(row);
   }
   return rows;

@@ -1,6 +1,6 @@
 import { parseLogin, runLogin, type RequestLogin } from "./providers-login.ts";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import {
   buildOrchestrationProviderMap,
   isOrchestrationRoleId,
@@ -166,7 +166,7 @@ export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOp
   let allHosts = false;
 
   for (let index = 1; index < args.length; index += 1) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (arg === "--on" || arg === "--host" || arg === "--machine") {
       if (action === "watch") {
         throw new ScoutCliError("providers watch is local-only and does not accept --on");
@@ -380,7 +380,7 @@ export async function runProvidersCommand(
             watch: {
               remainingBelow: options.remainingBelow,
               remainingAtLeast: options.remainingAtLeast,
-              note: options.note!,
+              note: required(options.note, "watch note"),
               ...(options.ttlMinutes !== undefined ? { ttlMinutes: options.ttlMinutes } : {}),
             },
             refresh: options.forceRefresh,

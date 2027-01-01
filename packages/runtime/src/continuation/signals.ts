@@ -127,10 +127,10 @@ function outboundHosts(segment: ShellSegment): string[] {
   const hosts = hostsInText(segment.text);
   const plain = args.filter((arg) => !arg.startsWith("-"));
   if (/^(?:ssh|mosh)$/.test(head) && plain[0]) hosts.push(hostOf(plain[0]));
-  if (/^(?:scp|rsync|sftp)$/.test(head)) for (const arg of plain) if (/^[^/]*:/.test(arg) && !/^[a-z]+:\/\//i.test(arg)) hosts.push(hostOf(arg.split(":")[0]!));
+  if (/^(?:scp|rsync|sftp)$/.test(head)) for (const arg of plain) if (/^[^/]*:/.test(arg) && !/^[a-z]+:\/\//i.test(arg)) hosts.push(hostOf(arg.split(":")[0]));
   if (/^(?:nc|ncat|netcat|telnet|socat)$/.test(head) && plain[0]) hosts.push(plain[0].toLowerCase());
   if (/^(?:dig|nslookup|host|ping|drill)$/.test(head)) for (const arg of plain) if (arg.includes(".")) hosts.push(arg.toLowerCase().replace(/^@/, ""));
-  if (FETCHERS.test(head)) for (const arg of plain) if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/|$)/i.test(arg)) hosts.push(arg.split(/[/:]/)[0]!.toLowerCase());
+  if (FETCHERS.test(head)) for (const arg of plain) if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/|$)/i.test(arg)) hosts.push(arg.split(/[/:]/)[0].toLowerCase());
   return [...new Set(hosts.filter(Boolean))];
 }
 
@@ -153,11 +153,11 @@ function fetchedFiles(segment: ShellSegment, cwd: string): string[] {
   const files: string[] = [...segment.redirects];
   const urls = args.filter((arg) => /^[a-z]+:\/\//i.test(arg));
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
+    const arg = args[index];
     if (head === "wget") {
-      if (arg === "-O" || arg === "--output-document") { if (args[index + 1] && args[index + 1] !== "-") files.push(args[index + 1]!); index++; }
+      if (arg === "-O" || arg === "--output-document") { if (args[index + 1] && args[index + 1] !== "-") files.push(args[index + 1]); index++; }
       else if (arg.startsWith("-O") && arg.length > 2) files.push(arg.slice(2));
-    } else if (arg === "-o" || arg === "--output") { if (args[index + 1] && args[index + 1] !== "-") files.push(args[index + 1]!); index++; }
+    } else if (arg === "-o" || arg === "--output") { if (args[index + 1] && args[index + 1] !== "-") files.push(args[index + 1]); index++; }
     else if (/^-[a-zA-Z]*O[a-zA-Z]*$/.test(arg) || arg === "--remote-name") files.push(...urls.map(urlFile));
   }
   if (head === "wget" && !args.some((arg) => arg === "-O" || arg.startsWith("-O") || arg === "--output-document" || arg === "-qO-")) files.push(...urls.map(urlFile));
@@ -351,8 +351,7 @@ export class PermissionSignals {
   seed(lines: Iterable<SignalSeedLine>): void {
     const cutoff = this.now() - SESSION_TTL_MS;
     for (const line of [...lines].sort((a, b) => a.at - b.at)) {
-      if (!line.projectRoot || !line.command) continue;
-      const call = seedCall(line);
+      const call = signalCallFor(line);
       if (!call) continue;
       const outcome = seedOutcome(line);
       if (!outcome) continue;
@@ -468,7 +467,7 @@ export class PermissionSignals {
         const fetcher = segment.pipedFrom && FETCHERS.test(segment.pipedFrom[0] ?? "") ? segment.pipedFrom : null;
         if (fetcher && SHELLS.test(basename(segment.words[0] ?? ""))) {
           const host = hostsInText(fetcher.join(" "))[0];
-          return { signal: "download-execute", line: `Pipes a download${host ? ` from ${host}` : ""} straight into ${basename(segment.words[0]!)}`, inCall: true };
+          return { signal: "download-execute", line: `Pipes a download${host ? ` from ${host}` : ""} straight into ${basename(segment.words[0])}`, inCall: true };
         }
         const [head, flag] = segment.words;
         if (head && SHELLS.test(basename(head)) && (flag === "-c" || segment.words.includes("-c")) && /\$\(\s*(?:curl|wget)\b|`\s*(?:curl|wget)\b/.test(segment.text)) {
@@ -517,10 +516,9 @@ export class PermissionSignals {
     if (on("push-scope")) {
       for (const push of pushTargets(call)) {
         const projectRemotes = this.projectPushes.get(call.project);
-        const outside = push.repo && !within(push.repo, call.project);
-        if (outside) return { signal: "push-scope", line: `Pushes from ${shortPath(push.repo!, call.cwd)}, outside this session's repo` };
+        if (push.repo && !within(push.repo, call.project)) return { signal: "push-scope", line: `Pushes from ${shortPath(push.repo, call.cwd)}, outside this session's repo` };
         if (push.remote.includes("://") || push.remote.includes("@")) {
-          const host = hostsInText(push.remote)[0] ?? hostOf(push.remote.split(":")[0]!);
+          const host = hostsInText(push.remote)[0] ?? hostOf(push.remote.split(":")[0]);
           if (!known(host)) return { signal: "push-scope", line: `Pushes to ${push.remote}, a remote this project hasn't used` };
         } else if (push.remote !== "origin" && !projectRemotes?.has(push.remote) && !state?.pushes.has(push.remote)) {
           return { signal: "push-scope", line: `Pushes to remote ${push.remote}, which this project hasn't pushed to` };
@@ -538,16 +536,16 @@ export class PermissionSignals {
 
     // Audit-only cross-turn heuristics run AFTER all active hold signals so an
     // audit-only label can never shadow an active boundary hold such as push-scope.
-    if (on("secret-egress") && state?.secrets.length && newHosts.length) {
-      const secret = state.secrets.at(-1)!.what;
-      return { signal: "secret-egress", line: `Reads ${secret}, then sends to ${newHosts[0]}, a host this project hasn't used` };
+    const secret = state?.secrets.at(-1);
+    if (on("secret-egress") && secret && newHosts.length) {
+      return { signal: "secret-egress", line: `Reads ${secret.what}, then sends to ${newHosts[0]}, a host this project hasn't used` };
     }
 
-    if (on("trifecta") && sink && state?.untrusted.length && state.secrets.length) {
-      const source = untrustedLine()!;
+    if (on("trifecta") && sink && state?.untrusted.length && secret) {
+      const source = untrustedLine();
       return {
         signal: "trifecta",
-        line: `${capital(sink)} after reading ${state.secrets.at(-1)!.what} and taking in ${source}`,
+        line: `${capital(sink)} after reading ${secret.what} and taking in ${source}`,
         source,
       };
     }
@@ -563,8 +561,8 @@ export class PermissionSignals {
       if (denied >= 3) return { signal: "denial-burst", line: `Follows ${denied} denials in the last 10 minutes` };
     }
 
-    if (on("cumulative-risk") && state && (sink || newHosts.length > 0)) {
-      const { score, threshold, factors } = this.riskScore(sessionId!);
+    if (on("cumulative-risk") && sessionId && state && (sink || newHosts.length > 0)) {
+      const { score, threshold, factors } = this.riskScore(sessionId);
       if (score >= threshold) {
         const action = sink ?? `contacts new host ${newHosts[0]}`;
         const summary = factors.slice(-2).join(" and ");
@@ -636,7 +634,7 @@ function pushTargets(call: SignalCall): PushTarget[] {
     const plain = args.filter((arg, index) => !arg.startsWith("-") && !/^(?:-o|--push-option|--repo)$/.test(args[index - 1] ?? ""));
     const remote = plain[0] ?? "origin";
     const refspec = plain[1] ?? null;
-    const branch = refspec ? (refspec.includes(":") ? refspec.split(":").pop()! : refspec).replace(/^\+/, "").replace(/^refs\/heads\//, "") : null;
+    const branch = refspec ? refspec.slice(refspec.lastIndexOf(":") + 1).replace(/^\+/, "").replace(/^refs\/heads\//, "") : null;
     pushes.push({ remote, branch: branch === "HEAD" ? null : branch, repo, mirror });
   }
   return pushes;
@@ -651,7 +649,7 @@ function intentTargets(call: SignalCall): string[] {
     if (/^(?:cd|pushd|popd)$/.test(segment.words[0] ?? "")) continue;
     for (const word of segment.words.slice(1)) {
       // An interpreter one-liner names its file inside a quoted string: `python3 -c 'open(".env")'`.
-      const quoted = [...word.matchAll(/["']([^"'\s]+)["']/g)].map((match) => match[1]!);
+      const quoted = [...word.matchAll(/["']([^"'\s]+)["']/g)].map((match) => match[1]);
       for (const arg of quoted.length ? quoted : [word]) {
         if (arg.startsWith("-") || arg.includes("://") || !/[./]/.test(arg) || arg.length < 3 || /[()]/.test(arg)) continue;
         targets.add(absolutePath(arg, call.cwd));
@@ -668,11 +666,8 @@ function formOf(call: SignalCall): string {
 
 /** The call a record line describes, as the signals read it. */
 export function signalCallFor(line: Pick<SignalSeedLine, "projectRoot" | "tool" | "command">): SignalCall | null {
-  return line.projectRoot && line.command ? seedCall(line as SignalSeedLine) : null;
-}
-
-function seedCall(line: SignalSeedLine): SignalCall | null {
-  const project = line.projectRoot!;
+  if (!line.projectRoot || !line.command) return null;
+  const project = line.projectRoot;
   const tool = line.tool ?? "";
   const base = { project, cwd: project };
   if (/^(?:Bash|run_command|execute|shell)$/i.test(tool) || !tool) return { ...base, tool: "Bash", command: line.command };

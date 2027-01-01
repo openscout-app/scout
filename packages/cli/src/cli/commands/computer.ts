@@ -136,7 +136,7 @@ function parseArgs(args: string[]) {
     const arg = args[i] ?? "";
     if (arg === "--help" || arg === "-h") { help = true; continue; }
     if (arg === "--json") continue;
-    const removed = arg.startsWith("--") ? REMOVED_FLAGS[arg.slice(2).split("=")[0]!] : undefined;
+    const removed = arg.startsWith("--") ? REMOVED_FLAGS[arg.slice(2).split("=")[0]] : undefined;
     if (removed) throw new ScoutCliError(removed);
     if (arg.startsWith("--") && BOOLEAN_FLAGS.has(arg.slice(2))) {
       flags[arg.slice(2)] = true;
@@ -282,10 +282,10 @@ async function runComputerCommandWith(
     }
     const wait = client.driveWait?.bind(client);
     if ((action === "wait" || flags.wait) && !wait) throw new ScoutCliError("This runtime does not support drive wait");
-    if (action === "wait") {
+    if (action === "wait" && wait) {
       const leaseId = strFlag(flags, "lease-id");
       if (!leaseId) throw new ScoutCliError("scout computer drive wait requires --lease-id <id>");
-      receipt = await wait!({ leaseId, driveToken: driveToken(flags), timeoutMs });
+      receipt = await wait({ leaseId, driveToken: driveToken(flags), timeoutMs });
     } else if (action === "begin") {
       const task = strFlag(flags, "task") ?? positional.join(" ");
       if (!task) throw new ScoutCliError("scout computer drive begin requires --task <text>");
@@ -311,9 +311,9 @@ async function runComputerCommandWith(
         mode: mode === "attention" ? "attention" : "background",
       });
       const data = receipt.data as Record<string, unknown> | undefined;
-      if (flags.wait && receipt.ok && receipt.leaseId && data?.consent !== "active") {
+      if (wait && flags.wait && receipt.ok && receipt.leaseId && data?.consent !== "active") {
         const token = data?.driveToken;
-        const waited = await wait!({ leaseId: receipt.leaseId, driveToken: typeof token === "string" ? token : undefined, timeoutMs });
+        const waited = await wait({ leaseId: receipt.leaseId, driveToken: typeof token === "string" ? token : undefined, timeoutMs });
         receipt = { ...receipt, ...waited, action: receipt.action, data: { ...data, ...waited.data as Record<string, unknown> } };
       }
     } else if (action === "release") {
@@ -404,6 +404,7 @@ async function runComputerCommandWith(
         if (flags[gone] !== undefined) throw new ScoutCliError(`--${gone} is not taken by layer open: name apps by bundle id with --apps, and all their open windows move.`);
       }
       const rec = parseRecordingFlags();
+      const apps = strFlag(flags, "apps");
       receipt = await client.layerOpen({
         bundleId: strFlag(flags, "bundle-id"),
         width: numFlag(flags, "width"),
@@ -412,7 +413,7 @@ async function runComputerCommandWith(
         ...(flags.record ? { record: true } : {}),
         ...rec,
         ...layerRef,
-        ...(strFlag(flags, "apps") ? { apps: strFlag(flags, "apps")!.split(",").map((app) => app.trim()).filter(Boolean) } : {}),
+        ...(apps ? { apps: apps.split(",").map((app) => app.trim()).filter(Boolean) } : {}),
         ...(sharing ? { sharing } : {}),
       });
     } else if (action === "record") {

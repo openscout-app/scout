@@ -109,7 +109,7 @@ export function parseLsappinfoList(output: string): MacAppRecord[] {
     } else if (trimmed.startsWith("parentASN=")) {
       current.parentAsn = ASN_PATTERN.exec(trimmed)?.[0] ?? null;
     } else if (trimmed.startsWith("loadedJobs:")) {
-      current.loadedJobs = [...trimmed.matchAll(/"([^"]+)"/gu)].map((match) => match[1]!);
+      current.loadedJobs = [...trimmed.matchAll(/"([^"]+)"/gu)].map((match) => match[1]);
     }
   }
   return apps.filter((app) => app.name);

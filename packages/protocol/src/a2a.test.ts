@@ -1,3 +1,4 @@
+import { required } from "../tests/required.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -139,7 +140,7 @@ describe("A2A protocol mapping", () => {
     expect(strict.contextId).toBe(task.contextId);
 
     const legacy = a2aTaskFromFlight(scoped, invocation, {
-      protocolVersion: "0.3", parts: strict.artifacts![0].parts.slice(1), stripLocalHints: true, includeHistory: true,
+      protocolVersion: "0.3", parts: required(strict.artifacts)[0].parts.slice(1), stripLocalHints: true, includeHistory: true,
     });
     expect(legacy.metadata).toEqual(strict.metadata);
     expect(legacy.artifacts?.[0]?.parts).toEqual([
@@ -235,7 +236,7 @@ describe("A2A protocol mapping", () => {
     readCard(JSON.parse(JSON.stringify(strict)));
     expect(strict).toEqual(a2aAgentCardFromScoutCard(scoped, { url, protocolVersion: "1.0" }));
     expect(strict.supportedInterfaces).toEqual([{
-      url, tenant: scoped.exposure!.workloadId, protocolBinding: "JSONRPC", protocolVersion: "1.0",
+      url, tenant: required(scoped.exposure).workloadId, protocolBinding: "JSONRPC", protocolVersion: "1.0",
     }]);
     expect(strict.capabilities).toEqual({ streaming: false, pushNotifications: false, extendedAgentCard: false });
     expect(strict.securitySchemes).toEqual({
@@ -282,18 +283,21 @@ describe("A2A protocol mapping", () => {
     readCard(JSON.parse(JSON.stringify(strict)));
     expect(projectA2APart({ url: `${url}/report` }, { strict: true })).toEqual({ url: `${url}/report` });
 
-    const previous: Array<[string, (card: any) => void]> = [
-      ["provider", card => { card.provider.name = "Acme"; }],
-      ["capabilities", card => { card.capabilities.stateTransitionHistory = false; }],
-      ["supportedInterfaces[0]", card => { card.supportedInterfaces[0].transport = "http"; }],
-      ["skills[0]", card => { card.skills[0].security = []; }],
-      ["securitySchemes.wag", card => { card.securitySchemes.wag.type = "http"; }],
-      ["securitySchemes.wag.httpAuthSecurityScheme", card => { card.securitySchemes.wag.httpAuthSecurityScheme.in = "header"; }],
-      ["securityRequirements[0].schemes.wag", card => { card.securityRequirements[0].schemes.wag = ["a2a:request"]; }],
-    ];
-    for (const [path, mutate] of previous) {
-      const candidate = JSON.parse(JSON.stringify(strict));
-      mutate(candidate);
+    const wag = required(strict.securitySchemes).wag;
+    if (!("httpAuthSecurityScheme" in wag)) throw new Error("Expected HTTP auth");
+    const previous = {
+      provider: { provider: { ...strict.provider, name: "Acme" } },
+      capabilities: { capabilities: { ...strict.capabilities, stateTransitionHistory: false } },
+      "supportedInterfaces[0]": { supportedInterfaces: [{ ...strict.supportedInterfaces[0], transport: "http" }] },
+      "skills[0]": { skills: [{ ...strict.skills[0], security: [] }] },
+      "securitySchemes.wag": { securitySchemes: { wag: { ...wag, type: "http" } } },
+      "securitySchemes.wag.httpAuthSecurityScheme": {
+        securitySchemes: { wag: { httpAuthSecurityScheme: { ...wag.httpAuthSecurityScheme, in: "header" } } },
+      },
+      "securityRequirements[0].schemes.wag": { securityRequirements: [{ schemes: { wag: ["a2a:request"] } }] },
+    };
+    for (const [path, patch] of Object.entries(previous)) {
+      const candidate = Object.assign(structuredClone(strict), patch);
       expect(() => readCard(candidate), path).toThrow();
     }
   });
@@ -309,7 +313,7 @@ describe("A2A protocol mapping", () => {
         cardVisibility: "private", offlineQueue: "reject",
       },
     } as Omit<ScoutAgentCard, "returnAddress"> as ScoutAgentCard;
-    expect(buildScopedA2AUrl(scoutCard.exposure!, "https://a2a.openscout.app")).toBeNull();
+    expect(buildScopedA2AUrl(required(scoutCard.exposure), "https://a2a.openscout.app")).toBeNull();
     const strict = a2aAgentCardFromScoutCard(scoutCard, { url: "http://127.0.0.1:43110/a2a", strict: true });
     readCard(JSON.parse(JSON.stringify(strict)));
     expect(strict).not.toHaveProperty("securitySchemes");

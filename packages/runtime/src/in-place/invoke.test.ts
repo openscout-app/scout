@@ -43,7 +43,7 @@ function harness(script: {
   /** Checkpoint writes and keystrokes, in the order they happened. */
   const events: string[] = [];
   const readFrom: Array<number | undefined> = [];
-  const next = <T>(list: T[], index: number): T => list[Math.min(index, list.length - 1)]!;
+  const next = <T>(list: T[], index: number): T => list[Math.min(index, list.length - 1)];
   let deliveries = 0;
   let replies = 0;
   let holders = 0;

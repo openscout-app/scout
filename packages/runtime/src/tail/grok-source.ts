@@ -11,6 +11,17 @@ import {
   readCwd,
   type RawProcess,
 } from "./discover.js";
+import {
+  cacheMetadata,
+  parseTimestamp,
+  metadataRecord,
+  parseJsonRecord,
+  visitAppendedLines,
+  visitHeadLines,
+  walkRecentFilesAsync,
+  type FollowPoint,
+  type TranscriptFileStat,
+} from "./transcript-files.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -24,21 +35,11 @@ import type {
 import {
   resolveTailDiscoveryCutoffMs,
   resolveTailDiscoveryLimit,
-  TAIL_METADATA_CACHE_LIMIT,
 } from "./lifecycle-policy.js";
-import { oneLine } from "./tool-format.js";
-import {
-  visitAppendedLines,
-  visitHeadLines,
-  walkRecentFilesAsync,
-  type FollowPoint,
-  type TranscriptFileStat,
-} from "./transcript-files.js";
+import { clip, oneLine } from "./tool-format.js";
 
 const SOURCE_NAME = "grok";
-const MAX_SUMMARY_LEN = 200;
 const HEAD_READ_BYTES = 256 * 1024;
-const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 const TOOL_CALL_MATCH_WINDOW_MS = 10_000;
 const TOOL_CALL_INDEX_CACHE_LIMIT = 64;
 
@@ -92,22 +93,8 @@ type TranscriptMetadata = {
 const metadataCache = new Map<string, TranscriptFileStat & TranscriptMetadata>();
 
 function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata): TranscriptMetadata {
-  metadataCache.delete(file.path);
-  metadataCache.set(file.path, { ...file, ...metadata });
-  while (metadataCache.size > METADATA_CACHE_LIMIT) {
-    const oldest = metadataCache.keys().next().value;
-    if (!oldest) break;
-    metadataCache.delete(oldest);
-  }
+  cacheMetadata(metadataCache, { ...file, ...metadata });
   return metadata;
-}
-
-function discoveryCutoffMs(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryCutoffMs(scope);
-}
-
-function discoveryLimit(scope: TailDiscoveryScope): number {
-  return resolveTailDiscoveryLimit(scope);
 }
 
 function grokSessionRoots(): string[] {
@@ -147,23 +134,6 @@ export async function discoverGrokProcesses(): Promise<DiscoveredProcess[]> {
   );
   out.sort((a, b) => a.pid - b.pid);
   return out;
-}
-
-function parseJsonRecord(line: string): Record<string, unknown> | null {
-  try {
-    const value = JSON.parse(line) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function metadataRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 }
 
 function readJsonFile(filePath: string): Record<string, unknown> | null {
@@ -228,7 +198,7 @@ function readGrokMetadata(file: TranscriptFileStat): TranscriptMetadata {
 }
 
 async function discoverGrokTranscripts(scope: TailDiscoveryScope): Promise<DiscoveredTranscript[]> {
-  const cutoff = discoveryCutoffMs(scope);
+  const cutoff = resolveTailDiscoveryCutoffMs(scope);
   const byPath = new Map<string, TranscriptFileStat>();
   for (const root of grokSessionRoots()) {
     for (const file of await walkRecentFilesAsync(root, cutoff, (name) => name === "events.jsonl")) {
@@ -238,7 +208,7 @@ async function discoverGrokTranscripts(scope: TailDiscoveryScope): Promise<Disco
   }
   return [...byPath.values()]
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, discoveryLimit(scope))
+    .slice(0, resolveTailDiscoveryLimit(scope))
     .map((file) => {
       const meta = readGrokMetadata(file);
       return {
@@ -252,22 +222,6 @@ async function discoverGrokTranscripts(scope: TailDiscoveryScope): Promise<Disco
         size: file.size,
       };
     });
-}
-
-function clip(text: string, max = MAX_SUMMARY_LEN): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-}
-
-function parseTimestamp(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value < 1e12 ? value * 1000 : value;
-  }
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
 }
 
 function grokToolArgSummary(toolName: string, rawInput: Record<string, unknown>): string {
@@ -345,7 +299,7 @@ function applyGrokUpdate(index: GrokUpdatesIndex, envelope: Record<string, unkno
 
   // Calls arrive in time order but for the odd late one; equal times keep file order.
   let at = index.records.length;
-  while (at > 0 && index.records[at - 1]!.tsMs > tsMs) at -= 1;
+  while (at > 0 && index.records[at - 1].tsMs > tsMs) at -= 1;
   index.records.splice(at, 0, { toolCallId, tsMs, toolName, arg, rawInput });
 }
 
@@ -428,7 +382,7 @@ function firstRecordAtOrAfter(records: readonly GrokToolCallRecord[], tsMs: numb
   let high = records.length;
   while (low < high) {
     const middle = (low + high) >> 1;
-    if (records[middle]!.tsMs >= tsMs) high = middle;
+    if (records[middle].tsMs >= tsMs) high = middle;
     else low = middle + 1;
   }
   return low;
@@ -453,7 +407,7 @@ function matchGrokToolCall(
   let bestDelta = Number.POSITIVE_INFINITY;
   const { records } = matcher;
   for (let index = firstRecordAtOrAfter(records, eventTs - TOOL_CALL_MATCH_WINDOW_MS); index < records.length; index += 1) {
-    const record = records[index]!;
+    const record = records[index];
     if (record.tsMs > eventTs + TOOL_CALL_MATCH_WINDOW_MS) break;
     if (record.toolName !== toolName) continue;
     if (matcher.paired.has(record.toolCallId)) continue;

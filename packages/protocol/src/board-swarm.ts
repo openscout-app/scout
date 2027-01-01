@@ -395,9 +395,7 @@ export function computeSwarmBackEdges(
   for (const id of nodes.keys()) outgoing.set(id, []);
   for (const [targetId, spec] of nodes.entries()) {
     for (const depId of spec.needs) {
-      if (nodes.has(depId)) {
-        outgoing.get(depId)!.push(targetId);
-      }
+      outgoing.get(depId)?.push(targetId);
     }
   }
 

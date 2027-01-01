@@ -17,7 +17,7 @@ import {
   parseMeshEnrollArgs,
   parseMeshGrantArgs,
   parseMeshPeerTier,
-  parseMeshRevokeArgs,
+  parseMeshKeyArgs,
 } from "./mesh-trust.ts";
 import {
   beginMeshEnrollment,
@@ -75,11 +75,11 @@ describe("mesh trust argument parsing", () => {
     expect(() => parseMeshGrantArgs(["a".repeat(64), "bogus"])).toThrow(ScoutCliError);
   });
 
-  test("parseMeshRevokeArgs takes a key ID or a fingerprint", () => {
-    expect(parseMeshRevokeArgs(["a".repeat(64)])).toEqual({ keyId: "a".repeat(64) });
-    expect(parseMeshRevokeArgs(["osc1:aaaa-bbbb"])).toEqual({ fingerprint: "osc1:aaaa-bbbb" });
-    expect(() => parseMeshRevokeArgs([])).toThrow(ScoutCliError);
-    expect(() => parseMeshRevokeArgs(["a".repeat(64), "extra"])).toThrow(ScoutCliError);
+  for (const verb of ["revoke", "restore"] as const) test(`${verb} takes a key ID or a fingerprint`, () => {
+    expect(parseMeshKeyArgs(verb, ["a".repeat(64)])).toEqual({ keyId: "a".repeat(64) });
+    expect(parseMeshKeyArgs(verb, ["osc1:aaaa-bbbb"])).toEqual({ fingerprint: "osc1:aaaa-bbbb" });
+    expect(() => parseMeshKeyArgs(verb, [])).toThrow(ScoutCliError);
+    expect(() => parseMeshKeyArgs(verb, ["a".repeat(64), "extra"])).toThrow(ScoutCliError);
   });
 
   test("parseMeshEnrollArgs with no args lists local enrollments", () => {
@@ -272,7 +272,7 @@ describe("mesh enrollment handshake", () => {
     expect(wire.grantBodies).toEqual([{
       keyId: wire.responderCard.keyId,
       publicKey: wire.responderCard.publicKey,
-      pqSigningPublicKey: wire.responderCard.pqSigning!.publicKey,
+      pqSigningPublicKey: wire.responderCard.pqSigning?.publicKey,
       fingerprint: wire.responderCard.fingerprint,
       nodeId: "node-peer",
       label: "peer-node",
@@ -348,10 +348,10 @@ describe("mesh enrollment handshake", () => {
 });
 
 test('confirmation normalizes canonical hyphenated dictionary words too', async()=>{
-  const handshake:any={words:['yo-yo','alpha','bravo','charlie','delta','echo'],grant:{keyId:'a'.repeat(64)},tier:'observe'};
-  const peer:any={keyId:'a'.repeat(64)};
+  const handshake={words:['yo-yo','alpha','bravo','charlie','delta','echo'],grant:{keyId:'a'.repeat(64)},tier:'observe'} as Parameters<typeof confirmMeshEnrollment>[1];
+  const peer={keyId:'a'.repeat(64)};
   const result=await confirmMeshEnrollment('http://127.0.0.1:1',handshake,'YO-YO - ALPHA - BRAVO - CHARLIE - DELTA - ECHO',(async()=>Response.json({peer})) as unknown as typeof fetch);
-  expect(result).toEqual(peer);
+  expect<unknown>(result).toEqual(peer);
 });
 
 describe("mesh-extension HTTPS SAS enrollment and host resolution", () => {
@@ -444,7 +444,7 @@ describe("mesh-extension HTTPS SAS enrollment and host resolution", () => {
     expect(grantBodies).toEqual([{
       keyId: responderCard.keyId,
       publicKey: responderCard.publicKey,
-      pqSigningPublicKey: responderCard.pqSigning!.publicKey,
+      pqSigningPublicKey: responderCard.pqSigning?.publicKey,
       fingerprint: responderCard.fingerprint,
       nodeId: "node-peer",
       label: "peer-node",

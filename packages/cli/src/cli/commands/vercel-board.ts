@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { formatVercelBoardPlanLineage, normalizeVercelBoardPlanLineage, scoutBrokerPaths, type VercelBoardChannelDispatchConfig, type VercelBoardClaimStatus, type VercelBoardDispatchConfig, type VercelBoardDispatchDecision, type VercelBoardDispatcherStatus, type VercelBoardDispatchRunResponse, type VercelBoardClaimResponse, type VercelBoardConnectResponse, type VercelBoardConnectionStatus, type VercelBoardCredentialReference, type VercelBoardFollowResponse, type VercelBoardHandoff, type VercelBoardHandoffsResponse, type VercelBoardLeadSetRequest, type VercelBoardLeadSetResponse, type VercelBoardMessagesResponse, type VercelBoardPlanLineage, type VercelBoardPlanRequest, type VercelBoardPlanResponse, type VercelBoardPlanTask, type VercelBoardPromoteResponse, type VercelBoardRoleResponse, type VercelBoardAgentRoute } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import { required, ScoutCliError } from "../errors.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.ts";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
@@ -81,15 +81,16 @@ export const VERCEL_BOARD_HELP = [
   "only where Board, not Scout's Slack bridge, owns outbound Slack messages. Completed and failed claims post one reply.",
 ].join("\n");
 
-type Parsed = {
-  method: "GET" | "POST"; path: string; body?: Record<string, unknown>;
-  kind: "connect" | "follow" | "status" | "claim" | "promote" | "plan" | "lead" | "role" | "messages" | "handoffs" | "dispatcher" | "dispatcher-explain" | "dispatcher-run" | "dispatcher-set";
-  post?: boolean;
-  /** dispatcher-set: the change to make to the saved settings, read first. */
-  change?: (current: VercelBoardDispatchConfig) => VercelBoardDispatchConfig;
-  /** dispatcher-set: a settings file that replaces the block. */
-  file?: string;
-};
+type DispatchChange = (current: VercelBoardDispatchConfig) => VercelBoardDispatchConfig;
+type Parsed = { path: string; post?: boolean; change?: DispatchChange } & (
+  | { method: "GET"; kind: "status" | "messages" | "handoffs" | "dispatcher" | "dispatcher-explain"; body?: never }
+  | { method: "POST"; kind: "connect" | "follow" | "claim" | "promote" | "lead" | "role" | "dispatcher-run"; body: Record<string, unknown> }
+  | { method: "POST"; kind: "plan"; body: VercelBoardPlanRequest & Record<string, unknown>; post: boolean }
+  | ({ method: "POST"; kind: "dispatcher-set"; body: Record<string, unknown> & { connectionId: string; actorId: string } } & (
+      | { file: string; change?: never }
+      | { file?: never; change: DispatchChange }
+    ))
+);
 
 const VALUE_FLAGS: Record<string, string[]> = {
   connect: ["--url", "--team", "--board", "--credential", "--id", "--channels", "--mirror", "--follow-mode", "--probe-channel", "--allow", "--roles", "--self-serve", "--sync-channels"],
@@ -268,8 +269,8 @@ export function parseVercelBoardPlanFile(
   });
   if (mode === "sequential") {
     for (let i = 1; i < parsed.length; i++) {
-      const prevKey = parsed[i - 1]!.key!;
-      const current = parsed[i]!;
+      const prevKey = required(parsed[i - 1].key, "parsed[i - 1].key");
+      const current = parsed[i];
       const existing = current.needs ?? [];
       const alreadyDepends = existing.some(need => typeof need === "object" && need !== null && need.key === prevKey);
       if (!alreadyDepends) {
@@ -308,9 +309,9 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
   const flags: Record<string, string> = {};
   const switches = new Set<string>();
   for (let i = 0; i < rest.length; i++) {
-    const flag = rest[i]!;
-    if (BOOLEAN_FLAGS[command]!.includes(flag)) { switches.add(flag); continue; }
-    if (!VALUE_FLAGS[command]!.includes(flag) || flags[flag] !== undefined) throw new ScoutCliError(`Unknown or repeated option ${flag}. See scout integration vercel-board --help.`);
+    const flag = rest[i];
+    if (BOOLEAN_FLAGS[command].includes(flag)) { switches.add(flag); continue; }
+    if (!VALUE_FLAGS[command].includes(flag) || flags[flag] !== undefined) throw new ScoutCliError(`Unknown or repeated option ${flag}. See scout integration vercel-board --help.`);
     const value = rest[++i];
     if (!value?.trim() || value.startsWith("--")) throw new ScoutCliError(`${flag} requires a value`);
     flags[flag] = value;
@@ -355,15 +356,15 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
       throw new ScoutCliError(`--assurance takes one of ${DELIVERY_ASSURANCES.join(", ")}.`);
     }
     let text: string;
-    try { text = readFile(flags["--file"]!); } catch (error) { throw new ScoutCliError(`Cannot read plan file ${flags["--file"]}: ${error instanceof Error ? error.message : String(error)}`); }
+    try { text = readFile(flags["--file"]); } catch (error) { throw new ScoutCliError(`Cannot read plan file ${flags["--file"]}: ${error instanceof Error ? error.message : String(error)}`); }
     const file = parseVercelBoardPlanFile(text, {
       mode: flags["--mode"] as VercelBoardPlanMode | undefined,
       assurance: flags["--assurance"] as VercelBoardDeliveryAssurance | undefined,
     });
     const planningTaskId = flags["--planning-task"] ?? file.planningTaskId;
     if (!planningTaskId) throw new ScoutCliError("Name the Scout task this plan serves: planningTaskId in the file, or --planning-task.");
-    const connectionId = flags["--connection"]!;
-    const channel = flags["--channel"]!;
+    const connectionId = flags["--connection"];
+    const channel = flags["--channel"];
     const lead = flags["--lead"] ?? file.lead;
     if (lead !== undefined && (!lead.trim() || lead.length > 256 || /[\u0000-\u001f\u007f]/.test(lead))) {
       throw new ScoutCliError("lead must be a Scout agent ID or session address.");
@@ -403,8 +404,8 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
       throw new ScoutCliError("scout integration lead vercel-board requires --lead, --clear, --origin-session, or --parent-plan.");
     }
     const body = {
-      connectionId: flags["--connection"]!,
-      planId: flags["--plan"]!,
+      connectionId: flags["--connection"],
+      planId: flags["--plan"],
       actorId: "operator",
       ...(flags["--channel"] ? { channel: flags["--channel"] } : {}),
       ...(switches.has("--clear") ? { lead: null } : flags["--lead"] ? { lead: flags["--lead"] } : {}),
@@ -431,12 +432,12 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
   };
   if (command === "messages") {
     for (const flag of ["--connection", "--channel"]) if (!flags[flag]) throw new ScoutCliError(`scout integration messages vercel-board requires ${flag}.`);
-    const query = new URLSearchParams({ connection: flags["--connection"]!, channel: flags["--channel"]!, ...(limit() ? { limit: limit()! } : {}) });
+    const query = new URLSearchParams({ connection: flags["--connection"], channel: flags["--channel"], ...(limit() ? { limit: limit() } : {}) });
     return { kind: "messages", method: "GET", path: `${scoutBrokerPaths.v1.vercelBoardMessages}?${query}` };
   }
   if (command === "handoffs") {
     if (!flags["--connection"]) throw new ScoutCliError("scout integration handoffs vercel-board requires --connection.");
-    const query = new URLSearchParams({ connection: flags["--connection"], ...(flags["--task"] ? { task: flags["--task"] } : {}), ...(limit() ? { limit: limit()! } : {}) });
+    const query = new URLSearchParams({ connection: flags["--connection"], ...(flags["--task"] ? { task: flags["--task"] } : {}), ...(limit() ? { limit: limit() } : {}) });
     return { kind: "handoffs", method: "GET", path: `${scoutBrokerPaths.v1.vercelBoardHandoffs}?${query}` };
   }
   const isLocalPreset = switches.has("--local");
@@ -641,138 +642,154 @@ function formatStatus(status: VercelBoardConnectionStatus): string {
   ].join("\n");
 }
 
+export async function requestBoard<T>(context: ScoutCommandContext, method: "GET" | "POST", path: string, timeoutMs: number, body?: Record<string, unknown>): Promise<T> {
+  const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
+  const socketPath = context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || resolveBrokerSocketPathForBaseUrl(baseUrl);
+  try {
+    return await requestScoutBrokerJson<T>(baseUrl, path, {
+      method, socketPath,
+      ...(body ? { body } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    if (!(error instanceof ScoutBrokerHttpError)) {
+      throw new ScoutCliError(`Could not reach the Scout broker at ${baseUrl}${socketPath ? ` or ${socketPath}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    let payload: Record<string, unknown> = {};
+    try { payload = JSON.parse(error.body) ?? {}; } catch {}
+    throw new ScoutCliError([payload.message ?? payload.error ?? `Broker returned HTTP ${error.status}`, ...(payload.fix ? [`Fix: ${payload.fix}`] : [])].join("\n"));
+  }
+}
+
 export async function runVercelBoardCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   if (!args.length || args.some(arg => ["--help", "-h", "help"].includes(arg))) { context.output.writeText(VERCEL_BOARD_HELP); return; }
   const request = parseVercelBoardCommand(args, context.env, path => readFileSync(resolve(context.cwd, path), "utf8"));
   // A plan without --post is a preview: it returns before any call to the runtime.
   if (request.kind === "plan" && !request.post) {
-    const plan = request.body as unknown as VercelBoardPlanRequest;
+    const plan = request.body;
     context.output.writeValue({ posted: false, request: plan }, () => formatPlanPreview(plan));
     return;
   }
-  const call = async (method: "GET" | "POST", path: string, body?: Record<string, unknown>) => {
-    const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
-    const socketPath = context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || resolveBrokerSocketPathForBaseUrl(baseUrl);
-    try {
-      return await requestScoutBrokerJson<Record<string, any>>(baseUrl, path, {
-        method, socketPath,
-        ...(body ? { body } : {}),
-        signal: AbortSignal.timeout(request.kind === "connect" ? 90_000 : 30_000),
-      }) ?? {};
-    } catch (error) {
-      if (!(error instanceof ScoutBrokerHttpError)) {
-        throw new ScoutCliError(`Could not reach the Scout broker at ${baseUrl}${socketPath ? ` or ${socketPath}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      let payload: Record<string, any> = {};
-      try { payload = JSON.parse(error.body) ?? {}; } catch {}
-      throw new ScoutCliError([payload.message ?? payload.error ?? `Broker returned HTTP ${error.status}`, ...(payload.fix ? [`Fix: ${payload.fix}`] : [])].join("\n"));
-    }
-  };
+  const call = async (method: "GET" | "POST", path: string, body?: Record<string, unknown>) =>
+    await requestBoard<unknown>(context, method, path, request.kind === "connect" ? 90_000 : 30_000, body) ?? {};
   if (request.kind === "dispatcher-set") {
     let dispatch: VercelBoardDispatchConfig;
-    if (request.file) dispatch = readVercelBoardDispatchFile(request.file, context.cwd);
+    if (request.file !== undefined) dispatch = readVercelBoardDispatchFile(request.file, context.cwd);
     else {
-      const connectionId = String(request.body!.connectionId);
+      const connectionId = request.body.connectionId;
       const current = await call("GET", `${scoutBrokerPaths.v1.vercelBoardDispatcher}?${new URLSearchParams({ connection: connectionId })}`) as VercelBoardDispatcherStatus;
-      dispatch = request.change!(current.config ?? {});
+      dispatch = request.change(current.config ?? {});
     }
     const status = await call("POST", request.path, { ...request.body, dispatch }) as VercelBoardDispatcherStatus;
     context.output.writeValue(status, () => formatDispatcher(status));
     return;
   }
   const payload = await call(request.method, request.path, request.body);
-  if (request.kind === "dispatcher") {
-    context.output.writeValue(payload, () => formatDispatcher(payload as VercelBoardDispatcherStatus));
-    return;
+  const { kind } = request;
+  switch (kind) {
+    case "dispatcher": {
+      context.output.writeValue(payload, () => formatDispatcher(payload as VercelBoardDispatcherStatus));
+      return;
+    }
+    case "dispatcher-explain":
+    case "dispatcher-run": {
+      const { decisions } = payload as VercelBoardDispatchRunResponse;
+      context.output.writeValue(payload, () => {
+        if (!decisions.length) return request.kind === "dispatcher-run" ? "The pass changed no decision." : "No decision.";
+        return decisions.map(decision => [formatDecision(decision), ...decision.trail.map(entry => `    ${entry.step}: ${entry.result}${entry.note ? ` (${entry.note})` : ""}`)].join("\n")).join("\n");
+      });
+      return;
+    }
+    case "status": {
+      const connections = (payload as { connections?: VercelBoardConnectionStatus[] }).connections ?? [];
+      context.output.writeValue(payload, () => connections.length ? connections.map(formatStatus).join("\n\n") : "No Vercel Board connections. Run: scout integration vercel-board --help");
+      return;
+    }
+    case "follow": {
+      const followed = payload as VercelBoardFollowResponse;
+      context.output.writeValue(payload, () => {
+        if (followed.followed) {
+          return `${followed.changed ? "Following" : "Already following"} ${followed.channel} on ${followed.connectionId}.${followed.conversationId ? ` Room: ${followed.conversationId}` : ""}`;
+        }
+        return `${followed.changed ? "Unfollowed" : "Not following"} ${followed.channel} on ${followed.connectionId}.`;
+      });
+      return;
+    }
+    case "claim": {
+      const claim = payload as VercelBoardClaimResponse;
+      context.output.writeValue(payload, () => `Claimed ${claim.taskId} for ${claim.agentId} (epoch ${claim.epoch}, until ${new Date(claim.until).toISOString()}). Room: ${claim.conversationId}${claim.workId ? `; work item: ${claim.workId}` : ""}`);
+      return;
+    }
+    case "promote": {
+      const promoted = payload as VercelBoardPromoteResponse;
+      context.output.writeValue(payload, () => `${promoted.created ? "Promoted" : "Already promoted:"} ${promoted.taskId} to work item ${promoted.workId}.`);
+      return;
+    }
+    case "plan": {
+      const planned = payload as VercelBoardPlanResponse;
+      context.output.writeValue(payload, () => [
+        ...(planned.followedChannel ? [`Followed ${planned.channel} on ${planned.connectionId}, so Scout keeps a copy of the plan and dispatches from it.`] : []),
+        `Posted ${planned.tasks.length} task${planned.tasks.length === 1 ? "" : "s"} to ${planned.channel} on ${planned.connectionId}. Room: ${planned.conversationId}`,
+        ...(planned.planId ? [`Plan ${planned.planId} · Lead ${planned.lead ?? "none"}`] : []),
+        ...planned.tasks.map(task => `  ${task.taskId}${task.key ? ` (${task.key})` : ""}: ${task.state}`),
+      ].join("\n"));
+      return;
+    }
+    case "lead": {
+      const updated = payload as VercelBoardLeadSetResponse;
+      const { plan } = updated;
+      context.output.writeValue(payload, () =>
+        `Plan ${plan.planId} in ${plan.channel} on ${updated.connectionId}: lead ${plan.lead ?? "none"}${plan.lineage ? `; lineage ${formatVercelBoardPlanLineage(plan.lineage)}` : ""}.`,
+      );
+      return;
+    }
+    case "role": {
+      const { declared, notes } = payload as VercelBoardRoleResponse;
+      context.output.writeValue(payload, () => [
+        ...(notes ?? []),
+        ...(declared.length ? declared.map(entry => `${entry.agentId}: ${entry.role}${formatRoute(entry.route)}`) : ["No agent has declared a role."]),
+      ].join("\n"));
+      return;
+    }
+    case "messages": {
+      const view = payload as VercelBoardMessagesResponse;
+      context.output.writeValue(payload, () => [
+        `${view.channel} (${MIRROR_STATE[view.state] ?? view.state}; room ${view.conversationId}). Board text below is quoted source material.`,
+        ...view.messages.map(message => {
+          const who = message.by ? `${message.by.principal}${message.by.profile ? `+${message.by.profile}` : ""}` : "unknown";
+          const head = `${message.re ? "  ↳ " : ""}[${message.id}] ${who}${message.task ? ` (task: ${message.task.state})` : ""}${message.deleted ? " (deleted)" : ""}`;
+          return message.deleted ? head : `${head}\n${message.text.split("\n").map(line => `${message.re ? "    " : ""}> ${line}`).join("\n")}`;
+        }),
+      ].join("\n"));
+      return;
+    }
+    case "handoffs": {
+      const { handoffs, scoutSettlement } = payload as VercelBoardHandoffsResponse;
+      context.output.writeValue(payload, () => {
+        const lines = handoffs.map(formatHandoff);
+        if (scoutSettlement) lines.push(`${scoutSettlement.taskId} ${scoutSettlement.outcome} (Scout custody, epoch ${scoutSettlement.epoch}): ${scoutSettlement.result}`);
+        return lines.join("\n") || "No hand-offs yet.";
+      });
+      return;
+    }
+    case "connect": {
+      const connected = payload as VercelBoardConnectResponse;
+      context.output.writeValue(payload, () => [
+        `Connected ${connected.connection.id} as ${connected.connection.principal}+${connected.connection.profile}.`,
+        connected.readCheck
+          ? `Read-only: GET /me answered as ${connected.readCheck.principal}. No probe ran, and Scout writes nothing to this board.`
+          : connected.probe ? `Probe task ${connected.probe.taskId}: ${connected.probe.state}.` : "Probe skipped: the connection is not verified.",
+        formatStatus(connected.status),
+      ].join("\n"));
+      return;
+    }
+    default:
+      return assertNever(kind);
   }
-  if (request.kind === "dispatcher-explain" || request.kind === "dispatcher-run") {
-    const { decisions } = payload as VercelBoardDispatchRunResponse;
-    context.output.writeValue(payload, () => {
-      if (!decisions.length) return request.kind === "dispatcher-run" ? "The pass changed no decision." : "No decision.";
-      return decisions.map(decision => [formatDecision(decision), ...decision.trail.map(entry => `    ${entry.step}: ${entry.result}${entry.note ? ` (${entry.note})` : ""}`)].join("\n")).join("\n");
-    });
-    return;
-  }
-  if (request.kind === "status") {
-    const connections = (payload.connections ?? []) as VercelBoardConnectionStatus[];
-    context.output.writeValue(payload, () => connections.length ? connections.map(formatStatus).join("\n\n") : "No Vercel Board connections. Run: scout integration vercel-board --help");
-    return;
-  }
-  if (request.kind === "follow") {
-    const followed = payload as VercelBoardFollowResponse;
-    context.output.writeValue(payload, () => {
-      if (followed.followed) {
-        return `${followed.changed ? "Following" : "Already following"} ${followed.channel} on ${followed.connectionId}.${followed.conversationId ? ` Room: ${followed.conversationId}` : ""}`;
-      }
-      return `${followed.changed ? "Unfollowed" : "Not following"} ${followed.channel} on ${followed.connectionId}.`;
-    });
-    return;
-  }
-  if (request.kind === "claim") {
-    const claim = payload as VercelBoardClaimResponse;
-    context.output.writeValue(payload, () => `Claimed ${claim.taskId} for ${claim.agentId} (epoch ${claim.epoch}, until ${new Date(claim.until).toISOString()}). Room: ${claim.conversationId}${claim.workId ? `; work item: ${claim.workId}` : ""}`);
-    return;
-  }
-  if (request.kind === "promote") {
-    const promoted = payload as VercelBoardPromoteResponse;
-    context.output.writeValue(payload, () => `${promoted.created ? "Promoted" : "Already promoted:"} ${promoted.taskId} to work item ${promoted.workId}.`);
-    return;
-  }
-  if (request.kind === "plan") {
-    const planned = payload as VercelBoardPlanResponse;
-    context.output.writeValue(payload, () => [
-      ...(planned.followedChannel ? [`Followed ${planned.channel} on ${planned.connectionId}, so Scout keeps a copy of the plan and dispatches from it.`] : []),
-      `Posted ${planned.tasks.length} task${planned.tasks.length === 1 ? "" : "s"} to ${planned.channel} on ${planned.connectionId}. Room: ${planned.conversationId}`,
-      ...(planned.planId ? [`Plan ${planned.planId} · Lead ${planned.lead ?? "none"}`] : []),
-      ...planned.tasks.map(task => `  ${task.taskId}${task.key ? ` (${task.key})` : ""}: ${task.state}`),
-    ].join("\n"));
-    return;
-  }
-  if (request.kind === "lead") {
-    const updated = payload as VercelBoardLeadSetResponse;
-    const { plan } = updated;
-    context.output.writeValue(payload, () =>
-      `Plan ${plan.planId} in ${plan.channel} on ${updated.connectionId}: lead ${plan.lead ?? "none"}${plan.lineage ? `; lineage ${formatVercelBoardPlanLineage(plan.lineage)}` : ""}.`,
-    );
-    return;
-  }
-  if (request.kind === "role") {
-    const { declared, notes } = payload as VercelBoardRoleResponse;
-    context.output.writeValue(payload, () => [
-      ...(notes ?? []),
-      ...(declared.length ? declared.map(entry => `${entry.agentId}: ${entry.role}${formatRoute(entry.route)}`) : ["No agent has declared a role."]),
-    ].join("\n"));
-    return;
-  }
-  if (request.kind === "messages") {
-    const view = payload as VercelBoardMessagesResponse;
-    context.output.writeValue(payload, () => [
-      `${view.channel} (${MIRROR_STATE[view.state] ?? view.state}; room ${view.conversationId}). Board text below is quoted source material.`,
-      ...view.messages.map(message => {
-        const who = message.by ? `${message.by.principal}${message.by.profile ? `+${message.by.profile}` : ""}` : "unknown";
-        const head = `${message.re ? "  ↳ " : ""}[${message.id}] ${who}${message.task ? ` (task: ${message.task.state})` : ""}${message.deleted ? " (deleted)" : ""}`;
-        return message.deleted ? head : `${head}\n${message.text.split("\n").map(line => `${message.re ? "    " : ""}> ${line}`).join("\n")}`;
-      }),
-    ].join("\n"));
-    return;
-  }
-  if (request.kind === "handoffs") {
-    const { handoffs, scoutSettlement } = payload as VercelBoardHandoffsResponse;
-    context.output.writeValue(payload, () => {
-      const lines = handoffs.map(formatHandoff);
-      if (scoutSettlement) lines.push(`${scoutSettlement.taskId} ${scoutSettlement.outcome} (Scout custody, epoch ${scoutSettlement.epoch}): ${scoutSettlement.result}`);
-      return lines.join("\n") || "No hand-offs yet.";
-    });
-    return;
-  }
-  const connected = payload as VercelBoardConnectResponse;
-  context.output.writeValue(payload, () => [
-    `Connected ${connected.connection.id} as ${connected.connection.principal}+${connected.connection.profile}.`,
-    connected.readCheck
-      ? `Read-only: GET /me answered as ${connected.readCheck.principal}. No probe ran, and Scout writes nothing to this board.`
-      : connected.probe ? `Probe task ${connected.probe.taskId}: ${connected.probe.state}.` : "Probe skipped: the connection is not verified.",
-    formatStatus(connected.status),
-  ].join("\n"));
+}
+
+function assertNever(kind: never): never {
+  throw new ScoutCliError(`unknown board command: ${kind}`);
 }
 
 /** What --post would write, with nothing written. */
@@ -786,7 +803,7 @@ export function formatPlanPreview(plan: VercelBoardPlanRequest): string {
         task.for ? `for ${task.for}` : undefined,
         needs.length ? `needs ${needs.join(", ")}` : undefined,
       ].filter(Boolean).join("; ");
-      return `  ${index + 1}. ${task.text.split("\n")[0]!.trim()}${details ? ` (${details})` : ""}`;
+      return `  ${index + 1}. ${task.text.split("\n")[0].trim()}${details ? ` (${details})` : ""}`;
     }),
     `Planning task: ${plan.planningTaskId}; request ID: ${plan.requestId}${plan.lead ? `; lead: ${plan.lead}` : ""}${plan.lineage ? `; lineage: ${formatVercelBoardPlanLineage(plan.lineage)}` : ""}${plan.reportedCallerId ? `; reported caller: ${plan.reportedCallerId}` : ""}.`,
     "Run again with --post to write these tasks to the team's board as the operator. Board's sync can carry them to Slack or GitHub.",

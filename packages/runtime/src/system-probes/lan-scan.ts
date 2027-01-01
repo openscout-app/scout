@@ -272,7 +272,7 @@ export function parseDnsSdZoneDump(stdout: string, serviceType: string): LanServ
 
     if (match[2] === "SRV") {
       // `0 0 7000 arts-mini-2.local. ; Replace with unicast FQDN…`
-      const parts = (match[3] ?? "").split(";")[0]!.trim().split(/\s+/);
+      const parts = (match[3] ?? "").split(";")[0].trim().split(/\s+/);
       const port = Number.parseInt(parts[2] ?? "", 10);
       const target = (parts[3] ?? "").replace(/\.$/, "");
       if (Number.isFinite(port) && port > 0) advert.port = port;
@@ -431,7 +431,7 @@ export async function browseLanServices(
       const parsed = serviceType.match(/^_?([^.]+)\._(tcp|udp)$/);
       if (!parsed) continue;
       const browser = responder.find(
-        { type: parsed[1]!, protocol: parsed[2] as "tcp" | "udp" },
+        { type: parsed[1], protocol: parsed[2] as "tcp" | "udp" },
         (advertisement) => {
           const advert = normalizeServiceAdvert(serviceType, advertisement);
           const key = `${serviceType}|${advert.instanceName}|${advert.host ?? ""}`;

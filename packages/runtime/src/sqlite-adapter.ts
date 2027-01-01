@@ -21,10 +21,10 @@ export type ControlPlaneSqliteBinding =
   | Record<string, string | bigint | RuntimeTypedArray | number | boolean | null>;
 
 export type ControlPlaneSqliteStatement<Row = unknown> = {
-  all(...params: any[]): Row[];
-  iterate?(...params: any[]): Iterable<Row>;
-  get(...params: any[]): Row | null;
-  run(...params: any[]): unknown;
+  all(...params: unknown[]): Row[];
+  iterate?(...params: unknown[]): Iterable<Row>;
+  get(...params: unknown[]): Row | null;
+  run(...params: unknown[]): unknown;
 };
 
 export type ControlPlaneSqliteDatabase = {
