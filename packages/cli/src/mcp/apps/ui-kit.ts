@@ -17,22 +17,24 @@ export function scoutMark(): string {
 }
 
 /** Harness ids as agents spell them, folded to the mark Scout ships. */
-const CANONICAL = new Set(["claude", "codex", "cursor", "grok", "pi", "antigravity", "gemini", "kimi", "devin", "opencode", "amp", "github"]);
 const ALIAS: Record<string, string> = {
   "claude-code": "claude", claudecode: "claude", anthropic: "claude", "claude-desktop": "claude",
   "codex-cli": "codex", "codex-app-server": "codex", "codex-exec": "codex", openai: "codex",
   "cursor-agent": "cursor", xai: "grok", "x-ai": "grok", "grok-build": "grok", "grok-cli": "grok",
   agy: "antigravity", moonshot: "kimi", "kimi-code": "kimi", oc: "opencode",
 };
-const NAMES: Record<string, string> = { claude: "Claude Code", opencode: "OpenCode", github: "GitHub" };
+const CANONICAL: Record<string, string> = {
+  claude: "Claude Code", codex: "Codex", cursor: "Cursor", grok: "Grok", pi: "Pi", antigravity: "Antigravity",
+  gemini: "Gemini", kimi: "Kimi", devin: "Devin", opencode: "OpenCode", amp: "Amp", github: "GitHub",
+};
 
 /** The canonical harness key for a raw id, or null when Scout has no mark for it. */
 export function harnessKey(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const k = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0]?.replace(/-acp$/, "") ?? "";
-  return CANONICAL.has(k) ? k : Object.hasOwn(ALIAS, k) ? ALIAS[k]! : null;
+  return Object.hasOwn(CANONICAL, k) ? k : Object.hasOwn(ALIAS, k) ? ALIAS[k]! : null;
 }
 
 export function harnessName(key: string): string {
-  return Object.hasOwn(NAMES, key) ? NAMES[key]! : CANONICAL.has(key) ? key[0]!.toUpperCase() + key.slice(1) : key;
+  return Object.hasOwn(CANONICAL, key) ? CANONICAL[key]! : key;
 }

@@ -501,7 +501,6 @@ function esc(text) {
 function scoutMark() {
 	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
-var CANONICAL = new Set(["claude", "codex", "cursor", "grok", "pi", "antigravity", "gemini", "kimi", "devin", "opencode", "amp", "github"]);
 var ALIAS = {
 	"claude-code": "claude",
 	claudecode: "claude",
@@ -521,14 +520,27 @@ var ALIAS = {
 	"kimi-code": "kimi",
 	oc: "opencode"
 };
-var NAMES = { claude: "Claude Code", opencode: "OpenCode", github: "GitHub" };
+var CANONICAL = {
+	claude: "Claude Code",
+	codex: "Codex",
+	cursor: "Cursor",
+	grok: "Grok",
+	pi: "Pi",
+	antigravity: "Antigravity",
+	gemini: "Gemini",
+	kimi: "Kimi",
+	devin: "Devin",
+	opencode: "OpenCode",
+	amp: "Amp",
+	github: "GitHub"
+};
 function harnessKey(raw) {
 	if (!raw) return null;
 	const k = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0]?.replace(/-acp$/, "") ?? "";
-	return CANONICAL.has(k) ? k : Object.hasOwn(ALIAS, k) ? ALIAS[k] : null;
+	return Object.hasOwn(CANONICAL, k) ? k : Object.hasOwn(ALIAS, k) ? ALIAS[k] : null;
 }
 function harnessName(key) {
-	return Object.hasOwn(NAMES, key) ? NAMES[key] : CANONICAL.has(key) ? key[0].toUpperCase() + key.slice(1) : key;
+	return Object.hasOwn(CANONICAL, key) ? CANONICAL[key] : key;
 }
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
