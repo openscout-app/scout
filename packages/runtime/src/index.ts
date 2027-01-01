@@ -272,7 +272,19 @@ export * from "./turn-recovery.js";
 export * from "./trace-context.js";
 export * from "./log-rotation.js";
 export * from "./availability-log.js";
-export * from "./slow-log.js";
+export {
+  SLOW_LOG_ENV,
+  SLOW_LOG_FILENAME,
+  SLOW_LOG_MAX_BYTES,
+  expectResponseWait,
+  observeSlowRequest,
+  recordSlowEvent,
+  resolveSlowLogPath,
+  slowRequestName,
+  type RecordSlowEventInput,
+  type SlowEvent,
+  type SlowEventKind,
+} from "./slow-log.js";
 export * from "./macos-storage-hygiene.js";
 export * from "./trace-rotation/index.js";
 export * from "./scope-taxonomy-loader.js";
