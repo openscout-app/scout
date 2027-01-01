@@ -66,6 +66,7 @@ export function serveTailSseStream(input: {
   response: RuntimeHttpResponseLike;
   url: URL;
   drainTimeoutMs?: number;
+  release?: () => void;
 }): void {
   const { request, response, url, drainTimeoutMs = TAIL_SSE_DRAIN_TIMEOUT_MS } = input;
   const sources = parseCsvList(url, "sources", "source");
@@ -87,6 +88,7 @@ export function serveTailSseStream(input: {
       keepalive = null;
     }
     controller.abort();
+    input.release?.();
   };
 
   request.on("close", cleanup);

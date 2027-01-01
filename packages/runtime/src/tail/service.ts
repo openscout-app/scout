@@ -2440,6 +2440,8 @@ export async function readRecentTranscriptEvents(
     perTranscriptLineLimit?: number;
     kinds?: TailEventKind[];
     perTranscriptKindLimit?: number;
+    /** The session summary selects a fair slice before global recency can discard quiet logs. */
+    selectWindow?: (oldestFirst: TailEvent[], limit: number) => TailEvent[];
     accepts?: (event: TailEvent) => boolean;
     since?: number;
   },
@@ -2536,14 +2538,12 @@ export async function readRecentTranscriptEvents(
     i += batch.length;
   }
 
-  return events
-    .filter((event) => (
-      (!kinds || kinds.has(event.kind))
-      && (options?.since === undefined || event.ts >= options.since)
-      && (!options?.accepts || options.accepts(event))
-    ))
-    .sort((left, right) => compareTailTimes(right, left))
-    .slice(0, limit);
+  const eligible = events.filter(event =>
+    (!kinds || kinds.has(event.kind))
+    && (options?.since === undefined || event.ts >= options.since)
+    && (!options?.accepts || options.accepts(event)));
+  if (options?.selectWindow) return options.selectWindow(eligible.sort(compareTailTimes), limit).reverse();
+  return eligible.sort((left, right) => compareTailTimes(right, left)).slice(0, limit);
 }
 
 function normalizeTailSessionRef(value: string | null | undefined): string | null {

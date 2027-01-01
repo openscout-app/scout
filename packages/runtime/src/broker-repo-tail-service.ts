@@ -1,4 +1,6 @@
 import { compareRecentEvents, tailEventMatches, tailLineKey, type TailRecentFilter } from "./tail/recent-filter.js";
+import { TailSessionProjection } from "./tail/session-projection.js";
+import { SESSION_EVENT_LIMIT, isSessionSignal, sessionWindow } from "./tail/session-summary.js";
 import { latestTailSessionModel } from "./tail/session-model.js";
 import { performance } from "node:perf_hooks";
 
@@ -10,6 +12,7 @@ import type {
 import type { ServerTimingMetric } from "./broker-http-helpers.js";
 import {
   filterTailEventsForDisplay,
+  subscribeTail,
   readTailEventsForSession,
   type DiscoverySnapshot,
   type TailEvent,
@@ -61,6 +64,7 @@ export type BrokerRepoTailServiceOptions<TBrokerSnapshot> = {
       perTranscriptLineLimit?: number;
       kinds?: TailEventKind[];
       perTranscriptKindLimit?: number;
+      selectWindow?: (oldestFirst: TailEvent[], limit: number) => TailEvent[];
       since?: number;
     },
   ) => Promise<TailEvent[]>;
@@ -199,6 +203,20 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
     expiresAtMs: number;
   } | null = null;
   private tailRecentInFlight: { key: string; promise: Promise<TimedTailRecentPayload> } | null = null;
+  readonly sessions = new TailSessionProjection({
+    subscribe: listener => subscribeTail(listener),
+    seed: async () => {
+      const discovery = await this.options.getTailDiscovery(false);
+      const disk = await this.options.readRecentTranscriptEvents(SESSION_EVENT_LIMIT, {
+        discovery, selectWindow: (events, limit) => sessionWindow(events.filter(isSessionSignal), limit),
+      });
+      const live = await this.options.readRecentLiveEvents(SESSION_EVENT_LIMIT);
+      // The live copy has a resumable stream id. Lines present only on
+      // disk cannot be used as a cursor on a live connection.
+      return [...live, ...disk];
+    },
+  });
+
   constructor(private readonly options: BrokerRepoTailServiceOptions<TBrokerSnapshot>) {}
 
   async readRepoWatchSnapshot(

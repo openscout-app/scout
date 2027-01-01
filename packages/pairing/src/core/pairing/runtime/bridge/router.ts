@@ -1,3 +1,4 @@
+import { followMobileTail } from "./mobile-tail-feed.ts";
 import { mobileReadWorker } from "../../../../db/mobile-read.ts";
 import { resolveLegacyWebEntry } from "@openscout/runtime/client";
 // tRPC v11 router for the Bridge server.
@@ -1632,12 +1633,15 @@ const mobileRouter = t.router({
       return getScoutMobileTerminals();
     }),
 
-  // Mobile Tail is a polled snapshot, not a live firehose: the phone fetches a
-  // recent slice every few seconds while the Tail view is open. The query hits
-  // the broker fresh each call (re-resolving the URL), so it survives broker
-  // restarts where the singleton tail-fanout push would silently go stale, and
-  // it never streams the full firehose across cellular when nobody's watching.
-  //
+  // Only visible paired native readers ask for Tail changes. The existing
+  // snapshot query remains available to earlier clients and for reply mode.
+  tailChanges: protectedMobileProcedure
+    .input(z.object({ limit: z.number().int().min(1).max(200) }))
+    .subscription(async function* ({ ctx, input, signal }) {
+      if (ctx.peerScope === "browser") throw new TRPCError({ code: "FORBIDDEN" });
+      yield* followMobileTail(input.limit, signal);
+    }),
+
   // The Agents feed on Home asks for `mode: "assistant-replies"`: each harness
   // session's latest reply, Scout-started or not, the same slice the web feed
   // reads from /api/tail/recent.
