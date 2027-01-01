@@ -1542,6 +1542,7 @@ const mobileRouter = t.router({
         model: z.string().optional(),
         reasoningEffort: z.string().optional(),
         forceNew: z.boolean().optional(),
+        clientMessageId: z.string().nullable().optional(),
         seed: z
           .object({
             instructions: z.string().nullable().optional(),

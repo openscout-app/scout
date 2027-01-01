@@ -3836,6 +3836,19 @@ export async function sendScoutDirectMessage(input: {
   };
 }
 
+/**
+ * The agent a keyed operator message already went to, or null when this runtime
+ * has no record of the key. Reads only: the key stays open for the same message.
+ */
+export async function findScoutDirectMessageAgent(clientMessageId: string): Promise<string | null> {
+  const query = new URLSearchParams({ requesterId: OPERATOR_ID, operation: "deliver" });
+  const { receipt } = await brokerReadJson<{ receipt: { result?: ScoutDeliverResponse } | null }>(
+    resolveScoutBrokerUrl(),
+    `/v1/request-receipts/${encodeURIComponent(scoutDeliveryRequestId(clientMessageId))}?${query}`,
+  );
+  return receipt?.result?.kind === "delivery" ? receipt.result.targetAgentId ?? null : null;
+}
+
 /** Pending approvals on other machines that share them with this one (runtime mesh-approvals.ts). */
 export type ScoutRemoteApprovalNode = {
   nodeId: string;
