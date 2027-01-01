@@ -183,7 +183,7 @@ export function renderPlayRun(result: PlayRunResult): string {
     result.accepted ? `Play ${result.name} is running: ${result.workId}` : `Play ${result.name} is incomplete: ${result.workId}`,
     ...result.participants.map((participant) => participant.flightId
       ? `  ${participant.label}: sent, flight ${participant.flightId}`
-      : `  ${participant.label}: not sent. ${participant.detail ?? ""}`.trimEnd()),
+      : `  ${participant.label}: ${participant.state === "unconfirmed" ? "unconfirmed." : "not sent."} ${participant.detail ?? ""}`.trimEnd()),
     `Brief sha256 ${result.briefSha256}, the same for each participant.`,
     ...result.warnings.map((warning) => `Warning: ${warning}`),
     `Follow: scout play wait ${result.workId}`,
