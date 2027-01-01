@@ -263,7 +263,10 @@ function renderStatusReport(report: ScoutProfileSetupReport, summary: Readiness)
 }
 
 function renderSetupReport(report: ScoutProfileSetupReport, summary: Readiness): string {
-  const state = report.ok ? "is ready to drive" : "is not set up yet";
+  const state = report.ok ? "is ready to drive"
+    : report.steps.some(step => step.status === "disconnected") ? "is disconnected"
+    : report.steps.some(step => step.status === "not_set_up") ? "needs a profile choice"
+    : "is unavailable";
   return `${report.dryRun ? "Dry run: " : ""}Chrome profile '${report.profileDirectory}' ${state}\n${renderReadiness(summary)}`;
 }
 

@@ -14,7 +14,7 @@ import {
   type ScoutProfileSetupReport,
 } from "@openscout/runtime/browser-use";
 
-const companionRevision = "f99d58cc6dddc89877e0709e050dc27f87a2f9bb";
+const companionRevision = "3120a803481eadee7c64be533f1a40ba8ec65f49";
 const entries = ["service-worker", "setup-page", "bridge-page"];
 const assets = ["setup.html", "bridge.html", "manifest.json"];
 const inputs = [...assets, ...entries.map(name => `src/${name}.ts`), "src/messages.ts", "src/page-actions.ts"];
@@ -123,7 +123,7 @@ export async function prepareStore(id: string, dryRun: boolean, home = homedir()
 }
 
 export type ScoutProfileSetupRunner = (options: {
-  dryRun: boolean; background?: boolean; personal?: boolean; profile?: string; guide?: (message: string) => void;
+  dryRun: boolean; background?: boolean; personal?: boolean; resume?: "wait" | "wake"; profile?: string; guide?: (message: string) => void;
 }) => Promise<ScoutProfileSetupReport>;
 
 export const defaultScoutProfileSetup: ScoutProfileSetupRunner = async (options) => {
@@ -171,6 +171,7 @@ export function readiness(adapters: BrowserAdapterHealth[], setup: ScoutProfileS
   const ready = setup.ok || readyAdapters.length > 0;
 
   for (const step of setup.steps) {
+    if (step.status === "optional") continue;
     const good = step.status === "ok" || step.status === "created";
     const label = step.id === "bridge" ? "Companion bridge" : step.id;
     (good ? working : notWorking).push(`${label}: ${step.detail}`);
@@ -193,7 +194,7 @@ export function readiness(adapters: BrowserAdapterHealth[], setup: ScoutProfileS
   }
 
   let next = setup.next;
-  if (recommendedAdapter && !setup.ok) {
+  if (recommendedAdapter && !setup.ok && !setup.steps.some(s => s.status === "disconnected")) {
     const others = readyAdapters.slice(1);
     const othersNote = others.length ? ` (also available: ${others.join(", ")})` : "";
     next = `Ready now with adapter '${recommendedAdapter}'${othersNote}.${setup.next ? ` Optional for dedicated Chrome profile: ${setup.next}` : ""}`;
@@ -247,7 +248,13 @@ export async function executeBrowser(router: Router, request: BrowserActionReque
   const prepare = regular && permitted && (!lease || lease.driverId === request.driverId)
     && (!personal || request.allowPersonalProfile || lease?.personalProfilePermitted)
     && ["profiles", "open", "snapshot", "tabs"].includes(request.action);
-  const initial = prepare ? await setup({ dryRun: false, background: true, personal }) : undefined;
+  const regularChrome = mode === "regular" || (!mode && !adapter && process.platform === "darwin");
+  const resume = request.action === "open" && url && url.ok && regularChrome && (!adapter || adapter === "scout-companion")
+    && !personal && !lease && !request.profile && request.tabId === undefined;
+  const initial = prepare ? await setup({
+    dryRun: false, background: true, personal,
+    ...(resume ? { resume: request.background ? "wait" : "wake" } : {}),
+  }) : undefined;
   const result = await router.execute(request);
   if (!profiles && result.ok && result.controlAvailable && !initial?.autoFixed?.length) return result;
   const data = result.data as Record<string, unknown> | undefined;

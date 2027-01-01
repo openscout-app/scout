@@ -1973,7 +1973,7 @@ export function buildScoutBrowserContextScript(origin: string, context: ScoutBro
 
 export type ScoutProfileSetupStep = {
   id: "chrome" | "profile" | "bridge" | "extension" | "files" | "access";
-  status: "ok" | "created" | "would_create" | "missing" | "not_set_up" | "optional" | "failed";
+  status: "ok" | "created" | "would_create" | "missing" | "not_set_up" | "disconnected" | "optional" | "failed";
   detail: string;
   /** What to do when this step is not ok. */
   next?: string;
@@ -1989,7 +1989,7 @@ export type ScoutNativeBrowserAdapter = BrowserAdapter & {
     steps: ScoutProfileSetupStep[];
   }>;
   /** Opens a window of the given Scout profile in normal Chrome (no URL, no foreign user data folder). */
-  openScoutProfileWindow(profileDirectory?: string): Promise<void>;
+  openScoutProfileWindow(profileDirectory?: string, purpose?: "setup" | "resume"): Promise<void>;
 };
 
 export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptions = {}): ScoutNativeBrowserAdapter {
@@ -3054,13 +3054,14 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       return { profileDirectory: requested, steps };
     },
 
-    async openScoutProfileWindow(profileDirectory?: string): Promise<void> {
+    async openScoutProfileWindow(profileDirectory?: string, purpose = "setup"): Promise<void> {
       const directory = profileDirectory?.trim() || scoutProfileDirectory;
       if (!isDedicatedScoutDirectoryName(directory)
         && scoutMatch(await readRegularChromeProfiles(chromeUserDataDir, { platform }), "Scout")?.directory !== directory) {
         throw new Error(`Refusing to open '${directory}': not a Scout profile folder.`);
       }
-      const settings = "chrome://extensions/";
+      // Wake an existing profile without passing the requested URL before the role handshake.
+      const settings = purpose === "resume" ? "about:blank" : "chrome://extensions/";
       if (!options.openRegularUrl) return launchRegularWindow(settings, directory);
       await options.openRegularUrl(settings, { profileDirectory: directory, profileScope: "scout-scoped" });
     },
