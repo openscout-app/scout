@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { __testing as tail, ingestLiveTailEvent } from "./tail/service.js";
 
 import type {
   RepoWatchPathHint,
@@ -428,6 +429,23 @@ describe("BrokerRepoTailService", () => {
 });
 
 describe("task-scoped tail history", () => {
+  test("a published edit invalidates only its session snapshot inside the serve TTL", async () => {
+    const sessionEvents: TailEvent[] = [];
+    const { service } = createHarness({ sessionEvents, tailRecentServeCacheTtlMs: 5000 });
+    const read = () => service.readTailRecentPayloadWithTiming(new URL("http://test/v1/tail/recent?sessionId=live"));
+    try {
+      expect((await read()).payload.events).toEqual([]);
+      ingestLiveTailEvent(tailEvent({ id: "other", ts: 1, sessionId: "sibling" }));
+      expect((await read()).timings.some(t => t.name === "tail-serve-cache")).toBe(true);
+      const edit = tailEvent({ id: "new", ts: 2, sessionId: "live", kind: "tool-result" });
+      sessionEvents.push(edit);
+      ingestLiveTailEvent(edit);
+      expect((await read()).payload.events).toEqual([edit]);
+    } finally {
+      tail.resetTailEventBuffers();
+    }
+  });
+
   test("a quiet task is not evicted by a busier sibling or the fleet cache", async () => {
     const quiet = tailEvent({ id: "quiet", ts: 1, sessionId: "quiet-session" });
     const busy = tailEvent({ id: "busy", ts: 999, sessionId: "busy-session" });
