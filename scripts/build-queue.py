@@ -12,8 +12,9 @@ import uuid
 
 ROOT = Path(os.environ.get("SCOUT_BUILD_QUEUE_DIR", Path.home() / ".cache" / "scout" / "build-queue"))
 AGE_NS = 10 * 60 * 1_000_000_000
-# Longest time the slot is held back for memory. Then the job runs anyway.
-MEMORY_WAIT_S = 10 * 60
+# Longest time a job waits for critical memory pressure. Then it runs anyway.
+MEMORY_WAIT_S = 60
+MEMORY_HOLD_LEVEL = 4
 
 
 def queue_time_ns():
@@ -32,6 +33,12 @@ def try_lock(file):
 
 def memory_pressure():
     """The macOS kernel's own reading: 1 normal, 2 warning, 4 critical. Elsewhere 1."""
+    override = os.environ.get("SCOUT_BUILD_QUEUE_MEMORY_PRESSURE")
+    if override is not None:
+        try:
+            return int(override)
+        except ValueError:
+            pass
     if sys.platform != "darwin":
         return 1
     level, size = ctypes.c_int(1), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
@@ -41,10 +48,10 @@ def memory_pressure():
 
 
 def wait_for_memory(limit, pressure=memory_pressure, sleep=time.sleep, clock=time.monotonic):
-    """Hold the next job while the kernel reports low memory, up to `limit` seconds."""
+    """Hold the next job while the kernel reports critical memory pressure, up to `limit` seconds."""
     start = clock()
     told = False
-    while pressure() > 1 and clock() - start < limit:
+    while pressure() >= MEMORY_HOLD_LEVEL and clock() - start < limit:
         if not told:
             print("Next in line. Waiting for memory to free up", file=sys.stderr, flush=True)
             told = True
@@ -104,11 +111,28 @@ def main():
         try:
             fcntl.flock(marker, fcntl.LOCK_EX)
             temp.rename(ticket)
+            memory_told = False
+            memory_wait_started = None
             while True:
                 if try_lock(slot):
                     if first_waiter(queue_time_ns()) == ticket:
+                        if memory_pressure() >= MEMORY_HOLD_LEVEL:
+                            now_m = time.monotonic()
+                            if memory_wait_started is None:
+                                memory_wait_started = now_m
+                            memory_budget = min(MEMORY_WAIT_S, args.timeout - (memory_wait_started - start))
+                            if now_m - memory_wait_started < memory_budget:
+                                if not memory_told:
+                                    print("Next in line. Waiting for memory to free up", file=sys.stderr, flush=True)
+                                    memory_told = True
+                                fcntl.flock(slot, fcntl.LOCK_UN)
+                                left = args.timeout - (time.monotonic() - start)
+                                if left <= 0:
+                                    print(f"Build queue timed out after {args.timeout}s", file=sys.stderr)
+                                    return 124
+                                time.sleep(min(0.2, left))
+                                continue
                         ticket.unlink()
-                        wait_for_memory(min(MEMORY_WAIT_S, args.timeout - (time.monotonic() - start)))
                         # Replace this wrapper. The kernel releases the inherited
                         # lock when the foreground build exits, even on SIGKILL.
                         os.set_inheritable(slot.fileno(), True)

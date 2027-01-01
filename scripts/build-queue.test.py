@@ -18,7 +18,11 @@ class QueueTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.env = dict(os.environ, SCOUT_BUILD_QUEUE_DIR=str(self.root / "queue"))
+        self.env = dict(
+            os.environ,
+            SCOUT_BUILD_QUEUE_DIR=str(self.root / "queue"),
+            SCOUT_BUILD_QUEUE_MEMORY_PRESSURE="1",
+        )
         self.env.pop("SCOUT_BUILD_QUEUE_ACTIVE", None)
 
     def launch(self, name, *flags, hold=False):
@@ -88,10 +92,28 @@ class QueueTest(unittest.TestCase):
                                       lambda seconds: now.__setitem__(0, now[0] + seconds), lambda: now[0])
             return now[0], said.getvalue().count("Waiting for memory")
 
-        self.assertEqual(waited([1], 600), (0, 0))
-        self.assertEqual(waited([4, 2, 2, 1], 600), (6, 1))
-        self.assertEqual(waited([2], 600), (600, 1))
-        self.assertEqual(waited([2], 0), (0, 0))
+        self.assertEqual(waited([1], 60), (0, 0))
+        self.assertEqual(waited([2], 60), (0, 0))
+        self.assertEqual(waited([4, 4, 2, 1], 60), (4, 1))
+        self.assertEqual(waited([4], 60), (60, 1))
+        self.assertEqual(waited([4], 0), (0, 0))
+
+    def test_land_can_pass_a_job_waiting_for_critical_memory(self):
+        # An ordinary build held on critical pressure releases the slot without
+        # dropping its ticket, so a --land job seeing normal pressure runs first.
+        held_env = dict(self.env, SCOUT_BUILD_QUEUE_MEMORY_PRESSURE="4")
+        writer = "import sys; open('order','a').write(sys.argv[1]+'\\n')"
+        ordinary = subprocess.Popen(
+            [sys.executable, SCRIPT, "--", sys.executable, "-c", writer, "ordinary"],
+            cwd=self.root, env=held_env, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(self.stop, ordinary)
+        pending = lambda: len(list((self.root / "queue").glob("*.wait")))
+        self.until(lambda: pending() == 1)
+        land = self.launch("final", "--land")
+        self.assertEqual(land.wait(timeout=5), 0)
+        self.assertEqual((self.root / "order").read_text().splitlines(), ["final"])
+        self.stop(ordinary)
 
     def test_dry_run_and_exit_status(self):
         self.assertEqual(self.launch("skip", "--dry-run").wait(timeout=5), 0)
