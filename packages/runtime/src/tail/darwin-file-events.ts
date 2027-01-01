@@ -24,14 +24,16 @@ function darwinWrites() {
   const RTLD_DEFAULT = -2n;
   const type = symbols.dlsym(RTLD_DEFAULT, ptr(Buffer.from("_dispatch_source_type_vnode\0")));
   if (!type) throw Error("Native file notifications unavailable");
-  const listeners = new Map<Pointer, Listener>();
-  const event = new JSCallback((source: Pointer) => {
-    listeners.get(source)?.changed();
+  // Bun may return a pointer as either a tagged number or a bigint.
+  // Normalize the registration and callback keys without losing bits.
+  const listeners = new Map<bigint, Listener>();
+  const event = new JSCallback((source: Pointer | bigint) => {
+    listeners.get(BigInt(source))?.changed();
   }, { args: ["ptr"], returns: "void", threadsafe: true });
-  const cancelled = new JSCallback((source: Pointer) => {
-    const listener = listeners.get(source);
+  const cancelled = new JSCallback((source: Pointer | bigint) => {
+    const listener = listeners.get(BigInt(source));
     if (!listener) return;
-    listeners.delete(source);
+    listeners.delete(BigInt(source));
     symbols.dispatch_release(source);
     listener.released();
   }, { args: ["ptr"], returns: "void", threadsafe: true });
@@ -40,7 +42,7 @@ function darwinWrites() {
     const source = symbols.dispatch_source_create(type, BigInt(fd), BigInt(WRITE | EXTEND | ATTRIB | LINK | RENAME | DELETE | REVOKE), null);
     if (!source) throw Error("Cannot watch file");
     let active = true;
-    listeners.set(source, { changed: () => { if (active) changed(); }, released });
+    listeners.set(BigInt(source), { changed: () => { if (active) changed(); }, released });
     symbols.dispatch_set_context(source, source);
     symbols.dispatch_source_set_event_handler_f(source, event.ptr);
     // One initial notice closes the gap while dispatch registers the fd.
