@@ -280,7 +280,7 @@ import { BrokerPresenceService } from "./broker-presence-service.js";
 import { BrokerDeliveryStore } from "./broker-delivery-store.js";
 import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { BrokerDurableRecordStore } from "./broker-durable-record-store.js";
-import { SpineBrokerStore } from "./spine-broker-store.js";
+import { readScheduleFlights, SpineBrokerStore } from "./spine-broker-store.js";
 import { BrokerStartupTrafficGate } from "./broker-startup-traffic-gate.js";
 import { BrokerReadCursorStore } from "./broker-read-cursor-store.js";
 import { BrokerWorkItemStore } from "./broker-work-item-store.js";
@@ -410,7 +410,7 @@ import {
   createGitBakeoffWorktreePreparer,
 } from "./broker-work-orchestrator.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
-import { WorkRunStore } from "./work-evidence.js";
+import { WorkRunStore, WorkScheduleHead } from "./work-evidence.js";
 import { loadCrewState, resolveCrewRoleForAsk } from "./crew.js";
 import { loadHarnessCatalogSnapshot } from "./harness-catalog.js";
 import { BrokerDerivedRecordService } from "./broker-derived-records.js";
@@ -2166,6 +2166,15 @@ if (runtimeCatalogRefreshMs > 0) {
 void runtimeCatalogService.read();
 let shuttingDown = false;
 const sseKeepAliveIntervalMs = Number.parseInt(process.env.OPENSCOUT_SSE_KEEPALIVE_MS ?? "15000", 10);
+const workScheduleHead = sseKeepAliveIntervalMs > 0 ? new WorkScheduleHead(sseKeepAliveIntervalMs) : undefined;
+if (workScheduleHead) {
+  spineBridge.kernel.writer.subscribeFlightChanges(invocationId => {
+    // The writer fires only after COMMIT. An evicted invocation may still
+    // belong to a plan. Invalidate conservatively without a history read.
+    const invocation = runtime.peek().invocations[invocationId];
+    if (!invocation || invocation.metadata?.workPlanRunId) workScheduleHead.changed();
+  });
+}
 // Presence observation cadence. The TTL is sized at three missed samples, so a
 // dropped sample never flaps an agent out of freshness.
 const presenceSampleIntervalMs = Number.parseInt(process.env.OPENSCOUT_PRESENCE_SAMPLE_MS ?? "30000", 10);
@@ -2341,6 +2350,7 @@ function startPresenceSampling(): void {
 if (sseKeepAliveIntervalMs > 0) {
   setInterval(() => {
     controlStreams.streamKeepAlive();
+    workScheduleHead?.publish();
   }, sseKeepAliveIntervalMs).unref();
 }
 
@@ -6990,9 +7000,10 @@ const lifecycleHooks = new LifecycleHooks({
 
 const tcpBindHost = isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
 const defaultWorkloadIssuer = `http://${tcpBindHost.includes(":") ? `[${tcpBindHost}]` : tcpBindHost}:${port}`;
+const workRuns = routeAliasDatabase ? new WorkRunStore(routeAliasDatabase, Date.now, workScheduleHead) : undefined;
 const workSweeps = routeAliasDatabase
   ? new BrokerWorkSweepService(
-    new DesignSweepCoordinator({ database: routeAliasDatabase }),
+    new DesignSweepCoordinator({ database: routeAliasDatabase, runs: workRuns }),
     workLifecycles,
     (connectionId) => vercelBoardService?.pokeOutbox(connectionId),
   )
@@ -8809,11 +8820,12 @@ async function steerBrokerSession(
   };
 }
 
-workOrchestrator = routeAliasDatabase
+workOrchestrator = workRuns
   ? new BrokerWorkOrchestrator({
       nodeId,
       operatorActorId,
-      runs: new WorkRunStore(routeAliasDatabase),
+      runs: workRuns,
+      scheduleFlights: ids => spineBridge.kernel.reader.readInternal(db => readScheduleFlights(db, ids)),
       workSweeps,
       acceptDelivery: (request) => deliveryAcceptanceService.accept(request),
       cancelFlight: cancelWorkPlanFlight,

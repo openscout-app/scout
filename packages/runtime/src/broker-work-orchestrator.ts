@@ -44,7 +44,7 @@ import {
 import { resolveLaunchRuntime } from "./broker-runtime-profiles.js";
 import type { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import { PROFILE_DEFAULT_HARNESS } from "./harness-adapter/coding-agent-descriptors.js";
-import type { DesignSweepParams } from "./vercel-board/design-sweep.js";
+import { parseDesignSweepParams, type DesignSweepParams } from "./vercel-board/design-sweep.js";
 import type { WorkRunStore, WorkRunRecord, WorkRunState } from "./work-evidence.js";
 import type { WatchService } from "./watch-service.js";
 
@@ -112,10 +112,13 @@ export interface PreparedWorkPlanWorktree {
   branchName: string;
 }
 
+type ScheduleFlight = Pick<FlightRecord, "state" | "summary" | "error" | "startedAt" | "completedAt" | "metadata">;
+
 export interface BrokerWorkOrchestratorDeps {
   nodeId: string;
   operatorActorId: string;
   runs: WorkRunStore;
+  scheduleFlights?: (ids: readonly string[]) => ReadonlyMap<string, ScheduleFlight>;
   workSweeps?: BrokerWorkSweepService;
   defaultProjectPath?: () => string;
   followUrlBase?: () => string;
@@ -747,7 +750,7 @@ function teamOutcome(params: PersistedWorkPlanParams): WorkPlanRunState {
   return "completed";
 }
 
-function runStateOf(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkPlanRunState {
+function runStateOf(run: Pick<WorkRunRecord, "state">, params: PersistedWorkPlanParams): WorkPlanRunState {
   if (run.state === "cancelled") return "cancelled";
   if (run.state === "paused") return params.coverageHeld ? "partial" : "paused";
   if (run.state === "completed") {
@@ -1153,8 +1156,7 @@ export class BrokerWorkOrchestrator {
     return false;
   }
 
-  private toSweepSummary(run: WorkRunRecord, params: DesignSweepParams): WorkRunSummary {
-    const title = params.title?.trim() || deriveWorkPlanTitle(params.brief || run.id);
+  private sweepSchedule(run: Pick<WorkRunRecord, "state">, params: DesignSweepParams) {
     const calibrationOpen = params.calibrationOpenedAt !== null;
     const workers: WorkPlanResolvedWorker[] = params.pages.map((page, index) => {
       const isRep = page.pageKey === params.representativePage;
@@ -1190,14 +1192,6 @@ export class BrokerWorkOrchestrator {
       };
     });
 
-    const topology = deriveWorkTopology({
-      rootWorkId: run.rootWorkId,
-      sweepRunId: run.id,
-      boardChannel: params.channel,
-      hasChildWorkItems: true,
-      members: workers.map(memberToTopologyMember),
-    });
-
     const runState: WorkPlanRunState =
       run.state === "cancelled"
         ? "cancelled"
@@ -1206,6 +1200,20 @@ export class BrokerWorkOrchestrator {
           : run.state === "completed"
             ? "completed"
             : "active";
+
+    return { workers, runState };
+  }
+
+  private toSweepSummary(run: WorkRunRecord, params: DesignSweepParams): WorkRunSummary {
+    const title = params.title?.trim() || deriveWorkPlanTitle(params.brief || run.id);
+    const { workers, runState } = this.sweepSchedule(run, params);
+    const topology = deriveWorkTopology({
+      rootWorkId: run.rootWorkId,
+      sweepRunId: run.id,
+      boardChannel: params.channel,
+      hasChildWorkItems: true,
+      members: workers.map(memberToTopologyMember),
+    });
 
     return {
       runId: run.id,
@@ -1244,26 +1252,72 @@ export class BrokerWorkOrchestrator {
     return { ...worker, harness, resolvedModel: model };
   };
 
-  private toSummary(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkRunSummary {
-    // Refresh live flight states from the runtime registry when available.
-    const refreshWorker = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
-      if (isTerminalWorkerState(worker.state) || !worker.flightId || !this.deps.getFlight) return worker;
-      const live = this.deps.getFlight(worker.flightId);
-      if (!live) return worker;
-      if (live.state === "cancelled" && live.metadata?.workPlanSessionInterrupted === false) {
-        return worker;
-      }
-      const phase = normalizeWorkTopologyPhase(live.state);
-      return {
-        ...worker,
-        state: phase as WorkPlanWorkerState,
-        summary: live.summary ?? worker.summary ?? null,
-        error: live.error ?? worker.error ?? null,
-        startedAt: live.startedAt ?? worker.startedAt ?? null,
-        completedAt: live.completedAt ?? worker.completedAt ?? null,
-      };
+  private refreshWorker(worker: WorkPlanResolvedWorker, get?: (id: string) => ScheduleFlight | undefined): WorkPlanResolvedWorker {
+    if (isTerminalWorkerState(worker.state) || !worker.flightId || !get) return worker;
+    const live = get(worker.flightId);
+    if (!live) return worker;
+    if (live.state === "cancelled" && live.metadata?.workPlanSessionInterrupted === false) {
+      return worker;
+    }
+    const phase = normalizeWorkTopologyPhase(live.state);
+    return {
+      ...worker,
+      state: phase as WorkPlanWorkerState,
+      summary: live.summary ?? worker.summary ?? null,
+      error: live.error ?? worker.error ?? null,
+      startedAt: live.startedAt ?? worker.startedAt ?? null,
+      completedAt: live.completedAt ?? worker.completedAt ?? null,
     };
+  }
 
+  get scheduleHead() { return this.deps.runs.scheduleHead; }
+
+  /** Pure reads by run id. Never walk the list or reconcile a worker.
+   * Read the persisted plan and current flights in this synchronous turn.
+   * The schedule needs the saved harness, not a fresh launch resolution. */
+  schedules(ids: readonly string[]) {
+    type Schedule = {
+      runId: string; workId: string; mode: WorkPlanMode; state: WorkPlanRunState;
+      updatedAt: number; concurrency?: number | null; members: WorkPlanResolvedWorker[];
+    };
+    const plans: Schedule[] = [];
+    const flightIds = new Set<string>();
+    for (const run of this.deps.runs.scheduleRows(ids)) {
+      const { params } = run;
+      const base = { runId: run.id, workId: run.rootWorkId, updatedAt: run.updatedAt };
+      if (isPersistedWorkPlanParams(params)) {
+        const members = params.synthesizer ? [...params.workers, params.synthesizer] : params.workers;
+        plans.push({ ...base, mode: params.mode, state: runStateOf(run, params), members,
+          ...(params.mode === "pool" ? { concurrency: params.concurrency ?? null } : {}) });
+        for (const worker of members) {
+          if (worker.flightId && !isTerminalWorkerState(worker.state)) flightIds.add(worker.flightId);
+        }
+      } else if (this.deps.workSweeps) {
+        // Reuse the page state of a sweep without reading leases or evidence.
+        let sweep: DesignSweepParams;
+        try { sweep = parseDesignSweepParams(run); } catch { continue; }
+        const { workers, runState } = this.sweepSchedule(run, sweep);
+        plans.push({ ...base, mode: "sweep", state: runState, members: workers });
+      }
+    }
+    const flights = this.deps.scheduleFlights?.([...flightIds]);
+    const get = flights ? (id: string) => flights.get(id) : this.deps.getFlight;
+    return plans.map(({ members, ...plan }) => ({
+      ...plan,
+      workers: members.map(member => {
+        const w = this.refreshWorker(member, get);
+        return {
+          index: w.index, stageIndex: w.stageIndex, stageRole: w.stageRole, label: w.label,
+          harness: w.harness ?? (w.profile ? PROFILE_DEFAULT_HARNESS[w.profile] : null) ?? null,
+          item: w.item, state: w.state, workId: w.workId, flightId: w.flightId, invocationId: w.invocationId,
+          startedAt: w.startedAt, completedAt: w.completedAt, summary: w.summary, error: w.error,
+        };
+      }),
+    }));
+  }
+
+  private toSummary(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkRunSummary {
+    const refreshWorker = (worker: WorkPlanResolvedWorker) => this.refreshWorker(worker, this.deps.getFlight);
     const workers = params.workers.map(refreshWorker).map(this.withRuntime);
     const synthesizer = params.synthesizer ? this.withRuntime(refreshWorker(params.synthesizer)) : null;
     const topology = deriveRunTopology(run.rootWorkId, params.mode, workers, synthesizer);

@@ -609,7 +609,7 @@ export class WorkStepRunner {
     error: string,
     options: { expectedAttempt?: number } = {},
   ): { step: WorkStepRecord; runPaused: boolean } {
-    return this.database.transaction(() => {
+    return this.runs.transaction(() => {
       const existing = this.getStep(stepRowId);
       if (!existing) throw new Error(`Work step not found: ${stepRowId}`);
       if (options.expectedAttempt !== undefined && existing.attempts !== options.expectedAttempt) {
@@ -634,7 +634,7 @@ export class WorkStepRunner {
         runPaused = this.runs.recordFailure(existing.runId).paused;
       }
       return { step: this.getStep(stepRowId)!, runPaused };
-    })();
+    });
   }
 
   /** Adopts a landed effect for a previously `interrupted` `reconcile_only` step. */

@@ -13,7 +13,9 @@ import { join } from "node:path";
 import type { CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
 
 import { FEED_WORK_SQL, queryFeedWorkFromSpine } from "../feed-work.js";
-import { SpineBrokerStore } from "../spine-broker-store.js";
+import { readScheduleFlights, SpineBrokerStore } from "../spine-broker-store.js";
+import { WorkRunStore } from "../work-evidence.js";
+import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
 import { assertAction, type Verdict } from "../sql-gate.js";
 import { SQLiteControlPlaneStore, spineWorkRecords } from "../sqlite-store.js";
 import { BrokerWorkLifecycleService, type BrokerWorkLifecycleServiceOptions } from "../broker-work-lifecycles.js";
@@ -243,6 +245,29 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
       expect(planRefusals(sample, allowed)).toEqual([]);
       return sample;
     }, { statements: 3 });
+  }, 120_000);
+
+  if (phase === "spine") test("selected work schedules read one indexed page and its latest flights", () => {
+    compare("work schedules", n => {
+      const { kernel, store } = at(n);
+      const runs = new WorkRunStore(store.writerDb as ControlPlaneSqliteTransactionalDatabase);
+      for (let i = 0; i < n; i++) {
+        runs.createRun({ id: "plan" + i, rootWorkId: "w" + i, lifecycleId: "test", lifecycleHash: "v1",
+          lifecycleVersion: 1, params: { kind: "work_plan", version: 1, workers: [{ flightId: "run" + i }] } });
+      }
+      const ids = Array.from({ length: LIMIT }, (_, i) => "plan" + i);
+      const flights = Array.from({ length: LIMIT }, (_, i) => "run" + i);
+      const schedulePage = () => runs.scheduleRows([...ids, "missing", ids[0]!]);
+      const flightPage = () => kernel.reader.readInternal(db => readScheduleFlights(db, flights));
+      assertAction(store.writerDb, schedulePage, { statements: 1, rows: LIMIT, bytes: 8192 });
+      assertAction(kernel.writer.db, () => readScheduleFlights(kernel.writer.db, flights), { statements: 1, rows: LIMIT, bytes: 8192 });
+      const sample = sampled(() => {
+        expect(schedulePage()).toHaveLength(LIMIT);
+        expect(flightPage().size).toBe(LIMIT);
+      });
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      return sample;
+    }, { statements: 2 });
   }, 120_000);
 
   test("a batch of work items by id costs the same at 40 and at 400", () => {

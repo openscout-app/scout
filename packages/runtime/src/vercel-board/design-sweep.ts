@@ -235,7 +235,7 @@ export interface DesignSweepCoordinatorOptions {
   bootId?: string;
 }
 
-function parseDesignSweepParams(run: WorkRunRecord): DesignSweepParams {
+export function parseDesignSweepParams(run: Pick<WorkRunRecord, "id" | "params">): DesignSweepParams {
   const raw = run.params as Partial<DesignSweepParams>;
   if (!raw || typeof raw.channel !== "string" || typeof raw.planId !== "string" || !Array.isArray(raw.pages)) {
     throw new Error(`Work run ${run.id} is not initialized with design sweep parameters.`);
@@ -406,7 +406,7 @@ export class DesignSweepCoordinator {
       pageRounds,
     };
 
-    return this.database.transaction(() => {
+    return this.runs.transaction(() => {
       const run = this.runs.createRun({
         id: runId,
         connectionId,
@@ -464,7 +464,7 @@ export class DesignSweepCoordinator {
       });
 
       return { run, params, briefEvidence, beforeEvidence, representativeOutboxRow };
-    })();
+    });
   }
 
   getSweep(runId: string): { run: WorkRunRecord; params: DesignSweepParams } | null {
@@ -645,7 +645,7 @@ export class DesignSweepCoordinator {
    * mutating or reopening the settled round-`N` Board task.
    */
   requestRevision(input: RequestDesignRevisionInput): RequestDesignRevisionResult {
-    return this.database.transaction((): RequestDesignRevisionResult => {
+    return this.runs.transaction((): RequestDesignRevisionResult => {
       const sweep = this.requireSweep(input.runId);
       const page = this.requirePage(sweep.params, input.pageKey);
       if (!sweep.run.connectionId) {
@@ -726,7 +726,7 @@ export class DesignSweepCoordinator {
         critique: decision.critique,
         outboxRow,
       };
-    })();
+    });
   }
 
   /**
@@ -740,7 +740,7 @@ export class DesignSweepCoordinator {
    * `epoch = 0` sibling Board tasks in the same SQLite transaction.
    */
   approveRound(input: ApproveDesignRoundInput): ApproveDesignRoundResult {
-    return this.database.transaction((): ApproveDesignRoundResult => {
+    return this.runs.transaction((): ApproveDesignRoundResult => {
       const sweep = this.requireSweep(input.runId);
       const page = this.requirePage(sweep.params, input.pageKey);
       if (!sweep.run.connectionId) {
@@ -834,7 +834,7 @@ export class DesignSweepCoordinator {
         calibrationOpened: opensCalibrationGate,
         siblingOutboxRow,
       };
-    })();
+    });
   }
 
   /**

@@ -984,6 +984,13 @@ export class SpineWriter {
   private receiptCompactionCursor: { after: SpineReceiptCompactionCursor | null; restartAt: number } = { after: null, restartAt: 0 };
   private bodyCompactionCursor: { after: SpineBodyCompactionCursor | null; restartAt: number } = { after: null, restartAt: 0 };
   private closed = false;
+  private readonly flightListeners = new Set<(invocationId: string) => void>();
+
+  /** A new generation can replace an older id. Notify by invocation. */
+  subscribeFlightChanges(listener: (invocationId: string) => void) {
+    this.flightListeners.add(listener);
+    return () => { this.flightListeners.delete(listener); };
+  }
 
   constructor(options: SpineOpenOptions) {
     this.inlineBodyLimitBytes = options.inlineBodyLimitBytes ?? SPINE_INLINE_BODY_LIMIT_BYTES;
@@ -1325,6 +1332,15 @@ export class SpineWriter {
       throw error;
     }
 
+    if (highestNewSeq !== null && this.flightListeners.size) {
+      for (const [index, result] of results.entries()) {
+        const command = commands[index]!;
+        if (result.replayed || command.op !== "flight.put") continue;
+        for (const send of this.flightListeners) {
+          try { send(command.record.invocationId); } catch { /* a subscriber cannot undo a commit */ }
+        }
+      }
+    }
     if (highestNewSeq !== null) this.notifyHead(highestNewSeq);
     return results;
   }
@@ -1644,6 +1660,7 @@ export class SpineWriter {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.flightListeners.clear();
     this.listeners.clear();
     optimizeSqliteStatistics(this.db, "close");
     this.db.close?.();
