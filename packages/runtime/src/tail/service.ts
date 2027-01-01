@@ -1708,9 +1708,10 @@ async function refreshDiscoveryPass(
 function runDiscovery(
   scope: TailDiscoveryScope,
   options: { pruneMissing: boolean } = { pruneMissing: scope !== "hot" },
+  discoverySources: readonly TranscriptSource[] = sources,
 ): Promise<DiscoverySnapshot> {
   if (discoveryInFlight) return discoveryInFlight;
-  discoveryInFlight = refreshDiscovery(scope, options)
+  discoveryInFlight = refreshDiscovery(scope, options, discoverySources)
     .finally(() => {
       discoveryInFlight = null;
     });
@@ -1923,18 +1924,16 @@ export async function scanReadOnlyTailDiscovery(
 export async function getTailDiscovery(
   options: boolean | TailDiscoveryOptions = false,
 ): Promise<DiscoverySnapshot> {
-  const { force, scope } = normalizeTailDiscoveryOptions(options);
+  const { force, scope, joinRefresh } = normalizeTailDiscoveryOptions(options);
   if (scope === "all") {
     return scanReadOnlyTailDiscovery("all", { force });
   }
   const discoveryScope: TailDiscoveryScope = scope ?? (force ? "deep" : "shallow");
-  if (force) {
-    scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
-    return lastDiscovery ?? emptyDiscoverySnapshot();
-  }
-  if (lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS) {
+  if (joinRefresh && discoveryInFlight) return discoveryInFlight;
+  if (!force && lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS) {
     return lastDiscovery;
   }
+  if (joinRefresh) return runDiscovery(discoveryScope);
   scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
   return lastDiscovery ?? emptyDiscoverySnapshot();
 }
@@ -2159,6 +2158,8 @@ export const __testing = {
     lastReadOnlyAllDiscovery = null;
     installDiscovery(null);
   },
+  runDiscovery: (testSources: readonly TranscriptSource[]) =>
+    runDiscovery("shallow", { pruneMissing: false }, testSources),
   refreshDiscovery: (
     testSources: readonly TranscriptSource[],
     scope: TailDiscoveryScope = "hot",

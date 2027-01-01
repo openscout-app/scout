@@ -16,6 +16,7 @@ import {
   subscribeTail,
   readTailEventsForSession,
   type DiscoverySnapshot,
+  type TailDiscoveryOptions,
   type TailEvent,
   type TailEventKind,
 } from "./tail/index.js";
@@ -52,7 +53,7 @@ export type BrokerRepoTailServiceOptions<TBrokerSnapshot> = {
   getRepoWatchSnapshot: (options?: RepoWatchSnapshotOptions) => Promise<RepoWatchSnapshot>;
   repoWatchHintsFromBrokerSnapshot: (snapshot: TBrokerSnapshot) => RepoWatchPathHint[];
   repoWatchHintsFromTailDiscovery: (discovery: DiscoverySnapshot | null | undefined) => RepoWatchPathHint[];
-  getTailDiscovery: (force?: boolean) => Promise<DiscoverySnapshot>;
+  getTailDiscovery: (options?: boolean | TailDiscoveryOptions) => Promise<DiscoverySnapshot>;
   readRecentLiveEvents: (
     limit: number,
     options?: { kinds?: TailEventKind[]; sources?: string[] },
@@ -207,7 +208,9 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
   readonly sessions = new TailSessionProjection({
     subscribe: listener => subscribeTail(listener),
     seed: async () => {
-      const discovery = await this.options.getTailDiscovery(false);
+      // On a cold runtime subscribeTail starts discovery. A placeholder
+      // would lose every quiet transcript until its next write.
+      const discovery = await this.options.getTailDiscovery({ joinRefresh: true });
       const disk = await this.options.readRecentTranscriptEvents(SESSION_EVENT_LIMIT, {
         discovery, selectWindow: (events, limit) => sessionWindow(events.filter(isSessionSignal), limit),
       });

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { __testing as tail, ingestLiveTailEvent } from "./tail/service.js";
+import { __testing as tail, getTailDiscovery, ingestLiveTailEvent } from "./tail/service.js";
 
 import type {
   RepoWatchPathHint,
@@ -77,6 +77,7 @@ function createHarness(input: {
   now?: number;
   tailRecentServeCacheTtlMs?: number;
   transcriptGate?: Promise<unknown>;
+  getDiscovery?: typeof getTailDiscovery;
   sessionEvents?: TailEvent[];
 } = {}) {
   const repoWatchCalls: RepoWatchSnapshotOptions[] = [];
@@ -112,7 +113,7 @@ function createHarness(input: {
       source: "tail-process",
       sessionId: "session-1",
     }],
-    getTailDiscovery: async () => discoverySnapshot(),
+    getTailDiscovery: input.getDiscovery ?? (async () => discoverySnapshot()),
     readRecentLiveEvents: async (limit, options) => {
       liveLimit = limit;
       liveKinds = options?.kinds;
@@ -545,4 +546,41 @@ test("HTTP named-session tail also applies the remaining filters", async () => {
   const h = createHarness({ sessionEvents: [tailEvent({ id: "one", ts: 1 }), tailEvent({ id: "two", ts: 2, source: "claude" })] });
   const payload = await h.service.readTailRecentPayload(new URL("http://test/v1/tail/recent?sessionId=session-1&sources=claude"));
   expect(payload.events.map(e => e.id)).toEqual(["two"]);
+});
+
+test("cold session readers join discovery before publishing a ready window", async () => {
+  tail.resetDiscovery();
+  const gate = Promise.withResolvers<void>();
+  let scans = 0;
+  const scan = tail.runDiscovery([{
+    name: "fixture",
+    discoverProcesses: () => [],
+    async discoverTranscripts() { scans++; await gate.promise; return []; },
+    parseLine: () => null,
+  }]);
+  const h = createHarness({
+    getDiscovery: getTailDiscovery,
+    transcriptEvents: [tailEvent({ id: "quiet", ts: Date.now() })],
+  });
+  const release = h.service.sessions.acquire();
+  try {
+    const backfill = h.service.sessions.read(200, true);
+    const other = h.service.sessions.read(200, true);
+    // The ordinary display path can return immediately during the same scan.
+    expect((await getTailDiscovery(false)).readStatus?.initialized).toBe(false);
+    expect((await h.service.sessions.read(200, false)).state).toBe("refreshing");
+    expect(h.transcriptCallCount).toBe(0);
+    gate.resolve();
+    for (const page of await Promise.all([backfill, other])) {
+      expect(page.state).toBe("ready");
+      expect(page.events.map(e => e.id)).toEqual(["quiet"]);
+    }
+    expect(h.transcriptCallCount).toBe(1);
+    expect(scans).toBe(1);
+  } finally {
+    release();
+    gate.resolve();
+    await scan;
+    tail.resetDiscovery();
+  }
 });
