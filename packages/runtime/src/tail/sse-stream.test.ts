@@ -32,6 +32,7 @@ class FakeResponse extends EventEmitter {
 
 function open(sessionId: string, options: {
   discovery?: () => string | null; heartbeat?: ReturnType<typeof createSseHeartbeat>;
+  observeDiscovery?: (receive: () => void) => () => void;
   blocked?: boolean; drainTimeoutMs?: number; sessions?: TailSessionProjection; since?: string; epoch?: string;
 } = {}) {
   const request = Object.assign(new EventEmitter(), { headers: {} });
@@ -43,7 +44,7 @@ function open(sessionId: string, options: {
   serveTailSseStream({
     request: request as unknown as RuntimeHttpRequestLike, response: response as unknown as RuntimeHttpResponseLike,
     url, drainTimeoutMs: options.drainTimeoutMs, sessions: options.sessions,
-    discovery: options.discovery, heartbeat: options.heartbeat,
+    discovery: options.discovery, heartbeat: options.heartbeat, observeDiscovery: options.observeDiscovery,
   });
   const ready = () => JSON.parse(Buffer.from(response.chunks[0]!).toString().match(/^data: (.+)$/m)![1]!) as {
     epoch: string; cursorStatus: string; discovery?: string | null;
@@ -103,6 +104,33 @@ test("inventory observations ride the session stream without consuming a transcr
     expect(listeners.size).toBe(1);
   } finally { raw.close(); watched.close(); }
   expect(listeners.size).toBe(0);
+});
+
+test("commits wake only opted-in readers and drain delivers just the current inventory", async () => {
+  let received: (() => void) | undefined;
+  let revision = "before";
+  const observer = (receive: () => void) => { received = receive; return () => { received = undefined; }; };
+  const raw = open("raw", { observeDiscovery: () => { throw Error("unexpected subscription"); } });
+  const client = open("observed", { discovery: () => revision, observeDiscovery: observer, blocked: true });
+  try {
+    expect(raw.ready().discovery).toBeUndefined();
+    expect(client.ready().discovery).toBe("before");
+    const size = client.response.chunks.length;
+    revision = "first";
+    received!();
+    revision = "second";
+    received!();
+    expect(client.response.chunks).toHaveLength(size);
+    client.response.drain();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(client.response.chunks).toHaveLength(size + 1);
+    expect(Buffer.from(client.response.chunks.at(-1)!).toString()).toContain('"revision":"second"');
+    revision = "third";
+    received!();
+    expect(Buffer.from(client.response.chunks.at(-1)!).toString()).toContain('"revision":"third"');
+    expect(client.response.ids()).toEqual([]);
+  } finally { client.close(); raw.close(); }
+  expect(received).toBeUndefined();
 });
 
 test("session cursors expire with the last reader, even when raw replay retains the line", () => {

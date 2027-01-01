@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
 import { unwatchFile, watchFile } from "node:fs";
@@ -2647,23 +2648,52 @@ let usageLookupSeen = false;
 let discoveryToken: string | null = null;
 let processesScannedAt = -Infinity;
 
+// Read the committed generation in the heartbeat, never compare the
+// inventory per reader. Older clients still identify each individual pass.
+let rowVersion: string | null = null;
+let rowsUsed = false;
+const discoveryReaders = new Set<() => void>();
+
+export function observeDiscoveryCommits(receive: () => void) {
+  discoveryReaders.add(receive);
+  return () => { discoveryReaders.delete(receive); };
+}
+
+function sameDiscoveryRows(before: DiscoverySnapshot, next: DiscoverySnapshot) {
+  // The observation time travels separately. Keep every other field in
+  // the comparison, including ordering, limitations and source health.
+  const { generatedAt: _previousTime, ...previous } = before;
+  const { generatedAt: _newTime, ...current } = next;
+  return isDeepStrictEqual(previous, current);
+}
+
 /** Report a fresh committed inventory, never an empty warmup, a previous
  * generation or progress on a socket. Hot passes may reuse processes until
  * the next shallow census. Do not let a stalled census appear healthy. */
-export function tailDiscoveryRevision(snapshot = lastDiscovery): string | null {
+export function tailDiscoveryRevision(snapshot = lastDiscovery, rows = false): string | null {
   if (!snapshot || snapshot !== lastDiscovery || !snapshot.readStatus?.initialized) return null;
   const now = Date.now();
   if (now - snapshot.generatedAt > DISCOVERY_CACHE_MAX_AGE_MS
       || now - processesScannedAt > SHALLOW_DISCOVERY_INTERVAL_MS) return null;
+  if (rows) {
+    rowsUsed = true;
+    rowVersion ??= randomUUID();
+    return "rows-v1/" + snapshot.generatedAt + "/" + rowVersion;
+  }
   return discoveryToken;
 }
 
 function installDiscovery(snapshot: DiscoverySnapshot | null, reusedProcesses = false): void {
+  if (!snapshot || !lastDiscovery || !rowsUsed || !sameDiscoveryRows(lastDiscovery, snapshot)) rowVersion = null;
+  rowsUsed = false;
   lastDiscovery = snapshot;
   discoveryToken = snapshot ? randomUUID() : null;
   if (!reusedProcesses) processesScannedAt = snapshot?.generatedAt ?? -Infinity;
   usageAliases = undefined;
   usageLookupSeen = false;
+  for (const receive of discoveryReaders) {
+    try { receive(); } catch { discoveryReaders.delete(receive); }
+  }
 }
 
 function buildUsageAliases(transcripts: readonly DiscoveredTranscript[]) {

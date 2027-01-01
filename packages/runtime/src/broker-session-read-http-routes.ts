@@ -2,7 +2,7 @@
 import { performance } from "node:perf_hooks";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
 import { readSessionCausalGraph } from "./broker-session-graph-read.js";
-import { tailDiscoveryRevision } from "./tail/service.js";
+import { observeDiscoveryCommits, tailDiscoveryRevision } from "./tail/service.js";
 import { serveTailPage } from "./tail/page-stream.js";
 import { serveTailSseStream } from "./tail/sse-stream.js";
 import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
@@ -171,8 +171,9 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
   // Only the unfiltered local inventory can use this token. The owner
   // stamps the exact snapshot it returned and the authority on its titles.
   const observe = localReader && request.headers["x-scout-observe-discovery"] === "1";
+  const observeRows = observe && request.headers["x-scout-discovery-rows"] === "1";
   function discoveryRevision(snapshot?: DiscoverySnapshot) {
-    const current = tailDiscoveryRevision(snapshot);
+    const current = tailDiscoveryRevision(snapshot, observeRows);
     if (!current || !sessionNameService) return current;
     const names = sessionNameService.revision();
     return names ? current + "." + names : null;
@@ -193,7 +194,12 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     const timingDesc = [scope, limit ? `limit-${limit}` : null].filter(Boolean).join("-");
     const parentChainParam = url.searchParams.get("parentChain")?.trim().toLowerCase();
     const snapshot = await getTailDiscovery(discoveryOptions);
-    const revision = observe && !isMeshRead && !url.search ? discoveryRevision(snapshot) : null;
+    // A bounded prefix and removing parent chains are deterministic
+    // projections of the same inventory. Other reads keep their own scope.
+    const sameInventory = !url.search || (observeRows && [...url.searchParams.keys()].every(
+      key => key === "limit" || key === "parentChain",
+    ));
+    const revision = observe && !isMeshRead && sameInventory ? discoveryRevision(snapshot) : null;
     const shaped = trimTailDiscoverySnapshot(
       shapeTailDiscoverySnapshot(snapshot, {
         includeParentChain: !isMeshRead && !(parentChainParam === "0" || parentChainParam === "false"),
@@ -348,6 +354,7 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
       discovery: observe && sessionProjection && [...url.searchParams.keys()].every(
         key => ["projection", "limit", "since", "sinceEpoch"].includes(key),
       ) ? discoveryRevision : undefined,
+      observeDiscovery: observeRows ? observeDiscoveryCommits : undefined,
     });
     return true;
   }
