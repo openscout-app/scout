@@ -538,9 +538,13 @@ describe("scout computer status", () => {
   });
 
   test("status detects running-vs-installed ScoutComputer build mismatch", async () => {
+    const statted: string[] = [];
     const client = createScoutComputerClient({
       keepAliveIntervalMs: 0,
-      statMtimeMs: async () => 1_800_000_010_000,
+      statMtimeMs: async (target) => {
+        statted.push(target);
+        return 1_800_000_010_000;
+      },
       agentCallImpl: async () => ({ ok: true, result: { accessibility: "granted", screenRecording: "denied" } }),
       runtimeRequestImpl: async (_method, path) => {
         if (path === "/capabilities") {
@@ -551,7 +555,7 @@ describe("scout computer status", () => {
               leased: true,
               methods: ["drive.begin", "drive.status"],
               agentBuild: {
-                bundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app",
+                bundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app",
                 binaryMtimeMs: 1_800_000_000_000,
                 pid: 58903,
               },
@@ -562,6 +566,9 @@ describe("scout computer status", () => {
       },
     });
     const status = await client.status();
+    expect(statted).toEqual([
+      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/MacOS/ScoutComputerAgent",
+    ]);
     expect(status.build).toMatchObject({
       mismatch: true,
       binaryMtimeMs: 1_800_000_000_000,

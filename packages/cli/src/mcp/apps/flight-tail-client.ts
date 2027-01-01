@@ -1,10 +1,11 @@
+import { reviewPermission } from "./permission-review.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { Card, esc, noRuntime, resultText, runtimeUnavailable } from "./card.ts";
 import { isEnded, type LedgerMark, type LedgerRow, type WorkLedger } from "./ledger-row.ts";
 import { ledgerHtml, noteHtml, stubHtml } from "./ledger-view.ts";
 import { liveOf, planOf, standingOf, type Live, type Plan } from "./plan.ts";
 import { planHtml, type PlanView } from "./plan-view.ts";
-import { workLink } from "./work-link.ts";
+import { openCardLink, workLink } from "./work-link.ts";
 
 let rows: LedgerRow[] = [], more = 0, summary: string | null = null, flightId: string | null = null, at: number | undefined;
 let place: "listed" | "folded" | "stub" = "listed", pinned = false, expanded = false, forceRefresh = false, cancelling = false, started = false;
@@ -50,9 +51,9 @@ function draw(): string {
   if (!rows.length && !plan) return noteHtml(planning ? "Planning…" : "Sending…");
   const b = card.build, web = Boolean(card.web);
   const build = b?.stale ? `${b.version} → ${b.diskVersion}` : b?.channel === "dev" ? `dev ${b.version}` : null;
-  return (plan
+  return plan
     ? planHtml({ plan, live, open: Number(open), all: expanded, asked, canStart: card.can("message"), web, build })
-    : ledgerHtml({ rows, more, summary, expanded, open, notice, cancelling, canCall: card.can("tools"), web, build })) + (card.linkFallback ? `<div class="c-link-fallback">Open: <span class="c-sel">${esc(card.linkFallback)}</span></div>` : "");
+    : ledgerHtml({ rows, more, summary, expanded, open, notice, cancelling, canCall: card.can("tools"), web, build });
 }
 
 function paint(): void {
@@ -81,6 +82,13 @@ function act(key: string): void {
     open = open === id ? null : id;
     notice = card.linkFallback = null;
     requestAnimationFrame(() => document.querySelector(".l-detail,.p-detail")?.animate({ opacity: [0, 1] }, 150));
+  } else if (verb === "review") {
+    const selected = open;
+    if (notice === "Opening…") return;
+    notice = "Opening…";
+    void reviewPermission(card, { flightId: id }).then(text => {
+      if (open === selected) { notice = text; paint(); }
+    });
   } else if (verb === "cancel") void cancel(id);
   else if (verb === "more" || verb === "less") { expanded = verb === "more"; forceRefresh = true; schedule(0); }
   else if (verb === "show") { pinned = true; move("listed"); schedule(0); }
@@ -88,7 +96,7 @@ function act(key: string): void {
   else {
     const url = verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work")
       : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});
-    if (url) { card.linkFallback = null; void card.open(url); }
+    if (url) { card.linkFallback = null; void openCardLink(card, url); }
   }
 }
 

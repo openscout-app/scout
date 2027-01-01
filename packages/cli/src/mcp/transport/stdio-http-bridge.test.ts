@@ -239,7 +239,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
   });
 
   test("shared HTTP server exposes loopback-only /health with version, profile, pid, and connections", async () => {
-    const server = startSharedScoutMcpServer({
+    const server = await startSharedScoutMcpServer({
       profile: resolveLocalMcpProfile("lean"),
       resolveIdentity: stubIdentity(),
       log: () => {},
@@ -261,7 +261,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
   });
 
   test("transparently re-initializes and emits list_changed notifications when the shared MCP daemon restarts", async () => {
-    const first = startSharedScoutMcpServer({
+    const first = await startSharedScoutMcpServer({
       profile: resolveLocalMcpProfile("lean"),
       resolveIdentity: stubIdentity(),
       log: () => {},
@@ -302,7 +302,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
     // Simulate a live daemon restart on the exact same port.
     await first.stop();
     handles.pop();
-    const second = startSharedScoutMcpServer({
+    const second = await startSharedScoutMcpServer({
       port,
       profile: resolveLocalMcpProfile("lean"),
       resolveIdentity: stubIdentity(),
@@ -553,7 +553,7 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
   });
 
   test("serves UI profile (artifact_view with Antigravity entrypoints + board_read) alongside default on one shared HTTP server", async () => {
-    const server = startSharedScoutMcpServer({
+    const server = await startSharedScoutMcpServer({
       profile: resolveLocalMcpProfile("default"),
       port: 0,
       resolveIdentity: stubIdentity(),

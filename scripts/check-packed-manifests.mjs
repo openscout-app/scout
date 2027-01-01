@@ -152,12 +152,12 @@ const FORBIDDEN_PACKED_PREFIXES = {
 };
 
 // Keep the reviewed total ceilings; removal does not authorize future growth.
-// Reviewed for v0.12.0-dev.0 (4.33 MB packed, 14.63 MB unpacked, 672 files).
+// Reviewed for v0.12.3 (4.64 MB packed, 15.57 MB unpacked, 810 files).
 export const PACKED_FOOTPRINT_BUDGETS = {
   "@openscout/scout": {
     maxPackedBytes: 26_000_000,
     maxUnpackedBytes: 60_000_000,
-    maxFileCount: 700,
+    maxFileCount: 900,
   },
 };
 

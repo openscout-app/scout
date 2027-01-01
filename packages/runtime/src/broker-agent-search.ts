@@ -53,6 +53,8 @@ export interface SearchBrokerAgentsInput {
   query?: string;
   currentDirectory?: string;
   limit?: number;
+  /** Apply caller-specific eligibility before ranking and pagination. */
+  eligible?: (candidate: BrokerAgentSearchCandidate) => boolean;
   /** Include dormant/inactive agents outside the runtime's active field. Defaults to false. */
   includeInactive?: boolean;
 }
@@ -295,7 +297,7 @@ export function searchBrokerAgents(input: SearchBrokerAgentsInput): BrokerAgentS
   const rosterAgentId = rosterAgentIdFor(rawQuery, rosterTags);
   if (rosterAgentId) {
     const exact = allCandidates.find((item) => item.candidate.agentId === rosterAgentId);
-    const decorated = exact ? decorate([exact]) : [];
+    const decorated = exact && (!input.eligible || input.eligible(exact.candidate)) ? decorate([exact]) : [];
     return {
       query: rawQuery,
       totalMatched: decorated.length,
@@ -308,6 +310,7 @@ export function searchBrokerAgents(input: SearchBrokerAgentsInput): BrokerAgentS
     score: number;
   }> = [];
   for (const item of allCandidates) {
+    if (input.eligible && !input.eligible(item.candidate)) continue;
     const base = scoreCandidate(item.candidate, normalizedQuery);
     if (normalizedQuery.length > 0 && base < 0) continue;
     const locality = scoreProjectLocality(item.candidate, currentDirectory, normalizedQuery);

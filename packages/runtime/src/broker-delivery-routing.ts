@@ -48,6 +48,8 @@ export type InvocationResolution =
 export type ExactSessionWakeInput = {
   nativeSessionId: string;
   harness?: AgentHarness;
+  /** Optional host/node authority that owns the session; scopes wake strictly to that node. */
+  host?: string;
   /** The project the request named. A session in another folder is refused. */
   projectPath?: string;
   /** The caller's own folder. Fills in a missing session cwd; never refuses. */
@@ -245,6 +247,7 @@ export function exactSessionRouteTarget(input: BrokerRouteTargetInput): {
   nativeSessionId: string;
   harness?: AgentHarness;
   host?: string;
+  projectPath?: string;
   label: string;
   forkIfLive?: boolean;
   forkKey?: string;
@@ -254,11 +257,13 @@ export function exactSessionRouteTarget(input: BrokerRouteTargetInput): {
     if (!nativeSessionId) return null;
     const harness = input.target.harness ?? input.execution?.harness;
     const host = input.target.host?.trim();
+    const projectPath = input.target.projectPath?.trim();
     const base = harness ? `session:${harness}:${nativeSessionId}` : `session:${nativeSessionId}`;
     return {
       nativeSessionId,
       ...(harness ? { harness } : {}),
       ...(host ? { host } : {}),
+      ...(projectPath ? { projectPath } : {}),
       ...(input.target.forkIfLive === true ? { forkIfLive: true } : {}),
       ...(input.target.forkKey?.trim() ? { forkKey: input.target.forkKey.trim() } : {}),
       label: host ? `${base}@${host}` : base,
@@ -512,67 +517,73 @@ export class BrokerDeliveryRouter {
       // wake from, and waking a local look-alike would substitute a session.
       if (native.kind === "unknown" && native.sessionWakeReason && SESSION_HOST_REFUSALS.has(native.sessionWakeReason)) {
         const handle = exactSession.nativeSessionId;
-        if (
-          native.sessionWakeReason !== "session_host_not_projected"
-          || !exactSession.host
-          || !isScoutSessionHandle(handle)
-          || !this.options.forwardSessionAddressLookup
-        ) {
+        if (native.sessionWakeReason !== "session_host_not_projected" || !exactSession.host) {
           return native;
         }
-        // The host is a known peer that has not shared this session. Its
-        // broker is the authority, so ask it. Every outcome below is either
-        // that exact session or a refusal.
-        let forwarded: SessionAddressForwardResult;
-        try {
-          forwarded = await this.options.forwardSessionAddressLookup({
-            handle,
-            host: exactSession.host,
-            ...(exactSession.harness ? { harness: exactSession.harness } : {}),
-          });
-        } catch (error) {
-          forwarded = {
-            kind: "failed",
-            reason: "session_host_unreachable",
-            detail: `${exactSession.label}: lookup on host "${exactSession.host}" failed: ${error instanceof Error ? error.message : String(error)}`,
-          };
-        }
-        if (forwarded.kind === "unavailable") {
-          return { ...native, detail: forwarded.detail };
-        }
-        if (forwarded.kind === "failed") {
+        if (isScoutSessionHandle(handle)) {
+          if (!this.options.forwardSessionAddressLookup) {
+            return native;
+          }
+          // The host is a known peer that has not shared this session. Its
+          // broker is the authority, so ask it. Every outcome below is either
+          // that exact session or a refusal.
+          let forwarded: SessionAddressForwardResult;
+          try {
+            forwarded = await this.options.forwardSessionAddressLookup({
+              handle,
+              host: exactSession.host,
+              ...(exactSession.harness ? { harness: exactSession.harness } : {}),
+            });
+          } catch (error) {
+            forwarded = {
+              kind: "failed",
+              reason: "session_host_unreachable",
+              detail: `${exactSession.label}: lookup on host "${exactSession.host}" failed: ${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+          if (forwarded.kind === "unavailable") {
+            return { ...native, detail: forwarded.detail };
+          }
+          if (forwarded.kind === "failed") {
+            return {
+              kind: "unknown",
+              label: exactSession.label,
+              detail: forwarded.detail,
+              sessionWakeReason: forwarded.reason,
+            };
+          }
+          if (exactSession.forkKey) {
+            // Peers cannot make keyed forks yet, and the parent is never a substitute.
+            return {
+              kind: "unknown",
+              label: exactSession.label,
+              detail: `session ${handle} runs on host "${exactSession.host}" and cannot be forked for thread ${exactSession.forkKey} from this node.`,
+              sessionWakeReason: "session_fork_unavailable",
+            };
+          }
+          const afterForward = this.resolveTarget(input);
+          if (
+            (afterForward.kind === "resolved_session" && afterForward.session.nodeId === forwarded.nodeId)
+            || (afterForward.kind === "resolved" && afterForward.agent.id === forwarded.endpoint.agentId)
+          ) {
+            this.options.log?.(
+              `[openscout-runtime] resolved session address ${exactSession.label} on its owning host ${forwarded.nodeId}`,
+            );
+            return afterForward;
+          }
           return {
             kind: "unknown",
             label: exactSession.label,
-            detail: forwarded.detail,
-            sessionWakeReason: forwarded.reason,
+            detail: `${exactSession.label} was found on host "${exactSession.host}" but is not routable from this broker`,
+            sessionWakeReason: "session_forward_unroutable",
           };
         }
-        if (exactSession.forkKey) {
-          // Peers cannot make keyed forks yet, and the parent is never a substitute.
-          return {
-            kind: "unknown",
-            label: exactSession.label,
-            detail: `session ${handle} runs on host "${exactSession.host}" and cannot be forked for thread ${exactSession.forkKey} from this node.`,
-            sessionWakeReason: "session_fork_unavailable",
-          };
+        // Native session id scoped to a known remote peer (`<nodeId>/<harness>/<id>`
+        // or `session:<harness>:<id>@<host>`): fall through to `wakeExactHarnessSession`
+        // with `host` set so only that peer's harness store is asked.
+        if (!this.options.wakeExactHarnessSession) {
+          return native;
         }
-        const afterForward = this.resolveTarget(input);
-        if (
-          (afterForward.kind === "resolved_session" && afterForward.session.nodeId === forwarded.nodeId)
-          || (afterForward.kind === "resolved" && afterForward.agent.id === forwarded.endpoint.agentId)
-        ) {
-          this.options.log?.(
-            `[openscout-runtime] resolved session address ${exactSession.label} on its owning host ${forwarded.nodeId}`,
-          );
-          return afterForward;
-        }
-        return {
-          kind: "unknown",
-          label: exactSession.label,
-          detail: `${exactSession.label} was found on host "${exactSession.host}" but is not routable from this broker`,
-          sessionWakeReason: "session_forward_unroutable",
-        };
       }
       if (!this.options.wakeExactHarnessSession) {
         return {
@@ -585,7 +596,8 @@ export class BrokerDeliveryRouter {
       const wake = await this.options.wakeExactHarnessSession({
         nativeSessionId: exactSession.nativeSessionId,
         harness: exactSession.harness,
-        projectPath: resolveOptions.projectPath,
+        ...(exactSession.host ? { host: exactSession.host } : {}),
+        projectPath: exactSession.projectPath ?? resolveOptions.projectPath,
         fallbackCwd: resolveOptions.currentDirectory,
         requesterId: resolveOptions.requesterId,
         ...(exactSession.forkIfLive ? { forkIfLive: true } : {}),

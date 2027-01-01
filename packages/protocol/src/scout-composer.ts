@@ -1,7 +1,7 @@
 import { parseAgentIdentity } from "./agent-identity.js";
 import { AGENT_HARNESSES, type AgentHarness } from "./actors.js";
 import type { ScoutRouteTarget } from "./scout-dispatch.js";
-import { parseScoutSessionHostAddress } from "./session-handle.js";
+import { normalizeScoutSessionHost, parseScoutSessionHostAddress } from "./session-handle.js";
 
 export const SCOUT_COMPOSER_ROUTE_OPERATOR = ">>" as const;
 export const SCOUT_TARGET_HANDLE_SHORTHAND = "⌖" as const;
@@ -101,6 +101,8 @@ function parseRouteAliasTarget(rawValue: string): ScoutRouteTarget | null {
   return { kind: "route_alias", alias, value: `alias:${alias}` };
 }
 
+const SESSION_HOST_QUALIFIER_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+
 function parseSessionHostAddressTarget(value: string): ScoutRouteTarget | null {
   const address = parseScoutSessionHostAddress(value);
   if (!address) {
@@ -111,6 +113,92 @@ function parseSessionHostAddressTarget(value: string): ScoutRouteTarget | null {
     sessionId: address.handle,
     host: address.host,
     value: `session:${address.handle}@${address.host}`,
+  };
+}
+
+/**
+ * Canonical observed session ref emitted by `session_radar`, `session_peek`,
+ * and `search`: `<nodeId>/<harness>/<nativeSessionId>`. Never matches
+ * filesystem paths (`/…`, `./…`, `~/…`) or 2-segment repository names.
+ */
+function parseObservedSessionRefTarget(rawValue: string): ScoutRouteTarget | null {
+  if (!isRouteValue(rawValue) || rawValue.startsWith("/") || rawValue.startsWith(".") || rawValue.startsWith("~")) {
+    return null;
+  }
+  const parts = rawValue.split("/");
+  if (parts.length !== 3) {
+    return null;
+  }
+  const [rawNode, rawHarness, sessionId] = parts;
+  if (!rawNode || !rawHarness || !sessionId || rawNode.includes(":")) {
+    return null;
+  }
+  const harness = rawHarness.toLowerCase() as AgentHarness;
+  if (!SESSION_ROUTE_HARNESSES.has(harness)) {
+    return null;
+  }
+  const host = normalizeScoutSessionHost(rawNode);
+  if (!host || !SESSION_HOST_QUALIFIER_PATTERN.test(host) || !isRouteValue(sessionId)) {
+    return null;
+  }
+  return {
+    kind: "session_id",
+    sessionId,
+    harness,
+    host,
+    value: `session:${harness}:${sessionId}@${host}`,
+  };
+}
+
+// Radar exposes native UUIDs. Only bare v4/v7 IDs are shorthand here, so
+// @<label>, agent:<label> and id:<agent> remain explicit agent selectors.
+const NATIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function nativeSessionUuid(to: string | undefined): string | undefined {
+  const value = to?.trim();
+  return value && NATIVE_SESSION_UUID.test(value) ? value : undefined;
+}
+
+function mergeSessionHostQualifiers(
+  embeddedHost: string | undefined,
+  explicitHost: string | undefined,
+): { ok: true; host?: string } | { ok: false; message: string } {
+  const left = normalizeScoutSessionHost(embeddedHost);
+  const right = normalizeScoutSessionHost(explicitHost);
+  if (explicitHost !== undefined && !right) return { ok: false, message: "invalid session host" };
+  if (!left && !right) return { ok: true };
+  if (!left) return { ok: true, host: right };
+  if (!right || left === right) return { ok: true, host: left };
+  // Allow `<host>-<mesh>` node ids alongside `<host>` machine qualifiers, keeping the more specific one.
+  if (left.startsWith(`${right}-`)) return { ok: true, host: left };
+  if (right.startsWith(`${left}-`)) return { ok: true, host: right };
+  return {
+    ok: false,
+    message: `conflicting session host: target specifies "${embeddedHost}" while --on/on specifies "${explicitHost}"`,
+  };
+}
+
+type SessionRoute = Extract<ScoutRouteTarget, { kind: "session_id" }>;
+
+/** The CLI and the HTTP bridge must deliver the same exact-session target. */
+export function qualifyScoutSessionTarget(
+  parsed: SessionRoute,
+  options: { host?: string; sessionProjectPath?: string; forkIfLive?: boolean } = {},
+): { ok: true; target: SessionRoute } | { ok: false; message: string } {
+  const merged = mergeSessionHostQualifiers(parsed.host, options.host);
+  if (!merged.ok) return merged;
+  const host = merged.host;
+  const projectPath = options.sessionProjectPath?.trim() || parsed.projectPath?.trim();
+  const base = parsed.harness ? `session:${parsed.harness}:${parsed.sessionId}` : `session:${parsed.sessionId}`;
+  return {
+    ok: true,
+    target: {
+      ...parsed,
+      ...(host ? { host } : {}),
+      ...(projectPath ? { projectPath } : {}),
+      ...(options.forkIfLive ? { forkIfLive: true } : {}),
+      value: host ? `${base}@${host}` : (parsed.value ?? base),
+    },
   };
 }
 
@@ -125,21 +213,38 @@ function parseSessionRouteTarget(rawValue: string): ScoutRouteTarget | null {
     return hostAddress;
   }
 
-  const harnessSeparator = value.indexOf(":");
-  if (harnessSeparator > 0) {
-    const maybeHarness = value.slice(0, harnessSeparator) as AgentHarness;
-    const sessionId = value.slice(harnessSeparator + 1);
-    if (SESSION_ROUTE_HARNESSES.has(maybeHarness) && isRouteValue(sessionId)) {
-      return {
-        kind: "session_id",
-        sessionId,
-        harness: maybeHarness,
-        value: `session:${maybeHarness}:${sessionId}`,
-      };
+  const observedRef = parseObservedSessionRefTarget(value);
+  if (observedRef) {
+    return observedRef;
+  }
+
+  // An unqualified native ID is opaque. Only a handle (above) or a
+  // recognized harness gives @ a routing meaning.
+  const separator = value.indexOf(":");
+  const harness = separator > 0 ? value.slice(0, separator) as AgentHarness : undefined;
+  let sessionId = value.slice(separator + 1);
+  if (!harness || !SESSION_ROUTE_HARNESSES.has(harness) || !isRouteValue(sessionId)) {
+    return { kind: "session_id", sessionId: value, value: `session:${value}` };
+  }
+
+  let host: string | undefined;
+  const at = sessionId.indexOf("@");
+  if (at > 0 && at === sessionId.lastIndexOf("@")) {
+    const candidate = normalizeScoutSessionHost(sessionId.slice(at + 1));
+    if (SESSION_HOST_QUALIFIER_PATTERN.test(candidate)) {
+      sessionId = sessionId.slice(0, at);
+      host = candidate;
     }
   }
 
-  return { kind: "session_id", sessionId: value, value: `session:${value}` };
+  const base = `session:${harness}:${sessionId}`;
+  return {
+    kind: "session_id",
+    sessionId,
+    harness,
+    ...(host ? { host } : {}),
+    value: host ? `${base}@${host}` : base,
+  };
 }
 
 function parsePrefixedRouteTarget(prefix: string, rawValue: string): ScoutRouteTarget | null {
@@ -205,6 +310,13 @@ export function parseScoutComposerRouteTarget(value: string): ScoutRouteTarget |
   const hostAddress = parseSessionHostAddressTarget(token);
   if (hostAddress) {
     return hostAddress;
+  }
+
+  // Canonical `<nodeId>/<harness>/<nativeSessionId>` ref returned by Radar,
+  // Peek, and Search (`hit.address`).
+  const observedRef = parseObservedSessionRefTarget(token);
+  if (observedRef) {
+    return observedRef;
   }
 
   return parseAgentLabelTarget(token);

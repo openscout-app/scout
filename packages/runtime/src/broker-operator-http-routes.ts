@@ -36,8 +36,10 @@ import {
   permissionAnswerVia,
   PermissionDeliveryUnconfirmedError,
   PermissionRequestEndedError,
+  pendingPermissionsView,
 } from "./broker-permission-service.js";
 import { parsePermissionDesktopReport } from "./permission-alerts.js";
+import { CloudSteerApprovalError } from "./cloud-steer-approvals.js";
 import { DecisionAnswerError } from "./broker-decision-cards.js";
 import { radarQuery } from "./memory/radar-service.js";
 import {
@@ -46,7 +48,7 @@ import {
   DeputyLedgerError,
   type DeputyLedgerKind,
 } from "./deputy-ledger.js";
-import { NativePermissionAskError, type NativePermissionAsk } from "./native-permission.js";
+import { NATIVE_PERMISSION_BODY_LIMIT_BYTES, NativePermissionAskError, type NativePermissionAsk } from "./native-permission.js";
 import { HarnessHooksError } from "./harness-hooks.js";
 import {
   brokerAttributionFor,
@@ -854,6 +856,20 @@ export async function handlePermissionRoute(ctx: BrokerRouteContext): Promise<bo
     }
     return true;
   }
+  if (method === "GET" && url.pathname === "/v1/permissions/pending") {
+    // Any local agent may see what it waits on, as with /v1/decisions. Only the operator answers.
+    const context = request.transportContext;
+    if (context?.transport === "remote" || context?.guest || context?.scoped || context?.peer
+      || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined) {
+      json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return true;
+    }
+    if (!deps.permissionService) { json(response, 404, { error: "permissions_unavailable" }); return true; }
+    json(response, 200, { permissions: pendingPermissionsView(deps.permissionService.listPending(), {
+      id: url.searchParams.get("id")?.trim() || undefined,
+      sessionId: url.searchParams.get("sessionId")?.trim() || undefined,
+    }) });
+    return true;
+  }
   if (method === "POST" && url.pathname === "/v1/permissions/hold") {
     if (request.transportContext?.transport === "remote") { json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return true; }
     if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return true; }
@@ -892,6 +908,25 @@ export async function handlePermissionRoute(ctx: BrokerRouteContext): Promise<bo
     }
     return true;
   }
+  if (method === "POST" && url.pathname === "/v1/cloud-steer-approvals") {
+    if (ctx.localCallerRefused()) { json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return true; }
+    if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return true; }
+    if (!deps.cloudSteerApprovals) { json(response, 503, { error: "cloud_steer_approvals_unavailable" }); return true; }
+    try {
+      const body = await readRequestBody<{ requesterId?: unknown; sessionId?: unknown; prompt?: unknown; ttlMs?: unknown }>(request);
+      if (typeof body.requesterId !== "string" || typeof body.sessionId !== "string" || typeof body.prompt !== "string"
+        || (body.ttlMs !== undefined && typeof body.ttlMs !== "number")) {
+        throw new CloudSteerApprovalError("requesterId, sessionId and prompt are required; ttlMs is a number of milliseconds.");
+      }
+      const attribution = brokerAttributionFor({ claimedActorId: "operator", context: request.transportContext,
+        personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+      json(response, 201, { approval: deps.cloudSteerApprovals.mint(
+        { requesterId: body.requesterId, sessionId: body.sessionId, prompt: body.prompt }, attribution, body.ttlMs) });
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return true;
+  }
   if (method === "POST" && url.pathname === "/v1/permissions/native/output") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
       json(response, 403, { error: "local_only" }); return true;
@@ -921,7 +956,7 @@ export async function handlePermissionRoute(ctx: BrokerRouteContext): Promise<bo
         const waitMs = typeof body.waitMs === "number" && Number.isFinite(body.waitMs) ? body.waitMs : 0;
         json(response, 200, await native.wait(body.requestId, waitMs));
       } else {
-        const body = await readRequestBody<NativePermissionAsk>(request, { maxBytes: 64 * 1024 });
+        const body = await readRequestBody<NativePermissionAsk>(request, { maxBytes: NATIVE_PERMISSION_BODY_LIMIT_BYTES });
         json(response, 200, await native.open(body));
       }
     } catch (error) {

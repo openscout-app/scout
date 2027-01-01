@@ -189,10 +189,9 @@ export async function listMeshTrustedPeers(
   return (await readMeshTrustedPeers(brokerUrl, fetchImpl)).peers;
 }
 
-/** The runtime's post-quantum posture, as `/v1/trust/peers` reports it (Scout 0.7.2+). */
+/** The runtime's post-quantum posture, as `/v1/trust/peers` reports it. */
 export type MeshPostQuantumStatus = {
   strict: boolean;
-  minimumPeerVersion: string;
   meshTlsGroups?: string;
   classicalAllowedBy?: string;
   refusals: Array<{ channel: string; peer: string; peerVersion: string | null; message: string; lastAt: number; count: number }>;

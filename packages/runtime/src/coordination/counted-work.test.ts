@@ -5,7 +5,7 @@
  * chats, so a read that loads "every active row" fails here. The history tests
  * in `http.test` cannot see that, because their active set never grows.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,8 +14,9 @@ import type { CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
 
 import { FEED_WORK_SQL, queryFeedWorkFromSpine } from "../feed-work.js";
 import { SpineBrokerStore } from "../spine-broker-store.js";
-import type { Verdict } from "../sql-gate.js";
-import { SQLiteControlPlaneStore } from "../sqlite-store.js";
+import { assertAction, type Verdict } from "../sql-gate.js";
+import { SQLiteControlPlaneStore, spineWorkRecords } from "../sqlite-store.js";
+import { BrokerWorkLifecycleService, type BrokerWorkLifecycleServiceOptions } from "../broker-work-lifecycles.js";
 import { openSpineKernel } from "../spine/index.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
@@ -63,7 +64,9 @@ function open(phase: Phase, n: number) {
       shareMode: "local", authorityNodeId: "local", createdAt: tick() } });
     put({ op: "member.put", record: { conversationId: "c" + i, actorId: "operator", readSeq: 0, lastReadAt: 0 } });
     // Finished work: one in four has a result the operator has not reviewed.
-    records.push(item("done" + i, { state: "done", conversationId: "c" + i }));
+    const lane = i === 0 ? { workSwarm: { version: 1, taskWorkIds: ["done1", "done2"] } }
+      : i < 3 ? { workSwarmNode: { rootWorkId: "done0", lane: "code" } } : undefined;
+    records.push(item("done" + i, { state: "done", conversationId: "c" + i, metadata: lane }));
     ask("done-ask" + i, { conversationId: "c" + i, collaborationRecordId: "done" + i });
     flight("done-run" + i, "done-ask" + i, "completed", i % 4 ? undefined
       : { ready: { state: "ready", at: clock, summary: "Review " + i, nodeId: "local" } });
@@ -107,7 +110,7 @@ function open(phase: Phase, n: number) {
   mirror.finishSnapshot("peer", remote, seq, fence);
 
   const reads = new CoordinationReads({ reader, mirror, db: store.writerDb, peers: () => new Set(["peer"]),
-    approvals: () => [], operator: "operator" }, () => clock);
+    approvals: () => [], operator: "operator", subscribe: changed => writer.subscribeHead(changed) }, () => clock);
   const get = (path: string) => {
     let status = 0, raw = "";
     const response = Object.assign(new EventEmitter(), { writeHead(code: number) { status = code; }, end(chunk?: string) { raw += chunk ?? ""; } });
@@ -126,7 +129,7 @@ function open(phase: Phase, n: number) {
         originNodeId: "local", class: "agent", body: "Progress", visibility: "private", policy: "durable", createdAt: tick() } },
     ] as SpineCommand[]);
   };
-  return { n, store, kernel, get, touch, tick, now: () => clock };
+  return { n, store, kernel, get, touch, tick, now: () => clock, reads, advance: (ms: number) => { clock += ms; } };
 }
 
 type Sample = Work & { ms: number };
@@ -184,6 +187,39 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     return stores.get(n)!;
   };
 
+  test("two idle readers cost less than one polling the head over 121 seconds", () => {
+    compare(`live heads (${phase})`, n => {
+      const { reads, get, advance } = at(n);
+      const full = sampled(() => get("head"));
+      const timers = spyOn(globalThis, "setInterval");
+      const clients = [0, 1].map(() => Object.assign(new EventEmitter(), {
+        writeHead() {}, write() { return true; }, end() {},
+      }));
+      try {
+        for (const client of clients) reads.handle({ transportContext: { transport: "loopback", operator: true },
+          headers: {} } as never, client as never, new URL("http://localhost/v1/coordination/head?live=1"));
+        expect(timers).toHaveBeenCalledTimes(1);
+        const [sample, ms] = timers.mock.calls[0]!;
+        expect(ms).toBe(5_000);
+        const idle = sampled(() => {
+          for (let sec = 5; sec <= 121; sec += 5) { advance(5_000); sample(); }
+        });
+        expect(idle.statements).toBeGreaterThan(0);
+        expect(idle.statements).toBeLessThan(full.statements * 24);
+        expect(idle.rows).toBeLessThan(full.rows * 24);
+        if (process.env.COUNTED_WORK_REPORT) console.log("head polling vs live", { n, reads: full.statements * 24,
+          observed: idle.statements, rows: full.rows * 24, observedRows: idle.rows });
+        return idle;
+      } finally {
+        timers.mockRestore();
+        for (const client of clients) client.emit("close");
+      }
+    // Each observation reads the auxiliary head, one peer cursor and the
+    // mirror head. Every third checks store metadata, log head, visibility
+    // and, once that table exists, work migration.
+    }, { statements: 24 * 3 + 8 * (phase === "spine" ? 4 : 3) });
+  }, 120_000);
+
   if (phase === "spine") test("registry totals and point faults stay flat as history grows", () => {
     compare("registry", n => {
       const store = new SpineBrokerStore({ kernel: at(n).kernel, aux: null });
@@ -218,6 +254,22 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
       expect(planRefusals(sample, allowed)).toEqual([]);
       return sample;
     }, { statements: 3 });
+  }, 120_000);
+
+  test("verification reads only the requested task, its plan and the scoped sibling batch", () => {
+    const review = (durableWorkItems: (ids: readonly string[]) => WorkItemRecord[]) =>
+      new BrokerWorkLifecycleService({ durableWorkItems } as BrokerWorkLifecycleServiceOptions).verification("done1");
+    compare(`verification (${phase})`, n => {
+      const { kernel, store: aux } = at(n);
+      const store = new SpineBrokerStore({ kernel, aux });
+      if (phase === "spine") {
+        const db = kernel.writer.db;
+        assertAction(db, () => review(ids => spineWorkRecords(db, ids)), { statements: 6, rows: 6, bytes: 8192 });
+      }
+      const sample = sampled(() => expect(review(ids => store.getWorkItems(ids)).workId).toBe("done1"));
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      return sample;
+    }, { statements: 9 });
   }, 120_000);
 
   test.each(COORDINATION)("%s costs the same at 40 and at 400", (name, path, statements) => {

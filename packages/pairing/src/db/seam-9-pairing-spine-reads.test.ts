@@ -278,7 +278,9 @@ describe("Seam 9: pairing DB reads from Spine with empty aux core tables", () =>
 
     // 4. Fleet & activity
     const fleetRuns = liveFleetRuns();
-    expect(fleetRuns.some((r) => r.invocationId === "inv-s9-1" && r.agentId === "agent-s9")).toBe(true);
+    expect(fleetRuns.find((r) => r.invocationId === "inv-s9-1")).toMatchObject({
+      agentId: "agent-s9", flightId: "flt-s9-1", conversationId: "dm.operator.agent-s9", sessionId: "thread-s9-123",
+    });
     const fleetAsks = queryFleetAskRows(["operator"], 10);
     expect(fleetAsks.some((r) => r.invocation_id === "inv-s9-1" && r.target_agent_id === "agent-s9")).toBe(true);
     const fleetActivity = queryFleetActivity({ limit: 10 });

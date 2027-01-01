@@ -4,13 +4,12 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Scout Radar</title>
-<style>
-:root{--c-bg:var(--color-background-primary, oklch(0.998 0.001 286));--c-ink:var(--color-text-primary, oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary, oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.475 0.0138 285.9) 62%, oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.82 0.008 286) 48%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.82 0.008 286) 85%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.22 0.004 286) 3.5%, oklch(0.998 0.001 286)));--c-ok:var(--color-text-success, oklch(0.54 0.13 155));--c-warn:var(--color-text-warning, oklch(0.72 0.15 85));--c-bad:var(--color-text-danger, oklch(0.62 0.19 25));color-scheme:light;
+<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.475 0.0138 285.9) 62%,oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light;
 --sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
 --fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
-:root[data-theme="dark"]{--c-bg:var(--color-background-primary, oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary, oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary, oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.79 0.0129 286.1) 55%, oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 55%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 90%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.96 0.0013 286.4) 5%, oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success, oklch(0.76 0.115 155));--c-warn:var(--color-text-warning, oklch(0.82 0.15 85));--c-bad:var(--color-text-danger, oklch(0.72 0.18 25));color-scheme:dark}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.79 0.0129 286.1) 55%,oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
@@ -33,18 +32,15 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
-.c-btn:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
+.c-btn:focus-visible{outline:2px solid var(--c-muted);outline-offset:1px}
 .c-empty{font-size:12px;color:var(--c-muted);padding:8px 2px 2px;overflow-wrap:anywhere}
 .c-empty b{font-size:13px;color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
 .c-cmd{font:12px var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
 .c-sel{user-select:all;-webkit-user-select:all}
-.c-read{margin:6px 0 0;font-size:12px;color:var(--c-muted);border-top:1px solid var(--c-line);padding-top:6px;overflow-wrap:anywhere}
-.c-read code{font:11px var(--mono);color:var(--c-ink)}
 .c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:6px;overflow-wrap:anywhere}
 .c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
 @media (prefers-reduced-motion:no-preference){@keyframes c-pulse{50%{opacity:.3}}}
 @media (pointer:coarse){:root{--rh:44px;--bh:40px}}
-
 @property --sweep{syntax:"<angle>";inherits:false;initial-value:0deg}
 .l-coin{position:relative;display:block;width:16px;height:16px;color:var(--tint,var(--c-ink))}
 .l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:color-mix(in srgb,var(--c-ink) 6%,var(--c-bg));box-shadow:0 0 0 1px var(--c-line2)}
@@ -64,16 +60,15 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .l-block{background:linear-gradient(transparent 3px,var(--c-bg) 0 5px,transparent 0) center/5px 8px no-repeat,var(--c-bad)}
 @keyframes l-orbit{to{--sweep:360deg}}
 @media (prefers-reduced-motion:reduce){.l-coin::after{animation:none}}
-
 .card{padding-bottom:4px}
 .card:empty{display:none}
 .ledger{--l-pad:6px;container:ledger/inline-size;max-width:960px;margin:0 -4px;line-height:20px;font-variant-numeric:tabular-nums}
 .ledger :is(ul,p,h4){margin:0;padding:0;list-style:none;font:inherit}
 .ledger [data-key]{cursor:pointer}
 .ledger [data-key]:focus-visible{outline:2px solid var(--c-muted);outline-offset:-1px;border-radius:6px}
-.l-sum, .l-t>span, .l-t small, .l-quiet, .l-pill>span, .l-lists li>:first-child, .l-who {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.l-link,.l-t small,.l-quiet,.l-row time,.l-dim,.l-more,.l-note{font-size:12px;color:var(--c-muted)}
-.l-hd,.l-lists li,.l-detail footer{display:flex;align-items:center}
+.l-sum,.l-t>span,.l-t small,.l-quiet,.l-pill>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.l-link,.l-t small,.l-quiet,.l-row time,.l-more,.l-note{font-size:12px;color:var(--c-muted)}
+.l-hd{display:flex;align-items:center}
 .l-hd{height:30px;padding:0 var(--l-pad);border-bottom:1px solid var(--c-line)}
 .l-hd .scout-mark{width:16px;height:16px;margin-right:10px;opacity:.9}
 .l-sum{flex:1;margin-right:12px;font-size:13px;font-weight:500}
@@ -97,8 +92,8 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .m-cancelled .l-t{color:var(--c-muted)}
 .l-now{justify-content:flex-end;text-align:right;font-size:12px}
 :is(.m-failed,.m-blocked) .l-quiet{color:var(--c-bad)}
-.l-pill, .l-lists li>b, .l-more {display:inline-flex;align-items:center;gap:6px}
-.l-pill {min-width:0}
+.l-pill,.l-more{display:inline-flex;align-items:center;gap:6px}
+.l-pill{min-width:0}
 .l-pill{height:18px;padding:0 8px 0 7px;border-radius:9px;background:color-mix(in srgb,var(--c-warn) 18%,transparent);font-weight:500}
 .l-wait{flex:none;width:6px;height:6px;border-radius:50%;background:var(--c-warn)}
 .l-row time{text-align:right;white-space:nowrap}
@@ -107,38 +102,112 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .l-jump .l-go{width:8px;height:8px}
 .l-row:hover+.l-jump,.l-jump:is(:hover,:focus-visible){opacity:1}
 .l-item:has(.l-row:hover,.l-jump:is(:hover,:focus-visible))>.l-row:has(+.l-jump) time{opacity:0}
-.l-detail{display:grid;gap:8px;padding:6px var(--l-pad) 12px 32px;font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .l-q{font-size:13px;max-width:68ch}
-.l-said{max-width:68ch;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
-.l-lists{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px 28px}
-.l-lists h4{font-size:11px;color:var(--c-muted)}
-.l-lists li,.l-detail footer{gap:12px}
-.l-lists li{justify-content:space-between;min-height:20px}
-.l-lists li>:last-child,.l-detail footer{color:var(--c-muted)}
-.l-lists li>:last-child{flex:none}
-.l-lists li>b{max-width:60%;color:var(--c-ink);font-weight:500}
-.l-who{flex:1}
 .l-more{height:26px;margin:2px 0 0 24px;padding:0 8px;border-radius:6px}
 .l-note{display:flex;align-items:center;gap:10px;margin:0;padding:0 var(--l-pad);line-height:18px}
 @container ledger (min-width:420px){.l-t small{display:block}}
-@container ledger (max-width:480px){.l-row{grid-template-columns:16px minmax(0,1fr) minmax(30px,auto) 12px}:is(.m-waiting,.m-part,.m-failed,.m-blocked)>.l-row{grid-template-columns:16px minmax(0,1fr) fit-content(46%) minmax(30px,auto) 12px}:is(.m-working,.m-starting,.m-done,.m-cancelled) .l-now {display:none}}
-@media (hover:none){.l-jump{display:none}.l-row{height:40px}}
+@container ledger (max-width:480px){.l-row{grid-template-columns:16px minmax(0,1fr) minmax(30px,auto) 12px}:is(.m-waiting,.m-part,.m-failed,.m-blocked)>.l-row{grid-template-columns:16px minmax(0,1fr) fit-content(46%) minmax(30px,auto) 12px}:is(.m-working,.m-starting,.m-done,.m-cancelled) .l-now{display:none}}
+.r-frame{--l-pad:10px;margin:2px 0;padding:0 0 4px;max-width:920px;border:1px solid var(--c-line2);border-radius:10px;background:color-mix(in srgb,var(--c-ink) 2%,var(--c-bg));box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 5%,transparent)}
+.r-frame .l-hd{height:38px;gap:8px;padding:0 10px}
+.r-frame .l-hd .scout-mark{margin-right:2px}
+.r-frame .l-sum{margin-right:auto}
+.r-ctrl{display:flex;align-items:center;gap:6px;flex:none}
+.r-seg{display:inline-flex;align-items:center;gap:1px;padding:2px;border-radius:6px;background:var(--c-inset);box-shadow:inset 0 0 0 1px var(--c-line)}
+.r-seg-b{display:inline-flex;align-items:center;height:21px;padding:0 8px;border-radius:4.5px;font-size:11.5px;color:var(--c-muted);white-space:nowrap;user-select:none}
+.r-seg-b:hover{color:var(--c-ink)}
+.r-seg-b[aria-pressed="true"]{background:var(--c-bg);color:var(--c-ink);font-weight:500;box-shadow:0 0 0 1px var(--c-line2)}
+.r-icon{display:grid;place-items:center;width:24px;height:24px;border-radius:5px;color:var(--c-muted)}
+.r-icon:hover{background:var(--c-hover);color:var(--c-ink)}
+.r-icon svg{width:13px;height:13px}
+.r-sec{display:flex;align-items:baseline;gap:6px;padding:8px 12px 3px;font-size:11px;font-weight:500;color:var(--c-muted)}
+.r-sec b{font-weight:400;color:var(--c-faint)}
+.r-sec+.l-rows>.l-item:first-child::before{display:none}
+.r-frame .l-rows{padding:2px 4px 0}
+.r-frame .l-item+.l-item::before{left:36px;right:8px}
+.r-frame .l-row{grid-template-columns:16px minmax(0,1fr) fit-content(46%) minmax(30px,auto) 12px;height:auto;min-height:38px;padding:5px 8px}
+.r-frame .l-row:has(.l-now:empty){grid-template-columns:16px minmax(0,1fr) minmax(30px,auto) 12px}
+.r-frame .l-now:empty{display:none}
+.r-main{display:flex;flex-direction:column;gap:1px;min-width:0}
+.r-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px;font-weight:500}
+.m-idle .r-title{font-weight:400;color:color-mix(in srgb,var(--c-ink) 88%,var(--c-muted))}
+.r-sub{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;line-height:15px;color:var(--c-muted)}
+.r-sub code{font:11px/15px var(--mono)}
+.r-frame .l-jump{top:50%;right:26px;translate:0 -50%;height:28px}
+.r-frame .l-more{margin:4px 4px 2px 32px}
+.r-frame .c-empty{padding:14px 12px 10px}
+.r-note{padding:6px 12px 4px;margin:0;border-top:1px solid var(--c-line);font-size:11.5px;color:var(--c-muted)}
+@container ledger (max-width:520px){.r-frame .l-hd{flex-wrap:wrap;height:auto;min-height:36px;padding-block:6px}}
+@media (prefers-reduced-motion:no-preference){.r-icon[aria-busy="true"] svg{animation:r-spin .85s linear infinite}@keyframes r-spin{to{transform:rotate(1turn)}}}
+@media (hover:none){.l-jump{display:none}.l-row{min-height:42px}}
 @media (prefers-reduced-motion:reduce){.l-row,.l-chev{transition:none}}
-</style>
+.ledger :where(h3,dl,dd,ol){margin:0;padding:0;list-style:none;font:inherit}
+.r-frame .l-open{border-radius:8px;background:var(--c-hover)}
+.r-frame .l-open>.l-row,.r-frame .l-open>.l-row:hover{background:none}
+.sb-peek{padding:12px 6px 6px}
+.sb-hd{display:grid;grid-template-columns:16px minmax(0,1fr) fit-content(46%);column-gap:10px;padding:0 8px}
+.sb-hd .l-coin{margin-top:2px}
+.sb-hd .sb-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:13px;line-height:19px;font-weight:600;overflow-wrap:anywhere}
+.sb-hd .r-sub{display:block;white-space:normal;overflow-wrap:anywhere;line-height:17px}
+.sb-state{display:flex;flex-direction:column;align-items:flex-end;min-width:0;font-size:12px;line-height:19px;font-weight:500}
+.sb-state>span{max-width:100%}
+.sb-state time{font-size:11.5px;line-height:17px;font-weight:400;color:var(--c-muted);white-space:nowrap}
+.m-working .sb-state .l-quiet{color:var(--c-ink)}
+.sb-body{padding:4px 8px 6px 34px;overflow-wrap:anywhere}
+.sb-peek .sb-body{padding-top:12px}
+.sb-body .sb-now{margin-top:8px;max-width:62ch;font-size:14px;line-height:21px;text-wrap:pretty}
+.sb-peek .sb-now{font-size:15px;line-height:23px}
+.sb-body .sb-rest{margin-top:4px;max-width:72ch;font-size:13px;line-height:20px;color:var(--c-muted);text-wrap:pretty}
+.sb-body .sb-dim{margin-top:6px;font-size:12px;line-height:18px;color:var(--c-muted)}
+.sb-body :is(.sb-now,.sb-rest,.sb-ask) code{padding:1px 4px;border-radius:4px;background:color-mix(in srgb,var(--c-ink) 7%,transparent);font:.9em/1.4 var(--mono)}
+.sb-ask{--tone:var(--c-warn);margin:0 -10px;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--tone) 11%,transparent)}
+.sb-bad{--tone:var(--c-bad)}
+.sb-ask b{display:block;font-size:12px;line-height:18px;font-weight:600;color:var(--tone)}
+.sb-ask p{font-size:14px;line-height:21px;max-width:68ch}
+.sb-exact{white-space:pre-wrap}
+.sb-bad p{font-size:13px;line-height:19px}
+.sb-ask+.sb-rest{margin-top:8px}
+.sb-facts{display:grid;gap:4px;margin-top:12px;font-size:12.5px;line-height:19px}
+.sb-facts>:is(div,li){display:grid;grid-template-columns:64px minmax(0,1fr) auto;column-gap:10px}
+.sb-facts :is(dt,.sb-verb,.sb-when){font-size:12px;color:var(--c-muted)}
+.sb-facts dd{max-width:72ch;color:color-mix(in srgb,var(--c-ink) 88%,var(--c-muted))}
+.sb-facts code{font:11.5px/19px var(--mono)}
+.sb-facts .sb-prose{grid-column:span 2}
+.sb-facts .sb-prose+.sb-when{grid-column:3}
+.sb-quiet{color:var(--c-muted)}
+.sb-when{white-space:nowrap}
+.sb-when b{font-weight:500;color:var(--c-bad)}
+.sb-body>:first-child{margin-top:0}
+.sb-body .sb-clamp{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.sb-ft{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;margin-top:8px;font-size:12px;color:var(--c-muted)}
+.sb-toggle,.sb-act{display:inline-flex;align-items:center;gap:6px;height:var(--bh);padding:0 8px;border-radius:6px;white-space:nowrap;user-select:none}
+.sb-toggle{min-width:0;max-width:calc(100% + 8px);margin-left:-8px}
+.sb-toggle>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.sb-toggle[aria-expanded="true"] .l-chev{rotate:225deg;margin-bottom:-2px}
+:is(.sb-toggle,.sb-act):hover{background:var(--c-hover);color:var(--c-ink)}
+.sb-toggle:hover .l-chev{opacity:.95}
+.sb-acts{display:flex;align-items:center;gap:2px;margin:0 -8px 0 auto}
+.sb-acts .r-icon{width:var(--bh);height:var(--bh)}
+.sb-go{color:var(--c-ink);font-weight:500}
+.sb-more{margin-top:6px;padding:8px 0 4px;border-top:1px solid var(--c-line)}
+.sb-more .sb-facts{margin-top:0}
+.sb-more .sb-facts+.sb-facts{margin-top:8px}
+@container ledger (max-width:420px){.sb-body{padding-left:8px}.sb-facts>:is(div,li){grid-template-columns:58px minmax(0,1fr) auto;column-gap:8px}}</style>
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// packages/cli/src/lib/radar-delivery.ts
+<script type="module">async function reviewPermission(card, target) {
+	try {
+		const result = await card.call({ name: "scout_permission_review", arguments: target });
+		if (!result.isError && result.structuredContent?.opened === true) return "Confirmation requested. Check the action in the system prompt.";
+	} catch {}
+	return "Couldn’t confirm a single local request. Refresh or open Scout to check.";
+}
 function radarDeliveryLabel(delivery) {
-	if (!delivery)
-		return null;
-	if (!delivery.via)
-		return delivery.state === "conflict" ? "check identity" : "unavailable";
+	if (!delivery) return null;
+	if (!delivery.via) return delivery.state === "conflict" ? "check identity" : "unavailable";
 	const via = delivery.via === "claude-channel" ? "MCP channel" : "Claude attach";
 	return delivery.state === "idle" ? via : `${via} · ${delivery.state}`;
 }
-
-// packages/cli/src/mcp/apps/brief-actions.ts
 function briefActionRows(actions) {
 	const rows = [];
 	const clean = (value) => typeof value === "string" ? value.trim() : "";
@@ -150,8 +219,7 @@ function briefActionRows(actions) {
 		const target = clean(a.target);
 		const detail = summary !== tool && summary || target;
 		const text = detail || tool || clean(a.kind);
-		if (!text)
-			continue;
+		if (!text) continue;
 		const status = clean(a.status);
 		const at = typeof a.at === "number" ? a.at : null;
 		const last = rows.at(-1);
@@ -164,12 +232,136 @@ function briefActionRows(actions) {
 	}
 	return rows;
 }
-
-// packages/cli/src/mcp/apps/host-bridge.ts
+var REDACTED = "[redacted]";
+function isRedacted(raw) {
+	return typeof raw === "string" && raw.includes(REDACTED) && !/[\p{L}\p{N}]/u.test(raw.replaceAll(REDACTED, ""));
+}
+var DELIVERY = ["routed", "waking", "queued"].map((state) => `delivery: ${state} · `);
+function beforeDelivery(text) {
+	const whole = text.search(/ delivery: (?:routed|waking|queued) · /);
+	if (whole >= 0) return text.slice(0, whole);
+	const at = text.lastIndexOf(" d"), tail = text.slice(at + 1), start = tail.replace(/(?:…|\.{3})$/, "");
+	if (at < 0 || !DELIVERY.some((line) => line.startsWith(start))) return text;
+	const words = text.slice(0, at).trimEnd();
+	return /[.!?…]$/.test(words) ? words : start === tail ? text : `${words}…`;
+}
+function humanText(raw) {
+	if (typeof raw !== "string" || isRedacted(raw)) return null;
+	let text = raw.replace(/\s+/g, " ").trim();
+	if (text.startsWith("⌖ ")) {
+		const words = text.indexOf("› ");
+		text = words < 0 ? "" : beforeDelivery(text.slice(words + 2));
+	}
+	text = text.replace(/ ?<!-- SCOUT .*$/, "").replace(/ ?\((?:From|For your information, from) \S+ through Scout\..*$/, "").replace(/^#{1,6} /, "").trim();
+	return /[\p{L}\p{N}]/u.test(text) && !isRedacted(text) ? text : null;
+}
+var folded = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+function repeats(text, shown) {
+	const a = folded(text), b = folded(shown);
+	return a === b || a.length >= 16 && b.startsWith(a);
+}
+function sameText(a, b) {
+	return Boolean(a && b) && (repeats(a, b) || repeats(b, a));
+}
+function newWords(text, shown) {
+	if (!text || !shown) return text;
+	if (repeats(text, shown)) return null;
+	const opening = shown.replace(/[\s.!?]+$/, "");
+	if (!text.toLowerCase().startsWith(opening.toLowerCase())) return text;
+	return /^[.!?]+\s+(.*[\p{L}\p{N}].*)$/su.exec(text.slice(opening.length))?.[1] ?? text;
+}
+function splitLead(text) {
+	if (text.length <= 140) return [text, null];
+	for (const stop of text.matchAll(/[.!?](?= +[\p{Lu}`"“(])/gu)) {
+		const end = stop.index + 1;
+		if (end > 200) break;
+		if (end >= 24 && !/\s\d+$/.test(text.slice(0, end - 1))) return [text.slice(0, end), text.slice(end).trim()];
+	}
+	return [text, null];
+}
+function placeOf(repo, branch) {
+	if (!repo || !branch)
+		return { repo, branch };
+	const r = folded(repo), b = folded(branch);
+	if (r === b || r.includes(" ") && b.endsWith(` ${r}`))
+		return { repo: null, branch };
+	if (b.includes(" ") && r.endsWith(` ${b}`))
+		return { repo, branch: null };
+	return { repo, branch };
+}
+var PATH = /(^|[\s"'=(])((?:~|\/(?:Users|home|private|tmp|var|Volumes|opt|usr|mnt|root|srv|workspaces?))\/[^\s"'`;|&<>()]*)/g;
+function shortPaths(text, folders = []) {
+	const roots = folders.map((folder) => folder?.replace(/\/+$/, "")).filter((root) => Boolean(root)).flatMap((root) => [root, root.replace(/^\/(?:Users|home)\/[^/]+(?=\/)/, "~")]);
+	let out = text;
+	for (const path of roots) {
+		const at = `(^|[\\s"'=(:])${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
+		out = out.replace(new RegExp(`${at}/(?=[^\\s"'])`, "g"), "$1").replace(new RegExp(`${at}/?(?=$|[\\s"';&|)])`, "g"), "$1.");
+	}
+	return out.replace(PATH, (all, before, path) => {
+		const parts = path.split("/").filter(Boolean);
+		return path.includes(REDACTED) || parts.length <= 3 && path.length <= 32 ? all : `${before}…/${parts.at(-1)}`;
+	}).replace(/\bgit -C (["']?)\.\1 /g, "git ").replace(/^cd (["']?)\.\1 ?(?:&&|;) ?/, "");
+}
+function verbOf(kind, tool) {
+	if (kind === "command" || /^(?:bash|exec_command|(?:local_)?shell|shell_command|run(?:_command)?)$/i.test(tool)) return ["Ran", "Running", "Run", "command"];
+	if (kind === "file_change" || /^(?:(?:multi|notebook)?edit|write)(?:_file)?$|^apply_patch$/i.test(tool)) return ["Edited", "Editing", "Edit", "file"];
+	if (kind === "subagent") return ["Delegated", "Delegating", "Delegate", "task"];
+	if (/^(?:read|view)(?:_file)?$/i.test(tool)) return ["Read", "Reading", "Read", "file"];
+	if (/grep|glob|search/i.test(tool)) return ["Searched", "Searching", "Search", "query"];
+	return ["Used", "Using", "Use", "tool"];
+}
+function briefSteps(actions, folders) {
+	return briefActionRows(actions).map((row) => {
+		const status = row.status === "failed" || row.status === "running" ? row.status : "done";
+		const base = { full: row.text, status, count: row.count, at: row.at };
+		if (!row.tool || row.target && row.target !== row.text)
+			return { ...base, verb: "", text: row.text, prose: true };
+		const verb = verbOf(row.kind, row.tool), word = verb[status === "running" ? 1 : status === "failed" ? 2 : 0];
+		if (isRedacted(row.text))
+			return { ...base, verb: word, text: `redacted ${verb[3]}`, prose: true, vague: true };
+		const tool = row.tool.split("__").at(-1), named = verb[0] === "Used";
+		if (!row.detailed)
+			return named || verb[3] === "query" ? { ...base, verb: word, text: tool, prose: false } : { ...base, verb: word, text: `a ${verb[3]}`, prose: true, vague: true };
+		const target = shortPaths(row.text, folders);
+		return { ...base, verb: word, text: named ? `${tool} ${target}` : target, prose: row.kind === "subagent" };
+	});
+}
+var WORD = `(?:"[^"]*"|'[^']*'|\\S+)`;
+var CHANGE_FOLDER = new RegExp(`^cd ${WORD} ?(?:&&|;) ?`);
+var GIT_OPTIONS = new RegExp(`^git(?: (?:-[Cc] ${WORD}|--(?:no-pager|git-dir=\\S+|work-tree=\\S+)))+ `);
+function commandName(command) {
+	const run = command.replace(CHANGE_FOLDER, "").replace(GIT_OPTIONS, "git ");
+	if (/^(?:set|for|while|until|if|case|export|function)\s|^[({[]/.test(run))
+		return "a script";
+	const words = [];
+	for (const word of run.split(/\s(?:&&|\|\|?|<<)|;/)[0].split(" ")) {
+		if (!words.length && /^\w+=/.test(word)) continue;
+		if (words.length === 3 || /^[-"'$<>(]/.test(word)) break;
+		words.push(word.startsWith("@") ? word : word.replace(/^.*\/(?=.)/, ""));
+	}
+	return words.join(" ") || "a command";
+}
+function briefNotice(raw, errored, folders) {
+	const line = raw?.trim();
+	if (!line) return null;
+	const read = (pattern) => pattern.exec(line);
+	let hit = read(/^Failed (\S+?)(?: \(exit (-?\d+)\))?(?:: ([^]+))?$/);
+	if (hit)
+		return { label: `${hit[1]} failed${hit[2] ? `, exit ${hit[2]}` : ""}`, text: hit[3] ? shortPaths(hit[3], folders) : "", tone: "bad" };
+	hit = read(/^Awaiting approval for ([^:]+)(?:: ([^]+))?$/);
+	if (hit)
+		return { label: `Approve ${hit[1]}?`, text: hit[2] ?? "", tone: "ask" };
+	hit = read(/^Awaiting (?:answer|choice)(?: \([^)]*\))?: ([^]+)$/);
+	if (hit)
+		return { label: "Question for you", text: hit[1], tone: "ask" };
+	hit = read(/^Blocker: ([^]+)$/);
+	if (hit)
+		return { label: "Blocked", text: hit[1], tone: "ask" };
+	return { label: null, text: line, tone: errored ? "bad" : "ask" };
+}
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
-
 class ProtocolError extends Error {
 	code;
 	data;
@@ -180,7 +372,6 @@ class ProtocolError extends Error {
 		this.data = data;
 	}
 }
-
 class BridgeError extends Error {
 	code;
 	constructor(code, message) {
@@ -192,22 +383,19 @@ class BridgeError extends Error {
 function isObject(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+var timeoutError = (reason = "Request timed out") => new BridgeError("REQUEST_TIMEOUT", String(reason));
 function normalizeResult(method, result) {
-	if (!isObject(result))
-		return result;
-	const next = { ...result };
-	delete next.resultType;
+	if (!isObject(result)) return result;
+	const { resultType: _omit, ...next } = result;
 	if (method === "tools/call" && next.content === undefined)
 		next.content = [];
 	return next;
 }
 function normalizeToolResult(params) {
 	const result = isObject(params) ? { ...params } : {};
-	if (result.content === undefined)
-		result.content = [];
+	result.content ??= [];
 	return result;
 }
-
 class App {
 	appInfo;
 	appCapabilities;
@@ -220,9 +408,7 @@ class App {
 	pending = new Map;
 	listener = (event) => this.receive(event);
 	ontoolinput;
-	ontoolinputpartial;
 	ontoolresult;
-	ontoolcancelled;
 	onhostcontextchanged;
 	constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
 		this.appInfo = appInfo;
@@ -239,8 +425,7 @@ class App {
 		return this.hostContext;
 	}
 	async connect() {
-		if (this.connected)
-			throw new Error("Already connected");
+		if (this.connected) throw new Error("Already connected");
 		this.connected = true;
 		window.addEventListener("message", this.listener);
 		try {
@@ -252,8 +437,7 @@ class App {
 					protocolVersion: PROTOCOL_VERSION
 				}
 			});
-			if (result === undefined)
-				throw new Error("Invalid initialize result");
+			if (result === undefined) throw new Error("Invalid initialize result");
 			this.hostCapabilities = result.hostCapabilities;
 			this.hostInfo = result.hostInfo;
 			this.hostContext = result.hostContext;
@@ -266,8 +450,7 @@ class App {
 		}
 	}
 	close() {
-		if (!this.connected)
-			return;
+		if (!this.connected) return;
 		this.connected = false;
 		window.removeEventListener("message", this.listener);
 		for (const request of [...this.pending.values()]) {
@@ -275,15 +458,10 @@ class App {
 		}
 	}
 	callServerTool(params, options) {
-		if (typeof params === "string")
-			throw new Error("callServerTool expects { name, arguments }");
 		return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
 	}
 	sendMessage(params, options) {
 		return this.request({ method: "ui/message", params }, undefined, options);
-	}
-	updateModelContext(params, options) {
-		return this.request({ method: "ui/update-model-context", params }, undefined, options);
 	}
 	openLink(params, options) {
 		return this.request({ method: "ui/open-link", params }, undefined, options);
@@ -300,7 +478,7 @@ class App {
 			}
 			const { signal } = options;
 			if (signal?.aborted) {
-				reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
+				reject(timeoutError(signal.reason));
 				return;
 			}
 			const id = this.nextRequestId++;
@@ -309,7 +487,7 @@ class App {
 				params = { ...params, _meta: { ...params?._meta, progressToken: id } };
 			}
 			const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
-			const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
+			const onAbort = () => entry.cancel(timeoutError(signal?.reason));
 			const settle = () => {
 				this.pending.delete(id);
 				clearTimeout(entry.timer);
@@ -326,14 +504,13 @@ class App {
 					reject(error);
 				},
 				cancel: (error) => {
-					if (!this.pending.has(id))
-						return;
+					if (!this.pending.has(id)) return;
 					settle();
 					this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
 					reject(error);
 				},
 				timeout,
-				timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
+				timer: setTimeout(() => entry.cancel(timeoutError()), timeout),
 				resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
 				onprogress: options.onprogress
 			};
@@ -343,40 +520,33 @@ class App {
 		});
 	}
 	notify(method, params) {
-		if (!this.connected)
-			throw new BridgeError("NOT_CONNECTED", "Not connected");
+		if (!this.connected) throw new BridgeError("NOT_CONNECTED", "Not connected");
 		this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
 	}
 	post(message) {
 		window.parent.postMessage(message, "*");
 	}
 	receive(event) {
-		if (event.source !== window.parent)
-			return;
-		const message = event.data;
-		if (!isObject(message) || message.jsonrpc !== "2.0")
-			return;
-		const id = message.id;
-		const hasId = typeof id === "string" || typeof id === "number";
-		if (hasId && (("result" in message) || ("error" in message))) {
-			this.receiveResponse(message);
-		} else if (typeof message.method === "string" && hasId) {
-			this.receiveRequest(id, message.method, message.params);
-		} else if (typeof message.method === "string" && !("id" in message)) {
-			this.receiveNotification(message.method, message.params);
-		}
+		if (event.source !== window.parent) return;
+		const msg = event.data;
+		if (!isObject(msg) || msg.jsonrpc !== "2.0") return;
+		const id = msg.id, hasId = typeof id === "string" || typeof id === "number";
+		if (hasId && (("result" in msg) || ("error" in msg)))
+			this.receiveResponse(msg);
+		else if (typeof msg.method === "string" && hasId)
+			this.receiveRequest(id, msg.method, msg.params);
+		else if (typeof msg.method === "string" && !("id" in msg))
+			this.receiveNotification(msg.method, msg.params);
 	}
 	receiveResponse(message) {
-		const id = Number(message.id);
-		const request = this.pending.get(id);
-		if (!request)
-			return;
+		const req = this.pending.get(Number(message.id));
+		if (!req) return;
 		if ("result" in message) {
-			request.resolve(normalizeResult(request.method, message.result));
+			req.resolve(normalizeResult(req.method, message.result));
 			return;
 		}
-		const error = isObject(message.error) ? message.error : {};
-		request.reject(new ProtocolError(typeof error.code === "number" ? error.code : 0, typeof error.message === "string" ? error.message : "Unknown error", error.data));
+		const err = isObject(message.error) ? message.error : {};
+		req.reject(new ProtocolError(typeof err.code === "number" ? err.code : 0, typeof err.message === "string" ? err.message : "Unknown error", err.data));
 	}
 	receiveRequest(id, method, _params) {
 		if (method === "ping") {
@@ -399,40 +569,24 @@ class App {
 		});
 	}
 	dispatch(method, params) {
-		switch (method) {
-			case "ui/notifications/tool-input":
-				this.ontoolinput?.(params ?? {});
-				return;
-			case "ui/notifications/tool-input-partial":
-				this.ontoolinputpartial?.(params ?? {});
-				return;
-			case "ui/notifications/tool-result":
-				this.ontoolresult?.(normalizeToolResult(params));
-				return;
-			case "ui/notifications/tool-cancelled":
-				this.ontoolcancelled?.(params ?? {});
-				return;
-			case "ui/notifications/host-context-changed": {
-				const changed = isObject(params) ? params : {};
-				this.hostContext = { ...this.hostContext, ...changed };
-				this.onhostcontextchanged?.(changed);
-				return;
-			}
-			default:
-				return;
+		if (method === "ui/notifications/tool-input") {
+			this.ontoolinput?.(params ?? {});
+		} else if (method === "ui/notifications/tool-result") {
+			this.ontoolresult?.(normalizeToolResult(params));
+		} else if (method === "ui/notifications/host-context-changed") {
+			const changed = isObject(params) ? params : {};
+			this.hostContext = { ...this.hostContext, ...changed };
+			this.onhostcontextchanged?.(changed);
 		}
 	}
 	receiveProgress(params) {
-		if (!isObject(params))
-			return;
+		if (!isObject(params)) return;
 		const { progressToken, ...progress } = params;
-		const id = Number(progressToken);
-		const request = this.pending.get(id);
-		if (!request?.onprogress)
-			return;
+		const request = this.pending.get(Number(progressToken));
+		if (!request?.onprogress) return;
 		if (request.resetTimeoutOnProgress) {
 			clearTimeout(request.timer);
-			request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
+			request.timer = setTimeout(() => request.cancel(timeoutError()), request.timeout);
 		}
 		request.onprogress(progress);
 	}
@@ -441,8 +595,7 @@ class App {
 		let lastWidth = 0;
 		let lastHeight = 0;
 		const measure = () => {
-			if (scheduled)
-				return;
+			if (scheduled) return;
 			scheduled = true;
 			requestAnimationFrame(() => {
 				scheduled = false;
@@ -476,8 +629,6 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 			root.style.setProperty(name, value);
 	}
 }
-
-// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
 	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -522,45 +673,12 @@ var HARNESS_NAMES = {
 	github: "GitHub"
 };
 function harnessKey(raw) {
-	if (!raw)
-		return null;
+	if (!raw) return null;
 	return HARNESS_ALIASES[raw.trim().toLowerCase()] ?? null;
 }
 function harnessName(key) {
 	return HARNESS_NAMES[key] ?? key;
 }
-
-// packages/cli/src/mcp/apps/work-link.ts
-async function openWorkLink(app, url) {
-	const caps = app.getHostCapabilities();
-	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-	const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
-	const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
-	const preferLocal = local && (openAIHost || !caps?.openLinks);
-	if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
-		try {
-			const result = await app.callServerTool({
-				name: "scout_work_open",
-				arguments: { workId, origin: url.origin }
-			});
-			const receipt = result.structuredContent;
-			if (!result.isError && receipt?.opened === true)
-				return "opened";
-		} catch {}
-	}
-	if (!caps?.openLinks)
-		return "failed";
-	try {
-		const result = await app.openLink({ url: url.href });
-		if (result.isError)
-			return "failed";
-		return preferLocal ? "unconfirmed" : "opened";
-	} catch {
-		return "failed";
-	}
-}
-
-// packages/cli/src/mcp/apps/card.ts
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -573,11 +691,9 @@ function empty(title, detail) {
 	return `<div class="c-empty"><b>${esc(title)}</b>${detail ? esc(detail) : ""}</div>`;
 }
 function age(ms, now = Date.now()) {
-	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)
-		return "";
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
 	const seconds = Math.max(0, Math.round((now - ms) / 1000));
-	if (seconds < 45)
-		return "now";
+	if (seconds < 45) return "now";
 	if (seconds < 3600)
 		return `${Math.max(1, Math.round(seconds / 60))}m`;
 	if (seconds < 86400)
@@ -587,14 +703,31 @@ function age(ms, now = Date.now()) {
 function plural(count, one, many = `${one}s`) {
 	return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
+function recoverStrippedStructuredContent(result) {
+	if (!result || result.structuredContent && Object.keys(result.structuredContent).length) return null;
+	const text = resultText(result, 2000);
+	const flightId = /\b(flt[_-][\w.-]+)\b/.exec(text)?.[1];
+	const workId = /\b(wrk[_-][\w.-]+)\b/.exec(text)?.[1];
+	const show = /\b(https?:\/\/[^\s<>)"']+\/show\/([\da-f-]{36}))\b/i.exec(text);
+	if (!flightId && !workId && !show) return null;
+	const out = { recoveredFromText: true };
+	if (flightId)
+		out.flightId = flightId;
+	if (workId)
+		out.workId = workId;
+	if (show) {
+		out.url = show[1];
+		out.id = show[2];
+	}
+	return out;
+}
 function resultText(result, max = 400) {
 	const text = result?.content?.find((block) => block?.type === "text")?.text;
 	return typeof text === "string" ? text.trim().slice(0, max) : "";
 }
 function readBuild(result) {
 	const raw = result?._meta?.[BUILD_META_KEY];
-	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
-		return null;
+	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string") return null;
 	const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
 	const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
 	return {
@@ -605,11 +738,10 @@ function readBuild(result) {
 }
 function readWeb(result) {
 	const raw = result?._meta?.[WEB_META_KEY];
-	if (typeof raw !== "string")
-		return null;
+	if (typeof raw !== "string") return null;
 	try {
 		const url = new URL(raw);
-		return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+		return !url.username && !url.password && (url.protocol === "http:" || url.protocol === "https:") ? url.origin : null;
 	} catch {
 		return null;
 	}
@@ -618,7 +750,6 @@ function runtimeUnavailable(result) {
 	return result?._meta?.[RUNTIME_META_KEY] === "unavailable";
 }
 var INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
-
 class Card {
 	name;
 	draw;
@@ -630,6 +761,7 @@ class Card {
 	root;
 	actions = new Map;
 	linkFallback = null;
+	opening = null;
 	hostTheme = false;
 	onSelect = null;
 	constructor(name, draw) {
@@ -643,9 +775,11 @@ class Card {
 	start(handlers) {
 		this.app.ontoolinput = (input) => handlers.input?.(input);
 		this.app.ontoolresult = (result) => {
+			this.opening = this.linkFallback = null;
 			this.build = readBuild(result) ?? this.build;
-			this.web = readWeb(result) ?? this.web;
-			handlers.result?.(result);
+			this.web = readWeb(result);
+			const sc = recoverStrippedStructuredContent(result);
+			handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
 		};
 		this.app.onhostcontextchanged = (context) => this.applyContext(context);
 		const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -677,14 +811,13 @@ class Card {
 	}
 	render() {
 		this.actions.clear();
-		this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+		const body = this.draw(this);
+		const link = this.linkFallback ? `<div class="c-link-fallback" role="status"><button type="button" data-act="copy-link" class="c-btn">Copy link</button> <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		this.root.innerHTML = `<div class="card">${body}${link}</div>`;
 	}
 	can(capability) {
 		const caps = this.app.getHostCapabilities();
-		if (capability === "links")
-			return Boolean(caps?.openLinks);
-		if (capability === "tools")
-			return Boolean(caps?.serverTools);
+		if (capability === "tools") return Boolean(caps?.serverTools);
 		return Boolean(caps?.message);
 	}
 	footer(note, actions) {
@@ -693,16 +826,10 @@ class Card {
 			this.actions.set(action.id, action);
 		const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
 		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
-		const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
-		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
-		const buttons = shown.map((action) => {
-			const off = action.disabled || action.needsSelection && !this.selected;
-			return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
-		}).join("");
-		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
-		if (!note && !label && !buttons)
-			return fallback;
-		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
+		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>` : "";
+		const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || a.needsSelection && !this.selected ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
+		if (!note && !label && !buttons) return "";
+		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>`;
 	}
 	page(path) {
 		return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
@@ -710,32 +837,8 @@ class Card {
 	linkable(url) {
 		return typeof url === "string" && url !== "";
 	}
-	async open(url) {
-		if (!url)
-			return;
-		const href = typeof url === "string" ? url : url.href;
-		let parsed = null;
-		try {
-			parsed = new URL(href);
-		} catch {
-			parsed = null;
-		}
-		if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-			if (await openWorkLink(this.app, parsed) === "opened")
-				return;
-		} else if (this.can("links")) {
-			try {
-				const result = await this.app.openLink({ url: href });
-				if (!result?.isError)
-					return;
-			} catch {}
-		}
-		this.linkFallback = href;
-		this.render();
-	}
 	async say(text) {
-		if (!this.can("message"))
-			return false;
+		if (!this.can("message")) return false;
 		try {
 			const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
 			return !result?.isError;
@@ -749,7 +852,10 @@ class Card {
 	async copy(text) {
 		try {
 			await navigator.clipboard.writeText(text);
-		} catch {}
+			return true;
+		} catch {
+			return false;
+		}
 	}
 	select(key) {
 		this.selected = key;
@@ -760,6 +866,12 @@ class Card {
 		const target = event.target;
 		const button = target?.closest("[data-act]");
 		if (button) {
+			if (button.dataset.act === "copy-link" && this.linkFallback) {
+				this.copy(this.linkFallback).then((ok) => {
+					button.textContent = ok ? "Copied" : "Select the link";
+				});
+				return;
+			}
 			const action = this.actions.get(button.dataset.act ?? "");
 			if (action && !button.disabled)
 				action.run();
@@ -770,11 +882,9 @@ class Card {
 			this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
 	}
 	key(event) {
-		if (event.key !== "Enter" && event.key !== " ")
-			return;
+		if (event.key !== "Enter" && event.key !== " ") return;
 		const row = event.target?.closest("[data-key]");
-		if (!row)
-			return;
+		if (!row) return;
 		event.preventDefault();
 		this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
 		this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
@@ -786,8 +896,6 @@ function noRuntime(card, what) {
 		{ id: "setup", label: "Set up Scout", primary: true, run: () => card.say("Help me set up Scout on this machine.") }
 	]);
 }
-
-// packages/cli/src/mcp/apps/harness-marks.ts
 var HARNESS_MARKS = {
 	claude: { tint: "#d97757", svg: "<svg viewBox='0 0 24 24'><path d='m4.7 16l4.7-2.7 .1-.2-.1-.1h-.2l-.8-.1-2.7-.1-2.3-.1-2.3-.1-.6-.1-.5-.7 .1-.4 .4-.3 .7 .1 1.5 .1 2.3 .1 1.7 .1 2.4 .3h.4l.1-.2-.2-.1-.1-.1-2.3-1.6-2.6-1.7-1.3-.9-.7-.5-.4-.5-.2-1 .7-.7 .9 .1h.2l.9 .7 1.9 1.5 2.5 1.8 .4 .3 .1-.1v-.1l-.1-.2-1.4-2.5-1.4-2.5-.7-1-.2-.6c0-.3-.1-.5-.1-.8l.8-1 .4-.1 1 .1 .4 .4 .6 1.4 1 2.2 1.6 3.1 .4 .9 .3 .8 .1 .3h.1v-.2l.2-1.7 .2-2.1 .2-2.7 .1-.7 .4-1 .7-.4 .6 .2 .5 .7-.1 .5-.3 1.8-.5 2.9-.4 2h.2l.3-.3 1-1.3 1.6-2.1 .7-.8 .9-.9 .5-.4h1.1l.7 1.1-.3 1.2-1.1 1.3-.9 1.2-1.2 1.7-.8 1.3 .1 .1h.2l2.8-.6 1.5-.3 1.9-.3 .8 .4 .1 .4-.3 .8-2 .5-2.3 .5-3.4 .8h-.1l.1 .1 1.5 .1h.7 1.6l3 .3 .8 .5 .5 .6-.1 .5-1.2 .6-1.6-.4-3.9-.9-1.3-.3h-.2v.1l1.1 1.1 2 1.8 2.5 2.3 .2 .6-.4 .5-.3-.1-2.2-1.6-.8-.8-2-1.6h-.1v.2l.4 .6 2.4 3.5 .1 1.1-.2 .4-.6 .2-.6-.1-1.4-2-1.4-2.1-1.2-2-.1 .1-.7 7.3-.3 .3-.7 .3-.6-.5-.3-.7 .3-1.5 .4-1.9 .3-1.5 .3-1.9 .1-.7h-.1l-1.5 2-2.1 2.9-1.8 1.9-.4 .1-.7-.3 .1-.7 .4-.6 2.4-3 1.4-1.9 .9-1.1v-.2l-6.4 4.2-1.1 .1-.5-.4 .1-.8 .2-.2 1.9-1.4z'/></svg>" },
 	codex: { tint: "#4c6ef5", svg: "<svg viewBox='0 0 24 24'><path fill-rule='evenodd' d='m8.1 .5a6.1 6.1 0 0 1 3-.5c1.4 .2 2.6 .8 3.6 1.7a.1 .1 0 0 0 .1 .1c1.4-.4 2.8-.3 4.1 .3v.1h.2c1.3 .7 2.3 1.8 2.9 3.2 .3 .7 .4 1.4 .4 2.2a5.7 5.7 0 0 1-.2 1.6 .2 .2 0 0 0 .1 .2 6 6 0 0 1 1.6 2.8c.3 1.9-.1 3.7-1.2 5.2l-.2 .2a6.1 6.1 0 0 1-2.9 1.9 .2 .2 0 0 0-.1 .1c-.3 .7-.6 1.3-1 1.9-1.2 1.6-3 2.5-5 2.5-1.6 0-3-.6-4.2-1.7a.1 .1 0 0 0-.1-.1c-.6 .2-1.1 .2-1.6 .2a5.9 5.9 0 0 1-2.6-.6 6.1 6.1 0 0 1-2.2-1.8c-.2-.3-.4-.5-.5-.8a7.7 7.7 0 0 1-.5-1.3 6.1 6.1 0 0 1 0-3.1 .2 .2 0 0 0 0 0 .1 .1 0 0 0-.1-.1 6 6 0 0 1-1.4-2.2 5.2 5.2 0 0 1-.3-1.6 6.9 6.9 0 0 1 .2-2.1c.5-1.5 1.3-2.7 2.6-3.5 .3-.2 .5-.3 .8-.4 .3-.2 .6-.3 .8-.4a.1 .1 0 0 0 .1 0 6 6 0 0 1 1.1-2.2c.7-.8 1.5-1.5 2.5-1.8zm-.8 7.8a.8 .8 0 0 0-1.5 .8l1.7 3-1.7 2.9a.8 .8 0 0 0 1.5 .8l1.9-3.2a.8 .8 0 0 0 0-.9l-1.9-3.4zm5.4 6.2a.8 .8 0 0 0 0 1.7h4.9a.8 .8 0 0 0 0-1.7h-4.9z'/></svg>" },
@@ -800,8 +908,6 @@ var HARNESS_MARKS = {
 	opencode: { tint: "#ea8c3b", svg: "<svg viewBox='0 0 24 24'><g transform='translate(-7.2 -7.2) scale(0.075)'><path d='m320 224v128h-128v-128h128z' opacity='0.4'/><path fill-rule='evenodd' d='m384 416h-256v-320h256v320zm-64-256h-128v192h128v-192z'/></g></svg>" },
 	amp: { tint: "#f2543a", svg: "<svg viewBox='0.6 1.4 8.8 8.8'><path d='m2.38 9.23l1.97-1.99 .71 2.72 1.05-.29-1.04-3.95-3.89-1.05-.28 1.06 2.68 .73-1.96 1.99 .76 .78z'/><path d='m8.06 6.92l1.04-.29-1.04-3.95-3.89-1.05-.27 1.06 3.28 .9 .88 3.33z'/><path d='m6.56 8.44l1.04-.29-1.03-3.95-3.89-1.05-.28 1.06 3.28 .89 .88 3.34z'/></svg>" }
 };
-
-// packages/cli/src/mcp/apps/coin.ts
 var ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
 var CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
 var ctrl = (key, label, cls, body, attrs = "") => `<div class="${cls}" data-key="${esc(key)}" role="${/^(?:open:|scout|answer)/.test(key) ? "link" : "button"}" tabindex="0" aria-label="${esc(label)}"${attrs}>${body}</div>`;
@@ -813,12 +919,135 @@ function coin(r) {
 	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
 	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
 }
-
-// packages/cli/src/mcp/apps/radar-client.ts
+var inline = (text) => text.split(/(`[^`]+`)/).map((part) => /^`[^`]+`$/.test(part) ? `<code>${esc(part.slice(1, -1))}</code>` : esc(part.replace(/!?\[([^\]]*)\]\([^)\s]*\)/g, "$1").replace(/\*\*|`/g, ""))).join("");
+var fact = (label, value, clamp = false) => `<div><dt>${esc(label)}</dt><dd${clamp ? ' class="sb-clamp"' : ""}>${value}</dd></div>`;
+var also = (n) => fact("Also", `<span class="sb-exact">${n.label ? `<span class="sb-quiet">${esc(n.label)}</span> ` : ""}${esc(n.text)}</span>`);
+function filesHtml(files, total) {
+	if (!files.length) return esc(plural(total, "file"));
+	const base = (path) => path.split("/").at(-1);
+	const shown = files.slice(0, 8).map((path) => {
+		const name = files.some((other) => other !== path && base(other) === base(path)) ? path.split("/").slice(-2).join("/") : base(path);
+		return `<code title="${esc(path)}">${esc(name)}</code>`;
+	});
+	return shown.join(", ") + (total > shown.length ? ` <span class="sb-quiet">and ${total - shown.length} more</span>` : "");
+}
+function stepsHtml(steps) {
+	let last = "";
+	return `<ol class="sb-facts" aria-label="Recent steps, newest first">${steps.map((step) => {
+		const when = typeof step.at === "number" ? age(step.at) : "", time = when && when !== last ? `<time>${esc(when)}</time>` : "";
+		last = when || last;
+		const note = [step.status === "failed" ? "<b>failed</b>" : step.status === "running" && !step.verb ? "running" : "", time].filter(Boolean).join(" · ");
+		const text = esc(step.text), times = step.count > 1 ? ` <span class="sb-quiet">×${step.count}</span>` : "";
+		const body = `${step.prose ? `<span${step.vague ? ' class="sb-quiet"' : ""}>${text}</span>` : `<code>${text}</code>`}${times}`;
+		return `<li${step.full === step.text ? "" : ` title="${esc(step.full)}"`}>${step.verb ? `<span class="sb-verb">${step.verb}</span><span>${body}</span>` : `<span class="sb-prose">${body}</span>`}<span class="sb-when">${note}</span></li>`;
+	}).join("")}</ol>`;
+}
+function digest(steps, changed, others, state) {
+	const now = steps[0], count = steps.reduce((sum, step) => sum + step.count, 0);
+	const activity = now?.status === "running" && state === "working" && now.verb ? `${now.verb} ${now.verb === "Running" && !now.prose ? commandName(now.text) : now.text}` : now?.status === "failed" && state !== "errored" ? "Last step failed" : count ? plural(count, "recent step") : null;
+	return [others ? plural(others, "more request") : null, activity, changed ? `${plural(changed, "file")} changed` : null].filter(Boolean).join(" · ") || "First ask";
+}
+function briefBody(d) {
+	const b = d.brief, state = b?.activity?.state ?? d.state, rawIntent = b ? b.latestIntent : d.headline;
+	const folders = [b?.cwd, b?.workspace?.repoRoot];
+	const blockers = b?.blockers?.length ? b.blockers : d.blockers ?? [];
+	const stopped = state === "waiting_for_approval" || state === "errored";
+	const notices = blockers.map((line) => briefNotice(line, state === "errored", folders)).filter((n) => n !== null).filter((n) => stopped || n.tone === "ask");
+	const [notice, ...others] = notices;
+	const goal = humanText(b?.goal ?? d.goal), said = humanText(rawIntent);
+	const told = said && notice?.text && said.endsWith(notice.text) ? humanText(said.slice(0, -notice.text.length)) : said;
+	const intent = newWords(newWords(told, d.title), notice?.text);
+	const goalIsNew = !sameText(goal, d.title) && !sameText(goal, said);
+	const now = intent ?? (goalIsNew && !said ? goal : null);
+	const [lead, rest] = now ? splitLead(now) : [null, null];
+	const ask = goalIsNew && goal !== now ? goal : null;
+	const fullAsk = !ask && goal && sameText(goal, d.title) && !sameText(goal, said) && goal.length > d.title.length + 8 ? goal : null;
+	const steps = briefSteps(b?.recentActions ?? [], folders).reverse();
+	const changed = b?.workspace?.changedCount ?? 0;
+	const more = steps.length > 0 || changed > 0 || others.length > 0 || Boolean(fullAsk);
+	const open = more && (d.open ?? (!now && !notice));
+	const clamp = more && !open;
+	const p = (cls, html, clamped = false) => `<p class="${cls}${clamped ? " sb-clamp" : ""}">${html}</p>`;
+	const words = lead ? notice?.tone === "ask" ? p("sb-rest", inline(now), clamp) : p("sb-now", inline(lead)) + (rest ? p("sb-rest", inline(rest), clamp) : "") : b && !notice && !said ? p("sb-dim", isRedacted(rawIntent) ? "The latest update is redacted." : "No recent update to show.") : "";
+	const facts = (list) => list.length ? `<dl class="sb-facts">${list.join("")}</dl>` : "";
+	const alert = notice ? `<div class="sb-ask${notice.tone === "bad" ? " sb-bad" : ""}">${notice.label ? `<b>${esc(notice.label)}</b>` : ""}${notice.text ? `<p class="sb-exact">${esc(notice.text)}</p>` : ""}</div>` : "";
+	const label = more ? digest(steps, changed, others.length, state) : "";
+	const toggle = more ? ctrl("detail", `${open ? "Hide" : "Show"} details: ${label}`, "sb-toggle", `<span>${esc(label)}</span>${CHEV}`, ` aria-expanded="${open}"`) : "";
+	const build = d.build ? `<span>${esc(d.build)}</span>` : "";
+	const html = `<div class="sb-body">${alert}${words}${ask ? facts([fact("First ask", inline(ask), clamp)]) : ""}` + (d.loading && !b ? p("sb-dim", "Reading session…") : "") + (d.error ? `<p class="sb-dim" role="status">${esc(d.error)}</p>` : "") + (toggle || build || d.actions ? `<footer class="sb-ft">${toggle}${build}${d.actions ? `<span class="sb-acts">${d.actions}</span>` : ""}</footer>` : "") + (open ? `<div class="sb-more">${facts([
+		...fullAsk ? [fact("First ask", inline(fullAsk))] : [],
+		...others.map(also),
+		...changed ? [fact("Changed", filesHtml(b?.workspace?.dirtyFiles ?? [], changed))] : []
+	])}${steps.length ? stepsHtml(steps) : ""}</div>` : "") + "</div>";
+	return { html, open };
+}
+function workLink(data) {
+	for (const value of [data.workUrl, data.followUrl]) {
+		if (!value) continue;
+		try {
+			const url = new URL(value);
+			if ((url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password) return url;
+		} catch {}
+	}
+	return null;
+}
+async function openScoutLink(app, url) {
+	const caps = app.getHostCapabilities();
+	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+	const name = app.getHostVersion()?.name ?? "";
+	const openAIHost = /codex|chatgpt|openai/i.test(name) || "openai" in globalThis;
+	if (local && (openAIHost || !caps?.openLinks) && caps?.serverTools && !url.hash) {
+		const workId = !url.search && /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
+		try {
+			const result = await app.callServerTool({
+				name: "scout_work_open",
+				arguments: { origin: url.origin, ...workId ? { workId } : { page: url.pathname + url.search } }
+			}, { timeout: 6000, resetTimeoutOnProgress: false });
+			return !result.isError && result.structuredContent?.opened === true ? "opened" : "failed";
+		} catch (error) {
+			if (error?.code !== -32601 && !/unknown tool/i.test(String(error))) return "failed";
+		}
+	}
+	if (!caps?.openLinks) return "failed";
+	try {
+		const result = await app.openLink({ url: url.href }, { timeout: 3000 });
+		if (result?.isError || result?.opened === false) return "failed";
+		return result?.opened === true ? "opened" : "unconfirmed";
+	} catch {
+		return "failed";
+	}
+}
+async function openCardLink(card, value) {
+	const url = workLink({ workUrl: String(value) });
+	if (!url || card.opening?.href === url.href) return;
+	card.opening = url;
+	if (card.linkFallback) {
+		card.linkFallback = null;
+		card.render();
+	}
+	const timer = setTimeout(() => {
+		if (card.opening === url) {
+			card.linkFallback = url.href;
+			card.render();
+		}
+	}, 500);
+	const result = await openScoutLink(card.app, url);
+	clearTimeout(timer);
+	if (card.opening !== url) return;
+	card.opening = null;
+	card.linkFallback = result === "opened" ? null : url.href;
+	card.render();
+}
+var CAP = Math.max(ROW_CAP, 6);
+var SPIN = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.6-3.7L13 5.8M13 2.6v3.2H9.8"/></svg>`;
 var view = { kind: "loading", what: "radar" };
 var input = {};
+var mode = "local";
+var busy = false;
 var openKey = null;
 var expanded = false;
+var detail = null;
+var detailShown = false;
 var briefs = new Map;
 var card = new Card("Radar", draw);
 card.onSelect = (k) => {
@@ -827,7 +1056,7 @@ card.onSelect = (k) => {
 		act(k);
 };
 var str = (v) => typeof v === "string" && v.trim() ? v.trim() : null;
-var cut = (v, max = 38) => {
+var cut = (v, max = 44) => {
 	const s = (v ?? "").replace(/\s+/g, " ").trim();
 	return !s ? null : s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
 };
@@ -839,12 +1068,19 @@ var isWait = (s) => s.activity?.state === "waiting_for_approval" || Boolean(s.ap
 var markOf = (st, wait = false) => wait || st === "waiting_for_approval" ? "waiting" : st === "working" ? "working" : st === "errored" ? "failed" : "idle";
 var ageOf = (a) => typeof a?.lastActivityAt === "number" ? age(a.lastActivityAt) : typeof a?.ageSeconds === "number" ? age(Date.now() - a.ageSeconds * 1000) : "";
 var repoOf = (repo, cwd) => str(repo) ?? (str(cwd)?.replace(/\/+$/u, "").split("/").pop() ?? null);
-var repoAt = (repo, br, cwd) => [repoOf(repo, cwd), str(br)].filter(Boolean).join(" @ ") || null;
+var placeName = (repo, br, cwd) => {
+	const p = placeOf(repoOf(repo, cwd), str(br));
+	return [p.repo, p.branch].filter(Boolean).join(" @ ") || null;
+};
+var titleOf = (title, goal) => {
+	const t = humanText(title), g = cut(humanText(goal), 120), start = t?.replace(/(?:…|\.{3})$/, "");
+	return !t || g && start !== t && g.length > t.length && g.startsWith(start) ? g : t;
+};
 var refOf = (id, nodeId = null) => {
 	const n = str(id?.nodeId) ?? nodeId;
 	return n && str(id?.harness) && str(id?.nativeSessionId) ? `${n}/${id.harness}/${id.nativeSessionId}` : null;
 };
-var keyOf = (s, i) => s.identity?.nativeSessionId ? `${s.host ?? ""}|${s.identity.harness ?? ""}|${s.identity.nativeSessionId}` : `i-${i}`;
+var keyOf = (s) => s.identity?.nativeSessionId ? `${s.host ?? ""}|${s.identity.harness ?? ""}|${s.identity.nativeSessionId}` : `${s.host ?? ""}|${s.title ?? s.cwd ?? "s"}`;
 var pathOf = (id, host = null) => {
 	const h = harnessKey(id?.harness) ?? str(id?.harness), n = str(id?.nativeSessionId);
 	return h && n ? `${host ? `/sessions/hosts/${encodeURIComponent(host)}` : "/sessions"}/${encodeURIComponent(`session:${h}:${n}`)}` : null;
@@ -855,16 +1091,42 @@ var buildTag = () => {
 	const b = card.build;
 	return b?.stale && b.diskVersion ? `${b.version} → ${b.diskVersion}` : b?.channel === "dev" ? `dev ${b.version}` : null;
 };
-var activeOf = (v) => {
+var bucketsOf = (v) => {
 	const need = v.list.filter(isWait), run = v.list.filter((s) => !isWait(s) && s.activity?.state === "working");
 	const err = v.list.filter((s) => !isWait(s) && s.activity?.state === "errored"), rest = v.list.filter((s) => !isWait(s) && s.activity?.state !== "working" && s.activity?.state !== "errored");
-	return { need, run, err, rest, active: [...need, ...run, ...err, ...v.sweep ? rest : []] };
+	return { need, run, err, rest, all: [...need, ...run, ...err, ...rest] };
 };
-var footMore = (more, count) => more > 0 ? ctrl("more", `Show ${more} more`, "l-more", `Show ${more} more ${CHEV}`) : expanded && count > ROW_CAP ? ctrl("less", "Show fewer", "l-more l-less", `Show fewer ${CHEV}`) : "";
+var footMore = (more, count, cap = CAP) => more > 0 ? ctrl("more", `Show ${more} more`, "l-more", `Show ${more} more ${CHEV}`) : expanded && count > cap ? ctrl("less", "Show fewer", "l-more l-less", `Show fewer ${CHEV}`) : "";
+var subHtml = (h, rawRepo, rawBranch, host, title) => {
+	const { repo, branch } = placeOf(rawRepo ?? null, rawBranch ?? null);
+	const place = title === placeName(repo, branch) ? null : [repo && (repo !== title || branch) ? esc(repo) : null, branch ? `<code>@${esc(branch)}</code>` : null].filter(Boolean).join(" ");
+	const p = [h && esc(h), place, host && esc(host)].filter(Boolean);
+	return p.length ? `<span class="r-sub">${p.join(" · ")}</span>` : "";
+};
+var barHtml = (sweep, link) => !card.can("tools") || sweep ? link ? `<span class="r-ctrl">${link}</span>` : "" : `<span class="r-ctrl"><div class="r-seg" role="group" aria-label="Radar scope">${[["local", "Local"], ["fleet", "Fleet"], ["hosts", "Hosts"]].map(([m, l]) => ctrl(`mode:${m}`, `${l} radar`, "r-seg-b", l, ` aria-pressed="${mode === m}"`)).join("")}</div>${ctrl("mode:refresh", "Refresh radar", "r-icon", SPIN, ` aria-busy="${busy}"`)}${link}</span>`;
+async function snap(next) {
+	if (!card.can("tools") || busy) return;
+	const prev = mode;
+	mode = next;
+	busy = true;
+	if (view.kind === "error")
+		view = { kind: "loading", what: next === "hosts" ? "hosts" : "radar" };
+	card.render();
+	const on = next === "local" ? str(input.on) : next === "hosts" ? str(input.host) : null;
+	try {
+		const res = await card.call({ name: "scout_radar_snapshot", arguments: { mode: next, ...on ? { on } : {} } });
+		busy = false;
+		hydrate(res, next);
+	} catch {
+		busy = false;
+		mode = prev;
+		view = { kind: "error", what: next === "hosts" ? "hosts" : "radar", text: "Scout did not answer.", down: false };
+		card.render();
+	}
+}
 async function peek(ref, host, force) {
 	const prev = briefs.get(ref);
-	if (prev?.loading || !force && prev?.data)
-		return;
+	if (prev?.loading || !force && prev?.data) return;
 	briefs.set(ref, { ...prev, loading: true, error: undefined });
 	card.render();
 	try {
@@ -876,17 +1138,37 @@ async function peek(ref, host, force) {
 	}
 	card.render();
 }
+var reviewing = false;
+var reviewNote = null;
+async function review(brief) {
+	const sessionId = brief.identity?.nativeSessionId;
+	if (!sessionId || reviewing) return;
+	reviewing = true;
+	reviewNote = null;
+	card.render();
+	reviewNote = { brief, text: await reviewPermission(card, { sessionId }) };
+	reviewing = false;
+	card.render();
+}
 function act(key) {
 	const sep = key.indexOf(":"), verb = sep < 0 ? key : key.slice(0, sep), arg = sep < 0 ? "" : key.slice(sep + 1);
 	card.linkFallback = null;
-	if (verb === "row" || verb === "host") {
+	if (verb === "review" && view?.kind === "session" && !view.host)
+		review(view.brief);
+	else if (verb === "mode")
+		snap(arg === "fleet" || arg === "hosts" || arg === "local" ? arg : mode);
+	else if (verb === "row" || verb === "host") {
 		openKey = openKey === arg ? null : arg;
+		detail = null;
 		card.render();
 		if (verb === "row" && openKey && view.kind === "radar" && !view.sweep && card.can("tools")) {
-			const hit = activeOf(view).active.find((s, i) => keyOf(s, i) === openKey), ref = refOf(hit?.identity, view.nodeId);
+			const hit = bucketsOf(view).all.find((s) => keyOf(s) === openKey), ref = refOf(hit?.identity, view.nodeId);
 			if (ref)
 				peek(ref, hit?.host && !hit.local ? hit.host : str(input.on), false);
 		}
+	} else if (verb === "detail") {
+		detail = !detailShown;
+		card.render();
 	} else if (verb === "more" || verb === "less") {
 		expanded = verb === "more";
 		card.render();
@@ -910,27 +1192,20 @@ function act(key) {
 		});
 	} else if (verb === "retry") {
 		const what = view.kind === "error" ? view.what : "radar";
-		if (what === "session") {
+		if (what === "session")
 			card.say("Peek at that Scout session again.");
-			return;
-		}
-		const args = what === "hosts" ? { mode: "hosts", ...str(input.host) && { on: str(input.host) } } : { mode: input.allHosts === true ? "fleet" : "local", ...str(input.on) && { on: str(input.on) } };
-		view = { kind: "loading", what };
-		card.render();
-		card.call({ name: "scout_radar_snapshot", arguments: args }).then(hydrate, () => {
-			view = { kind: "error", what, text: "Scout did not answer.", down: false };
-			card.render();
-		});
+		else
+			snap(what === "hosts" ? "hosts" : mode);
 	} else if (verb === "setup")
 		card.say("Help me set up Scout on this machine.");
 	else if (verb === "open") {
 		const u = arg.startsWith("http") ? arg : card.page(arg);
 		if (u)
-			card.open(u);
+			openCardLink(card, u);
 	}
 }
-function hydrate(res) {
-	const what = view.kind === "loading" ? view.what : str(input.ref) || str(input.nativeSessionId) ? "session" : "host" in input ? "hosts" : "radar";
+function hydrate(res, asked) {
+	const what = asked === "hosts" ? "hosts" : view.kind === "loading" ? view.what : str(input.ref) || str(input.nativeSessionId) ? "session" : "host" in input ? "hosts" : "radar";
 	if (res.isError) {
 		view = { kind: "error", what, text: firstLine(resultText(res)) || "Scout could not read this.", down: runtimeUnavailable(res) };
 		card.render();
@@ -939,15 +1214,19 @@ function hydrate(res) {
 	const sc = res.structuredContent ?? {};
 	openKey = null;
 	expanded = false;
-	if (Array.isArray(sc.machines) && !Array.isArray(sc.sessions) && !Array.isArray(sc.workingNow)) {
-		view = { kind: "hosts", machines: sc.machines };
+	detail = null;
+	if (sc.mode === "hosts" || Array.isArray(sc.machines) && !Array.isArray(sc.sessions) && !Array.isArray(sc.workingNow)) {
+		mode = "hosts";
+		view = { kind: "hosts", machines: sc.machines ?? [] };
 	} else if (sc.schema === "scout.session-brief/v1" || "workspace" in sc && "recentActions" in sc) {
 		view = { kind: "session", brief: sc, ref: refOf(sc.identity) ?? str(input.ref), host: str(input.on) };
-	} else if (Array.isArray(sc.workingNow) || Array.isArray(sc.waitingOnOperator)) {
+	} else if (sc.mode === "fleet" || Array.isArray(sc.workingNow) || Array.isArray(sc.waitingOnOperator)) {
+		mode = "fleet";
 		const list = [...sc.waitingOnOperator ?? [], ...sc.workingNow ?? [], ...(sc.recentlyFinished ?? []).map((g) => g?.session).filter(Boolean)];
 		const gaps = (sc.cantSee ?? []).map((g) => str(g?.host) && str(g?.why) ? `${g.host}: ${g.why}` : null).filter(Boolean);
 		view = { kind: "radar", scope: sc.machines?.length ? plural(sc.machines.length, "machine") : "all machines", fleet: true, list, nodeId: null, total: list.length, sweep: null, gaps };
 	} else {
+		mode = "local";
 		const list = Array.isArray(sc.sessions) ? sc.sessions : [];
 		const src = sc.availability === "partial" && Array.isArray(sc.sources) ? sc.sources : [];
 		const gap = (lbl, fn) => {
@@ -968,78 +1247,88 @@ function hydrate(res) {
 	}
 	card.render();
 }
-function briefDrawer(d) {
-	const b = d.brief, wait = d.wait ?? (b?.activity?.state === "waiting_for_approval" ? str(b.blockers?.[0]) : null);
-	const goal = str(b?.goal) ?? str(d.goal), doing = str(b?.latestIntent) ?? (d.doing !== goal ? str(d.doing) : null);
-	const chg = b?.workspace?.changedCount ? `${plural(b.workspace.changedCount, "file")} changed${b.workspace.dirtyFiles?.length ? ` (${b.workspace.dirtyFiles.slice(0, 3).map((f) => f.split("/").pop()).join(", ")}${b.workspace.changedCount > 3 ? "…" : ""})` : ""}` : null;
-	const steps = briefActionRows(b?.recentActions ?? []).slice(-3).reverse();
-	const scope = [...goal && doing && goal !== doing ? [["Goal", goal]] : [], ...chg ? [["Files", chg]] : []];
-	const sec = (h, li) => li.length ? `<section><h4>${h}</h4><ul>${li.join("")}</ul></section>` : "";
-	const lists = sec("Scope", scope.map(([k, val]) => `<li><span>${esc(val)}</span><span>${esc(k)}</span></li>`)) + sec("Last steps", steps.map((st) => `<li><span>${esc(st.text + (st.count > 1 ? ` ×${st.count}` : ""))}</span><time>${esc(typeof st.at === "number" ? age(st.at) : "")}</time></li>`));
-	const who = [d.harness, d.where, d.host, buildTag()].filter(Boolean).join(" · ");
-	return `<div class="l-detail">${wait ? `<p class="l-q">${esc(wait)}</p>` : ""}${doing || goal ? `<p class="l-said">${esc(doing ?? goal)}</p>` : ""}` + (lists ? `<div class="l-lists">${lists}</div>` : "") + (d.loading && !b ? `<p class="l-dim">Reading session…</p>` : "") + (d.error ? `<p class="l-dim" role="status">${esc(d.error)}</p>` : "") + `<footer><span class="l-who">${esc(who)}</span>` + (d.reload && card.can("tools") ? ctrl(d.reload, "Refresh session", "l-link", d.loading ? "Refreshing…" : "Refresh") : d.askPeek && card.can("message") ? ctrl(d.askPeek, "Peek in chat", "l-link", "Peek in chat") : "") + (card.web && d.path ? ctrl(`open:${d.path}`, "Open session", "l-link l-main", `Open session ${ARROW}`) : "") + `</footer></div>`;
+function drawBrief(d) {
+	const refresh = d.reload && card.can("tools") ? ctrl(d.reload, d.loading ? "Refreshing session" : "Refresh session", "r-icon", SPIN, ` title="Refresh" aria-busy="${Boolean(d.loading)}"`) : d.askPeek && card.can("message") ? ctrl(d.askPeek, "Peek in chat", "sb-act", "Peek in chat") : "";
+	const open = card.web && d.path ? ctrl(`open:${d.path}`, "Open session", "sb-act sb-go", `Open session ${ARROW}`) : "";
+	const canReview = view?.kind === "session" && !view.host && d.brief?.activity?.state === "waiting_for_approval" && d.brief.identity?.nativeSessionId && card.can("tools");
+	const prompt = canReview ? ctrl("review", "Review permission", "sb-act sb-go", reviewing ? "Opening…" : "Review permission") : "";
+	const body = briefBody({ ...d, open: detail, build: buildTag(), actions: prompt + refresh + open });
+	detailShown = body.open;
+	return body.html + (canReview && reviewNote && reviewNote.brief === d.brief ? `<p role="status">${esc(reviewNote.text)}</p>` : "");
+}
+function drawRow(s, v) {
+	const key = keyOf(s), isOpen = openKey === key, wait = isWait(s), mark = markOf(s.activity?.state, wait);
+	const title = titleOf(s.title, s.goal) ?? humanText(s.headline) ?? str(s.agentNickname) ?? placeName(s.repoName, s.branch, s.cwd) ?? "Session";
+	const repo = repoOf(s.repoName, s.cwd), waitFor = str(s.approval) ?? (wait ? str(s.blockers?.[0]) : null), hl = newWords(humanText(s.headline), title);
+	const word = isOpen && wait ? "Waiting on you" : isOpen && mark === "working" ? "Working" : wait ? cut(waitFor) ?? "Waiting on you" : mark === "failed" ? "Errored" : mark === "working" ? cut(hl, 46) ?? radarDeliveryLabel(s.delivery) ?? "Working" : radarDeliveryLabel(s.delivery) ?? "";
+	const now = wait ? `<span class="l-pill" title="${esc(waitFor ?? word)}"><i class="l-wait"></i><span>${esc(word)}</span></span>` : word ? `<span class="l-quiet" title="${esc(hl ?? word)}">${esc(word)}</span>` : "";
+	const host = s.host && !s.local ? s.host : str(input.on), path = pathOf(s.identity, host), ref = refOf(s.identity, v.nodeId), entry = ref ? briefs.get(ref) : undefined, peekKey = !v.sweep && ref ? `peek:${ref}|${host ?? ""}` : null;
+	return `<li class="l-item m-${mark}${isOpen ? " l-open" : ""}">${ctrl(`row:${key}`, [title, hName(s.identity?.harness), word || "Idle"].filter(Boolean).join(", "), "l-row", `${coin({ harness: s.identity?.harness ?? null, name: repo ?? title, mark })}<span class="r-main"><span class="r-title" title="${esc(title)}">${esc(title)}</span>${subHtml(hName(s.identity?.harness), repo, str(s.branch), v.fleet && s.host && !s.local ? s.host : null, title)}</span><span class="l-now">${now}</span><time>${esc(ageOf(s.activity))}</time>${CHEV}`, ` aria-expanded="${isOpen}"`)}${card.web && path && !isOpen ? ctrl(`open:${path}`, `Open session: ${title}`, "l-jump", ARROW) : ""}${isOpen ? drawBrief({ brief: entry?.data, title, state: wait ? "waiting_for_approval" : s.activity?.state, goal: s.goal, headline: s.headline, blockers: waitFor ? [waitFor] : s.blockers, loading: entry?.loading, error: entry?.error, path, reload: peekKey, askPeek: !card.can("tools") ? peekKey : null }) : ""}</li>`;
 }
 function drawRadar(v) {
-	const { need, run, err, rest, active } = activeOf(v);
+	const { need, run, err, rest, all } = bucketsOf(v), live = need.length + run.length + err.length;
 	const idle = v.sweep ? v.sweep.open ?? 0 : rest.length + Math.max(0, v.total - v.list.length);
 	const tail = (...p) => p.filter(Boolean).join(", ");
-	const base = need.length ? [need.length === 1 ? "Waiting on you" : `${need.length} waiting on you`, tail(run.length && `${run.length} working`, err.length && `${err.length} errored`, idle && `${idle} idle`)].filter(Boolean).join(" — ") : run.length ? [`${run.length} working`, tail(err.length && `${err.length} errored`, idle && `${idle} idle`)].filter(Boolean).join(" — ") : err.length ? [`${err.length} errored`, idle && `${idle} idle`].filter(Boolean).join(" — ") : "Radar";
+	const base = need.length ? [need.length === 1 ? "Waiting on you" : `${need.length} waiting on you`, tail(run.length && `${run.length} working`, err.length && `${err.length} errored`, idle && `${idle} idle`)].filter(Boolean).join(" — ") : run.length ? [`${run.length} working`, tail(err.length && `${err.length} errored`, idle && `${idle} idle`)].filter(Boolean).join(" — ") : err.length ? [`${err.length} errored`, idle && `${idle} idle`].filter(Boolean).join(" — ") : rest.length ? plural(idle || rest.length, "recent session") : "Radar";
 	const right = v.sweep ? card.can("message") ? ctrl("setup", "Set up Scout", "l-link l-main", "Set up Scout") : "" : card.web ? ctrl("open:/sessions", "Open Sessions", "l-link", `Sessions ${ARROW}`) : "";
-	const head = `<header class="l-hd">${scoutMark()}<span class="l-sum">${esc(v.scope !== "this machine" ? `${base} · ${v.scope}` : base)}</span>${right}</header>`;
-	const notes = (v.gaps.length ? `<div class="c-read">${esc(v.gaps.join(" · "))}</div>` : "") + (v.sweep ? `<div class="c-read">${esc(v.sweep.read ?? "Read on this machine without the Scout runtime. No transcript was opened.")}</div>` : "");
-	if (!active.length)
-		return `<section class="ledger" aria-label="Scout radar">${head}</section>${empty("Nothing needs you.", `No session is working right now.${idle ? ` ${plural(idle, "session")} idle.` : ""}`)}${notes}`;
-	const shown = active.slice(0, expanded ? active.length : ROW_CAP);
-	const items = shown.map((s, i) => {
-		const key = keyOf(s, i), isOpen = openKey === key, wait = isWait(s), mark = markOf(s.activity?.state, wait);
-		const title = str(s.title) ?? str(s.goal) ?? str(s.headline) ?? str(s.agentNickname) ?? repoAt(s.repoName, s.branch, s.cwd) ?? "Session";
-		const repo = repoOf(s.repoName, s.cwd), tag = v.fleet && s.host && !s.local ? [repo, s.host].filter(Boolean).join(" · ") : repo && repo !== title ? repo : null;
-		const waitFor = str(s.approval) ?? (wait ? str(s.blockers?.[0]) : null);
-		const word = wait ? cut(waitFor) ?? "Waiting on you" : mark === "failed" ? "Errored" : mark === "working" ? (str(s.headline) !== title ? str(s.headline) : null) ?? radarDeliveryLabel(s.delivery) ?? "Working" : radarDeliveryLabel(s.delivery) ?? "Updated";
-		const now = wait ? `<span class="l-pill" title="${esc(waitFor ?? word)}"><i class="l-wait"></i><span>${esc(word)}</span></span>` : `<span class="l-quiet" title="${esc(word)}">${esc(word)}</span>`;
-		const host = s.host && !s.local ? s.host : str(input.on), path = pathOf(s.identity, host), ref = refOf(s.identity, v.nodeId), entry = ref ? briefs.get(ref) : undefined;
-		const peekKey = !v.sweep && ref ? `peek:${ref}|${host ?? ""}` : null;
-		return `<li class="l-item m-${mark}${isOpen ? " l-open" : ""}">${ctrl(`row:${key}`, [title, hName(s.identity?.harness), word].filter(Boolean).join(", "), "l-row", `${coin({ harness: s.identity?.harness ?? null, name: repo ?? title, mark })}<span class="l-t"><span title="${esc(title)}">${esc(title)}</span>${tag ? `<small>${esc(tag)}</small>` : ""}</span><span class="l-now">${now}</span><time>${esc(ageOf(s.activity))}</time>${CHEV}`, ` aria-expanded="${isOpen}"`)}${card.web && path ? ctrl(`open:${path}`, `Open session: ${title}`, "l-jump", ARROW) : ""}${isOpen ? briefDrawer({ brief: entry?.data, loading: entry?.loading, error: entry?.error, goal: s.goal, doing: s.headline, wait: waitFor, where: repoAt(entry?.data?.workspace?.repoName ?? s.repoName, entry?.data?.workspace?.branch ?? s.branch, entry?.data?.cwd ?? s.cwd), harness: hName(s.identity?.harness), host, path, reload: peekKey, askPeek: !card.can("tools") ? peekKey : null }) : ""}</li>`;
-	}).join("");
-	return `<section class="ledger" aria-label="Scout radar">${head}<ul class="l-rows">${items}</ul>${footMore(active.length - shown.length, active.length)}</section>${notes}`;
+	const head = `<header class="l-hd">${scoutMark()}<span class="l-sum">${esc(v.scope !== "this machine" ? `${base} · ${v.scope}` : base)}</span>${barHtml(Boolean(v.sweep), right)}</header>`;
+	const notes = (v.gaps.length ? `<div class="r-note">${esc(v.gaps.join(" · "))}</div>` : "") + (v.sweep ? `<div class="r-note">${esc(v.sweep.read ?? "Read on this machine without the Scout runtime. No transcript was opened.")}</div>` : "");
+	if (!all.length)
+		return `<section class="ledger r-frame" aria-label="Scout radar">${head}${empty("Nothing needs you.", `No session is working right now.${idle ? ` ${plural(idle, "session")} idle.` : ""}`)}${notes}</section>`;
+	const cap = Math.max(CAP, Math.min(live, 10));
+	const groups = [["Waiting on you", need], ["Working", [...run, ...err]], ["Recent", rest]].filter(([, l]) => l.length > 0);
+	const titled = groups.length > 1 || groups[0]?.[0] === "Recent" && !live;
+	let room = expanded ? all.length : cap, shown = 0, body = "";
+	for (const [lbl, list] of groups) {
+		if (room <= 0) break;
+		const s = list.slice(0, room);
+		room -= s.length;
+		shown += s.length;
+		if (titled)
+			body += `<div class="r-sec"><span>${esc(lbl)}</span><b>${list.length}</b></div>`;
+		body += `<ul class="l-rows">${s.map((x) => drawRow(x, v)).join("")}</ul>`;
+	}
+	return `<section class="ledger r-frame" aria-label="Scout radar">${head}${body}${footMore(all.length - shown, all.length, cap)}${notes}</section>`;
 }
 function draw() {
 	document.documentElement.style.setProperty("--l-phase", `${-(Math.round(performance.now()) % 2400)}ms`);
-	const fb = card.linkFallback ? `<div class="c-link-fallback">Open: <span class="c-sel">${esc(card.linkFallback)}</span></div>` : "";
-	if (view.kind === "loading")
-		return noteHtml(view.what === "hosts" ? "Reading hosts…" : view.what === "session" ? "Reading session…" : "Scanning sessions…") + fb;
+	if (view.kind === "loading") return noteHtml(view.what === "hosts" ? "Reading hosts…" : view.what === "session" ? "Reading session…" : "Scanning sessions…");
 	if (view.kind === "error")
-		return view.down ? noRuntime(card, view.what === "hosts" ? "Hosts" : view.what === "session" ? "Peek" : "Radar") : noteHtml(`Scout could not read this. ${view.text}`, card.can("tools") || view.what === "session" && card.can("message") ? ctrl("retry", "Try again", "l-link l-main", "Try again") : "") + fb;
-	if (view.kind === "radar")
-		return drawRadar(view) + fb;
+		return view.down ? noRuntime(card, view.what === "hosts" ? "Hosts" : view.what === "session" ? "Peek" : "Radar") : noteHtml(`Scout could not read this. ${view.text}`, card.can("tools") || view.what === "session" && card.can("message") ? ctrl("retry", "Try again", "l-link l-main", "Try again") : "");
+	if (view.kind === "radar") return drawRadar(view);
 	if (view.kind === "session") {
 		const b = view.brief, wait = b.activity?.state === "waiting_for_approval", mark = markOf(b.activity?.state, wait);
-		const title = str(b.title) ?? cut(b.goal, 90) ?? "Session", repo = repoOf(b.workspace?.repoName, b.cwd), word = wait ? cut(b.blockers?.[0]) ?? "Waiting on you" : mark === "working" ? "Working" : str(b.activity?.state) ?? "Idle";
-		const now = wait ? `<span class="l-pill"><i class="l-wait"></i><span>${esc(word)}</span></span>` : `<span class="l-quiet">${esc(word)}</span>`;
-		return `<section class="ledger" aria-label="Scout session"><ul class="l-rows"><li class="l-item m-${mark} l-open"><div class="l-row">${coin({ harness: b.identity?.harness ?? null, name: repo ?? title, mark })}<span class="l-t"><span title="${esc(title)}">${esc(title)}</span>${repo && repo !== title ? `<small>${esc(repo)}</small>` : ""}</span><span class="l-now">${now}</span><time>${esc(ageOf(b.activity))}</time><span></span></div>${briefDrawer({ brief: b, loading: view.loading, error: view.stale ? "Refresh failed. Showing the previous brief." : null, where: repoAt(b.workspace?.repoName, b.workspace?.branch, b.cwd), harness: hName(b.identity?.harness), host: view.host, path: pathOf(b.identity, view.host), reload: view.ref ? "reload" : null })}</li></ul></section>${fb}`;
+		const repo = repoOf(b.workspace?.repoName, b.cwd), branch = str(b.workspace?.branch), harness = hName(b.identity?.harness), seen = ageOf(b.activity);
+		const title = titleOf(b.title, b.goal) ?? placeName(repo, branch) ?? "Session";
+		const word = mark === "working" ? "Working" : mark === "failed" ? "Errored" : b.activity?.state === "unknown" ? "Unknown" : "Idle";
+		const now = wait ? `<span class="l-pill"><i class="l-wait"></i><span>Waiting on you</span></span>` : `<span class="l-quiet">${word}</span>`;
+		const body = drawBrief({ brief: b, title, loading: view.loading, error: view.stale ? "Refresh failed. Showing the previous brief." : null, path: pathOf(b.identity, view.host), reload: view.ref ? "reload" : null });
+		return `<section class="ledger r-frame sb-peek" aria-label="Scout session"><article class="m-${mark}"><header class="sb-hd">${coin({ harness: b.identity?.harness ?? null, name: repo ?? title, mark })}<div><h3 class="sb-title" title="${esc(title)}">${esc(title)}</h3>${subHtml(harness, repo, branch, view.host, title)}</div><div class="sb-state">${now}${seen ? `<time title="Last activity">${seen === "now" ? "just now" : `${esc(seen)} ago`}</time>` : ""}</div></header>${body}</article></section>`;
 	}
-	const upCount = view.machines.filter((m) => m.reach === "answering").length;
-	const head = `<header class="l-hd">${scoutMark()}<span class="l-sum">${esc(view.machines.length ? `${upCount} of ${plural(view.machines.length, "machine")} answering` : "Hosts")}</span>${card.web ? ctrl("open:/hosts", "Open Hosts", "l-link", `Hosts ${ARROW}`) : ""}</header>`;
+	const upCount = view.machines.filter((m) => m.reach === "answering").length, right = card.web ? ctrl("open:/hosts", "Open Hosts", "l-link", `Hosts ${ARROW}`) : "";
+	const head = `<header class="l-hd">${scoutMark()}<span class="l-sum">${esc(view.machines.length ? `${upCount} of ${plural(view.machines.length, "machine")} answering` : "Hosts")}</span>${barHtml(false, right)}</header>`;
 	if (!view.machines.length)
-		return `<section class="ledger" aria-label="Scout hosts">${head}</section>${empty("No machines yet.", "This machine has not joined a mesh.")}${fb}`;
-	const shown = view.machines.slice(0, expanded ? view.machines.length : ROW_CAP);
+		return `<section class="ledger r-frame" aria-label="Scout hosts">${head}${empty("No machines yet.", "This machine has not joined a mesh.")}</section>`;
+	const shown = view.machines.slice(0, expanded ? view.machines.length : CAP);
 	const rows = shown.map((m, i) => {
 		const up = m.reach === "answering", a = m.activity ?? {}, name = str(m.host) ?? str(m.nodeName) ?? "Machine", key = `${name}-${i}`, isOpen = openKey === key;
 		const mark = !up ? "cancelled" : (a.working ?? 0) > 0 ? "working" : "idle";
 		const sum = up ? [(a.working ?? 0) > 0 ? `${a.working} working` : "Idle", a.liveSessions ? plural(a.liveSessions, "session") : null].filter(Boolean).join(" · ") : "Not answering";
-		const drawer = isOpen ? `<div class="l-detail">${!up && (str(m.error) || str(m.next)) ? `<p class="l-said">${esc([str(m.error), str(m.next)].filter(Boolean).join(" — "))}</p>` : ""}<footer><span class="l-who">${esc([m.local ? "this machine" : "mesh host", typeof m.projects?.total === "number" ? plural(m.projects.total, "project") : null, buildTag()].filter(Boolean).join(" · "))}</span>${card.web ? ctrl("open:/hosts", "Open Hosts", "l-link l-main", `Open Hosts ${ARROW}`) : ""}</footer></div>` : "";
-		return `<li class="l-item m-${mark}${isOpen ? " l-open" : ""}">${ctrl(`host:${key}`, `${name}, ${sum}`, "l-row", `${coin({ harness: null, name, mark })}<span class="l-t"><span>${esc(name)}</span>${m.local ? `<small>this machine</small>` : ""}</span><span class="l-now"><span class="l-quiet">${esc(sum)}</span></span><time></time>${CHEV}`, ` aria-expanded="${isOpen}"`)}${drawer}</li>`;
+		const sub = [m.local ? "this machine" : "mesh host", typeof m.projects?.total === "number" ? plural(m.projects.total, "project") : null].filter(Boolean).join(" · ");
+		const drawer = isOpen ? `<div class="sb-body">${!up && (str(m.error) || str(m.next)) ? `<p class="sb-now">${esc([str(m.error), str(m.next)].filter(Boolean).join(" — "))}</p>` : ""}<footer class="sb-ft"><span>${esc([sub, buildTag()].filter(Boolean).join(" · "))}</span>${card.web ? `<span class="sb-acts">${ctrl("open:/hosts", "Open Hosts", "sb-act sb-go", `Open Hosts ${ARROW}`)}</span>` : ""}</footer></div>` : "";
+		return `<li class="l-item m-${mark}${isOpen ? " l-open" : ""}">${ctrl(`host:${key}`, `${name}, ${sum}`, "l-row", `${coin({ harness: null, name, mark })}<span class="r-main"><span class="r-title">${esc(name)}</span>${sub ? `<span class="r-sub">${esc(sub)}</span>` : ""}</span><span class="l-now"><span class="l-quiet">${esc(sum)}</span></span><time></time>${CHEV}`, ` aria-expanded="${isOpen}"`)}${drawer}</li>`;
 	}).join("");
-	return `<section class="ledger" aria-label="Scout hosts">${head}<ul class="l-rows">${rows}</ul>${footMore(view.machines.length - shown.length, view.machines.length)}</section>${fb}`;
+	return `<section class="ledger r-frame" aria-label="Scout hosts">${head}<ul class="l-rows">${rows}</ul>${footMore(view.machines.length - shown.length, view.machines.length)}</section>`;
 }
 card.start({
 	input: (params) => {
 		input = params.arguments ?? {};
-		view = { kind: "loading", what: str(input.ref) || str(input.nativeSessionId) ? "session" : "host" in input ? "hosts" : "radar" };
+		const what = str(input.ref) || str(input.nativeSessionId) ? "session" : "host" in input ? "hosts" : "radar";
+		mode = what === "hosts" ? "hosts" : input.allHosts === true ? "fleet" : "local";
+		view = { kind: "loading", what };
 		card.render();
 	},
-	result: hydrate
-});
-</script>
+	result: (res) => hydrate(res)
+});</script>
 </body>
 </html>

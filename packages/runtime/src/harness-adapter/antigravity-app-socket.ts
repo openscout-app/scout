@@ -29,6 +29,7 @@ import type { NativeAppThread } from "../in-place/native-threads.js";
 import { deriveOpenScoutInstanceLayout } from "../instance.js";
 import { execSystemFile } from "../system-probes/exec.js";
 import { commandBasename, listProcesses } from "../tail/discover.js";
+export { queueCodexThreadMessage } from "./codex-queue.js";
 
 export const ANTIGRAVITY_APP_SOCKET_SCHEMA = "scout.antigravity-app.request.v1";
 export const ANTIGRAVITY_APP_LOCATION = "Antigravity App";

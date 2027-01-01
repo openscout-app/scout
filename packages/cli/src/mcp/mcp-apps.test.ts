@@ -1,5 +1,7 @@
 import { planOf } from "./apps/plan.ts";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { getScoutdProbeClient, ScoutdExecResponseError, setExecSystemSpawnForTests } from "@openscout/runtime/system-probes";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,7 +10,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createScoutMcpServer } from "./scout-mcp.ts";
-import { openWorkLink, workLink } from "./apps/work-link.ts";
+import { openCardPage } from "./apps/test-helpers/card-page.ts";
+import { openScoutLink, workLink } from "./apps/work-link.ts";
 import { downscaleImageToJpeg } from "./image-downscale.ts";
 import { noisyPng } from "./test-helpers/noisy-png.ts";
 import {
@@ -24,6 +27,8 @@ import {
   readSafeArtifactPreview,
   SCOUT_ARTIFACTS_APP_URI,
   SCOUT_BOARD_APP_URI,
+  SCOUT_VERIFICATION_APP_URI,
+  SCOUT_HANDOFF_APP_URI,
   SCOUT_WORK_APP_URI,
   SCOUT_DECISION_APP_URI,
   SCOUT_FLIGHT_TAIL_APP_URI,
@@ -391,10 +396,13 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
-  test("Codex opens the local Work page once, through the app-only tool even if openLink would acknowledge it", async () => {
+  test("Codex opens local Scout destinations once, even when the host would silently acknowledge them", async () => {
     const opened: string[] = [];
     const origin = "http://127.0.0.1:24410";
+    const scope = { notify: async () => {}, lifetime: new AbortController().signal, flights: new Set<string>() };
+    let shared = false;
     const server = createScoutMcpServer({
+      sessionScope: () => shared ? scope : undefined,
       defaultCurrentDirectory: tmpdir(),
       env: { ...offlineBroker, OPENSCOUT_WEB_PORT: "24410", OPENSCOUT_WEB_HOST: "127.0.0.1" },
       dependencies: { openWorkPage: async url => { opened.push(url); return true; } },
@@ -410,21 +418,180 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         callServerTool: async (params: { name: string; arguments?: Record<string, unknown> }) => CallToolResultSchema.parse(await client.callTool(params)),
         openLink: async () => { opened.push("host"); return {}; },
       };
-      expect(await openWorkLink(host, url)).toBe("opened");
+      expect(await openScoutLink(host, url)).toBe("opened");
       expect(opened).toEqual([origin + "/work/work-1"]);
+      // Local shared HTTP supplies a session scope as well as the direct stdio transport above.
+      shared = true;
+      const sessionPath = "/sessions/hosts/build-1/session%3Aclaude%3As-1";
+      const card = await openCardPage("radar.html", {
+        name: "Codex",
+        callTool: host.callServerTool,
+        manualTimers: true,
+      });
+      try {
+        card.input({ on: "build-1" });
+        await card.result({
+          _meta: { "openscout/web": origin },
+          structuredContent: {
+            schema: "scout.session-brief/v1", title: "Review",
+            identity: { harness: "claude", nativeSessionId: "s-1" },
+            activity: { state: "working" }, workspace: {}, recentActions: [],
+          },
+        });
+        expect(card.html()).toContain(`data-key="open:${sessionPath}"`);
+        expect(card.calls).toHaveLength(0);
+        await card.row("open:" + sessionPath);
+        expect(card.links).toEqual([]);
+        expect(opened).toEqual([origin + "/work/work-1", origin + sessionPath]);
+      } finally { card.close(); }
+
+      const paths = ["/", "/work", "/work/board", "/inbox", "/messages", "/messages/agent/builder", "/hosts", "/sessions", "/chats", "/ops/tail",
+        "/sessions/session%3Acodex%3Anative-1", "/show/show-1", "/c/conversation-1", "/agents/agent-1/sessions/s-1",
+        "/agents/agent-1?tab=observe", "/follow?view=tail&flightId=flight-1&invocationId=inv-1",
+        "/follow?view=session&conversationId=ch-1&flightId=flight-1"];
+      for (const path of paths) expect(await openScoutLink(host, new URL(path, origin))).toBe("opened");
+      expect(opened.slice(2)).toEqual(paths.map(path => origin + path));
+      const count = opened.length;
       for (const args of [
         { origin: "http://127.0.0.1:9999", workId: "work-1" },
         { origin: "https://example.org", workId: "work-1" },
         { origin, workId: "../settings" },
         { origin, workId: ".." },
         { origin, workId: "work-1?redirect=elsewhere" },
+        { origin }, { origin, workId: "work-1", page: "/inbox" },
+        { origin: "http://localhost:24410", page: "/sessions" },
+        { origin: "http://127.0.0.1:9999", page: "/inbox" },
+        ...["https://example.org", "//example.org", "/api/session", "/settings", "/messages/agent/..", "/messages/agent/a%2Fb", "/ops/admin", "/show/..",
+          "/sessions/hosts/host/..", "/sessions/%2e%2e", "/sessions/a%2Fb", "/sessions/a%252Fb",
+          "/agents/a?tab=observe&to=elsewhere", "/follow?view=tail", "/follow?view=session&flightId=..",
+          "/follow?view=tail&flightId=a&flightId=b", "/follow?view=tail&redirect=elsewhere",
+          "/follow?view=other&workId=w", "/follow?view=tail&workId=a%2Fb",
+          "/work/w?redirect=elsewhere", "/inbox#other", "/inbox\n", "/show/x/extra",
+        ].map(page => ({ origin, page })),
       ]) {
         expect((await client.callTool({ name: "scout_work_open", arguments: args })).isError).toBe(true);
       }
-      expect(opened).toHaveLength(1);
+      expect(opened).toHaveLength(count);
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+
+  test.skipIf(process.platform !== "darwin" && process.platform !== "linux")("Radar hands the Sessions URL to the browser even when the file service is running", async () => {
+    const origin = "http://127.0.0.1:24410";
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: tmpdir(),
+      env: { ...offlineBroker, OPENSCOUT_WEB_PUBLIC_ORIGIN: origin, DISPLAY: ":1" },
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([server.connect(b), client.connect(a)]);
+    const card = await openCardPage("radar.html", {
+      name: "Codex", manualTimers: true, callTool: input => client.callTool(input),
+    });
+    // Keep the default MCP opener. Only replace the process and daemon boundaries.
+    const daemon = spyOn(getScoutdProbeClient(), "requestExecVerb")
+      .mockRejectedValue(new ScoutdExecResponseError("targetPath must be absolute", { code: "invalid_request" }));
+    const launches: string[][] = [];
+    let exitCode = 0;
+    setExecSystemSpawnForTests((file, args = []) => {
+      launches.push([file, ...args]);
+      const child = Object.assign(new EventEmitter(), { exitCode, kill: () => true, unref() {} });
+      queueMicrotask(() => child.emit("close", exitCode, null));
+      return child;
+    });
+    try {
+      await card.result({ _meta: { "openscout/web": origin }, structuredContent: { sessions: [], total: 0 } });
+      expect(launches).toHaveLength(0);
+      await card.row("open:/sessions");
+      const url = origin + "/sessions";
+      const argv = process.platform === "darwin" ? ["/usr/bin/open", "-u", url] : ["xdg-open", url];
+      expect(launches).toEqual([argv]);
+      expect(card.text()).not.toContain("Copy link");
+
+      exitCode = 1;
+      await card.row("open:/sessions");
+      expect(launches).toEqual([argv, argv]);
+      expect(card.text()).toContain("Copy link");
+      await card.press("copy-link");
+      expect(card.clipboard).toEqual([url]);
+      expect(card.links).toEqual([]);
+      expect(daemon).not.toHaveBeenCalled();
+    } finally {
+      setExecSystemSpawnForTests(null);
+      daemon.mockRestore();
+      card.close();
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test("the page opener refuses a guest even when its destination matches this host", async () => {
+    const opened: string[] = [];
+    const server = createScoutMcpServer({
+      remotePrincipal: true,
+      defaultCurrentDirectory: tmpdir(),
+      env: { ...offlineBroker, OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://127.0.0.1:24410" },
+      dependencies: { openWorkPage: async url => { opened.push(url); return true; } },
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([server.connect(b), client.connect(a)]);
+    try {
+      const result = await client.callTool({
+        name: "scout_work_open", arguments: { origin: "http://127.0.0.1:24410", page: "/inbox" },
+      });
+      expect(result.isError).toBe(true);
+      expect(opened).toEqual([]);
+    } finally { await client.close(); await server.close(); }
+  });
+
+  test("Show offers the exact link when an open is denied, unacknowledged or impossible", async () => {
+    const url = "http://127.0.0.1:24410/show/show-1";
+    const result = { structuredContent: { id: "show-1", title: "Review", url } };
+    for (const mode of ["deny", "silent", "missing", "timeout"]) {
+      const card = await openCardPage("show-preview.html", {
+        name: "Codex", manualTimers: true, ignoreLinks: mode === "timeout",
+        capabilities: mode === "deny" ? { serverTools: {}, openLinks: {} } : mode === "missing" ? {} : { openLinks: {} },
+        callTool: () => ({ isError: true, structuredContent: { opened: false } }),
+      });
+      try {
+        await card.result(result);
+        expect(card.html()).not.toContain("Copy link");
+        await card.press("open");
+        if (mode === "timeout") {
+          await card.press("open");
+          await card.tick();
+        }
+        expect(card.text()).toContain("Copy link");
+        expect(card.text()).toContain(url);
+        await card.press("copy-link");
+        expect(card.clipboard).toEqual([url]);
+        expect(card.links).toEqual(mode === "silent" || mode === "timeout" ? [url] : []);
+        expect(card.calls.length).toBe(mode === "deny" ? 1 : 0);
+        await card.result({ structuredContent: { id: "show-2", title: "Next", url: url + "b" } });
+        expect(card.html()).not.toContain("Copy link");
+      } finally { card.close(); }
+    }
+  });
+
+  test("Show keeps public links with the host and omits unsafe destinations", async () => {
+    const link = "https://example.org/shared/sample?mode=read#intro";
+    for (const name of ["Codex", "Claude", "Antigravity"]) {
+      const card = await openCardPage("show-preview.html", { name, manualTimers: true });
+      try {
+        await card.result({ structuredContent: { title: "Preview", shared: { link } } });
+        await card.press("shared");
+        expect(card.links).toEqual([link]);
+        expect(card.calls).toEqual([]);
+        await card.press("copy-link");
+        expect(card.clipboard).toEqual([link]);
+        for (const url of ["file:///example", "javascript:bad", "//example.org", "https://user@example.org"]) {
+          await card.result({ structuredContent: { title: "Preview", url, shared: { link: url } } });
+          expect(card.text()).not.toMatch(/Open page|Open shared link|Copy link/);
+        }
+      } finally { card.close(); }
     }
   });
 
@@ -436,18 +603,22 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       getHostVersion: () => ({ name: "Scout Desktop", version: "1" }),
       getHostCapabilities: () => ({ serverTools: {}, openLinks: {} }),
       callServerTool: async () => { calls.push("unavailable"); throw new Error("Unknown tool"); },
-      openLink: async ({ url }: { url: string }) => { calls.push(url); return {}; },
+      openLink: async ({ url }: { url: string }) => { calls.push(url); return { opened: true }; },
     };
-    expect(await openWorkLink(host, url)).toBe("opened");
+    expect(await openScoutLink(host, url)).toBe("opened");
     expect(calls).toEqual([url.href]);
-    const codex = { ...host, getHostVersion: () => ({ name: "Codex", version: "1" }) };
+    const legacy = { ...host, openLink: async ({ url }: { url: string }) => { calls.push(url); return {}; } };
+    expect(await openScoutLink(legacy, url)).toBe("unconfirmed");
+    const codex = { ...legacy, getHostVersion: () => ({ name: "Codex", version: "1" }) };
     const remote = new URL("https://example.org/work/work-1");
-    expect(await openWorkLink(codex, remote)).toBe("opened");
-    expect(await openWorkLink(codex, url)).toBe("unconfirmed");
-    expect(calls).toEqual([url.href, remote.href, "unavailable", url.href]);
-    expect(await openWorkLink({ ...codex, openLink: async () => ({ isError: true }) }, url)).toBe("failed");
-    expect(await openWorkLink({ ...host, openLink: async () => { throw new Error("Denied"); } }, url)).toBe("failed");
-    expect(await openWorkLink({ ...host, getHostCapabilities: () => ({}) }, url)).toBe("failed");
+    expect(await openScoutLink(codex, remote)).toBe("unconfirmed");
+    expect(await openScoutLink(codex, url)).toBe("unconfirmed");
+    expect(calls).toEqual([url.href, url.href, remote.href, "unavailable", url.href]);
+    expect(await openScoutLink({ ...codex, openLink: async () => ({ opened: true }) }, remote)).toBe("opened");
+    expect(await openScoutLink({ ...host, openLink: async () => ({ opened: false }) }, remote)).toBe("failed");
+    expect(await openScoutLink({ ...codex, openLink: async () => ({ isError: true }) }, url)).toBe("failed");
+    expect(await openScoutLink({ ...host, openLink: async () => { throw new Error("Denied"); } }, url)).toBe("failed");
+    expect(await openScoutLink({ ...host, getHostCapabilities: () => ({}) }, url)).toBe("failed");
   });
 
   test("registers Scout ui:// apps, inline tool bindings, and app-only snapshot/control tools", async () => {
@@ -508,16 +679,18 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_BOARD_APP_URI,
         SCOUT_DECISION_APP_URI,
         SCOUT_FLIGHT_TAIL_APP_URI,
+        SCOUT_HANDOFF_APP_URI,
         SCOUT_RADAR_APP_URI,
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
+        SCOUT_VERIFICATION_APP_URI,
         SCOUT_VIEWPORT_APP_URI,
         SCOUT_WORK_APP_URI,
       ]);
       for (const r of resources.resources) {
         expect(r.mimeType).toBe(SCOUT_MCP_APP_MIME_TYPE);
         const csp = (r._meta as any)?.ui?.csp;
-        if (r.uri === SCOUT_WORK_APP_URI) {
+        if (r.uri === SCOUT_WORK_APP_URI || r.uri === SCOUT_VERIFICATION_APP_URI || r.uri === SCOUT_HANDOFF_APP_URI) {
           expect(csp).toEqual({ frameDomains: [], connectDomains: [], resourceDomains: [] });
           continue;
         }
@@ -534,9 +707,11 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_BOARD_APP_URI,
         SCOUT_DECISION_APP_URI,
         SCOUT_FLIGHT_TAIL_APP_URI,
+        SCOUT_HANDOFF_APP_URI,
         SCOUT_RADAR_APP_URI,
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
+        SCOUT_VERIFICATION_APP_URI,
         SCOUT_VIEWPORT_APP_URI,
         SCOUT_WORK_APP_URI,
       ]) {
@@ -638,6 +813,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         "scout_flight_tail",
         "scout_work_snapshot",
         "scout_work_open",
+        "scout_permission_review",
         "scout_artifact_preview",
         "scout_flight_cancel",
         "scout_radar_snapshot",
@@ -968,7 +1144,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
-  test("readScoutMcpAppHtml lazily loads and caches all 8 externalized HTML assets, rejects corrupt/empty files without cache poisoning, and never falls back to parent directories", async () => {
+  test("readScoutMcpAppHtml lazily loads and caches all externalized HTML assets, rejects corrupt/empty files without cache poisoning, and never falls back to parent directories", async () => {
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const firstPromise = readScoutMcpAppHtml(fileName);
       const secondPromise = readScoutMcpAppHtml(fileName);
@@ -1054,18 +1230,20 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     // multi-view coin pages — the five-view Control Plane (`artifacts.html`),
     // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
     // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
-    // nine pages combined stay under 384 KiB.
-    let total = 0;
+    // nine original pages combined stay under 400 KiB. Keep separate,
+    // tighter allowances for the two new cards.
+    let original = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
-      total += bytes;
-      const limit = ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 * 1024 : 48 * 1024;
+      if (fileName !== "verification.html" && fileName !== "handoff.html") original += bytes;
+      const limit = (fileName === "verification.html" ? 40 : fileName === "handoff.html" ? 64
+        : ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 : 48) * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(total).toBeLessThan(384 * 1024);
+    expect(original).toBeLessThan(400 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
@@ -1189,6 +1367,43 @@ test("the plan card reads its own plan through the app-only tail, on every profi
     expect(paths).toEqual(["GET /v1/work/plan?workId=swarm-1"]);
   } finally {
     broker.stop(true);
+  }
+});
+
+test("permission review can only forward a single current reference to the local confirmation surface", async () => {
+  const requests: unknown[] = [];
+  const current = { id: "p", version: "v1", flightId: "f", auth: false };
+  let permissions = [current];
+  const host = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/v1/permissions/pending" && url.search === "?sessionId=s") return Response.json({ permissions });
+    requests.push([url.pathname, await request.json()]);
+    return Response.json({ opened: true });
+  } });
+  const scope = { notify: async () => {}, lifetime: new AbortController().signal, flights: new Set<string>() };
+  let shared = false;
+  const server = createScoutMcpServer({ defaultCurrentDirectory: tmpdir(), env: { OPENSCOUT_WEB_PUBLIC_ORIGIN: host.url.origin },
+    sessionScope: () => shared ? scope : undefined,
+    dependencies: { resolveBrokerUrl: () => host.url.origin } });
+  const client = new Client({ name: "test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(a), client.connect(b)]);
+    const review = (args: Record<string, string>) => client.callTool({ name: "scout_permission_review", arguments: args });
+    expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
+    shared = true;
+    expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
+    expect((await review({ sessionId: "s", decision: "once" })).isError).toBe(true);
+    expect((await review({ sessionId: "s", flightId: "f" })).isError).toBe(true);
+    for (permissions of [[], [current, current], [{ ...current, auth: true }]]) {
+      expect((await review({ sessionId: "s" })).isError).toBe(true);
+    }
+    const prompt = ["/api/operator-attention/permissions/review", { requestId: "p", version: "v1" }];
+    expect(requests).toEqual([prompt, prompt]);
+  } finally {
+    await client.close();
+    await server.close();
+    host.stop(true);
   }
 });
 

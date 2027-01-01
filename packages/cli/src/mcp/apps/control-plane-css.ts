@@ -74,17 +74,23 @@ html:not([data-view=wide]) .cp-row[aria-expanded=true] .cp-t{display:block;white
 .cp .c-more{margin:0;padding:6px 0 0}
 .cp-wait{animation:cp-late .2s step-end backwards}
 @keyframes cp-late{from{opacity:0}}
-[data-pane] .card{padding:0}
-[data-pane] .cp{height:100vh;--edge:max(16px,(100vw - 1000px)/2)}
+[data-pane] .card{padding:0;max-width:none;width:100%;height:100vh;display:flex;flex-direction:column;--edge:max(20px,(100% - 1280px)/2)}
+[data-pane] .cp{flex:1;min-height:0;width:100%}
+[data-pane] .c-link-fallback{flex:none;max-height:35vh;overflow-y:auto;padding:8px var(--edge);border-top:1px solid var(--c-line)}
 [data-pane] .cp-top{padding:4px var(--edge) 0}
-[data-pane] .cp-body{flex:1;min-height:0;padding:0 var(--edge) 16px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+[data-pane] .cp-body{flex:1;min-height:0;padding:0 var(--edge) 20px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
 [data-pane] .c-ft{margin:0;padding:8px var(--edge);border-top:1px solid var(--c-line)}
 [data-view=wide] .cp-top{padding-block:0;gap:16px}
-[data-view=wide] .cp-tab{height:40px;padding:0 9px;font-size:13px}
+[data-view=wide] .cp-tab{height:40px;padding:0 10px;font-size:13px}
+[data-view=wide] .cp-bar{margin:10px 0 6px}
 [data-view=wide] .cp-tiles{margin-top:12px}
 [data-view=wide] .cp-tile{min-height:32px;padding:6px 14px}
+[data-view=wide] .cp-row{min-height:34px;padding:4px 0}
+[data-view=wide] .cp-2{padding:6px 0}
+[data-view=wide] .cp-main{gap:12px}
+[data-view=wide] .cp-m{max-width:52%}
 [data-view=wide] .cp-cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:32px}
-[data-view=wide] .cp-split{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:28px;align-items:start}
+[data-view=wide] .cp-split{display:grid;grid-template-columns:minmax(0,1fr) minmax(360px,420px);gap:32px;align-items:start}
 [data-view=wide] .cp-row[aria-expanded=true]{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover)}
 .cp aside{position:sticky;top:12px;max-height:calc(100vh - 130px);overflow-y:auto;margin-top:12px;padding:14px 16px 16px;border:1px solid var(--c-line2);border-radius:var(--br)}
 .cp aside h2{margin:0 0 8px;font-size:14px;line-height:20px;font-weight:600;overflow-wrap:anywhere}

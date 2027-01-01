@@ -1,3 +1,4 @@
+import { showProofHeaders } from "../../lib/core/broker/show-proof.ts";
 import { resolve } from "node:path";
 import { SHOW_AUDIENCES, SHOW_ID_PATTERN, type ShowAudience } from "@openscout/protocol";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
@@ -163,11 +164,13 @@ export async function runShowCommand(context: ScoutCommandContext, args: string[
   // Same transport as every other broker write: the local socket first, so a
   // mesh-advertised https broker URL never needs its certificate trusted here.
   let result: ShowResult;
+  const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined;
   try {
     result = await requestScoutBrokerJson<ShowResult>(baseUrl, "/v1/shows", {
       method: "POST",
       body,
-      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined,
+      socketPath,
+      headers: showProofHeaders(context.env, socketPath),
     });
   } catch (error) {
     if (error instanceof ScoutBrokerHttpError) throw new ScoutCliError(showErrorMessage(error));

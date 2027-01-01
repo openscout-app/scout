@@ -53,6 +53,38 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+/**
+ * Read one stream record or a plain diagnostic during a Claude resume.
+ * Both launchers use this before they adopt a session ID or accept a reply.
+ * A hook can name another session before init. Successful replies can quote
+ * an earlier failure, so only diagnostics count as a missing conversation.
+ */
+export function inspectClaudeResume(
+  input: Record<string, unknown> | string,
+  nativeId: string,
+): { kind: "unknown" | "matched"; reason?: never } | { kind: "missing" | "different"; reason: string } {
+  const record = typeof input === "string" ? { type: "error", message: input } : input;
+  if (record.type === "system" && record.subtype !== "init") return { kind: "unknown" };
+
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const errors = Array.isArray(record.errors) ? record.errors.map(text) : [];
+  const failed = record.type === "error"
+    || (record.type === "result" && (record.is_error === true || record.subtype === "error_during_execution" || errors.length > 0));
+  const reported = failed
+    ? [...errors, text(record.result), text(asRecord(record.error)?.message), text(record.message)].filter(Boolean).join("; ")
+    : "";
+  if (reported.toLowerCase().includes("no conversation found with session id")) {
+    return { kind: "missing", reason: `conversation ${nativeId} cannot be resumed: Claude no longer has it` };
+  }
+  const named = text(record.session_id ?? record.sessionId);
+  if (!named) return { kind: "unknown" };
+  if (named === nativeId) return { kind: "matched" };
+  return {
+    kind: "different",
+    reason: `conversation ${nativeId} cannot be resumed: Claude opened conversation ${named} instead${reported ? ` and reported "${reported}"` : ""}`,
+  };
+}
+
 export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
   private readonly context: HarnessEventNormalizerContext;
   private session: Session;

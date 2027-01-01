@@ -13,7 +13,8 @@ export function renderHostsCommandHelp(): string {
     "The machines in your mesh, read live (3s each): what each is doing, the projects",
     "it holds, and the ask that starts work there. A machine that does not answer is",
     "shown with the reason and the command to check it, never as idle. A machine that",
-    "answers but would refuse an ask says why, and where to run the fix.",
+    "answers but would refuse an ask says why, and where to run the fix. A machine whose",
+    "Scout build differs from this one's says so; --json has `build` and `drift` for each.",
     "",
     "Each machine also reports its load, memory, free disk and the heavy commands that",
     "agents are running there. Check these before you start several agents at once.",
@@ -30,7 +31,7 @@ export function renderHostsCommandHelp(): string {
 function renderHosts(
   overview: ScoutMeshOverview,
   single: boolean,
-  { renderHeldKey, renderMeshFix, renderScoutMeshOverviewLines }: MeshOverviewModule,
+  { describeMachineDrift, renderHeldKey, renderMeshFix, renderScoutMeshOverviewLines }: MeshOverviewModule,
 ): string {
   if (overview.machines.length === 0) return "No machines answered. Check `scout mesh doctor`.";
   if (!single) return renderScoutMeshOverviewLines(overview).join("\n");
@@ -38,6 +39,8 @@ function renderHosts(
   for (const machine of overview.machines) {
     lines.push(machine.local ? `${machine.host} (this machine)` : machine.host);
     for (const key of machine.heldKeys ?? []) lines.push(`  key on hold: ${renderHeldKey(key)}`);
+    const drift = describeMachineDrift(machine, overview.localBuild, { localFix: true });
+    if (drift) lines.push(`  build: ${drift}`);
     if (machine.reach === "no_answer") {
       lines.push(`  no answer: ${machine.error}`, `  next: ${renderMeshFix(machine)}`);
       continue;

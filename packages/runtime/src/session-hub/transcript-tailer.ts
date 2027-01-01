@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
 import { classifyHarnessPrompt, codexTaskCompleteError } from "@openscout/agent-sessions";
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
@@ -106,6 +107,26 @@ function extractTextFromContent(content: unknown): string {
   return parts.join("\n").trim();
 }
 
+function extractSafeToolSummary(input: unknown): { filePath?: string; command?: string } {
+  if (!isRecord(input)) return {};
+  const rawPath =
+    typeof input.file_path === "string" ? input.file_path
+    : typeof input.filePath === "string" ? input.filePath
+    : typeof input.path === "string" ? input.path
+    : typeof input.notebook_path === "string" ? input.notebook_path
+    : undefined;
+  const rawCmd =
+    typeof input.command === "string" ? input.command
+    : typeof input.cmd === "string" ? input.cmd
+    : typeof input.pattern === "string" ? input.pattern
+    : typeof input.query === "string" ? input.query
+    : undefined;
+  const out: { filePath?: string; command?: string } = {};
+  if (rawPath && rawPath.trim()) out.filePath = truncateText(rawPath.trim(), 200);
+  if (rawCmd && rawCmd.trim()) out.command = truncateText(rawCmd.trim().split("\n")[0]!.trim(), 160);
+  return out;
+}
+
 function parseClaudeLine(
   record: Record<string, unknown>,
   lineKey: string,
@@ -119,6 +140,7 @@ function parseClaudeLine(
   const baseKey = typeof record.uuid === "string" && record.uuid.trim() ? record.uuid.trim() : lineKey;
   const message = isRecord(record.message) ? record.message : null;
   const turnId = typeof record.parentUuid === "string" ? record.parentUuid : null;
+  const gitBranch = typeof record.gitBranch === "string" && record.gitBranch.trim() ? record.gitBranch.trim() : undefined;
 
   if (type === "assistant" && message) {
     const content = message.content;
@@ -132,18 +154,22 @@ function parseClaudeLine(
           text: truncateText(text, MAX_TEXT_CHARS),
           ...(typeof message.id === "string" ? { messageId: message.id } : {}),
           ...(typeof message.model === "string" ? { model: message.model } : {}),
+          ...(gitBranch ? { gitBranch } : {}),
         },
         at,
       });
     }
 
+    let hasToolUse = false;
     if (Array.isArray(content)) {
       let toolIndex = 0;
       for (const block of content) {
         if (!isRecord(block) || block.type !== "tool_use") continue;
+        hasToolUse = true;
         const toolName = typeof block.name === "string" ? block.name : "unknown";
         const toolUseId = typeof block.id === "string" ? block.id : `${baseKey}:tool:${toolIndex}`;
         const touched = extractCandidatePathsFromToolData(block.input, options.projectRoot);
+        const toolSummary = extractSafeToolSummary(block.input);
         candidatePaths.push(...touched);
         events.push({
           eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "tool.start", toolUseId]),
@@ -152,6 +178,7 @@ function parseClaudeLine(
           payload: {
             toolName,
             toolUseId,
+            ...toolSummary,
             ...(touched.length > 0 ? { candidatePaths: touched } : {}),
           },
           at,
@@ -159,6 +186,31 @@ function parseClaudeLine(
         toolIndex += 1;
       }
     }
+
+    if (text && !hasToolUse && message.stop_reason === "end_turn") {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.done"]),
+        kind: "turn.done",
+        turnId,
+        payload: { reason: "end_turn" },
+        at,
+      });
+    }
+    return { events, candidatePaths };
+  }
+
+  if (
+    type === "result"
+    || (type === "system" && (record.subtype === "turn_duration" || record.subtype === "stop_hook_summary"))
+  ) {
+    const reason = type === "system" && typeof record.subtype === "string" ? record.subtype : "result";
+    events.push({
+      eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.done"]),
+      kind: "turn.done",
+      turnId,
+      payload: { reason },
+      at,
+    });
     return { events, candidatePaths };
   }
 
@@ -200,7 +252,10 @@ function parseClaudeLine(
         eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
         kind: "turn.user",
         turnId,
-        payload: { text: truncateText(text, MAX_TEXT_CHARS) },
+        payload: {
+          text: truncateText(text, MAX_TEXT_CHARS),
+          ...(gitBranch ? { gitBranch } : {}),
+        },
         at,
       });
     }
@@ -286,9 +341,11 @@ function parseCodexLine(
   if (topType === "response_item") {
     if (payloadType === "message") {
       const role = typeof payload.role === "string" ? payload.role : "";
-      const text = extractTextFromContent(payload.content);
-      if (text && role === "assistant") {
+      const raw = extractTextFromContent(payload.content);
+      if (raw && role === "assistant") {
         state.codexPendingUserPairs = [];
+        const { text } = projectCodexAssistantText(raw);
+        if (!text) return { events, candidatePaths };
         events.push({
           eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.assistant"]),
           kind: "turn.assistant",
@@ -296,9 +353,9 @@ function parseCodexLine(
           payload: { text: truncateText(text, MAX_TEXT_CHARS) },
           at,
         });
-      } else if (text && role === "user") {
+      } else if (raw && role === "user") {
         const nativeId = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : null;
-        const operatorText = consumeCodexUserMessage(state, "response_item", text, nativeId);
+        const operatorText = consumeCodexUserMessage(state, "response_item", raw, nativeId);
         if (operatorText) {
           events.push({
             eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
@@ -314,6 +371,7 @@ function parseCodexLine(
       const toolUseId = typeof payload.call_id === "string" ? payload.call_id : lineKey;
       const parsedArgs = parseMaybeJson(payload.arguments ?? payload.input);
       const touched = extractCandidatePathsFromToolData(parsedArgs, options.projectRoot);
+      const toolSummary = extractSafeToolSummary(parsedArgs);
       candidatePaths.push(...touched);
       events.push({
         eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "tool.start", toolUseId]),
@@ -322,6 +380,7 @@ function parseCodexLine(
         payload: {
           toolName,
           toolUseId,
+          ...toolSummary,
           ...(touched.length > 0 ? { candidatePaths: touched } : {}),
         },
         at,
@@ -356,11 +415,13 @@ function parseCodexLine(
       state.codexPendingUserPairs = [];
     } else if (payloadType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
       state.codexPendingUserPairs = [];
+      const { text } = projectCodexAssistantText(payload.message);
+      if (!text) return { events, candidatePaths };
       events.push({
         eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.assistant"]),
         kind: "turn.assistant",
         turnId,
-        payload: { text: truncateText(payload.message.trim(), MAX_TEXT_CHARS) },
+        payload: { text: truncateText(text, MAX_TEXT_CHARS) },
         at,
       });
     } else if (payloadType === "user_message" && typeof payload.message === "string" && payload.message.trim()) {

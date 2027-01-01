@@ -73,6 +73,9 @@ const counts = { cards: 0, signedReads: 0, connections: 0 };
 const report = (value: unknown) => process.send!(value);
 process.on("message", (message) => { if (message === "counts") { report({ counts: { ...counts } }); for (const key of Object.keys(counts)) counts[key as keyof typeof counts] = 0; } });
 
+import rootPackageJson from "../package.json";
+const BENCH_VERSION = rootPackageJson.version;
+
 async function runPeer(input: { nodeId: string; directory: string; caller: { publicKey: string; pqPublicKey: string; keyId: string } }) {
   const { loadOrCreateNodeIdentity, nodeKeyId, nodeFingerprint } = await runtime("node-identity.ts");
   const { loadOrCreateTlsIdentity } = await runtime("node-tls-identity.ts");
@@ -83,7 +86,7 @@ async function runPeer(input: { nodeId: string; directory: string; caller: { pub
   const tls = await loadOrCreateTlsIdentity(input.directory, { algorithm: "ec-p256" });
   const statesTier = Boolean(await optional("mesh-peer-read.ts"));
   const capabilities = ["broker", "mesh", ...(statesTier ? ["node-state-caller-tier/1"] : [])];
-  const card = await cardFor(identity, { nodeId: input.nodeId, label: input.nodeId, version: "0.11.3", capabilities, endpoints: [], tls: { spkiFingerprint: tls.spkiFingerprint } });
+  const card = await cardFor(identity, { nodeId: input.nodeId, label: input.nodeId, version: BENCH_VERSION, capabilities, endpoints: [], tls: { spkiFingerprint: tls.spkiFingerprint } });
   const state = await nodeState(input.nodeId);
   const gate = createMeshIngressGate({
     mode: "enforce", destinationKeyId: nodeKeyId(identity.publicKey), bootedAt: Date.now() - 1_000, nonceClaim: new PeerNonceCache(),
@@ -137,7 +140,7 @@ async function runLocal(input: { directory: string; socket: string; peers: Array
   const local = { id: "bench-local", meshId: "bench", name: "bench-local", capabilities: ["broker", "mesh"], advertiseScope: "local", registeredAt: 1 };
   const nodes = Object.fromEntries([local, ...input.peers.map((peer) => peer.node)].map((node) => [node.id, node]));
   const trusted = input.peers.map((peer) => peer.trusted);
-  const card = await cardFor(identity, { nodeId: local.id, label: local.name, version: "0.11.3", capabilities: local.capabilities, endpoints: [] });
+  const card = await cardFor(identity, { nodeId: local.id, label: local.name, version: BENCH_VERSION, capabilities: local.capabilities, endpoints: [] });
   const state = await nodeState(local.id);
   const relay = await optional("mesh-peer-read.ts");
   const peerFetch = createMeshPeerFetch({ loadIdentity: () => identity, log: () => {}, trustedPeers: (url: string) => trustedMeshPeersForBrokerUrl(url, Object.values(nodes), trusted) });

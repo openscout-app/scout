@@ -310,7 +310,10 @@ export class VercelBoardFollower {
         for (const [id, deletedChannel] of read.deleted) {
           if (mirror.tombstone(connection.id, id, deletedChannel)) changed++;
         }
-        return { changed, recorded: mirror.recordEvents(read.events), committedMessages };
+        const recorded = mirror.recordEvents(read.events);
+        // A pass can see the old totals after a plan was extended, before this read.
+        if (recorded.length) store.reopenPlansWithUnreadEvents(connection.id, recorded.map(event => event.taskId));
+        return { changed, recorded, committedMessages };
       },
     });
     if (recorded.length) this.deps.published?.(recorded);

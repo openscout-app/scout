@@ -6,6 +6,7 @@ import {
 } from "../schemas.ts";
 import {
   resolveMcpSenderId,
+  resolveMcpWorkSenderId,
   createTextContent,
   createPlainTextContent,
   workUrlFor,
@@ -16,10 +17,12 @@ import {
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
+import type { WorkLeaseHint } from "../../lib/core/broker/work-sender.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.js";
 import { createHash } from "node:crypto";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "../vercel-board-plan.ts";
 import { registerBoardTools } from "./board-tools.ts";
+import { registerHandoffTools } from "./handoff-tools.ts";
 import * as z from "zod/v4";
 import { deferred, lazyCall } from "../lazy.ts";
 import type { ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
@@ -40,6 +43,10 @@ const readScoutWorkLifecycles = lazyCall(board, "readScoutWorkLifecycles");
 const readScoutDerivedRecord = lazyCall(board, "readScoutDerivedRecord");
 const writeScoutDerivedRecord = lazyCall(board, "writeScoutDerivedRecord");
 const readScoutDerivedPending = lazyCall(board, "readScoutDerivedPending");
+const handoffs = deferred(() => import("../../lib/core/broker/handoff.ts"));
+const readScoutWorkHandoff = lazyCall(handoffs, "readScoutWorkHandoff");
+const listScoutWorkHandoffs = lazyCall(handoffs, "listScoutWorkHandoffs");
+const applyScoutWorkHandoff = lazyCall(handoffs, "applyScoutWorkHandoff");
 const readScoutLabelCancelTargets = lazyCall(() => import("../../lib/core/broker/labels.ts"), "readScoutLabelCancelTargets");
 
 export function registerWorkAndLabelTools(ctx: McpServerContext): void {
@@ -203,7 +210,8 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
     async ({ currentDirectory, senderId, label, because }) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(currentDirectory, ctx.call().defaultCurrentDirectory);
       const resolvedSenderId = await resolveMcpSenderId(ctx.deps, senderId, resolvedCurrentDirectory, ctx.call().env);
-      const targets = await (ctx.deps.readLabelCancelTargets ?? readScoutLabelCancelTargets)(label, resolvedSenderId, ctx.deps.resolveBrokerUrl());
+      const brokerUrl = ctx.deps.resolveBrokerUrl();
+      const targets = await (ctx.deps.readLabelCancelTargets ?? readScoutLabelCancelTargets)(label, resolvedSenderId, brokerUrl);
       if (!targets) {
         return {
           content: createPlainTextContent("Scout broker is not reachable; nothing was cancelled."),
@@ -222,7 +230,7 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
           senderId: resolvedSenderId,
           to: "",
           body,
-        }).catch((error: unknown): ScoutAskReceipt => ({ ok: false, state: "failed", ids: {},
+        }, brokerUrl).catch((error: unknown): ScoutAskReceipt => ({ ok: false, state: "failed", ids: {},
           error: { code: "task_followup_not_sent", message: error instanceof Error ? error.message : String(error) } }));
         results.push({
           invocationId: target.invocationId, flightId: target.flightId, targetAgentId: target.targetAgentId, ok: receipt.ok,
@@ -377,12 +385,19 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
   });
   registerVercelBoardDispatcherTool(ctx.server, { status: readScoutBoardDispatcher, explain: explainScoutBoardDispatch });
 
+  const resolveWorkSender = (senderId?: string, currentDirectory?: string, lease?: WorkLeaseHint) => {
+    const call = ctx.call();
+    const cwd = call.currentDirectory(currentDirectory);
+    return ctx.remotePrincipal
+      ? resolveMcpSenderId(ctx.deps, senderId, cwd, call.env)
+      : resolveMcpWorkSenderId(ctx.deps, senderId, cwd, call.env, lease);
+  };
   registerBoardTools(ctx.server, {
     ...ctx.boardReadDeps,
     claim: request => (ctx.deps.claimWorkItem ?? claimScoutWorkItem)(request, ctx.deps.resolveBrokerUrl()),
     planWorkSwarm: request => (ctx.deps.planWorkSwarm ?? planScoutWorkSwarm)(ctx.deps.resolveBrokerUrl(), request),
     checkpointWorkItem: request => (ctx.deps.checkpointWorkItem ?? checkpointScoutWorkItem)(ctx.deps.resolveBrokerUrl(), request),
-    resolveSender: async (senderId, currentDirectory) => resolveMcpSenderId(ctx.deps, senderId, resolveToolCurrentDirectory(currentDirectory, ctx.call().defaultCurrentDirectory), ctx.call().env),
+    resolveSender: resolveWorkSender,
     sessionAddress: () => claimedSessionId(ctx.call().env),
     codex: ctx.codex,
     // A guest learns nothing about the owner's other hosts.
@@ -393,6 +408,14 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
       ]);
       return { localId: local?.id ?? null, nodes: Object.values(nodes) };
     },
+  });
+
+  // A guest cannot lead work on this runtime, or put it in front of its agents.
+  if (!ctx.remotePrincipal) registerHandoffTools(ctx.server, {
+    read: input => (ctx.deps.readWorkHandoff ?? readScoutWorkHandoff)(input, ctx.deps.resolveBrokerUrl()),
+    list: actorId => (ctx.deps.listWorkHandoffs ?? listScoutWorkHandoffs)(actorId, ctx.deps.resolveBrokerUrl()),
+    apply: request => (ctx.deps.applyWorkHandoff ?? applyScoutWorkHandoff)(request, ctx.deps.resolveBrokerUrl()),
+    resolveSender: currentDirectory => resolveWorkSender(undefined, currentDirectory),
   });
 
   ctx.registerTool(

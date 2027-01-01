@@ -2,10 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { readAntigravitySessionRecords } from "@openscout/runtime";
+import { readAntigravitySessionRecords, type PermissionRefusal } from "@openscout/runtime";
 
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
-import { handleAntigravityPermissionHook, handleClaudePermissionHook, resolvePermissionHookBrokerUrl } from "./permission-hook.ts";
+import {
+  handleAntigravityPermissionHook, handleClaudePermissionHook, resolvePermissionHookBrokerUrl, RuntimeHttpError, sessionHasNoDialog,
+} from "./permission-hook.ts";
 
 const hook = JSON.stringify({
   hook_event_name: "PermissionRequest", session_id: "0f10496b", cwd: "/tmp/project", permission_mode: "default",
@@ -28,6 +30,8 @@ function runtime(replies: Array<unknown | Error>) {
       // A runtime that stops answering is given up on at once here; the hold itself is tested below.
       sleep: async () => undefined,
       maxUnreachableMs: 0,
+      // A terminal session, whatever runs this test.
+      env: { CLAUDE_CODE_ENTRYPOINT: "cli" } as NodeJS.ProcessEnv,
     },
   };
 }
@@ -122,6 +126,165 @@ describe("scout permission-hook claude", () => {
       const r = runtime([]);
       await handleClaudePermissionHook(raw, r.deps);
       expect(r.posts).toEqual([]); expect(r.out).toEqual([]);
+    }
+  });
+});
+
+/** The same runtime, asked by a headless session: a clock the retries move, and the notes the hook leaves. */
+function headless(replies: Array<unknown | Error>) {
+  const r = runtime(replies);
+  const clock = { now: 1_000 };
+  const spooled: PermissionRefusal[] = [];
+  return {
+    ...r, clock, spooled,
+    deps: {
+      ...r.deps, env: { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" } as NodeJS.ProcessEnv, sessionAlive: () => true,
+      now: () => clock.now, sleep: async (ms: number) => { clock.now += ms; }, maxUnreachableMs: 30_000,
+      spool: async (refusal: PermissionRefusal) => { spooled.push(refusal); },
+    },
+    decision: () => {
+      expect(r.out).toHaveLength(1);
+      return JSON.parse(r.out[0]!).hookSpecificOutput.decision as { behavior: string; message?: string; updatedPermissions?: unknown };
+    },
+  };
+}
+const REPORT = "Do not work around this. Carry on with what you can do without it, and name this refused call and its reason in your hand-back.";
+const away = (count: number) => Array.from({ length: count }, () => new Error("ECONNREFUSED"));
+
+describe("scout permission-hook claude, in a session with no dialog", () => {
+  test("Claude Code's entrypoint decides, then Scout's launch mark", () => {
+    expect(sessionHasNoDialog({ CLAUDE_CODE_ENTRYPOINT: "sdk-cli" })).toBe(true);
+    expect(sessionHasNoDialog({ CLAUDE_CODE_ENTRYPOINT: "sdk-ts", OPENSCOUT_PERMISSION_DIALOG: "none" })).toBe(true);
+    expect(sessionHasNoDialog({ OPENSCOUT_PERMISSION_DIALOG: "none" })).toBe(true);
+    // A terminal opened inside a Scout session inherits the mark and still has its dialog.
+    expect(sessionHasNoDialog({ CLAUDE_CODE_ENTRYPOINT: "cli", OPENSCOUT_PERMISSION_DIALOG: "none" })).toBe(false);
+    // Another application's session may show its own dialog.
+    expect(sessionHasNoDialog({ CLAUDE_CODE_ENTRYPOINT: "sdk-ts" })).toBe(false);
+    expect(sessionHasNoDialog({})).toBe(false);
+  });
+
+  test("an open that fails is tried again with the same key until the operator can answer", async () => {
+    const r = headless([...away(3), { requestId: "permission-1" }, { state: "open" }, { state: "decided", decision: "allow" }]);
+    await handleClaudePermissionHook(hook, r.deps);
+    const opens = r.posts.filter((post) => post.path === "/v1/permissions/native").map((post) => post.body as Record<string, unknown>);
+    expect(opens).toHaveLength(4);
+    expect(opens[0]).toMatchObject({ dialog: "none", requestKey: expect.stringMatching(/^claude:hook-/) });
+    expect(new Set(opens.map((body) => body.requestKey)).size).toBe(1);
+    expect(r.decision()).toEqual({ behavior: "allow" });
+    expect(r.spooled).toEqual([]);
+  });
+
+  test.each([
+    ["the runtime cannot be reached at all", away(50), "Scout's runtime could not be reached"],
+    ["the runtime goes away for good while the request is held", [{ requestId: "permission-1" }, { state: "open" }, ...away(50)], "Scout's runtime could not be reached"],
+    ["an older runtime keeps skipping the request", Array.from({ length: 50 }, () => ({ skipped: "no_live_session" })), "did not put this request in front of the operator"],
+    ["the runtime keeps closing the request", Array.from({ length: 50 }, (_, turn) => turn % 2 ? { state: "ended", reason: "The runtime stopped." } : { requestId: `permission-${turn}` }), "kept closing this request"],
+    ["the runtime rejects the request", [new RuntimeHttpError(413)], "rejected this permission request (HTTP 413)"],
+  ])("when %s, the call is denied with the reason and the operator gets a note", async (_why, replies, reason) => {
+    const r = headless(replies as Array<unknown | Error>);
+    await handleClaudePermissionHook(hook, r.deps);
+    const { behavior, message } = r.decision();
+    expect(behavior).toBe("deny");
+    expect(message).toContain(reason);
+    expect(message).toContain(REPORT);
+    expect(r.spooled).toEqual([{
+      harness: "claude", sessionId: "0f10496b", cwd: "/tmp/project", tool: "Bash", command: "rm -rf dist",
+      refusedBy: "scout", reason: expect.stringContaining(reason), at: r.clock.now,
+    }]);
+    expect(r.clock.now).toBeLessThan(45_000);
+  });
+
+  test("a request the runtime closed or forgot is opened again, and the hold goes on", async () => {
+    const r = headless([{ requestId: "permission-1" }, { state: "ended", reason: "The runtime stopped." }, new Error("ECONNREFUSED"),
+      { requestId: "permission-2" }, { state: "ended", reason: "Nothing waits on this request.", unknown: true },
+      { requestId: "permission-3" }, { state: "decided", decision: "allow" }]);
+    await handleClaudePermissionHook(hook, r.deps);
+    // A headless session never reads as waiting, so it is not asked as a reopen, which would need that.
+    expect(r.posts.some((post) => "reopen" in (post.body as object))).toBe(false);
+    expect(r.decision()).toEqual({ behavior: "allow" });
+  });
+
+  test("a denial tells the agent who refused and what to do next, and never which rule", async () => {
+    const operator = headless([{ requestId: "permission-1" }, { state: "decided", decision: "deny", reason: "The operator denied this from Scout." }]);
+    await handleClaudePermissionHook(hook, operator.deps);
+    expect(operator.decision()).toEqual({ behavior: "deny", message: `The operator denied this from Scout. Bash did not run. ${REPORT}` });
+    const rule = headless([{ decision: "deny", reason: "deny rule Bash(rm -rf:*)", rule: "Bash(rm -rf:*)" }]);
+    await handleClaudePermissionHook(hook, rule.deps);
+    expect(rule.decision().message).toBe(`The operator's Scout permission rules deny this call. Bash did not run. ${REPORT}`);
+    // The runtime made these decisions and reports them itself.
+    expect([...operator.spooled, ...rule.spooled]).toEqual([]);
+  });
+
+  test("a call past the runtime's body limit is sent shortened and marked", async () => {
+    const r = headless([{ requestId: "permission-1" }, { state: "decided", decision: "allow" }]);
+    await handleClaudePermissionHook(JSON.stringify({ ...JSON.parse(hook), tool_name: "Write",
+      tool_input: { file_path: "/tmp/project/big.txt", content: "é".repeat(300_000) } }), r.deps);
+    const body = r.posts[0]!.body as { truncated?: boolean; toolInput: { file_path: string; content: string } };
+    expect(body.truncated).toBe(true);
+    expect(body.toolInput.file_path).toBe("/tmp/project/big.txt");
+    expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThanOrEqual(64 * 1024);
+    expect(r.decision().behavior).toBe("allow");
+  });
+
+  test("input Scout cannot read is denied out loud; another event is not its business", async () => {
+    for (const raw of ["not json", JSON.stringify({ hook_event_name: "PermissionRequest", cwd: "/", tool_name: "Bash" })]) {
+      const r = headless([]);
+      await handleClaudePermissionHook(raw, r.deps);
+      expect(r.decision()).toMatchObject({ behavior: "deny", message: expect.stringContaining("could not read this permission request") });
+      expect(r.spooled).toHaveLength(1);
+    }
+    const other = headless([]);
+    await handleClaudePermissionHook(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "s", cwd: "/", tool_name: "Bash" }), other.deps);
+    expect(other.out).toEqual([]);
+  });
+
+  test("the call is answered just before Claude Code's own hook timeout", async () => {
+    const r = headless([{ requestId: "permission-1" }]);
+    const post = r.deps.post;
+    await handleClaudePermissionHook(hook, { ...r.deps, post: async <T,>(path: string, body: unknown): Promise<T> => {
+      if (!path.endsWith("/wait")) return post<T>(path, body);
+      r.clock.now += 8_000;
+      return { state: "open" } as T;
+    } });
+    expect(r.decision()).toMatchObject({ behavior: "deny", message: expect.stringContaining("Nobody answered this request") });
+    expect(r.clock.now).toBeLessThan(7 * 24 * 60 * 60_000);
+  });
+
+  test("a hold ends when the session that asked is gone", async () => {
+    const r = headless([{ requestId: "permission-1" }]);
+    let checks = 0;
+    await handleClaudePermissionHook(hook, { ...r.deps, sessionAlive: () => ++checks < 2 });
+    expect(r.posts).toHaveLength(1);
+    expect(r.out).toEqual([]);
+  });
+
+  test("a note that cannot be written does not swallow the denial", async () => {
+    const r = headless([new RuntimeHttpError(400)]);
+    await handleClaudePermissionHook(hook, { ...r.deps, spool: async () => { throw new Error("disk full"); } });
+    expect(r.decision().behavior).toBe("deny");
+  });
+
+  test("nothing but the runtime's own allow ever allows a call", async () => {
+    const answers: Array<unknown | Error> = [
+      new Error("ECONNREFUSED"), new RuntimeHttpError(500), new RuntimeHttpError(413), null, {}, [], "allow", { decision: "maybe" }, { requestId: "" }, { requestId: 7 },
+      { skipped: "defer" }, { skipped: "no_live_session" }, { skipped: "scout_managed" }, { skipped: "no_escalation" },
+    ];
+    const outcomes: Array<unknown | Error> = [
+      new Error("ECONNREFUSED"), new RuntimeHttpError(500), null, {}, { state: "ended" }, { state: "ended", unknown: true }, { state: "allow" },
+      { state: "decided" }, { state: "decided", decision: "ALLOW" }, { state: "decided", decision: "deny" }, { state: "ended", decision: "allow" },
+    ];
+    const cases = [
+      ...answers.map((reply) => (path: string) => path.endsWith("/wait") ? { state: "open" } : reply),
+      ...outcomes.map((reply) => (path: string) => path.endsWith("/wait") ? reply : { requestId: "permission-1" }),
+    ];
+    for (const reply of cases) {
+      const r = headless([]);
+      await handleClaudePermissionHook(hook, { ...r.deps, post: async <T,>(path: string): Promise<T> => {
+        const value = reply(path);
+        if (value instanceof Error) throw value;
+        return value as T;
+      } });
+      expect(r.decision().behavior).toBe("deny");
     }
   });
 });

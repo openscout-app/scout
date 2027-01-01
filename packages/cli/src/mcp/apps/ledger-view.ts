@@ -1,3 +1,4 @@
+import { workLink } from "./work-link.ts";
 import { ARROW, CHEV, coin, ctrl, noteHtml, type CoinMark } from "./coin.ts";
 import { isEnded, span, timeOf, type LedgerRow } from "./ledger-row.ts";
 import { esc, harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
@@ -21,7 +22,7 @@ export type LedgerView = {
 const hLabel = (r: LedgerRow) => r.harness === "scout" ? "Operator" : r.harness === "channel" ? "Channel" : harnessName(harnessKey(r.harness) ?? "") || r.harness;
 const actorOf = (r: LedgerRow) => { const t = r.actor === undefined ? r.name : r.actor; return t && t !== r.title ? t : r.project !== r.title ? r.project ?? null : null; };
 const openVerb = (r: LedgerRow) => (r.workUrl ? "Open work" : /\/sessions\//.test(r.followUrl ?? "") ? "Open session" : "Open conversation");
-const openWork = (r: LedgerRow, cls: string, body: string) => (r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `${openVerb(r)}: ${r.title}`, cls, body) : "");
+const openWork = (r: LedgerRow, cls: string, body: string) => (workLink(r) ? ctrl(`open:${r.key}`, `${openVerb(r)}: ${r.title}`, cls, body) : "");
 
 function status(r: LedgerRow): string {
   if (r.mark !== "waiting" && r.mark !== "part") return `<span class="l-quiet" title="${esc(r.status)}">${esc(r.status)}</span>`;
@@ -41,6 +42,7 @@ function detail(r: LedgerRow, v: LedgerView, now: number): string {
     + (lists ? `<div class="l-lists">${lists}</div>` : "")
     + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "")
     + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>`
+    + (r.mark === "waiting" && r.flightId && v.canCall && r.permission ? ctrl(`review:${r.flightId}`, "Review permission", "l-link l-main", "Review permission") : "")
     + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "")
     + openWork(r, "l-link l-main", `${openVerb(r)} ${ARROW}`) + "</footer></div>";
 }

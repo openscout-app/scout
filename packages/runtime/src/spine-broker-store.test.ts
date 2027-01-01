@@ -1017,4 +1017,42 @@ describe("SpineBrokerStore cached durable counts for /health", () => {
     expect(store.readDurableCounts().conversations).toBe(2);
     expect(countPasses).toBe(2);
   });
+
+  test("listActivityItems hydrates blob-backed large messages via hydrateMessageRow without crashing", async () => {
+    const dir = makeTempDir("scout-spine-large-activity-");
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_large_activity",
+      auxStore: null,
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge);
+
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    await store.commitEntries(conversationEntry("conv_la"), async () => {});
+    const largeBody = `Lead summary ${"x".repeat(100_000)}`;
+    await store.commitEntries(
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_large_blob",
+          conversationId: "conv_la",
+          actorId: "operator",
+          originNodeId: "node_large_activity",
+          class: "agent",
+          body: largeBody,
+          visibility: "private",
+          policy: "durable",
+          createdAt: 1_500,
+        },
+      },
+      async () => {},
+    );
+
+    const activity = await store.listActivityItems({ actorId: "operator", limit: 10 });
+    const item = activity.find((entry) => entry.messageId === "msg_large_blob");
+    expect(item).toBeDefined();
+    expect(item?.summary.startsWith("Lead summary xxx")).toBe(true);
+    expect(item?.summary.length).toBe(240);
+  });
 });

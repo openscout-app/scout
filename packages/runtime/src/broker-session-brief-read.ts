@@ -2,7 +2,8 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { codexTaskCompleteError } from "@openscout/agent-sessions";
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
+import { codexTaskCompleteError, unwrapAntigravityToolArgs } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import {
@@ -80,6 +81,13 @@ export type SessionBriefReadDeps = ObservedSessionReadDeps & {
   readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
   /** Optional persistent local swarm attribution store (cached incremental brief + FTS5). */
   attributionStore?: SessionAttributionStore | null;
+  /** Live pending permission prompts owned by the broker for a given native session ID. */
+  pendingPermissionsForSession?: (sessionId: string) => Array<{
+    id: string;
+    title: string;
+    detail: string | null;
+    text: string;
+  }>;
 };
 
 export class SessionBriefError extends Error {
@@ -259,11 +267,8 @@ function parseMaybeJsonObject(value: unknown): unknown {
 }
 
 function stripCodexHostDirectives(rawText: string): string {
-  const withoutCitations = rawText.replace(
-    /(^|\n)[ \t]*<oai-mem-citation>\s*[\s\S]*?<\/oai-mem-citation>[ \t]*(?=\n|$)/gu,
-    "\n",
-  );
-  return withoutCitations
+  // The brief also omits unknown host directives from its single-line preview.
+  return projectCodexAssistantText(rawText).text
     .split(/\r?\n/u)
     .filter((line) => !/^::[a-z][a-z0-9-]*\{.*\}$/u.test(line.trim()))
     .join("\n")
@@ -805,10 +810,36 @@ function extractHeadGoalAndTouches(
         }
       }
     } else if (harness === "antigravity") {
+      const stepIndex = typeof record.step_index === "number" && Number.isSafeInteger(record.step_index)
+        ? record.step_index
+        : null;
       if (!goal && record.type === "USER_INPUT" && record.source === "USER_EXPLICIT" && typeof record.content === "string") {
         const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|<ADDITIONAL_METADATA>|$)/u.exec(record.content);
         const text = (request?.[1] ?? record.content.split("<ADDITIONAL_METADATA>", 1)[0] ?? "").trim();
         if (text) goal = text;
+      } else if (includeTouches && record.type === "PLANNER_RESPONSE" && stepIndex !== null) {
+        const calls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
+        for (const [offset, call] of calls.entries()) {
+          if (!isRecord(call) || typeof call.name !== "string") continue;
+          const id = `ag:${stepIndex + offset + 1}`;
+          openHeadTools.set(id, {
+            ...classifyToolAction(call.name, unwrapAntigravityToolArgs(call.args), cwd),
+            id,
+            status: "running",
+            at: ts,
+          });
+        }
+      } else if (includeTouches && record.type === "GENERIC" && record.source === "MODEL" && stepIndex !== null) {
+        const id = `ag:${stepIndex}`;
+        const tracked = openHeadTools.get(id);
+        const exitCode = extractHeaderExitCode(record.content);
+        const failed = record.status === "ERROR" || (exitCode !== null && exitCode !== 0);
+        if (tracked && !failed) {
+          for (const touch of tracked.touchedPaths) {
+            recordTouchMapAdd(touchedMap, touch.path, touch.state, ts ?? tracked.at);
+          }
+        }
+        openHeadTools.delete(id);
       }
     }
 
@@ -1214,7 +1245,7 @@ export function projectTranscriptBrief(input: {
           for (const [offset, call] of calls.entries()) {
             if (!isRecord(call) || typeof call.name !== "string") continue;
             const callKey = `ag:${stepIndex + offset + 1}`;
-            pushAction(callKey, call.name, call.args, ts);
+            pushAction(callKey, call.name, unwrapAntigravityToolArgs(call.args), ts);
           }
         } else {
           turnOpen = false;
@@ -1557,7 +1588,19 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
           nowMs,
         });
       }
-      deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, projected.activity.state);
+      const livePermissions = deps.pendingPermissionsForSession?.(row.identity.nativeSessionId) ?? [];
+      const livePermissionBlockers = livePermissions.map((perm) =>
+        `Waiting on permission (${perm.id}): ${redactAndClip(perm.detail ?? perm.title ?? perm.text, 160)}`,
+      );
+      const mergedBlockers = [
+        ...livePermissionBlockers,
+        ...projected.blockers.filter((b) => !livePermissionBlockers.includes(b)),
+      ];
+      const effectiveActivity = livePermissionBlockers.length > 0
+        ? { ...projected.activity, state: "waiting_for_approval" as const }
+        : projected.activity;
+
+      deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, effectiveActivity.state);
       const workspace = await readWorkspace(projected.cwd);
 
       const body: ObservedSessionBrief = {
@@ -1567,13 +1610,13 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         title: redactAndClip(row.title, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
         cwd: projected.cwd,
         ...(projected.model ? { model: projected.model } : {}),
-        activity: projected.activity,
+        activity: effectiveActivity,
         workspace,
         goal: projected.goal,
         latestIntent: projected.latestIntent,
         recentActions: projected.recentActions,
         touchedFiles: projected.touchedFiles,
-        blockers: projected.blockers,
+        blockers: mergedBlockers,
         coverage: {
           transcriptBytes,
           headTailTruncated,

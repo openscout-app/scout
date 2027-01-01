@@ -520,10 +520,11 @@ export async function handleMachineAndMeshNodeRoute(ctx: BrokerRouteContext): Pr
 
     try {
       if (method === "GET" && url.pathname === "/v1/machines") {
-        // `?refresh=1` is the scan; the bare GET serves the cached roster so a
-        // polling page never drives the probes.
+        // A display reader can join the pass it saw in progress without
+        // forcing another discovery scan.
         const refresh = parseBooleanQueryParam(url.searchParams.get("refresh")) === true;
-        json(response, 200, await machines.list({ refresh }));
+        const wait = parseBooleanQueryParam(url.searchParams.get("wait")) === true;
+        json(response, 200, await machines.list({ refresh, wait }));
         return true;
       }
 
@@ -792,6 +793,7 @@ export async function handleMeshReceiverRoute(ctx: BrokerRouteContext): Promise<
         nativeSessionId?: string;
         harness?: string;
         projectPath?: string;
+        forkIfLive?: boolean;
       }>(request);
       const nativeSessionId = input?.nativeSessionId?.trim();
       if (!nativeSessionId) {
@@ -812,6 +814,7 @@ export async function handleMeshReceiverRoute(ctx: BrokerRouteContext): Promise<
         nativeSessionId,
         ...(input?.harness?.trim() ? { harness: input.harness.trim() } : {}),
         ...(input?.projectPath?.trim() ? { projectPath: input.projectPath.trim() } : {}),
+        ...(input?.forkIfLive === true ? { forkIfLive: true } : {}),
         ...(request.transportContext?.peer ? { peerKeyId: request.transportContext.peer.keyId } : {}),
       }));
     } catch (error) {

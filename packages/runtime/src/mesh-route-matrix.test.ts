@@ -104,6 +104,7 @@ describe("mesh route matrix", () => {
 
   test("permission decisions, request dismissals and receipt recovery remain machine-local", () => {
     expect(meshRouteTierFor("POST", "/v1/permissions/desktop")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/permissions/pending")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/permissions/decide")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/permissions/native")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/permissions/native/wait")).toBe("local");
@@ -185,10 +186,12 @@ describe("mesh route matrix", () => {
     }
     expect(counts.get("public")).toBe(4);
     expect(counts.get("observe")).toBe(4); // nodes, node-state, snapshot and invocation-stream
-    expect(counts.get("control")).toBe(37);
+    expect(counts.get("control")).toBe(38);
     expect(counts.get("guest")).toBe(9); // discovery, asks, and five mailbox routes
     expect(counts.get("scoped")).toBe(1);
-    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 55);
+    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 56);
+    expect(meshRouteTierFor("POST", "/v1/tail/files")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/tail/files")).toBe("control");
     expect(meshRouteTierFor("GET", "/v1/sessions/s1/control")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/sessions/s1/control")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/sessions/s1/control/hook-claim")).toBe("local");

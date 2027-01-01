@@ -3,6 +3,7 @@ import { askMachineNote } from "../../machine-context.ts";
 import { basename, resolve } from "node:path";
 
 import {
+  qualifyScoutSessionTarget,
   parseScoutComposerRouteTarget,
   flightCompletion,
   resolveRuntimeProfileFromTo,
@@ -71,6 +72,8 @@ function buildAmbiguousReceiptCandidates(
 
 export type ScoutAskHandler = (
   command: ScoutAskCommand,
+  /** Set by the serving transport, never by tool input. */
+  brokerUrl?: string,
 ) => Promise<ScoutAskReceipt>;
 
 function compactSenderContext(
@@ -325,6 +328,13 @@ function executionSessionForAsk(
   return undefined;
 }
 
+export function isExactSessionTargetInput(to: string | undefined): boolean {
+  const trimmed = to?.trim();
+  if (!trimmed) return false;
+  if (nativeSessionUuid(trimmed)) return true;
+  return parseScoutComposerRouteTarget(trimmed)?.kind === "session_id";
+}
+
 function renderedAskTarget(target: ScoutRouteTarget): string {
   switch (target.kind) {
     case "agent_id":
@@ -352,7 +362,10 @@ function renderedAskTarget(target: ScoutRouteTarget): string {
   }
 }
 
-function askTargetFor(to: string): ScoutRouteTarget | null {
+function askTargetFor(
+  to: string,
+  sessionQualifiers?: { host?: string; sessionProjectPath?: string; forkIfLive?: boolean },
+): ScoutRouteTarget | null {
   const sessionId = nativeSessionUuid(to);
   const parsed = parseScoutComposerRouteTarget(sessionId ? `session:${sessionId}` : to);
   if (!parsed) {
@@ -368,13 +381,8 @@ function askTargetFor(to: string): ScoutRouteTarget | null {
     return { kind: "target_handle", handle: parsed.handle, ...(parsed.value ? { value: parsed.value } : {}) };
   }
   if (parsed.kind === "session_id") {
-    return {
-      kind: "session_id",
-      sessionId: parsed.sessionId,
-      ...(parsed.harness ? { harness: parsed.harness } : {}),
-      ...(parsed.host ? { host: parsed.host } : {}),
-      ...(parsed.value ? { value: parsed.value } : {}),
-    };
+    const result = qualifyScoutSessionTarget(parsed, sessionQualifiers);
+    return result.ok ? result.target : null;
   }
   if (parsed.kind === "agent_label") {
     return { kind: "agent_label", label: parsed.label };
@@ -407,6 +415,8 @@ function isProjectRouteTarget(to: string): boolean {
 export function buildScoutAskRoute(input: {
   to: string;
   projectPath?: string;
+  sessionProjectPath?: string;
+  forkIfLive?: boolean;
   runtimeProfile?: string;
   existingHandle?: string;
   currentDirectory: string;
@@ -414,13 +424,14 @@ export function buildScoutAskRoute(input: {
   aliasScope?: import("@openscout/protocol").RouteAliasScope;
   host?: string;
 }): ScoutRouteTarget | null {
+  const host = input.host?.trim();
+  const isCloudHost = host?.toLowerCase() === "cloud";
   if (input.runtimeProfile) {
-    const host = input.host?.trim();
     const target = {
       kind: "runtime_profile" as const,
       profile: input.runtimeProfile,
       projectPath: host
-        ? (input.projectPath?.trim() || input.currentDirectory)
+        ? (input.projectPath?.trim() || (isCloudHost ? "cloud" : input.currentDirectory))
         : resolve(input.currentDirectory, input.projectPath?.trim() || "."),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
       ...(host ? { host } : {}),
@@ -437,13 +448,19 @@ export function buildScoutAskRoute(input: {
     return target;
   }
   if (input.projectPath) {
-    const host = input.host?.trim();
     const target = {
       kind: "project_path" as const,
       projectPath: input.projectPath,
       ...(host ? { host } : {}),
     };
     return target;
+  }
+  if (!input.to && isCloudHost && host) {
+    return {
+      kind: "project_path" as const,
+      projectPath: "cloud",
+      host,
+    };
   }
   if (!input.to) {
     return null;
@@ -457,16 +474,20 @@ export function buildScoutAskRoute(input: {
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
     };
   }
-  const parsedTarget = askTargetFor(input.to);
+  const parsedTarget = askTargetFor(input.to, {
+    host,
+    sessionProjectPath: input.sessionProjectPath,
+    forkIfLive: input.forkIfLive,
+  });
   const target = parsedTarget?.kind === "route_alias" && input.aliasScope
     ? { ...parsedTarget, scope: input.aliasScope }
     : parsedTarget;
   return target;
 }
 
-export const scoutAskHandler: ScoutAskHandler = async (command) => {
+export const scoutAskHandler: ScoutAskHandler = async (command, brokerUrl) => {
   try {
-    return await submitAsk(command);
+    return await submitAsk(command, brokerUrl);
   } catch (error) {
     if (!(error instanceof ScoutBrokerHttpError) || (!command.task?.ref && !command.task?.continue)) throw error;
     const code = error.status === 409 && (error.code === "task_followup_not_sent" || error.code === "task_followup_unauthorized")
@@ -479,18 +500,40 @@ export const scoutAskHandler: ScoutAskHandler = async (command) => {
   }
 };
 
-const submitAsk: ScoutAskHandler = async (command) => {
+const submitAsk: ScoutAskHandler = async (command, brokerUrl) => {
   const currentDirectory = command.currentDirectory ?? process.cwd();
+  const host = command.host?.trim() || undefined;
+  const isCloudHostTarget = host?.toLowerCase() === "cloud";
+  const rawTo = command.to?.trim() || "";
+  const isSessionTo = isExactSessionTargetInput(rawTo);
+  if (command.session === "fork" && !isSessionTo) {
+    return {
+      ok: false,
+      state: "failed",
+      ids: {},
+      error: {
+        code: "invalid_request",
+        message: "session=fork requires an exact session target (targetSessionId, session:<id>, or <nodeId>/<harness>/<id>).",
+      },
+    };
+  }
   if (command.task) validateTaskAsk(command.task, { to: command.to, channel: command.channel,
-    capability: !command.task?.continue && Boolean(command.projectPath || command.runtimeProfile || command.existingHandle),
-    execution: Boolean(command.harness || command.model || command.reasoningEffort || command.placement || command.executionMode || command.workload || command.sandbox || command.host || command.projectPath || command.runtimeProfile),
+    capability: !isSessionTo && !command.task?.continue && Boolean(command.projectPath || command.runtimeProfile || command.existingHandle),
+    execution: isSessionTo
+      ? Boolean(command.model || command.reasoningEffort || command.placement || command.executionMode || command.workload || command.sandbox || command.runtimeProfile || command.session === "new" || command.session === "fork" || command.workspace === "new_worktree")
+      : Boolean(command.harness || command.model || command.reasoningEffort || command.placement || command.executionMode || command.workload || command.sandbox || command.host || command.projectPath || command.runtimeProfile),
     relation: Boolean(command.relation), decisionImages: command.decisionImages?.length ?? 0 });
   if (command.completion || command.relation) {
     const target = command.to?.trim();
-    const exactTarget = target && (nativeSessionUuid(target) || /^(id|session):[^\s]+$/.test(target));
-    if (!exactTarget || command.projectPath || command.runtimeProfile || command.existingHandle
+    const parsedCompletionTarget = target ? parseScoutComposerRouteTarget(nativeSessionUuid(target) ? `session:${target}` : target) : null;
+    const exactLocalTarget = Boolean(
+      target
+      && (nativeSessionUuid(target) || /^(id|session):[^\s]+$/.test(target))
+      && !(parsedCompletionTarget?.kind === "session_id" && parsedCompletionTarget.host),
+    );
+    if (!exactLocalTarget || command.projectPath || command.sessionProjectPath || command.runtimeProfile || command.existingHandle
       || command.host || command.aliasScope || command.harness || command.model || command.reasoningEffort
-      || command.placement || command.executionMode || command.workload || command.sandbox || command.workspace === "new_worktree" || command.session === "new") {
+      || command.placement || command.executionMode || command.workload || command.sandbox || command.workspace === "new_worktree" || command.session === "new" || command.session === "fork") {
       return { ok: false, state: "failed", ids: {}, error: { code: "invalid_request",
         message: "Explicit completion requires an exact local id:<agent> or session:<id> target without launch options." } };
     }
@@ -499,11 +542,10 @@ const submitAsk: ScoutAskHandler = async (command) => {
         message: "Explicit completion asks require a stable requestId; reuse it when retrying." } };
     }
   }
-  const host = command.host?.trim() || undefined;
-  const rawTo = command.to?.trim() || "";
   const rawRuntimeProfile = command.runtimeProfile?.trim() || "";
   const promotedProfile =
     !rawRuntimeProfile
+    && !isSessionTo
     && !command.completion
     && !command.relation
     && !command.aliasScope
@@ -511,7 +553,21 @@ const submitAsk: ScoutAskHandler = async (command) => {
       : null;
   const requestedTo = promotedProfile ? "" : rawTo;
   const requestedRuntimeProfile = rawRuntimeProfile || promotedProfile || "";
-  if (host && !command.projectPath?.trim() && !requestedRuntimeProfile && !command.task?.continue) {
+  if (isSessionTo && host && !isCloudHostTarget) {
+    const parsedSession = parseScoutComposerRouteTarget(nativeSessionUuid(requestedTo) ? `session:${requestedTo}` : requestedTo);
+    if (parsedSession?.kind === "session_id") {
+      const merged = qualifyScoutSessionTarget(parsedSession, { host });
+      if (!merged.ok) {
+        return {
+          ok: false,
+          state: "failed",
+          ids: {},
+          error: { code: "invalid_request", message: merged.message },
+        };
+      }
+    }
+  }
+  if (host && !isCloudHostTarget && !isSessionTo && !command.projectPath?.trim() && !requestedRuntimeProfile && !command.task?.continue) {
     return {
       ok: false,
       state: "failed",
@@ -522,20 +578,34 @@ const submitAsk: ScoutAskHandler = async (command) => {
       },
     };
   }
-  if (host && (requestedTo || command.existingHandle?.trim())) {
+  if (host && ((requestedTo && (!isSessionTo || isCloudHostTarget)) || command.existingHandle?.trim())) {
     return {
       ok: false,
       state: "failed",
       ids: {},
       error: {
         code: "invalid_request",
-        message: `--on ${host} starts a fresh session from --project; it does not combine with --to or a handle.`,
+        message: isCloudHostTarget
+          ? "--on cloud starts a fresh cloud session; it does not combine with --to or a handle."
+          : `--on ${host} starts a fresh session from --project; it does not combine with --to or a handle.`,
       },
     };
   }
+  const rawSessionProjectHint = isSessionTo
+    ? (command.sessionProjectPath?.trim() || command.projectPath?.trim() || undefined)
+    : undefined;
+  const resolvedSessionProjectPath = rawSessionProjectHint
+    ? ((host || (parseScoutComposerRouteTarget(nativeSessionUuid(requestedTo) ? `session:${requestedTo}` : requestedTo) as { host?: string } | null)?.host)
+      ? rawSessionProjectHint
+      : resolveAskProjectPath(rawSessionProjectHint, currentDirectory))
+    : undefined;
   // A path on another machine is that machine's to resolve: `~` and relative
   // segments mean nothing here, so it travels exactly as typed.
-  const commandProjectPath = host
+  const commandProjectPath = isSessionTo
+    ? undefined
+    : isCloudHostTarget
+    ? (command.projectPath?.trim() || "cloud")
+    : host
     ? (command.projectPath?.trim() || (requestedRuntimeProfile ? currentDirectory : undefined))
     : resolveAskProjectPath(
       command.projectPath,
@@ -592,6 +662,8 @@ const submitAsk: ScoutAskHandler = async (command) => {
   const target = taskTarget ?? buildScoutAskRoute({
     to: requestedTo,
     projectPath: targetProjectPath,
+    sessionProjectPath: resolvedSessionProjectPath,
+    forkIfLive: isSessionTo && command.session === "fork",
     runtimeProfile: requestedRuntimeProfile,
     existingHandle: requestedExistingHandle,
     currentDirectory,
@@ -655,13 +727,13 @@ const submitAsk: ScoutAskHandler = async (command) => {
     ...(command.sandbox ? { executionSandbox: command.sandbox } : {}),
     executionSource: command.executionSource,
     crewRole: command.crewRole,
-    executionSession: executionSessionForAsk(host ? command.session ?? "new" : command.session),
+    executionSession: executionSessionForAsk(host && !isSessionTo ? command.session ?? "new" : command.session),
     workspace: command.workspace,
     senderContext,
     projectAgent,
     currentDirectory,
     source: command.source ?? "scout-ask",
-  });
+  }, brokerUrl);
 
   return buildScoutAskReceipt({
     target: resolvedTarget,

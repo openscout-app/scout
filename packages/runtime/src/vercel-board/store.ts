@@ -1,4 +1,4 @@
-import type { VercelBoardPlanLineage } from "@openscout/protocol";
+import { VERCEL_BOARD_LABELS, type ScoutDeliverRequest, type VercelBoardPlanLineage } from "@openscout/protocol";
 import type { ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
 import { VERCEL_BOARD_ROOM_ROUTER_SQL } from "./schema.js";
 
@@ -81,20 +81,47 @@ const ACTIVE_CUSTODY: VercelBoardCustodyState[] = ["claiming", "claim_unknown", 
 
 export type VercelBoardDeclaredRole = { agentId: string; role: string; declaredBy: string; declaredAt: number };
 
+/** One notice to a plan's lead. It is saved before it is sent, so every retry sends the same request. */
+export interface VercelBoardPendingNotice {
+  /** The lead it addresses. It is never sent to anyone else. */
+  lead: string;
+  /** The last event it covers: where the cursor goes once the runtime takes it. */
+  through: number;
+  request: ScoutDeliverRequest & { requestId: string };
+  /** The runtime recorded that it did not take this request. Sending it again only replays that answer. */
+  refused?: boolean;
+  /** The operator named a lead, the same one or another, after this was written. */
+  reassigned?: boolean;
+}
+
 /** A plan the lead loop follows. */
 export interface VercelBoardLeadRow {
   planId: string;
   channel: string;
   lead: string | null;
   lineage: VercelBoardPlanLineage | null;
+  /** Direct edits only. Notices, task progress and confirmations leave these alone. */
+  leadRevision: number;
+  lineageRevision: number;
   cursor: number;
   done: boolean;
   lastNoticeAt: number | null;
   lastError: string | null;
   createdAt: number;
+  pending: VercelBoardPendingNotice | null;
 }
+type LeadSql = {
+  plan_id: string; channel: string; lead: string | null; lineage_json: string | null; pending_json: string | null; cursor: number; done: number;
+  lead_revision: number; lineage_revision: number;
+  last_notice_at: number | null; last_error: string | null; created_at: number;
+};
+type LeadPatch = { cursor?: number; done?: boolean; lastNoticeAt?: number; lastError?: string | null; pending?: VercelBoardPendingNotice | null };
+const LEAD_COLUMNS = "plan_id, channel, lead, lineage_json, pending_json, lead_revision, lineage_revision, cursor, done, last_notice_at, last_error, created_at";
 
 export type PlanFollow = Pick<VercelBoardLeadRow, "planId" | "channel" | "lead" | "cursor"> & {
+  /** Saved with the original post. Older outbox rows have neither revision. */
+  leadRevision?: number;
+  lineageRevision?: number;
   lineage?: VercelBoardPlanLineage | null;
 };
 
@@ -106,6 +133,17 @@ function parseLineageJson(raw: string | null | undefined): VercelBoardPlanLineag
   } catch {
     return null;
   }
+}
+
+function leadRow(row: LeadSql): VercelBoardLeadRow {
+  const pending = row.pending_json ? JSON.parse(row.pending_json) as VercelBoardPendingNotice : null;
+  return {
+    planId: row.plan_id, channel: row.channel, lead: row.lead, lineage: parseLineageJson(row.lineage_json), cursor: row.cursor, done: row.done === 1,
+    leadRevision: row.lead_revision, lineageRevision: row.lineage_revision,
+    lastNoticeAt: row.last_notice_at, lastError: row.last_error, createdAt: row.created_at,
+    // An older build moves the cursor and leaves this column alone: a notice behind the cursor is over.
+    pending: pending && pending.through > row.cursor ? pending : null,
+  };
 }
 
 export class VercelBoardStore {
@@ -223,36 +261,31 @@ export class VercelBoardStore {
     return rows;
   }
 
-  /** Record that an agent takes a role on a connection. Declaring twice keeps the first time. */
-  /** Follow a plan. A plan followed already keeps its cursor; a named lead or lineage fills in. */
-  followPlan(row: { connectionId: string; planId: string; channel: string; lead: string | null; lineage?: VercelBoardPlanLineage | null; cursor: number }): void {
-    const at = this.now();
-    const lineageJson = row.lineage ? JSON.stringify(row.lineage) : null;
+  /** Called inside the outbox transaction. Confirmation can arrive after a handoff or a clear. */
+  private followPlan(row: PlanFollow & { connectionId: string }): void {
+    const current = this.plan(row.connectionId, row.planId);
+    // Values alone miss a handoff away and back. Older rows without a
+    // revision conservatively defer to the assignment already on file.
+    const lead = current && current.leadRevision !== row.leadRevision ? current.lead : row.lead;
+    const lineage = current?.lineage && row.lineage
+      ? current.lineageRevision === row.lineageRevision
+        ? { ...current.lineage, ...row.lineage }
+        : { ...row.lineage, ...current.lineage }
+      : row.lineage;
+    const lineageJson = lineage ? JSON.stringify(lineage) : null;
     this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)
       ON CONFLICT (connection_id, plan_id) DO UPDATE SET
         lead = COALESCE(excluded.lead, vercel_board_leads.lead),
         lineage_json = COALESCE(excluded.lineage_json, vercel_board_leads.lineage_json),
         done = 0,
         updated_at = excluded.updated_at`)
-      .run(row.connectionId, row.planId, row.channel, row.lead, lineageJson, row.cursor, at);
+      .run(row.connectionId, row.planId, row.channel, lead, lineageJson, row.cursor, this.now());
   }
 
   /** One plan this connection follows, or null if not yet tracked. */
   plan(connectionId: string, planId: string): VercelBoardLeadRow | null {
-    const row = this.database.query<{ plan_id: string; channel: string; lead: string | null; lineage_json?: string | null; cursor: number; done: number; last_notice_at: number | null; last_error: string | null; created_at: number }>(
-      "SELECT * FROM vercel_board_leads WHERE connection_id = ?1 AND plan_id = ?2").get(connectionId, planId);
-    if (!row) return null;
-    return {
-      planId: row.plan_id,
-      channel: row.channel,
-      lead: row.lead,
-      lineage: parseLineageJson(row.lineage_json),
-      cursor: row.cursor,
-      done: row.done === 1,
-      lastNoticeAt: row.last_notice_at,
-      lastError: row.last_error,
-      createdAt: row.created_at,
-    };
+    const row = this.database.query<LeadSql>(`SELECT ${LEAD_COLUMNS} FROM vercel_board_leads WHERE connection_id = ?1 AND plan_id = ?2`).get(connectionId, planId);
+    return row ? leadRow(row) : null;
   }
 
   /** Attach, migrate, or clear a plan's lead and/or merge factual lineage fields. */
@@ -266,14 +299,16 @@ export class VercelBoardStore {
   }): VercelBoardLeadRow {
     const existing = this.plan(input.connectionId, input.planId);
     const at = this.now();
+    const named = input.lead !== undefined;
+    const annotated = input.lineage !== undefined;
     if (!existing) {
       const channel = input.channel!;
       const lead = input.lead ?? null;
       const lineageJson = input.lineage ? JSON.stringify(input.lineage) : null;
       const cursor = input.initialCursor ?? 0;
-      this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)`)
-        .run(input.connectionId, input.planId, channel, lead, lineageJson, cursor, at);
+      this.database.query(`INSERT INTO vercel_board_leads (connection_id, plan_id, channel, lead, lineage_json, cursor, done, created_at, updated_at, lead_revision, lineage_revision)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7, ?8, ?9)`)
+        .run(input.connectionId, input.planId, channel, lead, lineageJson, cursor, at, Number(named), Number(annotated));
       return this.plan(input.connectionId, input.planId)!;
     }
     const nextLead = input.lead !== undefined ? input.lead : existing.lead;
@@ -281,40 +316,66 @@ export class VercelBoardStore {
       ? { ...(existing.lineage ?? {}), ...input.lineage }
       : existing.lineage;
     const lineageJson = mergedLineage ? JSON.stringify(mergedLineage) : null;
-    const clearError = input.lead !== undefined && input.lead !== existing.lead;
+    // Naming a lead answers a refusal, even with the same lead: the notice it left may be written again.
+    const pending = existing.pending && named ? { ...existing.pending, reassigned: true } : existing.pending;
     this.database.query(`UPDATE vercel_board_leads
-      SET lead = ?3, lineage_json = ?4, last_error = ?5, updated_at = ?6
+      SET lead = ?3, lineage_json = ?4, last_error = ?5, pending_json = ?6, updated_at = ?7,
+          lead_revision = lead_revision + ?8, lineage_revision = lineage_revision + ?9
       WHERE connection_id = ?1 AND plan_id = ?2`)
-      .run(input.connectionId, input.planId, nextLead, lineageJson, clearError ? null : existing.lastError, at);
+      .run(input.connectionId, input.planId, nextLead, lineageJson, named ? null : existing.lastError,
+        pending && JSON.stringify(pending), at, Number(named), Number(annotated));
     return this.plan(input.connectionId, input.planId)!;
+  }
+
+  /** A finished plan can gain tasks. Keep its cursor, and only reopen it for newer events on its own roots. */
+  reopenPlansWithUnreadEvents(connectionId: string, taskIds?: string[]): void {
+    const filter = taskIds ? "AND e.task_id IN (SELECT value FROM json_each(?2))" : "";
+    this.database.query(`UPDATE vercel_board_leads AS p SET done = 0
+      FROM vercel_board_task_events e JOIN vercel_board_messages m
+        ON m.connection_id = e.connection_id AND m.message_id = e.task_id
+      WHERE p.connection_id = ?1 AND p.done = 1 AND e.connection_id = p.connection_id AND e.rowid > p.cursor
+        AND m.origin = 'scout' AND json_extract(m.labels_json, '$."${VERCEL_BOARD_LABELS.plan}"') = p.plan_id ${filter}`)
+      .run(connectionId, ...(taskIds ? [JSON.stringify(taskIds)] : []));
   }
 
   /** The plans a connection follows, newest first. */
   plans(connectionId: string): VercelBoardLeadRow[] {
-    return this.database.query<{ plan_id: string; channel: string; lead: string | null; lineage_json?: string | null; cursor: number; done: number; last_notice_at: number | null; last_error: string | null; created_at: number }>(
-      "SELECT * FROM vercel_board_leads WHERE connection_id = ?1 ORDER BY created_at DESC, rowid DESC").all(connectionId)
-      .map(row => ({
-        planId: row.plan_id,
-        channel: row.channel,
-        lead: row.lead,
-        lineage: parseLineageJson(row.lineage_json),
-        cursor: row.cursor,
-        done: row.done === 1,
-        lastNoticeAt: row.last_notice_at,
-        lastError: row.last_error,
-        createdAt: row.created_at,
-      }));
+    return this.database.query<LeadSql>(`SELECT ${LEAD_COLUMNS} FROM vercel_board_leads WHERE connection_id = ?1 ORDER BY created_at DESC, rowid DESC`)
+      .all(connectionId).map(leadRow);
   }
 
-  updatePlan(connectionId: string, planId: string, patch: { cursor?: number; done?: boolean; lastNoticeAt?: number; lastError?: string | null }): void {
+  updatePlan(connectionId: string, planId: string, patch: LeadPatch): void {
     const sets: string[] = [];
     const values: (string | number | null)[] = [];
     if (patch.cursor !== undefined) { sets.push(`cursor = ?${values.length + 3}`); values.push(patch.cursor); }
     if (patch.done !== undefined) { sets.push(`done = ?${values.length + 3}`); values.push(patch.done ? 1 : 0); }
     if (patch.lastNoticeAt !== undefined) { sets.push(`last_notice_at = ?${values.length + 3}`); values.push(patch.lastNoticeAt); }
     if (patch.lastError !== undefined) { sets.push(`last_error = ?${values.length + 3}`); values.push(patch.lastError); }
+    if (patch.pending !== undefined) { sets.push(`pending_json = ?${values.length + 3}`); values.push(patch.pending && JSON.stringify(patch.pending)); }
     sets.push(`updated_at = ?${values.length + 3}`); values.push(this.now());
     this.database.query(`UPDATE vercel_board_leads SET ${sets.join(", ")} WHERE connection_id = ?1 AND plan_id = ?2`).run(connectionId, planId, ...values);
+  }
+
+  /** Update a plan only if its lead, cursor and notice are still the ones that were read. False: something else moved it. */
+  updatePlanAsRead(connectionId: string, read: VercelBoardLeadRow, patch: LeadPatch): boolean {
+    return this.database.transaction(() => {
+      const row = this.plan(connectionId, read.planId);
+      if (!row || row.lead !== read.lead || row.leadRevision !== read.leadRevision
+        || row.cursor !== read.cursor || row.pending?.request.requestId !== read.pending?.request.requestId) return false;
+      this.updatePlan(connectionId, read.planId, patch);
+      return true;
+    })();
+  }
+
+  /** Record the runtime's answer to a notice. Taken moves the cursor past it in the same write; a refusal keeps it, with the reason. */
+  settleNotice(connectionId: string, planId: string, requestId: string, refusal?: string): void {
+    this.database.transaction(() => {
+      const pending = this.plan(connectionId, planId)?.pending;
+      if (pending?.request.requestId !== requestId) return;
+      this.updatePlan(connectionId, planId, refusal === undefined
+        ? { cursor: pending.through, pending: null, lastNoticeAt: this.now(), lastError: null }
+        : { pending: { ...pending, refused: true }, lastError: refusal });
+    })();
   }
 
   declareRole(connectionId: string, agentId: string, role: string, declaredBy: string): void {

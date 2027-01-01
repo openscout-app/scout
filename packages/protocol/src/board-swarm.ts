@@ -119,6 +119,38 @@ export interface WorkTaskCheckpoint {
   requestSha256?: string;
 }
 
+/** A single published checkpoint. No raw commands, file names, logs or session metadata. */
+export interface WorkVerificationPass {
+  checkpointId: string;
+  at: number;
+  headCommit: string | null;
+  /** The revision the recorder observed, which can differ from the published head. */
+  revision: string | null;
+  status: "unchecked" | "invalid" | "unbound" | "failed" | "passed";
+  total: number;
+  failed: number;
+  unbound: number;
+}
+
+/** Latest first. Only the selected checkpoint carries check details, even on long tasks. */
+export interface WorkVerification {
+  schema: "scout.work-verification/v1";
+  workId: string;
+  title?: string;
+  asOf: number;
+  laneHeadCommit: string | null;
+  /** Explicit selections survive a host restoring only the tool result. */
+  pinned?: boolean;
+  history: WorkVerificationPass[];
+  selected: (WorkVerificationPass & {
+    checkedAt: number | null;
+    dirty: boolean;
+    checks: { label: string; exitCode: number; durationMs: number; bound: boolean }[];
+  }) | null;
+  /** A clean check of an earlier publication never vouches for a newer one. */
+  basis: "latest" | "earlier" | "different_head" | "unknown" | "unverified";
+}
+
 export interface WorkUpstreamContext {
   workId: string;
   title: string;

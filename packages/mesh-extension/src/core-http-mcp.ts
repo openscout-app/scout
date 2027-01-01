@@ -1,3 +1,4 @@
+import { nativeSessionUuid, qualifyScoutSessionTarget, type ScoutRouteTarget } from '@openscout/protocol';
 import { RUN_CONTRACT_SCHEMA, parseRunContractInput, TaskClosedError, validateTaskAsk, validateTaskReply, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY } from "@openscout/protocol";
 import { principalSchema } from "./identity.ts";
 import { labelBrief, labelFeed, matchingLabelWorks } from "./label-views.ts";
@@ -18,6 +19,28 @@ const pick = (input: Record<string, any>, names: string[]) => Object.fromEntries
 /** Safe caller-facing diagnostic error surfaced directly through MCP tool responses. */
 export class CoreToolUserError extends Error {
   constructor(message: string) { super(message); this.name = 'CoreToolUserError'; }
+}
+
+/** Exact session input must never fall through to a project launch or a new profile. */
+function exactAskSession(a: Record<string, any>) {
+  const id = a.targetSessionId?.trim().replace(/^session:/i, '') || nativeSessionUuid(a.to);
+  const parsed = parseScoutComposerRouteTarget(id ? `session:${id}` : a.to ?? '');
+  if (parsed?.kind !== 'session_id') {
+    if (a.targetSessionId) throw new CoreToolUserError('invalid session target');
+    if (a.session === 'fork') throw new CoreToolUserError('session=fork requires an exact session target');
+    return undefined;
+  }
+  if ((a.to && a.targetSessionId) || a.targetAgentId || a.targetLabel || a.profile || a.on?.trim().toLowerCase() === 'cloud') {
+    throw new CoreToolUserError('an exact session cannot be combined with another target, profile or cloud launch');
+  }
+  const result = qualifyScoutSessionTarget(parsed, {
+    host: a.on, sessionProjectPath: a.projectPath, forkIfLive: a.session === 'fork',
+  });
+  if (!result.ok) throw new CoreToolUserError(result.message);
+  if ((a.completion || a.relation || a.runContract) && (result.target.host || result.target.forkIfLive)) {
+    throw new CoreToolUserError('completion and contracted asks require a local target without a fork');
+  }
+  return result.target;
 }
 
 const PROMPT_FIELDS = new Set(['systemPrompt', 'system_prompt', 'prompt', 'instructions', 'persona', 'system']);
@@ -612,8 +635,14 @@ export class CoreHttpAdapter {
         a.projectPath = project;
       }
       const task = { version: 1, ...pick(a, ['operator','ref','continue','cancel','steer','fyi','notify','defaultAction','options','permission','because','skill','window','subject']) } as import('@openscout/protocol').ScoutTaskAsk;
-      validateTaskAsk(task, { to: a.to ?? a.targetSessionId, channel: a.channel, capability: !a.continue && Boolean(a.projectPath || a.profile),
-        execution: Boolean(a.harness || a.model || a.reasoningEffort || a.on || a.runtime || a.placement || a.projectPath), relation: Boolean(a.relation) });
+      const session = exactAskSession(a);
+      validateTaskAsk(task, {
+        to: a.to ?? a.targetSessionId, channel: a.channel, relation: Boolean(a.relation),
+        capability: !session && !a.continue && Boolean(a.projectPath || a.profile),
+        execution: Boolean(a.model || a.reasoningEffort || a.runtime || a.placement || (session
+          ? a.session === 'fork' || a.session === 'new' || a.workspace === 'new_worktree'
+          : a.harness || a.on || a.projectPath)),
+      });
       const node = await request('/v1/node');
       if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`runtime requires ${SCOUT_TASKS_CAPABILITY}`);
       if (a.image) throw new Error('image paths are host-local; submit inline evidence through a local Scout client');
@@ -633,13 +662,16 @@ export class CoreHttpAdapter {
         }
       }
       a.requestId ??= `ask-${randomUUID()}`;
-      if (a.on && !a.continue && (!a.projectPath || a.to || a.targetSessionId || a.profile)) throw new Error('on requires projectPath and cannot combine with an exact target or profile');
+      if (!session && a.on && !a.continue && (!a.projectPath || a.to || a.targetSessionId || a.profile)) throw new Error('on requires projectPath and cannot combine with an exact target or profile');
       if (a.continue && (a.on || a.projectPath)) task.successor = { host: a.on, projectPath: a.projectPath };
-      let target = a.ref || a.continue ? { kind: 'binding_ref', ref: a.ref ?? a.continue } : operator ? { kind: 'agent_id', agentId: 'operator' } : a.targetAgentId ? { kind: 'agent_id', agentId: a.targetAgentId }
-        : a.targetSessionId ? { kind: 'session_id', sessionId: a.targetSessionId }
-        : a.projectPath ? { kind: 'project_path', projectPath: a.projectPath, ...(a.on ? { host: a.on } : {}) }
-        : parseScoutComposerRouteTarget(a.to ?? a.targetLabel ?? (a.channel ? `channel:${a.channel}` : ''));
-      if (a.profile && a.projectPath) target = { kind: 'runtime_profile', profile: a.profile, projectPath: a.projectPath };
+      let target: ScoutRouteTarget | null;
+      if (a.ref || a.continue) target = { kind: 'binding_ref', ref: a.ref ?? a.continue };
+      else if (operator) target = { kind: 'agent_id', agentId: 'operator' };
+      else if (a.targetAgentId) target = { kind: 'agent_id', agentId: a.targetAgentId };
+      else if (session) target = session;
+      else if (a.profile && a.projectPath) target = { kind: 'runtime_profile', profile: a.profile, projectPath: a.projectPath };
+      else if (a.projectPath) target = { kind: 'project_path', projectPath: a.projectPath, ...(a.on ? { host: a.on } : {}) };
+      else target = parseScoutComposerRouteTarget(a.to ?? a.targetLabel ?? (a.channel ? `channel:${a.channel}` : ''));
       if (!target) throw new Error('one explicit target or project is required');
       if ((a.completion || a.relation) && (!a.requestId || !['agent_id','session_id'].includes(target.kind))) throw new Error('completion requires requestId and an exact target');
       let execution = pick(a,['harness','model','reasoningEffort','placement']);

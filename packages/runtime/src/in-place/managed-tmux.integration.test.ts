@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createBrokerDaemonTestHarness } from "../test-helpers/broker-daemon-harness.test.js";
 import type { RuntimeRegistrySnapshot } from "../registry.js";
 import { deliverInPlace, type DeliverInPlaceDeps } from "./deliver.js";
@@ -6,9 +9,21 @@ import { deliverInPlace, type DeliverInPlaceDeps } from "./deliver.js";
 const broker = createBrokerDaemonTestHarness();
 
 test("direct input finds a managed tmux endpoint by native and Scout session id", async () => {
-  const { baseUrl, nodeId } = await broker.startBroker({ devInstance: true });
   const session = "session-managed-test";
   const native = "89f2414e-4aae-4210-9aef-01838f30bdd6";
+  // Startup can check session liveness between registering the endpoint and reading it.
+  const root = mkdtempSync(join(tmpdir(), "scout-managed-tmux-"));
+  const bin = join(root, "bin");
+  broker.writeFakeTmuxBin(bin);
+  const { baseUrl, nodeId } = await broker.startBroker({
+    devInstance: true,
+    controlHome: root,
+    env: {
+      PATH: `${bin}:${process.env.PATH}`,
+      OPENSCOUT_TMUX_BIN: join(bin, "tmux"),
+      OPENSCOUT_FAKE_TMUX_SESSION: session,
+    },
+  });
   await broker.postJson(baseUrl, "/v1/actors", {
     id: session, kind: "session", displayName: "Worker", labels: [], metadata: { cardless: true },
   });

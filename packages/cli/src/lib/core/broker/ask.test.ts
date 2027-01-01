@@ -119,6 +119,16 @@ describe("buildScoutAskRoute", () => {
     expect(route(id.slice(0, 8))?.kind).toBe("agent_label");
   });
 
+  test("an opaque native id keeps its @ even when the caller supplies a separate host", () => {
+    const input = { to: "session:tmux@pane", currentDirectory: "." };
+    expect(buildScoutAskRoute(input)).toEqual({
+      kind: "session_id", sessionId: "tmux@pane", value: input.to,
+    });
+    expect(buildScoutAskRoute({ ...input, host: "build-host" })).toMatchObject({
+      kind: "session_id", sessionId: "tmux@pane", host: "build-host",
+    });
+  });
+
   test("routes a copied session address to that exact host-scoped session", () => {
     expect(buildScoutAskRoute({
       to: "sess.6773faf3c863ce885044@arts-mini",
@@ -252,6 +262,59 @@ describe("buildScoutAskReceipt", () => {
       profile: "opus",
       projectPath: "/tmp/local-checkout",
       host: "peer-box",
+    });
+  });
+
+  test("buildScoutAskRoute allows host: 'cloud' without requiring a local projectPath", () => {
+    expect(buildScoutAskRoute({
+      to: "",
+      host: "cloud",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "project_path",
+      projectPath: "cloud",
+      host: "cloud",
+    });
+
+    expect(buildScoutAskRoute({
+      to: "",
+      host: "CLOUD",
+      projectPath: "my-cloud-env",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "project_path",
+      projectPath: "my-cloud-env",
+      host: "CLOUD",
+    });
+
+    expect(buildScoutAskRoute({
+      to: "",
+      runtimeProfile: "opus",
+      host: "cloud",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "runtime_profile",
+      profile: "opus",
+      projectPath: "cloud",
+      host: "cloud",
+    });
+  });
+
+  test("buildScoutAskRoute resolves canonical <nodeId>/<harness>/<sessionId> refs with host, sessionProjectPath, and forkIfLive", () => {
+    expect(buildScoutAskRoute({
+      to: "peer-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      sessionProjectPath: "/Users/dev/site",
+      forkIfLive: true,
+      host: "peer-box",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "session_id",
+      sessionId: "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      harness: "claude",
+      host: "peer-box-openscout",
+      projectPath: "/Users/dev/site",
+      forkIfLive: true,
+      value: "session:claude:5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38@peer-box-openscout",
     });
   });
 });

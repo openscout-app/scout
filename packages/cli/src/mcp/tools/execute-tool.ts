@@ -8,7 +8,7 @@ type ExecuteErrorBody = { ok: false; error: string; message?: string; field?: st
 export interface ExecuteToolDeps {
   resolveBrokerUrl: () => string;
   /** The caller's sender id, resolved per call. */
-  resolveRequesterId: (currentDirectory?: string) => Promise<string>;
+  resolveRequesterId: (currentDirectory: string | undefined, op: string) => Promise<string>;
   request?: <T>(
     brokerUrl: string,
     path: string,
@@ -71,7 +71,7 @@ export function registerExecuteTool(server: McpServer, deps: ExecuteToolDeps): v
         const catalog = await request<ExecuteCatalog>(brokerUrl, "/v1/execute", { method: "GET", signal: AbortSignal.timeout(10_000) });
         return { content: text(catalogText(catalog)), structuredContent: { ok: true, ...catalog } };
       }
-      const requesterId = await deps.resolveRequesterId(input.currentDirectory);
+      const requesterId = await deps.resolveRequesterId(input.currentDirectory, input.op);
       const result = await request<ExecuteResult | ExecuteErrorBody>(brokerUrl, "/v1/execute", {
         method: "POST",
         body: {

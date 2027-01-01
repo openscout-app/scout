@@ -2,6 +2,7 @@ import {
   type AgentBrokerFeed,
   type AgentEndpoint,
   type FlightRecord,
+  type FlightWaitingOn,
   type InvocationRequest,
   isScoutRendezvousFailureResponse,
   SCOUT_RENDEZVOUS_MAX_WAIT_MS,
@@ -70,6 +71,7 @@ export type ScoutFlightRecord = {
   startedAt?: number;
   completedAt?: number;
   labels?: string[];
+  waitingOn?: FlightWaitingOn;
   metadata?: Record<string, unknown>;
 };
 

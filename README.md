@@ -193,7 +193,7 @@ multi-tenant or compliance boundary. Model inference remains with your provider.
 
 ## MCP Apps and ADE plugins
 
-`scout mcp` bundles eight interactive **SEP-1865 MCP Apps** (`ui://scout/*`) directly inside the CLI. On MCP Apps hosts (Antigravity, Claude Desktop, Claude Code, T3 Code, Cursor, and Scout Desktop), calling standard Scout tools renders live inline cards and a persistent **Scout MCP** Control Plane. CLI hosts (Codex, OpenCode, Hermes) ignore `_meta.ui` and receive plain-text and `structuredContent` receipts with zero UI overhead.
+`scout mcp` bundles interactive **SEP-1865 MCP Apps** directly inside the CLI. Clients with MCP Apps support can display Scout tools inline. Clients without a renderer receive the same results as text and `structuredContent`.
 
 | Surface | Resource | Triggered by |
 | --- | --- | --- |
@@ -203,13 +203,16 @@ multi-tenant or compliance boundary. Model inference remains with your provider.
 | Computer Viewport and Window Stage | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` |
 | Operator Decisions | `ui://scout/decision.html` | `decision_read` |
 | Scout board | `ui://scout/board.html` | `board_read` |
+| Handoff | `ui://scout/handoff.html` | `task_handoff` |
+| [Living verification](./docs/mcp-apps.md#living-verification) | `ui://scout/verification.html` | `checkpoint_review` |
+| Work | `ui://scout/work.html` | `work_read` |
 | Show Preview (Atlas and Before/After) | `ui://scout/show-preview.html` | `show` |
 | Unified Scout MCP Control Plane | `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` sidebar) |
 
 All eight ADE plugin shells are generated from one canonical source in [`plugins/shared/`](./plugins/shared) via `bun run build:plugins` and deployed across detected hosts with `bun run deploy:plugins` (or `scout mcp install --host <target>`):
 
 - **UI / MCP Apps hosts (`default,chat,routing,operator,apps,tasks`)**: [Antigravity](./plugins/antigravity), [Claude Code](./plugins/claude-code), [Claude Desktop](./plugins/claude-desktop) (`.mcpb` v0.3 + config), [T3 Code](./plugins/t3-code), [Cursor](./plugins/cursor)
-- **CLI / Headless hosts (`default,chat,routing,operator,tasks`)**: [Codex](./plugins/codex) (renders the board page inline), [OpenCode](./plugins/opencode), [Hermes](./plugins/hermes)
+- **CLI / Headless hosts (`default,chat,routing,operator,tasks`)**: [Codex](./plugins/codex) (includes Board, Handoff and Checks on clients with inline cards), [OpenCode](./plugins/opencode), [Hermes](./plugins/hermes)
 - **`/board` in every plugin** is Scout's board: `board_read` and `task_claim` / `task_renew` / `task_release`, from the `tasks` group.
 
 Read the [MCP Apps guide](./docs/mcp-apps.md) and the [plugins catalog](./plugins/README.md) for architecture details, zero-token app-only tools, and custom host integration.

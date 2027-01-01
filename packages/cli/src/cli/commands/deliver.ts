@@ -24,6 +24,12 @@ import {
   type RuntimeContinuityCheck,
   type RuntimeContinuitySnapshot,
 } from "../../lib/host/continuity.ts";
+import {
+  renderHostSweepSummary,
+  runHostSweep,
+  type HostSweepOptions,
+  type HostSweepResult,
+} from "../../lib/host/sweep.ts";
 
 export const SCOUT_DELIVER_SCHEMA = "scout.deliver/v1" as const;
 export const SCOUT_DELIVER_RECEIPT_SCHEMA = "scout.deliver.receipt/v1" as const;
@@ -56,14 +62,21 @@ export type DeliverResult = {
   after: ScoutVersionDriftReport | null;
   steps: DeliverStep[];
   continuity: RuntimeContinuityCheck | null;
+  sweep?: HostSweepResult | null;
   receiptPath: string | null;
 };
 
 export type DeliverOptions = {
   apply: boolean;
+  sweep: boolean;
+  brokerStopped: boolean;
+  force: boolean;
   skipWeb: boolean;
   skipDesktop: boolean;
   skipPlugins: boolean;
+  skipBinaries: boolean;
+  skipProcesses: boolean;
+  skipTmux: boolean;
   help: boolean;
 };
 
@@ -77,6 +90,7 @@ export type DeliverDependencies = {
   readContinuity?: () => Promise<RuntimeContinuitySnapshot>;
   restartRuntime?: () => Promise<{ ok: boolean; detail: string }>;
   restartMcpDaemon?: (pid: number | null) => Promise<{ ok: boolean; detail: string }>;
+  sweepHost?: (options: HostSweepOptions) => Promise<HostSweepResult>;
   runCommand?: DeliverCommandRunner;
   writeReceipt?: (receipt: DeliverResult) => string | null;
   now?: () => Date;
@@ -94,9 +108,17 @@ export function renderDeliverCommandHelp(): string {
     "Options:",
     "  --check, --dry-run  Show the delivery plan without changing anything (default).",
     "  --apply             Execute safe automated steps with pre/post continuity checks.",
+    "  --sweep             Sync IDE plugins/sidecars, remove shadow binaries, recycle stale",
+    "                      sidecars, and reap idle cardless tmux panes.",
+    "  --force             Also remove non-owner shadow scout shims and recycle superseded",
+    "                      stdio MCP servers during --sweep.",
+    "  --broker-stopped    Indicate the broker is intentionally stopped during --sweep.",
     "  --skip-web          Do not plan or apply web refresh steps.",
     "  --skip-desktop      Do not plan or apply Scout app update steps.",
     "  --skip-plugins      Do not include plugin drift checks.",
+    "  --skip-binaries     Skip shadow binary hygiene during --sweep.",
+    "  --skip-processes    Skip process and sidecar socket sweep during --sweep.",
+    "  --skip-tmux         Skip idle cardless tmux session reaping during --sweep.",
     "  --json              Print structured JSON output (scout.deliver/v1).",
     "  -h, --help          Show this help text.",
     "",
@@ -110,9 +132,15 @@ export function renderDeliverCommandHelp(): string {
 export function parseDeliverArgs(args: string[]): DeliverOptions {
   const options: DeliverOptions = {
     apply: false,
+    sweep: false,
+    brokerStopped: false,
+    force: false,
     skipWeb: false,
     skipDesktop: false,
     skipPlugins: false,
+    skipBinaries: false,
+    skipProcesses: false,
+    skipTmux: false,
     help: false,
   };
   if (hasHelpFlagBeforeSeparator(args)) {
@@ -122,6 +150,12 @@ export function parseDeliverArgs(args: string[]): DeliverOptions {
   for (const arg of args) {
     if (arg === "--apply") {
       options.apply = true;
+    } else if (arg === "--sweep") {
+      options.sweep = true;
+    } else if (arg === "--broker-stopped") {
+      options.brokerStopped = true;
+    } else if (arg === "--force" || arg === "-f") {
+      options.force = true;
     } else if (arg === "--check" || arg === "--dry-run" || arg === "-n") {
       options.apply = false;
     } else if (arg === "--skip-web") {
@@ -130,6 +164,12 @@ export function parseDeliverArgs(args: string[]): DeliverOptions {
       options.skipDesktop = true;
     } else if (arg === "--skip-plugins") {
       options.skipPlugins = true;
+    } else if (arg === "--skip-binaries") {
+      options.skipBinaries = true;
+    } else if (arg === "--skip-processes") {
+      options.skipProcesses = true;
+    } else if (arg === "--skip-tmux") {
+      options.skipTmux = true;
     } else if (arg === "--json") {
       // Global argv parser handles output mode.
     } else {
@@ -333,6 +373,10 @@ export function renderDeliverResult(result: DeliverResult): string {
         : `Continuity mismatch: ${result.continuity.mismatches.join("; ")}`,
     );
   }
+  if (result.sweep) {
+    lines.push("");
+    lines.push(renderHostSweepSummary(result.sweep));
+  }
   if (result.receiptPath) {
     lines.push(`Receipt: ${result.receiptPath}`);
   }
@@ -358,8 +402,20 @@ export async function runDeliverCommand(
   const collect = deps.collectDrift ?? (() => collectVersionDrift({ env: context.env }));
   const before = await collect();
   const steps = planDeliverSteps(before, options);
+  const sweepRunner = deps.sweepHost ?? ((opts: HostSweepOptions) => runHostSweep({ env: context.env, ...opts }));
 
   if (!options.apply) {
+    const sweepPreview = options.sweep
+      ? await sweepRunner({
+          dryRun: true,
+          force: options.force,
+          brokerStopped: options.brokerStopped,
+          skipPlugins: options.skipPlugins,
+          skipBinaries: options.skipBinaries,
+          skipProcesses: options.skipProcesses,
+          skipTmux: options.skipTmux,
+        })
+      : null;
     const dryRunResult: DeliverResult = {
       ok: true,
       schema: SCOUT_DELIVER_SCHEMA,
@@ -370,6 +426,7 @@ export async function runDeliverCommand(
       after: null,
       steps,
       continuity: null,
+      ...(sweepPreview ? { sweep: sweepPreview } : {}),
       receiptPath: null,
     };
     context.output.writeValue(dryRunResult, renderDeliverResult);
@@ -442,6 +499,46 @@ export async function runDeliverCommand(
     }
   }
 
+  let sweepResult: HostSweepResult | null = null;
+  if (options.sweep) {
+    sweepResult = await sweepRunner({
+      dryRun: false,
+      force: options.force,
+      brokerStopped: options.brokerStopped,
+      skipPlugins: options.skipPlugins,
+      skipBinaries: options.skipBinaries,
+      skipProcesses: options.skipProcesses,
+      skipTmux: options.skipTmux,
+    });
+    const recycledMcpPids = new Set(
+      sweepResult.items
+        .filter((item) => item.action === "recycle-mcp-stdio" && item.status === "applied" && typeof item.pid === "number")
+        .map((item) => item.pid!),
+    );
+    const failedMcpPids = new Set(
+      sweepResult.items
+        .filter((item) => item.action === "recycle-mcp-stdio" && item.status === "failed" && typeof item.pid === "number")
+        .map((item) => item.pid!),
+    );
+    for (const step of steps) {
+      if (step.surface === "mcp-stdio" && step.status === "requires-operator") {
+        const pidMatch = /^mcp-stdio-(\d+)$/.exec(step.id);
+        const stepPid = pidMatch ? Number.parseInt(pidMatch[1]!, 10) : null;
+        if (stepPid !== null && recycledMcpPids.has(stepPid)) {
+          step.status = "applied";
+          step.requiresOperator = false;
+        } else if (stepPid !== null && failedMcpPids.has(stepPid)) {
+          step.status = "failed";
+          step.requiresOperator = false;
+        }
+      }
+      if (step.surface === "plugins" && step.status === "requires-operator" && !options.skipPlugins) {
+        step.status = sweepResult.ok ? "applied" : "failed";
+        step.requiresOperator = false;
+      }
+    }
+  }
+
   let continuity: RuntimeContinuityCheck | null = null;
   if (runtimeRestarted && beforeContinuity) {
     const afterContinuity = await readContinuity();
@@ -456,7 +553,9 @@ export async function runDeliverCommand(
   }
 
   const after = await collect();
-  const failed = steps.some((step) => step.status === "failed") || Boolean(continuity && !continuity.ok);
+  const failed = steps.some((step) => step.status === "failed")
+    || Boolean(continuity && !continuity.ok)
+    || Boolean(sweepResult && !sweepResult.ok);
   const result: DeliverResult = {
     ok: !failed,
     schema: SCOUT_DELIVER_SCHEMA,
@@ -467,6 +566,7 @@ export async function runDeliverCommand(
     after,
     steps,
     continuity,
+    ...(sweepResult ? { sweep: sweepResult } : {}),
     receiptPath: null,
   };
   result.receiptPath = deps.writeReceipt

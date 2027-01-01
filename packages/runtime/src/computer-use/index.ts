@@ -1115,8 +1115,17 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           ...(capabilities.agentBuild.version ? { version: capabilities.agentBuild.version } : {}),
         };
         if (reportedBundle && runningMtimeMs && (!remoteHost || options.statMtimeMs)) {
-          const execName = reportedBundle.endsWith("ScoutComputerAgent.app") ? "ScoutComputerAgent" : "ScoutComputer";
-          const installedMtimeMs = await statMtimeMs(join(reportedBundle, "Contents", "MacOS", execName));
+          const candidates = reportedBundle.endsWith("ScoutComputerAgent.app")
+            ? [join(reportedBundle, "Contents", "MacOS", "ScoutComputerAgent")]
+            : [
+                join(reportedBundle, "Contents", "MacOS", "ScoutComputerAgent"),
+                join(reportedBundle, "Contents", "MacOS", "ScoutComputer"),
+              ];
+          let installedMtimeMs: number | null = null;
+          for (const candidate of candidates) {
+            installedMtimeMs = await statMtimeMs(candidate);
+            if (installedMtimeMs !== null) break;
+          }
           if (installedMtimeMs !== null) {
             build.installedMtimeMs = installedMtimeMs;
             if (installedMtimeMs > runningMtimeMs + 1_000) {

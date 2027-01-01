@@ -781,6 +781,7 @@ async function handleRPCInner(
           branch?: string;
           model?: string;
           forceNew?: boolean;
+          clientMessageId?: string | null;
           seed?: {
             instructions?: string | null;
             fromMessageId?: string | null;

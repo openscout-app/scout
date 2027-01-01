@@ -61,7 +61,7 @@ test("a check runs inside a queued build", (t) => {
 test("the slot stays held until the compiler exits", { skip: process.platform === "win32" }, async (t) => {
   const dir = fixture(t);
   const queue = join(dir, "queue");
-  // Enough distinct types to keep one thread busy for a few seconds.
+  // Give the real compiler work to do while the test probes the slot.
   const lines = ["type D = '0'|'1'|'2'|'3'|'4'|'5'|'6'|'7'|'8'|'9';"];
   for (let i = 0; i < 60; i += 1) {
     lines.push(`type N${i} = \`${i}-${"${D}".repeat(4)}\`;`, `export type K${i} = { [P in N${i}]: P }[N${i}];`, `export const v${i}: K${i} = "${i}-0000";`);
@@ -105,17 +105,19 @@ test("the slot stays held until the compiler exits", { skip: process.platform ==
   const probe = () => spawnSync("python3", ["-c",
     "import fcntl,sys\nwith open(sys.argv[1],'a+') as f:\n fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)",
     join(queue, "slot")]).status !== 0;
-  let heldLate = 0;
-  await sleep(400);
+  // Admission means the slot is already locked. Probe immediately and
+  // throughout compilation, which can finish in less than half a second.
+  let heldSamples = 0;
   while (child.exitCode === null) {
     const held = probe();
     await sleep(20);
     if (child.exitCode !== null) break;
     assert.ok(held, "the slot was free while the compiler ran");
-    heldLate += 1;
+    heldSamples += 1;
   }
   assert.equal(await closed, 0);
-  assert.ok(heldLate > 0, "the fixture compiled too quickly to observe the slot");
+  assert.ok(heldSamples > 0, "the fixture compiled too quickly to observe the slot");
+  assert.equal(probe(), false, "the slot was still locked after the compiler exited");
 });
 
 test("unknown arguments are refused", (t) => {

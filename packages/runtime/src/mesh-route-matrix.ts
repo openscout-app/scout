@@ -193,6 +193,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/mesh/tail/discover": "control",
   // Cross-host bounded live flight/session tail read (redacted, requires sessionId or query).
   "GET /v1/mesh/tail/recent": "control",
+  "POST /v1/tail/files": "local",
+  "POST /v1/mesh/tail/files": "control",
   // Cross-machine approvals: control tier AND a per-peer share opt-in on this
   // machine (mesh-approvals.ts) — the tier alone never exposes them.
   "GET /v1/mesh/approvals/config": "local",
@@ -257,10 +259,13 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/execute": "local",
   "POST /v1/execute": "local",
   "GET /v1/work/board": "local",
+  "GET /v1/work/checkpoint": "local",
+  "GET /v1/work/handoff": "local",
   "GET /v1/work/lifecycles": "local",
   "GET /v1/work/moves": "local",
   "GET /v1/work/plan": "local",
   "GET /v1/work/runs": "local",
+  "GET /v1/work/session-actor": "local",
   "GET /v1/work/sweeps": "local",
   "GET /v1/conversations": "local",
   "GET /v1/conversations/:id": "local",
@@ -388,6 +393,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/permissions/log": "local",
   "GET /v1/permissions/mode": "local",
   "GET /v1/permissions/chains": "local",
+  "GET /v1/permissions/pending": "local",
   "POST /v1/permissions/mode": "local",
   "GET /v1/permissions/rules": "local",
   "GET /v1/permissions/rules/dry-run": "local",
@@ -454,6 +460,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/collaboration/records/:id/invoke": "local",
   "POST /v1/work/checkpoint": "local",
   "POST /v1/work/claim": "local",
+  "POST /v1/work/handoff": "local",
   "POST /v1/work/lifecycles": "local",
   "POST /v1/work/move": "local",
   "POST /v1/work/plan": "local",
@@ -530,6 +537,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/pairing/detach": "local",
   // Operator authorization; the handler also refuses remote transport.
   "GET /v1/permissions/classifier": "local",
+  "POST /v1/cloud-steer-approvals": "local",
   "POST /v1/permissions/classifier": "local",
   "POST /v1/permissions/classifier/test": "local",
   "POST /v1/permissions/decide": "local",

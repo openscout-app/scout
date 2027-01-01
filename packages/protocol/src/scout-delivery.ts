@@ -125,7 +125,7 @@ export interface ScoutSessionInputReceipt {
   sessionId: ScoutId;
   harness: "claude" | "codex" | "antigravity";
   /** "lattices" is the old name of "scout-computer", kept so older receipts still parse. */
-  via: "codex-daemon" | "antigravity-app" | "herdr" | "orca" | "tmux" | "rex" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "lattices" | "scout-app";
+  via: "codex-daemon" | "codex-queue" | "antigravity-app" | "herdr" | "orca" | "tmux" | "rex" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "lattices" | "scout-app";
   location: string;
 }
 

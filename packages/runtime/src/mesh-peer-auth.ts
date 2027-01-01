@@ -397,9 +397,9 @@ function verifySignedPeerRequest(input: VerifyPeerRequestInput, buildPayload: ty
 
 export const SCOPED_DEVICE_POST_QUANTUM_UPGRADE = {
   kind: "scoped device",
-  requirement: "a Scout 0.7.2 device key (Ed25519 + ML-DSA-65)",
-  upgrade: "create a new device with `scout mesh access device create` on Scout 0.7.2 and have its principal sign a new delegation that carries devicePqPublicKey",
-  missingKey: "its delegation carries no devicePqPublicKey; create a new device with `scout mesh access device create` on Scout 0.7.2 and sign a new delegation for it",
+  requirement: "a hybrid device key (Ed25519 + ML-DSA-65)",
+  upgrade: "create a new device with `scout mesh access device create` and have its principal sign a new delegation that carries devicePqPublicKey",
+  missingKey: "its delegation carries no devicePqPublicKey; create a new device with `scout mesh access device create` and sign a new delegation for it",
 };
 
 export const GUEST_POST_QUANTUM_UPGRADE = {

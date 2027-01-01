@@ -1,6 +1,6 @@
 {
   "name": "@openscout/runtime",
-  "version": "0.12.1",
+  "version": "0.12.4",
   "description": "Local runtime foundation for the OpenScout control plane",
   "type": "module",
   "bin": {
@@ -42,6 +42,24 @@
       "types": "./dist/facades/harnesses.d.ts",
       "import": "./dist/facades/harnesses.js",
       "default": "./dist/facades/harnesses.js"
+    },
+    "./antigravity-hub": {
+      "bun": "./src/harness-adapter/antigravity-hub.ts",
+      "types": "./dist/harness-adapter/antigravity-hub.d.ts",
+      "import": "./dist/harness-adapter/antigravity-hub.js",
+      "default": "./dist/harness-adapter/antigravity-hub.js"
+    },
+    "./harness-links": {
+      "bun": "./src/harness-adapter/harness-links.ts",
+      "types": "./dist/harness-adapter/harness-links.d.ts",
+      "import": "./dist/harness-adapter/harness-links.js",
+      "default": "./dist/harness-adapter/harness-links.js"
+    },
+    "./codex-queue": {
+      "bun": "./src/harness-adapter/codex-queue.ts",
+      "types": "./dist/harness-adapter/codex-queue.d.ts",
+      "import": "./dist/harness-adapter/codex-queue.js",
+      "default": "./dist/harness-adapter/codex-queue.js"
     },
     "./mesh": {
       "bun": "./src/facades/mesh.ts",
@@ -246,6 +264,12 @@
       "types": "./dist/broker-api.d.ts",
       "import": "./dist/broker-api.js",
       "default": "./dist/broker-api.js"
+    },
+    "./broker-cardless-session": {
+      "bun": "./src/broker-cardless-session.ts",
+      "types": "./dist/broker-cardless-session.d.ts",
+      "import": "./dist/broker-cardless-session.js",
+      "default": "./dist/broker-cardless-session.js"
     },
     "./broker-core-service": {
       "bun": "./src/broker-core-service.ts",
@@ -534,6 +558,12 @@
       "types": "./dist/relay-transport.d.ts",
       "import": "./dist/relay-transport.js",
       "default": "./dist/relay-transport.js"
+    },
+    "./tail/window": {
+      "bun": "./src/tail/session-summary.ts",
+      "types": "./dist/tail/session-summary.d.ts",
+      "import": "./dist/tail/session-summary.js",
+      "default": "./dist/tail/session-summary.js"
     },
     "./tail": {
       "bun": "./src/tail/index.ts",

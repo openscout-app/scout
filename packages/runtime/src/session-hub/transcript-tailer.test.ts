@@ -162,6 +162,24 @@ describe("TranscriptTailer", () => {
     expect(afterTruncate.events).toHaveLength(0);
   });
 
+  test("shared Codex replies exclude host metadata before clipping but keep operator examples", async () => {
+    const dir = makeTempDir("codex-citations-");
+    const transcript = join(dir, "rollout.jsonl");
+    const citation = "<oai-mem-citation>\n<citation_entries>\n" + "private".repeat(1500) + "\n</citation_entries>\n</oai-mem-citation>";
+    const records = [
+      { type: "event_msg", payload: { type: "user_message", message: "What is <oai-mem-citation>?" } },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done.\n" + citation }] } },
+      { type: "event_msg", payload: { type: "agent_message", message: "Another answer.\n" + citation } },
+      { type: "event_msg", payload: { type: "agent_message", message: citation } },
+      { type: "event_msg", payload: { type: "task_complete" } },
+    ];
+    writeFileSync(transcript, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    const { events } = await new TranscriptTailer().tail(transcript, { sessionId: "shared", harness: "codex", projectRoot: dir });
+    expect(events.map(event => [event.kind, event.payload.text])).toEqual([
+      ["turn.user", "What is <oai-mem-citation>?"], ["turn.assistant", "Done."], ["turn.assistant", "Another answer."], ["turn.done", undefined],
+    ]);
+  });
+
   test("deduplicates Codex response_item/event_msg user pairs and skips harness-only environment_context", async () => {
     const dir = makeTempDir("codex-dedupe-");
     const transcript = join(dir, "codex-users.jsonl");
@@ -187,5 +205,64 @@ describe("TranscriptTailer", () => {
       "Ship the lock fix",
       "Keep tests green",
     ]);
+  });
+
+  test("emits turn.done for Claude end_turn text replies without closing early on split thinking blocks", async () => {
+    const dir = makeTempDir("scout-tailer-claude-done-");
+    const transcript = join(dir, "claude-done.jsonl");
+    const lines = [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-prompt",
+        timestamp: "2026-12-01T12:10:00.000Z",
+        message: { role: "user", content: "Inspect README.md and summarize." },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-think",
+        timestamp: "2026-12-01T12:10:01.000Z",
+        message: {
+          id: "msg_final",
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "thinking", thinking: "Reading and formatting." }],
+        },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-answer",
+        timestamp: "2026-12-01T12:10:02.000Z",
+        message: {
+          id: "msg_final",
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "**Ready**\n\n- Bullet one\n- Bullet two" }],
+        },
+      }),
+      JSON.stringify({
+        type: "system",
+        uuid: "u-stop-hook",
+        subtype: "stop_hook_summary",
+        timestamp: "2026-12-01T12:10:03.000Z",
+      }),
+    ];
+    writeFileSync(transcript, `${lines.join("\n")}\n`, "utf8");
+
+    const tailer = new TranscriptTailer();
+    const result = await tailer.tail(transcript, {
+      sessionId: "sess_claude_done",
+      harness: "claude",
+      projectRoot: dir,
+    });
+
+    expect(result.events.map((e) => e.kind)).toEqual([
+      "turn.user",
+      "turn.assistant",
+      "turn.done",
+      "turn.done",
+    ]);
+    expect(result.events[1]?.payload.text).toContain("Bullet two");
+    expect(result.events[2]?.payload.reason).toBe("end_turn");
+    expect(result.events[3]?.payload.reason).toBe("stop_hook_summary");
   });
 });

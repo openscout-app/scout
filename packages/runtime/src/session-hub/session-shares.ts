@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { lstatSync } from "node:fs";
 import type { HubEventInput } from "@openscout/protocol";
@@ -9,7 +11,8 @@ import { sessionHubEventsHttpUrl } from "./config.js";
 import { redactHookText } from "./hook-normalizer.js";
 import { TranscriptTailer, type TranscriptTailOptions } from "./transcript-tailer.js";
 
-type Source = Pick<DiscoveredTranscript, "sessionId" | "source" | "transcriptPath">;
+type Source = Pick<DiscoveredTranscript, "sessionId" | "source" | "transcriptPath"> &
+  Partial<Pick<DiscoveredTranscript, "project" | "cwd">>;
 type Share = {
   sessionId: string;
   spaceId: string;
@@ -55,22 +58,131 @@ function sanitize(text: string): string {
     .replace(localPath, "[path]");
 }
 
+const BROKER_DIRECT_DISPATCH_TAIL =
+  "Treat this as a direct message to the current session, but return only the broker-visible reply for Scout delivery.";
+
+/** Strip internal Scout broker routing envelopes from user prompts before projecting to shared viewers. */
+export function stripScoutBrokerEnvelope(raw: string): string {
+  if (!raw.includes("<!-- SCOUT BROKER REPLY MODE -->") && !raw.includes("<summary>Scout routing context</summary>")) {
+    return raw;
+  }
+  const tailIdx = raw.indexOf(BROKER_DIRECT_DISPATCH_TAIL);
+  if (tailIdx >= 0) {
+    const after = raw.slice(tailIdx + BROKER_DIRECT_DISPATCH_TAIL.length).trim();
+    if (after) return after;
+  }
+  const cleaned = raw
+    .replace(/^\s*(?:\u2316\s*)?.+?\s+(?:->|\u2192)\s+.+?\s+(?:\u00b7|\.)\s+ask:[\w-]+\s*(?:>|\u203a)[^\n]*\n?/iu, "")
+    .replace(/^delivery:\s*[^\n]*\n?/im, "")
+    .replace(/<!--\s*SCOUT BROKER REPLY MODE\s*-->[\s\S]*?(?=\n\n(?!>|<!--|<details)|$)/gi, "")
+    .replace(/<!--\s*SCOUT SESSION SEARCH\s*-->[\s\S]*?(?=\n\n(?!>|<!--|<details)|$)/gi, "")
+    .replace(/<!--\s*SCOUT ARTIFACT GUIDANCE\s*-->[\s\S]*?(?=\n\n(?!>|<!--|<details)|$)/gi, "")
+    .replace(/<details>\s*<summary>Scout routing context<\/summary>[\s\S]*?<\/details>/gi, "")
+    .replace(BROKER_DIRECT_DISPATCH_TAIL, "")
+    .trim();
+  return cleaned || raw;
+}
+
+function safeProvenanceToken(raw: unknown, maxLen = 64): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().replace(/\.local$/i, "");
+  if (!trimmed || /[\\/\s\p{Cc}]/u.test(trimmed)) return undefined;
+  const safe = trimmed.slice(0, maxLen);
+  return sanitize(safe) === safe ? safe : undefined;
+}
+
+function safeGitBranch(raw: unknown, maxLen = 80): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLen) return undefined;
+  if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(trimmed)) return undefined;
+  if (trimmed.includes("..") || /^(?:Users|home|var|tmp|etc|opt|usr)\//i.test(trimmed)) return undefined;
+  return sanitize(trimmed) === trimmed ? trimmed : undefined;
+}
+
+function safeRelativeToolPath(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const normalized = raw.trim().replace(/\\/g, "/").replace(/^file:\/\//i, "");
+  const parts = normalized.split("/").filter(p => p && p !== "." && p !== "..");
+  if (!parts.length) return undefined;
+  const basenameOnly = parts.at(-1)!;
+  if (!/^[\w.-]{1,80}$/.test(basenameOnly)) return undefined;
+  return sanitize(basenameOnly) === basenameOnly ? basenameOnly : undefined;
+}
+
+type ShareProvenance = {
+  harness?: string;
+  gitRepo?: string;
+  host?: string;
+};
+
 // Keep only opaque IDs and sanitized turn data. The cursor belongs to one
 // grant, not one tail read or POST; never inherit a pre-share native ID.
-function turnProjector(token: string) {
+function turnProjector(token: string, baseMeta: ShareProvenance = {}) {
   let turnId: string | undefined;
+  let latestModel: string | undefined;
+  let latestBranch: string | undefined;
+  const metaFields = () => ({
+    ...(baseMeta.harness ? { harness: baseMeta.harness } : {}),
+    ...(baseMeta.gitRepo ? { gitRepo: baseMeta.gitRepo } : {}),
+    ...(baseMeta.host ? { host: baseMeta.host } : {}),
+    ...(latestBranch ? { gitBranch: latestBranch } : {}),
+    ...(latestModel ? { model: latestModel } : {}),
+  });
   return (events: HubEventInput[]) => {
     const projected: HubEventInput[] = [];
     for (const { eventId, kind, at, payload } of events) {
+      const branch = safeGitBranch(payload.gitBranch, 80);
+      if (branch) latestBranch = branch;
+      const model = safeProvenanceToken(payload.model, 80);
+      if (model) latestModel = model;
+
       if (kind === "turn.done") {
         if (turnId) projected.push({ eventId, kind, at, turnId, payload: {} });
         turnId = undefined;
         continue;
       }
+      if (kind === "tool.start" && turnId) {
+        const toolName = safeProvenanceToken(payload.toolName, 40) ?? "Tool";
+        const toolUseId = safeProvenanceToken(payload.toolUseId, 80);
+        const filePath = safeRelativeToolPath(payload.filePath) ??
+          (Array.isArray(payload.candidatePaths) ? safeRelativeToolPath(payload.candidatePaths[0]) : undefined);
+        const command = typeof payload.command === "string" && payload.command.trim()
+          ? sanitize(payload.command.replaceAll(token, "[redacted]")).slice(0, 120)
+          : undefined;
+        projected.push({
+          eventId,
+          kind,
+          at,
+          turnId,
+          payload: {
+            toolName,
+            ...(toolUseId ? { toolUseId } : {}),
+            ...(filePath ? { filePath } : {}),
+            ...(command ? { command } : {}),
+          },
+        });
+        continue;
+      }
+      if (kind === "tool.end" && turnId) {
+        const toolUseId = safeProvenanceToken(payload.toolUseId, 80);
+        projected.push({
+          eventId,
+          kind,
+          at,
+          turnId,
+          payload: {
+            ...(toolUseId ? { toolUseId } : {}),
+            ok: payload.ok !== false,
+          },
+        });
+        continue;
+      }
       if ((kind !== "turn.user" && kind !== "turn.assistant") || typeof payload.text !== "string") continue;
       if (kind === "turn.user") turnId = randomUUID();
-      const text = sanitize(payload.text.replaceAll(token, "[redacted]"));
-      projected.push({ eventId, kind, at, turnId, payload: { text } });
+      const rawText = kind === "turn.user" ? stripScoutBrokerEnvelope(payload.text) : payload.text;
+      const text = sanitize(rawText.replaceAll(token, "[redacted]"));
+      projected.push({ eventId, kind, at, turnId, payload: { text, ...metaFields() } });
     }
     return projected;
   };
@@ -123,13 +235,19 @@ export class SessionShares {
       sessionId, harness: source.source, maxReadBytes: 256 * 1024,
       pinned: { dev: file.dev, ino: file.ino, startOffset: includeEarlier ? 0 : file.size },
     };
+    const repoCandidate = source.project?.trim() || (source.cwd ? basename(source.cwd) : undefined);
+    const provenance: ShareProvenance = {
+      harness: safeProvenanceToken(source.source, 32),
+      gitRepo: safeProvenanceToken(repoCandidate, 80),
+      host: safeProvenanceToken(hostname(), 40),
+    };
     const current: Active = {
       share: { sessionId, spaceId, computeSource, includeEarlier },
       controller: new AbortController(), lease, confirmed: false,
     };
     this.stopped.delete(sessionId);
     this.active.set(sessionId, current);
-    this.publish(current, source.transcriptPath, options, url, token);
+    this.publish(current, source.transcriptPath, options, url, token, provenance);
     return this.status(sessionId);
   }
 
@@ -187,10 +305,10 @@ export class SessionShares {
     }
   }
 
-  private publish(current: Active, path: string, options: TranscriptTailOptions, url: string, token: string) {
+  private publish(current: Active, path: string, options: TranscriptTailOptions, url: string, token: string, provenance: ShareProvenance = {}) {
     const { signal } = current.controller;
     const tailer = new TranscriptTailer();
-    const turns = turnProjector(token);
+    const turns = turnProjector(token, provenance);
     let lastSent = 0;
     const tick = async () => {
       if (signal.aborted) return;

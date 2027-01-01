@@ -291,11 +291,12 @@ test("default, additive groups and full partition the actual local registrations
   const defaults = await names({});
   expect(defaults).toEqual([
     "agent_resolve", "agent_search", "announce", "ask", "attachment_read", "broker_feed",
-    "connection_status", "current_reply_context", "execute", "feedback_send", "flight_get",
+    "checkpoint_review", "connection_status", "current_reply_context", "execute", "feedback_send", "flight_get",
     "host_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "message_channel", "message_inbox", "notify", "providers", "reply",
     "room_convene", "room_convene_status", "room_read", "room_say",
     "scout_artifact_preview", "scout_board_snapshot", "scout_decisions_snapshot", "scout_flight_cancel", "scout_flight_tail",
-    "scout_radar_snapshot", "scout_rooms_reply", "scout_rooms_snapshot", "scout_session_peek",
+    "scout_handoff_act", "scout_handoff_snapshot",
+    "scout_permission_review", "scout_radar_snapshot", "scout_rooms_reply", "scout_rooms_snapshot", "scout_session_peek",
     "scout_viewport_control", "scout_viewport_snapshot", "scout_work_open", "scout_work_snapshot",
     "scua_act",
     "scua_browser_click", "scua_browser_close", "scua_browser_fill", "scua_browser_open", "scua_browser_profiles",
@@ -305,7 +306,7 @@ test("default, additive groups and full partition the actual local registrations
     "scua_layer_pip", "scua_layer_place", "scua_layer_record", "scua_layer_share", "scua_layer_snapshot", "scua_layer_status",
     "scua_screenshot", "scua_status", "scua_windows",
     "scua_wm_distribute", "scua_wm_place", "scua_wm_stage", "scua_wm_undo", "scua_wm_windows",
-    "search", "session_attach_current", "session_peek", "session_radar", "show", "wait", "whoami", "work_start",
+    "search", "session_attach_current", "session_peek", "session_radar", "show", "task_handoff", "wait", "whoami", "work_start",
   ]);
   const legacyFlag = { OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1" };
   expect(await names(legacyFlag)).toEqual(defaults);

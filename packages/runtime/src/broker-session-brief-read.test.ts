@@ -1313,4 +1313,119 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
       attrStore.close();
     }
   });
+
+  test("unwraps Antigravity string-wrapped tool args so radar and brief report unquoted file paths", async () => {
+    const repoDir = join(root, "agy-repo");
+    mkdirSync(repoDir, { recursive: true });
+    const targetFile = join(repoDir, "src", "index.ts");
+    const agyTranscript = writeJsonl([
+      {
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        step_index: 1,
+        timestamp: "2026-06-15T12:00:00.000Z",
+        content: "<USER_REQUEST>\nFix Antigravity radar file paths\n</USER_REQUEST>",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        timestamp: "2026-06-15T12:00:10.000Z",
+        content: "Editing index.ts",
+        tool_calls: [
+          {
+            name: "edit_file",
+            args: {
+              Path: JSON.stringify(targetFile),
+              Target: JSON.stringify("old"),
+              Replacement: JSON.stringify("new"),
+            },
+          },
+        ],
+      },
+      {
+        type: "GENERIC",
+        source: "MODEL",
+        step_index: 3,
+        status: "OK",
+        timestamp: "2026-06-15T12:00:12.000Z",
+        content: "Edited file",
+      },
+    ]);
+
+    const cached = makeCache(
+      [
+        transcriptEntry({
+          source: "antigravity",
+          sessionId: "agy-conv-1",
+          transcriptPath: agyTranscript,
+          cwd: repoDir,
+          mtimeMs: BASE_NOW_MS,
+        }),
+      ],
+      [
+        { harness: "claude", availability: "available" },
+        { harness: "codex", availability: "available" },
+        { harness: "pi", availability: "available" },
+        { harness: "antigravity", availability: "available" },
+      ],
+    );
+
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => ({
+        ...STUB_WORKSPACE,
+        repoRoot: repoDir,
+        repoName: "agy-repo",
+        branch: "main",
+        dirtyFiles: [],
+        changedCount: 0,
+      }),
+    });
+
+    const radar = (await radarRead(new URL("http://local/v1/observed-sessions/radar"))).body as ObservedSessionRadar;
+    const row = radar.sessions.find((s) => s.identity.nativeSessionId === "agy-conv-1")!;
+    expect(row.files).toEqual(["src/index.ts"]);
+    expect(row.files.some((f) => f.includes('"'))).toBe(false);
+  });
+
+  test("surfaces live pending broker permissions in brief blockers and flips activity to waiting_for_approval", async () => {
+    const transcriptPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "claude-perm-live", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+      { type: "user", timestamp: "2026-06-15T12:00:01Z", message: { role: "user", content: "Inspect repository status" } },
+      { type: "assistant", timestamp: "2026-06-15T12:00:05Z", message: { role: "assistant", content: "Running command now." } },
+    ]);
+    const cached = makeCache([
+      transcriptEntry({
+        source: "claude",
+        sessionId: "claude-perm-live",
+        transcriptPath,
+        cwd: root,
+        mtimeMs: BASE_NOW_MS,
+      }),
+    ]);
+
+    const briefRead = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+      pendingPermissionsForSession: (sessionId) => sessionId === "claude-perm-live"
+        ? [{
+          id: "permission-77",
+          title: "Approve Command",
+          detail: "gh repo view example/repo",
+          actionKind: "command",
+          createdAt: BASE_NOW_MS - 1_000,
+        }]
+        : [],
+    });
+
+    const res = await briefRead(new URL("http://local/v1/observed-sessions/brief?ref=claude-perm-live"));
+    expect(res.status).toBe(200);
+    const brief = res.body as ObservedSessionBrief;
+    expect(brief.activity.state).toBe("waiting_for_approval");
+    expect(brief.blockers).toContain("Waiting on permission (permission-77): gh repo view example/repo");
+  });
 });

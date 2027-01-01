@@ -623,6 +623,29 @@ WHERE latest.invocation_id = inv.id
     },
   },
   {
+    // Additive and nullable, so no CONTROL_PLANE_SCHEMA_VERSION bump.
+    id: "vercel-board-leads-pending",
+    description: "Adds pending_json to vercel_board_leads: the notice being sent to a plan's lead, so a retry repeats it exactly.",
+    apply(database) {
+      if (hasTable(database, "vercel_board_leads") && !hasColumn(database, "vercel_board_leads", "pending_json")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN pending_json TEXT");
+      }
+    },
+  },
+  {
+    id: "vercel-board-lead-revisions",
+    description: "Keep direct lead and lineage edits ahead of delayed Board confirmations, including a change back to the original value.",
+    apply(database) {
+      if (!hasTable(database, "vercel_board_leads")) return;
+      if (!hasColumn(database, "vercel_board_leads", "lead_revision")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lead_revision INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!hasColumn(database, "vercel_board_leads", "lineage_revision")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lineage_revision INTEGER NOT NULL DEFAULT 0");
+      }
+    },
+  },
+  {
     // Additive tables, so no CONTROL_PLANE_SCHEMA_VERSION bump: older builds
     // simply ignore them and downgrade safety stays intact.
     id: "work-runs-evidence-leases",

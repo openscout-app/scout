@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { skillBrief } from "./skills.js";
+import { stripClientApprovalMetadata } from "./cloud-steer-approvals.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
 
 /** Set on a delivery rerun after its agent thread's fork failed: plan no thread, and say why. */
@@ -64,6 +65,7 @@ import {
   type InvocationResolution,
   dispatchRequest,
 } from "./broker-delivery-routing.js";
+import { resolveHandoffTarget } from "./broker-handoff-target.js";
 import { executionForBrokerRuntimeProfile } from "./broker-runtime-profiles.js";
 import type { DeliveryWorkItemResolution } from "./broker-work-item-store.js";
 import {
@@ -75,7 +77,7 @@ import {
 } from "./scout-dispatcher.js";
 import { sessionActorAlias } from "./session-alias.js";
 import { endpointMatchesTargetSessionAddress, runtimeSessionAddressForSessionId } from "./runtime-session-address.js";
-import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
+import { RetryablePreEffectFailure, type BrokerRequestReceipts, type RequestReceipt } from "./broker-request-receipts.js";
 import { isWatchPassRequest } from "./watch-pass.js";
 
 /**
@@ -118,6 +120,15 @@ type ChannelAttentionPointerInput = {
   createdAt: number;
   replyToSessionId?: string;
   collaborationRecordId?: string;
+};
+
+type AcceptanceOptions = {
+  signal?: AbortSignal;
+  /** Internal only: a handoff must never provision, fork or change the nominated actor. */
+  handoffActorId?: string;
+  receiptReserved?: boolean;
+  admissionReserved?: boolean;
+  executionPayload?: ScoutDeliverRequest;
 };
 
 export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions & {
@@ -398,7 +409,7 @@ export class BrokerDeliveryAcceptanceService {
 
   async accept(
     payload: ScoutDeliverRequest,
-    options: { signal?: AbortSignal; receiptReserved?: boolean; admissionReserved?: boolean; executionPayload?: ScoutDeliverRequest } = {},
+    options: AcceptanceOptions = {},
   ): Promise<ScoutDeliverResponse> {
     const command = options.executionPayload ?? payload;
     if (command.runContract !== undefined) {
@@ -449,7 +460,7 @@ export class BrokerDeliveryAcceptanceService {
 
   private async acceptDelivery(
     payload: ScoutDeliverRequest,
-    options: { signal?: AbortSignal; receiptReserved?: boolean; admissionReserved?: boolean; executionPayload?: ScoutDeliverRequest } = {},
+    options: AcceptanceOptions = {},
   ): Promise<ScoutDeliverResponse> {
     throwIfAborted(options.signal);
     const execution = options.executionPayload ?? payload;
@@ -461,7 +472,7 @@ export class BrokerDeliveryAcceptanceService {
     }
     if (options.receiptReserved) {
       const release = options.admissionReserved ? undefined : this.reserveCommand(execution);
-      try { return await this.acceptCommand(execution); } finally { release?.(); }
+      try { return await this.acceptCommand(execution, { handoffActorId: options.handoffActorId }); } finally { release?.(); }
     }
     if (execution.requestId && this.options.requestReceipts) {
       const { requesterId } = callerContextForDelivery(execution, {
@@ -470,7 +481,7 @@ export class BrokerDeliveryAcceptanceService {
       // Both transport paths enter this boundary. Once reserved, caller abort
       // stops waiting; it cannot interrupt the broker-owned durable command.
       return this.options.requestReceipts.run(requesterId, execution.requestId, "deliver", payload,
-        () => this.acceptCommand(execution),
+        () => this.acceptCommand(execution, { handoffActorId: options.handoffActorId }),
         async () => this.recoverReceipt(requesterId, execution.requestId!), () => this.reserveCommand(execution));
     }
     const release = this.reserveCommand(execution);
@@ -515,9 +526,25 @@ export class BrokerDeliveryAcceptanceService {
     return recoverSessionInputDelivery(message, requesterId, requestId) ?? recoverAcceptedDelivery(message, requesterId, requestId);
   }
 
+  /**
+   * What became of a delivery, without running it: its receipt, or null when
+   * none was reserved. An unsettled one is first checked against what was
+   * accepted. `close` also fences a delivery that never ran, so no late
+   * attempt can run it.
+   */
+  async deliveryReceipt(requesterId: string, requestId: string, close?: NonNullable<RequestReceipt["failure"]>): Promise<RequestReceipt | null> {
+    const receipts = this.options.requestReceipts;
+    if (!receipts) throw new Error("this runtime keeps no delivery receipts");
+    const reconcile = () => this.recoverReceipt(requesterId, requestId);
+    if (close) return receipts.closeIfAbsent(requesterId, requestId, "deliver", close, reconcile);
+    const receipt = await receipts.get(requesterId, requestId, "deliver");
+    const recovered = receipt?.state === "unknown" ? await reconcile() : null;
+    return recovered ? receipts.recover(requesterId, requestId, "deliver", recovered) : receipt;
+  }
+
   private async acceptCommand(
     payload: ScoutDeliverRequest,
-    options: { signal?: AbortSignal } = {},
+    options: Pick<AcceptanceOptions, "signal" | "handoffActorId"> = {},
   ): Promise<ScoutDeliverResponse> {
     // A message into an agent thread holds that thread's lock from planning
     // through routing, so an archive lands wholly before or after it.
@@ -532,7 +559,7 @@ export class BrokerDeliveryAcceptanceService {
 
   private async acceptCommandUnlocked(
     payload: ScoutDeliverRequest,
-    options: { signal?: AbortSignal } = {},
+    options: Pick<AcceptanceOptions, "signal" | "handoffActorId"> = {},
   ): Promise<ScoutDeliverResponse> {
     const reviewGuard = (payload as ScoutDeliverRequest & { [manualReviewDeliveryGuard]?: () => void })[manualReviewDeliveryGuard];
     const allowFreshCardlessCompletion = (payload as ScoutDeliverRequest & { [workRetryFreshCardlessCompletion]?: boolean })[workRetryFreshCardlessCompletion] === true;
@@ -605,7 +632,7 @@ export class BrokerDeliveryAcceptanceService {
     const skipThreading = (payload as ScoutDeliverRequest & { [skipAgentThreadPlanning]?: string })[skipAgentThreadPlanning];
     if (skipThreading) {
       agentThreadSkipped = skipThreading;
-    } else if (this.options.agentThreads) {
+    } else if (!options.handoffActorId && this.options.agentThreads) {
       const plan = await planAgentThreadDelivery(payload, requesterId, this.options.agentThreads);
       if (plan.kind === "opening") unthreadedPayload = payload;
       if (plan.kind !== "unchanged") payload = plan.payload;
@@ -768,7 +795,7 @@ export class BrokerDeliveryAcceptanceService {
       }
     }
     const isLocalScoutProductTarget = this.options.isLocalScoutProductTarget(payload);
-    if (!isLocalScoutProductTarget) {
+    if (!isLocalScoutProductTarget && !options.handoffActorId) {
       await this.options.syncRegisteredLocalAgentsIfChanged("delivery");
     }
     throwIfAborted(options.signal);
@@ -1271,7 +1298,11 @@ export class BrokerDeliveryAcceptanceService {
     reviewGuard?.();
     let authorizedSandboxProjectRoot: string | undefined;
     let resolved: Awaited<ReturnType<BrokerDeliveryAcceptanceServiceOptions["resolveBrokerDeliveryTargetWithImplicitProjectAgent"]>>;
-    if (isFreshSandboxProjectAsk) {
+    if (options.handoffActorId) {
+      const pinned = resolveHandoffTarget(this.options.runtimeSnapshot(), this.options.nodeId, options.handoffActorId, payload.target);
+      if (!pinned) throw new RetryablePreEffectFailure("The handoff recipient is no longer available on this runtime.");
+      resolved = pinned;
+    } else if (isFreshSandboxProjectAsk) {
       if (!this.options.upsertSessionInputActor) {
         throw new Error("sandbox_project_target_unsupported: broker cannot persist a fresh sandbox project target.");
       }
@@ -1683,7 +1714,7 @@ export class BrokerDeliveryAcceptanceService {
     const {
       brokerAuthorizedProjectRoot: _strippedAuthorizedRoot,
       ...safePayloadInvocationMetadata
-    } = (payload.invocationMetadata ?? {}) as Record<string, unknown>;
+    } = stripClientApprovalMetadata((payload.invocationMetadata ?? {}) as Record<string, unknown>);
     const invocationMetadata = {
       ...(typeof payload.messageMetadata?.source === "string" && safePayloadInvocationMetadata.source === undefined
         ? { source: payload.messageMetadata.source }
@@ -1720,7 +1751,7 @@ export class BrokerDeliveryAcceptanceService {
       requesterId,
       requesterNodeId,
       targetAgentId: target.actorId,
-      ...((completion || payload.relation) ? { targetNodeId: this.options.nodeId } : skillNodeId ? { targetNodeId: skillNodeId } : {}),
+      ...((completion || payload.relation || options.handoffActorId) ? { targetNodeId: this.options.nodeId } : skillNodeId ? { targetNodeId: skillNodeId } : {}),
       action: payload.intent === "tell" ? "wake" : "consult",
       task: (selectedSkill ? skillBrief(selectedSkill, payload.body) : payload.body.trim())
         + (workRecord?.kind === "work_item" && workRecord.runContract ? "\n\n" + contractBrief(workRecord) : ""),

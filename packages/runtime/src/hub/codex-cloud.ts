@@ -52,6 +52,7 @@ const TASK_ID_PATTERN = /^[a-z0-9][a-z0-9._:-]{1,127}$/iu;
 const LOCK_STALE_MS = 5 * 60_000;
 const DEFAULT_POLL_MS = 15_000;
 const CLI_TIMEOUT_MS = 120_000;
+const CLOUD_TURN_TIMEOUT_MS = 600_000;
 
 export type CodexCloudConfig = {
   v: 1;
@@ -70,7 +71,13 @@ export type CodexCloudExecResult = {
 export type CodexCloudExecFn = (
   bin: string,
   args: string[],
-  options?: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number },
+  options?: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onStdoutLine?: (line: string) => void;
+  },
 ) => Promise<CodexCloudExecResult>;
 
 export type CodexCloudTaskRecord = {
@@ -197,8 +204,17 @@ function writePrivateText(path: string, value: string): void {
 function defaultExecCommand(
   bin: string,
   args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onStdoutLine?: (line: string) => void;
+  } = {},
 ): Promise<CodexCloudExecResult> {
+  if (options.signal?.aborted) {
+    return Promise.resolve({ stdout: "", stderr: "Command aborted.", exitCode: 130 });
+  }
   const baseEnv = options.env ?? process.env;
   const binDir = bin.includes("/") ? dirname(bin) : null;
   const execEnv = binDir
@@ -215,11 +231,25 @@ function defaultExecCommand(
     });
     let stdout = "";
     let stderr = "";
+    let lineBuf = "";
     let settled = false;
+    let killEscalation: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => {
+      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      killEscalation = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      }, 2_000);
+      killEscalation.unref?.();
+      finish(130, "Command aborted.");
+    };
     const finish = (exitCode: number, extraErr?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (lineBuf.trim() && options.onStdoutLine) {
+        try { options.onStdoutLine(lineBuf.trim()); } catch { /* ignore */ }
+      }
       resolve({
         stdout,
         stderr: extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr,
@@ -230,14 +260,33 @@ function defaultExecCommand(
       try { child.kill("SIGKILL"); } catch { /* ignore */ }
       finish(124, `Command timed out after ${timeoutMs}ms`);
     }, timeoutMs);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout?.on("data", (chunk: Buffer | string) => {
-      if (stdout.length < maxBytes) stdout += String(chunk);
+      const text = String(chunk);
+      if (stdout.length < maxBytes) stdout += text;
+      if (options.onStdoutLine) {
+        lineBuf += text;
+        const lines = lineBuf.split("\n");
+        lineBuf = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed) {
+            try { options.onStdoutLine(trimmed); } catch { /* ignore */ }
+          }
+        }
+      }
     });
     child.stderr?.on("data", (chunk: Buffer | string) => {
       if (stderr.length < maxBytes) stderr += String(chunk);
     });
-    child.on("error", (err) => finish(1, err.message));
-    child.on("close", (code) => finish(typeof code === "number" ? code : 1));
+    child.on("error", (err) => {
+      if (killEscalation) { clearTimeout(killEscalation); killEscalation = null; }
+      finish(1, err.message);
+    });
+    child.on("close", (code) => {
+      if (killEscalation) { clearTimeout(killEscalation); killEscalation = null; }
+      finish(typeof code === "number" ? code : 1);
+    });
   });
 }
 
@@ -532,7 +581,15 @@ function mirrorTaskToDisk(
   mirrorRoot: string,
   label: string,
   task: CodexCloudTaskRecord,
-  options: { previous?: { status: string; updatedAt: string; hasDiff: boolean }; diffText?: string | null; initialPrompt?: string; rawEvents?: Array<Record<string, unknown>> } = {},
+  options: {
+    previous?: { status: string; updatedAt: string; hasDiff: boolean };
+    diffText?: string | null;
+    initialPrompt?: string;
+    rawEvents?: Array<Record<string, unknown>>;
+    origin?: "scout" | "external";
+    model?: string | null;
+    skipStatusEvent?: boolean;
+  } = {},
 ): { appended: number; hasDiff: boolean } {
   const dir = join(mirrorRoot, label);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -549,6 +606,8 @@ function mirrorTaskToDisk(
     environmentId: task.environmentId ?? existingMeta?.environmentId ?? null,
     environmentLabel: task.environmentLabel ?? existingMeta?.environmentLabel ?? null,
     branch: task.branch ?? existingMeta?.branch ?? null,
+    ...(options.model?.trim() || existingMeta?.model ? { model: options.model?.trim() || existingMeta?.model || null } : {}),
+    origin: existingMeta?.origin === "scout" ? "scout" : (options.origin ?? existingMeta?.origin ?? "external"),
     summary: task.summary ?? existingMeta?.summary ?? null,
     filesChanged: task.filesChanged ?? existingMeta?.filesChanged ?? null,
     linesAdded: task.linesAdded ?? existingMeta?.linesAdded ?? null,
@@ -592,7 +651,7 @@ function mirrorTaskToDisk(
     }
   } else {
     const statusChanged = !options.previous || options.previous.status !== task.status || options.previous.updatedAt !== task.updatedAt;
-    if (isNewFile || statusChanged) {
+    if (!options.skipStatusEvent && (isNewFile || statusChanged)) {
       appendJsonlEvent(eventsPath, {
         id: `${task.id}:status:${task.status}:${task.updatedAt}`,
         type: "task.status",
@@ -706,6 +765,11 @@ export async function startCodexCloudTask(input: {
   mirrorRoot?: string;
   env?: NodeJS.ProcessEnv;
   execCommand?: CodexCloudExecFn;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onSessionStarted?: (threadId: string) => Promise<void> | void;
+  /** When true, resolve as soon as `thread.started` emits the thread ID and keep mirroring Turn 1 in the background. */
+  returnOnThreadStarted?: boolean;
 }): Promise<StartCodexCloudTaskResult> {
   const prompt = input.prompt.trim();
   if (!prompt) {
@@ -763,44 +827,160 @@ export async function startCodexCloudTask(input: {
         if (effort) args.push("--effort", effort);
         args.push(prompt);
 
-        const res = await execFn(resolved.bin, args, { env, timeoutMs: CLI_TIMEOUT_MS });
-        if (res.exitCode !== 0) {
-          const detail = res.stderr.trim() || res.stdout.trim() || `codex exec --cloud exited with ${res.exitCode}`;
-          const authFail = /not logged in|unauthorized|authentication|login/iu.test(detail);
-          return { ok: false, code: authFail ? "auth_failed" : "exec_failed", error: detail, httpStatus: authFail ? 401 : 502 };
-        }
-        const parsed = parseCodexCloudJsonlStream(res.stdout);
-        if (!parsed.threadId) {
-          return {
-            ok: false,
-            code: "missing_thread_id",
-            error: `Codex Cloud exec finished without a thread_id: ${(res.stdout || res.stderr).trim().slice(0, 200)}`,
-            httpStatus: 502,
-          };
-        }
-        const now = new Date().toISOString();
         const title = prompt.replace(/\s+/gu, " ").trim().slice(0, 72);
-        mirrorTaskToDisk(
-          mirrorRoot,
-          label,
-          {
-            id: parsed.threadId,
-            title,
-            status: "idle",
-            url: null,
-            environmentId: envId,
-            environmentLabel: envId || "Codex Cloud",
-            branch,
-            summary: parsed.reply,
-            filesChanged: null,
-            linesAdded: null,
-            linesRemoved: null,
-            createdAt: now,
-            updatedAt: now,
-          },
-          { initialPrompt: prompt, rawEvents: parsed.events },
-        );
-        return { ok: true, taskId: parsed.threadId, title, envId, branch, url: null, label, reply: parsed.reply };
+        const startedAt = new Date().toISOString();
+
+        let noticedThreadId: string | null = null;
+        let resolveEarly: ((result: StartCodexCloudTaskResult) => void) | null = null;
+        let earlyResult: StartCodexCloudTaskResult | null = null;
+        let earlyResolved = false;
+
+        const finalizeExec = async (res: CodexCloudExecResult): Promise<StartCodexCloudTaskResult> => {
+          if (input.signal?.aborted || res.exitCode === 130) {
+            if (noticedThreadId) {
+              mirrorTaskToDisk(mirrorRoot, label, {
+                id: noticedThreadId, title, status: "cancelled", url: null, environmentId: envId,
+                environmentLabel: envId || "Codex Cloud", branch, summary: "Codex Cloud turn was cancelled.",
+                filesChanged: null, linesAdded: null, linesRemoved: null, createdAt: startedAt, updatedAt: new Date().toISOString(),
+              }, { origin: "scout", model });
+            }
+            return { ok: false, code: "aborted", error: "Codex Cloud turn was cancelled.", httpStatus: 499 };
+          }
+          if (res.exitCode !== 0) {
+            const detail = res.stderr.trim() || res.stdout.trim() || `codex exec --cloud exited with ${res.exitCode}`;
+            const authFail = /not logged in|unauthorized|authentication|login/iu.test(detail);
+            if (noticedThreadId) {
+              mirrorTaskToDisk(mirrorRoot, label, {
+                id: noticedThreadId, title, status: "failed", url: null, environmentId: envId,
+                environmentLabel: envId || "Codex Cloud", branch, summary: detail,
+                filesChanged: null, linesAdded: null, linesRemoved: null, createdAt: startedAt, updatedAt: new Date().toISOString(),
+              }, { origin: "scout", model });
+            }
+            return { ok: false, code: authFail ? "auth_failed" : "exec_failed", error: detail, httpStatus: authFail ? 401 : 502 };
+          }
+          const parsed = parseCodexCloudJsonlStream(res.stdout);
+          const threadId = parsed.threadId ?? noticedThreadId;
+          if (!threadId) {
+            return {
+              ok: false,
+              code: "missing_thread_id",
+              error: `Codex Cloud exec finished without a thread_id: ${(res.stdout || res.stderr).trim().slice(0, 200)}`,
+              httpStatus: 502,
+            };
+          }
+          if (!noticedThreadId && input.onSessionStarted) {
+            await input.onSessionStarted(threadId);
+          }
+          const now = new Date().toISOString();
+          mirrorTaskToDisk(
+            mirrorRoot,
+            label,
+            {
+              id: threadId,
+              title,
+              status: "idle",
+              url: null,
+              environmentId: envId,
+              environmentLabel: envId || "Codex Cloud",
+              branch,
+              summary: parsed.reply,
+              filesChanged: null,
+              linesAdded: null,
+              linesRemoved: null,
+              createdAt: startedAt,
+              updatedAt: now,
+            },
+            { initialPrompt: prompt, rawEvents: parsed.events, origin: "scout", model },
+          );
+          return { ok: true, taskId: threadId, title, envId, branch, url: null, label, reply: parsed.reply };
+        };
+
+        const execPromise = execFn(resolved.bin, args, {
+          env,
+          timeoutMs: input.timeoutMs ?? CLOUD_TURN_TIMEOUT_MS,
+          signal: input.signal,
+          onStdoutLine: (input.onSessionStarted || input.returnOnThreadStarted)
+            ? (line) => {
+                if (noticedThreadId || !line.startsWith("{")) return;
+                try {
+                  const ev = JSON.parse(line) as Record<string, unknown>;
+                  if (ev.type === "thread.started" && typeof ev.thread_id === "string" && isValidCodexCloudTaskId(ev.thread_id)) {
+                    noticedThreadId = ev.thread_id.trim();
+                    void input.onSessionStarted?.(noticedThreadId);
+                    if (input.returnOnThreadStarted && !earlyResolved) {
+                      earlyResolved = true;
+                      mirrorTaskToDisk(
+                        mirrorRoot,
+                        label,
+                        {
+                          id: noticedThreadId,
+                          title,
+                          status: "running",
+                          url: null,
+                          environmentId: envId,
+                          environmentLabel: envId || "Codex Cloud",
+                          branch,
+                          summary: null,
+                          filesChanged: null,
+                          linesAdded: null,
+                          linesRemoved: null,
+                          createdAt: startedAt,
+                          updatedAt: new Date().toISOString(),
+                        },
+                        { initialPrompt: prompt, origin: "scout", model, skipStatusEvent: true },
+                      );
+                      earlyResult = {
+                        ok: true,
+                        taskId: noticedThreadId,
+                        title,
+                        envId,
+                        branch,
+                        url: null,
+                        label,
+                        reply: null,
+                      };
+                      resolveEarly?.(earlyResult);
+                    }
+                  }
+                } catch { /* ignore */ }
+              }
+            : undefined,
+        });
+
+        if (input.returnOnThreadStarted) {
+          return new Promise<StartCodexCloudTaskResult>((resolve) => {
+            if (earlyResult) {
+              resolve(earlyResult);
+            } else {
+              resolveEarly = resolve;
+            }
+            void execPromise
+              .then((res) => finalizeExec(res))
+              .then((finalResult) => {
+                if (!earlyResolved) {
+                  earlyResolved = true;
+                  resolve(finalResult);
+                }
+              })
+              .catch((error) => {
+                const detail = error instanceof Error ? error.message : String(error);
+                if (noticedThreadId) {
+                  mirrorTaskToDisk(mirrorRoot, label, {
+                    id: noticedThreadId, title, status: "failed", url: null, environmentId: envId,
+                    environmentLabel: envId || "Codex Cloud", branch, summary: detail,
+                    filesChanged: null, linesAdded: null, linesRemoved: null, createdAt: startedAt, updatedAt: new Date().toISOString(),
+                  }, { origin: "scout", model });
+                }
+                if (!earlyResolved) {
+                  earlyResolved = true;
+                  resolve({ ok: false, code: "exec_failed", error: detail, httpStatus: 502 });
+                }
+              });
+          });
+        }
+
+        const res = await execPromise;
+        return finalizeExec(res);
       }
 
       // Legacy path: Codex CLI 0.162 `codex cloud exec --env <envId>`
@@ -863,7 +1043,7 @@ export async function startCodexCloudTask(input: {
           createdAt: now,
           updatedAt: now,
         },
-        { initialPrompt: prompt },
+        { initialPrompt: prompt, origin: "scout", model },
       );
 
       return { ok: true, taskId, title, envId, branch, url, label, reply: null };
@@ -878,7 +1058,131 @@ export async function startCodexCloudTask(input: {
       httpStatus: 409,
     };
   }
+  if (guarded.status === "deduplicated" && guarded.result.ok) {
+    // The first caller owns the CLI stream; a deduplicated caller still needs the session ID.
+    await input.onSessionStarted?.(guarded.result.taskId);
+  }
   return guarded.result;
+}
+
+export type AttachCodexCloudSessionResult =
+  | {
+      ok: true;
+      sessionId: string;
+      sessionRef: string;
+      label: string;
+      origin: "scout" | "external";
+      alreadyAttached: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      error: string;
+      httpStatus: number;
+    };
+
+const CODEX_CLOUD_ATTACH_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const CODEX_CLOUD_ATTACH_TASK_PATTERN = /^task_[a-z0-9_-]{6,120}$/iu;
+
+export function normalizeCodexCloudRefInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/u.test(trimmed)) return null;
+  const urlMatch = trimmed.match(/^https?:\/\/chatgpt\.com\/codex\/tasks\/([a-z0-9._:-]+)(?:\/?(?:[?#].*)?)?$/iu);
+  const candidate = (urlMatch ? urlMatch[1]! : trimmed)
+    .replace(/^session:codex-cloud:/iu, "")
+    .replace(/^codex-cloud:/iu, "")
+    .trim();
+  if (!CODEX_CLOUD_ATTACH_UUID_PATTERN.test(candidate) && !CODEX_CLOUD_ATTACH_TASK_PATTERN.test(candidate)) {
+    return null;
+  }
+  return isValidCodexCloudTaskId(candidate) ? candidate : null;
+}
+
+/**
+ * Attach an externally-initiated Codex Cloud thread (e.g. started in ChatGPT web
+ * or Codex iOS) into the local Hub mirror so it can be observed and steered via
+ * `codex exec resume --cloud <id>`. Always marks newly attached threads `origin: "external"`.
+ */
+export function attachCodexCloudSession(
+  rawRef: string,
+  options: {
+    title?: string | null;
+    label?: string;
+    home?: string;
+    mirrorRoot?: string;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): AttachCodexCloudSessionResult {
+  const cleanId = normalizeCodexCloudRefInput(rawRef);
+  if (!cleanId) {
+    return {
+      ok: false,
+      code: "invalid_session",
+      error: "Enter a valid Codex Cloud thread ID (UUID or task_...) or ChatGPT Codex task URL.",
+      httpStatus: 400,
+    };
+  }
+  const env = options.env ?? process.env;
+  const home = options.home ?? resolveHubHome(env);
+  const mirrorRoot = options.mirrorRoot?.trim() || resolveCodexCloudMirrorRoot(env);
+  const existing = findCodexCloudMirrorFiles(cleanId, { mirrorRoot, env });
+  if (existing) {
+    const existingMeta = readCodexCloudSessionMeta(existing.metaPath);
+    return {
+      ok: true,
+      sessionId: cleanId,
+      sessionRef: `session:codex-cloud:${cleanId}`,
+      label: existing.label,
+      origin: existingMeta?.origin === "scout" ? "scout" : "external",
+      alreadyAttached: true,
+    };
+  }
+  const config = loadCodexCloudConfig(home);
+  const label = options.label?.trim() || config?.label || "openai";
+  if (!isValidCodexCloudLabel(label)) {
+    return {
+      ok: false,
+      code: "invalid_label",
+      error: "Invalid Codex Cloud label.",
+      httpStatus: 400,
+    };
+  }
+  const dir = join(mirrorRoot, label);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const now = new Date().toISOString();
+  const title = options.title?.trim() || `Codex Cloud ${cleanId.slice(0, 8)}`;
+  const meta: CodexCloudSessionMeta = {
+    id: cleanId,
+    title,
+    status: "idle",
+    url: null,
+    environmentId: config?.defaultEnvId ?? null,
+    environmentLabel: "Codex Cloud",
+    branch: null,
+    origin: "external",
+    summary: null,
+    filesChanged: null,
+    linesAdded: null,
+    linesRemoved: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  writePrivateJson(join(dir, `${cleanId}.session.json`), meta);
+  appendJsonlEvent(join(dir, `${cleanId}.jsonl`), {
+    id: `${cleanId}:attached:${now}`,
+    type: "task.status",
+    created_at: now,
+    status: "idle",
+    summary: "Attached external Codex Cloud thread. Send a message below to resume and steer it.",
+  });
+  return {
+    ok: true,
+    sessionId: cleanId,
+    sessionRef: `session:codex-cloud:${cleanId}`,
+    label,
+    origin: "external",
+    alreadyAttached: false,
+  };
 }
 
 /**
@@ -894,6 +1198,8 @@ export async function steerCodexCloudSession(
     mirrorRoot?: string;
     env?: NodeJS.ProcessEnv;
     execCommand?: CodexCloudExecFn;
+    timeoutMs?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<SteerCodexCloudResult> {
   const cleanId = sessionId.trim();
@@ -941,6 +1247,8 @@ export async function steerCodexCloudSession(
     environmentId: existingMeta?.environmentId ?? null,
     environmentLabel: existingMeta?.environmentLabel ?? "Codex Cloud",
     branch: existingMeta?.branch ?? null,
+    ...(existingMeta?.model ? { model: existingMeta.model } : {}),
+    ...(existingMeta?.origin ? { origin: existingMeta.origin } : {}),
     summary: existingMeta?.summary ?? null,
     filesChanged: existingMeta?.filesChanged ?? null,
     linesAdded: existingMeta?.linesAdded ?? null,
@@ -952,9 +1260,17 @@ export async function steerCodexCloudSession(
   const res = await execFn(
     resolved.bin,
     ["exec", "resume", "--cloud", cleanId, "--skip-git-repo-check", "--json", cleanPrompt],
-    { env, timeoutMs: CLI_TIMEOUT_MS },
+    { env, timeoutMs: options.timeoutMs ?? CLOUD_TURN_TIMEOUT_MS, signal: options.signal },
   );
   const finishedIso = new Date().toISOString();
+  if (options.signal?.aborted || res.exitCode === 130) {
+    writePrivateJson(metaPath, {
+      ...(readCodexCloudSessionMeta(metaPath) ?? { id: cleanId, title: cleanPrompt.slice(0, 72), url: null, environmentId: null, environmentLabel: "Codex Cloud", branch: null, summary: null, filesChanged: null, linesAdded: null, linesRemoved: null, createdAt: startedIso }),
+      status: "idle",
+      updatedAt: finishedIso,
+    });
+    return { ok: false, code: "aborted", error: "Codex Cloud turn was cancelled.", httpStatus: 499 };
+  }
   if (res.exitCode !== 0) {
     const detail = res.stderr.trim() || res.stdout.trim() || `codex exec resume --cloud exited with ${res.exitCode}`;
     writePrivateJson(metaPath, {
@@ -979,6 +1295,8 @@ export async function steerCodexCloudSession(
     environmentId: latestMeta?.environmentId ?? null,
     environmentLabel: latestMeta?.environmentLabel ?? "Codex Cloud",
     branch: latestMeta?.branch ?? null,
+    ...(latestMeta?.model ? { model: latestMeta.model } : {}),
+    ...(latestMeta?.origin ? { origin: latestMeta.origin } : {}),
     summary: parsed.reply ?? latestMeta?.summary ?? null,
     filesChanged: latestMeta?.filesChanged ?? null,
     linesAdded: latestMeta?.linesAdded ?? null,

@@ -122,7 +122,7 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
     {
       title: "Scout Mesh Hosts",
       description:
-        "List the operator's machines, read live: whether each answers, what it is doing, the projects it holds (absolute paths to pass as projectPath), and the ask that starts work there. Use before `ask` with `on` when you need a machine name or a folder on it. A machine that does not answer comes back with the reason, not as idle.",
+        "List the operator's machines, read live: whether each answers, what it is doing, the projects it holds (absolute paths to pass as projectPath), and the ask that starts work there. Use before `ask` with `on` when you need a machine name or a folder on it. A machine that does not answer comes back with the reason, not as idle. Each machine's `build` and `drift` (behind, ahead, different, match, unknown) compare its Scout with this machine's `localBuild`.",
       inputSchema: z.object({
         host: z.string().optional().describe("One machine (name or node id); omit for all."),
       }),

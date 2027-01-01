@@ -2757,6 +2757,37 @@ test("permission decision route is machine-local and forwards the exact decision
   expect(invalid.response.status).toBe(409); expect(decisions).toHaveLength(1);
 });
 
+test("pending permissions are a local read that names the next step and shows no secret", async () => {
+  const pending = (id: string, extra: Record<string, unknown> = {}) => ({
+    id, sessionId: "scout-1", projectRoot: "/work/app", version: "v1", text: "Run command", title: "Approve Command", actionKind: "command",
+    detail: "npm login", invocationId: "inv-1", flightId: "flt-1", decisions: ["once", "deny"], summary: "Bash: npm login",
+    auth: true, actionUrl: "https://example.com/login", createdAt: 5, ...extra,
+  });
+  const harness = createHarness({ permissionService: { listPending: () => [
+    pending("permission-1"),
+    pending("permission-2", { sessionId: "scout-2", harnessSessionId: "native-2", detail: "deploy --password swordfish1", auth: false, actionUrl: null }),
+  ] } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
+  const path = "/v1/permissions/pending";
+  const local = { transport: "loopback" } as const;
+
+  const all = await requestRouter(harness, "GET", path, { transportContext: local });
+  expect(all.response.status).toBe(200);
+  expect(all.body).toMatchObject({ permissions: [pending("permission-1"), { id: "permission-2" }] });
+  expect(JSON.stringify(all.body)).not.toContain("swordfish1");
+  for (const query of ["sessionId=scout-2", "sessionId=native-2", "id=permission-2"]) {
+    expect((await requestRouter(harness, "GET", `${path}?${query}`, { transportContext: local })).body)
+      .toMatchObject({ permissions: [{ id: "permission-2" }] });
+  }
+  expect((await requestRouter(harness, "GET", `${path}?sessionId=other`, { transportContext: local })).body).toEqual({ permissions: [] });
+
+  for (const transportContext of [{ transport: "remote" }, { ...local, guest: true }, { ...local, peer: true }, { ...local, scoped: true }] as const) {
+    expect((await requestRouter(harness, "GET", path, { transportContext })).response.status).toBe(403);
+  }
+  for (const headers of [{ origin: "null" }, { "x-openscout-forwarded-node-id": "other" }] as const) {
+    expect((await requestRouter(harness, "GET", path, { transportContext: local, headers })).response.status).toBe(403);
+  }
+});
+
 test("permission decision conflicts do not become successful receipts", async () => {
   const harness = createHarness({ permissionService: { decide: async () => { throw new Error("Permission request changed"); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
   const result = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { requestId: "p", version: "v", decision: "once" } });
@@ -5051,6 +5082,28 @@ describe("mesh orchestration parity routes", () => {
         requesterId: "agent-1",
       },
     ]);
+  });
+
+  test("file stream routes enforce transport, origin and command limits before session lookup", async () => {
+    const { createFileStreamHandler } = await import("./broker-file-stream.js");
+    const harness = createHarness({ fileStream: createFileStreamHandler({
+      nodeId: "host", control: key => key === "trusted",
+      forward: async () => { throw Error("unexpected forward"); },
+    }) });
+    const local = { transport: "loopback" } as const;
+    const remote = { transport: "remote", peer: { keyId: "trusted", tier: "control" } } as const;
+    const body = { ref: "host/codex/session", watch: crypto.randomUUID(), path: "unknown.ts" };
+    for (const [route, transportContext, wrong] of [
+      ["/v1/tail/files", local, remote], ["/v1/mesh/tail/files", remote, local],
+    ] as const) {
+      const post = (options: Parameters<typeof requestRouter>[3]) =>
+        requestRouter(harness, "POST", route, { body, transportContext, ...options });
+      expect((await post({})).body).toMatchObject({ error: "file_not_observed" });
+      expect((await post({ transportContext: wrong })).response.status).toBe(403);
+      expect((await post({ headers: { origin: "https://example.org" } })).response.status).toBe(403);
+      expect((await post({ body: { ...body, padding: "x".repeat(8192) } })).response.status).toBe(400);
+      expect((await post({ body: { ...body, conversations: ["a", "b", "c"] } })).response.status).toBe(400);
+    }
   });
 
   test("GET /v1/mesh/tail/recent requires sessionId or query, caps limit at 100, and redacts secrets", async () => {

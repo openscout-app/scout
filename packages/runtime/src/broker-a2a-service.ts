@@ -38,6 +38,7 @@ import {
   type ScoutAgentCard,
 } from "@openscout/protocol";
 
+import { stripClientApprovalMetadata } from "./cloud-steer-approvals.js";
 import type { LocalAgentBinding } from "./local-agents.js";
 import type { A2APostureExecutionDecision } from "./broker-a2a-posture.js";
 import { isSafelyDeferredDispatchFlight, supersedingFlight } from "./broker-dispatch-recovery-service.js";
@@ -691,7 +692,7 @@ export class BrokerA2AService {
       })
       : rawTask;
     // Remote calls never spread untrusted inbound metadata directly into invocation metadata.
-    const baseMetadata = remote ? {} : (asMetadataRecord(input.metadata) ?? {});
+    const baseMetadata = remote ? {} : stripClientApprovalMetadata(asMetadataRecord(input.metadata) ?? {});
     const invocation: InvocationRequest = {
       origin: { source: "unknown" },
       id: this.options.createId("a2a-inv"),

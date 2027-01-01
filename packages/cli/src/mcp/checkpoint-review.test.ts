@@ -92,7 +92,7 @@ const requestOffer = (offer: unknown) => ({
 });
 
 async function withClient(
-  deps: Pick<ScoutMcpAppsDependencies, "readCheckpointReview" | "readA2UIClientOffer">,
+  deps: Pick<ScoutMcpAppsDependencies, "readCheckpointReview" | "readWorkVerification" | "readA2UIClientOffer">,
   capabilities: ClientCapabilities,
   run: (client: Client) => Promise<void>,
 ) {
@@ -130,7 +130,7 @@ function uiMessages(result: CallToolResult): A2UIMessage[] {
 const fixtureLoader = async () => ({ checkpoint: makeFixtureCheckpoint(), review: REVIEW });
 
 describe("MCP checkpoint review", () => {
-  test("registers only with a reader and does not advertise a renderer", async () => {
+  test("registers the inline view only with a reader and keeps A2UI opt-in", async () => {
     await withClient({}, sessionOffer(BASIC_CATALOG_OFFER), async (client) => {
       expect((await client.listTools()).tools.some((t) => t.name === TOOL)).toBe(false);
       expect((await call(client)).isError).toBe(true);
@@ -139,8 +139,38 @@ describe("MCP checkpoint review", () => {
       const tools = (await client.listTools()).tools.filter((t) => t.name === TOOL);
       expect(tools).toHaveLength(1);
       expect(tools[0]?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
-      expect(tools[0]?._meta).toBeUndefined();
+      expect(tools[0]?._meta).toMatchObject({ ui: { resourceUri: "ui://scout/verification.html" } });
       expect(client.getServerCapabilities()?.extensions?.["org.a2ui/ui"]).toBeUndefined();
+    });
+  });
+
+  test("work reads are scoped to the requested task and pass, without leaking errors or substituting another result", async () => {
+    const selectors: unknown[] = [];
+    await withClient({
+      readCheckpointReview: fixtureLoader,
+      readWorkVerification: async selector => {
+        selectors.push(selector);
+        if (selector.workId === "missing") throw new Error("private detail");
+        return {
+          schema: "scout.work-verification/v1", workId: "work-1", asOf: 1, laneHeadCommit: null,
+          history: [], selected: null, basis: "unverified",
+        };
+      },
+    }, {}, async client => {
+      const read = (args: Record<string, unknown>) => client.callTool({ name: TOOL, arguments: args });
+      const empty = await read({ workId: "work-1" });
+      expect(empty.structuredContent).toMatchObject({ workId: "work-1", selected: null });
+      expect(empty.content).toMatchObject([{ text: expect.stringContaining("No checks recorded") }]);
+      for (const bad of [{ workId: "work-1", showId: "show-1" }, {}, { checkpointId: "chk-1" }, { workId: "../other" }]) {
+        expect((await read(bad)).isError).toBe(true);
+      }
+      expect(selectors).toHaveLength(1);
+      const denied = await read({ workId: "missing" });
+      expect(denied.isError).toBe(true);
+      expect(denied.content).toEqual([{ type: "text", text: CHECKPOINT_REVIEW_UNAVAILABLE_ERROR }]);
+      expect(await read({ workId: "work-2" })).toEqual(denied);
+      expect(await read({ workId: "work-1", checkpointId: "chk-1" })).toEqual(denied);
+      expect(selectors.at(-1)).toEqual({ workId: "work-1", checkpointId: "chk-1" });
     });
   });
 

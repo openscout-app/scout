@@ -27,7 +27,7 @@ const LEGACY = "/Applications/Scout Desktop.app";
 const LOGIN = `${APP}/Contents/Library/LoginItems`;
 const DESK = `${LOGIN}/ScoutDesk.app`;
 const COMPUTER = `${LOGIN}/ScoutComputer.app`;
-const AGENT_EXE = `${COMPUTER}/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent`;
+const AGENT_EXE = `${COMPUTER}/Contents/MacOS/ScoutComputerAgent`;
 const RUNTIME_PLIST = `${HOME}/Library/LaunchAgents/app.openscout.plist`;
 const COMPUTER_PLIST = `${HOME}/Library/LaunchAgents/app.openscout.scout.computer.plist`;
 const SCOUTD = "/opt/scout/lib/node_modules/@openscout/scout/bin/scoutd";
@@ -168,7 +168,7 @@ describe("host inventory", () => {
 
   test("a Scout Computer agent and Scout Desk running from another copy are stale processes", async () => {
     const world = healthyWorld();
-    const otherAgent = "/Users/tester/dev/apps/dist/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent";
+    const otherAgent = "/Users/tester/dev/apps/dist/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/MacOS/ScoutComputerAgent";
     const otherDesk = "/Users/tester/dev/apps/dist/Scout.app/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk";
     world.processes = [
       ...world.processes!.filter((record) => record.pid !== 210),

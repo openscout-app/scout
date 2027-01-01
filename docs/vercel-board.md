@@ -339,15 +339,33 @@ self-serve.
   Scout stops the waiting flight, and the next free agent of the role claims
   it. `guard:first-claim` admits that one task again, only while no one else
   has claimed it since.
+- Keep the `planId` from the posting receipt. To transfer responsibility, run
+  `scout board lead --connection <id> --plan <planId> --lead <agent-or-session>`.
+  Use `--clear` to stop lead notices. Retrying the original `requestId` returns
+  the original task IDs and keys, their latest locally observed states, and
+  the plan's current lead and lineage. A cleared lead stays absent. A retry
+  never assigns the original lead again. If the first acknowledgment was lost,
+  recovery preserves a handoff or clear made while the post was pending.
 - The lead loop follows each plan. A plan names its lead with `lead` (a
-  Scout agent). The loop keeps a cursor over the plan's task events, wakes on
+  Scout agent ID or exact session address). The loop keeps a cursor over
+  the plan's task events, wakes on
   feed events and on the custody sweep, and tells the lead, in the channel's
   room, when a task completes, fails, is canceled, waits on the operator, or
   moves again after the operator answers. One pass runs at a time; an event
-  that lands while the lead is being told is told next. A delivery that
-  fails keeps the cursor, so the next pass tells it again. The lead
+  that lands while the lead is being told is told next. The lead
   coordinates: a wait on the operator is the operator's to answer, and the
   notice says so. A plan without a lead is followed, but nobody is told.
+- Each notice is saved with its lead and its exact request before it is sent.
+  The cursor moves only when the runtime takes it, so a lost answer or a
+  restart repeats the same request, and its receipt keeps it to one delivery.
+  Later events wait for the next notice. When the runtime refuses a lead,
+  the plan keeps the reason in `lastError` and waits for the operator to name
+  a lead, the same one or another. That lead gets everything the refused
+  notice held. A new lead never gets a notice the old one may have received:
+  while a receipt is unsettled, `lastError` says `request_outcome_unknown`
+  and the plan waits.
+- Adding tasks to a finished plan reopens it when Scout reads the new events.
+  The lead keeps its place and only hears about the new work.
 - Turn it off for a connection with `"swarm": { "enabled": false }`, or for
   one channel with `"swarm": { "channels": { "scout/work": false } }`. In the
   CLI: `scout integration dispatcher vercel-board --connection <id> --swarm
@@ -753,7 +771,7 @@ packages/runtime/src/vercel-board/
   policy.ts           dispatch steps, the built-in policies, the decision runner; pure
   dispatcher.ts       wakes, passes over ready tasks, claims by policy
   external-policy.ts  external:<name> steps: a pinned extension, one JSON request and answer
-  lead.ts             the lead loop: a cursor per plan, notices to the plan's lead
+  lead.ts             the lead loop: a cursor and one saved notice per plan, sent to its lead
   outbox.ts           client IDs, serial lanes
   service.ts          wiring, rooms, dispatch, promote, views
   schema.ts           cursor, message, task event, promotion, custody, outbox tables

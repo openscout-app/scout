@@ -9,7 +9,7 @@
 
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, rename, stat, unlink } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
@@ -898,20 +898,92 @@ export function matchEventNotifications(event, subscriptions = [], { stateStore 
 
 /**
  * Resolves the `agentapi` executable, preferring explicit env override or PATH
- * (which Antigravity sets for sidecars) and falling back to ~/.gemini/antigravity/bin/agentapi.
+ * (which Antigravity sets for sidecars), falling back to `~/.gemini/antigravity/bin/agentapi`
+ * or `/Applications/Antigravity.app/Contents/Resources/bin/language_server` (`agentapi` subcommand).
  */
-export function resolveAgentApiBin(env = process.env) {
-  const explicit = trimmedString(env.AGENTAPI_BIN);
-  if (explicit) return explicit;
-  const home = trimmedString(env.HOME) || homedir();
+export function resolveAgentApiCommand(env = process.env) {
+  const explicit = trimmedString(env.OPENSCOUT_ANTIGRAVITY_AGENTAPI || env.AGENTAPI_BIN);
+  if (explicit) return { bin: explicit, prefixArgs: [] };
+  const sidecarExe = trimmedString(env.ANTIGRAVITY_AGENTAPI_EXE);
+  if (sidecarExe) return { bin: sidecarExe, prefixArgs: ["agentapi"] };
+  const home = trimmedString(env.OPENSCOUT_APP_HOME || env.HOME) || homedir();
   const appBin = join(home, ".gemini", "antigravity", "bin", "agentapi");
   const pathDirs = trimmedString(env.PATH).split(":").filter(Boolean);
   for (const dir of pathDirs) {
     const candidate = join(dir, "agentapi");
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) return { bin: candidate, prefixArgs: [] };
   }
-  if (existsSync(appBin)) return appBin;
-  return "agentapi";
+  if (existsSync(appBin)) return { bin: appBin, prefixArgs: [] };
+  for (const appRoot of ["/Applications", join(home, "Applications")]) {
+    const bundledLs = join(appRoot, "Antigravity.app", "Contents", "Resources", "bin", "language_server");
+    if (existsSync(bundledLs)) return { bin: bundledLs, prefixArgs: ["agentapi"] };
+  }
+  return { bin: "agentapi", prefixArgs: [] };
+}
+
+export function resolveAgentApiBin(env = process.env) {
+  return resolveAgentApiCommand(env).bin;
+}
+
+const HUB_FILE_PATTERN = /^hub_\d+\.json$/;
+
+function isUserProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Discovers the newest live `~/.gemini/antigravity/daemon/hub_<port>.json` so
+ * `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` work even outside an
+ * Antigravity-spawned sidecar environment.
+ */
+export function discoverLiveAntigravityHub(env = process.env, isAlive = isUserProcessAlive) {
+  const home = trimmedString(env.OPENSCOUT_APP_HOME || env.HOME) || homedir();
+  const daemonDir = join(home, ".gemini", "antigravity", "daemon");
+  if (!existsSync(daemonDir)) return null;
+  let files = [];
+  try {
+    files = readdirSync(daemonDir).filter((name) => HUB_FILE_PATTERN.test(name));
+  } catch {
+    return null;
+  }
+  const ordered = files
+    .map((name) => {
+      const fullPath = join(daemonDir, name);
+      try {
+        return { fullPath, name, mtimeMs: statSync(fullPath).mtimeMs };
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+
+  for (const entry of ordered) {
+    try {
+      const parsed = JSON.parse(readFileSync(entry.fullPath, "utf8"));
+      const pid = Number(parsed?.pid);
+      const httpPort = Number(parsed?.httpPort);
+      const csrfToken = trimmedString(parsed?.csrfToken);
+      if (!Number.isInteger(httpPort) || httpPort <= 0 || !csrfToken) continue;
+      if (!Number.isInteger(pid) || pid <= 1 || !isAlive(pid)) continue;
+      return {
+        pid,
+        httpPort,
+        csrfToken,
+        lsAddress: `127.0.0.1:${httpPort}`,
+        hubFilePath: entry.fullPath,
+      };
+    } catch {
+      // Skip unreadable or partial hub file.
+    }
+  }
+  return null;
 }
 
 function defaultSleep(ms) {
@@ -926,6 +998,8 @@ function defaultSleep(ms) {
  */
 export class AgentApiDeliverer {
   #bin;
+  #prefixArgs;
+  #usesCustomBin;
   #exec;
   #dryRun;
   #log;
@@ -937,7 +1011,9 @@ export class AgentApiDeliverer {
   #retryDelaysMs;
 
   constructor({
-    bin = resolveAgentApiBin(),
+    bin,
+    prefixArgs,
+    env = process.env,
     exec = execFileAsync,
     dryRun = false,
     log = () => {},
@@ -947,7 +1023,17 @@ export class AgentApiDeliverer {
     transientErrorTtlMs = 10_000,
     retryDelaysMs = [500, 1500],
   } = {}) {
-    this.#bin = bin;
+    if (bin !== undefined) {
+      const defaultCmd = resolveAgentApiCommand(env);
+      this.#bin = bin;
+      this.#prefixArgs = Array.isArray(prefixArgs) ? [...prefixArgs] : [];
+      this.#usesCustomBin = bin !== defaultCmd.bin;
+    } else {
+      const resolved = resolveAgentApiCommand(env);
+      this.#bin = resolved.bin;
+      this.#prefixArgs = Array.isArray(prefixArgs) ? [...prefixArgs] : resolved.prefixArgs;
+      this.#usesCustomBin = false;
+    }
     this.#exec = exec;
     this.#dryRun = dryRun;
     this.#log = log;
@@ -956,6 +1042,14 @@ export class AgentApiDeliverer {
     this.#notFoundTtlMs = notFoundTtlMs;
     this.#transientErrorTtlMs = transientErrorTtlMs;
     this.#retryDelaysMs = retryDelaysMs;
+  }
+
+  #runAgentApi(args, options) {
+    return this.#exec(
+      this.#bin,
+      this.#prefixArgs.length > 0 ? [...this.#prefixArgs, ...args] : args,
+      options,
+    );
   }
 
   async lookupConversation(conversationId) {
@@ -968,7 +1062,7 @@ export class AgentApiDeliverer {
     const maxLookupAttempts = this.#retryDelaysMs.length > 0 ? 2 : 1;
     for (let attempt = 0; attempt < maxLookupAttempts; attempt++) {
       try {
-        const res = await this.#exec(this.#bin, ["get-conversation-metadata", conversationId], {
+        const res = await this.#runAgentApi(["get-conversation-metadata", conversationId], {
           timeout: 10_000,
         });
         let rootConversationId = "";
@@ -1023,8 +1117,7 @@ export class AgentApiDeliverer {
     let lastError;
     for (let attempt = 0; attempt <= this.#retryDelaysMs.length; attempt++) {
       try {
-        await this.#exec(
-          this.#bin,
+        await this.#runAgentApi(
           ["send-message", `--title=${title}`, targetConversationId, body],
           { timeout: 15_000 },
         );
@@ -1109,19 +1202,22 @@ export class AgentApiDeliverer {
 
     const cleanTitle = trimmedString(title) || "Scout";
     const cleanModel = trimmedString(model);
-    const args = ["send-message", `--title=${cleanTitle}`];
+    const args = ["send-message"];
     if (asUser !== false) {
+      // `agentapi send-message` forbids combining `--title` with `--as-user`.
       args.push("--as-user");
       if (cleanModel) {
         args.push(`--model=${cleanModel}`);
       }
+    } else {
+      args.push(`--title=${cleanTitle}`);
     }
     args.push(targetId, text);
 
     let lastError;
     for (let attempt = 0; attempt <= this.#retryDelaysMs.length; attempt++) {
       try {
-        await this.#exec(this.#bin, args, { timeout: 15_000 });
+        await this.#runAgentApi(args, { timeout: 15_000 });
         return { ok: true, sessionId: targetId };
       } catch (error) {
         lastError = error;
@@ -1177,8 +1273,13 @@ export class AgentApiDeliverer {
       return { ok: true, sessionId: syntheticId, dryRun: true };
     }
 
-    const lsAddress = trimmedString(env.ANTIGRAVITY_LS_ADDRESS).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-    const csrfToken = trimmedString(env.ANTIGRAVITY_CSRF_TOKEN);
+    const hub = (!this.#usesCustomBin && (!trimmedString(env.ANTIGRAVITY_LS_ADDRESS) || !trimmedString(env.ANTIGRAVITY_CSRF_TOKEN)))
+      ? discoverLiveAntigravityHub(env)
+      : null;
+    const lsAddress = (trimmedString(env.ANTIGRAVITY_LS_ADDRESS) || hub?.lsAddress || "")
+      .replace(/^https?:\/\//i, "")
+      .replace(/\/+$/, "");
+    const csrfToken = trimmedString(env.ANTIGRAVITY_CSRF_TOKEN) || hub?.csrfToken || "";
     if (lsAddress && typeof fetchImpl === "function") {
       try {
         const payload = {
@@ -1191,7 +1292,7 @@ export class AgentApiDeliverer {
         const headers = {
           "Content-Type": "application/json",
           "Connect-Protocol-Version": "1",
-          ...(csrfToken ? { "x-antigravity-csrf-token": csrfToken } : {}),
+          ...(csrfToken ? { "x-antigravity-csrf-token": csrfToken, "x-codeium-csrf-token": csrfToken } : {}),
         };
         const res = await fetchImpl(
           `http://${lsAddress}/product.v1.ConversationService/CreateConversation`,
@@ -1217,16 +1318,30 @@ export class AgentApiDeliverer {
     const args = ["new-conversation"];
     if (cleanModel) args.push(`--model=${cleanModel}`);
     if (cleanTitle) args.push(`--title=${cleanTitle}`);
-    args.push(cleanPrompt || "Ready for pairing.");
+    const promptArg = cleanPrompt || "Ready for pairing.";
+    if (promptArg.startsWith("-")) args.push("--");
+    args.push(promptArg);
+
+    const execOptions = lsAddress && csrfToken && (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN)
+      ? {
+          timeout: 15_000,
+          env: {
+            ...env,
+            ANTIGRAVITY_LS_ADDRESS: lsAddress,
+            ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+          },
+        }
+      : { timeout: 15_000 };
 
     try {
-      const res = await this.#exec(this.#bin, args, { timeout: 15_000 });
+      const res = await this.#runAgentApi(args, execOptions);
       const stdout = String(res?.stdout ?? "");
       let createdId = "";
       try {
         const parsed = JSON.parse(stdout);
         createdId = validAntigravityConversationId(
-          parsed?.response?.conversationId
+          parsed?.response?.newConversation?.conversationId
+            || parsed?.response?.conversationId
             || parsed?.response?.conversation?.id
             || parsed?.conversation?.id
             || parsed?.conversationId

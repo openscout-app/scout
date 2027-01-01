@@ -13,6 +13,7 @@ import {
   flushPendingDeliveries,
   matchEventNotifications,
   processControlEvent,
+  resolveAgentApiCommand,
   sanitizeExecError,
   serveAntigravityAppSocket,
 } from "./bridge.mjs";
@@ -746,6 +747,11 @@ describe("serveAntigravityAppSocket (delivery-only sidecar bridge)", () => {
       bin: "/mock/agentapi",
       retryDelaysMs: [],
       exec: async (_bin: string, args: string[]) => {
+        if (args[0] === "send-message" && args.includes("--as-user") && args.some((a) => a.startsWith("--title"))) {
+          const err = new Error("--title cannot be used with --as-user") as Error & { code?: number };
+          err.code = 1;
+          throw err;
+        }
         calls.push(args);
         if (args[0] === "new-conversation") {
           return { stdout: `Created conversation ${AGY_CONV}\n`, stderr: "" };
@@ -799,10 +805,25 @@ describe("serveAntigravityAppSocket (delivery-only sidecar bridge)", () => {
       expect(delivered).toEqual({ ok: true, sessionId: AGY_CONV });
       expect(calls[0]).toEqual([
         "send-message",
-        "--title=Scout",
         "--as-user",
         AGY_CONV,
         "Steer immediately",
+      ]);
+
+      const deliveredAsNotification = await sendReq(server.path, {
+        schema: ANTIGRAVITY_APP_SOCKET_SCHEMA,
+        op: "deliver",
+        sessionId: AGY_CONV,
+        title: "Scout Notice",
+        asUser: false,
+        body: "Background FYI",
+      });
+      expect(deliveredAsNotification).toEqual({ ok: true, sessionId: AGY_CONV });
+      expect(calls[1]).toEqual([
+        "send-message",
+        "--title=Scout Notice",
+        AGY_CONV,
+        "Background FYI",
       ]);
 
       const created = await sendReq(server.path, {
@@ -813,12 +834,21 @@ describe("serveAntigravityAppSocket (delivery-only sidecar bridge)", () => {
         prompt: "Review diff",
       });
       expect(created).toEqual({ ok: true, sessionId: AGY_CONV });
-      expect(calls[1]).toEqual([
+      expect(calls[2]).toEqual([
         "new-conversation",
         "--model=pro",
         "--title=Pairing Review",
         "Review diff",
       ]);
+
+      expect(
+        resolveAgentApiCommand({
+          ANTIGRAVITY_AGENTAPI_EXE: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+        }),
+      ).toEqual({
+        bin: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+        prefixArgs: ["agentapi"],
+      });
 
       const refused = await sendReq(server.path, {
         schema: ANTIGRAVITY_APP_SOCKET_SCHEMA,

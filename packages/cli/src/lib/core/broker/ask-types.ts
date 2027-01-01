@@ -3,7 +3,7 @@ import type { ScoutErrorOrigin } from "./broker-capability.ts";
 import type { ContextSpliceSummary } from "./context-splice.ts";
 
 export type ScoutAskWorkspace = "same" | "new_worktree";
-export type ScoutAskSession = "reuse" | "new";
+export type ScoutAskSession = "reuse" | "new" | "fork";
 export type ScoutAskReplyMode = "inline" | "notify" | "none";
 
 export type ScoutAskSenderContext = {
@@ -64,8 +64,13 @@ type ScoutAskCommandBase = {
   source?: string;
   aliasScope?: RouteAliasScope;
   /**
-   * The mesh machine to start the session on (`--on archie`). Requires a
-   * projectPath, which is then read as a path on that machine, unresolved here.
+   * Optional working-directory hint on the owning host when `to` addresses an
+   * exact `session_id` route, distinct from `projectPath` capability launches.
+   */
+  sessionProjectPath?: string;
+  /**
+   * The mesh machine to start the session on (`--on archie`), or the owning
+   * machine qualifier for an exact `session_id` route.
    */
   host?: string;
 };
@@ -91,14 +96,7 @@ export type ScoutAskNextCall = {
   reason: string;
 };
 
-// Radar exposes native UUIDs. Only bare v4/v7 IDs are shorthand here, so
-// @<label>, agent:<label> and id:<agent> remain explicit agent selectors.
-const NATIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-export function nativeSessionUuid(to: string | undefined): string | undefined {
-  const value = to?.trim();
-  return value && NATIVE_SESSION_UUID.test(value) ? value : undefined;
-}
+export { nativeSessionUuid } from "@openscout/protocol";
 
 export const ASK_ERROR_CODES = [
   "broker_unreachable", "invalid_request", "preflight_failed", "target_unroutable",

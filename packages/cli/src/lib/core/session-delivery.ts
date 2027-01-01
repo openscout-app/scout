@@ -6,12 +6,12 @@ import { resolveScoutBrokerUrl } from "./broker/url.ts";
 const IN_PLACE_REFUSALS: Record<string, string> = {
   session_ambiguous: "matches more than one live pane; specify the harness or exact Scout session id; nothing was sent",
   not_live: "isn't open in Herdr, Orca, tmux, a terminal tab, or a Claude session with the Scout channel on this machine; nothing was sent",
-  busy: "is mid-run; use --harness codex --draft, or queue with ask and wait for app release",
+  busy: "is mid-run; use `codex queue --thread <id> --message ...`, --harness codex --draft, or queue with ask and wait for app release",
   activity_unknown: "has unverified activity; use --harness codex --draft instead of submitting",
   draft_unsupported: "does not support draft mode",
   session_blocked: "is waiting on a prompt in its terminal; answer that first, then send again",
   in_place_failed: "is open, but Scout couldn't type into it",
-  scout_app_unavailable: "is open in the ChatGPT app; use --harness codex --draft to fill without sending, or open Scout Computer with Accessibility permission to submit",
+  scout_app_unavailable: "is open in the ChatGPT app; queue with `codex queue --thread <id> --message ...`, use --harness codex --draft to fill without sending, or open Scout Computer with Accessibility permission to submit",
   scout_app_accessibility: "is open in the ChatGPT app but Scout.app has no Accessibility permission; use --harness codex --draft and send manually",
 };
 

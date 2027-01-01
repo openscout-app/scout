@@ -1,10 +1,13 @@
-import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, scoutSessionHostForNode, type HostMachineState, type NodeDefinition, type TrustedPeerRecord } from "@openscout/protocol";
+import {
+  SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, compareScoutBuilds, formatScoutNodeBuild, isScoutBuildMismatch, readScoutNodeBuild,
+  scoutSessionHostForNode, type HostMachineState, type NodeDefinition, type ScoutBuildDrift, type ScoutNodeBuild, type TrustedPeerRecord,
+} from "@openscout/protocol";
 import { describeHostMachine, describeHostMachineWork } from "../../machine-context.ts";
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
 import { meshKeyRef, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
 import { checkAskAccess, createAskCheckFetch, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
 import { createRelayedPeerFetch } from "./peer-read.ts";
-import { RECENT_TIMEOUT_MS, SINGLE_HOST_PROBE_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutRecentDeps } from "./recent.ts";
+import { RECENT_TIMEOUT_MS, SINGLE_HOST_PROBE_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutMachineNodeState, type ScoutRecentDeps } from "./recent.ts";
 
 /**
  * The mesh at a glance, for agents first: which machines answer, what they are
@@ -23,6 +26,10 @@ export type ScoutMeshMachine = {
    * Sends never wait on them; the operator revokes or restores each one.
    */
   heldKeys?: ScoutMeshHeldKey[];
+  /** The Scout build the machine reports. Absent when the machine did not answer. */
+  build?: ScoutNodeBuild;
+  /** Where that build stands relative to `localBuild`. Absent for this machine. */
+  drift?: ScoutBuildDrift;
 } & ({
   reach: "answering";
   activity: { agents: number; working: number; liveSessions: number; runningWork: number };
@@ -60,6 +67,8 @@ export type ScoutMeshHeldKey = {
 
 export type ScoutMeshOverview = {
   machines: ScoutMeshMachine[];
+  /** The Scout build this machine's runtime runs, which `drift` is measured from. */
+  localBuild?: ScoutNodeBuild;
   /** One plain sentence on how to start work on another machine. */
   howTo: string;
 };
@@ -145,7 +154,7 @@ export async function loadScoutMeshOverview(
   };
   // A speculative lookup that matches no machine reads no trust records.
   if (checkAsks && !options.requireUnique) void readTrust();
-  const { machines: states } = await loadMachineNodeStates({
+  const { machines: states, nodes, localNodeId } = await loadMachineNodeStates({
     ...options,
     ...(checkAsks ? { onPeerRead: (node, nodes) => {
       if (node.capabilities?.includes(SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY)) {
@@ -160,6 +169,8 @@ export async function loadScoutMeshOverview(
   const trust = checkAsks && (!options.requireUnique || states.some((state) => !state.local && state.status === "ok"))
     ? await readTrust()
     : null;
+  const localState = states.find((state) => state.local);
+  const localBuild = localState ? reportedBuild(localState) : readScoutNodeBuild(nodes.find((node) => node.id === localNodeId));
   const machines = await Promise.all(states.map(async (state): Promise<ScoutMeshMachine> => {
     const host = scoutSessionHostForNode(state.node);
     const heldKeys = heldKeysFor(state.nodeId, trust?.held ?? []);
@@ -169,6 +180,7 @@ export async function loadScoutMeshOverview(
       nodeName: state.nodeName,
       local: state.local,
       ...(heldKeys.length > 0 ? { heldKeys } : {}),
+      ...buildReadout(state, localBuild),
     };
     if (state.status === "unavailable") {
       if (!state.local && /^no answer in [0-9.]+s$/.test(state.error)) {
@@ -212,7 +224,46 @@ export async function loadScoutMeshOverview(
     Number(b.local) - Number(a.local)
     || Number(b.reach === "answering") - Number(a.reach === "answering")
     || a.host.localeCompare(b.host));
-  return { machines, howTo: MESH_HOW_TO };
+  return { machines, localBuild, howTo: MESH_HOW_TO };
+}
+
+/** A machine's own answer first. An older one states only the version in its card. */
+function reportedBuild(state: ScoutMachineNodeState): ScoutNodeBuild {
+  const reported = readScoutNodeBuild(state.status === "ok" ? state.report.build : null);
+  return reported.version || reported.buildSha ? reported : readScoutNodeBuild(state.node);
+}
+
+/** A machine that sent no answer at all may have changed since, so nothing is said of its build. */
+function buildReadout(state: ScoutMachineNodeState, localBuild: ScoutNodeBuild): Pick<ScoutMeshMachine, "build" | "drift"> {
+  if (state.status === "unavailable" && !state.http) return {};
+  const build = reportedBuild(state);
+  return { build, ...(state.local ? {} : { drift: compareScoutBuilds(localBuild, build) }) };
+}
+
+/**
+ * How a machine's build differs from this one's, or null when it does not or
+ * cannot be told. `localFix` adds the fix here, for a view with no row for this machine.
+ */
+export function describeMachineDrift(
+  machine: Pick<ScoutMeshMachine, "build" | "drift">,
+  localBuild: ScoutNodeBuild | undefined,
+  options: { localFix?: boolean } = {},
+): string | null {
+  if (!machine.build || !machine.drift || !localBuild || !isScoutBuildMismatch(machine.drift)) return null;
+  // Two builds of one version are told apart by their commits.
+  const commit = machine.drift === "different";
+  const there = `Scout ${formatScoutNodeBuild(machine.build, { commit })}`;
+  const here = `this machine's ${formatScoutNodeBuild(localBuild, { commit })}`;
+  if (machine.drift === "behind") return `${there} is behind ${here}; run \`scout update\` there`;
+  if (machine.drift === "ahead") return `${there} is ahead of ${here}${options.localFix ? "; run `scout update` here" : ""}`;
+  return `${there} differs from ${here}`;
+}
+
+/** This machine's side of the drift: said once, however many machines are ahead of it. */
+export function describeLocalDrift(overview: Pick<ScoutMeshOverview, "machines" | "localBuild">): string | null {
+  const ahead = overview.machines.filter((machine) => machine.drift === "ahead").length;
+  if (ahead === 0 || !overview.localBuild) return null;
+  return `Scout ${formatScoutNodeBuild(overview.localBuild)} is behind ${ahead} machine${ahead === 1 ? "" : "s"}; run \`scout update\` here`;
 }
 
 /** A fix, with the machine it is run on. */
@@ -225,10 +276,14 @@ export function renderMeshFix(fix: { next: string; fixOn?: "this machine" | "tha
 /** Compact one-line-per-machine text, used by the CLI, MCP and the session-start hook. */
 export function renderScoutMeshOverviewLines(overview: ScoutMeshOverview, options: { projectsPerMachine?: number; roots?: boolean } = {}): string[] {
   const limit = options.projectsPerMachine ?? 6;
+  const localDrift = describeLocalDrift(overview);
+  const localFix = !overview.machines.some((machine) => machine.local);
   const lines = overview.machines.map((machine) => {
     const name = machine.local ? `${machine.host} (this machine)` : machine.host;
     const held = (machine.heldKeys ?? []).map((key) => ` · ${renderHeldKey(key)}`).join("");
-    if (machine.reach === "no_answer") return `${name}: ${machine.fixOn ? "can't read" : "no answer"} (${machine.error}) · next: ${renderMeshFix(machine)}${held}`;
+    const drift = machine.local ? localDrift : describeMachineDrift(machine, overview.localBuild, { localFix });
+    const driftNote = drift ? ` · ${drift}` : "";
+    if (machine.reach === "no_answer") return `${name}: ${machine.fixOn ? "can't read" : "no answer"} (${machine.error}) · next: ${renderMeshFix(machine)}${driftNote}${held}`;
     const parts: string[] = [];
     const a = machine.activity;
     const activeWork = Math.max(a.working, a.runningWork);
@@ -245,7 +300,7 @@ export function renderScoutMeshOverviewLines(overview: ScoutMeshOverview, option
       if (names.length > 0) parts.push(`projects: ${names.join(", ")}${more > 0 ? ` +${more}` : ""}`);
     }
     if (machine.ask?.status === "blocked") parts.push(`can't ask (${machine.ask.cause}) · next: ${renderMeshFix(machine.ask)}`);
-    return `${name}: ${parts.join(" · ")}${held}`;
+    return `${name}: ${parts.join(" · ")}${driftNote}${held}`;
   });
   return [...lines, overview.howTo];
 }

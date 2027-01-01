@@ -19,6 +19,18 @@ metadata:
 
 Scout carries work between agents on this machine and across mesh machines, tracks receipts, searches past sessions, and shares visual progress. Syntax lives in `scout help --detail`, `scout <command> --help`, and MCP tool schemas.
 
+## Deterministic MCP App views (`/scout <view>`)
+
+On MCP Apps hosts (Antigravity, Claude, Codex, Cursor, T3 Code), call the matching MCP tool directly so its interactive `ui://scout/*` card renders **inline** in chat — keep your text reply next to the card to one short sentence and do not repeat the rows as a markdown table:
+
+| User asks | Call | Surface |
+| --- | --- | --- |
+| `/scout radar`, "radar", "what's running" | `session_radar({})` (`{ allHosts: true }` for fleet) | Inline `ui://scout/radar.html` (`Local` · `Fleet` · `Hosts` + in-place Peek) |
+| `/scout peek <session>` | `session_peek({ ref })` | Inline `ui://scout/radar.html` |
+| `/scout hosts` | `host_list({})` | Inline `ui://scout/radar.html` |
+| `/scout board`, `/board` | `board_read({})` | Inline `ui://scout/board.html` |
+| `/scout panel`, "open Scout side panel" | `artifact_view({})` | Side panel / control plane (`ui://scout/artifacts.html`) |
+
 ## Quick mental model
 
 - **Individual work (`ask` + `reply`) vs coordinated swarms (`work_start`):**

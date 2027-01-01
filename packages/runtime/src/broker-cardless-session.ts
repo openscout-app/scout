@@ -47,11 +47,12 @@ export type { CardlessSessionSpawnTransport };
 /**
  * Harness/transport policy for broker-created sessions that have no agent card.
  *
- * Claude defaults to tmux, but interactive Claude Code blocks on its
- * folder-trust dialog in a folder it has never opened (a GUI app's support
- * folder, a fresh scratch dir). When `cwd` is given and Claude has not trusted
- * it, the session goes headless (`claude_stream_json`), which has no dialog.
- * An explicit `claudeTransport` override always wins.
+ * Claude runs over `claude_stream_json` by default — matching modern IDEs/ADEs,
+ * with no interactive folder-trust dialog, native session IDs, and `--resume`.
+ * `claudeTransport` (`OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT=tmux` or
+ * `OPENSCOUT_CLAUDE_TRANSPORT=tmux`) can opt a host into tmux explicitly.
+ * When tmux is chosen as the default without an explicit override, untrusted
+ * folders fall back to `claude_stream_json` so no dialog blocks the ask.
  *
  * Antigravity runs over ACP (`antigravity_acp`) by default — no folder-trust
  * dialog, native steering, and session/resume. `antigravityTransport`

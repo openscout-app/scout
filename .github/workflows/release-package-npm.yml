@@ -238,10 +238,10 @@ jobs:
           }
 
           const productSource = readFileSync("packages/cli/src/lib/shared/product.ts", "utf8");
-          const productMatch = /export const SCOUT_APP_VERSION = (?:process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| )?"([^"]+)";/.exec(productSource);
-          if (!productMatch || productMatch[1] !== expected) {
+          const hardcodedProduct = /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/.exec(productSource);
+          if (hardcodedProduct) {
             throw new Error(
-              `SCOUT_APP_VERSION must match ${tag}, got ${productMatch?.[1] ?? "unreadable"}`,
+              `product.ts must derive SCOUT_APP_VERSION from package.json, found hardcoded ${hardcodedProduct[0]}`,
             );
           }
 

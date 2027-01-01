@@ -62,7 +62,11 @@ async function pairedPhone() {
   const bridgeKey = generateKeyPair();
   const phoneKey = generateKeyPair();
   saveTrustedPeer({ publicKey: bytesToHex(phoneKey.publicKey), pairedAt: "2026-01-01T00:00:00.000Z", lastSeen: "2026-01-01T00:00:00.000Z" });
-  const connection = connectToRelay(`ws://127.0.0.1:${server.port}/v1/relay`, bridgeKey, { onEvent: () => () => {}, listSessions: () => [] } as never, {}, {
+  const connection = connectToRelay(`ws://127.0.0.1:${server.port}/v1/relay`, bridgeKey, {
+    onEvent: () => () => {},
+    listSessions: () => [],
+    ensureConfiguredSessions: async () => {},
+  } as never, {}, {
     authorizePeer: () => true,
   });
   cleanups.unshift(() => connection.disconnect());

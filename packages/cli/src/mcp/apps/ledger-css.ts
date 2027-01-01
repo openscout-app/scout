@@ -83,7 +83,38 @@ export function ledgerCss(): string {
 .l-note{display:flex;align-items:center;gap:10px;margin:0;padding:0 var(--l-pad);line-height:18px}
 @container ledger (min-width:420px){.l-t small{display:block}.l-name{display:none}}
 @container ledger (max-width:480px){.l-row{grid-template-columns:16px minmax(0,1fr) minmax(30px,auto) 12px}:is(.m-waiting,.m-part,.m-failed,.m-blocked)>.l-row{grid-template-columns:16px minmax(0,1fr) fit-content(46%) minmax(30px,auto) 12px}:is(.m-working,.m-starting,.m-done,.m-cancelled) .l-now,.l-lead{display:none}}
-@media (hover:none){.l-jump{display:none}.l-row{height:40px}}
+.r-frame{--l-pad:10px;margin:2px 0;padding:0 0 4px;max-width:920px;border:1px solid var(--c-line2);border-radius:10px;background:color-mix(in srgb,var(--c-ink) 2%,var(--c-bg));box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 5%,transparent)}
+.r-frame .l-hd{height:38px;gap:8px;padding:0 10px}
+.r-frame .l-hd .scout-mark{margin-right:2px}
+.r-frame .l-sum{margin-right:auto}
+.r-ctrl{display:flex;align-items:center;gap:6px;flex:none}
+.r-seg{display:inline-flex;align-items:center;gap:1px;padding:2px;border-radius:6px;background:var(--c-inset);box-shadow:inset 0 0 0 1px var(--c-line)}
+.r-seg-b{display:inline-flex;align-items:center;height:21px;padding:0 8px;border-radius:4.5px;font-size:11.5px;color:var(--c-muted);white-space:nowrap;user-select:none}
+.r-seg-b:hover{color:var(--c-ink)}
+.r-seg-b[aria-pressed="true"]{background:var(--c-bg);color:var(--c-ink);font-weight:500;box-shadow:0 0 0 1px var(--c-line2)}
+.r-icon{display:grid;place-items:center;width:24px;height:24px;border-radius:5px;color:var(--c-muted)}
+.r-icon:hover{background:var(--c-hover);color:var(--c-ink)}
+.r-icon svg{width:13px;height:13px}
+.r-sec{display:flex;align-items:baseline;gap:6px;padding:8px 12px 3px;font-size:11px;font-weight:500;color:var(--c-muted)}
+.r-sec b{font-weight:400;color:var(--c-faint)}
+.r-sec+.l-rows>.l-item:first-child::before{display:none}
+.r-frame .l-rows{padding:2px 4px 0}
+.r-frame .l-item+.l-item::before{left:36px;right:8px}
+.r-frame .l-row{grid-template-columns:16px minmax(0,1fr) fit-content(46%) minmax(30px,auto) 12px;height:auto;min-height:38px;padding:5px 8px}
+.r-frame .l-row:has(.l-now:empty){grid-template-columns:16px minmax(0,1fr) minmax(30px,auto) 12px}
+.r-frame .l-now:empty{display:none}
+.r-main{display:flex;flex-direction:column;gap:1px;min-width:0}
+.r-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px;font-weight:500}
+.m-idle .r-title{font-weight:400;color:color-mix(in srgb,var(--c-ink) 88%,var(--c-muted))}
+.r-sub{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;line-height:15px;color:var(--c-muted)}
+.r-sub code{font:11px/15px var(--mono)}
+.r-frame .l-jump{top:50%;right:26px;translate:0 -50%;height:28px}
+.r-frame .l-more{margin:4px 4px 2px 32px}
+.r-frame .c-empty{padding:14px 12px 10px}
+.r-note{padding:6px 12px 4px;margin:0;border-top:1px solid var(--c-line);font-size:11.5px;color:var(--c-muted)}
+@container ledger (max-width:520px){.r-frame .l-hd{flex-wrap:wrap;height:auto;min-height:36px;padding-block:6px}}
+@media (prefers-reduced-motion:no-preference){.r-icon[aria-busy="true"] svg{animation:r-spin .85s linear infinite}@keyframes r-spin{to{transform:rotate(1turn)}}}
+@media (hover:none){.l-jump{display:none}.l-row{min-height:42px}}
 @media (prefers-reduced-motion:reduce){.l-row,.l-chev{transition:none}}
 `;
 }

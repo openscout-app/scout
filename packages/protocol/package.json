@@ -1,6 +1,6 @@
 {
   "name": "@openscout/protocol",
-  "version": "0.12.1",
+  "version": "0.12.4",
   "description": "Typed protocol for the OpenScout local control plane",
   "license": "Apache-2.0",
   "type": "module",
@@ -30,6 +30,18 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./show-feedback": {
+      "bun": "./src/show-feedback.ts",
+      "types": "./dist/show-feedback.d.ts",
+      "import": "./dist/show-feedback.js",
+      "default": "./dist/show-feedback.js"
+    },
+    "./file-hashes": {
+      "bun": "./src/file-hashes.ts",
+      "types": "./dist/file-hashes.d.ts",
+      "import": "./dist/file-hashes.js",
+      "default": "./dist/file-hashes.js"
     },
     "./package.json": "./package.json"
   },

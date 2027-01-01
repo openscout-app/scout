@@ -19,8 +19,7 @@ describe("broker daemon local agent routing", () => {
     const projectRoot = join(controlHome, "projects", "implicit-project");
     mkdirSync(projectRoot, { recursive: true });
     broker.writeRelayAgentRegistry(supportDirectory, {});
-    // Claude has trusted this folder, so the cardless session keeps tmux;
-    // an untrusted folder would route to headless claude_stream_json.
+    // Even a trusted project uses stream-json unless the host explicitly selects tmux.
     writeFileSync(join(controlHome, ".claude.json"), JSON.stringify({
       projects: { [join(controlHome, "projects")]: { hasTrustDialogAccepted: true } },
     }));
@@ -30,6 +29,8 @@ describe("broker daemon local agent routing", () => {
       env: {
         HOME: controlHome,
         CLAUDE_CONFIG_DIR: "",
+        OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT: "",
+        OPENSCOUT_CLAUDE_TRANSPORT: "",
         OPENSCOUT_SUPPORT_DIRECTORY: supportDirectory,
         OPENSCOUT_CORE_AGENTS: "",
         OPENSCOUT_LOCAL_AGENT_SYNC_INTERVAL_MS: "0",
@@ -92,7 +93,7 @@ describe("broker daemon local agent routing", () => {
       expect.objectContaining({
         agentId: response.targetAgentId,
         harness: "claude",
-        transport: "tmux",
+        transport: "claude_stream_json",
         projectRoot,
         metadata: expect.objectContaining({
           cardless: true,

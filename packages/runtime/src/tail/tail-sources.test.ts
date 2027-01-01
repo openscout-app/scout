@@ -2082,3 +2082,69 @@ test("a growing Claude transcript is discovered from what it gained", async () =
     reads.mockRestore();
   }
 });
+
+test("CodexSource projects assistant metadata and automation heartbeats before clipping", () => {
+  const transcript: DiscoveredTranscript = {
+    source: "codex",
+    sessionId: "codex-hb-1",
+    transcriptPath: "/tmp/codex-hb-1.jsonl",
+    cwd: "/tmp/project",
+    project: "project",
+    harness: "scout-managed",
+    mtimeMs: Date.now(),
+    size: 512,
+  };
+  const ctx = makeContext("codex", transcript);
+  const citation = "<oai-mem-citation>\n<citation_entries>\n" + "private".repeat(50) + "\n</citation_entries>\n</oai-mem-citation>";
+  for (const record of [
+    { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done.\n" + citation }] } },
+    { type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage", text: "Done.\n" + citation } } },
+  ]) {
+    const event = CodexSource.parseLine(JSON.stringify(record), ctx);
+    expect(event?.summary).toBe("Done.");
+    expect(event?.raw).toEqual(record);
+  }
+  const longMessage =
+    "Checked all twelve mesh workers and confirmed zero dropped deliveries, zero orphaned cardless sessions, and healthy SQLite write-ahead log checkpoints across the entire rolling window today.";
+  const rawXml = `<heartbeat><automation_id>repo-health-hourly</automation_id><decision>DONT_NOTIFY</decision><message>${longMessage} &amp; clean.</message></heartbeat>`;
+  expect(rawXml.length).toBeGreaterThan(220);
+
+  const responseEvent = CodexSource.parseLine(
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-10-15T12:00:00Z",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: rawXml }],
+      },
+    }),
+    ctx,
+  );
+  expect(responseEvent?.kind).toBe("assistant");
+  expect(responseEvent?.summary).toStartWith("Checked all twelve mesh workers");
+  expect(responseEvent?.summary).not.toContain("<heartbeat>");
+  expect(responseEvent?.summary.length).toBeLessThanOrEqual(200);
+  expect(responseEvent?.heartbeat).toEqual({
+    automationId: "repo-health-hourly",
+    quiet: true,
+  });
+
+  // User turns carrying <heartbeat> examples stay verbatim and never set assistant heartbeat metadata.
+  const userExampleXml = "<heartbeat><automation_id>example</automation_id><decision>DONT_NOTIFY</decision><message>Example prompt</message></heartbeat>";
+  const userEvent = CodexSource.parseLine(
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-10-15T12:01:00Z",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: userExampleXml }],
+      },
+    }),
+    ctx,
+  );
+  expect(userEvent?.kind).toBe("user");
+  expect(userEvent?.summary).toContain("<heartbeat>");
+  expect(userEvent?.heartbeat).toBeUndefined();
+});

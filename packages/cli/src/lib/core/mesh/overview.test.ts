@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateReport } from "@openscout/runtime/mesh";
-import { loadScoutMeshOverview, renderScoutMeshOverviewLines } from "./overview.ts";
+import { describeMachineDrift, loadScoutMeshOverview, renderScoutMeshOverviewLines } from "./overview.ts";
 import type { ScoutRecentDeps } from "./recent.ts";
 
 const mini = { id: "arts-mini-openscout", meshId: "openscout", name: "arts-mini", brokerUrl: "http://mini:43110" } as NodeDefinition;
@@ -79,6 +79,64 @@ describe("mesh overview", () => {
     }));
     expect(renderScoutMeshOverviewLines(overview)[0]).toBe("archie: quiet · load 28.0 on 10 cores · memory normal now, critical 2 min ago"
       + " · 16 GB disk free · running xcodebuild 5.2 cores (web-app)");
+  });
+
+  describe("Scout build drift", () => {
+    const peers = ["behind", "ahead", "same", "rebuilt", "older", "refused", "silent"]
+      .map((name) => ({ id: `${name}-node`, meshId: "openscout", name, brokerUrl: `http://${name}:43110` }) as NodeDefinition);
+    const [behind, ahead, same, rebuilt, older, refused, silent] = peers as [NodeDefinition, NodeDefinition, NodeDefinition, NodeDefinition, NodeDefinition, NodeDefinition, NodeDefinition];
+    // A machine older than the build report states only the version in its card.
+    Object.assign(older, { card: { version: "0.9.0" } });
+    Object.assign(refused, { version: "0.10.0" });
+    Object.assign(silent, { version: "0.10.0" });
+    const sha = "a".repeat(40), otherSha = "b".repeat(40);
+    const load = (selected: NodeDefinition[], machine?: string) => loadScoutMeshOverview({ askCheck: false, ...(machine ? { machine } : {}) }, {
+      timeoutMs: 50,
+      readLocal: async (path) => {
+        if (path === "/v1/node") return { ...mini, version: "0.11.2", buildSha: sha };
+        if (path === "/v1/mesh/nodes") return Object.fromEntries(selected.map((node) => [node.id, node]));
+        if (path === "/v1/mesh/node-state") return report(mini, { build: { version: "0.11.2", buildSha: sha } });
+        throw new Error(path);
+      },
+      peerFetch: async (url) => {
+        if (url === behind.brokerUrl) return Response.json(report(behind, { build: { version: "0.10.0", buildSha: null } }));
+        if (url === ahead.brokerUrl) return Response.json(report(ahead, { build: { version: "0.12.0", buildSha: null } }));
+        if (url === same.brokerUrl) return Response.json(report(same, { build: { version: "0.11.2", buildSha: sha } }));
+        if (url === rebuilt.brokerUrl) return Response.json(report(rebuilt, { build: { version: "0.11.2", buildSha: otherSha } }));
+        if (url === older.brokerUrl) return Response.json(report(older));
+        if (url === refused.brokerUrl) return Response.json({ error: "denied" }, { status: 403 });
+        throw new Error("refused");
+      },
+    });
+
+    test("compares each machine that answered with this one", async () => {
+      const overview = await load(peers);
+      expect(overview.localBuild).toEqual({ version: "0.11.2", buildSha: sha });
+      expect(Object.fromEntries(overview.machines.map((machine) => [machine.host, machine.drift]))).toEqual({
+        [mini.name]: undefined, behind: "behind", ahead: "ahead", same: "match", rebuilt: "different", older: "behind", refused: "behind", silent: undefined,
+      });
+      expect(overview.machines.find((machine) => machine.host === "silent")).not.toHaveProperty("build");
+
+      const lines = renderScoutMeshOverviewLines(overview);
+      const line = (host: string) => lines.find((candidate) => candidate.startsWith(host))!;
+      expect(line(mini.name)).toEndWith("Scout 0.11.2 is behind 1 machine; run `scout update` here");
+      expect(line("behind")).toEndWith("Scout 0.10.0 is behind this machine's 0.11.2; run `scout update` there");
+      expect(line("ahead")).toEndWith("Scout 0.12.0 is ahead of this machine's 0.11.2");
+      expect(line("rebuilt")).toEndWith("Scout 0.11.2 (bbbbbbb) differs from this machine's 0.11.2 (aaaaaaa)");
+      expect(line("same")).toBe("same: quiet");
+      expect(line("silent")).not.toContain("Scout 0.10.0");
+    });
+
+    test("says nothing about builds when every machine matches", async () => {
+      expect(renderScoutMeshOverviewLines(await load([same])).slice(0, -1).join("\n")).not.toContain("Scout ");
+    });
+
+    test("a view of one newer machine says where to update", async () => {
+      const overview = await load([ahead], "ahead");
+      expect(overview.machines.map((machine) => machine.host)).toEqual(["ahead"]);
+      expect(renderScoutMeshOverviewLines(overview)[0]).toEndWith("is ahead of this machine's 0.11.2; run `scout update` here");
+      expect(describeMachineDrift(overview.machines[0]!, undefined)).toBeNull();
+    });
   });
 
   test("a machine with a key on hold says so once, with the commands, and asks are not blocked", async () => {

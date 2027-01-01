@@ -733,8 +733,11 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "tmux";
   }
 
-  if (harness === "claude" && process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim() === "claude_stream_json") {
-    return "claude_stream_json";
+  // stream-json by default; tmux when the agent card asks for it, or when
+  // OPENSCOUT_CLAUDE_TRANSPORT=tmux picks it for the host.
+  if (harness === "claude") {
+    const chosen = value ?? process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim();
+    return chosen === "tmux" ? "tmux" : "claude_stream_json";
   }
 
   return "tmux";
@@ -2663,7 +2666,11 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
       } : {}),
     },
     launchArgs: attachedCodexEndpointLaunchArgs(endpoint),
-    idleParkMs: 0,
+    // Release the operator's writer lock between turns. The adapter parks
+    // only durable, idle, Scout-owned threads and resumes the same id.
+    idleParkMs: endpoint.metadata?.placement === "foreground" ? 1_000 : 0,
+    threadName: endpoint.metadata?.placement === "foreground"
+      ? endpointMetadataString(endpoint, "initialTaskTitle") : undefined,
     minimalBackgroundMcp: endpoint.metadata?.placement === "background",
     ...(endpoint.metadata?.noMcp === true ? { noMcp: true } : {}),
     ...(crewRole ? { crewRole } : {}),
@@ -4570,6 +4577,9 @@ export async function startLocalAgent(input: StartLocalAgentInput): Promise<Scou
       harness: preferredHarness,
     });
   }
+
+  // Going online reactivates a dormant agent. Registering it for new work does too.
+  if (!shouldEnsureOnline) await clearRelayAgentOverrideInactive(targetAgentId);
 
   const finalOverrides = await readRelayAgentOverrides();
   const finalOverride = finalOverrides[targetAgentId];

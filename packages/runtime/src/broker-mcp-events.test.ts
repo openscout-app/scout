@@ -243,6 +243,17 @@ test("session stream wakes on transitions, not repeated observations; once expir
   expect(f.service.poll(p, all.id).events.map(e => e.state)).toEqual(["working", "idle"]);
 });
 
+test("a flight waiting on a sign-in reports its session as waiting for approval", async () => {
+  const f = fixture();
+  const { id } = await f.service.subscribe(p, { subject: "session.>", delivery: poll });
+  const flight = { id: "flt", invocationId: "i", requesterId: p.agentId, targetAgentId: "b", state: "waiting",
+    waitingOn: { kind: "auth", summary: "Bash: npm login", since: 1 },
+    metadata: { sessionTrace: [{ sessionId: "s1", nodeId: "host", harness: "codex", startedAt: 1, lastAcknowledgedAt: 1 }] } };
+  f.flights.set("flt", flight);
+  f.service.capture([{ kind: "flight.record", flight }] as BrokerJournalEntry[]);
+  expect(f.service.poll(p, id).events).toMatchObject([{ subject: "session.host.codex.s1.waiting_for_approval" }]);
+});
+
 test("session delivery binds the target to the principal and removes once after success", async () => {
   const f = fixture();
   const input = { subject: "session.*.*.*.waiting_for_approval", once: true, delivery: { mode: "session", targetSessionId: "s1" } };

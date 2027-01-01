@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import { completionReply, flightCompletion, flightSessionTrace, isDeadFlight, normalizeScoutSessionHost, parseScoutComposerRouteTarget, parseScoutSessionHostAddress, REPLY_POINTS_CAPABILITY, replyPointsRecord, SCOUT_TASKS_CAPABILITY, scoutNodeMatchesSessionHost, validateTaskReply,
   type AgentEndpoint, type AgentHarness, type FlightRecord, type InvocationRequest, type MessageRecord, type ScoutDeliverRequest,
-  type ScoutDeliverResponse, type ScoutExecutionResolution, type ScoutTaskReply, parseReplyWaitingOn, flightWaitingOn } from "@openscout/protocol";
+  type ScoutDeliverResponse, type ScoutExecutionResolution, type ScoutTaskReply, flightPermissionRequest, parseReplyWaitingOn, flightWaitingOn } from "@openscout/protocol";
+import type { ScoutAttribution } from "@openscout/protocol";
+import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import { ProvenRequestFailure } from "./broker-request-receipts.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { callerContextForDelivery } from "./broker-delivery-routing.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { blockedFlight, resumedFlight } from "./broker-blocked-reply.js";
+import { heldTurnText } from "./broker-steer-recovery.js";
 import { completedFlightFromBrokerReply, resolveBrokerMessageRefAsync, messageVisibilityForConversation } from "./broker-conversation-helpers.js";
 import { buildGroundedContinuePrompt } from "./turn-recovery.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
@@ -308,9 +311,11 @@ export function followupAudience(invocation: InvocationRequest, flight: FlightRe
   if (taskTerminal(flight) || flight.metadata?.taskFinalReplyMessageId) throw finishedTaskError(invocation.id);
   // A worker that blocked with `reply --waiting-on question|review` ended its turn to wait for
   // this answer, so the answer starts the next turn instead of joining a live one. A permission
-  // wait is answered through its permission request.
+  // wait is answered through its permission request, and so is a sign-in the harness itself
+  // prompts for: its turn is still live.
   const waiting = flight.state === "waiting" ? flightWaitingOn(flight) : undefined;
-  if (waiting && waiting.kind !== "permission") return { notify: [invocation.targetAgentId], reason: "thread_reply" };
+  const held = flightPermissionRequest(flight);
+  if (waiting && waiting.kind !== "permission" && (waiting.replyMessageId || !held)) return { notify: [invocation.targetAgentId], reason: "thread_reply" };
   // Name the agent the task was routed to. A harness-native session id (for example a Codex
   // app-server thread) is not in the harness session store, so `--to session:<harness>:<id>`
   // fails as not routable.
@@ -319,7 +324,7 @@ export function followupAudience(invocation: InvocationRequest, flight: FlightRe
     : `Use --continue ${invocation.id} after it finishes.`;
   // The flight is durable evidence and no follow-up message has been committed.
   throw new ProvenRequestFailure(
-    `Follow-up not sent: Scout cannot add context to the active turn for task ${invocation.id}. ${next}`,
+    `Follow-up not sent: Scout cannot add context to the active turn for task ${invocation.id}. ${held ? `${heldTurnText(held)} ` : ""}${next}`,
     "task_followup_not_sent", flight.id,
   );
 }
@@ -364,7 +369,7 @@ export type BrokerTaskServiceOptions = {
   recordFlight: (flight: FlightRecord, eligible?: () => boolean) => Promise<void>;
   accept: (request: ScoutDeliverRequest) => Promise<ScoutDeliverResponse>;
   interrupt?: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
-  steer?: (invocation: InvocationRequest, flight: FlightRecord, prompt: string) => Promise<{
+  steer?: (invocation: InvocationRequest, flight: FlightRecord, prompt: string, requester: ScoutAttribution | undefined) => Promise<{
     ok: boolean;
     steered: boolean;
     method?: string | null;
@@ -584,7 +589,7 @@ export class BrokerTaskService {
           flight.id,
         );
       }
-      const steerResult = await this.options.steer(invocation, flight, body);
+      const steerResult = await this.options.steer(invocation, flight, body, brokerAttributionFromMetadata(payload.invocationMetadata));
       if (!steerResult.ok || !steerResult.steered) {
         throw new ProvenRequestFailure(
           steerResult.detail ?? `Could not steer active turn for task ${invocation.id} (${steerResult.reason ?? "steer_unsupported"}).`,

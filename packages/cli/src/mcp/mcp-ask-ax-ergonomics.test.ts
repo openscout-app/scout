@@ -1179,4 +1179,57 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     }
     expect(fallbackLaunches).toBe(0);
   });
+
+  test("MCP wait enables returnOnWaiting and surfaces waitingOn details with pending status", async () => {
+    const dir = makeTempDir();
+    let observedReturnOnWaiting: boolean | undefined;
+    const waitingOn = {
+      kind: "auth" as const,
+      summary: "Bash: gh auth login",
+      requestRef: "permission-auth-9",
+      actionUrl: "https://github.com/login/device",
+      since: 12345,
+    };
+    const { client, close } = await connectMcp(
+      {
+        waitForFlight: async (_baseUrl, flightId, options) => {
+          observedReturnOnWaiting = options?.returnOnWaiting;
+          return {
+            id: flightId,
+            invocationId: "inv-wait-mcp",
+            requesterId: "operator.main",
+            targetAgentId: "claude.main",
+            state: "waiting",
+            summary: "Waiting on sign-in: Bash: gh auth login",
+            waitingOn,
+            metadata: { waitingOn, permissionRequestId: "permission-auth-9", permissionVersion: "v-3", permissionSummary: waitingOn.summary,
+              permissionDecisions: ["once", "deny"], permissionAuth: true, permissionActionUrl: waitingOn.actionUrl },
+          };
+        },
+        getFlight: async () => null,
+      },
+      { defaultCurrentDirectory: dir },
+    );
+    try {
+      const waitRes = await client.callTool({
+        name: "wait",
+        arguments: { flightId: "flt-wait-mcp", timeoutSeconds: 5 },
+      });
+      expect(waitRes.isError).toBeFalsy();
+      expect(observedReturnOnWaiting).toBe(true);
+      const sc = waitRes.structuredContent as Record<string, unknown>;
+      expect(sc.waitStatus).toBe("pending");
+      expect(sc.terminal).toBe(false);
+      expect((sc.flight as Record<string, unknown>).waitingOn).toEqual(waitingOn);
+      expect(sc.pendingPermission).toEqual({ requestId: "permission-auth-9", version: "v-3", summary: "Bash: gh auth login",
+        decisions: ["once", "deny"], auth: true, actionUrl: "https://github.com/login/device" });
+      const text = (waitRes.content as Array<{ text?: string }>)[0]?.text ?? "";
+      expect(text).toContain("is waiting on auth. Sign-in needed.");
+      expect(text).toContain("scout permissions decide permission-auth-9 --version v-3 --decision <once|deny>");
+      expect(text).toContain("`decision_read` with id permission-auth-9");
+      expect(text).toContain("https://github.com/login/device");
+    } finally {
+      await close();
+    }
+  });
 });

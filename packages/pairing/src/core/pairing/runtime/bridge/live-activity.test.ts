@@ -1,14 +1,26 @@
-import { describe, expect, test } from "bun:test";
-import type { MobilePushBroadcastResult, ScoutWorkActivityState } from "@openscout/runtime/mobile-push";
+import { beforeEach, describe, expect, test } from "bun:test";
+import type {
+  LiveActivityPushToken,
+  LiveActivityTrackedItem,
+  MobilePushBroadcastResult,
+  ScoutWorkActivityState,
+} from "@openscout/runtime/mobile-push";
 
 import { liveActivityQuestions } from "../../../attention/runtime-permissions.ts";
 import type { WebFleetAsk } from "../../../../shared/api/web.ts";
 import {
   computeLiveActivityState,
+  computeLiveActivityView,
   createLiveActivityWatcher,
   liveActivityTokenRegistered,
   projectNameFromWorkspaceRoot,
+  trackedItemActivity,
+  tracksAsk,
+  unaccountedSessions,
+  type LiveActivitySession,
+  type LiveActivityView,
 } from "./live-activity.ts";
+import { readLiveActivitySession, resetLiveActivitySessionReadsForTests } from "./live-activity-read.ts";
 import type { MobileInboxItem } from "./router.ts";
 
 function run(overrides: Partial<WebFleetAsk> = {}): WebFleetAsk {
@@ -114,6 +126,90 @@ describe("computeLiveActivityState", () => {
   });
 });
 
+function session(overrides: Partial<LiveActivitySession> = {}): LiveActivitySession {
+  return {
+    sessionId: "native-1",
+    harness: "claude",
+    title: "Tidy the release notes",
+    project: "docs",
+    state: "working",
+    waitingFor: null,
+    lastActivityAt: 4_000,
+    ...overrides,
+  };
+}
+
+describe("a phone that tracks some of the work", () => {
+  const runs = [
+    run({ invocationId: "mac", flightId: "flight-mac", conversationId: "dm-mac", task: "Started at the desk", startedAt: 9_000 }),
+    run({ invocationId: "phone", flightId: "flight-phone", conversationId: "dm-phone", task: "Sent from the phone", startedAt: 2_000 }),
+  ];
+  const inbox = [
+    ask({ id: "mac-ask", kind: "permission", sessionId: "native-mac", conversationId: "dm-mac", title: "Desk ask", createdAt: 9_000 }),
+    ask({ id: "phone-ask", kind: "ask", sessionId: "dm-phone", title: "Phone ask", createdAt: 3_000 }),
+  ];
+  const view = (tracked: LiveActivityTrackedItem[], sessions: LiveActivitySession[] = [], input = { runs, inbox }) =>
+    computeLiveActivityView({ ...input, sessions, tracked, hostName: "studio", readAt: 10_000 });
+
+  test("sees only its own runs and asks, however busy the host is", () => {
+    expect(view([{ flightId: "flight-phone", conversationId: "dm-phone" }]).state).toMatchObject({
+      working: 1, asking: 1, headline: "Phone ask", since: 2_000,
+    });
+    expect(view([{ flightId: "flight-phone" }]).state).toMatchObject({ working: 1, asking: 0, headline: "Sent from the phone" });
+    expect(view([{ flightId: "flight-gone" }]).state).toBeNull();
+    expect(view([]).state).toBeNull();
+  });
+
+  test("a followed desk session matches by conversation or by harness session", () => {
+    expect(view([{ conversationId: "dm-mac" }]).state).toMatchObject({ working: 1, asking: 1, headline: "Desk ask" });
+    const bySession = [run({ flightId: "flight-1", conversationId: "dm-1", sessionId: "native-9" } as Partial<WebFleetAsk>)];
+    expect(view([{ sessionId: "native-9" }], [], { runs: bySession, inbox: [] }).state).toMatchObject({ working: 1 });
+  });
+
+  test("a queued run counts for the phone that sent it, not for a whole-host summary", () => {
+    const queued = [run({ flightId: "flight-1", status: "queued" })];
+    expect(view([{ flightId: "flight-1" }], [], { runs: queued, inbox: [] }).state).toMatchObject({ working: 1 });
+    expect(computeLiveActivityState({ runs: queued, inbox: [], hostName: "", readAt: 1 })).toBeNull();
+  });
+
+  test("a terminal session with no run is working or asking by its own state", () => {
+    const none = { runs: [], inbox: [] };
+    expect(view([{ sessionId: "native-1" }], [session()], none).state).toEqual({
+      working: 1, asking: 0, headline: "Tidy the release notes", detail: "docs · studio", harness: "claude", since: null, readAt: 10_000,
+    });
+    expect(view([{ sessionId: "native-1" }], [session({ state: "waiting", waitingFor: "Run bun test?" })], none).state)
+      .toMatchObject({ working: 0, asking: 1, headline: "Run bun test?" });
+    expect(view([{ sessionId: "native-1" }], [session({ state: "idle" })], none)).toMatchObject({ state: null, unknown: false });
+    expect(view([{ sessionId: "native-1" }], [session({ state: "unknown" })], none)).toMatchObject({ state: null, unknown: true });
+    // Another phone's session is not this one's.
+    expect(view([{ sessionId: "native-2" }], [session()], none).state).toBeNull();
+  });
+
+  test("what settles is the run, not an ask that was answered on the way", () => {
+    expect(view([{ conversationId: "dm-phone" }]).settled).toMatchObject({
+      working: 0, asking: 0, headline: "Sent from the phone", since: null,
+    });
+  });
+
+  test("says which tracked items are live", () => {
+    expect(trackedItemActivity({
+      runs, inbox, sessions: [session(), session({ sessionId: "native-idle", state: "idle" }), session({ sessionId: "native-lost", state: "unknown" })],
+      tracked: [
+        { flightId: "flight-phone" }, { flightId: "flight-gone" }, { conversationId: "dm-mac" },
+        { sessionId: "native-1" }, { sessionId: "native-idle" }, { sessionId: "native-lost" },
+      ],
+      hostName: "", readAt: 1,
+    })).toEqual([true, false, true, true, false, true]);
+  });
+
+  test("only a harness session no run or ask accounts for needs its own read", () => {
+    expect(unaccountedSessions([
+      { sessionId: "native-mac" }, { sessionId: "native-1", harness: "codex" }, { sessionId: "native-1" },
+      { sessionId: "native-2", conversationId: "dm-phone" }, { flightId: "flight-phone" },
+    ], runs, inbox)).toEqual([{ sessionId: "native-1", harness: "codex" }]);
+  });
+});
+
 function state(overrides: Partial<ScoutWorkActivityState> = {}): ScoutWorkActivityState {
   return { working: 1, asking: 0, headline: "Task", detail: "studio", harness: null, since: 1, readAt: 1, ...overrides };
 }
@@ -127,28 +223,42 @@ const delivered: MobilePushBroadcastResult = {
   failures: [],
 };
 
-function harness(initial: ScoutWorkActivityState | null, tokens = 1) {
-  let current: ScoutWorkActivityState | null | Error = initial;
-  let tokenCount = tokens;
-  const sent: Array<{ state: ScoutWorkActivityState | null; priority: number }> = [];
+function phone(overrides: Partial<LiveActivityPushToken> = {}): LiveActivityPushToken {
+  return {
+    id: "phone-1", deviceId: "phone-1", kind: "update", activityId: "activity-1", appBundleId: "app",
+    apnsEnvironment: "development", pushToken: "aa", tracked: [{ flightId: "flight-1" }], shared: false, updatedAt: 1,
+    ...overrides,
+  };
+}
+
+function viewOf(next: ScoutWorkActivityState | null): LiveActivityView {
+  return { state: next, settled: next && { ...next, working: 0, asking: 0, since: null }, unknown: false };
+}
+
+function harness(initial: ScoutWorkActivityState | null, tokens = [phone()]) {
+  let current: LiveActivityView | Error = viewOf(initial);
+  let targets = tokens;
+  const sent: Array<{ state: ScoutWorkActivityState | null; priority: number; token: string }> = [];
   const watcher = createLiveActivityWatcher({
     read: async () => {
       if (current instanceof Error) throw current;
-      return current;
+      const view = current;
+      return () => view;
     },
-    send: async (next, priority) => {
-      sent.push({ state: next, priority });
+    send: async (next, { priority, token }) => {
+      sent.push({ state: next, priority, token: token.pushToken });
       return delivered;
     },
-    targetCount: () => tokenCount,
+    targets: () => targets,
     debounceMs: 5,
     pollMs: 60_000,
   });
   return {
     watcher,
     sent,
-    set(next: ScoutWorkActivityState | null | Error) { current = next; },
-    tokens(next: number) { tokenCount = next; },
+    set(next: ScoutWorkActivityState | null | Error) { current = next instanceof Error ? next : viewOf(next); },
+    view(next: LiveActivityView) { current = next; },
+    phones(...next: LiveActivityPushToken[]) { targets = next; },
   };
 }
 
@@ -180,10 +290,10 @@ describe("createLiveActivityWatcher", () => {
     const watcher = createLiveActivityWatcher({
       read: async () => {
         reads += 1;
-        return state();
+        return () => viewOf(state());
       },
       send: async () => delivered,
-      targetCount: () => 0,
+      targets: () => [],
       pollMs: 60_000,
     });
     await watcher.flush();
@@ -194,17 +304,97 @@ describe("createLiveActivityWatcher", () => {
   test("a newly registered activity gets the current summary even if unchanged", async () => {
     const h = harness(state());
     await h.watcher.flush();
-    // An update token can rotate in place without increasing the count.
+    // An update token can rotate in place, under the same id.
+    h.phones(phone({ pushToken: "bb", updatedAt: 2 }));
     liveActivityTokenRegistered();
     await h.watcher.flush();
     h.watcher.stop();
-    expect(h.sent).toHaveLength(2);
+    expect(h.sent.map((entry) => entry.token)).toEqual(["aa", "bb"]);
+  });
+
+  test("one phone registering again does not push to the others", async () => {
+    const h = harness(state(), [phone(), phone({ id: "phone-2", pushToken: "cc" })]);
+    await h.watcher.flush();
+    h.phones(phone({ updatedAt: 2 }), phone({ id: "phone-2", pushToken: "cc" }));
+    await h.watcher.flush();
+    h.watcher.stop();
+    expect(h.sent.map((entry) => entry.token)).toEqual(["aa", "cc", "aa"]);
+  });
+
+  test("each phone gets the view of what it tracks", async () => {
+    const sent: Array<[string, string | undefined]> = [];
+    const watcher = createLiveActivityWatcher({
+      read: async () => (tracked) => viewOf(state({ headline: tracked?.[0]?.flightId ?? "whole host" })),
+      send: async (next, { token }) => { sent.push([token.id, next?.headline]); return delivered; },
+      targets: () => [phone(), phone({ id: "phone-2", tracked: [{ flightId: "flight-2" }] }), phone({ id: "old", tracked: null })],
+      pollMs: 60_000,
+    });
+    await watcher.flush();
+    watcher.stop();
+    expect(sent).toEqual([["phone-1", "flight-1"], ["phone-2", "flight-2"], ["old", "whole host"]]);
+  });
+
+  test("finished work goes out once as settled; an older app just ends", async () => {
+    const h = harness(state({ headline: "Ship it" }), [phone(), phone({ id: "old", pushToken: "old", tracked: null })]);
+    await h.watcher.flush();
+    h.set(null);
+    await h.watcher.flush();
+    await h.watcher.flush();
+    h.watcher.stop();
+    expect(h.sent.slice(2)).toEqual([
+      { state: { ...state({ headline: "Ship it" }), working: 0, asking: 0, since: null }, priority: 5, token: "aa" },
+      { state: null, priority: 5, token: "old" },
+    ]);
+  });
+
+  test("a new registration waits for its work to show up before it is ended", async () => {
+    let clock = 1_000_000;
+    let view = viewOf(null);
+    const sent: Array<ScoutWorkActivityState | null> = [];
+    const watcher = createLiveActivityWatcher({
+      read: async () => () => view,
+      send: async (next) => { sent.push(next); return delivered; },
+      targets: () => [phone({ updatedAt: 1_000_000 })],
+      pollMs: 60_000,
+      now: () => clock,
+    });
+    await watcher.flush();
+    expect(sent).toEqual([]);
+    view = viewOf(state());
+    await watcher.flush();
+    // Once seen, finishing is news at once.
+    view = viewOf(null);
+    await watcher.flush();
+    watcher.stop();
+    expect(sent.map((next) => next?.working)).toEqual([1, 0]);
+
+    sent.length = 0;
+    clock += 3 * 60_000;
+    const late = createLiveActivityWatcher({
+      read: async () => () => viewOf(null),
+      send: async (next) => { sent.push(next); return delivered; },
+      targets: () => [phone({ updatedAt: 1_000_000 })],
+      pollMs: 60_000,
+      now: () => clock,
+    });
+    await late.flush();
+    late.stop();
+    expect(sent).toEqual([null]);
+  });
+
+  test("a session that can't be read is not finished work", async () => {
+    const h = harness(state());
+    await h.watcher.flush();
+    h.view({ state: null, settled: null, unknown: true });
+    await h.watcher.flush();
+    h.watcher.stop();
+    expect(h.sent).toHaveLength(1);
   });
 
   test("a new activity still gets the unchanged summary after a failed roster read", async () => {
     const h = harness(state());
     await h.watcher.flush();
-    h.tokens(2);
+    h.phones(phone({ pushToken: "bb", updatedAt: 2 }));
     h.set(new Error("unavailable"));
     await h.watcher.flush();
     expect(h.sent).toHaveLength(1);
@@ -225,12 +415,12 @@ describe("createLiveActivityWatcher", () => {
   });
 
   test("holds the event subscription only while a device has a token", async () => {
-    let tokenCount = 0;
+    let targets: LiveActivityPushToken[] = [];
     let attached = 0;
     const watcher = createLiveActivityWatcher({
-      read: async () => state(),
+      read: async () => () => viewOf(state()),
       send: async () => delivered,
-      targetCount: () => tokenCount,
+      targets: () => targets,
       subscribe: () => {
         attached += 1;
         return () => { attached -= 1; };
@@ -239,14 +429,14 @@ describe("createLiveActivityWatcher", () => {
     });
     await watcher.flush();
     expect(attached).toBe(0);
-    tokenCount = 1;
+    targets = [phone()];
     await watcher.flush();
     await watcher.flush();
     expect(attached).toBe(1);
-    tokenCount = 0;
+    targets = [];
     await watcher.flush();
     expect(attached).toBe(0);
-    tokenCount = 1;
+    targets = [phone()];
     await watcher.flush();
     watcher.stop();
     expect(attached).toBe(0);
@@ -272,10 +462,11 @@ test("a suspended phone reads only open questions and the leading label, then en
   } });
   const sent: Array<ScoutWorkActivityState | null> = [];
   const watcher = createLiveActivityWatcher({
-    targetCount: () => 1,
-    read: async () => computeLiveActivityState({
-      runs: active ? [run()] : [], inbox: await liveActivityQuestions(broker.url.origin), hostName: "host", readAt: 42,
-    }),
+    targets: () => [phone({ tracked: null })],
+    read: async () => {
+      const inbox = await liveActivityQuestions(broker.url.origin);
+      return (tracked) => computeLiveActivityView({ runs: active ? [run()] : [], inbox, tracked, hostName: "host", readAt: 42 });
+    },
     send: async value => { sent.push(value); return delivered; },
   });
   try {
@@ -288,4 +479,67 @@ test("a suspended phone reads only open questions and the leading label, then en
       harness: "codex", since: 1000, readAt: 42,
     }, null]);
   } finally { watcher.stop(); broker.stop(true); }
+});
+
+test("each phone's leading ask is labelled, and no other", async () => {
+  const actors: string[] = [];
+  const broker = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/v1/actor/")) {
+      const id = url.pathname.slice("/v1/actor/".length);
+      actors.push(id);
+      return Response.json({ record: { id, displayName: id.toUpperCase() } });
+    }
+    const need = (id: string, conversationId: string, age: number) => ({
+      id, kind: "question", state: "open", createdById: id, conversationId, title: `${id} asks`,
+      createdAt: Date.now() - age, metadata: { operatorNeedMessageId: `m-${id}` },
+    });
+    return Response.json([need("desk", "dm-desk", 1), need("mine", "dm-mine", 2), need("older", "dm-mine", 3)]);
+  } });
+  try {
+    const items = await liveActivityQuestions(broker.url.origin, [(item) => tracksAsk({ conversationId: "dm-mine" }, item)]);
+    expect(items.map((item) => item.title)).toEqual(["", "MINE is asking", ""]);
+    expect(actors).toEqual(["mine"]);
+  } finally { broker.stop(true); }
+});
+
+describe("readLiveActivitySession", () => {
+  beforeEach(resetLiveActivitySessionReadsForTests);
+
+  function runtime(respond: () => Response) {
+    const paths: string[] = [];
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      const url = new URL(request.url);
+      paths.push(url.pathname + url.search);
+      return respond();
+    } });
+    return { paths, url: server.url.origin, stop: () => server.stop(true) };
+  }
+
+  test("maps the runtime's read and reuses it for a burst of events", async () => {
+    const host = runtime(() => Response.json({
+      title: "Tidy notes", cwd: "/work/docs", activity: { state: "working", lastActivityAt: 7 }, workspace: { repoName: null }, blockers: [],
+    }));
+    try {
+      const target = { sessionId: "native-1", harness: "claude" };
+      expect(await readLiveActivitySession(target, host.url, 1_000)).toEqual({
+        ...target, title: "Tidy notes", project: "docs", state: "working", waitingFor: null, lastActivityAt: 7,
+      });
+      await readLiveActivitySession(target, host.url, 2_000);
+      expect(host.paths).toEqual(["/v1/observed-sessions/brief?ref=native-1&harness=claude"]);
+      await readLiveActivitySession(target, host.url, 60_000);
+      expect(host.paths).toHaveLength(2);
+    } finally { host.stop(); }
+  });
+
+  test("a session the runtime does not know is idle; a failed read is unknown and is tried again", async () => {
+    const missing = runtime(() => Response.json({ error: "session_not_observed" }, { status: 404 }));
+    const busy = runtime(() => Response.json({ error: "session_brief_busy" }, { status: 503 }));
+    try {
+      expect(await readLiveActivitySession({ sessionId: "gone", harness: null }, missing.url, 1)).toMatchObject({ state: "idle" });
+      expect(await readLiveActivitySession({ sessionId: "busy", harness: null }, busy.url, 1)).toMatchObject({ state: "unknown" });
+      await readLiveActivitySession({ sessionId: "busy", harness: null }, busy.url, 2);
+      expect(busy.paths).toHaveLength(2);
+    } finally { missing.stop(); busy.stop(); }
+  });
 });

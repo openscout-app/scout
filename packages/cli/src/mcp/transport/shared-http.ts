@@ -32,13 +32,16 @@ import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd } from "./codex-threads.ts";
 import { findLoopbackPeerPid, isProcessAlive, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
-import { scheduleDeferredModules } from "../lazy.ts";
+import { loadAskModules } from "../default-dependencies.ts";
+import { deferred, scheduleDeferredModules } from "../lazy.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "../local-tool-profile.ts";
 import { localEventReader } from "../server-core.ts";
 import { MCP_EVENTS_PROTOCOL } from "@openscout/protocol";
 import { runtimeMismatch } from "./runtime-match.ts";
 import { createSharedScoutTools, type ScoutSessionContext, type SharedScoutTools, type SharedToolRequest } from "./shared-tools.ts";
 import { profileRequiresStdioOnlyTools, SHARED_MCP_PROFILE_HEADER } from "./stdio-http-bridge.ts";
+
+const loadMcpEvents = deferred(() => import("./mcp-events.ts"));
 
 /** Keys that name one session. The shared process's own values never leak into a connection. */
 export const SESSION_KEYS = /^(AI_AGENT$|AGENT$|CLAUDE_|CLAUDECODE$|CODEX_|GROK_|KIMI_|OPENCODE($|_)|PI_|FLUE_|DEVIN_|HERMES_|CURSOR_AGENT$|ANTIGRAVITY_|SHELLEY_CONVERSATION_ID$|OPENSCOUT_AGENT$|OPENSCOUT_MANAGED_AGENT$|OPENSCOUT_HARNESS$|OPENSCOUT_SESSION_ID$|OPENSCOUT_CODEX_THREAD_ID$|OPENSCOUT_CREW_ROLE$|OPENSCOUT_ATTRIBUTION_KEY_FILE$|OPENSCOUT_REPLY_CONTEXT|OPENSCOUT_MCP_ENABLE_NOTIFICATIONS$|TRACEPARENT$|TRACESTATE$|TMUX|TERM_PROGRAM|GHOSTTY_|HERDR_|REX_|PWD$)/;
@@ -240,7 +243,10 @@ async function isInitializeRequest(request: Request): Promise<boolean> {
   }
 }
 
-export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}): SharedMcpServerHandle {
+export async function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}): Promise<SharedMcpServerHandle> {
+  // A bundle replacement can precede the background preload. Once
+  // an Ask is accepted, the client must still be able to get its reply.
+  await loadAskModules();
   const baseEnv = options.env ?? process.env;
   const log = options.log ?? ((message: string) => console.error(`[scout-mcp-shared] ${message}`));
   const maxInFlight = options.maxInFlightPerConnection ?? 32;
@@ -386,7 +392,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       clientPids.add(peerPid);
       registerClient(peerPid);
       try {
-        const { createModernScoutHandler, eventBrokerClient } = await import("./mcp-events.ts");
+        const { createModernScoutHandler, eventBrokerClient } = await loadMcpEvents();
         const reader = await localEventReader(env, context.currentDirectory, identity.sessionId);
         server = connectionTools.connect(context);
         const handler = await createModernScoutHandler(reader, server, eventBrokerClient(serverRuntimeUrl, stateDirectory));
@@ -543,9 +549,9 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
   catch (error) { lag.stop(); httpServer.stop(true); throw error; }
   const reaper = setInterval(reap, options.reapIntervalMs ?? 15_000);
   reaper.unref?.();
-  // Base replaces supervised servers on upgrade. Standalone installs that
-  // replace files under a running server can still opt into pinning all tools.
-  if (baseEnv.OPENSCOUT_MCP_PRELOAD === "1") scheduleDeferredModules();
+  // Pin deferred chunks and MCP App HTML bundles in memory shortly after boot so
+  // a later CLI rebuild on disk never causes ENOENT or digest mismatches in-flight.
+  const preloadTimer = baseEnv.OPENSCOUT_MCP_PRELOAD !== "0" ? scheduleDeferredModules() : null;
 
   let stopping = false;
   return {
@@ -556,6 +562,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
     stop: async () => {
       if (stopping) return;
       stopping = true;
+      if (preloadTimer) clearTimeout(preloadTimer);
       rmSync(keyFile, { force: true });
       clearInterval(reaper);
       lag.stop();
@@ -566,7 +573,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
 }
 
 export async function runSharedScoutMcpServer(options: SharedMcpServerOptions): Promise<void> {
-  const handle = startSharedScoutMcpServer(options);
+  const handle = await startSharedScoutMcpServer(options);
   console.error(`[scout-mcp-shared] listening on ${handle.url}`);
   // Under scout-base: stop with it, or the port stays held and every
   // restart of the service fails.

@@ -16,7 +16,7 @@
  *
  * Run via: `bun run build:plugins`
  */
-import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -61,7 +61,33 @@ export interface PluginTargetDescriptor {
   docUrl: string;
 }
 
+function unlinkIfSymlink(targetPath: string): boolean {
+  let stat;
+  try {
+    stat = lstatSync(targetPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    throw error;
+  }
+  if (!stat.isSymbolicLink()) {
+    return false;
+  }
+  unlinkSync(targetPath);
+  return true;
+}
+
 function writeText(filePath: string, content: string): void {
+  unlinkIfSymlink(filePath);
+  if (existsSync(filePath)) {
+    try {
+      if (readFileSync(filePath, "utf8") === content) return;
+    } catch {
+      // Rewrite when unreadable.
+    }
+  }
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, content, "utf8");
 }
@@ -98,7 +124,58 @@ export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   ),
 ];
 
-function copyTree(src: string, dest: string): void {
+export function pruneUnlistedEntries(dirPath: string, keepNames: ReadonlySet<string>): void {
+  if (unlinkIfSymlink(dirPath)) return;
+  if (!existsSync(dirPath)) return;
+  for (const entry of readdirSync(dirPath)) {
+    if (!keepNames.has(entry)) {
+      const entryPath = join(dirPath, entry);
+      if (!unlinkIfSymlink(entryPath)) {
+        rmSync(entryPath, { recursive: true, force: true });
+      }
+    }
+  }
+}
+
+export function copyTree(src: string, dest: string): void {
+  unlinkIfSymlink(dest);
+  const srcStat = statSync(src);
+  if (srcStat.isFile()) {
+    const srcBytes = readFileSync(src);
+    if (existsSync(dest)) {
+      try {
+        const destStat = lstatSync(dest);
+        if (destStat.isDirectory()) {
+          rmSync(dest, { recursive: true, force: true });
+        } else if (destStat.isFile() && readFileSync(dest).equals(srcBytes)) {
+          return;
+        }
+      } catch {
+        // Rewrite when unreadable.
+      }
+    }
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, srcBytes);
+    return;
+  }
+  if (srcStat.isDirectory()) {
+    if (existsSync(dest)) {
+      try {
+        if (!lstatSync(dest).isDirectory()) {
+          unlinkSync(dest);
+        }
+      } catch {
+        // Recreate below.
+      }
+    }
+    mkdirSync(dest, { recursive: true });
+    const entries = readdirSync(src);
+    pruneUnlistedEntries(dest, new Set(entries));
+    for (const entry of entries) {
+      copyTree(join(src, entry), join(dest, entry));
+    }
+    return;
+  }
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(src, dest, { recursive: true, force: true });
 }
@@ -126,6 +203,7 @@ function buildAntigravityMcpServers(manifest: SharedPluginManifest) {
         command: "scout",
         args: ["mcp"],
         env: {
+          OPENSCOUT_HARNESS: "antigravity",
           OPENSCOUT_MCP_PROFILE: manifest.profiles.ui,
         },
       },
@@ -218,23 +296,25 @@ export function generateAllPlugins(repoRoot: string): {
   writeJson(join(agyDir, "mcp_config.json"), buildAntigravityMcpServers(manifest));
   writeJson(join(agyDir, "hooks.json"), {
     "scout-task-lifecycle": {
-      SessionStart: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs", timeout: 4 }],
-      Stop: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs", timeout: 4 }],
+      SessionStart: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs --harness antigravity", timeout: 4 }],
+      PreInvocation: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs --harness antigravity", timeout: 4 }],
+      Stop: [{ type: "command", command: "node ./hooks/scout-lifecycle.mjs --harness antigravity", timeout: 4 }],
     },
   });
   copyTree(lifecycleHookSrc, join(agyDir, "hooks", "scout-lifecycle.mjs"));
-  rmSync(join(agyDir, "agents"), { recursive: true, force: true });
+  pruneUnlistedEntries(join(agyDir, "agents"), new Set(["scout-listener.md", "scout-liaison.md"]));
   copyTree(listenerAgentSrc, join(agyDir, "agents", "scout-listener.md"));
   copyTree(liaisonAgentSrc, join(agyDir, "agents", "scout-liaison.md"));
   const agyLauncherDest = join(agyDir, "scripts", "run-scout-mcp.sh");
   copyTree(launcherScriptSrc, agyLauncherDest);
   chmodSync(agyLauncherDest, 0o755);
   const agySidecarDir = join(agyDir, "sidecars", "scout-events");
-  rmSync(agySidecarDir, { recursive: true, force: true });
-  for (const file of ["sidecar.json", "main.mjs", "bridge.mjs"]) {
+  const sidecarFiles = ["sidecar.json", "main.mjs", "bridge.mjs"];
+  pruneUnlistedEntries(agySidecarDir, new Set(sidecarFiles));
+  for (const file of sidecarFiles) {
     copyTree(join(eventsSidecarSrc, file), join(agySidecarDir, file));
   }
-  rmSync(join(agyDir, "skills"), { recursive: true, force: true });
+  pruneUnlistedEntries(join(agyDir, "skills"), new Set(ANTIGRAVITY_PLUGIN_SKILLS.map((s) => s.id)));
   copyBundledSkills(repoRoot, join(agyDir, "skills"), ANTIGRAVITY_PLUGIN_SKILLS);
   copyTree(logoSrc, join(agyDir, "assets", "logo.svg"));
   writeText(join(agyDir, "rules", "AGENTS.md"), antigravityRules);
@@ -289,8 +369,9 @@ Evergreen setup guide: https://openscout.app/agy/agents.md
   writeJson(join(claudeDir, ".mcp.json"), buildMcpServers(manifest, manifest.profiles.ui));
   writeJson(join(claudeDir, "hooks", "hooks.json"), {
     hooks: {
-      SessionStart: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs", timeout: 4 }] }],
-      Stop: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs", timeout: 4 }] }],
+      SessionStart: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness claude-code", timeout: 4 }] }],
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness claude-code", timeout: 4 }] }],
+      Stop: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness claude-code", timeout: 4 }] }],
     },
   });
   copyTree(lifecycleHookSrc, join(claudeDir, "hooks", "scout-lifecycle.mjs"));
@@ -422,8 +503,19 @@ Evergreen setup guide: https://openscout.app/agy/agents.md
     license: manifest.license,
     keywords: manifest.keywords,
     mcpServers: "mcp.json",
+    hooks: "hooks/hooks.json",
   });
   writeJson(join(cursorDir, "mcp.json"), buildMcpServers(manifest, manifest.profiles.ui));
+  // Cursor drops `beforeSubmitPrompt` output; use `sessionStart`, `postToolUse`, and `stop` (`followup_message`).
+  writeJson(join(cursorDir, "hooks", "hooks.json"), {
+    version: 1,
+    hooks: {
+      sessionStart: [{ command: "node ./hooks/scout-lifecycle.mjs --harness cursor", timeout: 4 }],
+      postToolUse: [{ command: "node ./hooks/scout-lifecycle.mjs --harness cursor", timeout: 4 }],
+      stop: [{ command: "node ./hooks/scout-lifecycle.mjs --harness cursor", timeout: 4 }],
+    },
+  });
+  copyTree(lifecycleHookSrc, join(cursorDir, "hooks", "scout-lifecycle.mjs"));
   writeText(
     join(cursorDir, ".cursor", "rules", "scout.mdc"),
     `---\ndescription: OpenScout coordination, MCP Apps, and designated listener rules\nalwaysApply: true\n---\n\n${coreRules}`,
@@ -475,6 +567,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
     keywords: manifest.keywords,
     skills: "./skills/",
     mcpServers: "./.mcp.json",
+    hooks: "./hooks/hooks.json",
     interface: {
       ...manifest.codex,
       developerName: manifest.author.name,
@@ -485,6 +578,14 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
     },
   });
   writeJson(join(codexDir, ".mcp.json"), buildMcpServers(manifest, manifest.profiles.codex));
+  writeJson(join(codexDir, "hooks", "hooks.json"), {
+    hooks: {
+      SessionStart: [{ hooks: [{ type: "command", command: "node ${PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness codex", timeout: 4 }] }],
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: "node ${PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness codex", timeout: 4 }] }],
+      Stop: [{ hooks: [{ type: "command", command: "node ${PLUGIN_ROOT}/hooks/scout-lifecycle.mjs --harness codex", timeout: 4 }] }],
+    },
+  });
+  copyTree(lifecycleHookSrc, join(codexDir, "hooks", "scout-lifecycle.mjs"));
   writeText(join(codexDir, "AGENTS.md"), coreRules);
   copyBundledSkills(repoRoot, join(codexDir, "skills"));
   copyTree(logoSrc, join(codexDir, "assets", "logo.svg"));

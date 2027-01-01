@@ -36,7 +36,8 @@ import {
 import { agentLabel, firstText, plainText, surfaceOf, unmarked, type Surface } from "./control-plane-view.ts";
 import { ARROW, coin, type CoinMark } from "./coin.ts";
 import { harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
-import { workLink } from "./work-link.ts";
+import { messagesPath } from "./channel-read.ts";
+import { openCardLink, workLink } from "./work-link.ts";
 
 /** Most rows a pane lists before it says how many more there are. */
 const PANE_CAP = 15;
@@ -115,7 +116,7 @@ const cap = () => (surface === "inline" ? ROW_CAP : PANE_CAP);
 function item(row: Item): string {
   const meta = (row.meta ?? []).filter(Boolean).map((part, i) => (row.lead && !i ? `<b>${esc(part)}</b>` : esc(part)));
   const useCoin = row.coinMark !== undefined;
-  const tall = Boolean(row.detail || row.open || row.kind === "msg" || row.kind === "ask");
+  const tall = Boolean(row.detail || (row.open && surface !== "wide") || row.kind === "msg" || row.kind === "ask");
   const leadMark = useCoin
     ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark! })
     : `<span class="c-dot ${row.tone ?? ""}"></span>`;
@@ -506,8 +507,8 @@ const PAGES: Record<string, [string, string]> = {
   radar: ["Sessions", "/sessions"],
   hosts: ["Hosts", "/hosts"],
   decisions: ["Inbox", "/inbox"],
-  rooms: ["Inbox", "/inbox"],
-  feed: ["Activity", "/activity"],
+  rooms: ["Messages", "/messages"],
+  feed: ["Activity", "/ops/tail"],
   chat: ["Chats", "/chats"],
 };
 
@@ -524,7 +525,7 @@ function draw(): string {
   const refresh = `<button type="button" class="cp-icon" data-go="refresh:" title="Refresh (r)" aria-label="Refresh" aria-busy="${slice.loading}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.6-3.7L13 5.8M13 2.6v3.2H9.8"/></svg></button>`;
   const { radar: r, rooms: m } = store.state;
   const [open, path] = PAGES[tab === "radar" ? r.mode : tab === "rooms" ? m.view : tab] ?? PAGES[tab];
-  const url = card.page(path);
+  const url = card.page(tab === "rooms" && m.view === "inbox" ? messagesPath(m.data?.senderId) : path);
   const openLink = url ? `<button type="button" class="cp-open" data-go="open:${esc(url)}" aria-label="Open ${esc(open)}">${esc(open)} ${ARROW}</button>` : "";
   return `<div class="cp"><header class="cp-top"><span class="cp-brand">${scoutMark()}Scout</span>${
     card.can("tools") ? `<nav class="cp-nav" aria-label="Scout views">${nav}</nav>` : ""}<span class="cp-status">${
@@ -562,7 +563,7 @@ const verbs: Record<string, (arg: string) => unknown> = {
     openMessage = key === openMessage ? null : key;
     card.render();
   },
-  open: (url) => card.open(url),
+  open: (url) => openCardLink(card, url),
   claim: (id) => tell(`Claim board task ${id} for 15 minutes.`),
   discuss: (id) => tell(`Help me decide on Scout decision ${id}.`),
   setup: () => tell("Help me set up Scout on this machine."),

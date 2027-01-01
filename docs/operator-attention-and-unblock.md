@@ -247,6 +247,31 @@ answers, and sends only to that process. The Requests page and Scoutbot share
 this API through `useRequestActions`. No background resume, fork, or project hook
 is installed.
 
+`GET /v1/permissions/pending?sessionId=&id=` lists the open requests on this
+machine: `id`, `version`, `sessionId`, `invocationId`, `flightId`, `decisions`,
+`actionKind`, `title`, `detail`, `summary`, `auth`, `actionUrl`, `createdAt`,
+`heldBy` and `reason`. `heldBy` names what stopped an automatic answer: `rule`,
+`signal`, `mode`, `guard`, `reviewer`, `breaker`, `size` or `unassessed`.
+Any local caller may read it, because an agent must be able to say what it waits
+on. Remote, guest, scoped and browser callers get 403. Secrets are redacted.
+
+`scout permissions pending [--session <id>] [--json]` prints that list.
+`scout permissions decide <request id> --decision once|project|deny
+[--version <version>]` answers one request through `POST /v1/permissions/decide`.
+Pass the version you read: a prompt that changed since refuses the answer.
+The command sends nothing from a coding agent's shell, and a key the CLI adopts
+for a terminal does not sign it, so without operator proof it gets the 403 below.
+
+`scout wait`, `scout flight get|wait` and MCP `wait` and `flight_get` return
+`pendingPermission` for a flight a prompt holds, and their next step names the
+request, its version and the offered decisions. When a session shows several
+prompts at once, the flight waits until each one is settled.
+
+A prompt that starts a sign-in sets `auth`. `actionUrl` is copied from the prompt,
+or from the output an agent quotes in a `--waiting-on auth` reply. It must be
+https, or http on loopback. A URL that is cut off, is an OAuth callback, or
+carries a password, token or authorization code is left out.
+
 Operator decisions and dismissal require a verified local operator proof. Set
 `OPENSCOUT_ATTRIBUTION_KEY_FILE` on the runtime and CLI to an owner-only key, or
 use the existing local-admin key. Unauthenticated requests receive 403 with
@@ -479,6 +504,42 @@ uses `PermissionRequest`. Antigravity's native `PreToolUse` happens before
 its permission check, so Scout defers to the harness. Explicit questions and
 feedback remain visible. ACP permission requests and detected permission
 menus still use the supervisor.
+
+### Sessions with no dialog
+
+Claude Code's `PermissionRequest` hook hands a call back by printing nothing. In
+a terminal the session's dialog takes over. A headless session has no dialog:
+Claude Code refuses the call and tells nobody. So in a headless session the hook
+never prints nothing. It holds the call, or denies it with a reason.
+
+The hook reads its own environment to tell the two apart. Claude Code sets
+`CLAUDE_CODE_ENTRYPOINT` to `cli` for its terminal UI and to `sdk-cli` for
+`--print`. Scout also sets `OPENSCOUT_PERMISSION_DIALOG=none` on the headless
+Claude sessions it launches. `cli` wins over that mark, because a terminal opened
+inside a Scout session inherits it.
+
+| What happens | With a dialog | Without a dialog |
+| --- | --- | --- |
+| The open fails or takes longer than 3 seconds | Hands back | Asks again with the same key |
+| The policy reviewer is slow | Can outlast the open | The hook already has its request id; the review settles it later |
+| The policy reviewer fails | Continues under the policy | Holds for the operator (`heldBy: "reviewer"`) |
+| The breaker is open for the session | Hands back | Holds for the operator (`heldBy: "breaker"`); no automatic approval |
+| No session record, or a restarted runtime | Hands back unless the session still reads as waiting | Opens a new request |
+| The call is larger than the runtime accepts (64 KB) | Hands back | Sends it shortened and holds it for the operator (`heldBy: "size"`) |
+| The runtime cannot be reached for 10 minutes | Hands back | Denies with the reason |
+| The request card cannot be written | Hands back | Denies with the reason |
+| Nobody answers in 7 days | Claude Code ends the hook | Denies a minute before that |
+
+No failure allows a call. The denial tells the agent what happened and to name
+the refused call in its hand-back. A rule's or Scout's refusal posts one line to
+the operator in the system channel with a quiet push. Every refusal is kept on
+the flight as `metadata.permissionRefusals`, which `scout flight`, `scout wait`
+and the MCP lookups print, and in the permission record. A refusal nobody decided
+has `list: "scout"` there.
+
+A hook that cannot reach the runtime leaves its refusal as a note in
+`hooks/permission-refusals` under the runtime directory. The runtime reports the
+notes when it starts, then every 30 seconds.
 
 Automatic approvals, including the first of a kind, stay in history without
 a phone alert. A countdown can still be held. If the grant no longer applies

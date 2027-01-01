@@ -517,8 +517,10 @@ export async function runAskWithOptions(
         }
       : options.existingTargetHandle
       ? { existingHandle: options.existingTargetHandle }
-      : options.projectPath
+      : options.projectPath && !to
       ? { projectPath: options.projectPath }
+      : options.onHost?.trim().toLowerCase() === "cloud" && !to
+      ? { projectPath: "cloud" }
       : { to: to ?? "" };
   context.stderr(`request ${requestId} (reuse with --request-id after an uncertain receipt)`);
   const callerSessionId = claimedSessionId(context.env);
@@ -555,6 +557,7 @@ export async function runAskWithOptions(
     senderId,
     senderResolution: options.agentName?.trim() && options.agentName.trim() !== "operator" ? "legacy" : "exact",
     ...target,
+    ...(to && options.projectPath ? { sessionProjectPath: options.projectPath } : {}),
     body,
     channel: options.channel,
     harness: parseScoutHarness(options.harness),

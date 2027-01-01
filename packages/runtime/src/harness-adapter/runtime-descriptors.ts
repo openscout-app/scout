@@ -1,4 +1,4 @@
-import type { AgentHarness, SessionPlacement } from "@openscout/protocol";
+import type { AgentEndpoint, AgentHarness, SessionPlacement } from "@openscout/protocol";
 import type { LocalAgentHarness, LocalAgentTransport } from "@openscout/agent-sessions/local";
 
 export type AcpAdapterType =
@@ -297,6 +297,10 @@ export function isAntigravityHarness(value: string | null | undefined): value is
   return typeof value === "string" && value.trim().toLowerCase() === "antigravity";
 }
 
+export function isCodexHarness(value: string | null | undefined): value is "codex" {
+  return typeof value === "string" && value.trim().toLowerCase() === "codex";
+}
+
 export function isAntigravityAcpTransport(value: string | null | undefined): value is "antigravity_acp" {
   return value === "antigravity_acp";
 }
@@ -311,4 +315,119 @@ export function antigravityBrainDirectories(homeDir: string): string[] {
     `${homeDir}/.gemini/antigravity/brain`,
     `${homeDir}/.gemini/antigravity-ide/brain`,
   ];
+}
+
+// Cloud agents. Routing code uses these without loading the connectors in `hub/`.
+export const CLOUD_HOST_SENTINEL = "cloud";
+
+export type CloudAgentProvider = "managed-agents" | "codex-cloud";
+export type CloudAgentTransport = "managed_agents" | "codex_cloud";
+
+export const DEFAULT_MANAGED_CLOUD_MODEL = "claude-opus-5-5";
+
+export function isCloudHost(value: string | null | undefined): boolean {
+  return value?.trim().toLowerCase() === CLOUD_HOST_SENTINEL;
+}
+
+export function isCloudAgentProvider(value: string | null | undefined): value is CloudAgentProvider {
+  return value === "managed-agents" || value === "codex-cloud";
+}
+
+export function isCloudAgentTransport(transport: string | null | undefined): transport is CloudAgentTransport {
+  return transport === "managed_agents" || transport === "codex_cloud";
+}
+
+export function isCloudAgentEndpoint(endpoint: AgentEndpoint | null | undefined): boolean {
+  if (!endpoint) return false;
+  const transport = endpoint.transport as string;
+  const harness = endpoint.harness as string;
+  return isCloudAgentTransport(transport)
+    || harness === "managed-agents"
+    || harness === "codex-cloud"
+    || endpoint.metadata?.cloud === true;
+}
+
+export function makeCodexCloudSessionEndpoint(input: {
+  sessionId: string;
+  nodeId: string;
+  origin?: "scout" | "external";
+  model?: string | null;
+  envId?: string | null;
+}): AgentEndpoint {
+  return {
+    id: `codex-cloud:${input.sessionId}`,
+    agentId: `codex-cloud:${input.sessionId}`,
+    nodeId: input.nodeId,
+    harness: "codex-cloud" as AgentEndpoint["harness"],
+    transport: "codex_cloud" as AgentEndpoint["transport"],
+    state: "active",
+    sessionId: input.sessionId,
+    metadata: {
+      observedExternal: input.origin !== "scout",
+      cloud: true,
+      codexCloud: true,
+      cloudProvider: "codex-cloud",
+      origin: input.origin ?? "external",
+      externalSessionId: input.sessionId,
+      nativeSessionId: input.sessionId,
+      ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+      ...(input.envId?.trim() ? { envId: input.envId.trim() } : {}),
+    },
+  };
+}
+
+/** Harness names a caller may use for each cloud provider. */
+const CLOUD_PROVIDER_HARNESS_NAMES: Readonly<Record<CloudAgentProvider, ReadonlySet<string>>> = {
+  "managed-agents": new Set(["claude", "managed-agents", "claude-managed-agents", "managed_agents"]),
+  "codex-cloud": new Set(["codex", "codex-cloud", "codex_cloud"]),
+};
+
+/** True when no harness was requested, or when `harness` names `provider`. */
+export function cloudProviderAcceptsHarness(
+  provider: CloudAgentProvider,
+  harness: string | null | undefined,
+): boolean {
+  const normalized = harness?.trim().toLowerCase();
+  return !normalized || CLOUD_PROVIDER_HARNESS_NAMES[provider].has(normalized);
+}
+
+export function resolveCloudProviderForHarness(
+  harness: string | null | undefined,
+  availability: { claude: boolean; codex: boolean },
+): { ok: true; provider: CloudAgentProvider; transport: CloudAgentTransport; harness: CloudAgentProvider } | { ok: false; error: string } {
+  const normalized = harness?.trim().toLowerCase() ?? "";
+  if (CLOUD_PROVIDER_HARNESS_NAMES["codex-cloud"].has(normalized)) {
+    if (!availability.codex) {
+      return {
+        ok: false,
+        error: "--on cloud --harness codex requires Codex CLI >= 0.180 logged in to ChatGPT (`codex login`).",
+      };
+    }
+    return { ok: true, provider: "codex-cloud", transport: "codex_cloud", harness: "codex-cloud" };
+  }
+  if (CLOUD_PROVIDER_HARNESS_NAMES["managed-agents"].has(normalized)) {
+    if (!availability.claude) {
+      return {
+        ok: false,
+        error: "--on cloud --harness claude requires Claude Managed Agents (`scout hub connect managed-agents` or `ANTHROPIC_API_KEY`).",
+      };
+    }
+    return { ok: true, provider: "managed-agents", transport: "managed_agents", harness: "managed-agents" };
+  }
+  if (!normalized) {
+    if (availability.claude) {
+      return { ok: true, provider: "managed-agents", transport: "managed_agents", harness: "managed-agents" };
+    }
+    if (availability.codex) {
+      return { ok: true, provider: "codex-cloud", transport: "codex_cloud", harness: "codex-cloud" };
+    }
+    return {
+      ok: false,
+      error: "--on cloud requires either Claude Managed Agents (`scout hub connect managed-agents`) or Codex Cloud (`codex login` with Codex CLI >= 0.180).",
+    };
+  }
+  return {
+    ok: false,
+    error: `--on cloud supports --harness claude (Managed Agents) or --harness codex (Codex Cloud); got "${harness}".`,
+  };
 }

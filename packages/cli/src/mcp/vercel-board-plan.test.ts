@@ -19,6 +19,7 @@ test("board_plan sends the plan as the resolved sender and says it is outward-fa
   try {
     const tool = (await client.listTools()).tools.find(entry => entry.name === "vercel_board_plan")!;
     expect(tool.description).toContain("OUTWARD-FACING");
+    expect(tool.outputSchema?.properties).toHaveProperty("planId");
     const result = await client.callTool({ name: "vercel_board_plan", arguments: {
       connectionId: "c1", channel: "work", planningTaskId: "work-1", requestId: "r1",
       tasks: [{ key: "a", text: "First" }, { text: "Second", needs: [{ key: "a" }] }],
@@ -29,20 +30,22 @@ test("board_plan sends the plan as the resolved sender and says it is outward-fa
   } finally { await client.close(); await server.close(); }
 });
 
-test("board_plan forwards session-addressed lead and factual lineage", async () => {
+test("board_plan forwards the request and links to the stored plan and its current lead on replay", async () => {
   const server = new McpServer({ name: "test", version: "1" });
   const sent: VercelBoardPlanRequest[] = [];
   registerVercelBoardPlanTool(server, {
     resolveSender: async senderId => senderId ?? "agent.planner",
+    resolveSwarmUrl: id => `https://example.test/swarm/${id}`,
     plan: async request => {
       sent.push(request);
       return {
         connectionId: request.connectionId,
         channel: request.channel,
         conversationId: "conv-room",
-        tasks: [{ taskId: "12", state: "ready" }],
+        planId: "original-plan",
+        tasks: [{ taskId: "12", state: "completed" }],
         swarm: true,
-        ...(request.lead ? { lead: request.lead } : {}),
+        lead: "agent-next",
         ...(request.lineage ? { lineage: request.lineage } : {}),
       };
     },
@@ -69,7 +72,9 @@ test("board_plan forwards session-addressed lead and factual lineage", async () 
       },
     });
     expect(result.structuredContent).toMatchObject({
-      lead: "sess.5555666677778888@worker-host",
+      planId: "original-plan",
+      links: { swarm: "https://example.test/swarm/original-plan" },
+      lead: "agent-next",
       lineage,
     });
     expect(sent[0]).toMatchObject({

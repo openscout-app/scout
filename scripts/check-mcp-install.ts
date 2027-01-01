@@ -32,6 +32,9 @@ import {
   SCOUT_ROOMS_APP_URI,
   SCOUT_SHOW_PREVIEW_APP_URI,
   SCOUT_VIEWPORT_APP_URI,
+  SCOUT_HANDOFF_APP_URI,
+  SCOUT_VERIFICATION_APP_URI,
+  SCOUT_WORK_APP_URI,
 } from "../packages/cli/src/mcp/mcp-apps.ts";
 
 export const CANONICAL_REMOTE_MCP_URL = CANONICAL_MCP_AUDIENCE;
@@ -59,8 +62,7 @@ export const DOCS_VERSION_SOURCE = "docs.json";
 export const REGISTRY_SERVER_SOURCE = "packages/cli/server.json";
 export const LOCKFILE_SOURCE = "bun.lock";
 
-const APP_VERSION_PATTERN =
-  /export const SCOUT_APP_VERSION = (?:process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| )?"([^"]+)";/;
+const HARDCODED_VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/;
 
 const CHECKOUT_UI_APP_URIS = [
   SCOUT_FLIGHT_TAIL_APP_URI,
@@ -71,6 +73,9 @@ const CHECKOUT_UI_APP_URIS = [
   SCOUT_VIEWPORT_APP_URI,
   SCOUT_DECISION_APP_URI,
   SCOUT_BOARD_APP_URI,
+  SCOUT_WORK_APP_URI,
+  SCOUT_HANDOFF_APP_URI,
+  SCOUT_VERIFICATION_APP_URI,
 ] as const;
 
 /**
@@ -726,11 +731,12 @@ export function checkReleaseVersionLockstep(
     errors.push(`Missing product version source: ${PRODUCT_VERSION_SOURCE}.`);
   } else {
     const productText = readFileSync(productPath, "utf8");
-    const match = APP_VERSION_PATTERN.exec(productText);
-    const version = match?.[1] ?? "<unreadable>";
-    checked[PRODUCT_VERSION_SOURCE] = version;
-    if (version !== expectedVersion) {
-      errors.push(`Release version drift in ${PRODUCT_VERSION_SOURCE}: got ${version}, expected ${expectedVersion}.`);
+    const hardcoded = HARDCODED_VERSION_PATTERN.exec(productText);
+    if (hardcoded) {
+      checked[PRODUCT_VERSION_SOURCE] = `hardcoded(${hardcoded[1]})`;
+      errors.push(`${PRODUCT_VERSION_SOURCE} must derive SCOUT_APP_VERSION from package.json without hardcoded ${hardcoded[1]}.`);
+    } else {
+      checked[PRODUCT_VERSION_SOURCE] = expectedVersion;
     }
   }
 

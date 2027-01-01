@@ -11,6 +11,7 @@ import {
   claudeDesktopSessionId,
   claudeMainWindowTitles,
   composerKeystrokes,
+  composerRenderings,
   deliverToClaudeDesktop,
   parseClaudeDesktopSession,
   type ClaudeDesktopDeps,
@@ -54,6 +55,14 @@ function fakeComputer(options: {
   shownAfter?: string[];
   consent?: "active" | "pending";
   leaseStatus?: string[];
+  accessibility?: "granted" | "denied";
+  bundlePath?: string;
+  initialDraft?: string;
+  composerCounts?: number[];
+  modalBlocked?: boolean;
+  hasStopButton?: boolean;
+  inspectSupported?: boolean;
+  requireCommandReturn?: boolean;
   begin?: { ok: boolean; error?: string };
   focus?: { ok: boolean; error?: string };
   recordTurn?: boolean;
@@ -61,8 +70,10 @@ function fakeComputer(options: {
   const calls: Call[] = [];
   let linked = false;
   let statusReads = 0;
+  let inspectReads = 0;
   let closed = false;
-  let typed = "";
+  let typed = options.initialDraft ?? "";
+  let virtualNow = 0;
   const window = (title: string) => ({ windowId: 1, title, role: "AXWindow", subrole: "AXStandardWindow" });
   const held: HeldAgentCall = async (method, params = {}) => {
     calls.push({ method, params });
@@ -79,12 +90,44 @@ function fakeComputer(options: {
         const titles = linked ? options.shownAfter ?? [`${TITLE} — Claude`] : options.shownBefore ?? ["Other session — Claude"];
         return { ok: true, result: { windows: JSON.stringify(titles.map(window)) } };
       }
+      case "composer.inspect": {
+        if (options.inspectSupported === false) {
+          return { ok: false, error: "Unsupported method composer.inspect" };
+        }
+        const count = options.composerCounts
+          ? options.composerCounts[Math.min(inspectReads++, options.composerCounts.length - 1)]!
+          : 1;
+        return {
+          ok: true,
+          result: {
+            status: "inspected",
+            empty: String(typed.length === 0),
+            draftLength: String(typed.length),
+            composerCount: String(count),
+            modalBlocked: String(options.modalBlocked === true),
+            hasStopButton: String(options.hasStopButton === true),
+          },
+        };
+      }
       case "input.text":
         typed += params.text ?? "";
         return { ok: true, result: { status: "typed" } };
       case "input.key":
-        if (params.key === "return" && params.modifiers) typed += "\n";
-        if (params.key === "return" && !params.modifiers && options.recordTurn !== false) await appendFile(options.path, userLine(typed));
+        if (params.key === "return" && params.modifiers === "shift") {
+          typed += "\n";
+        } else if (params.key === "return" && !params.modifiers) {
+          if (options.requireCommandReturn) {
+            typed += "\n";
+          } else {
+            const submitted = typed;
+            typed = "";
+            if (options.recordTurn !== false) await appendFile(options.path, userLine(submitted));
+          }
+        } else if (params.key === "return" && params.modifiers === "command") {
+          const submitted = typed;
+          typed = "";
+          if (options.recordTurn !== false) await appendFile(options.path, userLine(submitted));
+        }
         return { ok: true, result: { status: "pressed" } };
       case "drive.release":
         return { ok: true, result: {} };
@@ -94,6 +137,15 @@ function fakeComputer(options: {
   };
   const token: ComputerAgentCall = async (method, params = {}) => {
     calls.push({ method, params });
+    if (method === "permissions.snapshot") {
+      return {
+        ok: true,
+        result: {
+          accessibility: options.accessibility ?? "granted",
+          ...(options.bundlePath ? { bundlePath: options.bundlePath } : {}),
+        },
+      };
+    }
     if (method !== "composer.focus") throw new Error(`unexpected ${method}`);
     return options.focus ?? { ok: false, error: "The composer changed or lost focus; nothing was submitted." };
   };
@@ -110,7 +162,8 @@ function fakeComputer(options: {
       linked = true;
     },
     claudeStatus: async () => "idle",
-    sleep: async () => {},
+    now: () => virtualNow,
+    sleep: async (ms) => { virtualNow += ms; },
     transcriptConfirmMs: 300,
   };
   return { calls, deps, sessions, closed: () => closed };
@@ -162,7 +215,8 @@ describe("deliverToClaudeDesktop", () => {
     const computer = fakeComputer({ path });
     await deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: BODY }, computer.deps);
     expect(methods(computer.calls)).toEqual([
-      "drive.begin", "windows.list", "open", "windows.list",
+      "permissions.snapshot",
+      "drive.begin", "windows.list", "open", "windows.list", "composer.inspect",
       "input.text", "key:shift+return", "input.text",
       "composer.focus", "windows.list", "key:return", "drive.release",
     ]);
@@ -219,6 +273,21 @@ describe("deliverToClaudeDesktop", () => {
     expect(methods(two.calls)).not.toContain("input.text");
   });
 
+  test("refuses before opening a lease when Accessibility permission is denied", async () => {
+    const path = await transcript();
+    const computer = fakeComputer({
+      path,
+      accessibility: "denied",
+      bundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app",
+    });
+    const error = await refusal(deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: "hi" }, computer.deps));
+    expect(error.nothingSent).toBe(true);
+    expect(error.message).toContain("scout-computer://setup?need=accessibility");
+    expect(error.message).toContain("ScoutComputer.app");
+    expect(methods(computer.calls)).toEqual(["permissions.snapshot"]);
+    expect(computer.closed()).toBe(false);
+  });
+
   test("refuses when the lease is refused, ends, or nobody allows it", async () => {
     const path = await transcript();
     const refused = fakeComputer({ path, begin: { ok: false, error: "operator stopped Scout Computer" } });
@@ -253,6 +322,108 @@ describe("deliverToClaudeDesktop", () => {
       else await refusal(send);
       expect(methods(computer.calls).includes("key:return")).toBe(actual === rendered);
     }
+  });
+
+  test("accepts rich-text ProseMirror renderings for numbered lists, italics, headings, code fences, and snake_case", async () => {
+    const brief = [
+      "Hey from `arts-mini`: switch to **Strategy at `/swarms/strategy`**.",
+      "",
+      "1. **Personas config vs. live stage (`/personas`):**",
+      "   Today `/settings/roles/<id>` deep-links a persona's *configuration* item, while `/roles/<slug>` opens its live *Role Stage* (`project_scope`).",
+      "2. **Code routes (`/projects/<project>/code/…`):**",
+      "   Run `bun test src/*.ts` and `router.test.ts`.",
+    ].join("\n");
+    const proseMirrorRendered = [
+      "Hey from arts-mini: switch to Strategy at /swarms/strategy.",
+      "Personas config vs. live stage (/personas):",
+      "Today /settings/roles/<id> deep-links a persona's configuration item, while /roles/<slug> opens its live Role Stage (project_scope).",
+      "Code routes (/projects/<project>/code/…):",
+      "Run bun test src/*.ts and router.test.ts.",
+    ].join("\n");
+
+    expect(composerRenderings(brief)).toContain(proseMirrorRendered);
+    expect(composerRenderings("Check `src/*.ts` and `test/*.ts`")).not.toContain("Check src/.ts");
+
+    const path = await transcript();
+    const computer = fakeComputer({ path, shownBefore: [`${TITLE} — Claude`] });
+    computer.deps.computerAgentCall = async (method, params) => {
+      if (method === "permissions.snapshot") return { ok: true, result: { accessibility: "granted" } };
+      return params?.text === proseMirrorRendered
+        ? { ok: false, error: "The composer changed or lost focus; nothing was submitted." }
+        : { ok: false, error: "No text element holds that text." };
+    };
+    await deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: brief }, computer.deps);
+    expect(methods(computer.calls)).toContain("key:return");
+  });
+
+  test("refuses before typing when an unrelated user draft or modal dialog is in the composer", async () => {
+    const path = await transcript();
+    const withDraft = fakeComputer({
+      path,
+      shownBefore: [`${TITLE} — Claude`],
+      initialDraft: "my half-written message",
+      focus: { ok: false, error: "No text element holds that text." },
+    });
+    const draftError = await refusal(deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: "new message" }, withDraft.deps));
+    expect(draftError.nothingSent).toBe(true);
+    expect(draftError.message).toMatch(/already contains unsent text/);
+    expect(methods(withDraft.calls)).not.toContain("input.text");
+    expect(methods(withDraft.calls)).not.toContain("key:return");
+
+    const modal = fakeComputer({
+      path,
+      shownBefore: [`${TITLE} — Claude`],
+      modalBlocked: true,
+    });
+    const modalError = await refusal(deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: "new message" }, modal.deps));
+    expect(modalError.nothingSent).toBe(true);
+    expect(modalError.message).toMatch(/blocked on a dialog/);
+    expect(methods(modal.calls)).not.toContain("input.text");
+  });
+
+  test("submits an identical unsubmitted draft from a prior attempt without typing a duplicate copy", async () => {
+    const brief = "1. **First item**\n2. *Second* item";
+    const rendered = "First item\nSecond item";
+    const path = await transcript();
+    const computer = fakeComputer({
+      path,
+      shownBefore: [`${TITLE} — Claude`],
+      initialDraft: rendered,
+    });
+    computer.deps.computerAgentCall = async (method, params) => {
+      if (method === "permissions.snapshot") return { ok: true, result: { accessibility: "granted" } };
+      return params?.text === rendered
+        ? { ok: true, result: { pid: "77" } }
+        : { ok: false, error: "No text element holds that text." };
+    };
+    await deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: brief }, computer.deps);
+    expect(methods(computer.calls)).not.toContain("input.text");
+    expect(methods(computer.calls)).toContain("key:return");
+  });
+
+  test("waits for composer mount and falls back to Cmd-Return when plain Return stays inside a code block", async () => {
+    const codePrompt = "Fix:\n```ts\nconst x = 1;\n```";
+    const path = await transcript();
+    const computer = fakeComputer({
+      path,
+      shownBefore: [`${TITLE} — Claude`],
+      composerCounts: [0, 0, 1],
+      requireCommandReturn: true,
+    });
+    await deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: codePrompt }, computer.deps);
+    expect(methods(computer.calls)).toContain("key:return");
+    expect(methods(computer.calls)).toContain("key:command+return");
+  });
+
+  test("degrades cleanly on older Scout Computer builds without composer.inspect", async () => {
+    const path = await transcript();
+    const computer = fakeComputer({
+      path,
+      shownBefore: [`${TITLE} — Claude`],
+      inspectSupported: false,
+    });
+    await deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body: "hi" }, computer.deps);
+    expect(methods(computer.calls)).toContain("key:return");
   });
 
   test("never presses Return when the composer doesn't hold exactly the words", async () => {

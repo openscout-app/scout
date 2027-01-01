@@ -4,13 +4,12 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Scout Preview</title>
-<style>
-:root{--c-bg:var(--color-background-primary, oklch(0.998 0.001 286));--c-ink:var(--color-text-primary, oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary, oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.475 0.0138 285.9) 62%, oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.82 0.008 286) 48%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.82 0.008 286) 85%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.22 0.004 286) 3.5%, oklch(0.998 0.001 286)));--c-ok:var(--color-text-success, oklch(0.54 0.13 155));--c-warn:var(--color-text-warning, oklch(0.72 0.15 85));--c-bad:var(--color-text-danger, oklch(0.62 0.19 25));color-scheme:light;
+<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.475 0.0138 285.9) 62%,oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light;
 --sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
 --fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
-:root[data-theme="dark"]{--c-bg:var(--color-background-primary, oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary, oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary, oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.79 0.0129 286.1) 55%, oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 55%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 90%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.96 0.0013 286.4) 5%, oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success, oklch(0.76 0.115 155));--c-warn:var(--color-text-warning, oklch(0.82 0.15 85));--c-bad:var(--color-text-danger, oklch(0.72 0.18 25));color-scheme:dark}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.79 0.0129 286.1) 55%,oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
@@ -34,7 +33,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
-.c-btn:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
+.c-btn:focus-visible{outline:2px solid var(--c-muted);outline-offset:1px}
 .c-title{font-size:14px;font-weight:500;margin:8px 0 2px;overflow-wrap:anywhere}
 .c-q{margin:8px 0 0;font-size:13px;overflow-wrap:anywhere}
 .c-ctx{color:var(--c-muted);margin:4px 0 0;font-size:12px;overflow-wrap:anywhere}
@@ -58,16 +57,70 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-skdot{width:7px;height:7px;border-radius:50%}
 .c-skage{width:28px}
 @media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
-@media (pointer:coarse){:root{--rh:44px;--bh:40px}}
-</style>
+@media (pointer:coarse){:root{--rh:44px;--bh:40px}}</style>
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
+<script type="module">function workLink(data) {
+	for (const value of [data.workUrl, data.followUrl]) {
+		if (!value) continue;
+		try {
+			const url = new URL(value);
+			if ((url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password) return url;
+		} catch {}
+	}
+	return null;
+}
+async function openScoutLink(app, url) {
+	const caps = app.getHostCapabilities();
+	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+	const name = app.getHostVersion()?.name ?? "";
+	const openAIHost = /codex|chatgpt|openai/i.test(name) || "openai" in globalThis;
+	if (local && (openAIHost || !caps?.openLinks) && caps?.serverTools && !url.hash) {
+		const workId = !url.search && /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
+		try {
+			const result = await app.callServerTool({
+				name: "scout_work_open",
+				arguments: { origin: url.origin, ...workId ? { workId } : { page: url.pathname + url.search } }
+			}, { timeout: 6000, resetTimeoutOnProgress: false });
+			return !result.isError && result.structuredContent?.opened === true ? "opened" : "failed";
+		} catch (error) {
+			if (error?.code !== -32601 && !/unknown tool/i.test(String(error))) return "failed";
+		}
+	}
+	if (!caps?.openLinks) return "failed";
+	try {
+		const result = await app.openLink({ url: url.href }, { timeout: 3000 });
+		if (result?.isError || result?.opened === false) return "failed";
+		return result?.opened === true ? "opened" : "unconfirmed";
+	} catch {
+		return "failed";
+	}
+}
+async function openCardLink(card, value) {
+	const url = workLink({ workUrl: String(value) });
+	if (!url || card.opening?.href === url.href) return;
+	card.opening = url;
+	if (card.linkFallback) {
+		card.linkFallback = null;
+		card.render();
+	}
+	const timer = setTimeout(() => {
+		if (card.opening === url) {
+			card.linkFallback = url.href;
+			card.render();
+		}
+	}, 500);
+	const result = await openScoutLink(card.app, url);
+	clearTimeout(timer);
+	if (card.opening !== url) return;
+	card.opening = null;
+	card.linkFallback = result === "opened" ? null : url.href;
+	card.render();
+}
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
-
 class ProtocolError extends Error {
 	code;
 	data;
@@ -78,7 +131,6 @@ class ProtocolError extends Error {
 		this.data = data;
 	}
 }
-
 class BridgeError extends Error {
 	code;
 	constructor(code, message) {
@@ -90,22 +142,19 @@ class BridgeError extends Error {
 function isObject(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+var timeoutError = (reason = "Request timed out") => new BridgeError("REQUEST_TIMEOUT", String(reason));
 function normalizeResult(method, result) {
-	if (!isObject(result))
-		return result;
-	const next = { ...result };
-	delete next.resultType;
+	if (!isObject(result)) return result;
+	const { resultType: _omit, ...next } = result;
 	if (method === "tools/call" && next.content === undefined)
 		next.content = [];
 	return next;
 }
 function normalizeToolResult(params) {
 	const result = isObject(params) ? { ...params } : {};
-	if (result.content === undefined)
-		result.content = [];
+	result.content ??= [];
 	return result;
 }
-
 class App {
 	appInfo;
 	appCapabilities;
@@ -118,9 +167,7 @@ class App {
 	pending = new Map;
 	listener = (event) => this.receive(event);
 	ontoolinput;
-	ontoolinputpartial;
 	ontoolresult;
-	ontoolcancelled;
 	onhostcontextchanged;
 	constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
 		this.appInfo = appInfo;
@@ -137,8 +184,7 @@ class App {
 		return this.hostContext;
 	}
 	async connect() {
-		if (this.connected)
-			throw new Error("Already connected");
+		if (this.connected) throw new Error("Already connected");
 		this.connected = true;
 		window.addEventListener("message", this.listener);
 		try {
@@ -150,8 +196,7 @@ class App {
 					protocolVersion: PROTOCOL_VERSION
 				}
 			});
-			if (result === undefined)
-				throw new Error("Invalid initialize result");
+			if (result === undefined) throw new Error("Invalid initialize result");
 			this.hostCapabilities = result.hostCapabilities;
 			this.hostInfo = result.hostInfo;
 			this.hostContext = result.hostContext;
@@ -164,8 +209,7 @@ class App {
 		}
 	}
 	close() {
-		if (!this.connected)
-			return;
+		if (!this.connected) return;
 		this.connected = false;
 		window.removeEventListener("message", this.listener);
 		for (const request of [...this.pending.values()]) {
@@ -173,15 +217,10 @@ class App {
 		}
 	}
 	callServerTool(params, options) {
-		if (typeof params === "string")
-			throw new Error("callServerTool expects { name, arguments }");
 		return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
 	}
 	sendMessage(params, options) {
 		return this.request({ method: "ui/message", params }, undefined, options);
-	}
-	updateModelContext(params, options) {
-		return this.request({ method: "ui/update-model-context", params }, undefined, options);
 	}
 	openLink(params, options) {
 		return this.request({ method: "ui/open-link", params }, undefined, options);
@@ -198,7 +237,7 @@ class App {
 			}
 			const { signal } = options;
 			if (signal?.aborted) {
-				reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
+				reject(timeoutError(signal.reason));
 				return;
 			}
 			const id = this.nextRequestId++;
@@ -207,7 +246,7 @@ class App {
 				params = { ...params, _meta: { ...params?._meta, progressToken: id } };
 			}
 			const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
-			const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
+			const onAbort = () => entry.cancel(timeoutError(signal?.reason));
 			const settle = () => {
 				this.pending.delete(id);
 				clearTimeout(entry.timer);
@@ -224,14 +263,13 @@ class App {
 					reject(error);
 				},
 				cancel: (error) => {
-					if (!this.pending.has(id))
-						return;
+					if (!this.pending.has(id)) return;
 					settle();
 					this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
 					reject(error);
 				},
 				timeout,
-				timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
+				timer: setTimeout(() => entry.cancel(timeoutError()), timeout),
 				resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
 				onprogress: options.onprogress
 			};
@@ -241,40 +279,33 @@ class App {
 		});
 	}
 	notify(method, params) {
-		if (!this.connected)
-			throw new BridgeError("NOT_CONNECTED", "Not connected");
+		if (!this.connected) throw new BridgeError("NOT_CONNECTED", "Not connected");
 		this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
 	}
 	post(message) {
 		window.parent.postMessage(message, "*");
 	}
 	receive(event) {
-		if (event.source !== window.parent)
-			return;
-		const message = event.data;
-		if (!isObject(message) || message.jsonrpc !== "2.0")
-			return;
-		const id = message.id;
-		const hasId = typeof id === "string" || typeof id === "number";
-		if (hasId && (("result" in message) || ("error" in message))) {
-			this.receiveResponse(message);
-		} else if (typeof message.method === "string" && hasId) {
-			this.receiveRequest(id, message.method, message.params);
-		} else if (typeof message.method === "string" && !("id" in message)) {
-			this.receiveNotification(message.method, message.params);
-		}
+		if (event.source !== window.parent) return;
+		const msg = event.data;
+		if (!isObject(msg) || msg.jsonrpc !== "2.0") return;
+		const id = msg.id, hasId = typeof id === "string" || typeof id === "number";
+		if (hasId && (("result" in msg) || ("error" in msg)))
+			this.receiveResponse(msg);
+		else if (typeof msg.method === "string" && hasId)
+			this.receiveRequest(id, msg.method, msg.params);
+		else if (typeof msg.method === "string" && !("id" in msg))
+			this.receiveNotification(msg.method, msg.params);
 	}
 	receiveResponse(message) {
-		const id = Number(message.id);
-		const request = this.pending.get(id);
-		if (!request)
-			return;
+		const req = this.pending.get(Number(message.id));
+		if (!req) return;
 		if ("result" in message) {
-			request.resolve(normalizeResult(request.method, message.result));
+			req.resolve(normalizeResult(req.method, message.result));
 			return;
 		}
-		const error = isObject(message.error) ? message.error : {};
-		request.reject(new ProtocolError(typeof error.code === "number" ? error.code : 0, typeof error.message === "string" ? error.message : "Unknown error", error.data));
+		const err = isObject(message.error) ? message.error : {};
+		req.reject(new ProtocolError(typeof err.code === "number" ? err.code : 0, typeof err.message === "string" ? err.message : "Unknown error", err.data));
 	}
 	receiveRequest(id, method, _params) {
 		if (method === "ping") {
@@ -297,40 +328,24 @@ class App {
 		});
 	}
 	dispatch(method, params) {
-		switch (method) {
-			case "ui/notifications/tool-input":
-				this.ontoolinput?.(params ?? {});
-				return;
-			case "ui/notifications/tool-input-partial":
-				this.ontoolinputpartial?.(params ?? {});
-				return;
-			case "ui/notifications/tool-result":
-				this.ontoolresult?.(normalizeToolResult(params));
-				return;
-			case "ui/notifications/tool-cancelled":
-				this.ontoolcancelled?.(params ?? {});
-				return;
-			case "ui/notifications/host-context-changed": {
-				const changed = isObject(params) ? params : {};
-				this.hostContext = { ...this.hostContext, ...changed };
-				this.onhostcontextchanged?.(changed);
-				return;
-			}
-			default:
-				return;
+		if (method === "ui/notifications/tool-input") {
+			this.ontoolinput?.(params ?? {});
+		} else if (method === "ui/notifications/tool-result") {
+			this.ontoolresult?.(normalizeToolResult(params));
+		} else if (method === "ui/notifications/host-context-changed") {
+			const changed = isObject(params) ? params : {};
+			this.hostContext = { ...this.hostContext, ...changed };
+			this.onhostcontextchanged?.(changed);
 		}
 	}
 	receiveProgress(params) {
-		if (!isObject(params))
-			return;
+		if (!isObject(params)) return;
 		const { progressToken, ...progress } = params;
-		const id = Number(progressToken);
-		const request = this.pending.get(id);
-		if (!request?.onprogress)
-			return;
+		const request = this.pending.get(Number(progressToken));
+		if (!request?.onprogress) return;
 		if (request.resetTimeoutOnProgress) {
 			clearTimeout(request.timer);
-			request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
+			request.timer = setTimeout(() => request.cancel(timeoutError()), request.timeout);
 		}
 		request.onprogress(progress);
 	}
@@ -339,8 +354,7 @@ class App {
 		let lastWidth = 0;
 		let lastHeight = 0;
 		const measure = () => {
-			if (scheduled)
-				return;
+			if (scheduled) return;
 			scheduled = true;
 			requestAnimationFrame(() => {
 				scheduled = false;
@@ -374,46 +388,12 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 			root.style.setProperty(name, value);
 	}
 }
-
-// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
 	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 function scoutMark() {
 	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
-
-// packages/cli/src/mcp/apps/work-link.ts
-async function openWorkLink(app, url) {
-	const caps = app.getHostCapabilities();
-	const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-	const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
-	const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
-	const preferLocal = local && (openAIHost || !caps?.openLinks);
-	if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
-		try {
-			const result = await app.callServerTool({
-				name: "scout_work_open",
-				arguments: { workId, origin: url.origin }
-			});
-			const receipt = result.structuredContent;
-			if (!result.isError && receipt?.opened === true)
-				return "opened";
-		} catch {}
-	}
-	if (!caps?.openLinks)
-		return "failed";
-	try {
-		const result = await app.openLink({ url: url.href });
-		if (result.isError)
-			return "failed";
-		return preferLocal ? "unconfirmed" : "opened";
-	} catch {
-		return "failed";
-	}
-}
-
-// packages/cli/src/mcp/apps/card.ts
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
@@ -431,11 +411,9 @@ function skeleton(count = 3) {
 	return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
 }
 function age(ms, now = Date.now()) {
-	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)
-		return "";
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
 	const seconds = Math.max(0, Math.round((now - ms) / 1000));
-	if (seconds < 45)
-		return "now";
+	if (seconds < 45) return "now";
 	if (seconds < 3600)
 		return `${Math.max(1, Math.round(seconds / 60))}m`;
 	if (seconds < 86400)
@@ -445,14 +423,31 @@ function age(ms, now = Date.now()) {
 function plural(count, one, many = `${one}s`) {
 	return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
+function recoverStrippedStructuredContent(result) {
+	if (!result || result.structuredContent && Object.keys(result.structuredContent).length) return null;
+	const text = resultText(result, 2000);
+	const flightId = /\b(flt[_-][\w.-]+)\b/.exec(text)?.[1];
+	const workId = /\b(wrk[_-][\w.-]+)\b/.exec(text)?.[1];
+	const show = /\b(https?:\/\/[^\s<>)"']+\/show\/([\da-f-]{36}))\b/i.exec(text);
+	if (!flightId && !workId && !show) return null;
+	const out = { recoveredFromText: true };
+	if (flightId)
+		out.flightId = flightId;
+	if (workId)
+		out.workId = workId;
+	if (show) {
+		out.url = show[1];
+		out.id = show[2];
+	}
+	return out;
+}
 function resultText(result, max = 400) {
 	const text = result?.content?.find((block) => block?.type === "text")?.text;
 	return typeof text === "string" ? text.trim().slice(0, max) : "";
 }
 function readBuild(result) {
 	const raw = result?._meta?.[BUILD_META_KEY];
-	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
-		return null;
+	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string") return null;
 	const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
 	const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
 	return {
@@ -463,11 +458,10 @@ function readBuild(result) {
 }
 function readWeb(result) {
 	const raw = result?._meta?.[WEB_META_KEY];
-	if (typeof raw !== "string")
-		return null;
+	if (typeof raw !== "string") return null;
 	try {
 		const url = new URL(raw);
-		return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+		return !url.username && !url.password && (url.protocol === "http:" || url.protocol === "https:") ? url.origin : null;
 	} catch {
 		return null;
 	}
@@ -483,6 +477,7 @@ class Card {
 	root;
 	actions = new Map;
 	linkFallback = null;
+	opening = null;
 	hostTheme = false;
 	onSelect = null;
 	constructor(name, draw) {
@@ -496,9 +491,11 @@ class Card {
 	start(handlers) {
 		this.app.ontoolinput = (input) => handlers.input?.(input);
 		this.app.ontoolresult = (result) => {
+			this.opening = this.linkFallback = null;
 			this.build = readBuild(result) ?? this.build;
-			this.web = readWeb(result) ?? this.web;
-			handlers.result?.(result);
+			this.web = readWeb(result);
+			const sc = recoverStrippedStructuredContent(result);
+			handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
 		};
 		this.app.onhostcontextchanged = (context) => this.applyContext(context);
 		const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -530,14 +527,13 @@ class Card {
 	}
 	render() {
 		this.actions.clear();
-		this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+		const body = this.draw(this);
+		const link = this.linkFallback ? `<div class="c-link-fallback" role="status"><button type="button" data-act="copy-link" class="c-btn">Copy link</button> <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		this.root.innerHTML = `<div class="card">${body}${link}</div>`;
 	}
 	can(capability) {
 		const caps = this.app.getHostCapabilities();
-		if (capability === "links")
-			return Boolean(caps?.openLinks);
-		if (capability === "tools")
-			return Boolean(caps?.serverTools);
+		if (capability === "tools") return Boolean(caps?.serverTools);
 		return Boolean(caps?.message);
 	}
 	footer(note, actions) {
@@ -546,16 +542,10 @@ class Card {
 			this.actions.set(action.id, action);
 		const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
 		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
-		const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
-		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
-		const buttons = shown.map((action) => {
-			const off = action.disabled || action.needsSelection && !this.selected;
-			return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
-		}).join("");
-		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
-		if (!note && !label && !buttons)
-			return fallback;
-		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
+		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>` : "";
+		const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || a.needsSelection && !this.selected ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
+		if (!note && !label && !buttons) return "";
+		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>`;
 	}
 	page(path) {
 		return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
@@ -563,32 +553,8 @@ class Card {
 	linkable(url) {
 		return typeof url === "string" && url !== "";
 	}
-	async open(url) {
-		if (!url)
-			return;
-		const href = typeof url === "string" ? url : url.href;
-		let parsed = null;
-		try {
-			parsed = new URL(href);
-		} catch {
-			parsed = null;
-		}
-		if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-			if (await openWorkLink(this.app, parsed) === "opened")
-				return;
-		} else if (this.can("links")) {
-			try {
-				const result = await this.app.openLink({ url: href });
-				if (!result?.isError)
-					return;
-			} catch {}
-		}
-		this.linkFallback = href;
-		this.render();
-	}
 	async say(text) {
-		if (!this.can("message"))
-			return false;
+		if (!this.can("message")) return false;
 		try {
 			const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
 			return !result?.isError;
@@ -602,7 +568,10 @@ class Card {
 	async copy(text) {
 		try {
 			await navigator.clipboard.writeText(text);
-		} catch {}
+			return true;
+		} catch {
+			return false;
+		}
 	}
 	select(key) {
 		this.selected = key;
@@ -613,6 +582,12 @@ class Card {
 		const target = event.target;
 		const button = target?.closest("[data-act]");
 		if (button) {
+			if (button.dataset.act === "copy-link" && this.linkFallback) {
+				this.copy(this.linkFallback).then((ok) => {
+					button.textContent = ok ? "Copied" : "Select the link";
+				});
+				return;
+			}
 			const action = this.actions.get(button.dataset.act ?? "");
 			if (action && !button.disabled)
 				action.run();
@@ -623,18 +598,14 @@ class Card {
 			this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
 	}
 	key(event) {
-		if (event.key !== "Enter" && event.key !== " ")
-			return;
+		if (event.key !== "Enter" && event.key !== " ") return;
 		const row = event.target?.closest("[data-key]");
-		if (!row)
-			return;
+		if (!row) return;
 		event.preventDefault();
 		this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
 		this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
 	}
 }
-
-// packages/cli/src/mcp/apps/show-preview-client.ts
 var pending;
 var view = null;
 var feedback = "";
@@ -684,8 +655,7 @@ function title(s) {
 `)[0] ?? str(s.paths?.[0])?.split("/").pop() ?? str(s.id) ?? "Preview";
 }
 function block(p) {
-	if (!p)
-		return "";
+	if (!p) return "";
 	if (p.kind === "image" && typeof p.dataUri === "string" && /^data:image\/(png|jpeg|webp|gif);base64,/u.test(p.dataUri)) {
 		return `<img class="c-shot" alt="${esc(p.name ?? "Preview")}" src="${esc(p.dataUri)}">`;
 	}
@@ -702,15 +672,12 @@ function block(p) {
 	return p.name ? `<div class="c-cap">${esc(p.name)}</div>` : "";
 }
 function canvasForm(s) {
-	if (!card.can("message") || !s.questions?.length)
-		return "";
+	if (!card.can("message") || !s.questions?.length) return "";
 	return `<form class="c-form" data-feedback>` + `<input class="c-input" name="feedback" maxlength="2000" required placeholder="Add feedback…" value="${esc(feedback)}" aria-label="Feedback">` + `<button type="submit" class="c-btn pri"${sending ? " disabled" : ""}>Send to chat</button></form>`;
 }
 function draw() {
-	if (!view)
-		return header("Show", null, "opening…") + skeleton(2);
-	if ("error" in view)
-		return header("Show") + empty("Show result unavailable.", view.error) + card.footer(null, []);
+	if (!view) return header("Show", null, "opening…") + skeleton(2);
+	if ("error" in view) return header("Show") + empty("Show result unavailable.", view.error) + card.footer(null, []);
 	if ("status" in view) {
 		return header("Show", view.status) + `<div class="c-title">${esc(view.outcome)}</div>` + idLine(view.id) + card.footer(`${plural(view.count, "item")} · Files unchanged`, []);
 	}
@@ -728,7 +695,7 @@ function draw() {
 	body += block(s.initialPreview);
 	if (q)
 		body += `<div class="c-q">${esc(q)}</div>`;
-	const link = str(s.shared?.link);
+	const link = workLink({ workUrl: str(s.shared?.link) });
 	if (link)
 		body += `<div class="c-cap">Shared with ${esc(str(s.shared?.with) ?? "your team")}${s.shared?.expires ? ` until ${esc(new Date(s.shared.expires).toLocaleDateString())}` : ""}</div>`;
 	else if (str(s.shareError))
@@ -737,17 +704,16 @@ function draw() {
 	if (canvas) {
 		return header("Preview", "Canvas") + body + canvasForm(s) + card.footer(notice ?? more, []);
 	}
-	const page = str(s.url);
+	const page = workLink({ workUrl: str(s.url) });
 	return header("Preview", str(s.audience) === "pair" ? null : str(s.audience), s.createdAt ? age(s.createdAt) : null) + body + card.footer(notice ?? more, [
 		card.can("message") ? { id: "good", label: "Looks good", run: () => card.say(`Looks good: "${headline}".`) } : null,
-		link ? { id: "shared", label: "Open shared link", run: () => card.open(link) } : null,
-		page ? { id: "open", label: "Open page", primary: true, run: () => card.open(page) } : null
+		link ? { id: "shared", label: "Open shared link", run: () => openCardLink(card, link) } : null,
+		page ? { id: "open", label: "Open page", primary: true, run: () => openCardLink(card, page) } : null
 	]);
 }
 async function submit() {
 	const text = feedback.trim();
-	if (!text || !view || !("show" in view) || sending)
-		return;
+	if (!text || !view || !("show" in view) || sending) return;
 	const current = view;
 	sending = true;
 	card.render();
@@ -766,8 +732,7 @@ document.addEventListener("input", (event) => {
 		feedback = input.value;
 });
 document.addEventListener("submit", (event) => {
-	if (!event.target?.closest("[data-feedback]"))
-		return;
+	if (!event.target?.closest("[data-feedback]")) return;
 	event.preventDefault();
 	submit();
 });
@@ -784,7 +749,6 @@ card.start({
 		notice = null;
 		card.render();
 	}
-});
-</script>
+});</script>
 </body>
 </html>

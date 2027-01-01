@@ -1325,7 +1325,8 @@ export type WaitForSpineFlightOptions = {
   signal?: AbortSignal;
   invocationId?: string;
   exactFlight?: boolean;
-  waitUntil?: "acknowledged" | "completed";
+  waitUntil?: "acknowledged" | "waiting" | "completed";
+  returnOnWaiting?: boolean;
   useStream?: boolean;
   onHandoff?: (event: ScoutFlightHandoffEvent<ScoutFlightRecord>) => void;
   onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
@@ -1698,6 +1699,9 @@ export async function waitForSpineFlight(
     }
 
     if (options.waitUntil === "acknowledged" && isAcknowledgedFlightState(flight.state)) {
+      return flight;
+    }
+    if ((options.returnOnWaiting || options.waitUntil === "waiting") && flight.state === "waiting") {
       return flight;
     }
     if (flight.state === "completed") {

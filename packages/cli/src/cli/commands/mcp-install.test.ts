@@ -243,7 +243,7 @@ describe("shared Scout MCP install", () => {
 
 test("a shared install verifies the running profile, not just an answering port", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scout-install-probe-"));
-  const server = startSharedScoutMcpServer({ profile: resolveLocalMcpProfile("git"), env: { ...process.env, OPENSCOUT_STATE_DIR: dir } });
+  const server = await startSharedScoutMcpServer({ profile: resolveLocalMcpProfile("git"), env: { ...process.env, OPENSCOUT_STATE_DIR: dir } });
   try {
     expect(await waitForSharedMcpServer(server.port, "git", 0, dir)).toBe(true);
     expect(await waitForSharedMcpServer(server.port, "full", 0, dir)).toBe(false);

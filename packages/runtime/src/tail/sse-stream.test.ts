@@ -4,6 +4,7 @@ import { connect, type AddressInfo } from "node:net";
 import { expect, test } from "bun:test";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { ingestLiveTailEvent } from "./service.js";
+import { TailSessionProjection } from "./session-projection.js";
 import { serveTailSseStream } from "./sse-stream.js";
 import type { TailEvent } from "./types.js";
 
@@ -28,14 +29,52 @@ class FakeResponse extends EventEmitter {
   ids(): string[] { return this.chunks.flatMap((chunk) => Buffer.from(chunk).toString("utf8").match(/^id: (.+)$/m)?.[1] ?? []); }
 }
 
-function open(sessionId: string, options: { blocked?: boolean; drainTimeoutMs?: number } = {}) {
+function open(sessionId: string, options: {
+  blocked?: boolean; drainTimeoutMs?: number; sessions?: TailSessionProjection; since?: string; epoch?: string;
+} = {}) {
   const request = Object.assign(new EventEmitter(), { headers: {} });
   const response = new FakeResponse();
   response.blocked = options.blocked ?? false;
-  serveTailSseStream({ request: request as unknown as RuntimeHttpRequestLike, response: response as unknown as RuntimeHttpResponseLike,
-    url: new URL(`http://x/v1/tail/stream?sessionId=${sessionId}`), drainTimeoutMs: options.drainTimeoutMs });
-  return { response, close: () => request.emit("close") };
+  const url = new URL(`http://x/v1/tail/stream?sessionId=${sessionId}`);
+  if (options.since) url.searchParams.set("since", options.since);
+  if (options.epoch) url.searchParams.set("sinceEpoch", options.epoch);
+  serveTailSseStream({
+    request: request as unknown as RuntimeHttpRequestLike, response: response as unknown as RuntimeHttpResponseLike,
+    url, drainTimeoutMs: options.drainTimeoutMs, sessions: options.sessions,
+  });
+  const ready = () => JSON.parse(Buffer.from(response.chunks[0]!).toString().match(/^data: (.+)$/m)![1]!) as {
+    epoch: string; cursorStatus: string;
+  };
+  return { response, ready, close: () => request.emit("close") };
 }
+
+test("session cursors expire with the last reader, even when raw replay retains the line", () => {
+  const id = "tail-sse-reacquire";
+  const sessions = new TailSessionProjection({ subscribe: () => () => {}, seed: async () => [] });
+  const since = emit(id);
+  const raw = open(id);
+  const first = open(id, { sessions });
+  const epoch = first.ready().epoch;
+  const joined = open(id, { sessions, since, epoch });
+  first.close();
+  const resumed = open(id, { sessions, since, epoch });
+  expect(joined.ready().cursorStatus).toBe("found");
+  expect(resumed.ready().cursorStatus).toBe("found");
+  joined.close();
+  resumed.close();
+  const fresh = open(id, { sessions, since, epoch });
+  const rawAgain = open(id, { since, epoch: raw.ready().epoch });
+  const noEpoch = open(id, { sessions, since });
+  try {
+    expect(fresh.ready().cursorStatus).toBe("epoch_mismatch");
+    expect(fresh.ready().epoch).not.toBe(epoch);
+    expect(fresh.response.ids()).toEqual([since]);
+    expect(noEpoch.ready().cursorStatus).not.toBe("found");
+    expect(rawAgain.ready().cursorStatus).toBe("found");
+  } finally {
+    raw.close(); fresh.close(); rawAgain.close(); noEpoch.close();
+  }
+});
 
 test("a replay larger than the socket buffer arrives whole and live events follow", async () => {
   const session = "tail-sse-large";

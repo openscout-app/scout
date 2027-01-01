@@ -58,6 +58,13 @@ function snapshotWith(
 
 const displayName = (_snapshot: RuntimeRegistrySnapshot, actorId: string): string => actorId;
 
+test("the report states the build that answered, and omits it when unknown", () => {
+  const build = { version: "0.11.2", buildSha: "a".repeat(40) };
+  const base = { snapshot: () => snapshotWith({}), nodeId: "arc-server-openscout", meshId: "openscout", actorDisplayName: displayName };
+  expect(readMeshNodeState({ ...base, build }).build).toEqual(build);
+  expect("build" in readMeshNodeState(base)).toBe(false);
+});
+
 describe("readMeshNodeState", () => {
   test("exports broker-derived conversation addresses, never endpoint ids as addresses", () => {
     const snapshot = snapshotWith({ a: agent("a", "arc-server-openscout") }, {

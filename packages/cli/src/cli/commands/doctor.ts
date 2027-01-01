@@ -196,10 +196,12 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     context.output.writeText(renderScoutDoctorTailAfterStream(report));
     const storeCheck = await collectDoctorCheck("store", context);
     const meshBridgeCheck = await collectDoctorCheck("mesh-bridge", context);
+    const meshVersionsCheck = await collectDoctorCheck("mesh-versions", context);
     const sharedMcpCheck = await collectDoctorCheck("shared-mcp", context);
     const hostCheck = await collectDoctorCheck("host", context);
     context.output.writeText(renderDoctorCheck(storeCheck));
     context.output.writeText(renderDoctorCheck(meshBridgeCheck));
+    context.output.writeText(renderDoctorCheck(meshVersionsCheck));
     context.output.writeText(renderDoctorCheck(sharedMcpCheck));
     context.output.writeText(renderDoctorCheck(hostCheck));
     const wired = await collectDoctorCheck("wired", context);
@@ -212,6 +214,7 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       { state: coreServiceStateToDoctorState(report.coreReport.service.state) },
       storeCheck,
       meshBridgeCheck,
+      meshVersionsCheck,
       sharedMcpCheck,
       hostCheck,
       wired,
@@ -251,6 +254,7 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     wired: byName.wired,
     store: byName.store,
     meshBridge: byName["mesh-bridge"],
+    meshVersions: byName["mesh-versions"],
     sharedMcp: byName["shared-mcp"],
     host: byName.host,
   });

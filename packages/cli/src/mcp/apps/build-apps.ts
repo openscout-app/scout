@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Bundles the Scout MCP App cards (`flight-tail`, `artifacts`, `show-preview`,
- * `radar`, `rooms`, `viewport`, `decision`, `board`, `work`) into self-contained
+ * `radar`, `rooms`, `viewport`, `decision`, `board`, `handoff`, `verification`, `work`) into self-contained
  * single-file HTML pages in `html/*.html` for the `ui://scout/*` resources
  * (loaded lazily on `resources/read`). Every page shares the card frame
  * (`card.ts`) and the card stylesheet (`card-css.ts`).
@@ -10,11 +10,14 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { briefCss } from "./brief-css.ts";
 import { cardCss } from "./card-css.ts";
 import { controlPlaneCss } from "./control-plane-css.ts";
+import { handoffCss } from "./handoff-css.ts";
 import { coinCss, ledgerCss } from "./ledger-css.ts";
 import { planCss } from "./plan-css.ts";
 import { pruneCss } from "./prune-css.ts";
+import { verificationCss } from "./verification-css.ts";
 
 const dir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(dir, "../../../../..");
@@ -35,9 +38,14 @@ async function bundleScript(entry: string): Promise<string> {
     throw new Error(`Failed to bundle ${entry}:\n${messages}`);
   }
   const code = await result.outputs[0].text();
-  // One tab per level instead of two spaces: as readable, and about 5% smaller.
+  // One tab per level instead of two spaces, without bundler path banners, split one-line guards,
+  // or double blank lines: clean for directory review, and ~8% smaller across the pages.
   return code
+    .replace(/^\/\/ (?:packages|node_modules)\/[^\n]*\n/gm, "")
     .replace(/^(?: {2})+/gm, (indent) => "\t".repeat(indent.length / 2))
+    .replace(/^(\t*if \([^\n;{}]+\))\n\t+((?:return|continue|break|throw)\b[^\n;{}]*;)$/gm, "$1 $2")
+    .replace(/\n{2,}/g, "\n")
+    .trim()
     .replaceAll("</script>", "<\\/script>");
 }
 
@@ -56,7 +64,7 @@ function wrapCard(title: string, scriptCode: string, work = false, css = cardCss
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 ${constraints}<title>${title}</title>
-<style>${pruneCss(css, scriptCode)}</style>
+<style>${pruneCss(css, scriptCode).replace(/,\s+/g, ",").replace(/\s*\{\s*/g, "{").replace(/\n{2,}/g, "\n").trim()}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -75,6 +83,8 @@ const pages = [
   ["decision.html", "Scout Decision", "decision-client.ts"],
   ["work.html", "Scout Work", "work-client.ts"],
   ["board.html", "Scout Board", "board-client.ts"],
+  ["handoff.html", "Scout Handoff", "handoff-client.ts"],
+  ["verification.html", "Scout Checks", "verification-client.ts"],
 ] as const;
 
 const htmlDir = resolve(dir, "html");
@@ -86,11 +96,14 @@ for (const [fileName, title, entry] of pages) {
   const customCss = fileName === "flight-tail.html"
     ? cardCss() + ledgerCss() + planCss()
     : fileName === "radar.html"
-      ? cardCss() + ledgerCss()
+      ? cardCss() + ledgerCss() + briefCss()
       : fileName === "artifacts.html"
         ? cardCss() + coinCss() + controlPlaneCss()
-        : undefined;
-  const html = wrapCard(title, await bundleScript(entry), fileName === "work.html", customCss);
+        : fileName === "handoff.html"
+          ? cardCss() + coinCss() + handoffCss() + verificationCss()
+          : fileName === "verification.html" ? cardCss() + verificationCss() : undefined;
+  const isolated = ["work.html", "verification.html", "handoff.html"].includes(fileName);
+  const html = wrapCard(title, await bundleScript(entry), isolated, customCss);
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");
   manifest[fileName] = createHash("sha256").update(html, "utf8").digest("hex");
   sizes.push(`${fileName}=${Buffer.byteLength(html)}B`);

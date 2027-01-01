@@ -162,3 +162,31 @@ export function resolveCallerSessionEnv(env: NodeJS.ProcessEnv): {
 export function resolveExplicitSessionId(env: NodeJS.ProcessEnv): string | null {
   return resolveCallerSessionEnv(env).sessionId ?? null;
 }
+
+export type CallerHarnessClaim = { harness: CallerHarnessName; sessionId?: string };
+
+/**
+ * Every harness this environment speaks for, unlike `resolveCallerSessionEnv`,
+ * which picks one. A harness started inside another inherits its parent's ids,
+ * so more than one claim means the environment alone cannot say who is calling.
+ */
+export function callerHarnessClaims(env: NodeJS.ProcessEnv): {
+  explicitSessionId?: string;
+  pinnedHarness?: CallerHarnessName;
+  claims: CallerHarnessClaim[];
+} {
+  const explicitSessionId = env.OPENSCOUT_SESSION_ID?.trim() || undefined;
+  const pinnedHarness = normalizeCallerHarness(env.OPENSCOUT_HARNESS);
+  const activeHarness = detectActiveHarnessFlag(env);
+  const claims: CallerHarnessClaim[] = [];
+  for (const harness of Object.keys(HARNESS_SESSION_KEYS) as CallerHarnessName[]) {
+    const sessionId = firstNonEmpty(env, HARNESS_SESSION_KEYS[harness]);
+    if (sessionId) claims.push({ harness, sessionId });
+    else if (harness === pinnedHarness || harness === activeHarness) claims.push({ harness });
+  }
+  return {
+    ...(explicitSessionId ? { explicitSessionId } : {}),
+    ...(pinnedHarness ? { pinnedHarness } : {}),
+    claims,
+  };
+}

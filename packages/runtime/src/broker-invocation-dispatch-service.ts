@@ -5,12 +5,15 @@ import {
   type InvocationRequest,
   type MessageRecord,
   type NodeDefinition,
+  type PeerRejectionRecord,
   type ScoutDispatchEnvelope,
   type ScoutDispatchRecord,
   type ScoutDispatchRequest,
   type ScoutDispatchUnavailableTarget,
 } from "@openscout/protocol";
 
+import { stripExternalCloudSteerMetadata } from "./cloud-steer-approvals.js";
+import { resolveHandoffTarget } from "./broker-handoff-target.js";
 import type { BrokerJournalEntry } from "./broker-mutations.js";
 import {
   createInvocationDispatchJob,
@@ -123,6 +126,9 @@ export class BrokerInvocationDispatchService {
     workItem?: DeliveryWorkItemResolution["pendingCreation"],
     receiptMessage?: MessageRecord,
   ): Promise<{ flight: FlightRecord; dispatchJob: BrokerInvocationDispatchJob }> => {
+    // Commands reach here without a wire schema. The caller keeps this object,
+    // so change it in place.
+    if (invocation.metadata) invocation.metadata = stripExternalCloudSteerMetadata(invocation.metadata);
     const { flight, dispatchJob, entries } = await this.deps.recordInvocation(invocation, {
       createDispatchJob: (nextFlight) => createInvocationDispatchJob(
         invocation,
@@ -394,6 +400,24 @@ export class BrokerInvocationDispatchService {
       return;
     }
 
+    // Revalidate after the durable queue boundary. Neither a moved card nor
+    // another projection of a session may turn a local handoff into a peer ask.
+    if (invocation.metadata?.source === "work-handoff" && invocation.targetNodeId) {
+      const snapshot = this.deps.runtime.routingSnapshot?.() ?? this.deps.runtime.snapshot();
+      const sessionId = invocation.execution?.targetSessionId;
+      const local = invocation.targetNodeId === this.deps.nodeId && resolveHandoffTarget(
+        snapshot, this.deps.nodeId, invocation.targetAgentId, sessionId
+          ? { kind: "session_id", sessionId, harness: invocation.execution?.harness, host: this.deps.nodeId }
+          : { kind: "agent_id", agentId: invocation.targetAgentId },
+      );
+      if (!local) {
+        await this.failAcceptedInvocation(invocation, "The handoff recipient is no longer available on this runtime.");
+        return;
+      }
+      this.deps.launchLocalInvocation(invocation);
+      return;
+    }
+
     if (targetAgent?.authorityNodeId && targetAgent.authorityNodeId !== this.deps.nodeId) {
       const authorityNode = this.deps.runtime.node(targetAgent.authorityNodeId);
       const authorityIssue = this.deps.describeRemoteAuthorityIssue(targetAgent, authorityNode);
@@ -430,6 +454,8 @@ export class BrokerInvocationDispatchService {
   readonly failAcceptedInvocation = async (
     invocation: InvocationRequest,
     detail: string,
+    /** Set when another machine refused the work, so clients can say why. */
+    rejection?: PeerRejectionRecord,
   ): Promise<void> => {
     const now = currentTime(this.deps);
     const existing = this.deps.runtime.flightForInvocation(invocation.id);
@@ -442,9 +468,14 @@ export class BrokerInvocationDispatchService {
       state: "failed",
       startedAt: existing?.startedAt ?? now,
       completedAt: now,
-      summary: detail,
+      summary: rejection ? detail.replace(/ \[origin=[^\]]*\]$/, "") : detail,
       error: detail,
-      metadata: { ...invocation.metadata, failureCause: "endpoint_lost" },
+      metadata: {
+        ...invocation.metadata,
+        // `endpoint_lost` advises a plain retry, which a refusal would meet again.
+        failureCause: rejection && !rejection.retryable ? "unknown" : "endpoint_lost",
+        ...(rejection ? { peerRejection: rejection } : {}),
+      },
     };
     await this.deps.recordFlight(failed);
     await this.deps.postInvocationStatusMessage(invocation, failed);

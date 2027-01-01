@@ -181,10 +181,13 @@ test("Codex links only shared turns across reads, forwards safe completion and s
   expect(first).toHaveLength(2);
   expect(first[0].turnId).toBeUndefined();
   expect(first[1].turnId).toBeTruthy();
-  appendFileSync(path, record("agent_message", "reply") + record("task_complete", "", { error: "private error" }) +
+  const citation = "<oai-mem-citation>\n<citation_entries>private</citation_entries>\n</oai-mem-citation>";
+  const answer = "reply\n```inline```\n- ```ts\n  const value = 1;\n  ```";
+  appendFileSync(path, record("agent_message", answer + "\n" + citation) + record("task_complete", "", { error: "private error" }) +
     record("agent_message", "unlinked") + record("user_message", "next"));
   await until(() => frames.length === 3);
   const [reply, done, unlinked, next] = events(frames[2]);
+  expect(reply.payload.text).toBe(answer);
   expect(reply.turnId).toBe(first[1].turnId);
   expect(done).toMatchObject({ kind: "turn.done", turnId: reply.turnId });
   expect(done.payload).toEqual({});
@@ -232,4 +235,146 @@ test("revocation cuts off remaining chunks immediately", async () => {
   await until(() => !shares.status("chosen").active);
   expect(frames).toHaveLength(2);
   expect(shares.status("chosen")).toMatchObject({ stoppedReason: "revoked" });
+});
+
+test("Claude end_turn and stop_hook_summary project a single turn.done closing the shared turn", async () => {
+  const { path, frames } = fixture();
+  shares.start(input);
+  const splitThinking = JSON.stringify({
+    sessionId: "chosen",
+    type: "assistant",
+    uuid: "think-1",
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "thinking", thinking: "secret thought" }] },
+  }) + "\n";
+  const finalText = JSON.stringify({
+    sessionId: "chosen",
+    type: "assistant",
+    uuid: "text-1",
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Full markdown answer" }] },
+  }) + "\n";
+  const stopHook = JSON.stringify({
+    sessionId: "chosen",
+    type: "system",
+    uuid: "stop-1",
+    subtype: "stop_hook_summary",
+  }) + "\n";
+  appendFileSync(path, user("Explain the table") + splitThinking + finalText + stopHook);
+  await until(() => frames.length === 2);
+  const projected = events(frames[1]);
+  expect(projected.map((event: { kind: string }) => event.kind)).toEqual([
+    "turn.user",
+    "turn.assistant",
+    "turn.done",
+  ]);
+  expect(projected[1].payload.text).toBe("Full markdown answer");
+  expect(projected[1].turnId).toBe(projected[0].turnId);
+  expect(projected[2]).toMatchObject({ kind: "turn.done", turnId: projected[0].turnId, payload: {} });
+  expect(frames.join()).not.toContain("secret thought");
+});
+
+test("strips Scout broker routing envelope and projects safe model, branch, repo basename, and tool steps without output leaks", async () => {
+  dir = mkdtempSync(join(tmpdir(), "session-share-"));
+  const path = join(dir, "one.jsonl");
+  writeFileSync(path, "");
+  const frames: string[] = [];
+  shares = new SessionShares(() => [
+    { sessionId: "chosen", transcriptPath: path, source: "claude", project: "demo-repo", cwd: "/Users/alice/private-root/demo-repo" },
+  ], (async (url: string, init: RequestInit) => {
+    frames.push(url + " " + init.body);
+    return Response.json(ack);
+  }) as typeof fetch, 5);
+  shares.start(input);
+
+  const wrappedPrompt = [
+    "⌖ Art (@art) → demo-agent (@demo) · ask:e34e91 › Hello!",
+    "delivery: routed · session: continuing session",
+    "",
+    "<!-- SCOUT BROKER REPLY MODE -->",
+    "> **Reply mode:** You are answering a Scout ask.",
+    "",
+    "<details>",
+    "<summary>Scout routing context</summary>",
+    "```json",
+    "{\"credential\":\"secret_123\"}",
+    "```",
+    "</details>",
+    "",
+    "Treat this as a direct message to the current session, but return only the broker-visible reply for Scout delivery.",
+    "",
+    "Summarize README.md in three bullets.",
+  ].join("\n");
+
+  const userLine = JSON.stringify({
+    sessionId: "chosen",
+    type: "user",
+    gitBranch: "feat/share-chrome",
+    message: { role: "user", content: wrappedPrompt },
+  }) + "\n";
+  const toolUseLine = JSON.stringify({
+    sessionId: "chosen",
+    type: "assistant",
+    uuid: "tool-1",
+    gitBranch: "feat/share-chrome",
+    message: {
+      role: "assistant",
+      model: "claude-opus-4-6",
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/Users/alice/private-root/demo-repo/README.md" } }],
+    },
+  }) + "\n";
+  const toolResultLine = JSON.stringify({
+    sessionId: "chosen",
+    type: "user",
+    uuid: "tool-res-1",
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "private_sibling_folder_secret_stdout" }],
+    },
+  }) + "\n";
+  const answerLine = JSON.stringify({
+    sessionId: "chosen",
+    type: "assistant",
+    uuid: "ans-1",
+    gitBranch: "feat/share-chrome",
+    message: {
+      role: "assistant",
+      model: "claude-opus-4-6",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "- Bullet 1\n- Bullet 2\n- Bullet 3" }],
+    },
+  }) + "\n";
+
+  appendFileSync(path, userLine + toolUseLine + toolResultLine + answerLine);
+  await until(() => frames.length === 2);
+  const projected = events(frames[1]);
+  expect(projected.map((e: { kind: string }) => e.kind)).toEqual([
+    "turn.user",
+    "tool.start",
+    "tool.end",
+    "turn.assistant",
+    "turn.done",
+  ]);
+  expect(projected[0].payload).toMatchObject({
+    text: "Summarize README.md in three bullets.",
+    harness: "claude",
+    gitRepo: "demo-repo",
+    gitBranch: "feat/share-chrome",
+  });
+  expect(projected[1].payload).toEqual({
+    toolName: "Read",
+    toolUseId: "toolu_1",
+    filePath: "README.md",
+  });
+  expect(projected[2].payload).toEqual({
+    toolUseId: "toolu_1",
+    ok: true,
+  });
+  expect(projected[3].payload).toMatchObject({
+    text: "- Bullet 1\n- Bullet 2\n- Bullet 3",
+    harness: "claude",
+    model: "claude-opus-4-6",
+    gitRepo: "demo-repo",
+    gitBranch: "feat/share-chrome",
+  });
+  expect(frames.join()).not.toMatch(/SCOUT BROKER REPLY MODE|private-root|alice|private_sibling_folder_secret_stdout|secret_123/);
 });

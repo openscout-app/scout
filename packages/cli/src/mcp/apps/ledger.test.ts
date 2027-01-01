@@ -75,9 +75,10 @@ describe("status", () => {
     expect(toLedgerRow(task({ questions: [question, { ...question, id: "q2" }] })).status).toBe("2 questions waiting");
     expect(toLedgerRow(task({ phase: "waiting", questions: [question] }))).toMatchObject({ mark: "waiting", status: "Waiting on you" });
     expect(toLedgerRow(task({ operator: true, phase: "queued" }))).toMatchObject({ mark: "waiting", status: "Waiting on you" });
-    const waits = (kind: "permission" | "question" | "review" | null, text = "The API key") => toLedgerRow(task({ phase: "waiting", wait: { kind, text, since: ago(3) } }));
-    expect([waits("permission").status, waits("question").status, waits("review").status, waits(null).status, waits(null, "Waiting for a turn").status])
-      .toEqual(["Waiting for approval", "1 question waiting", "Waiting for review", "Waiting on The API key", "Waiting for a turn"]);
+    const waits = (kind: "permission" | "question" | "review" | "auth" | null, text = "The API key") => toLedgerRow(task({ phase: "waiting", wait: { kind, text, since: ago(3) } }));
+    expect([waits("permission").status, waits("auth").status, waits("question").status, waits("review").status, waits(null).status, waits(null, "Waiting for a turn").status])
+      .toEqual(["Waiting for approval", "Waiting for sign-in", "1 question waiting", "Waiting for review", "Waiting on The API key", "Waiting for a turn"]);
+    expect(waits("auth").onYou).toBe(true);
     expect(waits(null)).toMatchObject({ since: ago(3), wait: { text: "The API key", since: ago(3) }, onYou: false });
   });
 

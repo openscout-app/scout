@@ -482,7 +482,7 @@ export function postQuantumWarnings(postQuantum: MeshTrustPostQuantum | null | u
   if (!postQuantum.strict) {
     warnings.push(
       `Post-quantum enforcement is OFF (${postQuantum.classicalAllowedBy ?? "classical crypto allowed"}). ` +
-      `Classical-only peers are accepted. Unset it once every peer runs Scout ${postQuantum.minimumPeerVersion} or newer.`,
+      "Classical-only peers are accepted. Unset it once every peer runs a post-quantum Scout release.",
     );
   }
   for (const refusal of postQuantum.refusals) {
@@ -492,7 +492,7 @@ export function postQuantumWarnings(postQuantum: MeshTrustPostQuantum | null | u
     warnings.push(
       `No ML-DSA-65 key on file yet for ${postQuantum.peersWithoutPqKey.map((label) => `"${label}"`).join(", ")}: ` +
       "requests from them are refused until this machine reads their signed card (it does on the next contact). " +
-      `If one runs Scout older than ${postQuantum.minimumPeerVersion}, run \`scout update\` on that machine.`,
+      "If one runs an older classical-only Scout, run `scout update` on that machine.",
     );
   }
   return warnings;

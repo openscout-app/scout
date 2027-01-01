@@ -400,12 +400,16 @@ test("Codex keeps lean handoffs while the directory exposes only the local revie
         expect(instructions).toContain("scout-swarm/SKILL.md");
         expect(instructions).not.toContain("work_start");
       }
+      const checks = (await client.listTools()).tools.find(t => t.name === "checkpoint_review")!;
+      expect(checks.inputSchema.properties).toHaveProperty("workId");
+      expect(checks.inputSchema.properties).not.toHaveProperty("showId");
       const daily = describeLocalMcpProfile("codex", {}).tools;
-      const optional = ["query", "ask", "reply", "wait", "execute"];
+      const optional = ["query", "ask", "reply", "wait", "execute", "task_handoff", "scout_handoff_snapshot", "scout_handoff_act"];
       for (const name of optional) expect(names.includes(name)).toBe(!directory);
       expect(names).toEqual(directory ? daily.filter(name => !optional.includes(name)) : daily);
       expect((await client.listResources()).resources.map(r => r.uri).sort()).toEqual([
-        "ui://scout/board.html", "ui://scout/radar.html", "ui://scout/show-preview.html",
+        "ui://scout/board.html", ...(directory ? [] : ["ui://scout/handoff.html"]),
+        "ui://scout/radar.html", "ui://scout/show-preview.html", "ui://scout/verification.html",
       ]);
       const preview = await client.callTool({ name: "show", arguments: { title: "Review", content: "Draft plan" } });
       expect(preview.structuredContent).toMatchObject({ initialPreview: { content: "Draft plan" } });
