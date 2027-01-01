@@ -258,6 +258,7 @@ describe("tail transcript sources", () => {
       makeContext("claude", transcript),
     );
     expect(notice?.kind).toBe("user");
+    expect(notice?.summary).toBe('Background command "Start the studio" completed (exit code 0)');
     expect(notice?.prompt?.harnessOnly).toBe(true);
     expect(notice?.prompt?.parts).toEqual([{
       kind: "notice",
@@ -276,6 +277,7 @@ describe("tail transcript sources", () => {
       }),
       makeContext("claude", transcript),
     );
+    expect(words?.summary).toBe("Make it full width.");
     expect(words?.prompt?.words).toBe("Make it full width.");
     expect(words?.prompt?.parts.map((part) => part.kind)).toEqual(["context", "words"]);
 

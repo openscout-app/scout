@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
 import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
-import { classifyHarnessPrompt, codexTaskCompleteError } from "@openscout/agent-sessions";
+import { classifyHarnessPrompt, codexTaskCompleteError, promptRequestText } from "@openscout/agent-sessions";
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
 import {
@@ -245,8 +245,10 @@ function parseClaudeLine(
       if (hasToolResult) return { events, candidatePaths };
     }
     const raw = extractTextFromContent(content);
-    const classified = options.pinned ? classifyHarnessPrompt(options.harness, raw) : null;
-    const text = classified?.words ?? raw;
+    // Share reads pass a file pin; the live hub tail does not. Both are
+    // user-facing, so Claude Code's wrappers come out of either one.
+    const classified = classifyHarnessPrompt(options.harness, raw, { meta: record.isMeta === true });
+    const text = !classified ? raw : options.pinned ? classified.words : promptRequestText(classified);
     if (text && !classified?.harnessOnly) {
       events.push({
         eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
