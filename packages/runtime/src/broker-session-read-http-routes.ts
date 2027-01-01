@@ -2,9 +2,9 @@
 import { performance } from "node:perf_hooks";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
 import { readSessionCausalGraph } from "./broker-session-graph-read.js";
-import { writeSseFrame } from "./sse-wire.js";
 import { serveTailPage } from "./tail/page-stream.js";
 import { serveTailSseStream } from "./tail/sse-stream.js";
+import { writeSseFrame } from "./sse-wire.js";
 import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
 import { readProviderQuotas, summarizeLocalHarnessReadiness } from "./broker-provider-quota-read.js";
 import { readObservedSessions } from "./broker-observed-sessions-read.js";
@@ -157,7 +157,9 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     if (stream || url.searchParams.get("projection") === "swarms") {
       const allowed = () => {
         const transport = request.transportContext;
-        return !(transport?.transport === "remote" || transport?.guest || transport?.scoped)
+        return !!transport && ["loopback", "unix-socket"].includes(transport.transport)
+          && !transport.peer && !transport.guest && !transport.scoped
+          && request.headers["x-openscout-forwarded-node-id"] === undefined
           && !ctx.localCallerRefused() && !ctx.access.restricted()
           && (ctx.access.principal?.kind === "local_process" || ctx.access.principal?.kind === "local_operator");
       };

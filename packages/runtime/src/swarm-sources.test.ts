@@ -82,7 +82,7 @@ test("an in-memory board prevents reusing an old snapshot even when the file has
 test("only the local operator observes revision frames, and access is rechecked on the next write", async () => {
   const f = fixture();
   let restricted = false;
-  async function connect(query: string, kind = "local_operator", scoped = false) {
+  async function connect(query: string, kind = "local_operator", scoped = false, transport = "loopback", forwarded = false) {
     const frames: string[] = [];
     const response = Object.assign(new EventEmitter(), {
       status: 0, writableEnded: false,
@@ -90,7 +90,10 @@ test("only the local operator observes revision frames, and access is rechecked 
       write(frame: string) { frames.push(frame); return true; },
       end(chunk?: string) { if (chunk) frames.push(chunk); this.writableEnded = true; this.emit("close"); },
     });
-    const request = Object.assign(new EventEmitter(), { transportContext: { scoped } });
+    const request = Object.assign(new EventEmitter(), {
+      headers: forwarded ? { "x-openscout-forwarded-node-id": "remote" } : {},
+      transportContext: { scoped, transport },
+    });
     await handleTailRoute({
       method: "GET", url: new URL("http://localhost/v1/topology/snapshot?" + query), request, response,
       localCallerRefused: () => false, access: { principal: { kind }, restricted: () => restricted },
@@ -102,6 +105,8 @@ test("only the local operator observes revision frames, and access is rechecked 
   expect(remote.response.status).toBe(403);
   const scoped = await connect("projection=swarms", "local_process", true);
   expect(scoped.response.status).toBe(403);
+  expect((await connect("watch=swarms", "local_operator", false, "remote")).response.status).toBe(403);
+  expect((await connect("projection=swarms", "local_process", false, "loopback", true)).response.status).toBe(403);
   expect(f.source.opened).toBe(0);
   const raw = await connect("");
   expect(raw.frames.join("")).not.toContain("revision");
