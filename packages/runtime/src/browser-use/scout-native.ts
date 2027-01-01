@@ -1330,6 +1330,13 @@ function scoutMatch(profiles: BrowserProfileInfo[], requested: string) {
     && p.directory && !isDedicatedScoutDirectoryName(p.directory));
 }
 
+// Local State can outlive a deleted directory. Neither setup nor repair should reuse it.
+function existingScoutMatch(root: string, profiles: BrowserProfileInfo[], requested: string) {
+  const match = scoutMatch(profiles, requested);
+  return match?.directory && lstatSync(join(root, match.directory), { throwIfNoEntry: false })?.isDirectory()
+    ? match : undefined;
+}
+
 /**
  * Reads only non-secret profile directory + display-name metadata from Chrome's
  * Local State (`profile.last_used` and `profile.info_cache[*].name`). Never reads
@@ -1481,7 +1488,7 @@ export async function ensureScoutChromeProfile(
     scoutProfileDirectory: targetDir,
     platform,
   });
-  const matchedExisting = scoutMatch(existingRegular, targetDir);
+  const matchedExisting = existingScoutMatch(chromeUserDataDir, existingRegular, targetDir);
 
   if (matchedExisting?.directory) {
     const safeMatchedDir = assertRegularProfileDirectorySafe(chromeUserDataDir, matchedExisting.directory, platform);
@@ -3030,9 +3037,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
       try {
         const profiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory: requested, platform });
-        const existing = scoutMatch(profiles, requested);
-        // Chrome's Local State can outlive a deleted profile.
-        if (existing?.directory && lstatSync(join(chromeUserDataDir, existing.directory), { throwIfNoEntry: false })?.isDirectory()) {
+        const existing = existingScoutMatch(chromeUserDataDir, profiles, requested);
+        if (existing?.directory) {
           steps.push({ id: "profile", status: "ok", detail: `Found Chrome profile '${existing.name}' (${existing.directory}).` });
           return { profileDirectory: existing.directory, steps };
         }
