@@ -152,6 +152,7 @@ describe("Scout profile setup", () => {
       expect(offline.steps.find(s => s.id === "profile")?.status).toBe("would_create");
       expect(offline.next).toContain("--repair");
       await expect(f.native.openScoutProfileWindow("Profile 7", "resume")).rejects.toThrow("missing");
+      await expect(f.native.openScoutProfileWindow("Profile 7")).rejects.toThrow("missing");
       expect(staging).toEqual([]);
       await setupScoutChromeProfile({ ...options, repair: true, dryRun: true });
       expect(staging).toEqual([true]);

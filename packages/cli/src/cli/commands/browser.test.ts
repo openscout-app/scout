@@ -126,6 +126,30 @@ describe("scout browser CLI", () => {
     expect(steps).not.toContain("wake");
   });
 
+  test("a previously paired open cannot fall through to native Chrome when the worker drops", async () => {
+    const native = stubAdapter("scout-native", true, "regular");
+    const companion = stubAdapter("scout-companion", false, "regular");
+    const calls: string[] = [];
+    for (const adapter of [native, companion]) {
+      const execute = adapter.execute.bind(adapter);
+      adapter.execute = async request => {
+        calls.push(adapter.id);
+        return { ...await execute(request), ok: false, controlAvailable: false, data: { code: "companion_not_connected" } };
+      };
+    }
+    const router = new BrowserRouter([native, companion]);
+    for (const background of [false, true]) {
+      for (const connectedAtSetup of [false, true]) {
+        const receipt = await executeBrowser(router,
+          { action: "open", url: "https://example.com", mode: "regular", driverId: "test", background },
+          async () => ({ ok: connectedAtSetup, dryRun: false, profileDirectory: "Profile 7", lastScoutHelloAt: 123, steps: [] }));
+        expect(receipt.ok).toBe(false);
+        expect(receipt.adapter).toBe("scout-companion");
+      }
+    }
+    expect(calls).toEqual(Array(4).fill("scout-companion"));
+  });
+
   test("prints adapter health for status", async () => {
     const router = new BrowserRouter([
       stubAdapter("scout-companion", true, "companion"),

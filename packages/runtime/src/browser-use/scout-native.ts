@@ -3068,7 +3068,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         throw new Error(`Refusing to open '${directory}': not a Scout profile folder.`);
       }
       // Recheck after waiting for the worker. Chrome would create a missing directory.
-      if (purpose === "resume" && !lstatSync(assertRegularProfileDirectorySafe(chromeUserDataDir, directory, platform),
+      if (!lstatSync(assertRegularProfileDirectorySafe(chromeUserDataDir, directory, platform),
           { throwIfNoEntry: false })?.isDirectory()) {
         throw new Error("The Scout profile directory is missing.");
       }
