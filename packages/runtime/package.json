@@ -559,6 +559,12 @@
       "import": "./dist/relay-transport.js",
       "default": "./dist/relay-transport.js"
     },
+    "./tail/window": {
+      "bun": "./src/tail/session-summary.ts",
+      "types": "./dist/tail/session-summary.d.ts",
+      "import": "./dist/tail/session-summary.js",
+      "default": "./dist/tail/session-summary.js"
+    },
     "./tail": {
       "bun": "./src/tail/index.ts",
       "types": "./dist/tail/index.d.ts",

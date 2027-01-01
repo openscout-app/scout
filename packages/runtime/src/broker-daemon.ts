@@ -9006,6 +9006,14 @@ const routeRequest = createBrokerHttpRouter({
   coordination: routeAliasDatabase ? new CoordinationReads({
     reader: spineBridge.kernel.reader, mirror: spinePeerMirror, db: routeAliasDatabase,
     peers: activeTrustedPeerNodeIds, approvals: () => a2aApprovalStore.pendingSnapshot(), operator: operatorActorId,
+    subscribe: changed => {
+      const spine = spineBridge.kernel.writer.subscribeHead(changed);
+      const local = runtime.subscribe(event => {
+        if (event.kind === "collaboration.upserted") changed();
+      });
+      const access = meshAccessStore?.onGenerationChange(changed);
+      return () => { spine(); local(); access?.(); };
+    },
   }) : undefined,
   decisionCards: decisionCardService,
   memoryRadar,

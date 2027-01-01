@@ -5,7 +5,7 @@
  * chats, so a read that loads "every active row" fails here. The history tests
  * in `http.test` cannot see that, because their active set never grows.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -110,7 +110,7 @@ function open(phase: Phase, n: number) {
   mirror.finishSnapshot("peer", remote, seq, fence);
 
   const reads = new CoordinationReads({ reader, mirror, db: store.writerDb, peers: () => new Set(["peer"]),
-    approvals: () => [], operator: "operator" }, () => clock);
+    approvals: () => [], operator: "operator", subscribe: changed => writer.subscribeHead(changed) }, () => clock);
   const get = (path: string) => {
     let status = 0, raw = "";
     const response = Object.assign(new EventEmitter(), { writeHead(code: number) { status = code; }, end(chunk?: string) { raw += chunk ?? ""; } });
@@ -129,7 +129,7 @@ function open(phase: Phase, n: number) {
         originNodeId: "local", class: "agent", body: "Progress", visibility: "private", policy: "durable", createdAt: tick() } },
     ] as SpineCommand[]);
   };
-  return { n, store, kernel, get, touch, tick, now: () => clock };
+  return { n, store, kernel, get, touch, tick, now: () => clock, reads, advance: (ms: number) => { clock += ms; } };
 }
 
 type Sample = Work & { ms: number };
@@ -186,6 +186,39 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     if (!stores.has(n)) stores.set(n, open(phase, n));
     return stores.get(n)!;
   };
+
+  test("two idle readers cost less than one polling the head over 121 seconds", () => {
+    compare(`live heads (${phase})`, n => {
+      const { reads, get, advance } = at(n);
+      const full = sampled(() => get("head"));
+      const timers = spyOn(globalThis, "setInterval");
+      const clients = [0, 1].map(() => Object.assign(new EventEmitter(), {
+        writeHead() {}, write() { return true; }, end() {},
+      }));
+      try {
+        for (const client of clients) reads.handle({ transportContext: { transport: "loopback", operator: true },
+          headers: {} } as never, client as never, new URL("http://localhost/v1/coordination/head?live=1"));
+        expect(timers).toHaveBeenCalledTimes(1);
+        const [sample, ms] = timers.mock.calls[0]!;
+        expect(ms).toBe(5_000);
+        const idle = sampled(() => {
+          for (let sec = 5; sec <= 121; sec += 5) { advance(5_000); sample(); }
+        });
+        expect(idle.statements).toBeGreaterThan(0);
+        expect(idle.statements).toBeLessThan(full.statements * 24);
+        expect(idle.rows).toBeLessThan(full.rows * 24);
+        if (process.env.COUNTED_WORK_REPORT) console.log("head polling vs live", { n, reads: full.statements * 24,
+          observed: idle.statements, rows: full.rows * 24, observedRows: idle.rows });
+        return idle;
+      } finally {
+        timers.mockRestore();
+        for (const client of clients) client.emit("close");
+      }
+    // Each observation reads the auxiliary head, one peer cursor and the
+    // mirror head. Every third checks store metadata, log head, visibility
+    // and, once that table exists, work migration.
+    }, { statements: 24 * 3 + 8 * (phase === "spine" ? 4 : 3) });
+  }, 120_000);
 
   if (phase === "spine") test("registry totals and point faults stay flat as history grows", () => {
     compare("registry", n => {

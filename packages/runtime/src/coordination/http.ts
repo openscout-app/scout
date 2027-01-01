@@ -9,6 +9,7 @@ import { writeSsePayload } from "../sse-wire.js";
 import { transportPrincipal } from "../transport-principal.js";
 import { AgentRosterCursorError, AgentRosterTooLarge, readAgentRoster } from "./agent-roster.js";
 import { ChatSummaries, ChatSummaryTooLarge } from "./chat-summary.js";
+import { HeadFeed } from "./head-feed.js";
 import { LiveSet } from "./live-set.js";
 import {
   chatSurface, digest, inboxSurface, rowBase, versioned, workSurface,
@@ -136,6 +137,7 @@ export class CoordinationReads {
   /** Open work, live flights and open questions, brought to each head from what changed. */
   private readonly live: LiveSet;
   private readonly summaries: ChatSummaries;
+  private readonly heads: HeadFeed;
   private readonly beats = new Set<Beat>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private pulsing = false;
@@ -144,23 +146,34 @@ export class CoordinationReads {
     installJournal(input);
     this.live = new LiveSet(input);
     this.summaries = new ChatSummaries(input.reader);
+    this.heads = new HeadFeed(input.subscribe, (prior) => {
+      const seen = this.observe();
+      if (prior && prior.auxSeq === seen.auxSeq && prior.mirrorSeq === seen.mirrorSeq
+          && prior.volatileSeq === seen.volatileSeq) return prior;
+      return this.head(seen);
+    }, now);
   }
 
-  private head(): CoordinationHead {
-    const { reader, mirror, db } = this.input;
-    const { schemaVersion: _, ...spine } = reader.head();
+  private observe() {
+    const { mirror, db } = this.input;
     const auxSeq = db.query<{ n: number }>("SELECT COALESCE(MAX(aux_seq),0) AS n FROM coord_change").get()!.n;
     const peers = [...this.input.peers()].sort();
     const volatile = digest([this.input.approvals().map(a => [a.approvalId, a.expiresAt]),
-      peers.map(node => mirror.readCursor(node)?.synced)]);
+      peers.map(node => [node, mirror.readCursor(node)?.synced])]);
     if (volatile !== this.volatileDigest || this.now() >= this.expires) {
       this.volatileDigest = volatile;
       this.expires = Infinity;
       this.volatileSeq++;
     }
+    return { peers, mirrorSeq: mirror.mirrorHead(), auxSeq, volatileSeq: this.volatileSeq };
+  }
+
+  private head({ peers, ...seen } = this.observe()): CoordinationHead {
+    const { reader } = this.input;
+    const { schemaVersion: _, ...spine } = reader.head();
     const viewEpoch = digest([this.epoch, reader.visibilityEpoch(), this.input.operator, peers,
       reader.readInternal(workMigrationPhase) === "spine_authoritative"]);
-    return { ...spine, mirrorSeq: mirror.mirrorHead(), auxSeq, viewEpoch, volatileSeq: this.volatileSeq };
+    return { ...spine, ...seen, viewEpoch };
   }
 
   private evict(surface: Surface) {
@@ -370,6 +383,13 @@ export class CoordinationReads {
       }
       if (path === "agents") {
         return reply(res, 200, readAgentRoster(this.input.reader, { now: this.now(), ...rosterQuery(url.searchParams) }));
+      }
+      // Local, whole-head observations are complete replacements. Filtered
+      // subscribers use the resumable changes stream and its scoped cursors.
+      if (path === "head" && url.searchParams.get("live") === "1") {
+        if (url.searchParams.size !== 1) throw new ReadError(400, "invalid_filter");
+        if (restricted()) throw new ReadError(403, "access_revoked");
+        return this.heads.open(res, restricted);
       }
       const params = query(path, url.searchParams);
       const scopeFilters = Object.fromEntries(Object.entries(params).filter(([k]) => scopes.includes(k)));

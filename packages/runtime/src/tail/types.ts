@@ -13,6 +13,8 @@ export type TailHarness = TailAttribution;
 export type TailDiscoveryScope = "hot" | "shallow" | "deep" | "all";
 
 export type TailDiscoveryOptions = {
+  /** Background readers that publish a new baseline must join a pending scan. */
+  joinRefresh?: boolean;
   force?: boolean;
   scope?: TailDiscoveryScope;
   limit?: number;
