@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { scheduleDiscoveryPasses } from "./discovery-schedule.js";
+import { __testing } from "./service.js";
 import type { TailDiscoveryScope } from "./types.js";
 
 function fixture(
@@ -9,7 +9,7 @@ function fixture(
   let now = 0;
   const passes: TailDiscoveryScope[] = [];
   const alarms = new Map<() => Promise<void>, number>();
-  const stop = scheduleDiscoveryPasses(periods, async level => {
+  const stop = __testing.scheduleDiscoveryPasses(periods, async level => {
     passes.push(level);
     return work ? work(level) : level;
   }, {

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import { scheduleDiscoveryPasses } from "./discovery-schedule.js";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
 import { unwatchFile, watch as fsWatch, watchFile, type FSWatcher } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
@@ -1725,6 +1724,60 @@ function scheduleDiscovery(
   void runDiscovery(scope, options).catch(() => {});
 }
 
+const discoveryLevels = ["hot", "shallow", "deep"] as const;
+type DiscoveryLevel = typeof discoveryLevels[number];
+type DiscoveryClock = {
+  now(): number;
+  after(ms: number, wake: () => Promise<void>): () => void;
+};
+const monotonic: DiscoveryClock = {
+  now: () => performance.now(),
+  after(ms, wake) {
+    const timer = setTimeout(() => { void wake(); }, ms);
+    return () => clearTimeout(timer);
+  },
+};
+
+/**
+ * One wakeup for the next due pass. A deeper scan covers the lighter
+ * work due at the same time. A request already in progress can return a
+ * narrower scope, so credit the pass actually completed. A failed pass
+ * waits for its next deadline rather than retrying in a tight loop.
+ */
+function scheduleDiscoveryPasses(
+  periods: Record<DiscoveryLevel, number>,
+  run: (level: DiscoveryLevel) => Promise<TailDiscoveryScope>,
+  clock: DiscoveryClock = monotonic,
+): () => void {
+  const started = clock.now();
+  const jobs = discoveryLevels.map(level => ({ level, period: periods[level], due: started + periods[level] }));
+  let cancel: (() => void) | undefined;
+  let stopped = false;
+  function arm() {
+    const next = Math.min(...jobs.map(job => job.due));
+    cancel = clock.after(Math.max(0, Math.ceil(next - clock.now())), wake);
+  }
+  async function wake() {
+    if (stopped) return;
+    cancel = undefined;
+    const now = clock.now();
+    const due = jobs.filter(job => job.due <= now).at(-1);
+    if (due) {
+      let completed: TailDiscoveryScope = due.level;
+      try { completed = await run(due.level); } catch { /* wait for the next scheduled attempt */ }
+      if (stopped) return;
+      const end = clock.now();
+      for (const job of jobs) {
+        if (job.due <= end) job.due += (Math.floor((end - job.due) / job.period) + 1) * job.period;
+        if (job.level === completed) break;
+      }
+    }
+    arm();
+  }
+  arm();
+  return () => { stopped = true; cancel?.(); };
+}
+
 function ensureLoopRunning(): void {
   if (!pollTimer) {
     pollTimer = setInterval(() => {
@@ -2132,6 +2185,7 @@ async function installWatcherForTest(input: {
 }
 
 export const __testing = {
+  scheduleDiscoveryPasses,
   redactTailEvent,
   installDiscovery,
   resetDiscovery: () => {
