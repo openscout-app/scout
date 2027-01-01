@@ -257,6 +257,8 @@ function renderRow(row: Row): string {
   const who = row.agentName ?? row.agentId ?? "unknown agent";
   const how = row.decision === "answered" ? `answered ${row.answer ?? ""}${row.via ? ` via ${row.via}` : ""}` : row.decision;
   const line = `${when(row.at)}  ${how.padEnd(18)} ${(row.label ?? row.rule).padEnd(28)} ${who} · ${row.tool ?? "?"} ${row.command ?? ""}`.trimEnd();
+  // No rule or person made this decision, so the label alone does not say why.
+  if (row.list === "scout") return `${line}\n${" ".repeat(18)}${row.reason}`;
   if (!row.signal) return line;
   return `${line}\n${" ".repeat(18)}signal ${row.signal}${row.held ? " (held)" : ""}: ${row.signalLine ?? ""}`.trimEnd();
 }

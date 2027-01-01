@@ -162,6 +162,18 @@ test("Session Peek shows what an update adds to the title it opens with", async 
   expect(cutShort.html).toContain(">Take the lead on the case from Scout #1234.</h3>");
 });
 
+test("Session Peek asks only for local review and keeps the card open", async () => {
+  const card = await radarCard(() => ({ content: [], structuredContent: { opened: true } }));
+  const html = await card.result({ content: [], structuredContent: resumed({ activity: { state: "waiting_for_approval" } }) });
+  expect(html).toContain("Review permission");
+  expect(await card.click("review")).toContain("Confirmation requested");
+  expect(card.calls).toHaveLength(1);
+  expect(card.calls[0].name).toBe("scout_permission_review");
+  expect(card.calls[0].arguments).toEqual({ sessionId: "s-example" });
+  expect(card.links).toEqual([]);
+  expect((await peek()).html).not.toContain("Review permission");
+});
+
 test("Session Peek puts what it waits for first, in the runtime's exact words", async () => {
   const { card, html } = await peek({
     title: "Ship the release", goal: null, latestIntent: "The build is ready.",

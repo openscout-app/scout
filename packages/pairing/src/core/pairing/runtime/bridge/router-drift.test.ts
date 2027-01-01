@@ -159,7 +159,7 @@ const webProcedures = procedureKinds(bridgeRouter, "canonical web");
 
 describe("iOS RPC drift tripwire", () => {
   test("the canonical host preserves the web and desktop procedure union", () => {
-    for (const route of ["history.snapshot", "mobile.askSession", "mobile.askSessionDurable", "mobile.commsMarkRead", "mobile.heartrate", "mobile.meshStatus", "mobile.sessionUpdate", "mobile.tail", "tail.events"]) {
+    for (const route of ["history.snapshot", "mobile.askSession", "mobile.askSessionDurable", "mobile.commsMarkRead", "mobile.heartrate", "mobile.meshStatus", "mobile.sessionUpdate", "mobile.tail", "mobile.tailChanges", "tail.events"]) {
       expect(webProcedures.has(route)).toBe(true);
     }
     expect(webProcedures.get("tail.events")).toBe("subscription");

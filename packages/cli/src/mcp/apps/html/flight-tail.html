@@ -218,7 +218,14 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">var PROTOCOL_VERSION = "2026-01-26";
+<script type="module">async function reviewPermission(card, target) {
+	try {
+		const result = await card.call({ name: "scout_permission_review", arguments: target });
+		if (!result.isError && result.structuredContent?.opened === true) return "Confirmation requested. Check the action in the system prompt.";
+	} catch {}
+	return "Couldn’t confirm a single local request. Refresh or open Scout to check.";
+}
+var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
 class ProtocolError extends Error {
@@ -849,7 +856,7 @@ function detail(r, v, now) {
 	const lists = sec("Parts", r.parts.map((p) => `<li><span>${esc(p.label)}</span>${p.waits ? `<b><i class="l-wait"></i>${esc([p.state, span(p.since, now)].filter(Boolean).join(" · "))}</b>` : `<span>${esc(p.state)}</span>`}</li>`)) + sec("Latest", r.latest.map((s) => `<li><span>${esc(s.text)}</span><time>${span(s.ts, now)}</time></li>`));
 	const tag = actorOf(r), id = (r.flightId ?? (r.key.startsWith("note:") ? r.key.slice(5) : null))?.split("-").at(-1)?.slice(-6);
 	const who = [hLabel(r), r.project && r.project !== tag && r.project !== r.title ? r.project : null, r.host, id, v.build].filter(Boolean).join(" · ");
-	return `<div class="l-detail">${asks}` + (r.wait ? `<p class="l-q">${esc(r.wait.text)}${r.wait.since ? ` <span class="l-dim">· ${span(r.wait.since, now)}</span>` : ""}</p>` : "") + (r.said ? `<p class="l-said">${esc(r.said)}</p>` : "") + (lists ? `<div class="l-lists">${lists}</div>` : "") + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "") + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>` + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "") + openWork(r, "l-link l-main", `${openVerb(r)} ${ARROW}`) + "</footer></div>";
+	return `<div class="l-detail">${asks}` + (r.wait ? `<p class="l-q">${esc(r.wait.text)}${r.wait.since ? ` <span class="l-dim">· ${span(r.wait.since, now)}</span>` : ""}</p>` : "") + (r.said ? `<p class="l-said">${esc(r.said)}</p>` : "") + (lists ? `<div class="l-lists">${lists}</div>` : "") + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "") + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>` + (r.mark === "waiting" && r.flightId && v.canCall && r.permission ? ctrl(`review:${r.flightId}`, "Review permission", "l-link l-main", "Review permission") : "") + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "") + openWork(r, "l-link l-main", `${openVerb(r)} ${ARROW}`) + "</footer></div>";
 }
 function line(r, v, now) {
 	const open = v.open === r.key, actor = actorOf(r);
@@ -1235,6 +1242,16 @@ function act(key) {
 		open = open === id ? null : id;
 		notice = card.linkFallback = null;
 		requestAnimationFrame(() => document.querySelector(".l-detail,.p-detail")?.animate({ opacity: [0, 1] }, 150));
+	} else if (verb === "review") {
+		const selected = open;
+		if (notice === "Opening…") return;
+		notice = "Opening…";
+		reviewPermission(card, { flightId: id }).then((text) => {
+			if (open === selected) {
+				notice = text;
+				paint();
+			}
+		});
 	} else if (verb === "cancel")
 		cancel(id);
 	else if (verb === "more" || verb === "less") {
