@@ -227,11 +227,33 @@ function readMirrorHead(db: ControlPlaneSqliteDatabase): number {
   return db.query<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name='peer_mirror_log'").get()?.seq ?? 0;
 }
 
+// Peer replication and board projections can use different mirror wrappers.
+// Park only fully caught-up readers, scoped to the single writer for this store.
+const waiting = new WeakMap<SpineWriter, Set<() => void>>();
+
 export class SpinePeerMirror {
+  private readonly waiting: Set<() => void>;
+
   constructor(
     private readonly writer: SpineWriter,
     private readonly now: () => number = Date.now,
-  ) {}
+  ) {
+    this.waiting = waiting.get(writer) ?? new Set();
+    waiting.set(writer, this.waiting);
+  }
+
+  /** All peer_mirror rows and origin resets go through this transaction.
+   * The durable log owns ordering. The wake only releases idle readers once
+   * the transaction succeeds, even if a page wrote many rows. */
+  protected writeMirror<T>(apply: (db: ControlPlaneSqliteDatabase, changed: () => void) => T): T {
+    let changed = false;
+    const result = this.writer.writeUnlogged(db => apply(db, () => { changed = true; }));
+    if (changed) {
+      for (const wake of this.waiting) wake();
+      this.waiting.clear();
+    }
+    return result;
+  }
 
   private get db(): ControlPlaneSqliteDatabase {
     return this.writer.db;
@@ -291,7 +313,7 @@ export class SpinePeerMirror {
     entries: readonly SpineChangeEntry[],
     options: PeerFence & { snapshot?: boolean; cursorSeq?: number },
   ): PeerMirrorApplyResult {
-    return this.writer.writeUnlogged((db) => {
+    return this.writeMirror((db, changed) => {
       const cursor = db.query<CursorRow>(CURSOR_SQL).get(peerNodeId);
       if (
         !cursor || options.enrollmentToken !== this.enrollmentToken(peerNodeId)
@@ -331,6 +353,7 @@ export class SpinePeerMirror {
         );
         result.applied += 1;
       }
+      if (result.applied > 0) changed();
       if (sawUnknownCollection) {
         // Invalidate resume so subsequent frames or snapshot-end cannot advance past dropped collections.
         db.query("UPDATE peer_cursor SET synced = 0, replicated_set_hash = NULL, updated_at = ?2 WHERE peer_node_id = ?1")
@@ -358,7 +381,7 @@ export class SpinePeerMirror {
    */
   finishSnapshot(peerNodeId: string, store: PeerStoreRef, seq: number, fence: PeerFence): { swept: number } {
     const gen = fence.syncGen;
-    return this.writer.writeUnlogged((db) => {
+    return this.writeMirror((db, changed) => {
       const cursor = db.query<CursorRow>(CURSOR_SQL).get(peerNodeId);
       if (
         !cursor
@@ -375,6 +398,7 @@ export class SpinePeerMirror {
       ).get(peerNodeId, gen)?.count ?? 0;
       if (swept > 0) {
         db.query("DELETE FROM peer_mirror WHERE origin_node_id = ?1 AND sync_gen < ?2").run(peerNodeId, gen);
+        changed();
         // Invalidate the whole origin: consumers must reload survivors, not just clear it.
         db.query("INSERT INTO peer_mirror_log(origin_node_id,op) VALUES (?1,'origin_reset')").run(peerNodeId);
       }
@@ -392,7 +416,7 @@ export class SpinePeerMirror {
 
   /** Drops one peer's cursor and rows and advances the monotonic sync fence so stale callbacks cannot re-enroll it. */
   forgetPeer(peerNodeId: string): void {
-    this.writer.writeUnlogged((db) => {
+    this.writeMirror((db, changed) => {
       const current = db.query<CursorRow>(CURSOR_SQL).get(peerNodeId);
       const storedGen = db.query<{ peer_sync_gen: number }>(NEXT_PEER_SYNC_GEN_READ_SQL).get()?.peer_sync_gen ?? 0;
       const nextGen = Math.max(storedGen, current?.sync_gen ?? 0) + 1;
@@ -404,6 +428,7 @@ export class SpinePeerMirror {
       db.query("DELETE FROM adapter_cursor WHERE origin_node_id=?1").run(peerNodeId);
       db.query("INSERT INTO peer_mirror_log(origin_node_id,op) VALUES (?1,'origin_reset')").run(peerNodeId);
       db.query("DELETE FROM peer_cursor WHERE peer_node_id = ?1").run(peerNodeId);
+      changed();
     });
   }
 
@@ -425,7 +450,7 @@ export class SpinePeerMirror {
   }): boolean {
     const { origin, scope, from, to, entries } = page;
     if (!/^vercel:.+/.test(origin) || !scope) throw new Error("Invalid adapter scope");
-    return this.writer.writeUnlogged(db => {
+    return this.writeMirror((db, changed) => {
       if (this.readAdapterCursor(origin, scope) !== from) return false;
       const now = this.now();
       for (const entry of entries) {
@@ -440,10 +465,10 @@ export class SpinePeerMirror {
         const sql = cursor
           ? MIRROR_INSERT_SQL + " ON CONFLICT DO NOTHING"
           : MIRROR_UPSERT_SQL + " WHERE excluded.rev > peer_mirror.rev AND peer_mirror.deleted = 0";
-        db.query(sql).run(
+        if (db.query(sql + " RETURNING 1").get(
           origin, entry.coll, entry.id, origin, 0, entry.seq, entry.rev, deleted ? 1 : 0, 0,
           conversationIdOf(entry), createdAtOf(entry), now, deleted ? null : JSON.stringify(entry.record),
-        );
+        )) changed();
       }
       db.query(`INSERT INTO adapter_cursor VALUES (?1,?2,?3,?4)
         ON CONFLICT(origin_node_id,scope) DO UPDATE SET cursor=excluded.cursor, updated_at=excluded.updated_at`)
@@ -500,15 +525,17 @@ export class SpinePeerMirror {
     const frame = (event: string, data: unknown, id?: number) =>
       encoder.encode(`${id === undefined ? "" : "id: " + id + "\n"}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     let closed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waiters = this.waiting;
     let wake: (() => void) | undefined;
     let controller: ReadableStreamDefaultController<Uint8Array>;
     const close = () => {
       if (closed) return;
       closed = true;
       signal.removeEventListener("abort", close);
-      clearTimeout(timer);
-      wake?.();
+      if (wake) {
+        waiters.delete(wake);
+        wake();
+      }
       if (!memory) db.close?.();
       try { controller.close(); } catch {}
     };
@@ -549,9 +576,8 @@ export class SpinePeerMirror {
             return c.enqueue(frame("snapshot-end", { mirrorSeq: cursor }, cursor));
           }
           while (!closed) {
-            const head = readMirrorHead(db);
             const entries = db.query<MirrorLogRow>(MIRROR_TAIL_SQL).all(cursor);
-            if ((!entries.length && head !== cursor) || entries.some((row, i) => row.mirror_seq !== cursor + i + 1)) {
+            if ((!entries.length && readMirrorHead(db) !== cursor) || entries.some((row, i) => row.mirror_seq !== cursor + i + 1)) {
               c.enqueue(frame("resync_required", { reason: "mirror_gap" }));
               return close();
             }
@@ -566,10 +592,14 @@ export class SpinePeerMirror {
               }
               return;
             }
+            // No await between checking the log and registering. The sole
+            // writer cannot commit in this gap. A busy reader drains from
+            // its own cursor on the next pull, without buffering events.
             await new Promise<void>(resolve => {
               wake = resolve;
-              timer = setTimeout(resolve, 150);
+              waiters.add(resolve);
             });
+            wake = undefined;
           }
         } catch (error) { c.error(error); close(); }
       },
