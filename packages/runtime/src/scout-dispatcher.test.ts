@@ -1702,4 +1702,34 @@ describe("versioned routing indexes", () => {
     expect(resolveAgentLabel(snapshot, "xyz", { helpers }).kind).toBe("unknown");
     expect(resolveAgentLabel(snapshot, "renamed", { helpers }).kind).toBe("resolved");
   });
+
+  test("direct cardless session replies use the endpoint index instead of scanning all endpoints", async () => {
+    const runtime = createInMemoryControlRuntime();
+    for (let i = 0; i < 40; i += 1) {
+      await runtime.upsertActor(makeSessionActor({ id: `session-other-${i}`, handle: `other-${i}` }));
+      await runtime.upsertEndpoint(makeEndpoint({ id: `ep-other-${i}`, agentId: `session-other-${i}`, harness: "codex" }));
+    }
+    await runtime.upsertActor(makeSessionActor({ id: "session-target", handle: "target-session" }));
+    await runtime.upsertEndpoint(makeEndpoint({ id: "ep-target", agentId: "session-target", harness: "codex" }));
+
+    const base = runtime.routingSnapshot();
+    let scannedAllEndpoints = false;
+    const guarded = {
+      ...base,
+      endpoints: new Proxy(base.endpoints, {
+        ownKeys() {
+          scannedAllEndpoints = true;
+          return Reflect.ownKeys(base.endpoints);
+        },
+      }),
+    };
+
+    const hit = resolveBrokerRouteTarget(guarded, { targetAgentId: "session-target" }, { helpers });
+    expect(hit.kind).toBe("resolved_session");
+    expect(scannedAllEndpoints).toBe(false);
+
+    const miss = resolveBrokerRouteTarget(guarded, { targetAgentId: "session-missing" }, { helpers });
+    expect(miss.kind).toBe("unknown");
+    expect(scannedAllEndpoints).toBe(false);
+  });
 });

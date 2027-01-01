@@ -1106,7 +1106,7 @@ export function resolveBrokerRouteTarget(
     }
     // A conversation names its participants by actor id, and a session that
     // has no agent card is one of them. A reply there goes to that session.
-    if (!agent && !routeTarget && Object.values(snapshot.endpoints).some((endpoint) => endpoint.agentId === directId)) {
+    if (!agent && !routeTarget && endpointsForAgent(snapshot, directId).length > 0) {
       return resolveSessionTarget(snapshot, directId, { helpers: options.helpers, preferLocalNodeId });
     }
   }
