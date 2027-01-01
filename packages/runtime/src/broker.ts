@@ -34,6 +34,8 @@ import { captureMessageRecords, asyncMessageRecordView, readMessageRecord } from
 import {
   createRuntimeRegistrySnapshot,
   markRoutingRegistryVersion,
+  markSessionNamesChanged,
+  sameSessionIdentity,
   type RuntimeActorIdentity,
   type RuntimeAgentDefinition,
   type RuntimeRegistrySnapshot,
@@ -243,6 +245,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     options: { localNodeId?: ScoutId; retiredActorIds?: Iterable<ScoutId> } = {},
   ) {
     this.registry = createRuntimeRegistrySnapshot(initial);
+    markSessionNamesChanged(this.registry);
     markRoutingRegistryVersion(this.registry);
     this.localNodeId = options.localNodeId;
     this.retiredActorIds = retiredActorKeys(this.registry.actors) ?? new Set();
@@ -610,6 +613,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
       this.unindexEndpoint(previous);
     }
     if (!Object.hasOwn(this.registry.endpoints, endpoint.id)) this.counts.endpoints++;
+    if (!sameSessionIdentity(previous, endpoint)) markSessionNamesChanged(this.registry);
     this.registry.endpoints[endpoint.id] = endpoint;
     markRoutingRegistryVersion(this.registry);
     this.indexEndpoint(endpoint);
@@ -630,6 +634,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
       this.unindexEndpoint(previous);
     }
     if (!Object.hasOwn(this.registry.endpoints, endpoint.id)) this.counts.endpoints++;
+    if (!sameSessionIdentity(previous, endpoint)) markSessionNamesChanged(this.registry);
     this.registry.endpoints[endpoint.id] = endpoint;
     markRoutingRegistryVersion(this.registry);
     if (!previous || previous.agentId !== endpoint.agentId) {
@@ -643,6 +648,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     this.unindexEndpoint(endpoint);
     this.counts.endpoints--;
     delete this.registry.endpoints[id];
+    markSessionNamesChanged(this.registry);
     markRoutingRegistryVersion(this.registry);
     this.emit({
       id: createRuntimeId("evt"),
@@ -696,6 +702,9 @@ export class InMemoryControlRuntime implements ControlRuntime {
     const remove = (key: keyof typeof this.counts, ids: Iterable<string>) => {
       for (const id of ids) {
         if (!Object.hasOwn(this.registry[key], id)) continue;
+        if (key === "collaborationRecords" && this.registry.collaborationRecords[id]?.kind === "work_item") {
+          markSessionNamesChanged(this.registry);
+        }
         delete this.registry[key][id];
         this.counts[key]--;
       }
@@ -770,6 +779,9 @@ export class InMemoryControlRuntime implements ControlRuntime {
   async upsertCollaboration(record: CollaborationRecord): Promise<void> {
     assertValidCollaborationRecord(record);
     if (!Object.hasOwn(this.registry.collaborationRecords, record.id)) this.counts.collaborationRecords++;
+    if (record.kind === "work_item" || this.registry.collaborationRecords[record.id]?.kind === "work_item") {
+      markSessionNamesChanged(this.registry);
+    }
     this.registry.collaborationRecords[record.id] = record;
     this.emit({
       id: createRuntimeId("evt"),

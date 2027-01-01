@@ -15,6 +15,7 @@ import {
   type WorkItemRecord,
 } from "@openscout/protocol";
 
+import { sessionNameVersion } from "./registry.js";
 import { observedHarness } from "./broker-observed-sessions-read.js";
 import { endpointMatchesTargetSessionAddress } from "./runtime-session-address.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
@@ -60,6 +61,8 @@ const validId = (value: unknown): value is string =>
 
 /** SQLite rows behind operator session names (`session_names`). */
 export class SessionNameStore {
+  private revision = 0;
+  get generation() { return this.revision; }
   private cache: Map<string, SessionNameRecord> | null = null;
 
   constructor(private readonly database: ControlPlaneSqliteTransactionalDatabase) {}
@@ -92,6 +95,7 @@ export class SessionNameStore {
         updated_at = excluded.updated_at
     `).run(record.harness, record.nativeSessionId, record.name, record.setByActorId, record.createdAt, record.updatedAt);
     this.load().set(sessionKey(record.harness, record.nativeSessionId), record);
+    this.revision++;
   }
 
   delete(harness: string, nativeSessionId: string): boolean {
@@ -100,6 +104,7 @@ export class SessionNameStore {
       "DELETE FROM session_names WHERE harness = ?1 AND native_session_id = ?2",
     ).run(harness, nativeSessionId);
     this.load().delete(sessionKey(harness, nativeSessionId));
+    if (existed) this.revision++;
     return existed;
   }
 }
@@ -210,14 +215,26 @@ export class SessionNameService {
     return this.options.store.list();
   }
 
+  /** Undefined for untracked registry views. Never use them for a live revision. */
+  revision(): string | undefined {
+    const version = sessionNameVersion(this.options.registry());
+    return version === undefined ? undefined : version + "." + this.options.store.generation;
+  }
+
+  private derived?: { version: number; titles: ReturnType<typeof deriveSessionWorkTitles> };
+
   /** A resolver for many sessions at once; build it once per read. */
   resolver(): (harness: string, nativeSessionId: string, harnessTitle: string | null | undefined) => SessionNameResolution {
     const registry = this.options.registry();
-    const derived = deriveSessionWorkTitles({
-      nodeId: this.options.nodeId,
-      endpoints: registry.endpoints,
-      collaborationRecords: registry.collaborationRecords,
-    });
+    const version = sessionNameVersion(registry);
+    const derived = version !== undefined && this.derived?.version === version
+      ? this.derived.titles
+      : deriveSessionWorkTitles({
+          nodeId: this.options.nodeId,
+          endpoints: registry.endpoints,
+          collaborationRecords: registry.collaborationRecords,
+        });
+    if (version !== undefined) this.derived = { version, titles: derived };
     return (harness, nativeSessionId, harnessTitle) => {
       const normalized = observedHarness(harness);
       const work = derived.get(sessionKey(normalized, nativeSessionId));
