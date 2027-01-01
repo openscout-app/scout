@@ -1328,6 +1328,181 @@ test("reusing a browser lease honors operator pause and never re-acquires after 
   expect(afterIdle.body).toMatchObject({ ok: true, reused: false, leaseId: "drive_20261210_00000013" });
 });
 
+test("operator stop survives intermediate note, drive status, idle sweep, and cap reconciliation before next acquire", async () => {
+  let seq = 0;
+  let clock = 1_000_000;
+  let touchReply: HeldAgentReply = { ok: true, result: { status: "driving" } };
+  let driveStatusLeases: Array<Record<string, unknown>> = [];
+  const h = harness({
+    browserLease: { idleMs: 60_000, maxMs: 600_000, maxConcurrent: 1, now: () => clock },
+    answers: {
+      "drive.begin": (params) => {
+        seq += 1;
+        const leaseId = `drive_20261210_0000002${seq}`;
+        return {
+          ok: true,
+          result: {
+            status: "driving",
+            consent: "active",
+            leaseSecret: `${SECRET}-${seq}`,
+            targets: params.targets ?? "",
+            tiers: params.tiers ?? "",
+            screen: "agent",
+            lease: JSON.stringify({ leaseId, status: "driving" }),
+          },
+        };
+      },
+      "drive.touch": () => touchReply,
+      "drive.status": () => ({ ok: true, result: { snapshot: JSON.stringify({ leases: driveStatusLeases }) } }),
+      "screen.open": () => ({ ok: true, result: { status: "open", screenId: `screen-${seq}` } }),
+      "screen.status": () => ({ ok: true, result: { status: "open", paused: "false" } }),
+    },
+  });
+
+  // 1) browserLeaseNote sees a failed touch after operator_stop -> next acquire still returns lease_stopped.
+  const a1 = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-note", note: "Open" });
+  expect(a1.status).toBe(200);
+  touchReply = { ok: false, error: "[lease_not_active] Lease is not active." };
+  driveStatusLeases = [{ leaseId: a1.body.leaseId, status: "stopped", consent: "active", endReason: "operator_stop" }];
+  const noteFail = await h.send("POST", "/browser-lease/note", { driverId: "driver-note", note: "Update note" });
+  expect(noteFail.status).toBe(502);
+  const afterNote = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-note", note: "Next action" });
+  expect(afterNote.status).toBe(403);
+  expect(afterNote.body).toMatchObject({ error: "lease_stopped", retryable: false, leaseId: a1.body.leaseId });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(1);
+
+  // 2) GET /drive/status observes operator_stop and clears held -> sweep drops lease -> next acquire returns lease_stopped.
+  touchReply = { ok: true, result: { status: "driving" } };
+  driveStatusLeases = [];
+  const a2 = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-status", note: "Open" });
+  expect(a2.status).toBe(200);
+  driveStatusLeases = [{ leaseId: a2.body.leaseId, status: "stopped", consent: "active", endReason: "operator_stop" }];
+  const statusRes = await h.send("GET", "/drive/status");
+  expect(statusRes.status).toBe(200);
+  const afterStatus = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-status", note: "Next action" });
+  expect(afterStatus.status).toBe(403);
+  expect(afterStatus.body).toMatchObject({ error: "lease_stopped", retryable: false, leaseId: a2.body.leaseId });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(2);
+
+  // 3) Idle sweep sees operator_stop -> does not call drive.release(idle_timeout) and next acquire returns lease_stopped.
+  driveStatusLeases = [];
+  const a3 = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-idle", note: "Open" });
+  expect(a3.status).toBe(200);
+  driveStatusLeases = [{ leaseId: a3.body.leaseId, status: "stopped", consent: "active", endReason: "operator_stop" }];
+  const releasesBefore = h.agentCalls().filter((c) => c.method === "drive.release").length;
+  clock += 61_000;
+  const afterIdleSweep = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-idle", note: "Next action" });
+  expect(afterIdleSweep.status).toBe(403);
+  expect(afterIdleSweep.body).toMatchObject({ error: "lease_stopped", retryable: false, leaseId: a3.body.leaseId });
+  expect(h.agentCalls().filter((c) => c.method === "drive.release")).toHaveLength(releasesBefore);
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(3);
+
+  // 4) Lease-cap reconciliation drops another driver's stopped lease -> that driver's next acquire returns lease_stopped.
+  driveStatusLeases = [];
+  const a4 = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-cap", note: "Open" });
+  expect(a4.status).toBe(200);
+  driveStatusLeases = [{ leaseId: a4.body.leaseId, status: "stopped", consent: "active", endReason: "operator_stop" }];
+  const other = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-other", note: "Other session" });
+  expect(other.status).toBe(200);
+  await h.send("POST", "/browser-lease/release", { driverId: "driver-other" });
+  const afterCap = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-cap", note: "Next action" });
+  expect(afterCap.status).toBe(403);
+  expect(afterCap.body).toMatchObject({ error: "lease_stopped", retryable: false, leaseId: a4.body.leaseId });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(5);
+
+  // 5) After the 8s status retention window (driveStatusLeases is empty), touch errors and unlisted leases still refuse once.
+  driveStatusLeases = [];
+  const a5 = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-forgotten", note: "Open" });
+  expect(a5.status).toBe(200);
+  touchReply = { ok: false, error: "[lease_stopped] Stopped by operator." };
+  const afterStoppedCode = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-forgotten", note: "Click after 10s" });
+  expect(afterStoppedCode.status).toBe(403);
+  expect(afterStoppedCode.body).toMatchObject({ error: "lease_stopped", retryable: false, leaseId: a5.body.leaseId });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(6);
+
+  touchReply = { ok: true, result: { status: "driving" } };
+  const a6 = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-unknown", note: "Open" });
+  expect(a6.status).toBe(200);
+  touchReply = { ok: false, error: "[lease_unknown] Lease is no longer known." };
+  const afterUnknown = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-unknown", note: "Click after 10s" });
+  expect(afterUnknown.status).toBe(403);
+  expect(afterUnknown.body).toMatchObject({ error: "lease_ended", retryable: false, leaseId: a6.body.leaseId });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(7);
+
+  // 6) Note fails with [lease_stopped] when status list is empty -> next acquire refuses with lease_stopped.
+  touchReply = { ok: true, result: { status: "driving" } };
+  const a7 = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-note-empty", note: "Open" });
+  expect(a7.status).toBe(200);
+  touchReply = { ok: false, error: "[lease_stopped] Stopped by operator." };
+  const noteStopped = await h.send("POST", "/browser-lease/note", { driverId: "driver-note-empty", note: "Update note" });
+  expect(noteStopped.status).toBe(410);
+  const afterNoteEmpty = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-note-empty", note: "Click" });
+  expect(afterNoteEmpty.status).toBe(403);
+  expect(afterNoteEmpty.body).toMatchObject({ error: "lease_stopped", retryable: false, leaseId: a7.body.leaseId });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(8);
+
+  // 7) Idle sweep after 8s retention window (driveStatusLeases is empty) still records an unknown ending and refuses once.
+  touchReply = { ok: true, result: { status: "driving" } };
+  driveStatusLeases = [];
+  const a8 = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-idle-empty", note: "Open" });
+  expect(a8.status).toBe(200);
+  clock += 61_000;
+  const afterIdleEmpty = await h.send("POST", "/browser-lease/acquire", { driverId: "driver-idle-empty", note: "Click after 90s" });
+  expect(afterIdleEmpty.status).toBe(403);
+  expect(afterIdleEmpty.body).toMatchObject({ error: "lease_ended", retryable: false, leaseId: a8.body.leaseId });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(9);
+});
+
+test("concurrent browser-lease acquire re-acquires fresh lease if prior lease ended with a reacquirable reason", async () => {
+  let seq = 0;
+  let releaseBegin!: () => void;
+  let beginCalls = 0;
+  let touchReply: HeldAgentReply = { ok: false, error: "[lease_not_active] Lease is not active." };
+  let driveStatusLeases: Array<Record<string, unknown>> = [];
+  const h = harness({
+    browserLease: { idleMs: 60_000, maxMs: 600_000, maxConcurrent: 2 },
+    answers: {
+      "drive.begin": async (params) => {
+        seq += 1;
+        beginCalls += 1;
+        if (beginCalls === 1) {
+          await new Promise<void>((resolve) => { releaseBegin = resolve; });
+        }
+        const leaseId = `drive_20261210_0000003${seq}`;
+        return {
+          ok: true,
+          result: {
+            status: "driving",
+            consent: "active",
+            leaseSecret: `${SECRET}-${seq}`,
+            targets: params.targets ?? "",
+            tiers: params.tiers ?? "",
+            screen: "agent",
+            lease: JSON.stringify({ leaseId, status: "driving" }),
+          },
+        };
+      },
+      "drive.touch": () => touchReply,
+      "drive.status": () => ({ ok: true, result: { snapshot: JSON.stringify({ leases: driveStatusLeases }) } }),
+      "screen.open": () => ({ ok: true, result: { status: "open", screenId: `screen-${seq}` } }),
+      "screen.status": () => ({ ok: true, result: { status: "open", paused: "false" } }),
+    },
+  });
+
+  const firstPromise = h.send("POST", "/browser-lease/acquire", { driverId: "driver-race", note: "First" });
+  const secondPromise = h.send("POST", "/browser-lease/acquire", { driverId: "driver-race", note: "Second" });
+  // Let the first acquire reach drive.begin, then report the first lease ended with a reacquirable reason.
+  while (!releaseBegin) await new Promise((resolve) => setTimeout(resolve, 0));
+  driveStatusLeases = [{ leaseId: "drive_20261210_00000031", status: "ended", consent: "active", endReason: "presence_unavailable" }];
+  releaseBegin();
+  const [first, second] = await Promise.all([firstPromise, secondPromise]);
+  expect(first.status).toBe(200);
+  expect(first.body.leaseId).toBe("drive_20261210_00000031");
+  expect(second.status).toBe(200);
+  expect(second.body).toMatchObject({ ok: true, reused: false, leaseId: "drive_20261210_00000032" });
+  expect(beginCalls).toBe(2);
+});
+
 test("mesh computer RPC allowlist exposes the 41 remoteable routes and excludes all /allowances routes", () => {
   expect(MESH_COMPUTER_RPC_ALLOWED_ROUTES.size).toBe(41);
   for (const forbidden of [
