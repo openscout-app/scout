@@ -1330,6 +1330,13 @@ function scoutMatch(profiles: BrowserProfileInfo[], requested: string) {
     && p.directory && !isDedicatedScoutDirectoryName(p.directory));
 }
 
+// Local State can outlive a deleted directory. Neither setup nor repair should reuse it.
+function existingScoutMatch(root: string, profiles: BrowserProfileInfo[], requested: string) {
+  const match = scoutMatch(profiles, requested);
+  return match?.directory && lstatSync(join(root, match.directory), { throwIfNoEntry: false })?.isDirectory()
+    ? match : undefined;
+}
+
 /**
  * Reads only non-secret profile directory + display-name metadata from Chrome's
  * Local State (`profile.last_used` and `profile.info_cache[*].name`). Never reads
@@ -1481,7 +1488,7 @@ export async function ensureScoutChromeProfile(
     scoutProfileDirectory: targetDir,
     platform,
   });
-  const matchedExisting = scoutMatch(existingRegular, targetDir);
+  const matchedExisting = existingScoutMatch(chromeUserDataDir, existingRegular, targetDir);
 
   if (matchedExisting?.directory) {
     const safeMatchedDir = assertRegularProfileDirectorySafe(chromeUserDataDir, matchedExisting.directory, platform);
@@ -1973,7 +1980,7 @@ export function buildScoutBrowserContextScript(origin: string, context: ScoutBro
 
 export type ScoutProfileSetupStep = {
   id: "chrome" | "profile" | "bridge" | "extension" | "files" | "access";
-  status: "ok" | "created" | "would_create" | "missing" | "not_set_up" | "optional" | "failed";
+  status: "ok" | "created" | "would_create" | "missing" | "not_set_up" | "disconnected" | "optional" | "failed";
   detail: string;
   /** What to do when this step is not ok. */
   next?: string;
@@ -1989,7 +1996,7 @@ export type ScoutNativeBrowserAdapter = BrowserAdapter & {
     steps: ScoutProfileSetupStep[];
   }>;
   /** Opens a window of the given Scout profile in normal Chrome (no URL, no foreign user data folder). */
-  openScoutProfileWindow(profileDirectory?: string): Promise<void>;
+  openScoutProfileWindow(profileDirectory?: string, purpose?: "setup" | "resume"): Promise<void>;
 };
 
 export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptions = {}): ScoutNativeBrowserAdapter {
@@ -3030,7 +3037,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
       try {
         const profiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory: requested, platform });
-        const existing = scoutMatch(profiles, requested);
+        const existing = existingScoutMatch(chromeUserDataDir, profiles, requested);
         if (existing?.directory) {
           steps.push({ id: "profile", status: "ok", detail: `Found Chrome profile '${existing.name}' (${existing.directory}).` });
           return { profileDirectory: existing.directory, steps };
@@ -3054,13 +3061,19 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       return { profileDirectory: requested, steps };
     },
 
-    async openScoutProfileWindow(profileDirectory?: string): Promise<void> {
+    async openScoutProfileWindow(profileDirectory?: string, purpose = "setup"): Promise<void> {
       const directory = profileDirectory?.trim() || scoutProfileDirectory;
       if (!isDedicatedScoutDirectoryName(directory)
         && scoutMatch(await readRegularChromeProfiles(chromeUserDataDir, { platform }), "Scout")?.directory !== directory) {
         throw new Error(`Refusing to open '${directory}': not a Scout profile folder.`);
       }
-      const settings = "chrome://extensions/";
+      // Recheck after waiting for the worker. Chrome would create a missing directory.
+      if (!lstatSync(assertRegularProfileDirectorySafe(chromeUserDataDir, directory, platform),
+          { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error("The Scout profile directory is missing.");
+      }
+      // Wake an existing profile without passing the requested URL before the role handshake.
+      const settings = purpose === "resume" ? "about:blank" : "chrome://extensions/";
       if (!options.openRegularUrl) return launchRegularWindow(settings, directory);
       await options.openRegularUrl(settings, { profileDirectory: directory, profileScope: "scout-scoped" });
     },
