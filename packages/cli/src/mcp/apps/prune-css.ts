@@ -17,7 +17,7 @@
  *
  * Classes inside `:not()`, `:is()`, `:has()` and other functional pseudo
  * classes are not required, so those rules stay. Comments stay with the rules
- * that follow them. Unused Scout theme colors can be dropped after pruning the selectors.
+ * that follow them. Kept rules keep their original text.
  */
 
 type CssNode =
@@ -250,16 +250,5 @@ function pruneKeyframes(nodes: CssNode[]): CssNode[] {
 /** Returns `css` without the rules that `script` can never match. */
 export function pruneCss(css: string, script: string): string {
   const { nodes, tail } = parse(css);
-  const kept = pruneKeyframes(prune(nodes, classUsage(script)));
-  // cardCss emits the same color names for light and dark. A surviving CSS
-  // reference needs both. Keep the full palette if JS accesses it dynamically.
-  if (!script.includes("--c-")) {
-    const colors = new Set(Array.from(print(kept).matchAll(/var\(\s*(--c-[\w-]+)/g), m => m[1]));
-    for (const node of kept) {
-      if (node.kind !== "rule" || !node.prelude.startsWith(":root")) continue;
-      node.block = node.block.replace(/(--c-[\w-]+):var\(--color-[^;{}]+\);/g,
-        (declaration, name) => colors.has(name) ? declaration : "");
-    }
-  }
-  return print(kept) + tail;
+  return print(pruneKeyframes(prune(nodes, classUsage(script)))) + tail;
 }

@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { cardThemeCss } from "./card-css";
 import { classUsage, pruneCss, requiredClasses } from "./prune-css";
+
+test("card colors follow the retained styles and client script in both themes", () => {
+  const script = 'element.className = "kept"; element.style.color = "var(--c-warn)"';
+  const rules = pruneCss(".kept{color:var(--c-muted)}.unused{color:var(--c-bad)}", script);
+  const theme = cardThemeCss(rules + script);
+  expect(theme.match(/--c-muted:var\(--color-text-secondary,/g)).toHaveLength(2);
+  expect(theme.match(/--c-warn:var\(--color-text-warning,/g)).toHaveLength(2);
+  expect(theme).not.toContain("--c-bad:");
+});
 
 describe("requiredClasses", () => {
   test("collects every class outside functional pseudo classes and attribute selectors", () => {
@@ -45,17 +55,6 @@ html, body { color: var(--ink); }
     expect(out).toContain(".ledger-row {\n  display: grid;\n}");
     expect(out).toContain("[hidden] { display: none !important; }");
     expect(out).not.toContain("cp-shell");
-  });
-
-  test("keeps both themes for referenced colors and drops unused card colors", () => {
-    const light = ":root{--c-ink:var(--color-text,black);--c-ok:var(--color-success,green);}";
-    const dark = ':root[data-theme="dark"]{--c-ink:var(--color-text,white);--c-ok:var(--color-success,lime);}';
-    const css = light + dark + "body{color:var( --c-ink)}.done{color:var(--c-ok)}";
-    const out = pruneCss(css, "");
-    expect(out).toContain("--c-ink:var(--color-text,black)");
-    expect(out).toContain("--c-ink:var(--color-text,white)");
-    expect(out).not.toContain("--c-ok");
-    expect(pruneCss(css, 'prefix = "--c-"')).toContain(light + dark);
   });
 
   test("keeps only the matching selectors of a list", () => {

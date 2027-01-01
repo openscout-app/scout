@@ -17,6 +17,8 @@ export type ScoutProfileSetupReport = {
   dryRun: boolean;
   profileDirectory: string;
   steps: ScoutProfileSetupStep[];
+  /** Diagnostic only. A live role is required even when we saw it before. */
+  lastScoutHelloAt?: number;
   /** The first thing to do, when not ok. */
   next?: string;
   /** True when this run opened a Scout profile window for the operator. */
@@ -42,7 +44,10 @@ export async function setupScoutChromeProfile(args: {
   profile?: string;
   extensionDir?: string;
   extensionError?: string;
-  /** Implicit preparation never creates a profile or opens a window. */
+  /** An open may wait for the worker. Only a foreground open may wake an existing profile. */
+  resume?: "wait" | "wake";
+  /** Explicit setup after removal. Never used for automatic recovery. */
+  repair?: boolean;
   background?: boolean;
   /** Personal setup only prepares the bridge and bundle, never profile state. */
   personal?: boolean;
@@ -70,7 +75,13 @@ export async function setupScoutChromeProfile(args: {
   const personal = args.background && args.personal;
   const paired = () => bridge.connections.includes(personal ? "chrome-personal" : "chrome-scout");
   // A role is sufficient for companion control, never proof of a specific folder.
-  const prepared = await args.native.prepareScoutProfile({ dryRun: dryRun || args.background || paired(), profile: args.profile });
+  const repair = args.repair && !args.background;
+  // A failed retry must not erase the evidence that put this request on the reconnect path.
+  const initialHello = bridge.lastScoutHelloAt;
+  const seen = !repair && !personal && !args.bridgeUrl && !!initialHello;
+  const prepared = await args.native.prepareScoutProfile({
+    dryRun: dryRun || args.background || paired() || seen, profile: args.profile,
+  });
   const steps = personal ? prepared.steps.filter(s => s.id !== "profile") : prepared.steps;
   const access = steps.find(s => s.id === "access");
   const profile = steps.find(s => s.id === "profile");
@@ -87,20 +98,56 @@ export async function setupScoutChromeProfile(args: {
       }
     }
     if (profile?.status === "created") autoFixed.push(profile.detail);
-    const blocking = steps.find(s => s.id !== "access" && ["failed", "missing", "not_set_up"].includes(s.status))
+    const lastScoutHelloAt = bridge.lastScoutHelloAt ?? initialHello;
+    const blocking = steps.find(s => s.id !== "access" && ["failed", "missing", "not_set_up", "disconnected"].includes(s.status))
       ?? steps.find(s => s.status === "failed");
     return {
       ok: !blocking, dryRun, autoFixed, steps: steps.map(({ next, ...step }) => step), profileDirectory: personal ? "Personal (folder unverified)" : prepared.profileDirectory,
+      ...(defaultRole && !personal && lastScoutHelloAt ? { lastScoutHelloAt } : {}),
       ...(blocking?.next ? { next: blocking.next } : {}),
       ...(openedWindow ? { openedWindow } : {}),
     };
   };
   if (profile?.status === "failed") return finish();
+  // Startup can win the race with the worker's 2s reconnect. Wait one retry plus
+  // two bridge probes before dispatch. Never repeat the user's command.
+  const waitForRole = async () => {
+    const deadline = Date.now() + 2500;
+    while (!paired() && bridge.running && !unassigned() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(250, deadline - Date.now())));
+      bridge = await args.companion.bridgeState();
+    }
+  };
+  const resume = !dryRun && defaultRole && !personal && !paired() && !unassigned() && bridge.running
+    && (!args.background || args.resume);
+  if (resume && (seen || autoFixed.length)) {
+    await waitForRole();
+    if ((!args.background || args.resume === "wake") && seen && !paired() && !unassigned() && bridge.running && profile?.status === "ok" && !access
+        && !steps.some(step => step.id === "chrome" && step.status === "missing")) {
+      try {
+        await args.native.openScoutProfileWindow(prepared.profileDirectory, "resume");
+        openedWindow = true;
+        await waitForRole();
+      } catch (error) { args.guide?.("Could not reopen the Scout profile. " + String(error)); }
+    }
+    if (paired()) autoFixed.push("Reconnected to the Scout Chrome profile.");
+  }
   const endpoint = args.bridgeUrl ?? "http://127.0.0.1:4321";
   steps.push(bridge.running
     ? { id: "bridge", status: "ok", detail: `Bridge answering at ${endpoint}.` }
     : { id: "bridge", status: "missing", detail: `No healthy Companion bridge at ${endpoint}. ${bridgeError}`.trim(),
         next: args.bridgeUrl ? "Check the configured Companion bridge." : "Start Scout Computer to restore the local bridge." });
+  // A missing socket does not establish that the extension is uninstalled. When
+  // inventory is unavailable never guess the folder from an earlier role.
+  if (!personal && defaultRole && !paired() && !unassigned() && (seen || (!repair && !!access && (dryRun || args.background)) || !bridge.running)) {
+    steps.push({ id: "extension", status: "disconnected",
+      detail: seen ? "Previously connected to the Scout profile. Waiting for Chrome."
+        : "No live Scout connection. Installation status is unknown.",
+      next: "Open the existing Scout profile in Chrome and check that Scout Browser Companion is enabled. Its saved role reconnects automatically."
+        + " If you removed the profile or extension, run `scout browser setup --repair`." });
+    return finish();
+  }
+
   let folder = args.extensionDir && resolve(args.extensionDir);
   let store: string | undefined;
   let extensionError = args.extensionError;
