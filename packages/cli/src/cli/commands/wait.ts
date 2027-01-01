@@ -25,7 +25,7 @@ import {
   formatTargetHarnessError,
   type ScoutErrorOrigin,
 } from "../../lib/core/broker/broker-capability.ts";
-import { waitingDetailLines, waitingNextStep } from "../../lib/waiting-guidance.ts";
+import { refusalDetailLines, waitingDetailLines, waitingNextStep } from "../../lib/waiting-guidance.ts";
 import { waitForWorkRun } from "./work.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
@@ -279,7 +279,7 @@ export function renderWaitCommandResult(result: ScoutWaitCommandResult): string 
     `Invocation: ${result.invocationId}`,
     result.flight ? `Flight: ${result.flight.id}` : null,
     result.flight ? `State: ${result.flight.state}` : null,
-    ...(result.flight ? waitingDetailLines(result.flight) : []),
+    ...(result.flight ? [...waitingDetailLines(result.flight), ...refusalDetailLines(result.flight)] : []),
     `Resolved: ${result.resolution.kind}`,
     result.resolution.messageId ? `Message: ${result.resolution.messageId}` : null,
     result.resolution.bindingRef ? `Ref: ref:${result.resolution.bindingRef}` : null,

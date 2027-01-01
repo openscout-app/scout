@@ -1,10 +1,12 @@
 import {
   completionReply,
+  flightPermissionRefusals,
   flightPermissionRequest,
   flightWaitingOn,
   parseReplyWaitingOn,
   taskReadyOf,
   type CollaborationRecord,
+  type FlightPermissionRefusal,
   type FlightRecord,
   type FlightWaitingOn,
   type MessageRecord,
@@ -189,4 +191,21 @@ export function holdBlockedFlight(previous: FlightRecord | undefined, next: Flig
   const { resultReply: _result, failureStage: _failure, ...metadata } = next.metadata ?? {};
   return { ...next, state: "waiting", completedAt: undefined, output: undefined, error: undefined,
     summary: previous.summary, metadata: { ...metadata, waitingOn } };
+}
+
+/** One entry per tool, refuser and reason. */
+export const sameFlightRefusal = (a: FlightPermissionRefusal, b: FlightPermissionRefusal) =>
+  a.tool === b.tool && a.refusedBy === b.refusedBy && a.reason === b.reason;
+
+/** A status update built from an older copy of the flight must not erase a refusal recorded meanwhile. */
+export function keepFlightRefusals(previous: FlightRecord | undefined, next: FlightRecord): FlightRecord {
+  const before = flightPermissionRefusals(previous);
+  if (!before.length || next.metadata?.permissionRefusals === previous?.metadata?.permissionRefusals) return next;
+  const merged = flightPermissionRefusals(next);
+  for (const entry of before) {
+    const index = merged.findIndex((other) => sameFlightRefusal(entry, other));
+    if (index < 0) merged.push(entry);
+    else if (entry.count > merged[index]!.count) merged[index] = entry;
+  }
+  return { ...next, metadata: { ...next.metadata, permissionRefusals: merged } };
 }

@@ -136,6 +136,17 @@ export type MeshKeyHeldInput = {
   inUseKeyId: string;
 };
 
+/** A call refused in a session with no dialog of its own (`permissionRefusalNotice`). */
+export type PermissionRefusedInput = {
+  text: string;
+  agentId: string;
+  sessionId: string;
+  refusedBy: "rule" | "scout";
+  projectRoot?: string;
+  flightId?: string;
+  requestId?: string;
+};
+
 export type BrokerOperatorAttentionServiceOptions = {
   publishEphemeralEvent?: (event: ControlEvent) => void;
   permissionAlertState?: (id: string) => PermissionAlertState;
@@ -251,6 +262,53 @@ export class BrokerOperatorAttentionService {
         inUseKeyId: input.inUseKeyId,
         itemId: `mesh-key-held:${input.heldKeyId}`,
       },
+    });
+  }
+
+  /**
+   * A session with no dialog was refused a call. One durable line for the
+   * operator, and a quiet push: nothing waits on an answer any more.
+   */
+  async recordPermissionRefused(input: PermissionRefusedInput): Promise<void> {
+    await this.options.ensureBrokerActorForDelivery(this.options.operatorActorId);
+    const conversation = await this.options.ensureBrokerDeliveryConversation({
+      requesterId: this.options.systemActorId,
+      channel: "system",
+    });
+    const messageId = this.options.createId("msg");
+    await this.options.postConversationMessage({
+      id: messageId,
+      conversationId: conversation.id,
+      actorId: this.options.systemActorId,
+      originNodeId: this.options.nodeId,
+      class: "system",
+      body: input.text,
+      audience: {
+        notify: [this.options.operatorActorId],
+        reason: "mention",
+      },
+      visibility: this.options.messageVisibilityForConversation(conversation),
+      policy: "durable",
+      createdAt: this.now(),
+      metadata: {
+        source: "broker",
+        operatorAttention: "permission_refused",
+        agentId: input.agentId,
+        sessionId: input.sessionId,
+        refusedBy: input.refusedBy,
+        ...(input.flightId ? { flightId: input.flightId } : {}),
+        ...(input.requestId ? { requestId: input.requestId } : {}),
+        itemId: `permission-refused:${messageId}`,
+      },
+    });
+    this.queueOperatorSignal({
+      signal: { kind: "notify", blocking: false, replyExpectation: "none" },
+      messageId,
+      conversationId: conversation.id,
+      requesterId: input.agentId,
+      requesterNodeId: this.options.nodeId,
+      body: input.text,
+      ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
     });
   }
 
