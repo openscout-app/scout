@@ -136,8 +136,8 @@ written in core files. New ones belong in a harness adapter.
 On macOS and Linux, wrap heavy foreground builds in the same per-user queue.
 Use `--land` for a final local gate. It takes the next free slot ahead of ordinary
 builds. After ten minutes ordinary waiters get the same priority, oldest first.
-On macOS the next job also waits, for up to ten minutes, while the kernel reports
-low memory.
+On macOS the next job also waits, for up to 60 seconds, while the kernel reports
+critical memory pressure, without blocking `--land` priority.
 
 ```bash
 python3 scripts/build-queue.py -- bun run check
