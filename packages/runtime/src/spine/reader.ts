@@ -34,7 +34,7 @@ import { changesPageJson, SpineWireChange, type SpineWirePage } from "./wire-cha
 
 const MAX_SAFE_SQLITE_INT = 9007199254740991;
 const DEFAULT_POOL_SIZE = 2;
-/** Shared change pages kept for the current head. Each holds at most SPINE_MAX_PAGE_BYTES of JSON. */
+/** Shared change pages kept for the current head. Larger pages are served without caching. */
 const MAX_SHARED_WIRE_PAGES = 4;
 
 export const SPINE_CHANGES_LOG_SQL = "SELECT seq, ts, coll, id, rev, op FROM log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
@@ -164,10 +164,10 @@ function clampLimit(limit?: number): number {
   return Math.min(limit, SPINE_MAX_LIMIT);
 }
 
-function clampMaxBytes(maxBytes?: number): number {
+export function pageByteTarget(maxBytes?: number): number {
   if (maxBytes === undefined) return SPINE_DEFAULT_PAGE_BYTES;
-  if (!Number.isFinite(maxBytes) || maxBytes < 512) throw new SpineError(400, "invalid_cursor", "maxBytes must be at least 512.");
-  return Math.min(Math.floor(maxBytes), SPINE_MAX_PAGE_BYTES);
+  if (!Number.isInteger(maxBytes) || maxBytes < 1) throw new SpineError(400, "invalid_cursor", "maxBytes must be a positive integer.");
+  return Math.min(maxBytes, SPINE_MAX_PAGE_BYTES);
 }
 
 function cleanFilter(filter: Record<string, unknown> = {}): Record<string, string | number | boolean> {
@@ -735,7 +735,7 @@ export class SpineReaderPool {
 
   list(collection: SpineCollection, filter: Record<string, unknown> = {}, options: SpineListOptions = {}): SpineListResult {
     const limit = clampLimit(options.limit);
-    const maxBytes = clampMaxBytes(options.maxBytes);
+    const maxBytes = pageByteTarget(options.maxBytes);
     const built = buildIndexedListQuery(collection, filter, options.before, limit + 1);
 
     return this.withReadTx((db) => {
@@ -758,15 +758,9 @@ export class SpineReaderPool {
 
         const projectedEnvelopeBytes = size(nextItemsPayloadBytes, isTerminal ? null : built.cursorTuple(row));
 
-        if (projectedEnvelopeBytes > maxBytes) {
-          if (items.length === 0) {
-            throw new SpineError(
-              422,
-              "record_too_large",
-              `Single record in "${collection}" exceeds the ${maxBytes}-byte response wire cap (${projectedEnvelopeBytes} bytes).`,
-              { collection, bytes: projectedEnvelopeBytes, maxBytes },
-            );
-          }
+        // A byte target splits batches, never a record. Returning the first
+        // item intact is what lets the next request advance past it.
+        if (items.length > 0 && projectedEnvelopeBytes > maxBytes) {
           hasMore = true;
           break;
         }
@@ -774,7 +768,7 @@ export class SpineReaderPool {
         items.push(item);
         itemsPayloadBytes = nextItemsPayloadBytes;
         lastRow = row;
-        if (items.length === limit) {
+        if (items.length === limit || projectedEnvelopeBytes >= maxBytes) {
           hasMore = !isTerminal;
           break;
         }
@@ -785,23 +779,13 @@ export class SpineReaderPool {
         JSON.stringify({ collection, items, nextCursor, hasMore, head }),
         "utf8",
       );
-      if (actualEnvelopeBytes > maxBytes) {
-        throw new SpineError(
-          422,
-          "record_too_large",
-          `Serialized page for "${collection}" exceeds ${maxBytes}-byte cap (${actualEnvelopeBytes} bytes).`,
-          { collection, bytes: actualEnvelopeBytes, maxBytes },
-        );
-      }
-
       return { head, collection, items, nextCursor, hasMore, bytes: actualEnvelopeBytes };
     });
   }
 
   /**
    * In-process indexed pagination helper for broker internals (`SpineBrokerStore`).
-   * Uses the exact same indexed SQL as `list()` without enforcing the 256 KiB HTTP
-   * wire envelope cap, so oversized records never halt in-process recovery pagination.
+   * Uses the same indexed SQL as `list()` with a row limit only, avoiding HTTP byte accounting.
    */
   listInternal(
     collection: SpineCollection,
@@ -1086,6 +1070,7 @@ export class SpineReaderPool {
         return shared;
       }
       const page = this.readWirePageInTx(db, options, head);
+      if (page.bytes > SPINE_MAX_PAGE_BYTES) return page;
       if (this.wirePages.size >= MAX_SHARED_WIRE_PAGES) this.wirePages.delete(this.wirePages.keys().next().value!);
       this.wirePages.set(key, page);
       return page;
@@ -1094,7 +1079,7 @@ export class SpineReaderPool {
 
   private readWirePageInTx(db: ControlPlaneSqliteDatabase, options: SpineChangesOptions, head: SpineHead): SpineWirePage {
     const limit = clampLimit(options.limit);
-    const maxBytes = clampMaxBytes(options.maxBytes);
+    const maxBytes = pageByteTarget(options.maxBytes);
     assertChangesCursor(options, head);
     const rawRows = db.query<{ seq: number; ts: number; coll: SpineCollection; id: string; rev: number; op: SpineLogOp }>(
       SPINE_CHANGES_LOG_SQL,
@@ -1104,7 +1089,7 @@ export class SpineReaderPool {
     if (hasExtraRow) rawRows.pop();
 
     // Collapse repeated (coll, id) strictly in ascending seq order so
-    // byte-cap truncation never skips any intermediate seq on the next page.
+    // a batch boundary never skips any intermediate seq on the next page.
     const latestByKey = new Map<string, (typeof rawRows)[number]>();
     for (const row of rawRows) {
       const key = `${row.coll}:${row.id}`;
@@ -1132,15 +1117,8 @@ export class SpineReaderPool {
       const entryBytes = Buffer.byteLength(json, "utf8");
       const commaBytes = changes.length > 0 ? 1 : 0;
       const projected = baseWorstBytes + entriesBytes + commaBytes + entryBytes;
-      if (projected > maxBytes) {
-        if (changes.length === 0) {
-          throw new SpineError(
-            422,
-            "record_too_large",
-            `Single change entry at seq ${row.seq} exceeds the ${maxBytes}-byte wire cap (${projected} bytes).`,
-            { seq: row.seq, bytes: projected, maxBytes },
-          );
-        }
+      // As in list(), a change that cannot fit alone still advances the cursor.
+      if (changes.length > 0 && projected > maxBytes) {
         truncatedByBytes = true;
         break;
       }
@@ -1151,7 +1129,6 @@ export class SpineReaderPool {
 
     const lastSeq = truncatedByBytes ? lastIncludedSeq : rawRows.at(-1)?.seq ?? options.after;
     const hasMore = hasExtraRow || truncatedByBytes;
-    // The projection above already held this sum to maxBytes.
     return { head, changes, lastSeq, hasMore, bytes: envelopeBytes(lastSeq, hasMore) + entriesBytes };
   }
 

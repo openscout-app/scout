@@ -126,9 +126,12 @@ describe("Spine changes in wire form", () => {
     expect(first.items).toHaveLength(1);
     expect(first.hasMore).toBe(true);
     expect(first.nextCursor).toBeTruthy();
-    expect(() => reader.list("node", {}, { maxBytes: 512 })).toThrow("Single record");
-    // Both early exit and exception must release the statement for reuse.
-    const rest = reader.list("node", {}, { before: first.nextCursor, limit: 500 });
+    const large = assertAction(db, () => reader.list("node", {}, { maxBytes: 512 }),
+      { statements: 5, rows: 4, bytes: 6000 }, ["unbounded"]);
+    expect(large.items).toEqual(first.items);
+    expect(large.nextCursor).toBe(first.nextCursor);
+    // Stopping after the first large record must release the statement for reuse.
+    const rest = reader.list("node", {}, { before: large.nextCursor, limit: 500 });
     expect(rest.items).toHaveLength(39);
     expect(rest.hasMore).toBe(false);
     expect(rest.nextCursor).toBeNull();

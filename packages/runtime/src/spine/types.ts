@@ -1,5 +1,7 @@
 export const SPINE_SCHEMA_VERSION = 2;
 export const SPINE_INLINE_BODY_LIMIT_BYTES = 64 * 1024;
+// Aim for compact batches for ordinary reads. A single record can exceed
+// either size, so even the largest accepted record stays readable.
 export const SPINE_DEFAULT_PAGE_BYTES = 128 * 1024;
 export const SPINE_MAX_PAGE_BYTES = 256 * 1024;
 export const SPINE_DEFAULT_LIMIT = 100;
@@ -330,6 +332,7 @@ export type SpineCommitResult = {
 export type SpineListOptions = {
   before?: string | null;
   limit?: number;
+  /** Preferred serialized page size. A single item may exceed it. */
   maxBytes?: number;
 };
 
@@ -353,6 +356,7 @@ export type SpineChangesOptions = {
   collections?: readonly SpineCollection[];
   after: number;
   limit?: number;
+  /** Preferred serialized page size. A single item may exceed it. */
   maxBytes?: number;
   storeEpoch?: number;
   storeId?: string;
