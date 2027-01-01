@@ -3031,7 +3031,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       try {
         const profiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory: requested, platform });
         const existing = scoutMatch(profiles, requested);
-        if (existing?.directory) {
+        // Chrome's Local State can outlive a deleted profile.
+        if (existing?.directory && lstatSync(join(chromeUserDataDir, existing.directory), { throwIfNoEntry: false })?.isDirectory()) {
           steps.push({ id: "profile", status: "ok", detail: `Found Chrome profile '${existing.name}' (${existing.directory}).` });
           return { profileDirectory: existing.directory, steps };
         }
@@ -3059,6 +3060,11 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       if (!isDedicatedScoutDirectoryName(directory)
         && scoutMatch(await readRegularChromeProfiles(chromeUserDataDir, { platform }), "Scout")?.directory !== directory) {
         throw new Error(`Refusing to open '${directory}': not a Scout profile folder.`);
+      }
+      // Recheck after waiting for the worker. Chrome would create a missing directory.
+      if (purpose === "resume" && !lstatSync(assertRegularProfileDirectorySafe(chromeUserDataDir, directory, platform),
+          { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error("The Scout profile directory is missing.");
       }
       // Wake an existing profile without passing the requested URL before the role handshake.
       const settings = purpose === "resume" ? "about:blank" : "chrome://extensions/";

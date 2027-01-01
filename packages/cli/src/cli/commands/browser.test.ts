@@ -75,6 +75,9 @@ describe("scout browser CLI", () => {
       expect(process.exitCode).toBe(1);
       expect(JSON.parse(real.lines[0]!)).toMatchObject({ ok: false, dryRun: false });
       expect(seen).toEqual([{ dryRun: true, profile: undefined }, { dryRun: false, profile: "Scout-work" }]);
+      await runBrowserCommand(dry.context, ["setup", "--repair", "--dry-run"], router, run);
+      expect(seen.at(-1)).toMatchObject({ dryRun: true, repair: true });
+      await expect(runBrowserCommand(dry.context, ["open", "--repair"], router, run)).rejects.toThrow("--repair");
     } finally {
       process.exitCode = previousExitCode ?? 0;
     }

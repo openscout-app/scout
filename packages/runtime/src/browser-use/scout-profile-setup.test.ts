@@ -139,6 +139,36 @@ describe("Scout profile setup", () => {
     } finally { f.cleanup(); }
   });
 
+  test("stale inventory cannot wake a deleted directory and only explicit repair restores setup", async () => {
+    const f = fixture();
+    try {
+      writeFileSync(join(f.chromeDir, "Local State"), JSON.stringify({ profile: { info_cache: { "Profile 7": { name: "Scout" } } } }));
+      const staging: boolean[] = [];
+      const options = {
+        native: f.native, companion: companionWith({ browsers: [], lastScoutHelloAt: 123 }),
+        prepareExtension: async (dry: boolean) => { staging.push(dry); return { folder: f.extensionDir }; },
+      };
+      const offline = await setupScoutChromeProfile({ ...options, background: true, repair: true });
+      expect(offline.steps.find(s => s.id === "profile")?.status).toBe("would_create");
+      expect(offline.next).toContain("--repair");
+      await expect(f.native.openScoutProfileWindow("Profile 7", "resume")).rejects.toThrow("missing");
+      expect(staging).toEqual([]);
+      await setupScoutChromeProfile({ ...options, repair: true, dryRun: true });
+      expect(staging).toEqual([true]);
+      expect(f.opened).toEqual([]);
+      expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
+      const repair = await setupScoutChromeProfile({ ...options, repair: true });
+      expect(repair.steps.find(s => s.id === "profile")?.status).toBe("created");
+      expect(repair.ok).toBe(false);
+      expect(staging).toEqual([true, false]);
+      expect(f.opened).toMatchObject([{ url: "chrome://extensions/", profileDirectory: "Scout" }]);
+      expect(existsSync(join(f.chromeDir, "Profile 7"))).toBe(false);
+      const existing = await setupScoutChromeProfile({ ...options, repair: true });
+      expect(existing.steps.find(s => s.id === "profile")?.status).toBe("ok");
+      expect(staging).toEqual([true, false, false]);
+    } finally { f.cleanup(); }
+  });
+
   test("a delayed hello cancels recovery, and a closed verified profile wakes without opening setup", async () => {
     const f = fixture();
     try {

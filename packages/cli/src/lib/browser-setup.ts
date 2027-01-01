@@ -123,7 +123,7 @@ export async function prepareStore(id: string, dryRun: boolean, home = homedir()
 }
 
 export type ScoutProfileSetupRunner = (options: {
-  dryRun: boolean; background?: boolean; personal?: boolean; resume?: "wait" | "wake"; profile?: string; guide?: (message: string) => void;
+  dryRun: boolean; background?: boolean; personal?: boolean; repair?: boolean; resume?: "wait" | "wake"; profile?: string; guide?: (message: string) => void;
 }) => Promise<ScoutProfileSetupReport>;
 
 export const defaultScoutProfileSetup: ScoutProfileSetupRunner = async (options) => {

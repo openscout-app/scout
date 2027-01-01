@@ -46,6 +46,8 @@ export async function setupScoutChromeProfile(args: {
   extensionError?: string;
   /** An open may wait for the worker. Only a foreground open may wake an existing profile. */
   resume?: "wait" | "wake";
+  /** Explicit setup after removal. Never used for automatic recovery. */
+  repair?: boolean;
   background?: boolean;
   /** Personal setup only prepares the bridge and bundle, never profile state. */
   personal?: boolean;
@@ -73,7 +75,8 @@ export async function setupScoutChromeProfile(args: {
   const personal = args.background && args.personal;
   const paired = () => bridge.connections.includes(personal ? "chrome-personal" : "chrome-scout");
   // A role is sufficient for companion control, never proof of a specific folder.
-  const seen = !personal && !args.bridgeUrl && !!bridge.lastScoutHelloAt;
+  const repair = args.repair && !args.background;
+  const seen = !repair && !personal && !args.bridgeUrl && !!bridge.lastScoutHelloAt;
   const prepared = await args.native.prepareScoutProfile({
     dryRun: dryRun || args.background || paired() || seen, profile: args.profile,
   });
@@ -133,11 +136,12 @@ export async function setupScoutChromeProfile(args: {
         next: args.bridgeUrl ? "Check the configured Companion bridge." : "Start Scout Computer to restore the local bridge." });
   // A missing socket does not establish that the extension is uninstalled. When
   // inventory is unavailable never guess the folder from an earlier role.
-  if (!personal && defaultRole && !paired() && !unassigned() && (seen || (!!access && (dryRun || args.background)) || !bridge.running)) {
+  if (!personal && defaultRole && !paired() && !unassigned() && (seen || (!repair && !!access && (dryRun || args.background)) || !bridge.running)) {
     steps.push({ id: "extension", status: "disconnected",
       detail: seen ? "Previously connected to the Scout profile. Waiting for Chrome."
         : "No live Scout connection. Installation status is unknown.",
-      next: "Open the existing Scout profile in Chrome and check that Scout Browser Companion is enabled. Its saved role reconnects automatically." });
+      next: "Open the existing Scout profile in Chrome and check that Scout Browser Companion is enabled. Its saved role reconnects automatically."
+        + " If you removed the profile or extension, run `scout browser setup --repair`." });
     return finish();
   }
 
