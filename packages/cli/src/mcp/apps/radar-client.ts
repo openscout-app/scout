@@ -1,3 +1,4 @@
+import { reviewPermission } from "./permission-review.ts";
 import { radarDeliveryLabel } from "../../lib/radar-delivery.ts";
 import type { ObservedSessionDelivery } from "@openscout/protocol";
 import { humanText, newWords, placeOf } from "./brief-text.ts";
@@ -99,10 +100,25 @@ async function peek(ref: string, host: string | null, force: boolean): Promise<v
   card.render();
 }
 
+let reviewing = false;
+let reviewNote: { brief: Brief; text: string } | null = null;
+
+async function review(brief: Brief) {
+  const sessionId = brief.identity?.nativeSessionId;
+  if (!sessionId || reviewing) return;
+  reviewing = true;
+  reviewNote = null;
+  card.render();
+  reviewNote = { brief, text: await reviewPermission(card, { sessionId }) };
+  reviewing = false;
+  card.render();
+}
+
 function act(key: string): void {
   const sep = key.indexOf(":"), verb = sep < 0 ? key : key.slice(0, sep), arg = sep < 0 ? "" : key.slice(sep + 1);
   card.linkFallback = null;
-  if (verb === "mode") void snap(arg === "fleet" || arg === "hosts" || arg === "local" ? arg : mode);
+  if (verb === "review" && view?.kind === "session" && !view.host) void review(view.brief);
+  else if (verb === "mode") void snap(arg === "fleet" || arg === "hosts" || arg === "local" ? arg : mode);
   else if (verb === "row" || verb === "host") {
     openKey = openKey === arg ? null : arg; detail = null; card.render();
     if (verb === "row" && openKey && view.kind === "radar" && !view.sweep && card.can("tools")) {
@@ -165,9 +181,12 @@ function drawBrief(d: Omit<BriefBody, "open" | "build" | "actions"> & { path?: s
   const refresh = d.reload && card.can("tools") ? ctrl(d.reload, d.loading ? "Refreshing session" : "Refresh session", "r-icon", SPIN, ` title="Refresh" aria-busy="${Boolean(d.loading)}"`)
     : d.askPeek && card.can("message") ? ctrl(d.askPeek, "Peek in chat", "sb-act", "Peek in chat") : "";
   const open = card.web && d.path ? ctrl(`open:${d.path}`, "Open session", "sb-act sb-go", `Open session ${ARROW}`) : "";
-  const body = briefBody({ ...d, open: detail, build: buildTag(), actions: refresh + open });
+  const canReview = view?.kind === "session" && !view.host && d.brief?.activity?.state === "waiting_for_approval"
+    && d.brief.identity?.nativeSessionId && card.can("tools");
+  const prompt = canReview ? ctrl("review", "Review permission", "sb-act sb-go", reviewing ? "Opening…" : "Review permission") : "";
+  const body = briefBody({ ...d, open: detail, build: buildTag(), actions: prompt + refresh + open });
   detailShown = body.open;
-  return body.html;
+  return body.html + (canReview && reviewNote && reviewNote.brief === d.brief ? `<p role="status">${esc(reviewNote.text)}</p>` : "");
 }
 
 function drawRow(s: Session, v: Extract<View, { kind: "radar" }>): string {
