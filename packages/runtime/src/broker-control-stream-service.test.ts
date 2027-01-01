@@ -94,6 +94,8 @@ function createService(input: {
   messages?: MessageRecord[];
   invocations?: InvocationRequest[];
   presenceSnapshot?: ControlEvent[];
+  heartbeatMs?: number;
+  feedHead?: import("./broker-control-stream-service.js").BrokerControlStreamServiceDeps["feedHead"];
 } = {}) {
   const deliveries = new Map((input.deliveries ?? []).map((item) => [item.id, item]));
   const messages = new Map((input.messages ?? []).map((item) => [item.id, item]));
@@ -101,6 +103,8 @@ function createService(input: {
   const enqueuedEvents: ControlEvent[] = [];
   const service = new BrokerControlStreamService({
     enqueueEvent: (event) => enqueuedEvents.push(event),
+    heartbeatMs: input.heartbeatMs,
+    feedHead: input.feedHead,
     findDeliveryById: (deliveryId) => deliveries.get(deliveryId),
     listDeliveries: (options) => [...deliveries.values()]
       .filter(item => !options.targetId || item.targetId === options.targetId)
@@ -113,6 +117,83 @@ function createService(input: {
   });
   return { enqueuedEvents, service };
 }
+
+test("reaction coverage is opt-in, per connection, content-free and follows the transport heartbeat", () => {
+  const head = { storeId: "local", storeEpoch: 3, seq: 23 };
+  let reads = 0, watchers = 0;
+  let changed!: (seq: number) => void;
+  const { service, enqueuedEvents } = createService({
+    heartbeatMs: 71,
+    feedHead: {
+      read() { reads++; return head; },
+      subscribe(listener) { watchers++; changed = listener; return () => { watchers--; }; },
+    },
+  });
+  const open = (reactions: boolean) => {
+    const request = new FakeRequest();
+    const response = new FakeResponse();
+    service.addEventStream({ request: request as never, response: response as never, hello: {}, allowReactions: reactions ? () => true : undefined });
+    const updates = () => response.body().split("\n\n")
+      .filter(frame => frame.startsWith("event: reaction."))
+      .map(frame => [frame.split("\n")[0], JSON.parse(frame.split("data: ")[1]!)]);
+    return { request, updates, response };
+  };
+  const ordinary = open(false);
+  expect([reads, watchers]).toEqual([0, 0]);
+  const first = open(true);
+  service.reactionCommitted("a");
+  const second = open(true);
+  service.reactionCommitted("b");
+  first.request.emit("close");
+  changed(24);
+  service.streamKeepAlive();
+  expect([reads, watchers]).toEqual([1, 1]);
+  expect(ordinary.updates()).toEqual([]);
+  expect(ordinary.response.body()).toContain(": keepalive");
+  expect(first.updates()).toEqual([
+    ["event: reaction.coverage", { sequence: 0, heartbeatMs: 71, head }],
+    ["event: reaction.changed", { channelId: "a", sequence: 1 }],
+    ["event: reaction.changed", { channelId: "b", sequence: 2 }],
+  ]);
+  expect(second.updates()).toEqual([
+    ["event: reaction.coverage", { sequence: 0, heartbeatMs: 71, head }],
+    ["event: reaction.changed", { channelId: "b", sequence: 1 }],
+    ["event: reaction.coverage", { sequence: 1, heartbeatMs: 71, head: { ...head, seq: 24 } }],
+  ]);
+  second.request.emit("close");
+  expect(watchers).toBe(0);
+  open(true);
+  expect([reads, watchers]).toEqual([2, 1]);
+  service.closeAll();
+  expect(watchers).toBe(0);
+  service.reactionCommitted("c");
+  expect(second.updates()).toHaveLength(3);
+  expect(enqueuedEvents).toEqual([]);
+});
+
+test("restricting access stops reaction updates and releases the writer immediately", () => {
+  for (const trigger of ["heartbeat", "commit"]) {
+    let allowed = true, watches = 0;
+    const { service } = createService({
+      heartbeatMs: 100,
+      feedHead: {
+        read: () => ({ storeId: "local", storeEpoch: 1, seq: 2 }),
+        subscribe() { watches++; return () => { watches--; }; },
+      },
+    });
+    const response = new FakeResponse();
+    service.addEventStream({
+      request: new FakeRequest() as never, response: response as never, hello: {}, allowReactions: () => allowed,
+    });
+    expect(watches).toBe(1);
+    const before = response.body();
+    allowed = false;
+    if (trigger === "heartbeat") service.streamKeepAlive();
+    else service.reactionCommitted("private");
+    expect(response.body()).toBe(before);
+    expect([watches, service.clientCount]).toEqual([0, 0]);
+  }
+});
 
 function presenceEvent(agentId: string): ControlEvent {
   return {

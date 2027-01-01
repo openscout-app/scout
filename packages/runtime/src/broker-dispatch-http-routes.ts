@@ -139,6 +139,10 @@ export async function handleInvocationReadRoute(ctx: BrokerRouteContext): Promis
       request,
       response,
       hello: { nodeId, meshId },
+      allowReactions: url.searchParams.get("reactions") === "1"
+        ? () => (ctx.access.principal?.kind === "local_process" || ctx.access.principal?.kind === "local_operator")
+          && !ctx.access.restricted()
+        : undefined,
     });
     return true;
   }
