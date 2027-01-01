@@ -979,6 +979,7 @@ export class SpineWriter {
   private readonly storeId: string;
   private readonly storeEpoch: number;
   private readonly listeners = new Set<SpineHeadListener>();
+  private readonly conversationListeners = new Set<(ids: ReadonlySet<string>) => void>();
   /** Resume cursor of the delivery retention walk; `after` is null at the start of a walk. */
   private deliveryRetentionCursor: { after: { updatedAt: number; id: string } | null; restartAt: number } = { after: null, restartAt: 0 };
   private receiptCompactionCursor: { after: SpineReceiptCompactionCursor | null; restartAt: number } = { after: null, restartAt: 0 };
@@ -1146,6 +1147,13 @@ export class SpineWriter {
       Math.max(current, watermark.committedEndExclusive),
       Date.now(),
     );
+  }
+
+  /** Local invalidations for conversation visibility and message tails.
+   * Export neither contents nor a permission decision to subscribers. */
+  subscribeConversationChanges(listener: (ids: ReadonlySet<string>) => void): () => void {
+    this.conversationListeners.add(listener);
+    return () => { this.conversationListeners.delete(listener); };
   }
 
   subscribeHead(listener: SpineHeadListener): () => void {
@@ -1332,16 +1340,29 @@ export class SpineWriter {
       throw error;
     }
 
-    if (highestNewSeq !== null && this.flightListeners.size) {
-      for (const [index, result] of results.entries()) {
-        const command = commands[index]!;
-        if (result.replayed || command.op !== "flight.put") continue;
-        for (const send of this.flightListeners) {
-          try { send(command.record.invocationId); } catch { /* a subscriber cannot undo a commit */ }
+    if (highestNewSeq !== null) {
+      this.notifyHead(highestNewSeq);
+      if (this.conversationListeners.size || this.flightListeners.size) {
+        let ids: Set<string> | undefined;
+        for (const [index, result] of results.entries()) {
+          if (result.replayed) continue;
+          const command = commands[index]!;
+          if (command.op === "flight.put") {
+            for (const send of this.flightListeners) {
+              try { send(command.record.invocationId); } catch { /* a subscriber cannot undo a commit */ }
+            }
+          }
+          if (!this.conversationListeners.size) continue;
+          if (command.op === "conversation.put") (ids ??= new Set()).add(command.record.id);
+          if (command.op === "message.post") (ids ??= new Set()).add(command.record.conversationId);
+        }
+        if (ids) {
+          for (const listener of this.conversationListeners) {
+            try { listener(ids); } catch { /* subscribers cannot fail a committed write */ }
+          }
         }
       }
     }
-    if (highestNewSeq !== null) this.notifyHead(highestNewSeq);
     return results;
   }
 
@@ -1662,6 +1683,7 @@ export class SpineWriter {
     this.closed = true;
     this.flightListeners.clear();
     this.listeners.clear();
+    this.conversationListeners.clear();
     optimizeSqliteStatistics(this.db, "close");
     this.db.close?.();
   }

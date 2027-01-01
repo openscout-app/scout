@@ -2166,15 +2166,6 @@ if (runtimeCatalogRefreshMs > 0) {
 void runtimeCatalogService.read();
 let shuttingDown = false;
 const sseKeepAliveIntervalMs = Number.parseInt(process.env.OPENSCOUT_SSE_KEEPALIVE_MS ?? "15000", 10);
-const workScheduleHead = sseKeepAliveIntervalMs > 0 ? new WorkScheduleHead(sseKeepAliveIntervalMs) : undefined;
-if (workScheduleHead) {
-  spineBridge.kernel.writer.subscribeFlightChanges(invocationId => {
-    // The writer fires only after COMMIT. An evicted invocation may still
-    // belong to a plan. Invalidate conservatively without a history read.
-    const invocation = runtime.peek().invocations[invocationId];
-    if (!invocation || invocation.metadata?.workPlanRunId) workScheduleHead.changed();
-  });
-}
 // Presence observation cadence. The TTL is sized at three missed samples, so a
 // dropped sample never flaps an agent out of freshness.
 const presenceSampleIntervalMs = Number.parseInt(process.env.OPENSCOUT_PRESENCE_SAMPLE_MS ?? "30000", 10);
@@ -2347,6 +2338,15 @@ function startPresenceSampling(): void {
   setInterval(samplePresenceSafely, presenceSampleIntervalMs).unref();
 }
 
+const workScheduleHead = sseKeepAliveIntervalMs > 0 ? new WorkScheduleHead(sseKeepAliveIntervalMs) : undefined;
+if (workScheduleHead) {
+  spineBridge.kernel.writer.subscribeFlightChanges(invocationId => {
+    // The writer fires only after COMMIT. An evicted invocation may still
+    // belong to a plan. Invalidate conservatively without a history read.
+    const invocation = runtime.peek().invocations[invocationId];
+    if (!invocation || invocation.metadata?.workPlanRunId) workScheduleHead.changed();
+  });
+}
 if (sseKeepAliveIntervalMs > 0) {
   setInterval(() => {
     controlStreams.streamKeepAlive();
@@ -9110,13 +9110,17 @@ const routeRequest = createBrokerHttpRouter({
         method: "POST", signal, redirect: "error", headers: { "content-type": "application/json" }, body,
       });
     },
-    messages: async (conversationId, remote) => {
-      const visible = () => !remote || isLocalSharedConversation(
-        spineBridge.kernel.reader.get("conversation", conversationId).record, nodeId);
-      if (!visible()) return;
-      const rows = await brokerService.readMessages?.({ conversationId, limit: 6, since: Date.now() - 172800000 });
-      if (!visible()) return;
-      return rows?.filter(row => !remote || row.originNodeId === nodeId);
+    conversations: {
+      subscribe: changed => spineBridge.kernel.writer.subscribeConversationChanges(changed),
+      read: (conversationId, remote) => {
+        if (remote && !isLocalSharedConversation(
+          spineBridge.kernel.reader.get("conversation", conversationId).record, nodeId)) return;
+        // The viewer selected one exact conversation. Do not merge aliases
+        // or scan the runtime roster. Keep its existing two-day preview.
+        const since = Date.now() - 2 * 24 * 60 * 60 * 1000;
+        const rows = journal.listMessages({ conversationId, limit: 6, since });
+        return rows.filter(row => !remote || row.originNodeId === nodeId);
+      },
     },
   }),
   meshPeerLinks: {

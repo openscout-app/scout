@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, writeFile, rename, link, symlink, rm, mkdir, unlink } from "node:fs/promises";
+import { mkdtemp, writeFile, rename, link, symlink, rm, mkdir, unlink, open } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SessionFiles } from "./file-stream.js";
@@ -39,7 +39,7 @@ test("snapshots follow replacements and recreation, stop on cancellation and ref
   const root = await mkdtemp(join(tmpdir(), "file-stream-"));
   const abort = new AbortController();
   const files = new SessionFiles(root, "codex", "id");
-  const watch = (path: string) => files.watch(path, abort.signal, 10);
+  const watch = (path: string) => files.watch(path, abort.signal);
   const observe = (path: string) => files.observe({path, state: "modified", lastTouchedAt: 1});
   const file = join(root, "a.ts");
   try {
@@ -98,4 +98,43 @@ test("Codex file changes fan out by observed path, including result-only edits",
     .toMatchObject([{ path: "a.ts", preview: "+alpha" }, { path: "b.ts", preview: "+beta" }]);
   expect(files.files.size).toBe(4);
   expect(files.projectBatch({ ...e, sessionId: "wrong" })).toHaveLength(0);
+});
+
+test("shared watches follow created and replaced parent directories without discovering other files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "follow-source-"));
+  const left = new AbortController(), right = new AbortController();
+  const files = new SessionFiles(root, "codex", "id");
+  const name = "src/own.ts";
+  const file = join(root, name);
+  files.observe({ path: name, lastTouchedAt: 1, state: "modified" });
+  const a = files.watch(name, left.signal), b = files.watch(name, right.signal);
+  try {
+    expect((await a.next()).value).toMatchObject({ type: "missing" });
+    expect((await b.next()).value).toMatchObject({ type: "missing" });
+    await mkdir(join(root, "src"));
+    await writeFile(join(root, "src", "sibling.ts"), "unrelated");
+    await writeFile(file, "one");
+    expect((await a.next()).value).toMatchObject({ text: "one" });
+    expect((await b.next()).value).toMatchObject({ text: "one" });
+    const waiting = a.next();
+    left.abort();
+    expect((await waiting).done).toBe(true);
+    await rename(join(root, "src"), join(root, "old"));
+    await mkdir(join(root, "src"));
+    await writeFile(file, "two");
+    expect((await b.next()).value).toMatchObject({ text: "two" });
+    expect([...files.files.keys()]).toEqual([name]);
+    await writeFile(file, "three");
+    expect((await b.next()).value).toMatchObject({ text: "three" });
+    // Directory events alone can wait until close on macOS.
+    const writer = await open(file, "a");
+    try {
+      await writer.write(" more");
+      expect((await b.next()).value).toMatchObject({ text: "three more" });
+    } finally { await writer.close(); }
+  } finally {
+    left.abort();
+    right.abort();
+    await rm(root, { recursive: true, force: true });
+  }
 });
