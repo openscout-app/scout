@@ -1,27 +1,33 @@
 import type { HostInventory } from "./inventory.js";
+import { InventoryProjection } from "./projection.js";
 
-/** Long enough to absorb a view that polls, short enough that a change shows on the next look. */
+/** Share process and service probes over the shortest host status refresh interval. */
 const HOST_INVENTORY_TTL_MS = 5_000;
 
-export type HostInventoryReader = () => Promise<HostInventory>;
+type Inspection = HostInventory & { stale?: boolean; refreshing?: boolean };
+export type HostInventoryReader = {
+  (options?: { wait?: boolean; refresh?: boolean }): Promise<Inspection>;
+  /** A cold display read can show unknown parts until the first inspection completes. */
+  projection?: () => Inspection | { observedAt: null; stale: true; refreshing: boolean };
+};
 
-/** One inspection at a time, reused for a few seconds, so callers cannot stack up `ps` and `launchctl` runs. */
 export function createHostInventoryReader(
   load: () => Promise<HostInventory>,
   options: { ttlMs?: number; now?: () => number } = {},
 ): HostInventoryReader {
-  const ttlMs = options.ttlMs ?? HOST_INVENTORY_TTL_MS;
-  const now = options.now ?? Date.now;
-  let cached: { inventory: HostInventory; at: number } | null = null;
-  let pending: Promise<HostInventory> | null = null;
-  return () => {
-    if (cached && now() - cached.at < ttlMs) return Promise.resolve(cached.inventory);
-    pending ??= load()
-      .then((inventory) => {
-        cached = { inventory, at: now() };
-        return inventory;
-      })
-      .finally(() => { pending = null; });
-    return pending;
+  const source = new InventoryProjection(load, options.ttlMs ?? HOST_INVENTORY_TTL_MS, options.now);
+  const projection = () => {
+    const { value, stale, refreshing } = source.observe();
+    if (!value) return { observedAt: null, stale: true as const, refreshing };
+    return stale || refreshing ? { ...value, stale, refreshing } : value;
   };
+  const read: HostInventoryReader = async ({ wait, refresh } = {}) => {
+    if (refresh) return source.refresh();
+    if (wait) return source.settled();
+    const current = projection();
+    // Older clients expect a complete response on their first request.
+    return current.observedAt === null ? source.settled() : current;
+  };
+  read.projection = projection;
+  return read;
 }

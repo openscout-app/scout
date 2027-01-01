@@ -21,6 +21,9 @@ export type MachineSourceStatus = {
 export type MachineInventoryReport = {
   machines: MachineRecord[];
   generatedAt: number;
+  observedAt?: number | null;
+  stale?: boolean;
+  refreshing?: boolean;
   sources: MachineSourceStatus;
 };
 
