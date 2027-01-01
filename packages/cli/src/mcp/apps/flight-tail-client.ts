@@ -1,3 +1,4 @@
+import { reviewPermission } from "./permission-review.ts";
 import type { CallToolResult } from "./host-bridge.ts";
 import { Card, esc, noRuntime, resultText, runtimeUnavailable } from "./card.ts";
 import { isEnded, type LedgerMark, type LedgerRow, type WorkLedger } from "./ledger-row.ts";
@@ -81,6 +82,13 @@ function act(key: string): void {
     open = open === id ? null : id;
     notice = card.linkFallback = null;
     requestAnimationFrame(() => document.querySelector(".l-detail,.p-detail")?.animate({ opacity: [0, 1] }, 150));
+  } else if (verb === "review") {
+    const selected = open;
+    if (notice === "Opening…") return;
+    notice = "Opening…";
+    void reviewPermission(card, { flightId: id }).then(text => {
+      if (open === selected) { notice = text; paint(); }
+    });
   } else if (verb === "cancel") void cancel(id);
   else if (verb === "more" || verb === "less") { expanded = verb === "more"; forceRefresh = true; schedule(0); }
   else if (verb === "show") { pinned = true; move("listed"); schedule(0); }

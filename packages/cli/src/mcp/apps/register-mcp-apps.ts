@@ -13,6 +13,7 @@ import {
 import { metadataStringValue } from "../target-text.ts";
 import type { McpServerContext } from "../context.ts";
 import {
+  flightPermissionRequest,
   CHECKPOINT_SHOW_MEDIA_TYPE,
   scoutBrokerPaths,
   type WorkVerification,
@@ -189,6 +190,26 @@ export function registerScoutMcpAppSurfaces(
       return readWorkPage(ctx.brokerRequest, input);
     },
     frameDomains: extraFrameDomains,
+    reviewPermission: async ({ sessionId, flightId }) => {
+      if (ctx.remotePrincipal || ctx.call().scope || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
+      const web = new URL(resolveScoutWebOrigin(ctx.call().env));
+      if (!isLoopbackProofOrigin(web) || web.href !== web.origin + "/") return false;
+      type Pending = { id: string; version: string; flightId: string | null; auth: boolean };
+      const flight = flightId ? await ctx.deps.getFlight(ctx.deps.resolveBrokerUrl(), flightId) : null;
+      const pinned = flightPermissionRequest(flight);
+      if (flightId && (!pinned?.version || pinned.auth)) return false;
+      const query = pinned ? "?id=" + encodeURIComponent(pinned.requestId) : "?sessionId=" + encodeURIComponent(sessionId!);
+      const { permissions } = await ctx.brokerRequest<{ permissions: Pending[] }>("/v1/permissions/pending" + query);
+      const current = permissions[0];
+      if (permissions.length !== 1 || !current?.id || !current.version || current.auth) return false;
+      if (pinned && (current.id !== pinned.requestId || current.version !== pinned.version || current.flightId !== flightId)) return false;
+      const response = await fetch(new URL("/api/operator-attention/permissions/review", web), {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(12_000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requestId: current.id, version: current.version }),
+      });
+      return response.ok && (await response.json() as { opened?: boolean }).opened === true;
+    },
     openCardPage: async (path, origin) => {
       if (ctx.remotePrincipal || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
       // Never pass an iframe-supplied URL to the OS or silently switch instances.
