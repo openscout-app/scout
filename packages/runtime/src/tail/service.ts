@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
-import { unwatchFile, watchFile } from "node:fs";
+import { observeOpenWrites } from "./darwin-file-events.js";
 import { TranscriptWatches } from "./transcript-files.js";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
@@ -77,9 +77,9 @@ const TAIL_MAX_FS_WATCHERS = readPositiveIntEnv(
   "OPENSCOUT_TAIL_MAX_FS_WATCHERS",
   64,
 );
-// On macOS, Bun's fs.watch can defer changes to an open Codex rollout
-// until close. Supplement FSEvents only for the busiest visible writers.
-// watchFile checks metadata; the ordinary incremental reader still owns I/O.
+// FSEvents can defer changes to an open rollout until close. Keep the
+// existing limit of four visible writers. Their vnode notices
+// wake the ordinary incremental reader without repeatedly checking metadata.
 const OPEN_LOG_LIMIT = process.platform === "darwin" && process.versions.bun ? 4 : 0;
 const TAIL_FS_WATCH_ENABLED = process.env.OPENSCOUT_TAIL_FS_WATCH !== "0";
 const HOT_DISCOVERY_INTERVAL_MS = readPositiveIntEnv(
@@ -329,24 +329,35 @@ let lastDiscovery: DiscoverySnapshot | null = null;
 let readOnlyAllDiscoveryInFlight: Promise<DiscoverySnapshot> | null = null;
 let lastReadOnlyAllDiscovery: DiscoverySnapshot | null = null;
 const READ_ONLY_ALL_DISCOVERY_CACHE_TTL_MS = 5_000;
-const fileWatches = new TranscriptWatches<Watcher>(TAIL_MAX_FS_WATCHERS, scheduleFsTriggeredPump);
+const fileWatches = new TranscriptWatches<Watcher>(TAIL_MAX_FS_WATCHERS, watcher => {
+  // A parent notification may be a replacement. Transfer the open-file
+  // observer to the current inode. The ordinary pump also handles deletion.
+  if (watcher.openLogListener) {
+    watchOpenLog(watcher, false);
+    watchOpenLog(watcher, true);
+  }
+  scheduleFsTriggeredPump(watcher);
+});
 
 function watchOpenLog(watcher: Watcher, needed: boolean): void {
   if (needed === Boolean(watcher.openLogListener)) return;
-  if (watcher.openLogListener) {
-    unwatchFile(watcher.transcriptPath, watcher.openLogListener);
+  if (!needed) {
+    watcher.openLogListener?.();
     watcher.openLogListener = undefined;
     return;
   }
-  const changed = () => {
-    if (watcher.openLogListener === changed) scheduleFsTriggeredPump(watcher);
-  };
-  try {
-    watchFile(watcher.transcriptPath, { persistent: false, interval: 200 }, changed);
-    watcher.openLogListener = changed;
-  } catch {
-    // A disappearing file or a watch limit must not disrupt the normal pump.
-  }
+  let stop: (() => void) | undefined;
+  const release = () => stop?.();
+  watcher.openLogListener = release;
+  void observeOpenWrites(watcher.transcriptPath, () => {
+    if (watcher.openLogListener === release) scheduleFsTriggeredPump(watcher);
+  }).then(detach => {
+    if (watcher.openLogListener === release) stop = detach;
+    else detach();
+  }).catch(() => {
+    // A missing file or descriptor limit leaves normal recovery in place.
+    if (watcher.openLogListener === release) watcher.openLogListener = undefined;
+  });
 }
 
 function detachWatcherFsWatch(watcher: Watcher): void {
