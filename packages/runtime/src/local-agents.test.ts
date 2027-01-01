@@ -833,14 +833,16 @@ describe("local agent prompts", () => {
     }
   });
 
-  test("peer slash commands stay messages in Claude and Pi while operator commands stay native", () => {
-    for (const transport of ["claude_stream_json", "pi_rpc"] as const) {
+  test("peer slash commands stay messages in Claude, Pi and pairing while operator commands stay native", () => {
+    for (const transport of ["claude_stream_json", "pi_rpc", "pairing_bridge"] as const) {
       for (const attached of [false, true]) {
         const endpoint = promptEndpoint(transport, attached);
         const command = { ...operatorTurn, task: "/compact keep the plan" };
-        const peer = endpointInvocationPrompt(endpoint, "agent", { ...command, requesterId: "lead" });
-        expect(peer).toStartWith("Scout message\n\n" + command.task + "\n\n");
-        expect(peer).toContain("From @lead through Scout.");
+        for (const action of ["consult", "wake"] as const) {
+          const peer = endpointInvocationPrompt(endpoint, "agent", { ...command, requesterId: "lead", action });
+          expect(peer).toStartWith("Scout message\n\n" + command.task + "\n\n");
+          expect(peer).toContain("From @lead through Scout.");
+        }
         expect(endpointInvocationPrompt(endpoint, "agent", command)).toBe(command.task);
       }
     }

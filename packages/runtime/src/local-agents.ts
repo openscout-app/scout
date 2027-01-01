@@ -2602,8 +2602,9 @@ export function endpointInvocationPrompt(
     : buildLocalAgentDirectInvocationPrompt(agentName, invocation, introduced);
   // These harnesses can dispatch slash commands even over structured input.
   // The operator's own native commands returned above. Keep peer text literal.
-  if ((endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc")
-    && prompt.trimStart().startsWith("/")) return composerMessage(prompt);
+  const acceptsCommands = endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc"
+    || endpoint.transport === "pairing_bridge";
+  if (acceptsCommands && prompt.trimStart().startsWith("/")) return composerMessage(prompt);
   return prompt;
 }
 
