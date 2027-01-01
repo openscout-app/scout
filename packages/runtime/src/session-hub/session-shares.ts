@@ -8,7 +8,7 @@ import { CLAUDE_TRANSCRIPT_FORMAT, CODEX_TRANSCRIPT_FORMAT } from "../harness-ad
 import type { DiscoveredTranscript } from "../tail/types.js";
 import { readBoundedJson } from "./bounded-json.js";
 import { sessionHubEventsHttpUrl } from "./config.js";
-import { redactHookText, SCOUT_DELIVERY_FOOTER, SCOUT_OPERATOR_FOOTER } from "./hook-normalizer.js";
+import { redactHookText, SCOUT_DELIVERY_FOOTER, SCOUT_OPERATOR_FOOTER, withoutScoutFooter } from "./hook-normalizer.js";
 import { TranscriptTailer, type TranscriptTailOptions } from "./transcript-tailer.js";
 
 type Source = Pick<DiscoveredTranscript, "sessionId" | "source" | "transcriptPath"> &
@@ -65,7 +65,7 @@ const BROKER_DIRECT_DISPATCH_TAIL =
 export function stripScoutBrokerEnvelope(raw: string): string {
   for (const footer of [SCOUT_DELIVERY_FOOTER, SCOUT_OPERATOR_FOOTER]) {
     const match = footer.exec(raw);
-    if (match) return raw.slice(0, match.index);
+    if (match) return withoutScoutFooter(raw, match);
   }
   if (!raw.includes("<!-- SCOUT BROKER REPLY MODE -->") && !raw.includes("<summary>Scout routing context</summary>")) {
     return raw;

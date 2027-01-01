@@ -12,7 +12,7 @@ import {
   type PersonTurnHarness,
 } from "./harness-adapter/transcript-descriptors.js";
 import { isPlainOperatorTurn } from "./local-agents/prompts.js";
-import { redactHookText, SCOUT_DELIVERY_FOOTER, SCOUT_OPERATOR_FOOTER } from "./session-hub/hook-normalizer.js";
+import { redactHookText, SCOUT_DELIVERY_FOOTER, SCOUT_OPERATOR_FOOTER, withoutScoutFooter } from "./session-hub/hook-normalizer.js";
 import { TranscriptTailer } from "./session-hub/transcript-tailer.js";
 
 const READ_BYTES_MAX = 4 * 1024 * 1024;
@@ -55,14 +55,14 @@ export function humanTypedWords(text: string, delivered: DeliveredTasks): string
       if (!isPlainOperatorTurn(invocation)) return null;
       const words = text.slice(0, marker.index);
       const footer = SCOUT_OPERATOR_FOOTER.exec(words) ?? SCOUT_DELIVERY_FOOTER.exec(words);
-      return words.slice(0, footer?.index).trim() || null;
+      return withoutScoutFooter(words, footer).trim() || null;
     }
     // Without a known task, a single space can also be ordinary prose.
     if (marker[0].startsWith("\n") || SCOUT_OPERATOR_FOOTER.test(text)) return null;
   }
   if (DELIVERED_MARKERS.some((pattern) => pattern.test(text)) || delivered.has(text)) return null;
   const operator = SCOUT_OPERATOR_FOOTER.exec(text);
-  return text.slice(0, operator?.index).trim() || null;
+  return withoutScoutFooter(text, operator).trim() || null;
 }
 
 /** Where the last look stopped reading one transcript. */
@@ -114,7 +114,12 @@ export async function readHumanTurns(input: {
     harness: input.harness,
     pinned: { dev: file.dev, ino: file.ino, startOffset: start },
     maxReadBytes: READ_BYTES_MAX,
-    projectUserText: text => humanTypedWords(text, input.delivered),
+    projectUserText: (text, original) => {
+      // A harness can move a peer's byline into a continuation summary.
+      // Check attribution on the whole turn, only return the classified words.
+      if (original !== text && humanTypedWords(original, input.delivered) === null) return null;
+      return humanTypedWords(text, input.delivered);
+    },
   });
   // A line longer than the read limit is skipped, so the reader always moves on.
   const complete = read.completeOffset ?? read.nextOffset;

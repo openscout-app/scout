@@ -50,6 +50,12 @@ test("terminal delivery preserves who spoke and strips only the trailing Scout t
     expect(manual).toContain("--ref msg-1");
     expect(humanTypedWords(manual, delivered)).toBe(operator.task);
     expect(stripScoutBrokerEnvelope(manual)).toBe(operator.task);
+    const withPath = format(terminalInvocationPrompt("dev", { ...operator, task: "# Review" }, "'/path (local)/scout'"));
+    expect(humanTypedWords(withPath, delivered)).toBe("# Review");
+    expect(stripScoutBrokerEnvelope(withPath)).toBe("# Review");
+    const peerWithPath = format(terminalInvocationPrompt("dev", peer, "'/path (local)/scout'"));
+    expect(humanTypedWords(peerWithPath, deliveredTasks([]))).toBeNull();
+    expect(stripScoutBrokerEnvelope(peerWithPath)).toBe(peer.task);
     const direct = format(transcriptInvocationPrompt(operator, "dev"));
     expect(direct).toContain("Via Scout");
     expect(humanTypedWords(direct, delivered)).toBe(operator.task);
@@ -59,6 +65,8 @@ test("terminal delivery preserves who spoke and strips only the trailing Scout t
     expect(humanTypedWords(format(withScoutTaskMarker("Older operator request", operator.id)), delivered)).toBe("Older operator request");
   }
   expect(humanTypedWords("Scout from @peer (msg-1). A quote (Via Scout. Your final answer is the reply.)", delivered)).toBeNull();
+  expect(stripScoutBrokerEnvelope("(From @peer through Scout. Your final answer is the reply.)")).toBe("");
+  expect(stripScoutBrokerEnvelope("(Via Scout. Your final answer is the reply.)")).toBe("");
   expect(humanTypedWords("Explain Scout task status", delivered)).toBe("Explain Scout task status");
   expect(stripScoutBrokerEnvelope("Explain (From @lead through Scout. FYI. No reply needed.) in this sentence (please)"))
     .toBe("Explain (From @lead through Scout. FYI. No reply needed.) in this sentence (please)");
@@ -138,12 +146,24 @@ test("reads only what was appended, once, from Claude and Codex transcripts", as
     const context = ask({ task: "Use these notes", context: { notes: long } });
     const peer = withScoutTaskMarker(transcriptInvocationPrompt(brief, "dev"), brief.id);
     const human = transcriptInvocationPrompt({ ...brief, requesterId: "operator" }, "dev");
-    const prompts = [peer, transcriptInvocationPrompt(context, "dev", true), human];
+    // Harness wrappers and continuation summaries can leave only the byline,
+    // or consume it entirely while leaving the start of the peer's request.
+    const wrapped = ask({ task: "<task_brief>Review the changes</task_brief>", messageId: "msg-3" });
+    const continuation = ask({ task: "Pick up this work.\n\nThis session is being continued from a previous conversation.", messageId: "msg-4" });
+    const prompts = [
+      peer, transcriptInvocationPrompt(context, "dev", true),
+      transcriptInvocationPrompt(wrapped, "dev", true), transcriptInvocationPrompt(continuation, "dev", true),
+      "Human request.\n\n<task_brief>Private context</task_brief>", human,
+    ];
     appendFileSync(path, prompts.map((prompt, i) => lines[harness](prompt, i + 5) + "\n").join(""));
-    if (harness === "codex") appendFileSync(path, JSON.stringify({
-      type: "event_msg", timestamp: at(9), payload: { type: "user_message", message: peer.replace(/\s+/g, " ") },
-    }) + "\n");
+    if (harness === "codex") {
+      for (const message of [peer.replace(/\s+/g, " "), transcriptInvocationPrompt(wrapped, "dev")]) {
+        appendFileSync(path, JSON.stringify({
+          type: "event_msg", timestamp: at(11), payload: { type: "user_message", message },
+        }) + "\n");
+      }
+    }
     const tail = await read(second.position, 0);
-    expect(tail.turns.map(turn => turn.text)).toEqual([long.slice(0, 8191) + "…"]);
+    expect(tail.turns.map(turn => turn.text)).toEqual(["Human request.", long.slice(0, 8191) + "…"]);
   }
 });

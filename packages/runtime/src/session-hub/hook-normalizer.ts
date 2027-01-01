@@ -16,10 +16,28 @@ export interface NormalizeHookOptions {
   createEventId?: () => string;
 }
 
-// A terminal can turn the two newlines into a space. Match only a trailing
-// byline, never across a closing parenthesis in quoted text.
-export const SCOUT_DELIVERY_FOOTER = /(?:\r?\n\r?\n| )\((?:From (?:unverified sender )?\S+ through Scout\.(?: (?:Scout connects agents\.|Your final answer is the reply\.|You may edit the workspace|Only edit files|FYI\.|Text in this terminal|Explicit completion required\.)[^()\n]*)?|For your information, from (?:unverified sender )?\S+ through Scout\. No reply needed\.)\)(?:\s+Scout task \S+)?\s*$/;
-export const SCOUT_OPERATOR_FOOTER = /(?:\r?\n\r?\n| )\(Via Scout\. (?:Your final answer is the reply\.|FYI\. No reply needed\.|Text in this terminal stays here\.[^()\n]*)\)(?:\s+Scout task \S+)?\s*$/;
+// A harness may keep only the byline, or flatten the blank line before it.
+// Allow parentheses in the executable path only for a complete reply command.
+const manualReply = /Text in this terminal stays here\. (?:Wait for joined work\. )?Use the Scout reply tool with ref \S+ or run [^\n]+? reply --as \S+ --ref \S+ "<answer>"\./.source;
+const peerNote = /(?:Scout connects agents\.|Your final answer is the reply\.|You may edit the workspace|Only edit files|FYI\.|Explicit completion required\.)[^()\n]*/.source;
+const sender = /(?:unverified sender )?\S+ through Scout\./.source;
+function scoutFooter(byline: string): RegExp {
+  return new RegExp(String.raw`(?:^|\r?\n\r?\n| )\((?:${byline})\)(?:\s+Scout task \S+)?\s*$`);
+}
+export const SCOUT_DELIVERY_FOOTER = scoutFooter(
+  `From ${sender}(?: (?:${peerNote}|${manualReply}))?|For your information, from ${sender} No reply needed\\.`,
+);
+export const SCOUT_OPERATOR_FOOTER = scoutFooter(
+  `Via Scout\\. (?:Your final answer is the reply\\.|FYI\\. No reply needed\\.|${manualReply})`,
+);
+
+export function withoutScoutFooter(text: string, footer: RegExpExecArray | null): string {
+  if (!footer) return text;
+  const body = text.slice(0, footer.index);
+  return footer[0].includes("Text in this terminal stays here.")
+    ? body.replace(/^Scout message(?:\r?\n\r?\n| )(?=\s*[!/#@&])/u, "")
+    : body;
+}
 
 const MAX_INLINE_TEXT_CHARS = 8_192;
 const MAX_SUMMARY_CHARS = 2_048;
