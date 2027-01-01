@@ -258,7 +258,7 @@ export async function executeBrowser(router: Router, request: BrowserActionReque
   // A reconnect targets the saved role. Even if the socket drops between
   // setup and dispatch, do not let native fallback create a profile or open the URL.
   const result = await router.execute(resume && initial?.lastScoutHelloAt
-    ? { ...request, adapter: "scout-companion" } : request);
+    ? { ...request, adapter: "scout-companion", mode: "regular" } : request);
   if (!profiles && result.ok && result.controlAvailable && !initial?.autoFixed?.length) return result;
   const data = result.data as Record<string, unknown> | undefined;
   const report = initial ?? await setup({ dryRun: true, background: true, personal });

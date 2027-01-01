@@ -133,7 +133,7 @@ describe("scout browser CLI", () => {
     for (const adapter of [native, companion]) {
       const execute = adapter.execute.bind(adapter);
       adapter.execute = async request => {
-        calls.push(adapter.id);
+        calls.push(adapter.id + "/" + request.mode);
         return { ...await execute(request), ok: false, controlAvailable: false, data: { code: "companion_not_connected" } };
       };
     }
@@ -141,13 +141,14 @@ describe("scout browser CLI", () => {
     for (const background of [false, true]) {
       for (const connectedAtSetup of [false, true]) {
         const receipt = await executeBrowser(router,
-          { action: "open", url: "https://example.com", mode: "regular", driverId: "test", background },
+          { action: "open", url: "https://example.com", driverId: "test", background,
+            mode: process.platform === "darwin" && !background ? undefined : "regular" },
           async () => ({ ok: connectedAtSetup, dryRun: false, profileDirectory: "Profile 7", lastScoutHelloAt: 123, steps: [] }));
         expect(receipt.ok).toBe(false);
         expect(receipt.adapter).toBe("scout-companion");
       }
     }
-    expect(calls).toEqual(Array(4).fill("scout-companion"));
+    expect(calls).toEqual(Array(4).fill("scout-companion/regular"));
   });
 
   test("prints adapter health for status", async () => {

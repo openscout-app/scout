@@ -76,7 +76,9 @@ export async function setupScoutChromeProfile(args: {
   const paired = () => bridge.connections.includes(personal ? "chrome-personal" : "chrome-scout");
   // A role is sufficient for companion control, never proof of a specific folder.
   const repair = args.repair && !args.background;
-  const seen = !repair && !personal && !args.bridgeUrl && !!bridge.lastScoutHelloAt;
+  // A failed retry must not erase the evidence that put this request on the reconnect path.
+  const initialHello = bridge.lastScoutHelloAt;
+  const seen = !repair && !personal && !args.bridgeUrl && !!initialHello;
   const prepared = await args.native.prepareScoutProfile({
     dryRun: dryRun || args.background || paired() || seen, profile: args.profile,
   });
@@ -96,11 +98,12 @@ export async function setupScoutChromeProfile(args: {
       }
     }
     if (profile?.status === "created") autoFixed.push(profile.detail);
+    const lastScoutHelloAt = bridge.lastScoutHelloAt ?? initialHello;
     const blocking = steps.find(s => s.id !== "access" && ["failed", "missing", "not_set_up", "disconnected"].includes(s.status))
       ?? steps.find(s => s.status === "failed");
     return {
       ok: !blocking, dryRun, autoFixed, steps: steps.map(({ next, ...step }) => step), profileDirectory: personal ? "Personal (folder unverified)" : prepared.profileDirectory,
-      ...(defaultRole && !personal && bridge.lastScoutHelloAt ? { lastScoutHelloAt: bridge.lastScoutHelloAt } : {}),
+      ...(defaultRole && !personal && lastScoutHelloAt ? { lastScoutHelloAt } : {}),
       ...(blocking?.next ? { next: blocking.next } : {}),
       ...(openedWindow ? { openedWindow } : {}),
     };

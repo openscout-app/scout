@@ -170,6 +170,22 @@ describe("Scout profile setup", () => {
     } finally { f.cleanup(); }
   });
 
+  test("losing the bridge while waiting retains history without granting a connection", async () => {
+    const f = fixture();
+    try {
+      const companion = companionWith({ browsers: [], lastScoutHelloAt: 123 });
+      const first = companion.bridgeState;
+      companion.bridgeState = async () => {
+        companion.bridgeState = companionWith(null).bridgeState;
+        return first();
+      };
+      const report = await setupScoutChromeProfile({ native: f.native, background: true, resume: "wake", companion });
+      expect(report).toMatchObject({ ok: false, lastScoutHelloAt: 123 });
+      expect(report.steps.find(s => s.id === "bridge")?.status).toBe("missing");
+      expect(f.opened).toEqual([]);
+    } finally { f.cleanup(); }
+  });
+
   test("a delayed hello cancels recovery, and a closed verified profile wakes without opening setup", async () => {
     const f = fixture();
     try {
