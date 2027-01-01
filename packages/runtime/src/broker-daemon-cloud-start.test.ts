@@ -11,6 +11,8 @@ import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harn
 const broker = createBrokerDaemonTestHarness();
 const home = mkdtempSync(join(tmpdir(), "scout-cloud-start-"));
 const codexBin = join(home, "codex");
+const noCodexDir = join(home, "no-codex-bin");
+const noCodexBin = join(noCodexDir, "codex");
 const codexLog = join(home, "codex-runs.jsonl");
 const THREAD = "6b3083a6-5bc8-83e9-89ab-c57191a880e3";
 
@@ -71,6 +73,14 @@ case "$1" in
 esac
 `);
   chmodSync(codexBin, 0o755);
+  mkdirSync(noCodexDir, { recursive: true });
+  writeFileSync(noCodexBin, `#!/bin/sh
+case "$1" in
+  --version) echo "codex-cli 0.100.0" ;;
+  *) echo "Not logged in" >&2; exit 1 ;;
+esac
+`);
+  chmodSync(noCodexBin, 0o755);
 });
 afterAll(() => {
   provider.stop(true);
@@ -108,7 +118,12 @@ async function startHost(env: Record<string, string>) {
   return { h, deliver, start, answered };
 }
 
-const anthropic = () => ({ ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: provider.url.origin, OPENSCOUT_CODEX_BIN: join(home, "no-codex") });
+const anthropic = () => ({
+  ANTHROPIC_API_KEY: "test-key",
+  ANTHROPIC_BASE_URL: provider.url.origin,
+  OPENSCOUT_CODEX_BIN: noCodexBin,
+  PATH: `${noCodexDir}:${process.env.PATH ?? ""}`,
+});
 const codexRuns = () => existsSync(codexLog) ? readFileSync(codexLog, "utf8").trim().split("\n") : [];
 const endpointOf = (snapshot: RuntimeSnapshot, agentId: string) =>
   Object.values(snapshot.endpoints).find((endpoint) => endpoint.agentId === agentId) as AgentEndpoint | undefined;
