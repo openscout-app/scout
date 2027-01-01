@@ -8,6 +8,7 @@ import {
   inferLocalAgentBinding,
   listLocalAgents,
   loadRegisteredLocalAgentBindings,
+  markRelayAgentOverridesInactive,
   pruneOneTimeLocalAgentCards,
   retireLocalAgent,
   retireConsumedOneTimeLocalAgentCards,
@@ -487,6 +488,20 @@ describe("local agent lifecycle", () => {
     expect(override?.runtime?.sessionId).not.toContain(".");
     expect(override?.harnessProfiles?.claude?.transport).toBe("claude_stream_json");
     expect(override?.harnessProfiles?.claude?.sessionId).not.toContain(".");
+  });
+
+  test("registering a dormant agent for new work makes it active again", async () => {
+    const home = useIsolatedOpenScoutHome();
+    const projectRoot = join(home, "dev", "gamma");
+    mkdirSync(join(projectRoot, ".git"), { recursive: true });
+    const input = { projectPath: projectRoot, agentName: "gamma", harness: "claude", ensureOnline: false } as const;
+
+    const { agentId } = await startLocalAgent(input);
+    await markRelayAgentOverridesInactive([agentId]);
+    expect((await readRelayAgentOverrides())[agentId]?.inactiveAt).toBeNumber();
+
+    expect((await startLocalAgent(input)).agentId).toBe(agentId);
+    expect((await readRelayAgentOverrides())[agentId]?.inactiveAt).toBeUndefined();
   });
 
   test("starts a new Grok local agent with tmux as the default transport", async () => {
