@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { issueTurnCredential, verifyTurnCredential } from "./turn-credentials.js";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -74,6 +75,7 @@ test("parses bounded, open-ended and suffix ranges; rejects invalid or multipart
 async function http(store: BrokerShowStore | undefined, path: string, options: {
   method?: string; body?: unknown; range?: string; headers?: RuntimeHttpRequestLike["headers"];
   context?: RuntimeRequestTransportContext | null;
+  verifyTurnCredential?: Parameters<typeof handleShowRoute>[3]["verifyTurnCredential"];
 } = {}) {
   const req = new EventEmitter() as EventEmitter & RuntimeHttpRequestLike;
   Object.assign(req, {
@@ -83,12 +85,60 @@ async function http(store: BrokerShowStore | undefined, path: string, options: {
   const res = new EventEmitter() as EventEmitter & RuntimeHttpResponseLike;
   let status = 0; let headers: Record<string, unknown> = {}; const chunks: Buffer[] = [];
   Object.assign(res, { writeHead(code: number, values: Record<string, unknown>) { status = code; headers = values; }, write(chunk: string | Buffer) { chunks.push(Buffer.from(chunk)); return true; }, end(chunk?: string | Buffer) { if (chunk) chunks.push(Buffer.from(chunk)); }, getHeader(name: string) { return headers[name]; } });
-  const pending = handleShowRoute(req, res, new URL(path, "http://localhost"), { store, snapshot: () => ({ agents: { "agent-test": { id: "agent-test" } } as never, endpoints: {} }) });
+  const pending = handleShowRoute(req, res, new URL(path, "http://localhost"), { store, verifyTurnCredential: options.verifyTurnCredential, snapshot: () => ({ agents: { "agent-test": { id: "agent-test" } } as never, endpoints: {} }) });
   if (options.body !== undefined) req.emit("data", Buffer.from(JSON.stringify(options.body)));
   req.emit("end");
   await pending;
   return { status, headers, bytes: Buffer.concat(chunks) };
 }
+function activePublication(agentId: string) {
+  const pair = generateKeyPairSync("ed25519");
+  const identity = {
+    version: 1 as const, createdAt: Date.now(),
+    publicKey: pair.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+    privateKey: pair.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
+  };
+  const flight = { id: "flt-test", invocationId: "inv-test", targetAgentId: agentId };
+  const { credential } = issueTurnCredential({ identity, nodeId: "node-test", flight, invocation: {
+    id: flight.invocationId, requesterId: "operator", requesterNodeId: "node-test", targetAgentId: agentId,
+    action: "consult", task: "publish", ensureAwake: true, stream: false, createdAt: Date.now(),
+  } });
+  return {
+    context: { transport: "unix-socket" as const },
+    headers: { "x-openscout-show-proof": credential },
+    verifyTurnCredential: (token: unknown) => verifyTurnCredential(token, {
+      publicKey: identity.publicKey, nodeId: "node-test", flight: () => ({ ...flight, state: "running" }),
+    }),
+  };
+}
+
+test("only the verified publishing turn links single and packet Shows to a flight", async () => {
+  const { workspace, store, input } = await fixture();
+  for (const file of [input.path, "second.txt"]) await writeFile(join(workspace, file), "evidence");
+  const proof = activePublication(input.agentId);
+  const caller = { actorId: input.agentId, currentDirectory: workspace };
+  const body = { caller, path: input.path };
+  for (const options of [
+    { ...proof, context: { transport: "loopback" as const } },
+    { ...proof, headers: {} },
+    { ...proof, verifyTurnCredential: () => { throw new Error("turn_not_live"); } },
+    activePublication("other-agent"),
+  ]) {
+    const reply = await http(store, "/v1/shows", { method: "POST", body, ...options });
+    expect(reply.status).toBe(201);
+    expect(JSON.parse(reply.bytes.toString()).show.flightId).toBeUndefined();
+  }
+  expect((await http(store, "/v1/shows", { method: "POST", body: { ...body, flightId: "flt-test" } })).status).toBe(400);
+  for (const payload of [body, { caller, paths: [input.path, "second.txt"] }]) {
+    const reply = await http(store, "/v1/shows", { method: "POST", body: payload, ...proof });
+    expect(reply.status).toBe(201);
+    expect(reply.bytes.toString().includes(proof.headers["x-openscout-show-proof"])).toBe(false);
+  }
+  const linked = await store.listForFlight("flt-test");
+  expect(linked).toHaveLength(3);
+  for (const show of linked) expect(show.invocationId).toBe("inv-test");
+});
+
 test("YAML files, including OpenAPI contracts, are stored as text documents", async () => {
   const { workspace, store, input } = await fixture();
   for (const path of ["shows.openapi.yaml", "config.yml"]) {
@@ -496,6 +546,7 @@ test("publishes inline scout.checkpoint/v1 exhibits and asset packets over /v1/s
 
   // Valid inline checkpoint + attached asset lands as a 2-exhibit Show packet
   const created = await http(store, "/v1/shows", {
+    ...activePublication(input.agentId),
     method: "POST",
     body: {
       checkpoint,
@@ -520,6 +571,7 @@ test("publishes inline scout.checkpoint/v1 exhibits and asset packets over /v1/s
   expect(body.shows).toHaveLength(2);
   expect(body.shows[1]!.mediaType).toBe("image/png");
   expect(body.shows[1]!.packetIndex).toBe(1);
+  expect(await store.listForFlight("flt-test")).toHaveLength(2);
 
   // Blob bytes return exact canonical checkpoint JSON
   const blobRes = await http(store, `/v1/shows/${body.show.id}/bytes`);

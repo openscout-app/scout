@@ -4,12 +4,12 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Scout Work</title>
-<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.475 0.0138 285.9) 62%,oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light;
---sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
+<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
+:root{--sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
 --fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
-:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.79 0.0129 286.1) 55%,oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
@@ -218,7 +218,14 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">var PROTOCOL_VERSION = "2026-01-26";
+<script type="module">async function reviewPermission(card, target) {
+	try {
+		const result = await card.call({ name: "scout_permission_review", arguments: target });
+		if (!result.isError && result.structuredContent?.opened === true) return "Confirmation requested. Check the action in the system prompt.";
+	} catch {}
+	return "Couldn’t confirm a single local request. Refresh or open Scout to check.";
+}
+var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
 class ProtocolError extends Error {
@@ -849,7 +856,7 @@ function detail(r, v, now) {
 	const lists = sec("Parts", r.parts.map((p) => `<li><span>${esc(p.label)}</span>${p.waits ? `<b><i class="l-wait"></i>${esc([p.state, span(p.since, now)].filter(Boolean).join(" · "))}</b>` : `<span>${esc(p.state)}</span>`}</li>`)) + sec("Latest", r.latest.map((s) => `<li><span>${esc(s.text)}</span><time>${span(s.ts, now)}</time></li>`));
 	const tag = actorOf(r), id = (r.flightId ?? (r.key.startsWith("note:") ? r.key.slice(5) : null))?.split("-").at(-1)?.slice(-6);
 	const who = [hLabel(r), r.project && r.project !== tag && r.project !== r.title ? r.project : null, r.host, id, v.build].filter(Boolean).join(" · ");
-	return `<div class="l-detail">${asks}` + (r.wait ? `<p class="l-q">${esc(r.wait.text)}${r.wait.since ? ` <span class="l-dim">· ${span(r.wait.since, now)}</span>` : ""}</p>` : "") + (r.said ? `<p class="l-said">${esc(r.said)}</p>` : "") + (lists ? `<div class="l-lists">${lists}</div>` : "") + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "") + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>` + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "") + openWork(r, "l-link l-main", `${openVerb(r)} ${ARROW}`) + "</footer></div>";
+	return `<div class="l-detail">${asks}` + (r.wait ? `<p class="l-q">${esc(r.wait.text)}${r.wait.since ? ` <span class="l-dim">· ${span(r.wait.since, now)}</span>` : ""}</p>` : "") + (r.said ? `<p class="l-said">${esc(r.said)}</p>` : "") + (lists ? `<div class="l-lists">${lists}</div>` : "") + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "") + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>` + (r.mark === "waiting" && r.flightId && v.canCall && r.permission ? ctrl(`review:${r.flightId}`, "Review permission", "l-link l-main", "Review permission") : "") + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "") + openWork(r, "l-link l-main", `${openVerb(r)} ${ARROW}`) + "</footer></div>";
 }
 function line(r, v, now) {
 	const open = v.open === r.key, actor = actorOf(r);
@@ -1235,6 +1242,16 @@ function act(key) {
 		open = open === id ? null : id;
 		notice = card.linkFallback = null;
 		requestAnimationFrame(() => document.querySelector(".l-detail,.p-detail")?.animate({ opacity: [0, 1] }, 150));
+	} else if (verb === "review") {
+		const selected = open;
+		if (notice === "Opening…") return;
+		notice = "Opening…";
+		reviewPermission(card, { flightId: id }).then((text) => {
+			if (open === selected) {
+				notice = text;
+				paint();
+			}
+		});
 	} else if (verb === "cancel")
 		cancel(id);
 	else if (verb === "more" || verb === "less") {

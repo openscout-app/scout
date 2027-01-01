@@ -149,6 +149,7 @@ const scoutRouteTargetSchema: z.ZodType<ScoutRouteTarget> = z.discriminatedUnion
     kind: z.literal("project_path"),
     projectPath: nonEmptyString,
     host: nonEmptyString.optional(),
+    environment: nonEmptyString.optional(),
     ...routeTargetValueSchema,
   }).passthrough(),
   z.object({

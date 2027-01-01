@@ -202,7 +202,40 @@ export function classifyClaudeCodePrompt(text: string, options: ClaudeCodePrompt
     : part));
 }
 
+const FENCE = /^(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*(`{3,}(?!`)(?=[^`]*$)|~{3,})/u;
+
+function fenceSpans(text: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  let open: { marker: string; at: number } | null = null;
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const marker = FENCE.exec(line.trim())?.[1];
+    if (open) {
+      if (marker?.startsWith(open.marker) && marker === line.trim()) {
+        spans.push([open.at, offset + line.length]);
+        open = null;
+      }
+    } else if (marker) {
+      open = { marker, at: offset };
+    }
+    offset += line.length + 1;
+  }
+  if (open) spans.push([open.at, text.length]);
+  return spans;
+}
+
 function classifyMarkup(text: string): ClassifiedPrompt {
+  // Scan the source once for fences, then advance monotonically with the
+  // markup scanner. Never consume a literal unclosed tag inside an example.
+  const spans = text.includes("<") && (text.includes("```") || text.includes("~~~")) ? fenceSpans(text) : [];
+  let span = 0;
+  const scan = {
+    ...SCAN,
+    ignore: (name: string, at: number, placed: boolean) => {
+      while (span < spans.length && spans[span]![1] <= at) span++;
+      return (span < spans.length && spans[span]![0] <= at) || (!placed && name in CONTEXT_LABELS);
+    },
+  };
   const parts: PromptPart[] = [];
   let command: PromptCommandPart | null = null;
   let commandMessage: string | undefined;
@@ -214,7 +247,7 @@ function classifyMarkup(text: string): ClassifiedPrompt {
 
   let cursor = 0;
   while (cursor < text.length) {
-    const element = nextMarkupElement(text, cursor, SCAN);
+    const element = nextMarkupElement(text, cursor, scan);
     let chunk = text.slice(cursor, element ? element.start : text.length);
     if (element && element.name in SESSION_TAGS) chunk = chunk.replace(SESSION_LEAD, "");
     if (chunk.trim()) {

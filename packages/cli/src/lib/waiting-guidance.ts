@@ -1,4 +1,4 @@
-import { flightPermissionRequest, flightWaitingOn, type FlightPermissionRequest } from "@openscout/protocol";
+import { flightPermissionRefusals, flightPermissionRequest, flightWaitingOn, type FlightPermissionRequest } from "@openscout/protocol";
 
 import type { ScoutFlightRecord } from "./core/broker/transport.ts";
 
@@ -33,6 +33,12 @@ export function permissionNextStep(
   if (!request.auth) return `Only the operator can answer permission request ${request.requestId}${about}: ${how}.`;
   const signIn = request.actionUrl ? `sign in at ${request.actionUrl}` : "finish the sign-in it starts";
   return `Sign-in needed. Only the operator can allow request ${request.requestId}${about}: ${how}. Then they ${signIn}.`;
+}
+
+/** The calls the agent was refused while it worked, for whoever sent the work. Empty when there were none. */
+export function refusalDetailLines(flight: ScoutFlightRecord): string[] {
+  return flightPermissionRefusals(flight).map((entry) =>
+    `Refused call: ${entry.tool}${entry.count > 1 ? ` (${entry.count} times)` : ""}. ${entry.reason}`);
 }
 
 /** The lines that say what holds a waiting flight. Empty for any other flight. */

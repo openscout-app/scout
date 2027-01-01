@@ -1,13 +1,21 @@
+import { randomUUID } from "node:crypto";
 import { scoutBrokerPaths } from "@openscout/protocol";
 import {
+  CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS,
+  NATIVE_PERMISSION_BODY_LIMIT_BYTES,
+  OPERATOR_DENIED_REASON,
   describeAntigravityToolCall,
   extractTraceContextFromEnv,
   formatAntigravityWaitingFor,
   injectTraceHeaders,
   isValidAntigravitySessionId,
+  nativePermissionDisplay,
+  permissionRefusalMessage,
   removeAntigravitySessionRecord,
+  spoolPermissionRefusal,
   unwrapAntigravityToolArgs,
   writeAntigravitySessionRecord,
+  type PermissionRefusal,
 } from "@openscout/runtime";
 
 import { resolveLocalBrokerSocketPathForBaseUrl, requireBrokerNetworkTransport } from "@openscout/runtime/broker-api";
@@ -25,12 +33,17 @@ import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
  *   decision is pushed to the hook's held request the moment it is made. The
  *   hook keeps holding until a decision, the dialog leaving, or the timeout
  *   Scout installed with it: a runtime restart only makes it reconnect.
+ *   Printing nothing hands the call back to the session's dialog. A headless
+ *   session has none and Claude Code would refuse the call with nobody told, so
+ *   there the hook never prints nothing: it holds, or it denies and says why.
  * - `antigravity`: Antigravity's `PreToolUse` / `PostToolUse` / `Stop` hook.
  *   PreToolUse precedes the harness's permission decision. Defer to its
  *   rules and only surface explicit questions and feedback requests.
  */
 
+/** Antigravity's hook runs on every tool call, so input past this size is not worth reading. */
 const MAX_INPUT_BYTES = 256 * 1024;
+/** One attempt to open a request. It bounds a runtime that accepts the call and never answers. */
 const OPEN_TIMEOUT_MS = 3_000;
 const QUESTION_NOTIFY_TIMEOUT_MS = 500;
 const WAIT_MS = 8_000;
@@ -39,11 +52,13 @@ const WAIT_TIMEOUT_MS = WAIT_MS + 4_000;
 const MAX_RETRY_DELAY_MS = 5_000;
 /**
  * How long the hook keeps trying a runtime it cannot reach. A restart takes
- * seconds; a runtime gone this long is not coming back for this dialog, which
- * Claude Code still shows in the session.
+ * seconds; a runtime gone this long is not coming back for this request. A
+ * dialog is still there to answer. Without one no card exists either, so the
+ * hook denies the call and says so instead of leaving the agent stuck.
  */
 const MAX_UNREACHABLE_MS = 10 * 60_000;
-const DENIED_MESSAGE = "The operator denied this from Scout.";
+/** Claude Code ends the hook at the timeout Scout installed. A headless hold answers a minute before that. */
+const MAX_HOLD_MS = CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS * 1_000 - 60_000;
 
 type HookInput = {
   hook_event_name?: unknown;
@@ -55,6 +70,22 @@ type HookInput = {
   transcript_path?: unknown;
   permission_suggestions?: unknown;
 };
+
+/** Set to `none` by Scout on the headless sessions it launches. */
+const PERMISSION_DIALOG_ENV = "OPENSCOUT_PERMISSION_DIALOG";
+
+/**
+ * True when nobody would see the dialog this hook could hand back to. Claude
+ * Code names its own entrypoint in the hook's environment: `cli` is the terminal
+ * UI, `sdk-cli` is `--print`. Scout's mark covers a launch through another
+ * entrypoint. The terminal UI wins over the mark, which a `claude` started by
+ * hand inside a Scout session inherits.
+ */
+export function sessionHasNoDialog(env: NodeJS.ProcessEnv): boolean {
+  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT?.trim();
+  if (entrypoint === "cli") return false;
+  return entrypoint === "sdk-cli" || env[PERMISSION_DIALOG_ENV]?.trim() === "none";
+}
 
 function claudeRequestKey(input: HookInput & { session_id: string }): string | undefined {
   // Only coalesce on a real harness call identity (`tool_use_id`). Hashing the
@@ -121,6 +152,12 @@ export type PermissionHookDeps = {
   sleep?: (ms: number) => Promise<void>;
   /** How long to keep trying a runtime that cannot be reached. */
   maxUnreachableMs?: number;
+  /** The hook's environment, which tells whether the session has a dialog. */
+  env?: NodeJS.ProcessEnv;
+  /** Leaves a refusal the hook made itself where the runtime records it. */
+  spool?: (refusal: PermissionRefusal) => Promise<void>;
+  /** False once the session that asked is gone. */
+  sessionAlive?: () => boolean;
   /** Sends the raw hook input to the runtime's lifecycle route. The CLI passes the real one; tests and other callers send nothing. */
   forwardLifecycle?: (point: string, raw: string) => Promise<void>;
   /** How long the hook waits for that send after answering. */
@@ -146,7 +183,8 @@ export async function runPermissionHookCommand(context: ScoutCommandContext, arg
     process.stderr.write("usage: scout permission-hook <claude|antigravity> < hook.json\n");
     return;
   }
-  const raw = await readBoundedStdin(MAX_INPUT_BYTES);
+  // Claude Code runs its hook only when a call needs an answer, so a long call is read whole and shortened to send.
+  const raw = await readBoundedStdin(target === "claude" ? Number.POSITIVE_INFINITY : MAX_INPUT_BYTES);
   if (raw === null) {
     if (target === "antigravity") process.stdout.write(ANTIGRAVITY_DEFER);
     return;
@@ -158,18 +196,35 @@ export async function runPermissionHookCommand(context: ScoutCommandContext, arg
   await handleClaudePermissionHook(raw);
 }
 
+type ClaudeAsk = {
+  harness: "claude"; sessionId: string; cwd: string; toolName: string; toolInput: unknown;
+  requestKey?: string; transcriptPath?: string; suggestions?: unknown[];
+};
+
+function claudeDecision(decision: Record<string, unknown>): string {
+  return `${JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision } })}\n`;
+}
+
+/** "Allow always" comes back with the rules to keep: Claude Code writes them as its own "don't ask again". */
+function allowed(outcome: Outcome): Record<string, unknown> {
+  return { behavior: "allow", ...(Array.isArray(outcome.updatedPermissions) && outcome.updatedPermissions.length ? { updatedPermissions: outcome.updatedPermissions } : {}) };
+}
+
 /** Resolves once the request is decided or ended; the decision, if any, is written to stdout. */
 export async function handleClaudePermissionHook(raw: string, deps: PermissionHookDeps = {}): Promise<void> {
   const post = deps.post ?? postJson;
   const write = deps.write ?? ((text: string) => { process.stdout.write(text); });
+  const noDialog = sessionHasNoDialog(deps.env ?? process.env);
   let input: HookInput;
-  try { input = JSON.parse(raw) as HookInput; } catch { return; }
+  try { input = JSON.parse(raw) as HookInput; } catch { return noDialog ? refuseUnreadable({}, deps) : undefined; }
   if (input?.hook_event_name !== "PermissionRequest") return;
-  if (typeof input.session_id !== "string" || typeof input.cwd !== "string" || typeof input.tool_name !== "string") return;
+  if (typeof input.session_id !== "string" || typeof input.cwd !== "string" || typeof input.tool_name !== "string") {
+    return noDialog ? refuseUnreadable(input, deps) : undefined;
+  }
 
   const requestKey = claudeRequestKey(input as HookInput & { session_id: string });
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const ask = {
+  const ask: ClaudeAsk = {
     harness: "claude", sessionId: input.session_id, cwd: input.cwd,
     toolName: input.tool_name, toolInput: input.tool_input ?? null,
     ...(requestKey ? { requestKey } : {}),
@@ -177,6 +232,7 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
     // The runtime keeps only the persistent allow rules among them, for "Allow always".
     ...(Array.isArray(input.permission_suggestions) ? { suggestions: input.permission_suggestions } : {}),
   };
+  if (noDialog) return holdWithoutDialog(ask, deps);
   let opened: Opened;
   try {
     opened = await post<Opened>(scoutBrokerPaths.v1.permissionsNative, ask, OPEN_TIMEOUT_MS);
@@ -184,11 +240,11 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
     return;
   }
   if (opened?.decision === "allow") {
-    write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } })}\n`);
+    write(claudeDecision({ behavior: "allow" }));
     return;
   }
   if (opened?.decision === "deny") {
-    write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: ruleDeniedMessage(opened) } } })}\n`);
+    write(claudeDecision({ behavior: "deny", message: ruleDeniedMessage(opened) }));
     return;
   }
   let requestId = opened?.requestId;
@@ -217,11 +273,7 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
       return;
     }
     if (outcome?.state === "decided") {
-      // "Allow always" comes back with the rules to keep: Claude Code writes them as its own "don't ask again".
-      const decision = outcome.decision === "allow"
-        ? { behavior: "allow", ...(Array.isArray(outcome.updatedPermissions) && outcome.updatedPermissions.length ? { updatedPermissions: outcome.updatedPermissions } : {}) }
-        : { behavior: "deny", message: DENIED_MESSAGE };
-      write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision } })}\n`);
+      write(claudeDecision(outcome.decision === "allow" ? allowed(outcome) : { behavior: "deny", message: OPERATOR_DENIED_REASON }));
       return;
     }
     if (outcome?.state === "open") continue;
@@ -239,6 +291,122 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
     }
     return;
   }
+}
+
+/**
+ * Holds a request from a session with no dialog. There is nothing to hand it
+ * back to, so every way out writes a decision, and only the runtime's own
+ * "allow" is an allow. Anything else is tried again; when that runs out the call
+ * is denied with the reason, and the refusal is left for the runtime to report.
+ */
+async function holdWithoutDialog(ask: ClaudeAsk, deps: PermissionHookDeps): Promise<void> {
+  const post = deps.post ?? postJson;
+  const write = deps.write ?? ((text: string) => { process.stdout.write(text); });
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = deps.now ?? Date.now;
+  const sessionAlive = deps.sessionAlive ?? claudeProcessAlive;
+  const denied = (reason: string) => claudeDecision({ behavior: "deny", message: permissionRefusalMessage(ask.toolName, reason) });
+  // One key for this hook: an open that timed out but arrived is found again, not opened twice.
+  const request = fitRequest({ ...ask, dialog: "none", requestKey: ask.requestKey ?? `claude:hook-${randomUUID()}` });
+  const startedAt = now();
+  let requestId: string | null = null;
+  let failed = 0;
+  let stalledSince: number | null = null;
+  // A session that is gone takes no answer; its request ends when the polls stop.
+  while (sessionAlive()) {
+    if (now() - startedAt >= MAX_HOLD_MS) {
+      return refuse(ask, "Nobody answered this request in the time Claude Code lets it wait.", deps);
+    }
+    let problem: string;
+    try {
+      if (!requestId) {
+        const opened: Opened = await post<Opened>(scoutBrokerPaths.v1.permissionsNative, request, OPEN_TIMEOUT_MS);
+        if (opened?.decision === "allow") return write(claudeDecision({ behavior: "allow" }));
+        if (opened?.decision === "deny") return write(denied(ruleDeniedMessage(opened)));
+        if (typeof opened?.requestId === "string" && opened.requestId) {
+          requestId = opened.requestId;
+          continue;
+        }
+        problem = "Scout's runtime did not put this request in front of the operator, so nobody could decide it.";
+      } else {
+        const outcome: Outcome = await post<Outcome>(scoutBrokerPaths.v1.permissionsNativeWait, { requestId, waitMs: WAIT_MS }, WAIT_TIMEOUT_MS);
+        if (outcome?.state === "decided") {
+          return write(outcome.decision === "allow" ? claudeDecision(allowed(outcome)) : denied(outcome.reason ?? OPERATOR_DENIED_REASON));
+        }
+        if (outcome?.state === "open") {
+          failed = 0;
+          stalledSince = null;
+          continue;
+        }
+        // Closed with no decision, or a restarted runtime that does not know it: ask again.
+        requestId = null;
+        problem = "Scout's runtime kept closing this request without a decision.";
+      }
+    } catch (error) {
+      if (error instanceof RuntimeHttpError && error.permanent) {
+        return refuse(ask, `Scout's runtime rejected this permission request (HTTP ${error.status}), so nobody could decide it.`, deps);
+      }
+      problem = "Scout's runtime could not be reached, so nobody could decide this call.";
+    }
+    stalledSince ??= now();
+    if (now() - stalledSince >= (deps.maxUnreachableMs ?? MAX_UNREACHABLE_MS)) return refuse(ask, problem, deps);
+    await sleep(Math.min(MAX_RETRY_DELAY_MS, 1_000 * 2 ** Math.min(failed++, 3)));
+  }
+}
+
+/** Denies a call nobody could decide, and leaves the refusal where the runtime reports it to the operator. */
+async function refuse(ask: ClaudeAsk, reason: string, deps: PermissionHookDeps): Promise<void> {
+  const write = deps.write ?? ((text: string) => { process.stdout.write(text); });
+  const display = nativePermissionDisplay(ask);
+  try {
+    await (deps.spool ?? spoolPermissionRefusal)({
+      harness: ask.harness, sessionId: ask.sessionId, cwd: ask.cwd, tool: ask.toolName,
+      command: display.command ?? display.target ?? null, refusedBy: "scout", reason, at: (deps.now ?? Date.now)(),
+    });
+  } catch (error) {
+    process.stderr.write(`scout permission-hook: could not leave the refusal for the runtime: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+  write(claudeDecision({ behavior: "deny", message: permissionRefusalMessage(ask.toolName, reason) }));
+}
+
+function refuseUnreadable(input: HookInput, deps: PermissionHookDeps): Promise<void> {
+  const word = (value: unknown, fallback: string) => typeof value === "string" && value ? value : fallback;
+  return refuse({
+    harness: "claude", sessionId: word(input?.session_id, "unknown"), cwd: word(input?.cwd, process.cwd()),
+    toolName: word(input?.tool_name, "The tool call"), toolInput: input?.tool_input ?? null,
+  }, "Scout could not read this permission request, so nobody could decide it.", deps);
+}
+
+/** Claude Code names its own process to its hooks. Without that the hold runs until it is answered. */
+function claudeProcessAlive(): boolean {
+  const pid = Number(process.env.CLAUDE_PID);
+  if (!Number.isSafeInteger(pid) || pid <= 1) return true;
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
+function clipStrings(value: unknown, max: number): unknown {
+  if (typeof value === "string") return value.length > max ? `${value.slice(0, max)}…` : value;
+  if (Array.isArray(value)) return value.slice(0, 50).map((entry) => clipStrings(entry, max));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).slice(0, 50).map(([key, entry]) => [key, clipStrings(entry, max)]));
+  }
+  return value;
+}
+
+/**
+ * The runtime refuses a body past its limit, so a long call is sent shortened
+ * and marked: the runtime then leaves it to the operator, whatever the policy
+ * says, because no rule saw all of it.
+ */
+function fitRequest<T extends ClaudeAsk>(request: T): T & { truncated?: true } {
+  const fits = (body: unknown) => Buffer.byteLength(JSON.stringify(body)) <= NATIVE_PERMISSION_BODY_LIMIT_BYTES;
+  if (fits(request)) return request;
+  const { suggestions: _suggestions, ...kept } = request;
+  for (const max of [8_000, 1_000, 100]) {
+    const shorter = { ...kept, toolInput: clipStrings(request.toolInput, max), truncated: true } as T & { truncated: true };
+    if (fits(shorter)) return shorter;
+  }
+  return { ...kept, toolInput: null, truncated: true } as T & { truncated: true };
 }
 
 function isAntigravityArtifactFeedbackRequest(toolName: string, args: Record<string, unknown>): boolean {
@@ -426,6 +594,18 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
   write(antigravityReplyFor(event));
 }
 
+/** The runtime answered, and refused the request. */
+export class RuntimeHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`runtime returned HTTP ${status}`);
+  }
+
+  /** The same request would be refused again. */
+  get permanent(): boolean {
+    return this.status >= 400 && this.status < 500 && ![408, 425, 429].includes(this.status);
+  }
+}
+
 async function postJson<T>(path: string, body: unknown, timeoutMs: number): Promise<T> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   injectTraceHeaders(headers, extractTraceContextFromEnv());
@@ -437,7 +617,7 @@ async function postJson<T>(path: string, body: unknown, timeoutMs: number): Prom
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!response.ok) throw new Error(`runtime returned HTTP ${response.status}`);
+  if (!response.ok) throw new RuntimeHttpError(response.status);
   return await response.json() as T;
 }
 

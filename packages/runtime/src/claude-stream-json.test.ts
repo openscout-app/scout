@@ -231,7 +231,7 @@ describe("invokeClaudeStreamJsonAgent", () => {
     writeFileSync(join(baseDirectory, "claude"), `#!/usr/bin/env bun
 import readline from "node:readline";
 import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, argv: process.argv }));
+writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, dialog: process.env.OPENSCOUT_PERMISSION_DIALOG ?? null, argv: process.argv }));
 for await (const line of readline.createInterface({ input: process.stdin })) {
   if (line.trim()) console.log(JSON.stringify({ type: "result", result: "done" }));
 }
@@ -273,6 +273,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     const seen = JSON.parse(readFileSync(probe.seen, "utf8"));
     expect(seen.token).toBe("fake-stream-json-token");
     expect(JSON.stringify(seen.argv)).not.toContain("fake-stream-json-token");
+    // Its permission hook reads this: no terminal is behind the session.
+    expect(seen.dialog).toBe("none");
     await shutdownClaudeStreamJsonAgent(options);
   }));
 
