@@ -457,41 +457,23 @@ function scoutMark() {
 	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
 var HARNESS_ALIASES = {
-	claude: "claude",
 	"claude-code": "claude",
 	claudecode: "claude",
 	anthropic: "claude",
 	"claude-desktop": "claude",
-	codex: "codex",
 	"codex-cli": "codex",
 	"codex-app-server": "codex",
 	"codex-exec": "codex",
 	openai: "codex",
-	cursor: "cursor",
 	"cursor-agent": "cursor",
-	"cursor-acp": "cursor",
-	grok: "grok",
 	xai: "grok",
 	"x-ai": "grok",
-	"grok-acp": "grok",
 	"grok-build": "grok",
 	"grok-cli": "grok",
-	pi: "pi",
-	antigravity: "antigravity",
 	agy: "antigravity",
-	"antigravity-acp": "antigravity",
-	gemini: "gemini",
-	kimi: "kimi",
 	moonshot: "kimi",
-	"kimi-acp": "kimi",
 	"kimi-code": "kimi",
-	devin: "devin",
-	"devin-acp": "devin",
-	opencode: "opencode",
-	oc: "opencode",
-	"opencode-acp": "opencode",
-	amp: "amp",
-	github: "github"
+	oc: "opencode"
 };
 var HARNESS_NAMES = {
 	claude: "Claude Code",
@@ -509,11 +491,13 @@ var HARNESS_NAMES = {
 };
 function harnessKey(raw) {
 	if (!raw) return null;
-	const key = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0] ?? "";
-	return key ? HARNESS_ALIASES[key] ?? null : null;
+	const key = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0]?.replace(/-acp$/, "") ?? "";
+	if (!key) return null;
+	if (Object.hasOwn(HARNESS_NAMES, key)) return key;
+	return Object.hasOwn(HARNESS_ALIASES, key) ? HARNESS_ALIASES[key] : null;
 }
 function harnessName(key) {
-	return HARNESS_NAMES[key] ?? key;
+	return Object.hasOwn(HARNESS_NAMES, key) ? HARNESS_NAMES[key] : key;
 }
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
