@@ -1254,6 +1254,80 @@ test("the idle timer itself asks before it closes a screen the operator has", as
   expect(h.agentCalls().at(-1)).toMatchObject({ method: "drive.release", params: { summary: "idle_timeout" } });
 });
 
+test("reusing a browser lease honors operator pause and never re-acquires after operator stop", async () => {
+  let seq = 0;
+  let paused = "false";
+  let touchReply: HeldAgentReply = { ok: true, result: { status: "driving" } };
+  let driveStatusLeases: Array<Record<string, unknown>> = [];
+  const h = harness({
+    browserLease: { idleMs: 60_000, maxMs: 600_000, maxConcurrent: 2 },
+    answers: {
+      "drive.begin": (params) => {
+        seq += 1;
+        const leaseId = `drive_20261210_0000001${seq}`;
+        return {
+          ok: true,
+          result: {
+            status: "driving",
+            consent: "active",
+            leaseSecret: `${SECRET}-${seq}`,
+            targets: params.targets ?? "",
+            tiers: params.tiers ?? "",
+            screen: "agent",
+            lease: JSON.stringify({ leaseId, status: "driving" }),
+          },
+        };
+      },
+      "drive.touch": () => touchReply,
+      "drive.status": () => ({ ok: true, result: { snapshot: JSON.stringify({ leases: driveStatusLeases }) } }),
+      "screen.open": () => ({ ok: true, result: { status: "open", screenId: `screen-${seq}` } }),
+      "screen.status": () => ({ ok: true, result: { status: "open", paused } }),
+    },
+  });
+
+  const first = await h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Open page" });
+  expect(first.status).toBe(200);
+  expect(first.body.leaseId).toBe("drive_20261210_00000011");
+
+  // Operator pauses the screen: reuse must refuse with screen_paused instead of acting.
+  paused = "true";
+  const whilePaused = await h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Click button" });
+  expect(whilePaused.status).toBe(409);
+  expect(whilePaused.body).toMatchObject({ error: "screen_paused", retryable: true, leaseId: "drive_20261210_00000011" });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(1);
+
+  // Operator hands screen back: reuse works again.
+  paused = "false";
+  const resumed = await h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Click button" });
+  expect(resumed.status).toBe(200);
+  expect(resumed.body).toMatchObject({ ok: true, reused: true, leaseId: "drive_20261210_00000011" });
+
+  // Operator stops the lease: drive.touch fails with generic error, drive.status reports operator_stop.
+  // Acquire must drop the lease and return lease_stopped without calling drive.begin again.
+  touchReply = { ok: false, error: "[lease_not_active] Lease is not active." };
+  driveStatusLeases = [{ leaseId: "drive_20261210_00000011", status: "stopped", consent: "active", endReason: "operator_stop" }];
+  const afterStop = await h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Click after stop" });
+  expect(afterStop.status).toBe(403);
+  expect(afterStop.body).toMatchObject({
+    error: "lease_stopped",
+    retryable: false,
+    leaseId: "drive_20261210_00000011",
+    ended: { endReason: "operator_stop" },
+  });
+  expect(h.agentCalls().filter((c) => c.method === "drive.begin")).toHaveLength(1);
+
+  // By contrast, a non-operator ending like idle timeout still allows re-acquisition.
+  touchReply = { ok: true, result: { status: "driving" } };
+  const fresh = await h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Start again later" });
+  expect(fresh.status).toBe(200);
+  expect(fresh.body.leaseId).toBe("drive_20261210_00000012");
+  touchReply = { ok: false, error: "[lease_not_active] Lease is not active." };
+  driveStatusLeases = [{ leaseId: "drive_20261210_00000012", status: "ended", consent: "active", endReason: "idle" }];
+  const afterIdle = await h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Resume after idle" });
+  expect(afterIdle.status).toBe(200);
+  expect(afterIdle.body).toMatchObject({ ok: true, reused: false, leaseId: "drive_20261210_00000013" });
+});
+
 test("mesh computer RPC allowlist exposes the 41 remoteable routes and excludes all /allowances routes", () => {
   expect(MESH_COMPUTER_RPC_ALLOWED_ROUTES.size).toBe(41);
   for (const forbidden of [

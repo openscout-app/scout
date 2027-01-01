@@ -659,8 +659,35 @@ export function createComputerBrowserSupervision(
         };
         heldByKey.set(key, held);
       } else {
+        const layer = held.screenId
+          ? await client.layerStatus({ leaseId: held.leaseId, screenId: held.screenId }).catch(() => null)
+          : null;
+        if (layer?.active && layer.handoff?.paused === "true") {
+          return refusedBy(
+            "screen_paused",
+            "The operator paused the agent screen.",
+            { leaseId: held.leaseId, next: "Wait for the operator to hand the screen back before acting again." },
+          );
+        }
+        const heldLeaseId = held.leaseId;
+        const noted = await client.driveNote({ leaseId: heldLeaseId, line: note }).catch(() => null);
+        if (noted && !noted.ok) {
+          const status = await client.driveStatus().catch(() => null);
+          const match = status?.connected
+            ? status.leases.find((entry) => entry.leaseId === heldLeaseId)
+              ?? status.recentlyEnded?.find((entry) => entry.leaseId === heldLeaseId)
+            : undefined;
+          const reading = match ? readComputerLease(match) : undefined;
+          if (reading?.state === "ended") {
+            heldByKey.delete(key);
+            return refusedBy(reading.code, reading.detail, {
+              leaseId: heldLeaseId,
+              next: reading.next,
+              retryable: false,
+            });
+          }
+        }
         held.lastActivityAt = now();
-        await client.driveNote({ leaseId: held.leaseId, line: note }).catch(() => {});
       }
 
       return onAgentScreen(held);
