@@ -2479,6 +2479,9 @@ function localNodeWithBindState(node: NodeDefinition, state: MeshBindState): Nod
   };
 }
 
+// These writes can finish without a message or invocation to wake readers.
+const dispatchObservers = new Set<() => void>();
+
 async function recordScoutDispatchDurably(
   envelope: ScoutDispatchEnvelope,
   options: {
@@ -2526,6 +2529,9 @@ async function recordScoutDispatchDurably(
 
   return runDurableWrite(async () => {
     const appended = await commitDurableEntries(dispatchEntries, async () => {});
+    for (const wake of dispatchObservers) {
+      try { wake(); } catch { /* Notification failure cannot reverse a durable dispatch. */ }
+    }
     if (!syntheticMessage) {
       return { record, message: null, entries: appended };
     }
@@ -9006,13 +9012,14 @@ const routeRequest = createBrokerHttpRouter({
   coordination: routeAliasDatabase ? new CoordinationReads({
     reader: spineBridge.kernel.reader, mirror: spinePeerMirror, db: routeAliasDatabase,
     peers: activeTrustedPeerNodeIds, approvals: () => a2aApprovalStore.pendingSnapshot(), operator: operatorActorId,
-    subscribe: changed => {
-      const spine = spineBridge.kernel.writer.subscribeHead(changed);
+    subscribe: (changed, scope) => {
+      const spine = scope === "auxiliary" ? undefined : spineBridge.kernel.writer.subscribeHead(changed);
       const local = runtime.subscribe(event => {
         if (event.kind === "collaboration.upserted") changed();
       });
       const access = meshAccessStore?.onGenerationChange(changed);
-      return () => { spine(); local(); access?.(); };
+      if (scope === "auxiliary") dispatchObservers.add(changed);
+      return () => { dispatchObservers.delete(changed); spine?.(); local(); access?.(); };
     },
   }) : undefined,
   decisionCards: decisionCardService,

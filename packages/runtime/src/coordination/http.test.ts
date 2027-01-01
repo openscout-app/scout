@@ -1,5 +1,8 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
+import type { Database } from "bun:sqlite";
+import { assertAction } from "../sql-gate.js";
+import { AUXILIARY_HEAD_SQL, type AuxiliaryHead } from "./auxiliary-head.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -222,6 +225,79 @@ test("scoped replay advances filtered windows, invalidates on leaving scope and 
   expect(get("stream", before.resume).status).toBe(410);
 });
 
+test("auxiliary heads distinguish dispatches, events and records without reading the pages", () => {
+  const { get, work, store, kernel, mirror } = setup();
+  const read = (): AuxiliaryHead => {
+    const { status, raw } = get("head?live=auxiliary");
+    expect(status).toBe(200);
+    expect(raw.startsWith("data: ")).toBe(true);
+    return JSON.parse(raw.slice(6)).head;
+  };
+  const db = store.writerDb as unknown as Database;
+  const first = assertAction(db, read, { statements: 1, rows: 1, bytes: 128 });
+  expect(Object.keys(first).sort()).toEqual(["collaboration", "dispatches"]);
+  expect(read()).toEqual(first);
+  expect(get("head?live=auxiliary&limit=1").status).toBe(400);
+  expect(get("head?live=auxiliary&live=1").status).toBe(400);
+  const dispatch = { id: "one", kind: "unknown", askedLabel: "worker", detail: "private",
+    candidates: [], dispatchedAt: 12, dispatcherNodeId: "local" } as const;
+  const insert = () => store.recordScoutDispatch({ ...dispatch, candidates: [] });
+  expect(() => store.writerDb.transaction(() => {
+    insert();
+    throw new Error("rollback");
+  })()).toThrow("rollback");
+  expect(read()).toEqual(first);
+  insert();
+  const second = read();
+  expect(second.dispatches).not.toBe(first.dispatches);
+  expect(second.collaboration).toBe(first.collaboration);
+  insert();
+  expect(read()).toEqual(second);
+  work("new");
+  const third = read();
+  expect(third.dispatches).toBe(second.dispatches);
+  expect(third.collaboration).not.toBe(second.collaboration);
+  store.recordCollaborationEvent({ id: "event", recordKind: "work_item", recordId: "new",
+    kind: "created", actorId: "operator", at: 50 });
+  const fourth = read();
+  expect(fourth.collaboration).not.toBe(third.collaboration);
+  expect(fourth.dispatches).toBe(third.dispatches);
+  store.writerDb.exec("INSERT INTO coord_change(topic,subject_ref,op) VALUES ('bindings','separate','UPDATE')");
+  expect(read()).toEqual(fourth);
+  // A complete new process baseline invalidates the old marks even with
+  // matching counters. No ids or display data are carried on this stream.
+  const replacement = new CoordinationReads({ reader: kernel.reader, mirror, db: store.writerDb,
+    peers: () => new Set(), approvals: () => [], operator: "operator" });
+  let raw = "";
+  const res = Object.assign(new EventEmitter(), {
+    writeHead() {}, end() {}, write(chunk: string) { raw += chunk; return true; },
+  });
+  replacement.handle({ transportContext: { transport: "loopback", operator: true }, headers: {} } as never,
+    res as never, new URL("http://localhost/v1/coordination/head?live=auxiliary"));
+  res.emit("close");
+  const fresh = JSON.parse(raw.slice(6)).head;
+  expect(fresh.collaboration).not.toBe(fourth.collaboration);
+  expect(fresh.dispatches).not.toBe(fourth.dispatches);
+});
+
+test("a change of work authority invalidates only collaboration and follows the primary writer", () => {
+  const { kernel, get } = setup();
+  const mark = (): AuxiliaryHead => JSON.parse(get("head?live=auxiliary").raw.slice(6)).head;
+  const before = mark();
+  applyWorkMigrationPreflight(kernel.writer.db);
+  kernel.writer.db.exec("UPDATE work_migration SET phase='spine_authoritative' WHERE singleton=1");
+  const after = mark();
+  expect(after.collaboration).not.toBe(before.collaboration);
+  expect(after.dispatches).toBe(before.dispatches);
+  expect(mark()).toEqual(after);
+  executeWorkCommit(kernel.writer.db, { requesterId: "operator", idem: "new", intent: "seed",
+    allowPhase: ["spine_authoritative"], changes: [{ expectedRev: 0, record: {
+      id: "w", kind: "work_item", createdAt: 10, updatedAt: 10, title: "live",
+      createdById: "operator", nextMoveOwnerId: "worker", acceptanceState: "none", state: "working",
+    } }] });
+  expect(mark().collaboration).not.toBe(after.collaboration);
+});
+
 test("a live head wakes on commits, detects silent changes, repairs missed writes and drops revoked readers", async () => {
   const { kernel, store, mirror, work, get } = setup();
   let clock = 0;
@@ -365,7 +441,7 @@ test("mirror resets do not acknowledge a preceding change and public reads reloa
   expect(get("chats?reach=my_hosts").body.items).toMatchObject([{ conversationId: "one", authority: "observe" }]);
 });
 
-test.each(["work", "head?live=1"])("%s refuses browser, forwarded, remote and restricted principals", (path) => {
+test.each(["work", "head?live=1", "head?live=auxiliary"])("%s refuses browser, forwarded, remote and restricted principals", (path) => {
   const { reads } = setup();
   const url = new URL("http://localhost/v1/coordination/" + path);
   for (const context of [{ transport: "remote" }, { transport: "loopback", scoped: {} },
@@ -453,6 +529,7 @@ test("every coordination read uses an index, never a table scan", () => {
   // A json_each list is bounded by the ids the caller passes.
   const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b|^SCAN (json_each|page|p) VIRTUAL TABLE\b|^SCAN \(subquery-\d+\)/;
   const plans: [string, unknown[], typeof spine][] = [
+    [AUXILIARY_HEAD_SQL, [], aux],
     [SQL.spineChildren, ["a", 100, "b", 21], spine], [SQL.spinePending, ["pending", 100, "b", 21], spine],
     [SQL.spineOpen, ["open", 100, "b", 21], spine],
     [SQL.spineRecent.page, [100, 21], spine], [SQL.spineRecent.next, [5, "b", 21], spine],
