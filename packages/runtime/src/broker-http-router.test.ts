@@ -1029,6 +1029,7 @@ describe("createBrokerHttpRouter", () => {
   test("roster routes refuse remote, guest and scoped callers even when ingress only warns", async () => {
     const calls: string[] = [];
     const agentRosterService = {
+      labelHead: { stamp: () => "labels.1", heartbeatMs: 5000 },
       list: () => { calls.push("list"); return { agents: [], projects: [], capacity: { max: 999, held: 0 } }; },
       setProjectCode: () => { calls.push("set"); return {}; },
       importEntries: () => { calls.push("import"); return {}; },
@@ -1038,6 +1039,7 @@ describe("createBrokerHttpRouter", () => {
     const harness = createHarness({ agentRosterService: agentRosterService as never });
     const routes: Array<[string, string, unknown]> = [
       ["GET", "/v1/roster", undefined],
+      ["GET", "/v1/roster?revision=1", undefined],
       ["POST", "/v1/roster/projects/code", { project: "openscout", code: "ZZ" }],
       ["POST", "/v1/roster/import", { entries: [] }],
       ["POST", "/v1/roster/resolve", { address: "OS-001" }],
@@ -1060,8 +1062,10 @@ describe("createBrokerHttpRouter", () => {
     for (const [method, path, body] of routes) {
       const result = await requestRouter(harness, method, path, { body, transportContext: { transport: "loopback" } });
       expect(result.response.status).toBe(200);
+      if (path.endsWith("?revision=1")) expect(result.body).toMatchObject({ revision: "labels.1", heartbeatMs: 5000 });
+      else expect(result.body).not.toHaveProperty("revision");
     }
-    expect(calls).toEqual(["list", "set", "import", "resolve"]);
+    expect(calls).toEqual(["list", "list", "set", "import", "resolve"]);
   });
 
   test("only the current unfiltered local discovery can carry a revision", async () => {

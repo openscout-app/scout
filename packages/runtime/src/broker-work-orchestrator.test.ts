@@ -34,6 +34,7 @@ import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
 import { assertAction } from "./sql-gate.js";
 import { readWorkRunUsage } from "./work-run-usage.js";
 import { WorkRunStore } from "./work-evidence.js";
+import { CommittedRevision } from "./broker-control-stream-service.js";
 
 function createTestDb() {
   const db = new Database(":memory:");
@@ -653,8 +654,10 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
 
   test("mode sweep delegates cleanly to BrokerWorkSweepService and returns unified WorkStartResponse", async () => {
     const db = createTestDb();
-    const runs = new WorkRunStore(db);
-    const workSweeps = new BrokerWorkSweepService(new DesignSweepCoordinator({ database: db }));
+    const head = new CommittedRevision(5000);
+    const initial = head.stamp();
+    const runs = new WorkRunStore(db, Date.now, head);
+    const workSweeps = new BrokerWorkSweepService(new DesignSweepCoordinator({ database: db, runs }));
     const orchestrator = new BrokerWorkOrchestrator({
       nodeId: "node-local",
       operatorActorId: "operator",
@@ -681,6 +684,14 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(res.body.topology.isSwarm).toBe(true);
     expect(res.body.topology.sweepRunId).toBe("sweep-unified-1");
     expect(res.body.workers.length).toBe(2);
+
+    expect(head.stamp()).not.toBe(initial);
+    const projected = await callRouter<{ schedules: WorkRunSummary[]; revision: string }>(
+      router, "GET", "/v1/work/runs?projection=schedules&runId=sweep-unified-1");
+    expect(projected.body.revision).toBe(head.stamp());
+    expect(projected.body.schedules[0]?.mode).toBe("sweep");
+    expect(projected.body.schedules[0]?.workers.map(w => w.state)).toEqual(["running", "queued"]);
+    expect(projected.body.schedules[0]).not.toHaveProperty("brief");
 
     // Unified list + detail surface sweeps started via /v1/work/start.
     const listRes = await callRouter<{ runs: WorkRunSummary[] }>(router, "GET", "/v1/work/runs?mode=sweep");
@@ -1827,7 +1838,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
   test("unkeyed relay recovers a missed callback via GET /v1/work/runs/:workId and reconcileActiveRuns", async () => {
     const setupUnkeyedRelay = async () => {
       const db = createTestDb();
-      const runs = new WorkRunStore(db);
+      const runs = new WorkRunStore(db, Date.now, new CommittedRevision(5000));
       const liveFlights = new Map<string, FlightRecord>();
       const deliveries: ScoutDeliverRequest[] = [];
 
@@ -1878,12 +1889,31 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     {
       const { makeOrchestrator, started, deliveries } = await setupUnkeyedRelay();
       const freshRouter = createTestRouter(makeOrchestrator());
+      // Displaying the plan must not reconcile even though stage 2 is due.
+      const projection = "/v1/work/runs?projection=schedules&runId=" + started.runId;
+      const read = await callRouter<{ schedules: WorkRunSummary[]; revision: string; heartbeatMs: number }>(
+        freshRouter, "GET", projection + "&runId=missing&runId=" + started.runId);
+      expect(read.status).toBe(200);
+      expect(read.body.heartbeatMs).toBe(5000);
+      expect(read.body.schedules).toHaveLength(1);
+      expect(read.body.schedules[0]?.workers[0]?.state).toBe("completed");
+      expect(read.body.schedules[0]?.workers[1]?.flightId).toBeFalsy();
+      expect(JSON.stringify(read.body)).not.toContain("Unkeyed stage 1 result");
+      expect(read.body.schedules[0]).not.toHaveProperty("brief");
+      expect(read.body.schedules[0]).not.toHaveProperty("projectPath");
+      expect((await callRouter(freshRouter, "GET", "/v1/work/runs?projection=schedules")).status).toBe(400);
+      expect((await callRouter(freshRouter, "GET", projection + "&runId=")).status).toBe(400);
+      expect((await callRouterRaw(freshRouter, "GET", projection, "", { "x-openscout-forwarded-node-id": "remote" })).status).toBe(403);
+      expect(deliveries.length).toBe(1);
       const res = await callRouter<WorkRunSummary>(freshRouter, "GET", `/v1/work/runs/${started.workId}`);
       expect(res.status).toBe(200);
       expect(deliveries.length).toBe(2);
       expect(deliveries[1]!.body).toContain("Unkeyed stage 1 result");
       expect(res.body.workers[0]?.state).toBe("completed");
       expect(res.body.workers[1]?.flightId).toBe("flt-unkeyed-2");
+      const next = await callRouter<{ revision: string }>(freshRouter, "GET", projection);
+      expect(next.body.revision).toBeTruthy();
+      expect(next.body.revision).not.toBe(read.body.revision);
       expect(res.body.workers[1]?.state).toBe("running");
     }
 

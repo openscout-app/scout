@@ -7,10 +7,13 @@ import {
   AgentRosterService,
   ROSTER_ACTIVITY_WRITE_STEP_MS,
   ROSTER_CLOCK_SKEW_MS,
+  ROSTER_GONE_GRACE_MS,
   ROSTER_IDLE_FREE_MS,
   withRosterTags,
   type AgentRosterRegistryView,
 } from "./agent-roster-service.js";
+import { CommittedRevision } from "./broker-control-stream-service.js";
+import { assertAction } from "./sql-gate.js";
 import { AgentRosterStore } from "./agent-roster-store.js";
 import { BrokerDeliveryRouter } from "./broker-delivery-routing.js";
 import { BrokerRouteAliasService } from "./broker-route-alias-service.js";
@@ -91,6 +94,78 @@ function setup(overrides: Partial<Pick<ConstructorParameters<typeof AgentRosterS
 function numbers(service: AgentRosterService): Record<string, string> {
   return Object.fromEntries(service.list().agents.map((entry) => [entry.agentId, entry.code]));
 }
+
+describe("Committed roster labels", () => {
+  test("commits advance the view without rereading roster tables or publishing bookkeeping", async () => {
+    const { add, database, clock, registry, service } = setup();
+    service.trackLabels(new CommittedRevision(5000));
+    const head = service.labelHead!;
+    const notices: string[] = [];
+    const stop = head.watch(revision => notices.push(revision));
+    const initial = head.stamp();
+    add("agent.a", "a", "Zebra");
+    service.reconcile();
+    expect(head.stamp()).not.toBe(initial);
+    const first = head.stamp();
+    expect(notices).toEqual([]);
+    await Promise.resolve();
+    expect(notices).toEqual([first]);
+
+    clock.now += ROSTER_ACTIVITY_WRITE_STEP_MS;
+    registry.endpoints.ep = endpoint("ep", "agent.a", { lastSeenAt: clock.now });
+    service.reconcile();
+    expect(head.stamp()).toBe(first);
+    const entries = [{ agentId: "agent.a", number: 7 }];
+    service.importEntries({ entries, dryRun: true });
+    expect(service.entry("agent.a")?.number).toBe(1);
+    expect(head.stamp()).toBe(first);
+
+    // Roll back after the old number was removed and a replacement attempted.
+    database.exec("CREATE TRIGGER refuse_number BEFORE INSERT ON roster_agents BEGIN SELECT RAISE(ABORT, 'refuse number'); END");
+    expect(() => service.importEntries({ entries })).toThrow("refuse number");
+    database.exec("DROP TRIGGER refuse_number");
+    expect(service.entry("agent.a")?.number).toBe(1);
+    await Promise.resolve();
+    expect(notices).toEqual([first]);
+
+    service.importEntries({ entries });
+    const imported = head.stamp();
+    expect(imported).not.toBe(first);
+    service.setProjectCode({ project: "Zebra", code: "ZX" });
+    expect(head.stamp()).not.toBe(imported);
+    add("agent.b", "b", "Alpha");
+    service.reconcile();
+    const latest = head.stamp();
+    await Promise.resolve();
+    expect(notices).toEqual([first, latest]);
+    const list = service.list();
+    expect(list.projects.map(row => row.name)).toEqual(["Alpha", "Zebra"]);
+    expect(list.agents.map(row => row.number)).toEqual([1, 7]);
+    expect(list.agents[1]?.code).toBe("ZX-007");
+    list.agents.pop();
+    assertAction(database as unknown as Parameters<typeof assertAction>[0], () => {
+      for (let i = 0; i < 20; i++) {
+        expect(service.list().agents).toHaveLength(2);
+        expect(service.entry("agent.a")?.number).toBe(7);
+        expect(service.tags().size).toBe(2);
+        expect(service.resolve("ZX-007")).toMatchObject({ resolved: true, entry: { agentId: "agent.a" } });
+      }
+    }, { statements: 0, rows: 0, bytes: 0 });
+
+    delete registry.agents["agent.a"];
+    service.reconcile();
+    expect(service.tags().has("agent.a")).toBe(false);
+    expect(head.stamp()).not.toBe(latest);
+    const gone = head.stamp();
+    clock.now += ROSTER_GONE_GRACE_MS;
+    service.reconcile();
+    expect(service.entry("agent.a")).toBeNull();
+    expect(head.stamp()).not.toBe(gone);
+    stop();
+    await Promise.resolve();
+    expect(notices).toHaveLength(2);
+  });
+});
 
 describe("AgentRosterService assignment", () => {
   test("reconciles cold newcomers and holders without reading full registry rows", () => {

@@ -1,6 +1,7 @@
 /** Commands, deliveries to agents, skills, invocations and flights. */
 import { checkRunDeadline, deliveryRunContract } from "./delivery-run-contract.js";
 import { homedir } from "node:os";
+import { writeSseFrame } from "./sse-wire.js";
 import { flightFriction, projectFlightRecord } from "@openscout/protocol";
 import type {
   ControlCommand,
@@ -140,6 +141,25 @@ export async function handleInvocationReadRoute(ctx: BrokerRouteContext): Promis
       response,
       hello: { nodeId, meshId },
     });
+    const allowed = () => !ctx.localCallerRefused() && !ctx.access.restricted()
+      && (ctx.access.principal?.kind === "local_process" || ctx.access.principal?.kind === "local_operator");
+    const transport = request.transportContext;
+    const localRoster = !(transport?.transport === "remote" || transport?.guest || transport?.scoped);
+    for (const [query, event, head] of [
+      ["schedules", "schedule.revision", deps.workOrchestrator?.scheduleHead],
+      ["rosterLabels", "roster.labels", localRoster && deps.agentRosterService?.labelHead],
+    ] as const) {
+      if (!head || url.searchParams.get(query) !== "1" || !allowed() || response.writableEnded || response.destroyed) continue;
+      const send = (revision: string) => {
+        if (!allowed()) { stop(); response.end(); return; }
+        if (!writeSseFrame(response, event, { revision, heartbeatMs: head.heartbeatMs })) stop();
+      };
+      const stop = head.watch(send);
+      request.on("close", stop);
+      response.on("close", stop);
+      response.on("error", stop);
+      send(head.stamp());
+    }
     return true;
   }
 

@@ -1,0 +1,10 @@
+{
+  "path": "packages/runtime/src/tail/darwin-file-events.ts",
+  "symbol": "dlopen",
+  "category": "dlopen",
+  "libraryPaths": [
+    "/usr/lib/libSystem.B.dylib"
+  ],
+  "reason": "Lazy Darwin vnode notifications on event-only file descriptors for open writers. The fixed system library supplies dispatch sources, with no shell or child process.",
+  "owner": "runtime"
+}

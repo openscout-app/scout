@@ -26,6 +26,7 @@ import {
   type RosterProjectRecord,
 } from "@openscout/protocol";
 
+import type { CommittedRevision } from "./broker-control-stream-service.js";
 import type { AgentRosterStore, RosterAgentRow, RosterProjectRow } from "./agent-roster-store.js";
 import { isAgentOnActiveField } from "./registry.js";
 import {
@@ -254,6 +255,7 @@ export function withRosterTags<T extends { agents?: Record<string, AgentDefiniti
 }
 
 type RosterState = {
+  labelsChanged?: boolean;
   agents: Map<string, RosterAgentRow>;
   byNumber: Map<number, RosterAgentRow>;
   projects: Map<string, RosterProjectRow>;
@@ -301,8 +303,7 @@ export class AgentRosterService {
     const activeWindowMs = this.currentActiveWindowMs();
     const idleFreeMs = this.currentIdleFreeMs();
     const endpointActivity = endpointActivityByAgent(registry, now);
-    return this.options.store.transaction(() => {
-      const state = this.load();
+    return this.write((state) => {
       const result: AgentRosterReconcileResult = { assigned: [], freed: [], unnumbered: 0 };
       /** Listed agents outside the active window: what a full roster may take back. */
       const reclaimable: Array<{ agentId: string; number: number; activeAt: number; stale: boolean }> = [];
@@ -382,7 +383,7 @@ export class AgentRosterService {
   }
 
   list(): AgentRosterListResult {
-    const state = this.load();
+    const state = this.committed ?? this.load();
     return {
       agents: [...state.agents.values()]
         .sort((a, b) => a.number - b.number)
@@ -393,14 +394,14 @@ export class AgentRosterService {
   }
 
   entry(agentId: string): AgentRosterEntry | null {
-    const state = this.load();
+    const state = this.committed ?? this.load();
     const row = state.agents.get(agentId);
     return row ? this.entryFrom(state, row) : null;
   }
 
   /** Roster tags by agent id, for decorating agent records in bulk. */
   tags(): Map<string, AgentRosterTag> {
-    const state = this.load();
+    const state = this.committed ?? this.load();
     const tags = new Map<string, AgentRosterTag>();
     for (const row of state.agents.values()) {
       if (row.goneAt !== null) continue;
@@ -415,8 +416,7 @@ export class AgentRosterService {
     if (!name) throw new AgentRosterError("unknown_project", "a project name is required");
     const key = rosterProjectKey(name);
     const now = this.now();
-    return this.options.store.transaction(() => {
-      const state = this.load();
+    return this.write((state) => {
       let project = state.projects.get(key);
       if (!project) {
         const known = Object.values(agentDirectory(this.options.registry().agents))
@@ -462,8 +462,7 @@ export class AgentRosterService {
     const registry = rosterDirectory(this.options.registry());
     const now = this.now();
     const endpointActivity = endpointActivityByAgent(registry, now);
-    const run = (): AgentRosterImportResult => {
-      const state = this.load();
+    const run = (state: RosterState): AgentRosterImportResult => {
       const result: AgentRosterImportResult = { dryRun, imported: [], renumbered: [], projectCodes: [], conflicts: [] };
       const conflict = (entry: AgentRosterImportConflict) => result.conflicts.push(entry);
       const claimedNumbers = new Map<number, string>();
@@ -622,12 +621,12 @@ export class AgentRosterService {
       return result;
     };
 
-    if (!dryRun) return this.options.store.transaction(run);
+    if (!dryRun) return this.write(run);
     // A dry run does the same work inside a transaction it then rolls back.
     let preview: AgentRosterImportResult | null = null;
     try {
       this.options.store.transaction(() => {
-        preview = run();
+        preview = run(this.load());
         throw new DryRunRollback();
       });
     } catch (error) {
@@ -643,7 +642,7 @@ export class AgentRosterService {
     if (!parsed) {
       return this.unresolved(text, "invalid_roster_address", `"${text}" is not a roster code: use OS-003, os003 or 003`);
     }
-    const state = this.load();
+    const state = this.committed ?? this.load();
     const number = rosterNumberText(parsed.number);
     if (parsed.projectCode && !state.codes.has(parsed.projectCode)) {
       return this.unresolved(text, "unknown_project_code", `no project has code ${parsed.projectCode}; scout roster lists the codes`);
@@ -671,6 +670,40 @@ export class AgentRosterService {
     return { address, resolved: false, diagnostic: { code, detail } };
   }
 
+  private committed?: RosterState;
+  private revisions?: CommittedRevision;
+
+  /** Only the runtime that owns all roster writes may attest this view.
+   * The startup reconcile fills it. Standalone stores still read SQLite. */
+  trackLabels(head: CommittedRevision): void {
+    this.revisions ??= head;
+  }
+
+  get labelHead() { return this.revisions; }
+
+  private write<T>(action: (state: RosterState) => T): T {
+    const previous = this.committed;
+    const { state, result } = this.options.store.transaction(() => {
+      // Writers replace rows. Copy the maps so a rollback never leaks a
+      // tentative number, project code or number-to-agent mapping.
+      const state: RosterState = previous ? {
+        agents: new Map(previous.agents), byNumber: new Map(previous.byNumber),
+        projects: new Map(previous.projects), codes: new Map(previous.codes),
+      } : this.load();
+      return { state, result: action(state) };
+    });
+    if (this.revisions) {
+      // Projects only grow. Preserve SQLite's binary project_key order when
+      // a new project is appended, without sorting each presentation read.
+      if (state.projects.size !== previous?.projects.size) {
+        state.projects = new Map([...state.projects].sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+      }
+      this.committed = state;
+      if (state.labelsChanged) this.revisions.changed();
+    }
+    return result;
+  }
+
   private load(): RosterState {
     const agents = new Map<string, RosterAgentRow>();
     const byNumber = new Map<number, RosterAgentRow>();
@@ -692,6 +725,10 @@ export class AgentRosterService {
     if (previous && state.byNumber.get(previous.number)?.agentId === row.agentId) {
       state.byNumber.delete(previous.number);
     }
+    // Advancing activity for expiry has no visible effect on a label.
+    if (!previous || previous.number !== row.number || previous.source !== row.source ||
+        previous.assignedAt !== row.assignedAt || previous.projectKey !== row.projectKey ||
+        previous.project !== row.project || previous.goneAt !== row.goneAt) state.labelsChanged = true;
     this.options.store.upsertAgent(row);
     state.agents.set(row.agentId, row);
     state.byNumber.set(row.number, row);
@@ -705,6 +742,7 @@ export class AgentRosterService {
   private removeAgent(state: RosterState, agentId: string): void {
     const previous = state.agents.get(agentId);
     if (!previous) return;
+    state.labelsChanged = true;
     this.options.store.deleteAgent(agentId);
     state.agents.delete(agentId);
     if (state.byNumber.get(previous.number)?.agentId === agentId) state.byNumber.delete(previous.number);
@@ -713,6 +751,7 @@ export class AgentRosterService {
   private writeProject(state: RosterState, row: RosterProjectRow): RosterProjectRow {
     const previous = state.projects.get(row.projectKey);
     if (previous?.code && state.codes.get(previous.code) === row.projectKey) state.codes.delete(previous.code);
+    state.labelsChanged = true;
     this.options.store.upsertProject(row);
     state.projects.set(row.projectKey, row);
     if (row.code) state.codes.set(row.code, row.projectKey);

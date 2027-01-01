@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { CommittedRevision } from "./broker-control-stream-service.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
 export { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./schema-sql.js";
@@ -179,6 +180,10 @@ function toWorkEvidence(row: WorkEvidenceRow): WorkEvidenceRecord {
   };
 }
 
+// A run id is normally "run-" plus a UUID. 128 encoded query parameters
+// use about 6 KiB, leaving room for the path and headers in an 8 KiB request.
+export const SCHEDULE_PAGE_SIZE = 128;
+
 /**
  * Runtime-owned store for pinned workflow runs and content-addressed evidence.
  *
@@ -192,7 +197,23 @@ export class WorkRunStore {
   constructor(
     private readonly database: ControlPlaneSqliteTransactionalDatabase,
     private readonly now: () => number = Date.now,
+    readonly scheduleHead?: CommittedRevision,
   ) {}
+
+  private changed = () => { this.scheduleHead?.changed(); };
+
+  /** Compound writes can stage several run changes before the outer SQLite
+   * transaction commits. A rollback discards the pending notification. */
+  transaction<T>(write: () => T): T {
+    const notify = this.changed;
+    let dirty = false;
+    this.changed = () => { dirty = true; };
+    let result: T;
+    try { result = this.database.transaction(write)(); }
+    finally { this.changed = notify; }
+    if (dirty) notify();
+    return result;
+  }
 
   createRun(input: CreateWorkRunInput): WorkRunRecord {
     const id = input.id?.trim() || `run-${randomUUID()}`;
@@ -230,7 +251,22 @@ export class WorkRunStore {
       maxFailures,
       now,
     );
+    this.changed();
     return this.getRun(id)!;
+  }
+
+  /** Seek exactly the requested plans, including completed ones. A work
+   * id is never an alias here, and no reconciliation can run on this path. */
+  scheduleRows(ids: readonly string[]) {
+    if (!ids.length) return [];
+    if (ids.length > SCHEDULE_PAGE_SIZE) throw new RangeError("Too many schedule ids");
+    return this.database.query<Pick<WorkRunRow, "id" | "root_work_id" | "params_json" | "state" | "updated_at">>(`
+      SELECT id, root_work_id, params_json, state, updated_at
+      FROM work_runs WHERE id IN (SELECT value FROM json_each(?1)) LIMIT ?2
+    `).all(JSON.stringify(ids), ids.length).map(row => ({
+      id: row.id, rootWorkId: row.root_work_id, params: parseJsonRecord(row.params_json) ?? {},
+      state: row.state, updatedAt: row.updated_at,
+    }));
   }
 
   getRun(runId: string): WorkRunRecord | null {
@@ -266,7 +302,7 @@ export class WorkRunStore {
     if (!WORK_RUN_STATES.includes(state)) {
       throw new Error(`Invalid work run state: ${String(state)}`);
     }
-    return this.database.transaction(() => {
+    const committed = this.database.transaction(() => {
       const existing = this.getRun(runId);
       if (!existing) throw new Error(`Work run not found: ${runId}`);
       const now = this.now();
@@ -275,11 +311,13 @@ export class WorkRunStore {
       ).run(state, now, runId);
       return this.getRun(runId)!;
     })();
+    this.changed();
+    return committed;
   }
 
   /** Sets a paused run active again and clears its failure count. */
   resumeRun(runId: string): WorkRunRecord {
-    return this.database.transaction(() => {
+    const committed = this.database.transaction(() => {
       const existing = this.getRun(runId);
       if (!existing) throw new Error(`Work run not found: ${runId}`);
       this.database.query(
@@ -287,11 +325,13 @@ export class WorkRunStore {
       ).run(this.now(), runId);
       return this.getRun(runId)!;
     })();
+    this.changed();
+    return committed;
   }
 
   /** Merges a JSON patch into `work_runs.params_json` inside a transaction. */
   updateRunParams(runId: string, patch: Record<string, unknown>): WorkRunRecord {
-    return this.database.transaction(() => {
+    const committed = this.database.transaction(() => {
       const existing = this.getRun(runId);
       if (!existing) throw new Error(`Work run not found: ${runId}`);
       const merged = { ...existing.params, ...patch };
@@ -301,6 +341,8 @@ export class WorkRunStore {
       ).run(JSON.stringify(merged), now, runId);
       return this.getRun(runId)!;
     })();
+    this.changed();
+    return committed;
   }
 
   /**
@@ -308,7 +350,7 @@ export class WorkRunStore {
    * (`state = 'paused'`) once `failure_count >= max_failures`.
    */
   recordFailure(runId: string): { run: WorkRunRecord; paused: boolean } {
-    return this.database.transaction(() => {
+    const committed = this.database.transaction(() => {
       const existing = this.getRun(runId);
       if (!existing) throw new Error(`Work run not found: ${runId}`);
       const nextFailures = existing.failureCount + 1;
@@ -320,6 +362,8 @@ export class WorkRunStore {
       ).run(nextFailures, nextState, now, runId);
       return { run: this.getRun(runId)!, paused: shouldPause };
     })();
+    this.changed();
+    return committed;
   }
 
   recordEvidence(input: RecordWorkEvidenceInput): WorkEvidenceRecord {
