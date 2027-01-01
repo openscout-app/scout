@@ -130,6 +130,47 @@ describe("MCP browser tools", () => {
     }
   });
 
+  test("every profile-aware tool forwards the same route and only its own action inputs", async () => {
+    const server = new McpServer({ name: "browser-routing-test", version: "0.0.1" });
+    const seen: BrowserActionRequest[] = [];
+    registerBrowserTools(server, {
+      currentLease: () => null,
+      health: async () => [],
+      execute: async request => {
+        seen.push(request);
+        return { ok: true, action: request.action, adapter: "scout-companion", mode: "regular", controlAvailable: true, at: 1 };
+      },
+    }, "driver", async () => ({ ok: true, steps: [], dryRun: true, profileDirectory: "Scout" }));
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "browser-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const route = { adapter: "scout-companion", mode: "regular", profile: "Work", profileScope: "personal", allowPersonalProfile: true };
+      const tabId = "17";
+      const secretCutoffOrigins = ["https://example.com"];
+      const cases = [
+        ["open", { url: "https://example.com", newTab: true }, { url: "https://example.com", newTab: true }],
+        ["tabs", {}, {}],
+        ["snapshot", { tabId, secretCutoffOrigins }, { tabId, policy: { secretCutoffOrigins } }],
+        ["click", { tabId, selector: "button" }, { tabId, selector: "button" }],
+        ["fill", { tabId, label: "Name", text: "test" }, { tabId, label: "Name", text: "test" }],
+        ["resize", { tabId, width: 800, height: 600 }, { tabId, viewport: { width: 800, height: 600 } }],
+        ["screenshot", { tabId, secretCutoffOrigins }, { tabId, policy: { secretCutoffOrigins } }],
+        ["close", { tabId, scope: "tab" }, { tabId, scope: "tab" }],
+      ] as const;
+      for (const [action, args, expected] of cases) {
+        const result = await client.callTool({ name: "scua_browser_" + action,
+          arguments: { ...route, ...args, driverId: "forged", action: "forged" } });
+        expect(result.isError).toBe(false);
+        expect(seen.at(-1)).toMatchObject({ ...route, action, driverId: "driver", ...expected });
+      }
+      expect(seen).toHaveLength(cases.length);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   test("scua_browser_open maps direct=true to screen='live'", async () => {
     const seen: BrowserActionRequest[] = [];
     const server = new McpServer({ name: "scout-direct-test", version: "0.0.1" });

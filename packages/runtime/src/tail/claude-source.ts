@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { emptyIfMissing } from "./discovery-directory.js";
 import { isProgressNote } from "@openscout/agent-sessions/adapters/claude-code/progress-notes";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
-import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
+import { compactClassifiedPrompt, promptHeadline, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
 import { claudeProjectForPath, claudeProjectRoots, claudeProjectsRoot, hubLabelForPath } from "../claude-projects.js";
 import { resolveTailThinkingMode } from "../user-config.js";
@@ -677,9 +677,9 @@ function parseClaudeLine(line: string, ctx: TailContext): TailEvent | null {
   const ts = pickTimestamp(obj) ?? inferredSubagentTimestamp(ctx);
   if (ts === null) return null;
   const kind = classifyKind(rawType, blocks);
-  const summary = summaryForType(rawType, obj, blocks)
-    || `[${rawType}]`;
   const prompt = kind === "user" ? classifyUserTurn(obj, blocks) : undefined;
+  const summary = (prompt ? clip(promptHeadline(prompt)) : summaryForType(rawType, obj, blocks))
+    || `[${rawType}]`;
 
   const finalSessionId = explicitSessionId
     || ctx.transcript.sessionId

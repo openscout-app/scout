@@ -242,6 +242,91 @@ describe("scout computer restart", () => {
     expect(signals).toEqual(["42:SIGTERM", "42:SIGKILL"]);
   });
 
+  test("a lingering agent cannot suppress the restart after its launcher exits", async () => {
+    const { context } = makeContext();
+    let launcher = true;
+    let oldReplies = 2;
+    let starts = 0;
+    const client = {
+      status: async () => {
+        const old = launcher || oldReplies-- > 0;
+        return { available: old, agentConnected: old, build: old ? { pid: 81 } : undefined };
+      },
+    } as Pick<ScoutComputerClient, "status" | "start">;
+    await runComputerRestartCommand(context, ["--no-wait"], client, {
+      ...makeDeps({ isDirectory: async () => true, isExecutable: async () => true, launchBundle: async () => { starts++; } }),
+      listPids: async () => launcher ? [80] : [],
+      signal: () => { launcher = false; },
+      launchctl: async () => { throw new Error("Could not find service"); },
+    });
+    expect(starts).toBe(1);
+  });
+
+  test.each([true, false])("a failed probe cannot hide the outgoing agent when alreadyRunning is %s", async alreadyRunning => {
+    const { context, lines } = makeContext("json");
+    let launcher = true;
+    let reads = 0;
+    let starts = 0;
+    const client = {
+      status: async (options?: { forceRefresh?: boolean }) => {
+        if (starts > 1 && options?.forceRefresh) return { available: true, agentConnected: true, build: { pid: 82 } };
+        const old = !options?.forceRefresh || launcher || ++reads === 2;
+        return { available: old, agentConnected: old, build: old ? { pid: 81 } : undefined };
+      },
+      start: async () => {
+        const reused = ++starts === 1 && alreadyRunning;
+        return { ok: true, action: "start", at: 1, data: { alreadyRunning: reused, started: !reused } };
+      },
+    } as Pick<ScoutComputerClient, "status" | "start">;
+    const { platform, now, sleep } = makeDeps();
+    await runComputerRestartCommand(context, ["--timeout", "2", "--json"], client, {
+      platform, now, sleep,
+      listPids: async () => launcher ? [80] : [],
+      signal: () => { launcher = false; },
+      launchctl: async () => { throw new Error("Could not find service"); },
+    });
+    expect(starts).toBe(2);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ ok: true, started: true, alreadyRunning: false });
+  });
+
+  test.each([false, true])("restart recovers without an initial agent reply (old agent present: %s)", async present => {
+    const { context, lines } = makeContext("json");
+    let launcher = true;
+    let launched = false;
+    let lingering = present;
+    const client = {
+      status: async () => {
+        if (!launcher && lingering) {
+          lingering = false;
+          return { available: true, agentConnected: true, build: { pid: 81 } };
+        }
+        return { available: launched, agentConnected: launched, build: launched ? { pid: 82 } : undefined };
+      },
+    } as Pick<ScoutComputerClient, "status" | "start">;
+    await runComputerRestartCommand(context, ["--timeout", "1"], client, {
+      ...makeDeps({ isDirectory: async () => true, isExecutable: async () => true, launchBundle: async () => { launched = true; } }),
+      listPids: async () => launcher ? [80] : [],
+      listAgentPids: async () => present ? [81] : [],
+      signal: () => { launcher = false; },
+      launchctl: async () => { throw new Error("Could not find service"); },
+    });
+    expect(launched).toBe(true);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ ok: true, started: true, agentConnected: true });
+  });
+
+  test("a stuck agent fails restart instead of reporting success", async () => {
+    const { context } = makeContext();
+    let launcher = true;
+    await expect(runComputerRestartCommand(context, ["--timeout", "1"], {
+      status: async () => ({ available: true, agentConnected: true, build: { pid: 81 } }),
+    } as Pick<ScoutComputerClient, "status" | "start">, {
+      ...makeDeps(),
+      listPids: async () => launcher ? [80] : [],
+      signal: () => { launcher = false; },
+      launchctl: async () => { throw new Error("Could not find service"); },
+    })).rejects.toThrow("verify a replacement");
+  });
+
   test("starts Scout Computer again once the old process has exited", async () => {
     const { context, lines } = makeContext();
     let running = [7];
@@ -255,7 +340,7 @@ describe("scout computer restart", () => {
       listPids: async () => running,
       signal: (pid, signal) => { if (signal === "SIGTERM") running = running.filter((p) => p !== pid); },
     };
-    await runComputerRestartCommand(context, ["--no-wait"], client, { ...stop, launchctl: async () => { throw new Error("Could not find service"); }, ...makeDeps({
+    await runComputerRestartCommand(context, ["--no-wait"], client, { ...stop, listAgentPids: async () => [], launchctl: async () => { throw new Error("Could not find service"); }, ...makeDeps({
       isDirectory: async (path) => path === bundle,
       isExecutable: async (path) => path.startsWith(bundle),
       launchBundle: async (path) => { launched.push(path); },

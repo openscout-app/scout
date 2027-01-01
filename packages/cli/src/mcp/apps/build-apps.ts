@@ -11,7 +11,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { briefCss } from "./brief-css.ts";
-import { cardCss } from "./card-css.ts";
+import { cardCss, cardThemeCss } from "./card-css.ts";
 import { controlPlaneCss } from "./control-plane-css.ts";
 import { handoffCss } from "./handoff-css.ts";
 import { coinCss, ledgerCss } from "./ledger-css.ts";
@@ -58,13 +58,16 @@ function wrapCard(title: string, scriptCode: string, work = false, css = cardCss
 .card .c-age{color:var(--scout-count);font-variant-numeric:tabular-nums}
 </style>
 ` : "";
+  const rules = pruneCss(css, scriptCode);
+  const theme = cardThemeCss(rules + constraints + scriptCode);
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 ${constraints}<title>${title}</title>
-<style>${pruneCss(css, scriptCode).replace(/,\s+/g, ",").replace(/\s*\{\s*/g, "{").replace(/\n{2,}/g, "\n").trim()}</style>
+<style>${theme}
+${rules.replace(/,\s+/g, ",").replace(/\s*\{\s*/g, "{").replace(/\n{2,}/g, "\n").trim()}</style>
 </head>
 <body>
 <div id="app"></div>

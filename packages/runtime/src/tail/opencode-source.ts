@@ -2,6 +2,9 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
+import { promptHeadline } from "@openscout/agent-sessions";
+import { projectHarnessAssistantText } from "@openscout/agent-sessions/assistant-text";
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
@@ -490,7 +493,10 @@ function summarizeOpenCodeMessage(message: JsonRecord, parts: JsonRecord[]): str
     .filter((part) => stringValue(part, "type") === "text")
     .map((part) => stringValue(part, "text"))
     .filter((text): text is string => Boolean(text));
-  if (textParts.length > 0) return clip(textParts.join(" "));
+  if (textParts.length > 0) {
+    const text = textParts.join(" ");
+    return clip(message.role === "assistant" ? projectHarnessAssistantText(SOURCE_NAME, text).text : text);
+  }
 
   const summary = nestedRecord(message, "summary");
   const title = stringValue(summary, "title");
@@ -599,6 +605,7 @@ type StoreEventInput = {
   kind: TailEventKind;
   summary: string;
   raw: unknown;
+  prompt?: TailEvent["prompt"];
   model?: string | null;
 };
 
@@ -615,6 +622,7 @@ function storeEvent(ctx: TailContext, sessionId: string, cwd: string, input: Sto
     harness: ctx.process.harness,
     kind: input.kind,
     summary: input.summary,
+    ...(input.prompt ? { prompt: input.prompt } : {}),
     ...(input.model ? { model: input.model } : {}),
     raw: input.raw,
   };
@@ -650,13 +658,15 @@ function eventsFromV2Row(row: OpenCodeV2Row, ctx: TailContext, sessionId: string
     case "user": {
       const text = stringValue(data, "text");
       const files = Array.isArray(data.files) ? data.files.length : 0;
-      const summary = text ? clip(text) : files > 0 ? `[${files} file${files === 1 ? "" : "s"}]` : null;
+      const prompt = text && classifyHarnessPrompt(SOURCE_NAME, text);
+      const summary = text ? clip(prompt ? promptHeadline(prompt) : text) : files > 0 ? `[${files} file${files === 1 ? "" : "s"}]` : null;
       if (!summary) return [];
       return [storeEvent(ctx, sessionId, cwd, {
         id: base,
         ts,
         kind: "user",
         summary,
+        ...(prompt ? { prompt } : {}),
         raw: { message_id: row.id, type: row.type, text: text ?? "", files },
       })];
     }
@@ -720,11 +730,13 @@ function eventsFromV2Assistant(
     if (type === "text") {
       const text = stringValue(item, "text");
       if (!text || !final) continue;
+      const visible = projectHarnessAssistantText(SOURCE_NAME, text).text;
+      if (!visible.trim()) continue;
       events.push(storeEvent(ctx, sessionId, cwd, {
         id: `${base}:${itemId}`,
         ts: itemTs,
         kind: "assistant",
-        summary: clip(text),
+        summary: clip(visible),
         model,
         raw: { message_id: row.id, item_id: itemId, type: "text", text },
       }));

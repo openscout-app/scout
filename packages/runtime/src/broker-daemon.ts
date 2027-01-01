@@ -43,13 +43,12 @@ import { RoomConveneService } from "./room-convene-service.js";
 import { BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { HubCollectorService } from "./hub/collector.js";
 import {
-  checkCodexCloudAuth,
   CodexCloudPuller,
   findCodexCloudMirrorFiles,
   readCodexCloudSessionMeta,
-  resolveCodexCloudBin,
   steerCodexCloudSession,
 } from "./hub/codex-cloud.js";
+import { isCloudProviderAvailable } from "./hub/cloud-environments.js";
 import { externalCloudSteerRefusal } from "./cloud-agent-invocation.js";
 import { CLOUD_STEER_APPROVAL_REQUIRED_CODE, CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
 import {
@@ -60,6 +59,7 @@ import {
   steerManagedAgentsSession,
 } from "./hub/managed-agents.js";
 import {
+  CLOUD_AGENT_PROVIDERS,
   cloudProviderAcceptsHarness,
   isCloudHost,
   makeCodexCloudSessionEndpoint,
@@ -4613,16 +4613,18 @@ function localCandidateProjectRoots(snapshot: ReturnType<typeof runtime.snapshot
  * forwards the invocation to that machine.
  */
 async function createProjectSessionForDelivery(
-  input: Parameters<typeof createCardlessProjectSessionForDelivery>[0] & { host?: string; profile?: string },
+  input: Parameters<typeof createCardlessProjectSessionForDelivery>[0] & { host?: string; environment?: string; profile?: string },
 ) {
-  const { host, profile, ...localInput } = input;
+  const { host, environment, profile, ...localInput } = input;
+  if (environment && !isCloudHost(host)) {
+    throw new RetryablePreEffectFailure("A provider environment applies only to a cloud session.");
+  }
   if (isCloudHost(host)) {
     const requestedHarness = input.execution?.harness;
     const claudeAvailable = cloudProviderAcceptsHarness("managed-agents", requestedHarness)
-      && resolveManagedAgentsApiConfig() !== null;
+      && await isCloudProviderAvailable("managed-agents");
     const codexAvailable = cloudProviderAcceptsHarness("codex-cloud", requestedHarness)
-      && (await resolveCodexCloudBin()).supportsExecCloud
-      && (await checkCodexCloudAuth()).loggedIn;
+      && await isCloudProviderAvailable("codex-cloud");
     const resolvedCloud = resolveCloudProviderForHarness(requestedHarness, {
       claude: claudeAvailable,
       codex: codexAvailable,
@@ -4630,10 +4632,13 @@ async function createProjectSessionForDelivery(
     if (!resolvedCloud.ok) {
       throw new RetryablePreEffectFailure(resolvedCloud.error);
     }
+    if (environment && resolvedCloud.provider !== "codex-cloud") {
+      throw new RetryablePreEffectFailure(`${CLOUD_AGENT_PROVIDERS[resolvedCloud.provider].label} has one environment, so a session cannot name another.`);
+    }
     const sessionId = createRuntimeId("cloud");
     const actorId = sessionId;
     const endpointId = `endpoint.${actorId}.${nodeId}.${resolvedCloud.transport}`;
-    const displayName = resolvedCloud.provider === "codex-cloud" ? "Codex Cloud" : "Claude Managed Agents";
+    const displayName = CLOUD_AGENT_PROVIDERS[resolvedCloud.provider].label;
     const requestedProject = input.projectPath?.trim();
     const contextRepo = requestedProject && requestedProject.toLowerCase() !== "cloud" ? requestedProject : undefined;
     const actor: Parameters<typeof upsertActorDurably>[0] = {
@@ -4668,6 +4673,8 @@ async function createProjectSessionForDelivery(
         ...(contextRepo ? { repo: contextRepo } : {}),
         ...(input.execution?.model?.trim() ? { model: input.execution.model.trim() } : {}),
         ...(input.execution?.reasoningEffort?.trim() ? { reasoningEffort: input.execution.reasoningEffort.trim() } : {}),
+        // The invocation starts the provider's session from this endpoint.
+        ...(environment ? { envId: environment } : {}),
       },
     };
     await upsertActorDurably(actor);
