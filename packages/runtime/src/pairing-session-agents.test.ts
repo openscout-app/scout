@@ -5,6 +5,8 @@ import { join } from "node:path";
 
 import type { ActionBlock, Session, SessionState, TurnState } from "@openscout/agent-sessions";
 import type { InvocationRequest } from "@openscout/protocol";
+import { buildManagedLocalSessionPairingEndpointBinding } from "./broker-managed-session-helpers.js";
+import { promoteLocalEndpointProviderSession } from "./broker-local-endpoint-resolver.js";
 
 import {
   buildManagedPairingEndpointBinding,
@@ -241,25 +243,34 @@ describe("pairing session agents", () => {
     expect(sentPrompts[0]).toBe("Summarize the runtime status.");
   });
 
-  test("paired conversations introduce Scout once and keep explicit reply instructions", async () => {
+  test.each(["paired", "attached"])("%s Codex introduces Scout once and switches reply rules per turn", async kind => {
     const session = makeSession();
-    const endpoint = buildManagedPairingEndpointBinding({ agentId: "worker", nodeId: "node-main", session });
-    const turns = [1, 2, 3].map(i => makeTextTurn({ id: "turn-" + i, text: "Reply " + i }));
+    const binding = { agentId: "worker", nodeId: "node-main", session };
+    const endpoint = kind === "attached"
+      ? buildManagedLocalSessionPairingEndpointBinding({ ...binding, transport: "codex_app_server", threadId: "thread-1", cwd: process.cwd() })
+      : buildManagedPairingEndpointBinding(binding);
+    const turns = [1, 2, 3, 4].map(i => makeTextTurn({ id: "turn-" + i, text: "Reply " + i }));
     const { client, sentPrompts } = createFakeClient(turns.flatMap((_, index) => [
       snapshotFor(session, turns.slice(0, index)), snapshotFor(session, turns.slice(0, index + 1)),
     ]));
     const options = { port: 1, createClient: async () => client };
     const request = { ...makeInvocation("Review"), requesterId: "lead", conversationId: "dm", messageId: "msg-1" };
     const first = await invokePairingSessionEndpoint(endpoint, request, options);
-    const resumed = { ...endpoint, metadata: { ...endpoint.metadata, ...first.metadata } };
+    expect(first.metadata?.scoutIntroduction).toMatchObject({ sessionId: kind === "attached" ? "thread-1" : session.id });
+    const resumed = promoteLocalEndpointProviderSession(endpoint, first);
     const second = await invokePairingSessionEndpoint(resumed, { ...request, id: "inv-2", messageId: "msg-2", task: "Again" }, options);
-    await invokePairingSessionEndpoint(resumed, {
+    const explicit = await invokePairingSessionEndpoint(resumed, {
       ...request, id: "inv-3", messageId: "msg-3", metadata: { completion: { mode: "explicit" } },
     }, options);
-    expect([first.output, second.output]).toEqual(["Reply 1", "Reply 2"]);
+    const last = await invokePairingSessionEndpoint(promoteLocalEndpointProviderSession(resumed, explicit), {
+      ...request, id: "inv-4", messageId: "msg-4", task: "Last",
+    }, options);
+    expect([first.output, second.output, explicit.output, last.output]).toEqual(["Reply 1", "Reply 2", "Reply 3", "Reply 4"]);
     expect(sentPrompts[0]).toContain("Scout connects agents");
-    expect(sentPrompts[1]).toBe("Again\n\n(From @lead through Scout.)");
+    expect(sentPrompts[1]).toBe("Again\n\n(From @lead through Scout. Your final answer is the reply.)");
     expect(sentPrompts[2]).toContain("ref inv-3");
+    expect(sentPrompts[2]).not.toContain("Your final answer is the reply");
+    expect(sentPrompts[3]).toBe("Last\n\n(From @lead through Scout. Your final answer is the reply.)");
   });
 
   test("invokes attached local-session endpoints with the raw task text", async () => {

@@ -6,6 +6,8 @@ import { join } from "node:path";
 import type { InvocationRequest } from "@openscout/protocol";
 
 import { buildLocalAgentDirectInvocationPrompt } from "./local-agents.js";
+import { transcriptInvocationPrompt, withScoutTaskMarker, terminalInvocationPrompt } from "./local-agents/prompts.js";
+import { stripScoutBrokerEnvelope } from "./session-hub/session-shares.js";
 import { deliveredTasks, humanTypedWords, readHumanTurns } from "./watch-turns.js";
 
 const dirs: string[] = [];
@@ -23,6 +25,37 @@ test("the prompt Scout builds for an ask is not a person's words", () => {
   expect(humanTypedWords(prompt, deliveredTasks([invocation]))).toBeNull();
   // Also when the runtime has already let go of the ask.
   expect(humanTypedWords(prompt, deliveredTasks([]))).toBeNull();
+});
+
+test("terminal delivery preserves who spoke and strips only the trailing Scout text", () => {
+  const peer = ask({ messageId: "msg-1", task: "Keep (From @lead through Scout.) in the example" });
+  const operator = { ...peer, id: "inv-2", requesterId: "operator", task: "Keep this exact text (From @lead through Scout.)" };
+  const delivered = deliveredTasks([peer, operator]);
+  for (const format of [(text: string) => text, (text: string) => text.replace(/\s+/g, " ")]) {
+    for (const prompt of [
+      transcriptInvocationPrompt(peer, "dev"),
+      transcriptInvocationPrompt(peer, "dev", true),
+      transcriptInvocationPrompt({ ...peer, action: "wake" }, "dev"),
+      transcriptInvocationPrompt({ ...peer, metadata: { completion: { mode: "explicit" } } }, "dev"),
+      terminalInvocationPrompt("dev", peer, "scout"),
+    ]) {
+      const typed = format(withScoutTaskMarker(prompt, peer.id));
+      expect(humanTypedWords(typed, delivered)).toBeNull();
+      expect(humanTypedWords(typed, deliveredTasks([]))).toBeNull();
+      expect(stripScoutBrokerEnvelope(typed)).toBe(peer.task);
+    }
+    const direct = format(transcriptInvocationPrompt(operator, "dev"));
+    expect(direct).toContain("Via Scout");
+    expect(humanTypedWords(direct, delivered)).toBe(operator.task);
+    const typed = format(withScoutTaskMarker(direct, operator.id));
+    expect(humanTypedWords(typed, delivered)).toBe(operator.task);
+    expect(stripScoutBrokerEnvelope(typed)).toBe(operator.task);
+    expect(humanTypedWords(format(withScoutTaskMarker("Older operator request", operator.id)), delivered)).toBe("Older operator request");
+  }
+  expect(humanTypedWords("Scout from @peer (msg-1). A quote (Via Scout. Your final answer is the reply.)", delivered)).toBeNull();
+  expect(humanTypedWords("Explain Scout task status", delivered)).toBe("Explain Scout task status");
+  expect(stripScoutBrokerEnvelope("Explain (From @lead through Scout. FYI. No reply needed.) in this sentence (please)"))
+    .toBe("Explain (From @lead through Scout. FYI. No reply needed.) in this sentence (please)");
 });
 
 test("an unmarked ask is matched by its text; the same words typed elsewhere in a sentence are kept", () => {

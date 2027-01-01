@@ -239,7 +239,7 @@ import {
   terminalInvocationPrompt,
   buildLocalAgentDirectInvocationPrompt,
   buildAttachedSessionInvocationPrompt,
-  plainPromptParts,
+  operatorInvocationPrompt,
   buildBackgroundInvocationPrompt,
   buildPlainAcpInvocationPrompt,
   withScoutTaskMarker,
@@ -2547,9 +2547,10 @@ function attachedPiEndpointLaunchArgs(endpoint: AgentEndpoint): string[] {
 const SCOUT_INTRODUCTION_VERSION = 1;
 
 function hasSentIntroduction(endpoint: AgentEndpoint, invocation: InvocationRequest, via: string,
-  sessionId = providerSessionIdFromMetadata(endpoint.metadata)): boolean {
+  sessionId: string | null | undefined = providerSessionIdFromMetadata(endpoint.metadata)): boolean {
   const intro = endpoint.metadata?.scoutIntroduction;
-  if (!sessionId || invocation.execution?.session === "fork" || invocation.execution?.session === "new"
+  // A named ask can request "new" and still resolve to a running agent.
+  if (!sessionId || invocation.execution?.session === "fork"
     || endpoint.metadata?.pendingExternalSession === true || !intro || typeof intro !== "object") return false;
   const last = intro as Record<string, unknown>;
   return last.version === SCOUT_INTRODUCTION_VERSION && last.sessionId === sessionId && last.harness === endpoint.harness && last.via === via;
@@ -2557,7 +2558,7 @@ function hasSentIntroduction(endpoint: AgentEndpoint, invocation: InvocationRequ
 
 export function automaticIntroduction(endpoint: AgentEndpoint, invocation: InvocationRequest,
   via: string, sessionId?: string | null): Record<string, unknown> {
-  if (!sessionId || isPlainOperatorTurn(invocation) || hasExplicitCompletion(invocation)
+  if (!sessionId || via.endsWith("_acp") || isPlainOperatorTurn(invocation) || hasExplicitCompletion(invocation)
     || invocation.action === "wake" || (!invocation.conversationId && !invocation.messageId)) return {};
   return { scoutIntroduction: { version: SCOUT_INTRODUCTION_VERSION, sessionId, harness: endpoint.harness, via } };
 }
@@ -2566,13 +2567,14 @@ export function endpointInvocationPrompt(
   endpoint: AgentEndpoint,
   agentName: string,
   invocation: InvocationRequest,
+  nativeSessionId?: string | null,
 ): string {
   const acp = endpoint.transport.endsWith("_acp");
   if (isPlainOperatorTurn(invocation) && (
     acp || endpoint.transport === "pairing_bridge" || endpoint.transport === "codex_app_server"
     || endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc"
   )) {
-    return plainPromptParts(invocation).join("\n\n");
+    return operatorInvocationPrompt(invocation);
   }
 
   if (
@@ -2587,14 +2589,13 @@ export function endpointInvocationPrompt(
 
   // An ACP turn's own answer is the reply: the runtime posts the result's
   // output back to the conversation. The relay envelope would only reach the
-  // harness as text, and its transcript would show it as the operator's
-  // prompt. An ask that opts into explicit completion still needs the reply
-  // instructions, because a plain final answer does not complete it.
+  // harness as text. Keep the sender and reply hint on ordinary turns.
+  // Explicit completion still needs the full reply instructions.
   if (acp && !hasExplicitCompletion(invocation)) {
     return buildPlainAcpInvocationPrompt(invocation);
   }
 
-  const introduced = hasSentIntroduction(endpoint, invocation, endpoint.transport);
+  const introduced = hasSentIntroduction(endpoint, invocation, endpoint.transport, nativeSessionId);
   return endpoint.metadata?.sessionBacked === true
     ? buildAttachedSessionInvocationPrompt(invocation, agentName, introduced)
     : buildLocalAgentDirectInvocationPrompt(agentName, invocation, introduced);
@@ -5468,7 +5469,7 @@ export async function invokeLocalAgentEndpoint(
 
   const agentRuntimeId = endpoint.agentId;
   const definitionId = String(endpoint.metadata?.definitionId ?? endpoint.metadata?.agentName ?? endpoint.agentId);
-  const prompt = endpointInvocationPrompt(endpoint, definitionId, invocation);
+  const renderPrompt = (sessionId?: string | null) => endpointInvocationPrompt(endpoint, definitionId, invocation, sessionId);
   const introduction = (id?: string | null) => automaticIntroduction(endpoint, invocation, endpoint.transport, id);
   const registry = await readLocalAgentRegistry();
   // Exact per-invocation runtime overrides attach a session endpoint to the
@@ -5504,7 +5505,7 @@ export async function invokeLocalAgentEndpoint(
     const result = await invoke({
       ...buildCodexEndpointSessionOptions(launchEndpoint),
       ...(crewRole ? { crewRole } : {}),
-      prompt,
+      prompt: renderPrompt(),
       replyContext: buildScoutReplyContext(agentRuntimeId, invocation),
       onSubmission: hooks.onCodexSubmission,
     });
@@ -5527,7 +5528,7 @@ export async function invokeLocalAgentEndpoint(
       ...buildClaudeEndpointSessionOptions(launchEndpoint),
       ...(crewRole ? { crewRole } : {}),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      prompt,
+      prompt: renderPrompt,
     });
 
     return {
@@ -5545,7 +5546,7 @@ export async function invokeLocalAgentEndpoint(
     await ensureLocalSessionEndpointOnline(launchEndpoint);
     const result = await invokePiRpcAgent({
       ...buildPiEndpointSessionOptions(launchEndpoint),
-      prompt,
+      prompt: renderPrompt(),
     });
     const metadata = {
       ...(result.metadata ?? {}),
@@ -5686,7 +5687,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId,
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? (antigravity ? "Google Antigravity" : "Grok ACP")),
       timeoutMs: invocation.timeoutMs,
@@ -5712,7 +5713,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Kimi Code ACP"),
       timeoutMs: invocation.timeoutMs,
@@ -5738,7 +5739,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "OpenCode ACP"),
       timeoutMs: invocation.timeoutMs,
@@ -5765,7 +5766,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Devin ACP"),
       timeoutMs: invocation.timeoutMs,
@@ -5791,7 +5792,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Cursor ACP"),
       timeoutMs: invocation.timeoutMs,
@@ -5875,7 +5876,7 @@ export async function invokeLocalAgentEndpoint(
       ...(replyThread
         ? await registeredCodexReplyOptions(endpoint, onlineRecord, replyThread)
         : registeredCodexOptions(endpoint, onlineRecord)),
-      prompt,
+      prompt: renderPrompt(),
       replyContext: buildScoutReplyContext(agentRuntimeId, invocation),
       onSubmission: hooks.onCodexSubmission,
     });
@@ -5899,7 +5900,7 @@ export async function invokeLocalAgentEndpoint(
         ),
       ),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      prompt,
+      prompt: renderPrompt,
     });
 
     return {
@@ -5920,7 +5921,7 @@ export async function invokeLocalAgentEndpoint(
           { transport: "pi_rpc" },
         ),
       ),
-      prompt,
+      prompt: renderPrompt(),
     });
 
     return {
@@ -5944,7 +5945,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint, onlineRecord),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd: onlineRecord.cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: definitionId,
       timeoutMs: invocation.timeoutMs,

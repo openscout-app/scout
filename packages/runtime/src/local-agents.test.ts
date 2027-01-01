@@ -769,7 +769,7 @@ describe("local agent prompts", () => {
     expect(prompt).not.toContain("@hudson <your response>");
   });
 
-  test("agy over ACP gets the task as written and who sent it, nothing else", () => {
+  test("agy over ACP gets the task, sender and reply hint", () => {
     const base = {
       id: "inv-1",
       requesterId: "hudson",
@@ -783,7 +783,7 @@ describe("local agent prompts", () => {
       createdAt: 1,
     } as const;
     expect(buildPlainAcpInvocationPrompt({ ...base, action: "consult" }))
-      .toBe("Find the session restore race. (From hudson through Scout.)");
+      .toBe("Find the session restore race. (From hudson through Scout. Your final answer is the reply.)");
     expect(buildPlainAcpInvocationPrompt({ ...base, action: "wake" }))
       .toBe("Find the session restore race. (For your information, from hudson through Scout. No reply needed.)");
     const execute = buildPlainAcpInvocationPrompt({ ...base, action: "execute" });
@@ -818,7 +818,7 @@ describe("local agent prompts", () => {
     } as AgentEndpoint;
   }
 
-  test("new and continued direct-return turns send the operator's exact text", () => {
+  test("new and continued Scout messages keep the operator text and one reply hint", () => {
     for (const transport of [
       "codex_app_server", "claude_stream_json", "pi_rpc", "grok_acp", "kimi_acp",
       "cursor_acp", "opencode_acp", "devin_acp", "antigravity_acp",
@@ -827,7 +827,7 @@ describe("local agent prompts", () => {
         const endpoint = promptEndpoint(transport, session === "existing");
         expect(endpointInvocationPrompt(endpoint, "codex", {
           ...operatorTurn, execution: { session },
-        })).toBe(operatorTurn.task);
+        })).toBe(operatorTurn.task + "\n\n(Via Scout. Your final answer is the reply.)");
       }
     }
   });
@@ -838,7 +838,7 @@ describe("local agent prompts", () => {
     expect(endpointInvocationPrompt(endpoint, "codex", {
       ...operatorTurn,
       metadata: { attribution: { ...actor, source: "local-admin" } },
-    })).toBe(operatorTurn.task);
+    })).toBe(operatorTurn.task + "\n\n(Via Scout. Your final answer is the reply.)");
 
     const remote = endpointInvocationPrompt(endpoint, "codex", {
       ...operatorTurn,
@@ -1291,15 +1291,17 @@ describe("local agent prompts", () => {
       const endpoint = { ...promptEndpoint(transport), harness, metadata: { sessionBacked: true,
         externalSessionId: "native-1", scoutIntroduction: intro } };
       const follow = endpointInvocationPrompt(endpoint, harness, peer);
-      expect(follow).toBe(peer.task + "\n\n(From @lead through Scout.)");
+      expect(follow).toBe(peer.task + "\n\n(From @lead through Scout. Your final answer is the reply.)");
       for (const changed of [{ sessionId: "native-2" }, { via: "tmux" }, { harness: "other" }, { version: 0 }]) {
         expect(endpointInvocationPrompt({ ...endpoint, metadata: {
           ...endpoint.metadata, scoutIntroduction: { ...intro, ...changed },
         } }, harness, peer)).toContain("Scout connects agents");
       }
-      for (const session of ["new", "fork"] as const) {
-        expect(endpointInvocationPrompt(endpoint, harness, { ...peer, execution: { session } })).toContain("Scout connects agents");
-      }
+      // A named ask defaults to "new" even when the resolver chose the running agent.
+      expect(endpointInvocationPrompt(endpoint, harness, { ...peer, execution: { session: "new" } })).toBe(follow);
+      expect(endpointInvocationPrompt(endpoint, harness, { ...peer, execution: { session: "fork" } })).toContain("Scout connects agents");
+      expect(endpointInvocationPrompt({ ...endpoint, metadata: { ...endpoint.metadata, pendingExternalSession: true } },
+        harness, peer)).toContain("Scout connects agents");
       expect(endpointInvocationPrompt(endpoint, harness, { ...peer, action: "wake" })).toContain("No reply needed");
       expect(endpointInvocationPrompt(endpoint, harness, { ...peer, metadata: { completion: { mode: "explicit" } } }))
         .toContain("ref inv-1");
@@ -1419,11 +1421,11 @@ describe("local agent prompts", () => {
       const next = promoteLocalEndpointProviderSession(endpoint, result);
       const follow = await invokeLocalAgentEndpoint(next, {
         ...request, id: "inv-follow", task: "one more", messageId: "msg-follow",
-        requesterId: "other", conversationId: "dm.other.codex",
+        requesterId: "other", conversationId: "dm.other.codex", execution: { session: "new" },
       });
       expect(follow.output).toBe("Reply context observed");
       const second = JSON.parse(readFileSync(observedContextPath, "utf8"));
-      expect(JSON.stringify(second.input)).toContain("From @other through Scout.");
+      expect(JSON.stringify(second.input)).toContain("From @other through Scout. Your final answer is the reply.");
       expect(JSON.stringify(second.input)).not.toMatch(/Scout connects agents|msg-original|msg-follow/);
       expect(second.context).toMatchObject({ conversationId: "dm.other.codex", replyToMessageId: "msg-follow" });
       expect(existsSync(expectedContextPath)).toBe(false);

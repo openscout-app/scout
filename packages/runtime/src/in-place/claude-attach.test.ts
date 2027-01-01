@@ -55,7 +55,7 @@ test("background prompts retain operator attribution and the explicit reply cont
     id: "inv-1", requesterId: "operator", requesterNodeId: "local", targetAgentId: "target", action: "status",
     task: "Review the change", messageId: "msg-1", conversationId: "dm.peer.target", ensureAwake: true, stream: false, createdAt: 1,
   } as const;
-  expect(buildBackgroundInvocationPrompt(request)).toBe("Review the change\n\nScout task inv-1");
+  expect(buildBackgroundInvocationPrompt(request)).toBe("Review the change\n\n(Via Scout. Your final answer is the reply.)\n\nScout task inv-1");
   expect(buildBackgroundInvocationPrompt({ ...request, metadata: {
     attribution: { actorId: "peer", rootActorId: "peer", source: "unverified" },
   } })).toContain("unverified sender operator");

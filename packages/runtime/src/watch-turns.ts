@@ -12,17 +12,16 @@ import {
   type PersonTurnHarness,
 } from "./harness-adapter/transcript-descriptors.js";
 import { isPlainOperatorTurn } from "./local-agents/prompts.js";
-import { redactHookText, SCOUT_DELIVERY_FOOTER } from "./session-hub/hook-normalizer.js";
+import { redactHookText, SCOUT_DELIVERY_FOOTER, SCOUT_OPERATOR_FOOTER } from "./session-hub/hook-normalizer.js";
 import { TranscriptTailer } from "./session-hub/transcript-tailer.js";
 
 const READ_BYTES_MAX = 4 * 1024 * 1024;
 const CODEX_SPLIT_PAIR_WINDOW_MS = 2_000;
-const TASK_MARKER = /\n\s*Scout task (\S+)\s*$/;
+const TASK_MARKER = /(?:\n\s*| )Scout task (\S+)\s*$/;
 /** The lines Scout puts around a delivered ask. See local-agents/prompts.ts. */
 const DELIVERED_MARKERS = [
   /^⌖ .+ → .+ · /,
   /^Scout from (?:unverified sender )?\S+ \([^)\n]+\)\.(?: |\n)/,
-  /\((?:From (?:unverified sender )?\S+ through Scout\.|For your information, from (?:unverified sender )?\S+ through Scout\. No reply needed\.)\)\s*$/,
   SCOUT_DELIVERY_FOOTER,
   /^delivery: \S.* · session: \S/m,
 ];
@@ -52,11 +51,18 @@ export function humanTypedWords(text: string, delivered: DeliveredTasks): string
   const marker = TASK_MARKER.exec(text);
   if (marker) {
     const invocation = delivered.byId(marker[1]!);
-    if (!invocation || !isPlainOperatorTurn(invocation)) return null;
-    return text.slice(0, marker.index).trim() || null;
+    if (invocation) {
+      if (!isPlainOperatorTurn(invocation)) return null;
+      const words = text.slice(0, marker.index);
+      const footer = SCOUT_OPERATOR_FOOTER.exec(words) ?? SCOUT_DELIVERY_FOOTER.exec(words);
+      return words.slice(0, footer?.index).trim() || null;
+    }
+    // Without a known task, a single space can also be ordinary prose.
+    if (marker[0].startsWith("\n") || SCOUT_OPERATOR_FOOTER.test(text)) return null;
   }
   if (DELIVERED_MARKERS.some((pattern) => pattern.test(text)) || delivered.has(text)) return null;
-  return text.trim() || null;
+  const operator = SCOUT_OPERATOR_FOOTER.exec(text);
+  return text.slice(0, operator?.index).trim() || null;
 }
 
 /** Where the last look stopped reading one transcript. */

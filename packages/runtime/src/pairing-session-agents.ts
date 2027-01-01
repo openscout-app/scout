@@ -10,6 +10,7 @@ import type {
 import { normalizeAgentSelectorSegment } from "@openscout/protocol";
 
 import { automaticIntroduction, endpointInvocationPrompt } from "./local-agents.js";
+import { providerSessionIdFromMetadata } from "./local-agents/agent-records.js";
 import { openPairingLocalChannel } from "./pairing-local-socket.js";
 import { resolveOpenScoutPairingHomeForEnv } from "./support-paths.js";
 import { resolvePairingPort } from "./local-config.js";
@@ -891,7 +892,11 @@ export async function invokePairingSessionEndpoint(
   return withPairingBridgeClient(options, async (client) => {
     const before = await readPairingSnapshot(client, sessionId);
     const priorTurnIds = new Set<string>(before.turns.map((turn) => turn.id));
-    const prompt = endpointInvocationPrompt(endpoint, agentName, invocation);
+    // The bridge id addresses prompt.send. Attached Codex conversations have
+    // a separate native thread id, which owns the introduction.
+    const conversation = (session: PairingSession) =>
+      pairingSessionThreadId(session) ?? providerSessionIdFromMetadata(endpoint.metadata) ?? session.id;
+    const prompt = endpointInvocationPrompt(endpoint, agentName, invocation, conversation(before.session));
 
     await client.mutation<{ ok: boolean }>("prompt.send", {
       sessionId,
@@ -916,7 +921,7 @@ export async function invokePairingSessionEndpoint(
           return {
             output: completedTurnOutput(observedTurn),
             metadata: {
-              ...automaticIntroduction(endpoint, invocation, endpoint.transport, snapshot.session.id),
+              ...automaticIntroduction(endpoint, invocation, endpoint.transport, conversation(snapshot.session)),
               ...(snapshot.session.providerMeta ? {
                 model: snapshot.session.model, providerMeta: snapshot.session.providerMeta,
               } : {}),

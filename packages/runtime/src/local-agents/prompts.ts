@@ -211,7 +211,7 @@ export function buildLegacyBrokerBackedRelayPrompt(
   ].join("\n");
 }
 
-// A mesh peer can also be named "operator". Keep legacy turns without attribution plain.
+// A mesh peer can also be named "operator". Keep human turns distinct from peer requests.
 export function isPlainOperatorTurn(invocation: InvocationRequest): boolean {
   return invocation.requesterId === "operator"
     && brokerAttributionFromMetadata(invocation.metadata)?.source !== "unverified"
@@ -226,7 +226,7 @@ function composerMessage(text: string): string {
 
 export function transcriptInvocationPrompt(invocation: InvocationRequest, agentName: string, introduced = false): string {
   return isPlainOperatorTurn(invocation)
-    ? plainPromptParts(invocation).join("\n\n")
+    ? operatorInvocationPrompt(invocation)
     : composerMessage(buildAttachedSessionInvocationPrompt(invocation, agentName, introduced));
 }
 
@@ -580,12 +580,22 @@ export function invocationContextEntries(invocation: InvocationRequest): [string
 // Remember only the introduction, never a task, return address or credential.
 const INTRODUCTION = "Scout connects agents. Your final answer goes back automatically. No separate reply needed.";
 
+const REPLY_HINT = "Your final answer is the reply.";
+
+/** Preserve raw, unaddressed harness input. Routed human messages get a
+ * distinct hint so transcript readers can still recover the person's words. */
+export function operatorInvocationPrompt(invocation: InvocationRequest): string {
+  const parts = plainPromptParts(invocation);
+  if (invocation.messageId || invocation.conversationId) parts.push(`(Via Scout. ${replyInstruction(invocation, true)})`);
+  return parts.join("\n\n");
+}
+
 function replyInstruction(invocation: InvocationRequest, introduced: boolean): string {
   if (invocation.action === "wake") return "FYI. No reply needed.";
   if (hasExplicitCompletion(invocation)) {
     return `Explicit completion required. Wait for joined work, then check \`current_reply_context\` and use \`reply\` with ref ${invocation.id} and a stable requestId. Without tools, run \`scout reply --ref ${invocation.id} "<answer>"\`. A plain final answer cannot complete this task.`;
   }
-  return introduced ? "" : INTRODUCTION;
+  return introduced ? REPLY_HINT : INTRODUCTION;
 }
 
 export function buildLocalAgentDirectInvocationPrompt(_agentName: string, invocation: InvocationRequest, introduced = false): string {
@@ -606,7 +616,7 @@ function scoutMessage(invocation: InvocationRequest, introduced: boolean, direct
     : invocation.action === "execute" ? " You may edit the workspace as needed."
     : " Only edit files if explicitly requested.";
   const instruction = replyInstruction(invocation, introduced);
-  parts.push(`(From ${scoutSender(invocation)} through Scout.${instruction ? " " + instruction : ""}${scope})`);
+  parts.push(`(From ${scoutSender(invocation)} through Scout. ${instruction}${scope})`);
   return parts.join("\n\n");
 }
 
@@ -639,18 +649,17 @@ export function plainPromptParts(invocation: InvocationRequest, includeFork = tr
  * attribution, routing identifiers and reply contract without the full guide.
  * An independent session may have no Scout tools, so keep the task inline. */
 export function buildBackgroundInvocationPrompt(invocation: InvocationRequest, introduced = false): string {
-  if (isPlainOperatorTurn(invocation)) return withScoutTaskMarker(plainPromptParts(invocation).join("\n\n"), invocation.id);
+  if (isPlainOperatorTurn(invocation)) return withScoutTaskMarker(operatorInvocationPrompt(invocation), invocation.id);
   const ref = invocation.messageId ?? invocation.id;
   const reply = replyInstruction(invocation, introduced);
   // Keep a safe prefix in a borrowed composer. A leading slash can invoke a harness command.
-  const header = `Scout from ${scoutSender(invocation)} (${ref}).${reply ? " " + reply : ""}`;
+  const header = `Scout from ${scoutSender(invocation)} (${ref}). ${reply}`;
   return withScoutTaskMarker([header, ...plainPromptParts(invocation)].join("\n"), invocation.id);
 }
 
 /**
  * What Scout sends a harness over ACP when it should read like a person typing:
- * the task as written, then a short note on who sent it. Over ACP the turn's
- * own answer goes back to the requester, so no reply instructions are needed.
+ * the task as written, then a short note on the sender and reply method.
  */
 export function buildPlainAcpInvocationPrompt(invocation: InvocationRequest): string {
   const parts = plainPromptParts(invocation, invocation.action !== "wake");
@@ -659,7 +668,7 @@ export function buildPlainAcpInvocationPrompt(invocation: InvocationRequest): st
     parts.push(`(For your information, from ${sender} through Scout. No reply needed.)`);
     return parts.join(" ");
   }
-  parts.push(`(From ${sender} through Scout.)`);
+  parts.push(`(From ${sender} through Scout. ${REPLY_HINT})`);
   return parts.join(" ");
 }
 
