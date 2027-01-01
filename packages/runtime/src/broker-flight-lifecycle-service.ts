@@ -13,7 +13,7 @@ import {
 } from "@openscout/protocol";
 import { explicitReplyMatchesFlight } from "./broker-explicit-completion.js";
 import { isFinalReplyForInvocation } from "./broker-conversation-helpers.js";
-import { holdBlockedFlight } from "./broker-blocked-reply.js";
+import { holdBlockedFlight, keepFlightRefusals } from "./broker-blocked-reply.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { isDeepStrictEqual } from "node:util";
 
@@ -434,7 +434,7 @@ export class BrokerFlightLifecycleService {
           metadata: { ...flightToRecord.metadata, ...deadFlightCorrectionMetadata(now) },
         };
       }
-      flightToRecord = holdBlockedFlight(previous, flightToRecord);
+      flightToRecord = keepFlightRefusals(previous, holdBlockedFlight(previous, flightToRecord));
       flightToRecord = normalizeRecordedFlight(flightToRecord, invocation, this.now());
       // A delayed adapter/status update cannot erase an acknowledged reply
       // while its separate completion write is being recovered.

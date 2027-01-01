@@ -33,6 +33,7 @@ import {
   threadWatchError,
   throwIfAborted,
 } from "./broker-http-helpers.js";
+import { stripClientApprovalMetadata } from "./cloud-steer-approvals.js";
 import { buildCollaborationInvocation } from "./collaboration-invocations.js";
 import type { BrokerRouteContext } from "./broker-http-route-context.js";
 import { badRequest } from "./broker-http-route-helpers.js";
@@ -195,7 +196,7 @@ export async function handleCommandRoute(ctx: BrokerRouteContext): Promise<boole
         ensureAwake: body.ensureAwake,
         stream: body.stream,
         timeoutMs: body.timeoutMs,
-        metadata: { ...body.metadata, attribution },
+        metadata: { ...stripClientApprovalMetadata(body.metadata), attribution },
       });
 
       const result = await handleCommand({

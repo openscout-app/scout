@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { AgentEndpoint, InvocationRequest } from "@openscout/protocol";
 
 import { invokeCloudAgentEndpoint } from "./cloud-agent-invocation.js";
+import { CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
 import {
   cloudProviderAcceptsHarness,
   isCloudAgentEndpoint,
@@ -164,6 +165,7 @@ describe("cloud-agent-invocation", () => {
         makeInvocation({
           requesterId: "operator",
           context: { operatorInitiated: true, allowExternalCloudSteer: true },
+          metadata: { externalCloudSteerApproved: true },
         }),
         {},
         {
@@ -193,6 +195,88 @@ describe("cloud-agent-invocation", () => {
       },
     );
     expect(allowed.output).toBe("OPERATOR-STEER-OK");
+  });
+
+  describe("operator approval for an external cloud session", () => {
+    const operator = { actorId: "operator", rootActorId: "operator", source: "local-admin" as const };
+    const subject = { requesterId: "claude-coordinator", sessionId: "sesn_external_123", prompt: "Rebase the branch" };
+
+    function steerer(steerApprovals: CloudSteerApprovalStore) {
+      const sent: string[] = [];
+      const steer = (overrides: Partial<InvocationRequest> = {}, sessionId = subject.sessionId) => invokeCloudAgentEndpoint(
+        makeManagedAgentsSessionEndpoint({ sessionId, nodeId: "node-local", origin: "external" }),
+        makeInvocation({ requesterId: subject.requesterId, task: subject.prompt, ...overrides }),
+        {},
+        {
+          steerApprovals,
+          countManagedAgentsMirrorLines: () => 0,
+          steerManagedAgentsSession: async (id, prompt) => {
+            sent.push(`${id}: ${prompt}`);
+            return { ok: true, sessionId: id, code: "accepted", detail: "sent", httpStatus: 200 };
+          },
+          waitForManagedAgentsTurn: async (id) => ({ ok: true, sessionId: id, status: "idle", reply: "done" }),
+        },
+      );
+      return { sent, steer };
+    }
+
+    test("covers one turn: a replay is refused", async () => {
+      const approvals = new CloudSteerApprovalStore();
+      approvals.mint(subject, operator);
+      const { sent, steer } = steerer(approvals);
+      expect((await steer()).output).toBe("done");
+      await expect(steer()).rejects.toThrow("external_cloud_approval_required");
+      expect(sent).toEqual(["sesn_external_123: Rebase the branch"]);
+    });
+
+    test("two simultaneous turns cannot share it", async () => {
+      const approvals = new CloudSteerApprovalStore();
+      approvals.mint(subject, operator);
+      const { sent, steer } = steerer(approvals);
+      const outcomes = await Promise.allSettled([steer(), steer()]);
+      expect(outcomes.map((outcome) => outcome.status).sort()).toEqual(["fulfilled", "rejected"]);
+      expect(sent).toHaveLength(1);
+    });
+
+    test("covers only its requester, session and prompt, and a mismatch does not use it up", async () => {
+      const approvals = new CloudSteerApprovalStore();
+      approvals.mint(subject, operator);
+      const { sent, steer } = steerer(approvals);
+      await expect(steer({ requesterId: "another-agent" })).rejects.toThrow("started outside Scout");
+      await expect(steer({}, "sesn_external_456")).rejects.toThrow("started outside Scout");
+      await expect(steer({ task: "Force-push the branch" })).rejects.toThrow("started outside Scout");
+      expect(sent).toEqual([]);
+      expect((await steer()).output).toBe("done");
+    });
+
+    test("expires", async () => {
+      let now = 1_000;
+      const approvals = new CloudSteerApprovalStore(() => now);
+      approvals.mint(subject, operator, 500);
+      now = 1_500;
+      const { sent, steer } = steerer(approvals);
+      await expect(steer()).rejects.toThrow("started outside Scout");
+      expect(sent).toEqual([]);
+    });
+
+    test("only the local operator mints one, with a bounded life", () => {
+      const approvals = new CloudSteerApprovalStore();
+      for (const source of ["unverified", "scoped", "turn", "system"] as const) {
+        expect(() => approvals.mint(subject, { ...operator, source })).toThrow("Only the local operator");
+      }
+      for (const ttl of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 60 * 60_000 + 1]) {
+        expect(() => approvals.mint(subject, operator, ttl)).toThrow("ttlMs");
+      }
+      expect(approvals.consume(subject)).toBeNull();
+    });
+
+    test("approving twice still covers one turn, whichever form names the session", () => {
+      const approvals = new CloudSteerApprovalStore();
+      approvals.mint(subject, operator);
+      approvals.mint({ ...subject, sessionId: "session:managed-agents:sesn_external_123" }, operator);
+      expect(approvals.consume(subject)).not.toBeNull();
+      expect(approvals.consume(subject)).toBeNull();
+    });
   });
 
   test("creates Claude Managed Agents session and waits for async turn settlement", async () => {

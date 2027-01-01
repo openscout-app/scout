@@ -93,18 +93,30 @@ describe("the CLI package a runtime ships with", () => {
   });
 });
 
-test("concurrent and repeated reads share one inspection until it ages out; a failure is not kept", async () => {
-  let loads = 0, clock = 0, fail = false;
+test("readers share cold and expired inspections, keeping the last observation during failure", async () => {
+  let loads = 0, clock = 0;
+  const second = Promise.withResolvers<HostInventory>();
   const read = createHostInventoryReader(async () => {
     loads += 1;
-    if (fail) throw new Error("probe failed");
+    if (loads === 2) return second.promise;
     return { observedAt: loads } as HostInventory;
   }, { ttlMs: 100, now: () => clock });
+  expect(read.projection?.()).toEqual({ observedAt: null, stale: true, refreshing: true });
   expect((await Promise.all([read(), read(), read()])).map((entry) => entry.observedAt)).toEqual([1, 1, 1]);
   clock = 99;
-  expect((await read()).observedAt).toBe(1);
-  clock = 100; fail = true;
-  await expect(read()).rejects.toThrow("probe failed");
-  fail = false;
-  expect((await read()).observedAt).toBe(3);
+  expect(await read()).toEqual({ observedAt: 1 });
+  clock = 100;
+  const expired = { observedAt: 1, stale: true, refreshing: true };
+  expect(await Promise.all([read(), read()])).toEqual([expired, expired]);
+  const waiting = read({ wait: true });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(loads).toBe(2);
+  second.reject(new Error("probe failed"));
+  await expect(waiting).rejects.toThrow("probe failed");
+  expect(await read()).toEqual({ ...expired, refreshing: false });
+  expect(loads).toBe(2);
+  clock += 100;
+  expect(await read()).toEqual(expired);
+  expect((await read({ wait: true })).observedAt).toBe(3);
+  expect((await read({ refresh: true })).observedAt).toBe(4);
 });

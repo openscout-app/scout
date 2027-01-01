@@ -50,6 +50,8 @@ import {
   resolveCodexCloudBin,
   steerCodexCloudSession,
 } from "./hub/codex-cloud.js";
+import { externalCloudSteerRefusal } from "./cloud-agent-invocation.js";
+import { CLOUD_STEER_APPROVAL_REQUIRED_CODE, CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
 import {
   findManagedAgentsMirrorFiles,
   ManagedAgentsPuller,
@@ -169,6 +171,8 @@ import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
 import { isolatedCodexPermissionMetadata } from "./permission-policy.js";
+import { permissionRefusalAuditEntry, PermissionRefusalReporter } from "./permission-refusal-reporter.js";
+import { drainPermissionRefusals } from "./permission-refusals.js";
 import { readOnlySessionLaunch } from "./harness-adapter/read-only-session.js";
 import { createSessionRadarRead } from "./broker-session-brief-read.js";
 import type { ObservedSessionRadar } from "@openscout/protocol";
@@ -1348,8 +1352,12 @@ function recordFlightInterruptReceipt(flightId: string, receipt: TurnActuationRe
 function brokerTurnActuatorDeps(
   attribution?: ScoutAttribution,
   allowVerifiedLocalFleetUi = false,
-): Required<Pick<BrokerTurnActuatorDeps, "tracker" | "isUiFallbackAllowed">> {
+  steerRequester = attribution,
+): Required<Pick<BrokerTurnActuatorDeps, "tracker" | "isUiFallbackAllowed" | "externalCloudSteerRefusal">> {
   return {
+    externalCloudSteerRefusal: (endpoint, sessionId, prompt) => externalCloudSteerRefusal({
+      endpoint, sessionId, prompt, requesterId: steerRequester?.actorId, attribution: steerRequester,
+    }, { steerApprovals: cloudSteerApprovals }),
     tracker: activeTurnTracker,
     isUiFallbackAllowed: () => {
       // Never allow remote mesh peers, scoped shares, turn-restricted callers,
@@ -2090,6 +2098,7 @@ const scoutbotService = new BrokerScoutbotService({
 const scoutbotProcessEnabled = scoutbotService.enabled();
 if (scoutbotProcessEnabled) process.env[SCOUTBOT_PROCESS_ENV] = "managed";
 const a2aExposureReader = createCachedA2AExposureReader({ supportDirectory });
+const cloudSteerApprovals = new CloudSteerApprovalStore();
 const a2aApprovalStore = createBrokerA2AApprovalStore({ supportDirectory });
 const a2aService = new BrokerA2AService({
   nodeId,
@@ -4242,6 +4251,7 @@ try {
 }
 
 const localInvocationService = new BrokerLocalInvocationService({
+  cloudSteerApprovals,
   launchAdmission: macHostLaunchAdmission,
   pendingTaskFollowups: id => journal.pendingTaskFollowups(id),
   nodeId,
@@ -5488,12 +5498,43 @@ const permissionService = new BrokerPermissionService({
 configureManagedPermissionHandler((invocation, prompt) =>
   permissionService.wait(withSwarmDeputy(invocation, runtime, operatorActorId), prompt));
 
+/** The flight a session was working on when a call of its was refused: a late note may be about one that has finished. */
+function flightForSessionAt(sessionId: string, at: number): FlightRecord | null {
+  const flights = runtime.peek().flights;
+  const active = flights[findActiveInvocationForSession(sessionId)?.flightId ?? ""];
+  if (active && (active.startedAt ?? 0) <= at) return active;
+  return Object.values(flights)
+    .filter((flight) => (flight.startedAt ?? 0) <= at && flightSessionTrace(flight).some((entry) => entry.sessionId === sessionId))
+    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))[0] ?? null;
+}
+
+const permissionRefusals = new PermissionRefusalReporter({
+  flightFor: flightForSessionAt,
+  updateFlight: (flightId, refusals) => durableStore.runWrite(async () => {
+    const flight = journal.getFlight(flightId) ?? runtime.peek().flights[flightId];
+    if (!flight) return;
+    const updated: FlightRecord = { ...flight, metadata: { ...flight.metadata, permissionRefusals: refusals(flight) } };
+    await durableStore.commitEntries({ kind: "flight.record", flight: updated, preserveCurrent: true }, async () => {
+      await runtime.upsertFlight(updated, { preserveCurrent: true });
+    });
+  }),
+  agentName: (actorId) => agentDisplayNameFor(actorId)?.trim() || nativeActorName(actorId) || "An agent",
+  notify: ({ refusal, text, agentId, flight }) => operatorAttentionService.recordPermissionRefused({
+    text, agentId, sessionId: refusal.sessionId, projectRoot: refusal.cwd, refusedBy: refusal.refusedBy === "rule" ? "rule" : "scout",
+    ...(flight ? { flightId: flight.id } : {}), ...(refusal.requestId ? { requestId: refusal.requestId } : {}),
+  }),
+  audit: (refusal, agentId) => writeAudit({ ...permissionRefusalAuditEntry(refusal), ...auditAgent(agentId) }),
+  warn: (message) => console.warn(message),
+});
+
 /** Claude Code permission dialogs and native Antigravity questions. */
 const permissionClassifier = new PermissionClassifier({
   warn: (message) => console.warn(message),
 });
 const nativePermissions = new NativePermissionRequests({
   permissions: permissionService,
+  createId: () => createRuntimeId("permission"),
+  onRefused: (refusal) => { void permissionRefusals.report(refusal); },
   supervisor: (ask) => {
     const policy = loadContinuationPolicy();
     return decideNativeToolSupervisor({
@@ -5995,10 +6036,11 @@ const taskService = new BrokerTaskService({
   },
   accept: payload => deliveryAcceptanceService.accept(payload, { receiptReserved: true, admissionReserved: true }),
   interrupt: interruptFlightSession,
-  steer: async (_invocation, flight, prompt) => {
+  steer: async (_invocation, flight, prompt, requester) => {
     const result = await steerBrokerFlight(flight.id, {
       prompt,
       taskFollowup: true,
+      ...(requester ? { requester } : {}),
       allowRemoteForward: true,
     });
     return {
@@ -7237,7 +7279,7 @@ const lineageService = new LineageProjectionService({
 async function steerBrokerFlight(
   id: string,
   // Task follow-ups already post their own attributed conversation message.
-  options: SteerOptions | { prompt: string; taskFollowup: true; allowRemoteForward: boolean; requestId?: never },
+  options: SteerOptions | { prompt: string; taskFollowup: true; requester?: ScoutAttribution; allowRemoteForward: boolean; requestId?: never },
 ): Promise<
   | SteerReceipt & {
       ok: true;
@@ -7252,7 +7294,7 @@ async function steerBrokerFlight(
       ok: false;
       steered: false;
       flightId: string;
-      code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+      code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt" | "external_cloud_approval_required";
       method: string | null;
       transport: string | null;
       reason?: string;
@@ -7359,6 +7401,7 @@ async function steerBrokerFlight(
         || code === "ui_policy_denied"
         || code === "no_live_surface"
         || code === "invalid_prompt"
+        || code === "external_cloud_approval_required"
       ) ? code : "steer_failed";
       // This host's copy of the flight, so an older peer's refusal still says what to do.
       const recovery = mappedCode === "steer_unsupported" ? steerRecovery(flight) : undefined;
@@ -7407,7 +7450,10 @@ async function steerBrokerFlight(
     endpoint,
     prompt,
     { flightId: flight.id, invocationId: flight.invocationId },
-    brokerTurnActuatorDeps("attribution" in options ? options.attribution : undefined),
+    // A task follow-up gets no UI fallback, but a cloud session still needs to know who asks.
+    "taskFollowup" in options
+      ? brokerTurnActuatorDeps(undefined, false, options.requester)
+      : brokerTurnActuatorDeps(options.attribution),
   );
   const steered: SteerResult = "taskFollowup" in options ? await actuate() : await recordSteer({
     target: "flight", sessionId: endpoint.sessionId ?? endpoint.id, flight,
@@ -7429,6 +7475,7 @@ async function steerBrokerFlight(
     steered.reason === "steer_unsupported"
     || steered.reason === "no_active_turn"
     || steered.reason === "ui_policy_denied"
+    || steered.reason === "external_cloud_approval_required"
     || steered.reason === "no_live_surface"
     || steered.reason === "invalid_prompt"
   ) ? steered.reason : "steer_failed";
@@ -7637,6 +7684,23 @@ function isVerifiedLocalSessionId(sessionId: string): boolean {
   return false;
 }
 
+/** Settle a queued prompt as unsent when its author may not steer this cloud session. */
+function refuseQueuedCloudSteer(
+  endpoint: AgentEndpoint,
+  sessionId: string,
+  record: SessionControlOperationRecord,
+  leaseId: string,
+): boolean {
+  const detail = externalCloudSteerRefusal({
+    endpoint, sessionId, prompt: record.prompt ?? "", requesterId: record.attribution?.actorId, attribution: record.attribution,
+  }, { steerApprovals: cloudSteerApprovals });
+  if (!detail) return false;
+  sessionControlLedger?.settle(record.id, leaseId, {
+    status: "refused_nothing_sent", provedNothingSent: true, method: null, transport: endpoint.transport ?? null, detail,
+  });
+  return true;
+}
+
 async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
   if (!sessionControlLedger) return false;
   const key = sessionId.trim();
@@ -7677,7 +7741,9 @@ async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
         transport: target.kind === "local" ? (target.endpoint.transport ?? "in_place") : "broker",
       });
       if (target.kind === "local" && target.endpoint.transport === ("managed_agents" as AgentEndpoint["transport"])) {
-        const res = await steerManagedAgentsSession(target.endpoint.sessionId ?? key, body);
+        const cloudSessionId = target.endpoint.sessionId ?? key;
+        if (refuseQueuedCloudSteer(target.endpoint, cloudSessionId, record, leaseId)) return false;
+        const res = await steerManagedAgentsSession(cloudSessionId, body);
         if (res.ok) {
           sessionControlLedger.settle(record.id, leaseId, {
             status: "accepted",
@@ -7699,6 +7765,7 @@ async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
         const cloudSessionId = typeof target.endpoint.metadata?.externalSessionId === "string"
           ? target.endpoint.metadata.externalSessionId
           : (target.endpoint.sessionId ?? key);
+        if (refuseQueuedCloudSteer(target.endpoint, cloudSessionId, record, leaseId)) return false;
         const res = await steerCodexCloudSession(cloudSessionId, body);
         if (res.ok) {
           sessionControlLedger.settle(record.id, leaseId, {
@@ -8080,8 +8147,10 @@ async function controlBrokerSession(
     const uiDenied = !drained
       && (updated?.status === "blocked" || updated?.status === "refused_nothing_sent")
       && typeof updated.detail === "string" && updated.detail.includes("ui_policy_denied");
+    const approvalNeeded = !drained && updated?.status === "refused_nothing_sent"
+      && Boolean(updated.detail?.includes(CLOUD_STEER_APPROVAL_REQUIRED_CODE));
     return {
-      ok: !uiDenied,
+      ok: !uiDenied && !approvalNeeded,
       status: drained ? (updated?.status ?? "accepted") : (updated?.status ?? "queued"),
       ...(updated ? { operationId: updated.id, record: updated } : {}),
       sessionId: resolvedSessionId,
@@ -8090,7 +8159,7 @@ async function controlBrokerSession(
       authorityTier: options.authorityTier,
       method: updated?.method ?? null,
       transport: updated?.transport ?? null,
-      ...(uiDenied ? { code: "ui_policy_denied" } : {}),
+      ...(uiDenied ? { code: "ui_policy_denied" } : approvalNeeded ? { code: CLOUD_STEER_APPROVAL_REQUIRED_CODE } : {}),
       detail: drained
         ? (updated?.detail ?? "Delivered immediately because session was idle.")
         : (updated?.detail ?? "Durably queued until the active turn completes."),
@@ -8302,6 +8371,7 @@ async function controlBrokerSession(
       || res.code === "turn_changed"
       || res.code === "steer_unsupported"
       || res.code === "ui_policy_denied"
+      || res.code === "external_cloud_approval_required"
       || res.code === "no_live_surface"
     );
     sessionControlLedger?.settle(record.id, claim.leaseId, {
@@ -8579,7 +8649,7 @@ async function steerBrokerSession(
       steered: false;
       sessionId: string;
       nodeId?: string;
-      code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+      code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt" | "external_cloud_approval_required";
       method: string | null;
       transport: string | null;
       reason?: string;
@@ -8658,6 +8728,7 @@ async function steerBrokerSession(
         || code === "ui_policy_denied"
         || code === "no_live_surface"
         || code === "invalid_prompt"
+        || code === "external_cloud_approval_required"
       ) ? code : "steer_failed";
       return {
         ok: false,
@@ -8722,6 +8793,7 @@ async function steerBrokerSession(
     || steered.reason === "no_active_turn"
     || steered.reason === "turn_changed"
     || steered.reason === "ui_policy_denied"
+    || steered.reason === "external_cloud_approval_required"
     || steered.reason === "no_live_surface"
     || steered.reason === "invalid_prompt"
   ) ? steered.reason : "steer_failed";
@@ -8962,12 +9034,21 @@ const routeRequest = createBrokerHttpRouter({
     },
   }),
   permissionService,
+  cloudSteerApprovals,
   reportPermissionDesktop: (report) => operatorAttentionService.reportPermissionDesktop(report),
   permissionClassifier,
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   coordination: routeAliasDatabase ? new CoordinationReads({
     reader: spineBridge.kernel.reader, mirror: spinePeerMirror, db: routeAliasDatabase,
     peers: activeTrustedPeerNodeIds, approvals: () => a2aApprovalStore.pendingSnapshot(), operator: operatorActorId,
+    subscribe: changed => {
+      const spine = spineBridge.kernel.writer.subscribeHead(changed);
+      const local = runtime.subscribe(event => {
+        if (event.kind === "collaboration.upserted") changed();
+      });
+      const access = meshAccessStore?.onGenerationChange(changed);
+      return () => { spine(); local(); access?.(); };
+    },
   }) : undefined,
   decisionCards: decisionCardService,
   memoryRadar,
@@ -9797,6 +9878,23 @@ void lifecycleHooks.refreshScript()
   .catch(error => console.warn("[lifecycle] hook script refresh failed:", error))
   .finally(() => { void replaySpooledLifecycle(); });
 setInterval(() => { void replaySpooledLifecycle(); }, 30_000).unref();
+
+// A hook that could not reach the runtime denied its call and left a note. Report each one now that the runtime is back.
+let permissionRefusalSpoolBusy = false;
+const reportSpooledRefusals = async () => {
+  if (permissionRefusalSpoolBusy) return;
+  permissionRefusalSpoolBusy = true;
+  try {
+    const reported = await drainPermissionRefusals((refusal) => permissionRefusals.reportSpooled(refusal));
+    if (reported) console.log(`[openscout-runtime] reported ${reported} permission refusal(s) made while the runtime was away`);
+  } catch (error) {
+    console.warn("[openscout-runtime] permission refusal notes not reported yet:", error);
+  } finally {
+    permissionRefusalSpoolBusy = false;
+  }
+};
+void reportSpooledRefusals();
+setInterval(() => { void reportSpooledRefusals(); }, 30_000).unref();
 
 otlpReceiver = localAdminKey ? undefined : await startBrokerOtlpReceiver(controlHome);
 const otlpTracing = configureOtlpTracingFromEnv(process.env, { serviceName: "openscout-runtime", nodeId });

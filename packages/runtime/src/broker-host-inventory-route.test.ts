@@ -13,12 +13,12 @@ class Reply extends EventEmitter {
   end(body = "") { this.body += body; this.writableEnded = true; }
 }
 
-async function get(hostInventory: HostInventoryReader | undefined, request: { transportContext?: unknown; headers?: Record<string, string> }) {
+async function get(hostInventory: HostInventoryReader | undefined, request: { transportContext?: unknown; headers?: Record<string, string> }, query = "") {
   const route = createBrokerHttpRouter({
     brokerService: {}, host: "local", port: 1, nodeId: "node-test", runtime: {}, hostInventory,
   } as unknown as BrokerHttpRouterDeps);
   const reply = new Reply();
-  await route(Object.assign(new EventEmitter(), { method: "GET", url: path, headers: {}, resume() {}, destroy() {}, ...request }) as never, reply as never);
+  await route(Object.assign(new EventEmitter(), { method: "GET", url: path + query, headers: {}, resume() {}, destroy() {}, ...request }) as never, reply as never);
   return { status: reply.status, headers: reply.headers, body: JSON.parse(reply.body) };
 }
 
@@ -29,6 +29,19 @@ test("serves the inventory as it is, uncached, to callers on this machine", asyn
     expect(reply.headers["cache-control"]).toBe("no-store");
     expect(reply.body).toEqual(inventory);
   }
+});
+
+test("a cold projection reports unknown, then wait joins that inspection without bypassing local access", async () => {
+  let calls = 0;
+  const { createHostInventoryReader } = await import("./host-inventory/reader.js");
+  const read = createHostInventoryReader(async () => { calls++; return inventory; });
+  const request = { transportContext: { transport: "loopback" } };
+  expect((await get(read, {}, "?projection=1")).status).toBe(403);
+  expect(calls).toBe(0);
+  expect((await get(read, request, "?projection=1")).body).toEqual({ observedAt: null, stale: true, refreshing: true });
+  expect((await get(read, request, "?wait=1")).body).toEqual(inventory);
+  expect((await get(read, request, "?projection=1")).body).toEqual(inventory);
+  expect(calls).toBe(1);
 });
 
 test("refuses everyone else before any probe runs", async () => {

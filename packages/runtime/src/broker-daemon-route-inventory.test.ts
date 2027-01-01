@@ -294,6 +294,7 @@ const expectedRouteInventory = [
   "POST /v1/board/settle",
   "POST /v1/board/tasks",
   "POST /v1/budget/usage",
+  "POST /v1/cloud-steer-approvals",
   "POST /v1/collaboration/events",
   "POST /v1/collaboration/records",
   "POST /v1/collaboration/records/:id/invoke",

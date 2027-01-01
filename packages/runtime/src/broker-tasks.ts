@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { completionReply, flightCompletion, flightSessionTrace, isDeadFlight, normalizeScoutSessionHost, parseScoutComposerRouteTarget, parseScoutSessionHostAddress, REPLY_POINTS_CAPABILITY, replyPointsRecord, SCOUT_TASKS_CAPABILITY, scoutNodeMatchesSessionHost, validateTaskReply,
   type AgentEndpoint, type AgentHarness, type FlightRecord, type InvocationRequest, type MessageRecord, type ScoutDeliverRequest,
   type ScoutDeliverResponse, type ScoutExecutionResolution, type ScoutTaskReply, flightPermissionRequest, parseReplyWaitingOn, flightWaitingOn } from "@openscout/protocol";
+import type { ScoutAttribution } from "@openscout/protocol";
+import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import { ProvenRequestFailure } from "./broker-request-receipts.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { callerContextForDelivery } from "./broker-delivery-routing.js";
@@ -367,7 +369,7 @@ export type BrokerTaskServiceOptions = {
   recordFlight: (flight: FlightRecord, eligible?: () => boolean) => Promise<void>;
   accept: (request: ScoutDeliverRequest) => Promise<ScoutDeliverResponse>;
   interrupt?: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
-  steer?: (invocation: InvocationRequest, flight: FlightRecord, prompt: string) => Promise<{
+  steer?: (invocation: InvocationRequest, flight: FlightRecord, prompt: string, requester: ScoutAttribution | undefined) => Promise<{
     ok: boolean;
     steered: boolean;
     method?: string | null;
@@ -587,7 +589,7 @@ export class BrokerTaskService {
           flight.id,
         );
       }
-      const steerResult = await this.options.steer(invocation, flight, body);
+      const steerResult = await this.options.steer(invocation, flight, body, brokerAttributionFromMetadata(payload.invocationMetadata));
       if (!steerResult.ok || !steerResult.steered) {
         throw new ProvenRequestFailure(
           steerResult.detail ?? `Could not steer active turn for task ${invocation.id} (${steerResult.reason ?? "steer_unsupported"}).`,
