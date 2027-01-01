@@ -150,6 +150,24 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.12.4 live Codex edits, session handoffs and verification
+
+Scout picks up edits while Codex is still writing. You can follow shell changes
+before a commit, hand work to a specific session and see which revision a check
+actually covered.
+
+### What's changed
+
+* Follow live Codex edits while the transcript is still open.
+* Follow the cursor to the line the commentary explains in the companion app’s Stream view.
+* Preserve file targets from long shell commands and read independent transcript windows in small batches.
+* Offer work to a local session, track its response and retry interrupted handoffs without repeating a delivery.
+* Keep check results with the revision that ran them and step through failures from an inline card.
+* Surface permission and sign-in requests on waiting tasks, and explain peer refusals and build differences across machines.
+* See the last known status of a machine while Scout refreshes it.
+* Keep late Claude replies out of the next turn and surface the current update first in Session Peek.
+* Require operator approval to steer external cloud sessions.
+
 ## 0.12.3 crew watchers, mobile roster projection, and Codex voice history
 
 Scout 0.12.3 (`v0.12.2` stopped at the pre-upload packed file-count ceiling before any npm upload) adds change-gated crew watcher setups for projects and missions,
