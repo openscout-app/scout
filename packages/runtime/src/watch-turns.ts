@@ -115,9 +115,9 @@ export async function readHumanTurns(input: {
     pinned: { dev: file.dev, ino: file.ino, startOffset: start },
     maxReadBytes: READ_BYTES_MAX,
     projectUserText: (text, original) => {
-      // A harness can move a peer's byline into a continuation summary.
-      // Check attribution on the whole turn, only return the classified words.
-      if (original !== text && humanTypedWords(original, input.delivered) === null) return null;
+      // Continuation summaries can consume the final byline. Check only that
+      // suffix on the original, since pasted context can contain old headers.
+      if (original !== text && SCOUT_DELIVERY_FOOTER.test(original)) return null;
       return humanTypedWords(text, input.delivered);
     },
   });

@@ -17,8 +17,9 @@ export interface NormalizeHookOptions {
 }
 
 // A harness may keep only the byline, or flatten the blank line before it.
-// Allow parentheses in the executable path only for a complete reply command.
-const manualReply = /Text in this terminal stays here\. (?:Wait for joined work\. )?Use the Scout reply tool with ref \S+ or run [^\n]+? reply --as \S+ --ref \S+ "<answer>"\./.source;
+// Allow parentheses in the executable path. Stop at the first reply command
+// so a quoted byline cannot consume the actual byline after flattening.
+const manualReply = /Text in this terminal stays here\. (?:Wait for joined work\. )?Use the Scout reply tool with ref \S+ or run (?:(?! reply --as )[^\n])+ reply --as \S+ --ref \S+ "<answer>"\./.source;
 const peerNote = /(?:Scout connects agents\.|Your final answer is the reply\.|You may edit the workspace|Only edit files|FYI\.|Explicit completion required\.)[^()\n]*/.source;
 const sender = /(?:unverified sender )?\S+ through Scout\./.source;
 function scoutFooter(byline: string): RegExp {
@@ -34,7 +35,7 @@ export const SCOUT_OPERATOR_FOOTER = scoutFooter(
 export function withoutScoutFooter(text: string, footer: RegExpExecArray | null): string {
   if (!footer) return text;
   const body = text.slice(0, footer.index);
-  return footer[0].includes("Text in this terminal stays here.")
+  return footer[0].includes("Text in this terminal stays here.") || footer[0].includes("FYI. No reply needed.")
     ? body.replace(/^Scout message(?:\r?\n\r?\n| )(?=\s*[!/#@&])/u, "")
     : body;
 }

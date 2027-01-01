@@ -56,6 +56,11 @@ test("terminal delivery preserves who spoke and strips only the trailing Scout t
     const peerWithPath = format(terminalInvocationPrompt("dev", peer, "'/path (local)/scout'"));
     expect(humanTypedWords(peerWithPath, deliveredTasks([]))).toBeNull();
     expect(stripScoutBrokerEnvelope(peerWithPath)).toBe(peer.task);
+    const quoted = format(terminalInvocationPrompt("dev", { ...operator, task: peerWithPath }, "scout"));
+    expect(humanTypedWords(quoted, delivered)).toBe(peerWithPath);
+    expect(stripScoutBrokerEnvelope(quoted)).toBe(peerWithPath);
+    const fyi = format(terminalInvocationPrompt("dev", { ...operator, action: "wake", task: "# Review" }, "scout"));
+    expect(humanTypedWords(fyi, delivered)).toBe("# Review");
     const direct = format(transcriptInvocationPrompt(operator, "dev"));
     expect(direct).toContain("Via Scout");
     expect(humanTypedWords(direct, delivered)).toBe(operator.task);
@@ -165,5 +170,15 @@ test("reads only what was appended, once, from Claude and Codex transcripts", as
     }
     const tail = await read(second.position, 0);
     expect(tail.turns.map(turn => turn.text)).toEqual(["Human request.", long.slice(0, 8191) + "…"]);
+    if (harness === "claude") {
+      const pasted = [
+        "Why did this agent stall?", "", '<pasted_content id="6710">',
+        "⌖ Lead → dev · ask:a2aab3 › Review", "delivery: routed · session: continuing session",
+        '</pasted_content id="6710">',
+      ].join("\n");
+      appendFileSync(path, lines.claude(pasted, 12) + "\n");
+      const afterPaste = await read(tail.position, 0);
+      expect(afterPaste.turns.map(turn => turn.text)).toEqual(["Why did this agent stall?"]);
+    }
   }
 });
