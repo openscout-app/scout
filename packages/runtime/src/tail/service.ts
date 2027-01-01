@@ -289,6 +289,7 @@ type Watcher = {
   internalObserved: boolean;
   lastInternalEvent: TailEvent | null;
   pumpInFlight: Promise<void> | null;
+  changedDuringPump?: boolean;
   openLogListener?: () => void;
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
   /** Set for a store-backed session: the file to watch in place of the transcript path. */
@@ -349,6 +350,7 @@ function watchOpenLog(watcher: Watcher, needed: boolean): void {
 }
 
 function detachWatcherFsWatch(watcher: Watcher): void {
+  watcher.changedDuringPump = false;
   watchOpenLog(watcher, false);
   if (watcher.fsDebounceTimer) {
     clearTimeout(watcher.fsDebounceTimer);
@@ -357,12 +359,19 @@ function detachWatcherFsWatch(watcher: Watcher): void {
   fileWatches.remove(watcher);
 }
 
+// A notification can arrive after the active read captured its file size.
+// Coalesce the burst without letting a second read race the first one.
+function pumpAfterChange(watcher: Watcher): void {
+  if (watcher.pumpInFlight) watcher.changedDuringPump = true;
+  else void pumpWatcher(watcher);
+}
+
 function scheduleFsTriggeredPump(watcher: Watcher): void {
   if (watcher.fsDebounceTimer) return;
   watcher.fsDebounceTimer = setTimeout(() => {
     watcher.fsDebounceTimer = null;
     if (publicSubscriberCount() === 0 && internalSubscribers.size === 0) return;
-    void pumpWatcher(watcher);
+    pumpAfterChange(watcher);
   }, TAIL_FS_WATCH_DEBOUNCE_MS);
   watcher.fsDebounceTimer.unref?.();
 }
@@ -1094,11 +1103,16 @@ function pumpWatcher(watcher: Watcher, observedAt = Date.now()): Promise<void> {
     return watcher.pumpInFlight;
   }
 
-  const request = scheduleWatcherPump(() => runWatcherPump(watcher, observedAt));
+  const request = scheduleWatcherPump(() => {
+    // Changes while waiting for a scheduler slot are already covered.
+    watcher.changedDuringPump = false;
+    return runWatcherPump(watcher, observedAt);
+  });
   watcher.pumpInFlight = request;
   void request.finally(() => {
     if (watcher.pumpInFlight === request) {
       watcher.pumpInFlight = null;
+      if (watcher.changedDuringPump) void pumpWatcher(watcher);
     }
   }).catch(() => {});
   return request;
@@ -2060,7 +2074,7 @@ export function nudgeTailWatcher(sessionIdOrPath: string): boolean {
     ) {
       matched = true;
       attachWatcherFsWatch(watcher);
-      void pumpWatcher(watcher);
+      pumpAfterChange(watcher);
     }
   }
   return matched;

@@ -117,14 +117,50 @@ describe("live watch streaming in runtime", () => {
     expect(__testing.fsWatcherCount()).toBe(0);
   });
 
+  test("notifications during a slow transcript read trigger one follow-up", async () => {
+    const cwd = makeTempDir("scout-tail-overlap-");
+    const transcriptPath = join(cwd, "writer.db");
+    writeFileSync(transcriptPath, "");
+    const session = { source: "codex", cwd, pid: 123, harness: "unattributed" } as const;
+    let size = 1, reads = 0;
+    const captured = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const key = await __testing.installWatcher({
+      source: {
+        ...CodexSource,
+        parseFile: () => [],
+        async readStoreState() {
+          const snapshot = { size, mtimeMs: size };
+          if (++reads === 2) {
+            captured.resolve();
+            await release.promise;
+          }
+          return snapshot;
+        },
+      },
+      process: { ...session, ppid: 1, command: "codex", etime: "00:04", parentChain: [] },
+      transcript: { ...session, sessionId: "slow", transcriptPath, mtimeMs: 1, size, project: "test", parentPid: 1 },
+    });
+    const first = __testing.pumpWatcher(key);
+    await captured.promise;
+    size = 2;
+    for (let i = 0; i < 10; i++) nudgeTailWatcher(transcriptPath);
+    release.resolve();
+    await first;
+    // Drain the queued work without advancing the periodic repair clock.
+    await Bun.sleep(0);
+    expect(__testing.watcherOffset(key)).toBe(2);
+    expect(reads).toBe(3); // seed, original read, one follow-up
+  });
+
   test("shared watches route equal names only within their directory and release unused handles", async () => {
     const makeLogs = () => {
       const dir = makeTempDir("scout-watch-scope-");
-      return ["first.jsonl", "second.jsonl"].map(name => {
-        const transcriptPath = join(dir, name);
-        writeFileSync(transcriptPath, "");
-        return { source: { name: "claude" }, transcriptPath };
-      });
+      // Create the files only after registration. Otherwise delayed creation
+      // events from setup can look like changes to an untouched sibling.
+      return ["first.jsonl", "second.jsonl"].map(name => ({
+        source: { name: "claude" }, transcriptPath: join(dir, name),
+      }));
     };
     const a = makeLogs();
     const b = makeLogs();
@@ -164,7 +200,14 @@ describe("live watch streaming in runtime", () => {
       __testing.reconcileFsWatchers();
       // No periodic pump or open-writer sampler can help this test.
       expect(tailMemoryStats().openLogWatchers).toBe(0);
+      // Let the OS arm the directory watch, then drain setup notifications
+      // before taking the untouched row's baseline.
       await Bun.sleep(100);
+      const sentinel = logs[1]!;
+      appendFileSync(sentinel.transcriptPath, "\n");
+      const armed = Date.now() + 3_000;
+      while (!__testing.watcherOffset(sentinel.key) && Date.now() < armed) await Bun.sleep(25);
+      expect(__testing.watcherOffset(sentinel.key)).toBe(1);
       const quiet = __testing.watcherLastPumpAt(logs[0]!.key);
       const line = (i: number) => JSON.stringify({
         type: "response_item", timestamp: new Date().toISOString(),
