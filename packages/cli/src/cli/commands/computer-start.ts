@@ -159,7 +159,7 @@ export async function runComputerStartCommand(
   args: string[],
   client: Pick<ScoutComputerClient, "status" | "start">,
   overrides: Partial<ComputerStartDependencies> = {},
-  restart?: { previousAgent?: number },
+  restart?: { previousAgents: number[] },
 ): Promise<void> {
   const parsed = parseStartArgs(args);
   if (!parsed) {
@@ -201,7 +201,7 @@ export async function runComputerStartCommand(
       const current = await client.status({ forceRefresh: true }).catch(() => null);
       const budget = remaining();
       if (current && (!current.agentConnected
-        || (restart.previousAgent && current.build?.pid && current.build.pid !== restart.previousAgent))) return current;
+        || (current.build?.pid && !restart.previousAgents.includes(current.build.pid)))) return current;
       await deps.sleep(Math.min(POLL_INTERVAL_MS, budget));
     }
   };
@@ -334,9 +334,9 @@ export type ComputerStopDependencies = {
   now: () => number;
 };
 
-async function defaultListComputerPids(): Promise<number[]> {
+async function defaultListComputerPids(name: "ScoutComputer" | "ScoutComputerAgent" = "ScoutComputer"): Promise<number[]> {
   try {
-    const { stdout } = await execFileAsync("/usr/bin/pgrep", ["-x", "ScoutComputer"], { timeout: 3_000 });
+    const { stdout } = await execFileAsync("/usr/bin/pgrep", ["-x", name], { timeout: 3_000 });
     return stdout.split("\n").map((line) => Number(line.trim())).filter((pid) => Number.isInteger(pid) && pid > 0);
   } catch {
     return []; // pgrep exits 1 when nothing matches.
@@ -400,7 +400,7 @@ export async function runComputerRestartCommand(
   context: ScoutCommandContext,
   args: string[],
   client: Pick<ScoutComputerClient, "status" | "start">,
-  overrides: Partial<ComputerStartDependencies & ComputerStopDependencies> & { launchctl?: Launchctl } = {},
+  overrides: Partial<ComputerStartDependencies & ComputerStopDependencies> & { launchctl?: Launchctl; listAgentPids?: () => Promise<number[]> } = {},
 ): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     context.output.writeText(RESTART_USAGE);
@@ -409,7 +409,7 @@ export async function runComputerRestartCommand(
   if ((overrides.platform ?? process.platform) !== "darwin") {
     throw new ScoutCliError("Scout Computer requires macOS.");
   }
-  const { listPids, signal, launchctl: run = launchctl, ...startOverrides } = overrides;
+  const { listPids, listAgentPids, signal, launchctl: run = launchctl, ...startOverrides } = overrides;
   const { timeoutMs, wait } = parseStartArgs(args)!;
   const target = `gui/${process.getuid!()}/${BUNDLE_ID}`;
   const previous = await launchdJob(run, target);
@@ -440,6 +440,10 @@ export async function runComputerRestartCommand(
   // The app launcher owns the browser bridge. Its agent is a separate process
   // and can still answer status for a short time after the launcher exits.
   const previousAgent = (await client.status({ forceRefresh: true }).catch(() => null))?.build?.pid;
+  // A stalled agent may not answer the first probe. Snapshot any local agent
+  // PIDs before stopping the launcher so an empty baseline can recover too.
+  const previousAgents = previousAgent ? [previousAgent]
+    : await (listAgentPids ? listAgentPids() : defaultListComputerPids("ScoutComputerAgent"));
   const stopped = await stopScoutComputer({
     ...(listPids ? { listPids } : {}),
     ...(signal ? { signal } : {}),
@@ -451,5 +455,5 @@ export async function runComputerRestartCommand(
       ? `Stopped Scout Computer (pid ${stopped.join(", ")}).`
       : "Scout Computer was not running.");
   }
-  await runComputerStartCommand(context, args, client, startOverrides, stopped.length ? { previousAgent } : undefined);
+  await runComputerStartCommand(context, args, client, startOverrides, stopped.length ? { previousAgents } : undefined);
 }

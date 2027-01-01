@@ -289,6 +289,31 @@ describe("scout computer restart", () => {
     expect(JSON.parse(lines[0]!)).toMatchObject({ ok: true, started: true, alreadyRunning: false });
   });
 
+  test.each([false, true])("restart recovers without an initial agent reply (old agent present: %s)", async present => {
+    const { context, lines } = makeContext("json");
+    let launcher = true;
+    let launched = false;
+    let lingering = present;
+    const client = {
+      status: async () => {
+        if (!launcher && lingering) {
+          lingering = false;
+          return { available: true, agentConnected: true, build: { pid: 81 } };
+        }
+        return { available: launched, agentConnected: launched, build: launched ? { pid: 82 } : undefined };
+      },
+    } as Pick<ScoutComputerClient, "status" | "start">;
+    await runComputerRestartCommand(context, ["--timeout", "1"], client, {
+      ...makeDeps({ isDirectory: async () => true, isExecutable: async () => true, launchBundle: async () => { launched = true; } }),
+      listPids: async () => launcher ? [80] : [],
+      listAgentPids: async () => present ? [81] : [],
+      signal: () => { launcher = false; },
+      launchctl: async () => { throw new Error("Could not find service"); },
+    });
+    expect(launched).toBe(true);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ ok: true, started: true, agentConnected: true });
+  });
+
   test("a stuck agent fails restart instead of reporting success", async () => {
     const { context } = makeContext();
     let launcher = true;
@@ -315,7 +340,7 @@ describe("scout computer restart", () => {
       listPids: async () => running,
       signal: (pid, signal) => { if (signal === "SIGTERM") running = running.filter((p) => p !== pid); },
     };
-    await runComputerRestartCommand(context, ["--no-wait"], client, { ...stop, launchctl: async () => { throw new Error("Could not find service"); }, ...makeDeps({
+    await runComputerRestartCommand(context, ["--no-wait"], client, { ...stop, listAgentPids: async () => [], launchctl: async () => { throw new Error("Could not find service"); }, ...makeDeps({
       isDirectory: async (path) => path === bundle,
       isExecutable: async (path) => path.startsWith(bundle),
       launchBundle: async (path) => { launched.push(path); },
