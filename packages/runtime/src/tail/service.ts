@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
-import { unwatchFile, watch as fsWatch, watchFile, type FSWatcher } from "node:fs";
+import { unwatchFile, watchFile } from "node:fs";
+import { TranscriptWatches } from "./transcript-files.js";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -288,7 +289,7 @@ type Watcher = {
   internalObserved: boolean;
   lastInternalEvent: TailEvent | null;
   pumpInFlight: Promise<void> | null;
-  fsWatcher: FSWatcher | null;
+  changedDuringPump?: boolean;
   openLogListener?: () => void;
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
   /** Set for a store-backed session: the file to watch in place of the transcript path. */
@@ -328,7 +329,7 @@ let lastDiscovery: DiscoverySnapshot | null = null;
 let readOnlyAllDiscoveryInFlight: Promise<DiscoverySnapshot> | null = null;
 let lastReadOnlyAllDiscovery: DiscoverySnapshot | null = null;
 const READ_ONLY_ALL_DISCOVERY_CACHE_TTL_MS = 5_000;
-let activeFsWatcherCount = 0;
+const fileWatches = new TranscriptWatches<Watcher>(TAIL_MAX_FS_WATCHERS, scheduleFsTriggeredPump);
 
 function watchOpenLog(watcher: Watcher, needed: boolean): void {
   if (needed === Boolean(watcher.openLogListener)) return;
@@ -349,21 +350,20 @@ function watchOpenLog(watcher: Watcher, needed: boolean): void {
 }
 
 function detachWatcherFsWatch(watcher: Watcher): void {
+  watcher.changedDuringPump = false;
   watchOpenLog(watcher, false);
   if (watcher.fsDebounceTimer) {
     clearTimeout(watcher.fsDebounceTimer);
     watcher.fsDebounceTimer = null;
   }
-  if (watcher.fsWatcher) {
-    const handle = watcher.fsWatcher;
-    watcher.fsWatcher = null;
-    activeFsWatcherCount = Math.max(0, activeFsWatcherCount - 1);
-    try {
-      handle.close();
-    } catch {
-      /* closing an already-closed watcher is safe to ignore */
-    }
-  }
+  fileWatches.remove(watcher);
+}
+
+// A notification can arrive after the active read captured its file size.
+// Coalesce the burst without letting a second read race the first one.
+function pumpAfterChange(watcher: Watcher): void {
+  if (watcher.pumpInFlight) watcher.changedDuringPump = true;
+  else void pumpWatcher(watcher);
 }
 
 function scheduleFsTriggeredPump(watcher: Watcher): void {
@@ -371,31 +371,13 @@ function scheduleFsTriggeredPump(watcher: Watcher): void {
   watcher.fsDebounceTimer = setTimeout(() => {
     watcher.fsDebounceTimer = null;
     if (publicSubscriberCount() === 0 && internalSubscribers.size === 0) return;
-    void pumpWatcher(watcher);
+    pumpAfterChange(watcher);
   }, TAIL_FS_WATCH_DEBOUNCE_MS);
   watcher.fsDebounceTimer.unref?.();
 }
 
 function attachWatcherFsWatch(watcher: Watcher): void {
-  if (!TAIL_FS_WATCH_ENABLED || watcher.fsWatcher) return;
-  if (activeFsWatcherCount >= TAIL_MAX_FS_WATCHERS) return;
-  try {
-    const handle = fsWatch(watcher.storeWatchPath ?? watcher.transcriptPath, { persistent: false }, (eventType) => {
-      if (eventType === "rename") {
-        // Atomic replace or rotation: close the old inode handle so the next
-        // pump or discovery pass can re-attach cleanly to the new file.
-        detachWatcherFsWatch(watcher);
-      }
-      scheduleFsTriggeredPump(watcher);
-    });
-    handle.on("error", () => {
-      detachWatcherFsWatch(watcher);
-    });
-    watcher.fsWatcher = handle;
-    activeFsWatcherCount += 1;
-  } catch {
-    // Missing file, non-file source, or EMFILE: fall back to the poll timer.
-  }
+  if (TAIL_FS_WATCH_ENABLED) fileWatches.add(watcher);
 }
 
 function reconcileFsWatchers(): void {
@@ -408,14 +390,10 @@ function reconcileFsWatchers(): void {
     right.lastObservedChangeAt - left.lastObservedChangeAt
     || right.lastKnownMtimeMs - left.lastKnownMtimeMs
   ));
-  const keep = new Set(ranked.slice(0, TAIL_MAX_FS_WATCHERS));
-  for (const watcher of watchers.values()) {
-    if (!keep.has(watcher)) detachWatcherFsWatch(watcher);
-  }
-  let slots = publicSubscriberCount() ? OPEN_LOG_LIMIT : 0;
+  fileWatches.reconcile(ranked);
+  let slots = publicSubscriberCount() ? Math.min(OPEN_LOG_LIMIT, TAIL_MAX_FS_WATCHERS) : 0;
   const hotSince = Date.now() - INTERNAL_HOT_WATCHER_WINDOW_MS;
-  for (const watcher of keep) {
-    attachWatcherFsWatch(watcher);
+  for (const watcher of ranked) {
     const needed = slots > 0 && watcher.source.name === "codex" && watcher.lastObservedChangeAt >= hotSince;
     watchOpenLog(watcher, needed);
     if (needed) slots--;
@@ -1125,11 +1103,16 @@ function pumpWatcher(watcher: Watcher, observedAt = Date.now()): Promise<void> {
     return watcher.pumpInFlight;
   }
 
-  const request = scheduleWatcherPump(() => runWatcherPump(watcher, observedAt));
+  const request = scheduleWatcherPump(() => {
+    // Changes while waiting for a scheduler slot are already covered.
+    watcher.changedDuringPump = false;
+    return runWatcherPump(watcher, observedAt);
+  });
   watcher.pumpInFlight = request;
   void request.finally(() => {
     if (watcher.pumpInFlight === request) {
       watcher.pumpInFlight = null;
+      if (watcher.changedDuringPump) void pumpWatcher(watcher);
     }
   }).catch(() => {});
   return request;
@@ -1608,7 +1591,6 @@ async function refreshDiscoveryPass(
           internalObserved: false,
           lastInternalEvent: null,
           pumpInFlight: null,
-          fsWatcher: null,
           fsDebounceTimer: null,
         };
         const reconcileInternal = remainingInternalReconciliations > 0;
@@ -1708,9 +1690,10 @@ async function refreshDiscoveryPass(
 function runDiscovery(
   scope: TailDiscoveryScope,
   options: { pruneMissing: boolean } = { pruneMissing: scope !== "hot" },
+  discoverySources: readonly TranscriptSource[] = sources,
 ): Promise<DiscoverySnapshot> {
   if (discoveryInFlight) return discoveryInFlight;
-  discoveryInFlight = refreshDiscovery(scope, options)
+  discoveryInFlight = refreshDiscovery(scope, options, discoverySources)
     .finally(() => {
       discoveryInFlight = null;
     });
@@ -1923,18 +1906,16 @@ export async function scanReadOnlyTailDiscovery(
 export async function getTailDiscovery(
   options: boolean | TailDiscoveryOptions = false,
 ): Promise<DiscoverySnapshot> {
-  const { force, scope } = normalizeTailDiscoveryOptions(options);
+  const { force, scope, joinRefresh } = normalizeTailDiscoveryOptions(options);
   if (scope === "all") {
     return scanReadOnlyTailDiscovery("all", { force });
   }
   const discoveryScope: TailDiscoveryScope = scope ?? (force ? "deep" : "shallow");
-  if (force) {
-    scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
-    return lastDiscovery ?? emptyDiscoverySnapshot();
-  }
-  if (lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS) {
+  if (joinRefresh && discoveryInFlight) return discoveryInFlight;
+  if (!force && lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS) {
     return lastDiscovery;
   }
+  if (joinRefresh) return runDiscovery(discoveryScope);
   scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
   return lastDiscovery ?? emptyDiscoverySnapshot();
 }
@@ -2034,7 +2015,7 @@ export function tailMemoryStats() {
   for (const bucket of perSessionBuffer.values()) sessionEvents += bucket.length;
   return {
     watchers: watchers.size,
-    fsWatchers: activeFsWatcherCount,
+    fsWatchers: fileWatches.size,
     openLogWatchers,
     knownTranscripts: knownTranscripts.size,
     emittedIds,
@@ -2092,7 +2073,7 @@ export function nudgeTailWatcher(sessionIdOrPath: string): boolean {
     ) {
       matched = true;
       attachWatcherFsWatch(watcher);
-      void pumpWatcher(watcher);
+      pumpAfterChange(watcher);
     }
   }
   return matched;
@@ -2141,7 +2122,6 @@ async function installWatcherForTest(input: {
     internalObserved: false,
     lastInternalEvent: null,
     pumpInFlight: null,
-    fsWatcher: null,
     fsDebounceTimer: null,
   };
   await seedTail(watcher, { reconcileInternal: input.reconcileInternal === true });
@@ -2159,6 +2139,8 @@ export const __testing = {
     lastReadOnlyAllDiscovery = null;
     installDiscovery(null);
   },
+  runDiscovery: (testSources: readonly TranscriptSource[]) =>
+    runDiscovery("shallow", { pruneMissing: false }, testSources),
   refreshDiscovery: (
     testSources: readonly TranscriptSource[],
     scope: TailDiscoveryScope = "hot",
@@ -2232,7 +2214,7 @@ export const __testing = {
     knownTranscripts.clear();
     persistedObservedSessions.clear();
   },
-  fsWatcherCount: () => activeFsWatcherCount,
+  fsWatcherCount: () => fileWatches.size,
   reconcileFsWatchers,
   watcherCount: () => watchers.size,
   watcherInternalObserved: (sessionKey: string) => watchers.get(sessionKey)?.internalObserved,
@@ -2331,10 +2313,17 @@ async function memoizedTranscriptReplay(
   variant: string,
   load: (kept: KeptReplay | null) => Promise<TailEvent[] | TranscriptReplay | null>,
   dependency?: TranscriptReplayDependencyFingerprint,
+  skipActiveGrace = false,
 ): Promise<TailEvent[]> {
   const cacheKey = `${transcriptPath}\u0000${variant}`;
-  const inFlight = transcriptReplayInFlight.get(cacheKey);
-  if (inFlight) return [...await inFlight];
+  let inFlight = transcriptReplayInFlight.get(cacheKey);
+  while (inFlight) {
+    if (!skipActiveGrace) return [...await inFlight];
+    // The other reader may have used the old copy or started before
+    // observation resumed. Recheck the fingerprint after it finishes.
+    await inFlight;
+    inFlight = transcriptReplayInFlight.get(cacheKey);
+  }
   // Claim the read before stat yields. Otherwise two requests can both miss
   // the memo and start loading the same transcript.
   const promise = read();
@@ -2367,7 +2356,7 @@ async function memoizedTranscriptReplay(
       return cached.events;
     }
     const now = Date.now();
-    if (cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
+    if (!skipActiveGrace && cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
       cached.staleSinceMs ??= now;
       if (now - cached.staleSinceMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
         return cached.events;
@@ -2395,6 +2384,7 @@ function replayContextKey(transcript: DiscoveredTranscript, process: DiscoveredP
 async function readWatcherTranscriptEvents(
   watcher: Watcher,
   options?: {
+    skipActiveGrace?: boolean;
     perTranscriptLineLimit?: number;
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
@@ -2426,6 +2416,7 @@ async function readWatcherTranscriptEvents(
         return parsedEventsToArray(raw);
       },
       store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs },
+      options?.skipActiveGrace,
     );
   }
 
@@ -2453,6 +2444,8 @@ async function readWatcherTranscriptEvents(
       kindQuota: options?.kindQuota,
       compact: (event) => compactEvent(event),
     }, kept),
+    undefined,
+    options?.skipActiveGrace,
   );
 }
 
@@ -2484,6 +2477,10 @@ export async function readRecentTranscriptEvents(
     perTranscriptLineLimit?: number;
     kinds?: TailEventKind[];
     perTranscriptKindLimit?: number;
+    /** A one-shot seed cannot wait for the next poll to notice new lines. */
+    skipActiveGrace?: boolean;
+    /** The session summary selects a fair slice before global recency can discard quiet logs. */
+    selectWindow?: (oldestFirst: TailEvent[], limit: number) => TailEvent[];
     accepts?: (event: TailEvent) => boolean;
     since?: number;
   },
@@ -2525,7 +2522,9 @@ export async function readRecentTranscriptEvents(
     seenSessionKeys.add(sessionRegistryKey(watcher.transcript));
     reads.push({
       transcript: watcher.transcript,
-      read: () => readWatcherTranscriptEvents(watcher, { perTranscriptLineLimit: lineLimit, kinds, kindQuota }),
+      read: () => readWatcherTranscriptEvents(watcher, {
+        perTranscriptLineLimit: lineLimit, kinds, kindQuota, skipActiveGrace: options?.skipActiveGrace,
+      }),
       // Antigravity numbers native steps independently of the reader offset.
       groupLines: !watcher.source.parseFile && watcher.source.name !== AntigravitySource.name,
     });
@@ -2554,6 +2553,7 @@ export async function readRecentTranscriptEvents(
           kinds,
           kindQuota,
           initialReadBytes: RECENT_TRANSCRIPT_READ_BYTES,
+          skipActiveGrace: options?.skipActiveGrace,
           accepts: options?.accepts,
         }),
       });
@@ -2580,14 +2580,12 @@ export async function readRecentTranscriptEvents(
     i += batch.length;
   }
 
-  return events
-    .filter((event) => (
-      (!kinds || kinds.has(event.kind))
-      && (options?.since === undefined || event.ts >= options.since)
-      && (!options?.accepts || options.accepts(event))
-    ))
-    .sort((left, right) => compareTailTimes(right, left))
-    .slice(0, limit);
+  const eligible = events.filter(event =>
+    (!kinds || kinds.has(event.kind))
+    && (options?.since === undefined || event.ts >= options.since)
+    && (!options?.accepts || options.accepts(event)));
+  if (options?.selectWindow) return options.selectWindow(eligible.sort(compareTailTimes), limit).reverse();
+  return eligible.sort((left, right) => compareTailTimes(right, left)).slice(0, limit);
 }
 
 function normalizeTailSessionRef(value: string | null | undefined): string | null {
@@ -2680,6 +2678,7 @@ async function parseTranscriptSessionEvents(
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
     initialReadBytes?: number;
+    skipActiveGrace?: boolean;
     accepts?: (event: TailEvent) => boolean;
   },
 ): Promise<TailEvent[]> {
@@ -2727,7 +2726,7 @@ async function parseTranscriptSessionEvents(
       kindQuota: options?.kindQuota,
       compact: (event) => compactEvent(event),
     }, kept);
-  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
+  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined, options?.skipActiveGrace);
 
   return parsed
     .filter((event) => (!options?.kinds?.size || options.kinds.has(event.kind)) && (!options?.accepts || options.accepts(event)))

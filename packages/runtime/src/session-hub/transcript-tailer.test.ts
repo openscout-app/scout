@@ -162,6 +162,24 @@ describe("TranscriptTailer", () => {
     expect(afterTruncate.events).toHaveLength(0);
   });
 
+  test("shared Codex replies exclude host metadata before clipping but keep operator examples", async () => {
+    const dir = makeTempDir("codex-citations-");
+    const transcript = join(dir, "rollout.jsonl");
+    const citation = "<oai-mem-citation>\n<citation_entries>\n" + "private".repeat(1500) + "\n</citation_entries>\n</oai-mem-citation>";
+    const records = [
+      { type: "event_msg", payload: { type: "user_message", message: "What is <oai-mem-citation>?" } },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done.\n" + citation }] } },
+      { type: "event_msg", payload: { type: "agent_message", message: "Another answer.\n" + citation } },
+      { type: "event_msg", payload: { type: "agent_message", message: citation } },
+      { type: "event_msg", payload: { type: "task_complete" } },
+    ];
+    writeFileSync(transcript, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    const { events } = await new TranscriptTailer().tail(transcript, { sessionId: "shared", harness: "codex", projectRoot: dir });
+    expect(events.map(event => [event.kind, event.payload.text])).toEqual([
+      ["turn.user", "What is <oai-mem-citation>?"], ["turn.assistant", "Done."], ["turn.assistant", "Another answer."], ["turn.done", undefined],
+    ]);
+  });
+
   test("deduplicates Codex response_item/event_msg user pairs and skips harness-only environment_context", async () => {
     const dir = makeTempDir("codex-dedupe-");
     const transcript = join(dir, "codex-users.jsonl");

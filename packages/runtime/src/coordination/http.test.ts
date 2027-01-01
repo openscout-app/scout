@@ -222,6 +222,72 @@ test("scoped replay advances filtered windows, invalidates on leaving scope and 
   expect(get("stream", before.resume).status).toBe(410);
 });
 
+test("a live head wakes on commits, detects silent changes, repairs missed writes and drops revoked readers", async () => {
+  const { kernel, store, mirror, work, get } = setup();
+  let clock = 0;
+  const wakes = new Set<() => void>();
+  const reads = new CoordinationReads({ reader: kernel.reader, mirror, db: store.writerDb,
+    peers: () => new Set(["peer"]), approvals: () => [], operator: "operator",
+    subscribe: fn => { wakes.add(fn); return () => { wakes.delete(fn); }; } }, () => clock);
+  expect(get("head?live=1&missionId=m").status).toBe(400);
+  expect(get("head?live=1&live=1").status).toBe(400);
+  // A plain local process is a supported reader. Scoped and remote
+  // transports are refused in the boundary test below.
+  expect(get("head?live=1", undefined, false).status).toBe(200);
+  const connect = () => {
+    const seen: { seq: number; auxSeq: number; viewEpoch: string }[] = [];
+    const socket = Object.assign(new EventEmitter(), {
+      revoked: false, ended: false, status: 0,
+      writeHead(status: number) { socket.status = status; },
+      write(chunk: string) { seen.push(JSON.parse(chunk.slice(6)).head); return true; },
+      end() { socket.ended = true; },
+    });
+    reads.handle({ transportContext: { transport: "loopback", operator: true }, headers: {} } as never,
+      socket as never, new URL("http://localhost/v1/coordination/head?live=1"), () => socket.revoked);
+    expect(socket.status).toBe(200);
+    return { socket, seen };
+  };
+  const put = (id: string) => kernel.writer.commit({ op: "actor.put", idem: id,
+    record: { id, kind: "agent", displayName: id } } as SpineCommand);
+  const timers = spyOn(globalThis, "setInterval");
+  const a = connect(), b = connect();
+  const [tick, interval] = timers.mock.calls[0]!;
+  timers.mockRestore();
+  try {
+    expect(interval).toBe(5_000);
+    expect(wakes.size).toBe(1);
+    const first = b.seen[0]!;
+    put("change");
+    for (let i = 0; i < 100; i++) for (const wake of wakes) wake();
+    for (let i = 0; i < 50 && b.seen.length < 2; i++) await Bun.sleep(15);
+    expect(b.seen).toHaveLength(2);
+    expect(b.seen[1]!.seq).toBeGreaterThan(first.seq);
+    expect(a.seen.at(-1)).toEqual(b.seen.at(-1));
+    work("silent");
+    a.socket.revoked = true;
+    clock += 5000;
+    tick();
+    expect(b.seen.at(-1)!.auxSeq).toBeGreaterThan(first.auxSeq);
+    expect(a.socket.ended).toBe(true);
+    const seq = b.seen.at(-1)!.seq;
+    put("lost");
+    clock += 15_000;
+    tick();
+    expect(b.seen.at(-1)!.seq).toBeGreaterThan(seq);
+    const c = connect();
+    expect(c.seen[0]).toEqual(b.seen.at(-1)!);
+    c.socket.emit("close");
+    expect(wakes.size).toBe(1);
+  } finally {
+    a.socket.emit("close");
+    b.socket.emit("close");
+  }
+  expect(wakes.size).toBe(0);
+  const before = b.seen.length;
+  tick();
+  expect(b.seen).toHaveLength(before);
+});
+
 test("open streams share one timer, one head read and one frame per scope; a failing one leaves alone", async () => {
   const { kernel, store, mirror, work } = setup();
   let heads = 0;
@@ -299,9 +365,9 @@ test("mirror resets do not acknowledge a preceding change and public reads reloa
   expect(get("chats?reach=my_hosts").body.items).toMatchObject([{ conversationId: "one", authority: "observe" }]);
 });
 
-test("the projection refuses browser, forwarded, remote and restricted principals", () => {
+test.each(["work", "head?live=1"])("%s refuses browser, forwarded, remote and restricted principals", (path) => {
   const { reads } = setup();
-  const url = new URL("http://localhost/v1/coordination/work");
+  const url = new URL("http://localhost/v1/coordination/" + path);
   for (const context of [{ transport: "remote" }, { transport: "loopback", scoped: {} },
     { transport: "loopback", guest: {} }, { transport: "loopback", peer: {} }, { transport: "loopback", principal: { kind: "turn" } }]) {
     let code = 0;

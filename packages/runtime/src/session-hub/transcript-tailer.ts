@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
 import { classifyHarnessPrompt, codexTaskCompleteError } from "@openscout/agent-sessions";
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
@@ -345,9 +346,11 @@ function parseCodexLine(
   if (topType === "response_item") {
     if (payloadType === "message") {
       const role = typeof payload.role === "string" ? payload.role : "";
-      const text = extractTextFromContent(payload.content);
-      if (text && role === "assistant") {
+      const raw = extractTextFromContent(payload.content);
+      if (raw && role === "assistant") {
         state.codexPendingUserPairs = [];
+        const { text } = projectCodexAssistantText(raw);
+        if (!text) return { events, candidatePaths };
         events.push({
           eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.assistant"]),
           kind: "turn.assistant",
@@ -355,15 +358,15 @@ function parseCodexLine(
           payload: { text: truncateText(text, MAX_TEXT_CHARS) },
           at,
         });
-      } else if (text && role === "user") {
+      } else if (raw && role === "user") {
         const nativeId = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : null;
-        const operatorText = consumeCodexUserMessage(state, "response_item", text, nativeId);
+        const operatorText = consumeCodexUserMessage(state, "response_item", raw, nativeId);
         if (operatorText) {
           events.push({
             eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
             kind: "turn.user",
             turnId,
-            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS, options.projectUserText, text) },
+            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS, options.projectUserText, raw) },
             at,
           });
         }
@@ -417,11 +420,13 @@ function parseCodexLine(
       state.codexPendingUserPairs = [];
     } else if (payloadType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
       state.codexPendingUserPairs = [];
+      const { text } = projectCodexAssistantText(payload.message);
+      if (!text) return { events, candidatePaths };
       events.push({
         eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.assistant"]),
         kind: "turn.assistant",
         turnId,
-        payload: { text: truncateText(payload.message.trim(), MAX_TEXT_CHARS) },
+        payload: { text: truncateText(text, MAX_TEXT_CHARS) },
         at,
       });
     } else if (payloadType === "user_message" && typeof payload.message === "string" && payload.message.trim()) {

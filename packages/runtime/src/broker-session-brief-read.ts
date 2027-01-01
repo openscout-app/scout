@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
 import { codexTaskCompleteError, unwrapAntigravityToolArgs } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
@@ -266,11 +267,8 @@ function parseMaybeJsonObject(value: unknown): unknown {
 }
 
 function stripCodexHostDirectives(rawText: string): string {
-  const withoutCitations = rawText.replace(
-    /(^|\n)[ \t]*<oai-mem-citation>\s*[\s\S]*?<\/oai-mem-citation>[ \t]*(?=\n|$)/gu,
-    "\n",
-  );
-  return withoutCitations
+  // The brief also omits unknown host directives from its single-line preview.
+  return projectCodexAssistantText(rawText).text
     .split(/\r?\n/u)
     .filter((line) => !/^::[a-z][a-z0-9-]*\{.*\}$/u.test(line.trim()))
     .join("\n")

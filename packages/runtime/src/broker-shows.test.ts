@@ -124,6 +124,8 @@ test("removal follows the selected packet and survives restarts without breaking
   const index = join(dir, "store.removed.json");
   const events: string[] = [];
   store.subscribe(show => events.push(show.id));
+  const visibility: string[] = [];
+  const stop = store.subscribeVisibility((show, removed) => { if (removed) visibility.push(show.id); });
   const route = `/v1/shows/${sibling}/visibility`;
   const change = (body: unknown) => http(store, route, { method: "POST", body });
   const preview = await change({ removed: true, dryRun: true });
@@ -137,6 +139,8 @@ test("removal follows the selected packet and survives restarts without breaking
   expect(stamp.mode & 0o777).toBe(0o600);
   expect((await store.setRemoved(id, true)).changed).toBe(false);
   expect((await store.setRemoved(id, false, true)).changed).toBe(true);
+  expect(visibility.sort()).toEqual([id, sibling].sort());
+  stop();
   expect((await stat(index)).ino).toBe(stamp.ino);
   expect(await store.list(workspace)).toEqual([]);
   expect((await store.showPacket({ ...input, paths: [input.path, "other.txt"], requestId: "pair" })).replayed).toBe(true);
@@ -254,15 +258,37 @@ test("event stream filters by canonical project and only publishes committed sho
   const res = new EventEmitter() as EventEmitter & RuntimeHttpResponseLike;
   let text = ""; let status = 0;
   Object.assign(res, { writeHead(code: number) { status = code; }, write(chunk: string) { text += chunk; return true; }, end() {} });
-  await handleShowRoute(req, res, new URL(`/v1/shows/events?projectRoot=${encodeURIComponent(workspace)}`, "http://localhost"), { store, snapshot: () => ({ agents: {}, endpoints: {} }) });
+  await handleShowRoute(req, res, new URL(`/v1/shows/events?visibility=1&projectRoot=${encodeURIComponent(workspace)}`, "http://localhost"), { store, snapshot: () => ({ agents: {}, endpoints: {} }) });
   try {
     expect(status).toBe(200);
     await writeFile(join(workspace, input.path), "finished"); const show = await store.show(input);
     expect(text).toContain("event: show.created"); expect(text).toContain(show.id);
+    expect(text).toContain("event: show.coverage\ndata: 0");
+    const opened = text;
+    await store.setRemoved(show.id, true, true);
+    expect(text).toBe(opened);
+    await store.setRemoved(show.id, true);
+    expect(text).toContain("event: show.visibility");
+    expect(text).toContain('"removed":true');
+    const hidden = text;
+    await store.setRemoved(show.id, true);
+    expect(text).toBe(hidden);
+    await store.setRemoved(show.id, false);
+    expect(text).toContain('"removed":false');
+    expect(text.match(/event: show.created/g)).toHaveLength(1);
+    expect(text.match(/event: show.visibility/g)).toHaveLength(2);
+    const outside = await fixture();
+    await writeFile(join(outside.workspace, outside.input.path), "other");
+    const unrelated = await store.show(outside.input);
+    await store.setRemoved(unrelated.id, true);
+    expect(text).not.toContain(unrelated.id);
     const before = text;
     await writeFile(join(workspace, input.path), "x".repeat(129));
     await expect(store.show(input)).rejects.toThrow("show_file_too_large"); expect(text).toBe(before);
   } finally { res.emit("close"); }
+  const after = text;
+  await store.setRemoved((await store.list(workspace))[0]!.id, true);
+  expect(text).toBe(after);
 });
 
 test("linked worktrees join one canonical project while preserving worktree and branch", async () => {

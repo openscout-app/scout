@@ -177,14 +177,42 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
         if (streams >= 32) throw new ShowError("show_stream_limit", 503);
         response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no" });
         streams++;
-        const unsubscribe = store.subscribe(show => {
-          if ((projectRoot === null || show.projectRoot === projectRoot) && show.createdAt > since && response.write(`event: show.created\nid: ${show.id}\ndata: ${JSON.stringify(show)}\n\n`) === false) { close(); response.end(); }
-        });
-        const timer = setInterval(() => { if (response.write(": keepalive\n\n") === false) { close(); response.end(); } }, 15_000);
+        const visibilityChanges = url.searchParams.get("visibility") === "1";
         let closed = false;
-        const close = () => { if (closed) return; closed = true; streams--; clearInterval(timer); unsubscribe(); };
+        let sequence = 0;
+        const write = (frame: string) => {
+          if (!closed && response.write(frame) === false) { close(); response.end(); }
+        };
+        const unsubscribe = store.subscribe(show => {
+          if ((projectRoot === null || show.projectRoot === projectRoot) && show.createdAt > since) {
+            sequence++;
+            write(`event: show.created\nid: ${show.id}\ndata: ${JSON.stringify(show)}\n\n`);
+          }
+        });
+        const stopVisibility = visibilityChanges ? store.subscribeVisibility((show, removed) => {
+          if ((projectRoot !== null && show.projectRoot !== projectRoot) || show.createdAt <= since) return;
+          sequence++;
+          const { id, projectRoot: project, worktree, agentId, sessionId, sourcePath } = show;
+          const change = { id, projectRoot: project, worktree, agentId, sessionId, sourcePath, removed };
+          write(`event: show.visibility\ndata: ${JSON.stringify(change)}\n\n`);
+        }) : undefined;
+        // A per-subscription count lets a listener detect missing events.
+        // Ordinary streams keep their existing comment-only heartbeat.
+        const confirm = () => write(visibilityChanges
+          ? `event: show.coverage\ndata: ${sequence}\n\n`
+          : ": keepalive\n\n");
+        const timer = setInterval(confirm, 15_000);
+        const close = () => {
+          if (closed) return;
+          closed = true;
+          streams--;
+          clearInterval(timer);
+          unsubscribe();
+          stopVisibility?.();
+        };
         response.on("close", close); response.on("error", close);
-        response.write(": connected; list after connecting to reconcile missed events\n\n");
+        write(": connected; list after connecting to reconcile missed events\n\n");
+        if (visibilityChanges) confirm();
       }
     } else if (detailMatch) {
       const detail = await store.detail(detailMatch[1]!);

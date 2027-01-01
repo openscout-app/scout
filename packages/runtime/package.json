@@ -1,6 +1,6 @@
 {
   "name": "@openscout/runtime",
-  "version": "0.12.3",
+  "version": "0.12.4",
   "description": "Local runtime foundation for the OpenScout control plane",
   "type": "module",
   "bin": {
@@ -558,6 +558,12 @@
       "types": "./dist/relay-transport.d.ts",
       "import": "./dist/relay-transport.js",
       "default": "./dist/relay-transport.js"
+    },
+    "./tail/window": {
+      "bun": "./src/tail/session-summary.ts",
+      "types": "./dist/tail/session-summary.d.ts",
+      "import": "./dist/tail/session-summary.js",
+      "default": "./dist/tail/session-summary.js"
     },
     "./tail": {
       "bun": "./src/tail/index.ts",

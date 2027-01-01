@@ -2083,7 +2083,7 @@ test("a growing Claude transcript is discovered from what it gained", async () =
   }
 });
 
-test("CodexSource unwraps automation <heartbeat> XML before 200-character clipping so long heartbeats never leak raw tags", () => {
+test("CodexSource projects assistant metadata and automation heartbeats before clipping", () => {
   const transcript: DiscoveredTranscript = {
     source: "codex",
     sessionId: "codex-hb-1",
@@ -2095,6 +2095,15 @@ test("CodexSource unwraps automation <heartbeat> XML before 200-character clippi
     size: 512,
   };
   const ctx = makeContext("codex", transcript);
+  const citation = "<oai-mem-citation>\n<citation_entries>\n" + "private".repeat(50) + "\n</citation_entries>\n</oai-mem-citation>";
+  for (const record of [
+    { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done.\n" + citation }] } },
+    { type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage", text: "Done.\n" + citation } } },
+  ]) {
+    const event = CodexSource.parseLine(JSON.stringify(record), ctx);
+    expect(event?.summary).toBe("Done.");
+    expect(event?.raw).toEqual(record);
+  }
   const longMessage =
     "Checked all twelve mesh workers and confirmed zero dropped deliveries, zero orphaned cardless sessions, and healthy SQLite write-ahead log checkpoints across the entire rolling window today.";
   const rawXml = `<heartbeat><automation_id>repo-health-hourly</automation_id><decision>DONT_NOTIFY</decision><message>${longMessage} &amp; clean.</message></heartbeat>`;

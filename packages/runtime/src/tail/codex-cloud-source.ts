@@ -8,6 +8,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import { resolveCodexCloudMirrorRoot, type CodexCloudSessionMeta } from "../hub/state.js";
 import {
@@ -162,27 +163,22 @@ function parseCodexCloudLine(line: string, ctx: TailContext): TailEvent | null {
 
   if (type === "task.status") {
     const status = typeof record.status === "string" ? record.status : "updated";
-    const summary = typeof record.summary === "string" && record.summary.trim()
-      ? record.summary.trim()
-      : `Codex Cloud status: ${status}`;
+    const summary = typeof record.summary === "string" ? projectCodexAssistantText(record.summary).text : "";
     const kind: TailEventKind = status === "ready" || status === "completed" || status === "done"
       ? "assistant"
       : "system";
     return {
       ...base,
       kind,
-      summary: clip(summary),
+      summary: clip(summary || `Codex Cloud status: ${status}`),
     };
   }
 
   if (type === "item.completed" && record.item && typeof record.item === "object") {
     const item = record.item as Record<string, unknown>;
     if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
-      return {
-        ...base,
-        kind: "assistant" as TailEventKind,
-        summary: clip(item.text),
-      };
+      const { text } = projectCodexAssistantText(item.text);
+      return text ? { ...base, kind: "assistant", summary: clip(text) } : null;
     }
     if (item.type === "command_execution") {
       const cmd = typeof item.command === "string" ? item.command : "shell";
