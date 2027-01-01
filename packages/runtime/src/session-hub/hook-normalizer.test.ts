@@ -46,6 +46,16 @@ describe("hook-normalizer", () => {
     expect(prompt.events.map((e) => e.kind)).toEqual(["turn.user", "session.status"]);
     expect(prompt.events[0]?.payload.text).toBe("Generate architecture diagram");
 
+    const wrapped = normalizeHookPayload(
+      {
+        harness: "claude",
+        receivedAt: 1_700_000_001_100,
+        payload: { ...base, hook_event_name: "UserPromptSubmit", prompt: "<system-reminder>private</system-reminder>\nGenerate architecture diagram" },
+      },
+      { createEventId },
+    );
+    expect(wrapped.events[0]?.payload.text).toBe("Generate architecture diagram");
+
     const preTool = normalizeHookPayload(
       {
         harness: "claude",

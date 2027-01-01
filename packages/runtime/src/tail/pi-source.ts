@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
@@ -25,7 +26,6 @@ import type {
   TailContext,
   TailDiscoveryScope,
   TailEvent,
-  TailEventKind,
   TranscriptSource,
 } from "./types.js";
 
@@ -232,6 +232,7 @@ function discoverPiTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[
 }
 
 function textFromPiContent(content: unknown): string {
+  if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
   for (const block of content) {
@@ -244,13 +245,14 @@ function textFromPiContent(content: unknown): string {
   return parts.join(" ").trim();
 }
 
-function summarizePiMessage(message: Record<string, unknown>): { kind: TailEventKind; summary: string } | null {
+function summarizePiMessage(message: Record<string, unknown>): Pick<TailEvent, "kind" | "summary" | "prompt"> | null {
   const role = typeof message.role === "string" ? message.role : "";
   const content = message.content;
 
   if (role === "user") {
     const text = textFromPiContent(content);
-    return { kind: "user", summary: clip(text || "[user]") };
+    const prompt = classifyHarnessPrompt(SOURCE_NAME, text);
+    return { kind: "user", summary: clip(prompt?.words || text || "[user]"), ...(prompt ? { prompt } : {}) };
   }
 
   if (role === "toolResult") {
@@ -327,8 +329,7 @@ function parsePiLine(line: string, ctx: TailContext): TailEvent | null {
     project: cwd ? basename(cwd) : ctx.transcript.project,
     cwd,
     harness: ctx.process.harness,
-    kind: parsed.kind,
-    summary: parsed.summary,
+    ...parsed,
     raw: record,
   };
 }
