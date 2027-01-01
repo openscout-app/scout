@@ -68,8 +68,9 @@ Operator path: `scout service status|start|stop|restart` → the runtime's servi
 | `supervise` | long-running | spawn/restart base with backoff |
 | `probes serve` | long-running | serve probe and native read requests over a Unix socket |
 | `pipe-log --max-bytes <N> <path>` | stdin until EOF | rotate tmux pane logs without a Bun VM (#1003) |
+| `tree-size <folder> [--exclude <folder>]...` | one-shot | print private and allocated bytes as JSON; the runtime runs it for `GET /v1/worktrees` |
 
-Run the latter as `scoutd pipe-log --max-bytes <N> <path>`. Host inventory
+Run the pipe as `scoutd pipe-log --max-bytes <N> <path>`. Host inventory
 comes from the broker at `GET /v1/host/inventory`, not a menu child (#1011).
 
 ## Daemon State

@@ -1,8 +1,9 @@
 import { lstat, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { SCOUT_WORKSPACES_DIRNAME } from "./agent-workspace.js";
-import { ProbeCommandError, execSystemFile } from "./system-probes/exec.js";
+import { ProbeCommandError } from "./system-probes/exec.js";
+import { registeredWorktrees, worktreeGit as git, worktreeGitError as gitError, type RegisteredWorktree } from "./worktree-git.js";
 
 export type ScoutWorktreeSkipReason = "locked" | "active" | "dirty" | "index_flags" | "unmerged" | "git_error" | "changed";
 
@@ -45,20 +46,6 @@ export type ScoutWorktreeGcReport = Omit<ScoutWorktreeList, "worktrees"> & {
   warnings: string[];
 };
 
-function git(cwd: string, args: readonly string[]) {
-  // A caller such as a Git hook can inherit GIT_DIR or GIT_INDEX_FILE.
-  // Always inspect and change the repository at cwd, not the inherited one.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
-  return execSystemFile("git", ["--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false", ...args], {
-    cwd, env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" }, timeoutMs: 30_000,
-  });
-}
-
-function gitError(error: unknown): string {
-  if (error instanceof ProbeCommandError && error.stderr?.trim()) return error.stderr.trim();
-  return error instanceof Error ? error.message : String(error);
-}
-
 function validateBaseRef(ref: string | undefined): void {
   if (ref !== undefined && (!ref.trim() || ref.startsWith("-") || ref.includes("\0"))) {
     throw new Error("Worktree base ref must be non-empty, contain no NUL, and not start with '-'.");
@@ -78,26 +65,6 @@ async function resolveBase(cwd: string, requestedRef?: string) {
   throw new Error(requestedRef !== undefined
     ? `Worktree base ref ${JSON.stringify(requestedRef)} does not resolve to a commit.`
     : "No origin/main, main, or HEAD commit was found. Specify a base with --base.");
-}
-
-type Entry = Pick<ScoutWorktree, "path" | "head" | "branch" | "locked"> & { prunable: boolean };
-
-async function registeredWorktrees(cwd: string): Promise<Entry[]> {
-  const { stdout } = await git(cwd, ["worktree", "list", "--porcelain", "-z"]);
-  // Git puts the main checkout (or bare repository) first. Do not consider
-  // it, even if a linked checkout is passed as the project root.
-  return stdout.split("\0\0").slice(1).flatMap(record => {
-    const fields = record.split("\0");
-    const path = fields.find(field => field.startsWith("worktree "))?.slice("worktree ".length);
-    const head = fields.find(field => field.startsWith("HEAD "))?.slice("HEAD ".length);
-    if (!path || !head || !isAbsolute(path)) return [];
-    const branch = fields.find(field => field.startsWith("branch refs/heads/"))?.slice("branch refs/heads/".length) ?? null;
-    return [{
-      path: normalize(path), head, branch,
-      locked: fields.some(field => field === "locked" || field.startsWith("locked ")),
-      prunable: fields.some(field => field === "prunable" || field.startsWith("prunable ")),
-    }];
-  });
 }
 
 async function realpathOrNull(path: string): Promise<string | null> {
@@ -135,7 +102,7 @@ function containsPath(parent: string, child: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-async function inspect(entry: Entry, cwd: string, baseCommit: string, activePaths: ReadonlySet<string>): Promise<ScoutWorktree> {
+async function inspect(entry: RegisteredWorktree, cwd: string, baseCommit: string, activePaths: ReadonlySet<string>): Promise<ScoutWorktree> {
   const { path, branch, head, locked } = entry;
   const activeSession = [...activePaths].some(activePath => containsPath(path, activePath));
   let clean = false;

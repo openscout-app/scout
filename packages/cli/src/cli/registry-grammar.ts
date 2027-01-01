@@ -315,7 +315,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "threading": node("--dm --dry-run"),
   }),
   "worktree": node("", {
-    "list": node("--project= --base="),
+    "list": node("--all --project= --base="),
     "gc": node("--project= --base= --dry-run"),
     "status": node(),
     "retire": node("--dry-run --project="),
