@@ -201,7 +201,7 @@ describe("live watch streaming in runtime", () => {
         logs.push(log);
       }
       __testing.reconcileFsWatchers();
-      // No periodic pump or open-writer sampler can help this test.
+      // No periodic pump or open-writer observer can help this test.
       expect(tailMemoryStats().openLogWatchers).toBe(0);
       // Arm the directory watch and observe a first write before the burst.
       await Bun.sleep(100);
@@ -235,7 +235,7 @@ describe("live watch streaming in runtime", () => {
     expect(__testing.fsWatcherCount()).toBe(0);
   });
 
-  test("open-log metadata checks stay bounded and only run with a viewer and recent activity", async () => {
+  test("open-log observers stay bounded and only run with a viewer and recent activity", async () => {
     const cwd = makeTempDir("scout-open-demand-");
     const keys = [];
     const stopInternal = __testing.addInternalSubscriberWithoutLoop(() => {});
@@ -264,7 +264,11 @@ describe("live watch streaming in runtime", () => {
     const transcriptPath = join(cwd, "codex.jsonl");
     const fd = openSync(transcriptPath, "a");
     const received: TailEvent[] = [];
-    const unsubscribe = __testing.addPublicSubscriberWithoutLoop(event => received.push(event));
+    let onEdit: ((event: TailEvent) => void) | undefined;
+    const unsubscribe = __testing.addPublicSubscriberWithoutLoop(event => {
+      received.push(event);
+      onEdit?.(event);
+    });
     try {
       const session = { source: "codex", cwd, pid: 123, harness: "unattributed" } as const;
       await __testing.installWatcher({
@@ -273,15 +277,15 @@ describe("live watch streaming in runtime", () => {
         transcript: { ...session, sessionId: "live-edit", transcriptPath, mtimeMs: Date.now(), size: 0, project: "test", parentPid: 1 },
       });
       __testing.reconcileFsWatchers();
-      await Bun.sleep(300);
       const write = (id: string) => writeSync(fd, JSON.stringify({
         timestamp: new Date().toISOString(), type: "event_msg",
         payload: { type: "item_completed", item: { id, type: "FileChange", status: "completed", changes: [{ path: id }] } },
       }) + "\n");
       for (const id of ["first.ts", "second.ts"]) {
-        write(id);
-        const deadline = Date.now() + 1500;
-        while (!received.some(e => e.summary.includes(id)) && Date.now() < deadline) await Bun.sleep(20);
+        await new Promise<void>(resolve => {
+          onEdit = event => { if (event.summary.includes(id)) resolve(); };
+          write(id);
+        });
         expect(received.filter(e => e.summary.includes(id))).toHaveLength(1);
       }
     } finally {

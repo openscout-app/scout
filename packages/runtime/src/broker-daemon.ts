@@ -280,7 +280,7 @@ import { BrokerPresenceService } from "./broker-presence-service.js";
 import { BrokerDeliveryStore } from "./broker-delivery-store.js";
 import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { BrokerDurableRecordStore } from "./broker-durable-record-store.js";
-import { SpineBrokerStore } from "./spine-broker-store.js";
+import { readScheduleFlights, SpineBrokerStore } from "./spine-broker-store.js";
 import { BrokerStartupTrafficGate } from "./broker-startup-traffic-gate.js";
 import { BrokerReadCursorStore } from "./broker-read-cursor-store.js";
 import { BrokerWorkItemStore } from "./broker-work-item-store.js";
@@ -410,7 +410,7 @@ import {
   createGitBakeoffWorktreePreparer,
 } from "./broker-work-orchestrator.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
-import { WorkRunStore } from "./work-evidence.js";
+import { WorkRunStore, WorkScheduleHead } from "./work-evidence.js";
 import { loadCrewState, resolveCrewRoleForAsk } from "./crew.js";
 import { loadHarnessCatalogSnapshot } from "./harness-catalog.js";
 import { BrokerDerivedRecordService } from "./broker-derived-records.js";
@@ -2338,9 +2338,19 @@ function startPresenceSampling(): void {
   setInterval(samplePresenceSafely, presenceSampleIntervalMs).unref();
 }
 
+const workScheduleHead = sseKeepAliveIntervalMs > 0 ? new WorkScheduleHead(sseKeepAliveIntervalMs) : undefined;
+if (workScheduleHead) {
+  spineBridge.kernel.writer.subscribeFlightChanges(invocationId => {
+    // The writer fires only after COMMIT. An evicted invocation may still
+    // belong to a plan. Invalidate conservatively without a history read.
+    const invocation = runtime.peek().invocations[invocationId];
+    if (!invocation || invocation.metadata?.workPlanRunId) workScheduleHead.changed();
+  });
+}
 if (sseKeepAliveIntervalMs > 0) {
   setInterval(() => {
     controlStreams.streamKeepAlive();
+    workScheduleHead?.publish();
   }, sseKeepAliveIntervalMs).unref();
 }
 
@@ -6990,9 +7000,10 @@ const lifecycleHooks = new LifecycleHooks({
 
 const tcpBindHost = isLoopbackHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
 const defaultWorkloadIssuer = `http://${tcpBindHost.includes(":") ? `[${tcpBindHost}]` : tcpBindHost}:${port}`;
+const workRuns = routeAliasDatabase ? new WorkRunStore(routeAliasDatabase, Date.now, workScheduleHead) : undefined;
 const workSweeps = routeAliasDatabase
   ? new BrokerWorkSweepService(
-    new DesignSweepCoordinator({ database: routeAliasDatabase }),
+    new DesignSweepCoordinator({ database: routeAliasDatabase, runs: workRuns }),
     workLifecycles,
     (connectionId) => vercelBoardService?.pokeOutbox(connectionId),
   )
@@ -8809,11 +8820,12 @@ async function steerBrokerSession(
   };
 }
 
-workOrchestrator = routeAliasDatabase
+workOrchestrator = workRuns
   ? new BrokerWorkOrchestrator({
       nodeId,
       operatorActorId,
-      runs: new WorkRunStore(routeAliasDatabase),
+      runs: workRuns,
+      scheduleFlights: ids => spineBridge.kernel.reader.readInternal(db => readScheduleFlights(db, ids)),
       workSweeps,
       acceptDelivery: (request) => deliveryAcceptanceService.accept(request),
       cancelFlight: cancelWorkPlanFlight,
@@ -9098,13 +9110,17 @@ const routeRequest = createBrokerHttpRouter({
         method: "POST", signal, redirect: "error", headers: { "content-type": "application/json" }, body,
       });
     },
-    messages: async (conversationId, remote) => {
-      const visible = () => !remote || isLocalSharedConversation(
-        spineBridge.kernel.reader.get("conversation", conversationId).record, nodeId);
-      if (!visible()) return;
-      const rows = await brokerService.readMessages?.({ conversationId, limit: 6, since: Date.now() - 172800000 });
-      if (!visible()) return;
-      return rows?.filter(row => !remote || row.originNodeId === nodeId);
+    conversations: {
+      subscribe: changed => spineBridge.kernel.writer.subscribeConversationChanges(changed),
+      read: (conversationId, remote) => {
+        if (remote && !isLocalSharedConversation(
+          spineBridge.kernel.reader.get("conversation", conversationId).record, nodeId)) return;
+        // The viewer selected one exact conversation. Do not merge aliases
+        // or scan the runtime roster. Keep its existing two-day preview.
+        const since = Date.now() - 2 * 24 * 60 * 60 * 1000;
+        const rows = journal.listMessages({ conversationId, limit: 6, since });
+        return rows.filter(row => !remote || row.originNodeId === nodeId);
+      },
     },
   }),
   meshPeerLinks: {

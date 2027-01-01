@@ -1,6 +1,7 @@
 /** Commands, deliveries to agents, skills, invocations and flights. */
 import { checkRunDeadline, deliveryRunContract } from "./delivery-run-contract.js";
 import { homedir } from "node:os";
+import { writeSseFrame } from "./sse-wire.js";
 import { flightFriction, projectFlightRecord } from "@openscout/protocol";
 import type {
   ControlCommand,
@@ -140,6 +141,20 @@ export async function handleInvocationReadRoute(ctx: BrokerRouteContext): Promis
       response,
       hello: { nodeId, meshId },
     });
+    const head = url.searchParams.get("schedules") === "1" && deps.workOrchestrator?.scheduleHead;
+    const allowed = () => !ctx.localCallerRefused() && !ctx.access.restricted()
+      && (ctx.access.principal?.kind === "local_process" || ctx.access.principal?.kind === "local_operator");
+    if (head && allowed() && !response.writableEnded && !response.destroyed) {
+      const send = (revision: string) => {
+        if (!allowed()) { stop(); response.end(); return; }
+        if (!writeSseFrame(response, "schedule.revision", { revision, heartbeatMs: head.heartbeatMs })) stop();
+      };
+      const stop = head.watch(send);
+      request.on("close", stop);
+      response.on("close", stop);
+      response.on("error", stop);
+      send(head.stamp());
+    }
     return true;
   }
 

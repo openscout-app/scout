@@ -67,6 +67,7 @@ import {
 } from "./registry.js";
 import { applyAuxEntryToSqlite, isAuxBrokerEntry } from "./spine/legacy-migrator.js";
 import type { SpineKernel } from "./spine/index.js";
+import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import type { SpineRecoveryKey, SpineRecoveryQueue } from "./spine/reader.js";
 import {
   memberCompositeId,
@@ -183,6 +184,33 @@ function spineRecordToMessage(record: SpineRecordObject): MessageRecord {
 
 function spineRecordToInvocation(record: SpineRecordObject): InvocationRequest {
   return normalizeSpineInvocation(record) as unknown as InvocationRequest;
+}
+
+/** A saved worker can point at an old flight generation. Seek the current
+ * generation once per selected id inside one statement. Large replies and
+ * private execution metadata stay in SQLite. */
+export function readScheduleFlights(db: ControlPlaneSqliteDatabase, ids: readonly string[]) {
+  type State = Pick<FlightRecord, "state" | "summary" | "error" | "startedAt" | "completedAt" | "metadata">;
+  const result = new Map<string, State>();
+  if (!ids.length) return result;
+  const rows = db.query<State & { id: string; interrupted: string | null }>(`
+    SELECT saved.id, current.state,
+      json_extract(current.data_json, '$.summary') AS summary,
+      json_extract(current.data_json, '$.error') AS error,
+      json_extract(current.data_json, '$.startedAt') AS startedAt,
+      json_extract(current.data_json, '$.completedAt') AS completedAt,
+      json_type(current.data_json, '$.metadata.workPlanSessionInterrupted') AS interrupted
+    FROM flight AS saved JOIN flight AS current ON current.id = (
+      SELECT f.id FROM flight AS f WHERE f.invocation_id = saved.invocation_id
+      ORDER BY f.generation DESC, f.id DESC LIMIT 1
+    )
+    WHERE saved.id IN (SELECT value FROM json_each(?1)) LIMIT ?2
+  `).all(JSON.stringify(ids), ids.length);
+  for (const { id, interrupted, ...state } of rows) {
+    if (interrupted === "false") state.metadata = { workPlanSessionInterrupted: false };
+    result.set(id, state);
+  }
+  return result;
 }
 
 function spineRecordToFlight(record: SpineRecordObject): FlightRecord {

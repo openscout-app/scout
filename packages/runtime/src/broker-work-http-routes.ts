@@ -13,6 +13,7 @@ import type {
   WorkTaskCheckpointRequest,
   WorkUpdateRequest,
 } from "@openscout/protocol";
+import { SCHEDULE_PAGE_SIZE } from "./work-evidence.js";
 import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { WatchSetupError } from "./watch-setup.js";
@@ -138,6 +139,27 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
           badRequest(response, error);
         }
       }
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/v1/work/runs" && url.searchParams.get("projection") === "schedules") {
+      if (ctx.localCallerRefused() || ctx.access.restricted()
+        || (ctx.access.principal?.kind !== "local_process" && ctx.access.principal?.kind !== "local_operator")) {
+        json(response, 403, { error: "local_schedule_projection_only" });
+        return true;
+      }
+      const ids = url.searchParams.getAll("runId").map(id => id.trim());
+      if (!ids.length || ids.length > SCHEDULE_PAGE_SIZE || ids.some(id => !id)) {
+        json(response, 400, { error: "invalid_schedule_page", max: SCHEDULE_PAGE_SIZE });
+        return true;
+      }
+      // There is no await between the stamp and the two indexed reads.
+      const head = orchestrator.scheduleHead;
+      response.setHeader?.("Cache-Control", "no-store");
+      json(response, 200, {
+        revision: head?.stamp(), heartbeatMs: head?.heartbeatMs,
+        schedules: orchestrator.schedules([...new Set(ids)]),
+      });
       return true;
     }
 

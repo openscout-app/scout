@@ -16,7 +16,7 @@ type Deps = {
   nodeId: string;
   control: (keyId: string) => boolean;
   forward: (node: string, body: string, signal: AbortSignal) => Promise<Response>;
-  messages?: (id: string, remote: boolean) => Promise<MessageRecord[] | undefined>;
+  conversations?: ConversationSource;
   readBrief?: ReturnType<typeof createSessionBriefRead>;
   history?: (session: string, harness: string) => Promise<TailEvent[]>;
   subscribe?: typeof subscribeTail;
@@ -33,9 +33,60 @@ function parse(input: Command): Command {
   return { ref, watch, path, conversations: [...new Set(conversations)] };
 }
 
+type ConversationSource = {
+  subscribe(changed: (ids: ReadonlySet<string>) => void): () => void;
+  read(id: string, remote: boolean): MessageRecord[] | undefined;
+};
+type Deliver = (rows: MessageRecord[] | undefined) => void;
+
+/** One bounded post-commit read per conversation and authority. The
+ * synchronous read rechecks sharing. Only the listener owns its sent IDs. */
+export function conversationFollows(source: ConversationSource) {
+  const groups = new Map<string, { listeners: Set<Deliver>; schedule(): void; stop(): void }>();
+  return (id: string, peer: string | undefined, signal: AbortSignal, deliver: Deliver) => {
+    if (signal.aborted) return;
+    const key = JSON.stringify([id, peer]);
+    let group = groups.get(key);
+    if (!group) {
+      const listeners = new Set<Deliver>();
+      let pending = false;
+      const schedule = () => {
+        if (pending) return;
+        pending = true;
+        queueMicrotask(() => {
+          pending = false;
+          if (!listeners.size) return;
+          let rows: MessageRecord[] | undefined;
+          try { rows = source.read(id, peer !== undefined); } catch { /* disconnect this preview */ }
+          for (const send of listeners) send(rows);
+        });
+      };
+      const stop = source.subscribe(ids => { if (ids.has(id)) schedule(); });
+      group = { listeners, schedule, stop };
+      groups.set(key, group);
+    }
+    const { listeners, stop } = group;
+    const release = () => {
+      signal.removeEventListener("abort", release);
+      if (listeners.delete(receive) && !listeners.size) {
+        groups.delete(key);
+        stop();
+      }
+    };
+    const receive: Deliver = rows => {
+      if (!rows) release();
+      deliver(rows);
+    };
+    listeners.add(receive);
+    signal.addEventListener("abort", release, { once: true });
+    group.schedule();
+  };
+}
+
 // One in-memory follow per viewer. No source or transcript is persisted in the mesh.
 export function createFileStreamHandler(deps: Deps) {
   const streams = new Map<string, (path: string) => boolean>();
+  const follow = deps.conversations && conversationFollows(deps.conversations);
   const readBrief = deps.readBrief ?? createSessionBriefRead({
     nodeId: deps.nodeId,
     // Skip repository status. Only a watched file needs a Git baseline.
@@ -187,20 +238,18 @@ export function createFileStreamHandler(deps: Deps) {
     }).catch(() => send({ type: "history_unavailable" }));
     for (const conversationId of cmd.conversations ?? []) {
       const ids = new Set<string>();
-      async function poll() {
+      if (!follow) { send({ type: "disconnected", conversationId }); continue; }
+      follow(conversationId, peer?.keyId, signal, messages => {
         if (signal.aborted) return;
-        const messages = await deps.messages?.(conversationId, remote).catch(() => undefined);
-        if (signal.aborted) return;
+        if (peer && !deps.control(peer.keyId)) { end(); return; }
         if (!messages) { send({ type: "disconnected", conversationId }); return; }
-        for (const m of messages.slice(-6)) {
+        for (const m of messages) {
           if (m.conversationId !== conversationId || ids.has(m.id)) continue;
           ids.add(m.id);
           if (ids.size > 32) ids.delete(ids.values().next().value!);
           send({ type: "message", conversationId, id: m.id, actorId: m.actorId, createdAt: m.createdAt, body: m.body.slice(0, 16000) });
         }
-        setTimeout(poll, 4000).unref?.();
-      }
-      void poll();
+      });
     }
     try { await piping; } catch { response.destroy?.(); } finally { end(); }
   };
