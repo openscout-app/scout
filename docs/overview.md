@@ -78,6 +78,7 @@ ownership and release invariants.
 ## Next
 
 - [Quickstart](./quickstart.md)
+- [Scout Swarms](./swarms.md)
 - [Sandboxes and workload identity](./sandboxes-and-workload-identity.md)
 - [CLI guide](../packages/cli/README.md)
 - [Runtime guide](../packages/runtime/README.md)

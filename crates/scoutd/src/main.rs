@@ -981,7 +981,6 @@ fn supervise_service_inner(
     let mut restart_count = 0_u32;
     let mut restart_delay = RESTART_MIN_DELAY;
     let mut last_child_exit: Option<ChildExitTelemetry> = None;
-    let mut runtime_build = configured_runtime_artifact(config);
     let mut child = {
         #[cfg(test)]
         {
@@ -1099,6 +1098,10 @@ fn supervise_service_inner(
         }
     };
 
+    // Resolve git/manifest build identity after spawning Bun base and probes so
+    // cold login disk I/O (git status on a source checkout) overlaps with boot
+    // instead of delaying broker startup.
+    let mut runtime_build = configured_runtime_artifact(config);
     let _repo_watch_warmer = if testing {
         None
     } else {
@@ -3315,10 +3318,16 @@ fn sweep_expired_process_leases(config: &Config) -> Result<ProcessSweepResult, S
     let now = epoch_ms();
     let mut result = ProcessSweepResult::default();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+        // The runtime manages relay-agent leases in this directory. Only web
+        // captures belong to scoutd, including cleanup of malformed files.
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("web-capture-") && name.ends_with(".json"))
+        {
             continue;
         }
+        let path = entry.path();
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_file() => metadata,
             _ => continue,
@@ -3661,13 +3670,22 @@ fn render_launch_agent_plist_with_optional_env(
         })
         .collect::<String>();
 
+    // The desktop waits on the shared broker and web server over local HTTP.
+    // Both inherit launchd's throttling under load, and HTTP requests don't
+    // trigger the XPC activity that would promote an Adaptive job.
+    let process_type = if config.label == SHARED_SERVICE_LABEL {
+        "\n  <key>ProcessType</key>\n  <string>Interactive</string>"
+    } else {
+        ""
+    };
+
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>{label}</string>
+  <string>{label}</string>{process_type}
   <key>ProgramArguments</key>
   <array>
     <string>{daemon}</string>
@@ -6395,6 +6413,21 @@ mod tests {
     }
 
     #[test]
+    fn only_the_shared_launch_agent_requests_interactive_scheduling() {
+        let process_type = |label| {
+            let config = test_config("/runtime", "/runtime/bin/scoutd", label);
+            let plist = super::render_launch_agent_plist_with_optional_env(&config, |_| None);
+            super::plist_string_value(&plist, "ProcessType")
+        };
+
+        assert_eq!(process_type("app.openscout.experiment"), None);
+        assert_eq!(
+            process_type(SHARED_SERVICE_LABEL).as_deref(),
+            Some("Interactive")
+        );
+    }
+
+    #[test]
     fn launch_agent_allows_the_supervisor_to_finish_its_child_drain() {
         let config = test_config(
             "/stable/packages/cli",
@@ -6888,6 +6921,24 @@ mod tests {
         ];
 
         assert_eq!(stale_pairing_advertisement_pids(&processes), vec![11]);
+    }
+
+    #[test]
+    fn process_sweep_only_cleans_up_web_capture_leases() {
+        let mut config = test_config("/runtime", "/bin/scoutd", "test");
+        config.runtime_directory = unique_temp_path("leases");
+        let dir = super::process_lease_directory(&config);
+        fs::create_dir_all(&dir).unwrap();
+        let relay = dir.join("relay-agent-test.json");
+        let body = r#"{"version":1,"kind":"relay_agent","agentId":"agent","sessionName":"test","ownerPid":42,"startedAtMs":1}"#;
+        fs::write(&relay, body).unwrap();
+        let capture = dir.join("web-capture-42.json");
+        fs::write(&capture, "{").unwrap();
+
+        super::sweep_expired_process_leases(&config).unwrap();
+        assert_eq!(fs::read_to_string(relay).unwrap(), body);
+        assert!(!capture.exists());
+        fs::remove_dir_all(config.runtime_directory).unwrap();
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import type { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
@@ -15,6 +16,13 @@ import { redactDiagnosticText } from "../diagnostic-report.js";
 import { oneLine } from "./tool-format.js";
 import { execSystemFile } from "../system-probes/exec.js";
 import { buildParentChain, classifyAttribution, commandBasename, listProcesses, processResourceFields, readCwd } from "./discover.js";
+import {
+  collectLiveProcessSessionIds,
+  passesTailDiscoveryWindow,
+  resolveTailDiscoveryLimit,
+  resolveTailDiscoveryWindowMs,
+  sortAndBoundDiscoveredTranscripts,
+} from "./lifecycle-policy.js";
 import type { DiscoveredProcess, DiscoveredTranscript, TailContext, TailDiscoveryScope, TailEvent, ParsedTailEvents, AnyTranscriptSource } from "./types.js";
 
 /** bun:sqlite loads on first use, so the Node headless entry can bundle this module. */
@@ -44,16 +52,16 @@ function dataRoots(): string[] {
   ];
 }
 
-function bound(scope: TailDiscoveryScope, setting: string, fallback: number): number {
-  const value = Number(process.env[`OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_${setting}`] ??
-    process.env[`OPENSCOUT_TAIL_DISCOVERY_${setting}`]);
-  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+function surfaceForRoot(root: string): DiscoveredTranscript["surface"] {
+  const name = basename(root);
+  if (name === "antigravity-cli") return "cli";
+  if (name === "antigravity") return "desktop";
+  if (name === "antigravity-ide") return "ide";
+  return null;
 }
 
-type SessionMeta = { title: string | null; workspace_uris: string | null; status: string | null; last_modified_time: string | null };
-
-function workspace(uris: string | null): string | null {
-  if (!uris) return null;
+function workspace(uris: unknown): string | null {
+  if (typeof uris !== "string" || !uris.trim()) return null;
   try {
     const paths: unknown = JSON.parse(uris);
     if (Array.isArray(paths)) {
@@ -65,75 +73,271 @@ function workspace(uris: string | null): string | null {
   return null;
 }
 
-function transcript(root: string, id: string): DiscoveredTranscript | null {
-  if (!nativeId.test(id)) return null;
-  const path = join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl");
-  const file = statSync(path, { throwIfNoEntry: false });
-  if (!file?.isFile() || file.size === 0) return null;
-  return { source: SOURCE, sessionId: id, transcriptPath: path, cwd: null, project: "", harness: "unattributed",
-    mtimeMs: file.mtimeMs, size: file.size };
+function isTruthySqliteFlag(value: unknown): boolean {
+  return value === 1 || value === true || value === "1" || value === "true";
 }
 
-// The JSONL file is the activity clock. The shared index can change for an unrelated conversation.
-function enrich(root: string, rows: DiscoveredTranscript[]): DiscoveredTranscript[] {
-  if (!rows.length) return rows;
+/**
+ * Open `conversation_summaries.db` read-only. If the directory is read-only or
+ * sandboxed so SQLite cannot create WAL `-shm` sidecars (`SQLITE_CANTOPEN`),
+ * fall back unconditionally to `?immutable=1`.
+ */
+function openSummaryDatabase(root: string): Database | null {
   const path = join(root, "conversation_summaries.db");
-  if (!existsSync(path)) return rows;
-  // Prefer the live WAL. A checkpointed WAL-mode database without sidecars can
-  // require an immutable read on a read-only connection; close it after this pass.
-  for (const filename of [path, pathToFileURL(path).href + "?immutable=1"]) {
-    if (filename !== path && existsSync(path + "-wal")) break;
-    let db: Database | undefined;
+  if (!existsSync(path)) return null;
+  for (const filename of [path, `${pathToFileURL(path).href}?immutable=1`]) {
     try {
-      db = openReadonlySqlite(filename);
-      const query = db.query("SELECT title, workspace_uris, status, last_modified_time FROM conversation_summaries WHERE conversation_id = ?");
-      for (const row of rows) {
-        const meta = query.get(row.sessionId!) as SessionMeta | null;
-        if (!meta) continue;
-        row.title = meta.title?.trim() || null;
-        row.cwd = workspace(meta.workspace_uris);
-        row.project = row.cwd ? basename(row.cwd) : "";
-        row.status = meta.status === "CASCADE_RUN_STATUS_IDLE"
-          ? "idle"
-          : meta.status === "CASCADE_RUN_STATUS_RUNNING" || meta.status === "CASCADE_RUN_STATUS_BUSY"
-            ? "busy"
-            : null;
-        const time = Date.parse(meta.last_modified_time ?? "");
-        row.statusUpdatedAt = row.status && Number.isFinite(time) && time > 0 ? time : null;
-      }
-      break;
-    } catch { /* A missing, locked or older index does not prevent reading native transcripts. */ }
-    finally { db?.close(); }
+      return openReadonlySqlite(filename);
+    } catch {
+      /* Try immutable URI fallback next. */
+    }
   }
-  return rows;
+  return null;
 }
 
-function discover(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
-  const cutoff = Date.now() - bound(scope, "WINDOW_MS", scope === "hot" ? 600_000 : 86_400_000);
-  const limit = bound(scope, "LIMIT", scope === "hot" ? 96 : 256);
-  const byId = new Map<string, DiscoveredTranscript>();
-  for (const root of dataRoots()) {
-    const brain = join(root, "brain");
-    let entries;
-    try { entries = readdirSync(brain, { withFileTypes: true }); }
-    catch (error) { entries = emptyIfMissing(error); }
-    const rows: DiscoveredTranscript[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const row = transcript(root, entry.name);
-      if (row && row.mtimeMs >= cutoff) rows.push(row);
+type SummaryRecord = Record<string, unknown>;
+
+function readRootSummaries(root: string): Map<string, SummaryRecord> {
+  const out = new Map<string, SummaryRecord>();
+  const db = openSummaryDatabase(root);
+  if (!db) return out;
+  try {
+    const rows = db.query("SELECT * FROM conversation_summaries").all() as SummaryRecord[];
+    for (const row of rows) {
+      const id = typeof row.conversation_id === "string" ? row.conversation_id.trim() : "";
+      if (nativeId.test(id)) out.set(id, row);
     }
-    for (const row of enrich(root, rows)) {
-      const existing = byId.get(row.sessionId!);
-      if (!existing || row.mtimeMs > existing.mtimeMs) byId.set(row.sessionId!, row);
+  } catch {
+    /* A missing, locked or incompatible index does not block reading files on disk. */
+  } finally {
+    db.close();
+  }
+  return out;
+}
+
+function readSingleSummary(root: string, id: string): SummaryRecord | null {
+  const db = openSummaryDatabase(root);
+  if (!db) return null;
+  try {
+    const row = db.query("SELECT * FROM conversation_summaries WHERE conversation_id = ?").get(id) as SummaryRecord | null;
+    return row ?? null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+function canonicalTranscriptPath(root: string, id: string): string {
+  return join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+}
+
+function projectSummaryFields(
+  id: string,
+  meta: SummaryRecord | null | undefined,
+): {
+  title: string | null;
+  cwd: string | null;
+  project: string;
+  status: DiscoveredTranscript["status"];
+  statusUpdatedAt: number | null;
+  parentSessionId: string | null;
+  subagentId: string | null;
+  agentName: string | null;
+  summaryModifiedMs: number | null;
+} {
+  if (!meta) {
+    return {
+      title: null,
+      cwd: null,
+      project: "",
+      status: null,
+      statusUpdatedAt: null,
+      parentSessionId: null,
+      subagentId: null,
+      agentName: null,
+      summaryModifiedMs: null,
+    };
+  }
+  const title = typeof meta.title === "string" && meta.title.trim() ? meta.title.trim() : null;
+  const cwd = workspace(meta.workspace_uris);
+  const project = cwd ? basename(cwd) : "";
+  const killed = isTruthySqliteFlag(meta.killed);
+  const hasWaitingSteps = isTruthySqliteFlag(meta.has_waiting_steps);
+  const notFullyIdle = isTruthySqliteFlag(meta.not_fully_idle);
+  const rawStatus = typeof meta.status === "string" ? meta.status.trim() : "";
+  const status: DiscoveredTranscript["status"] = !killed && hasWaitingSteps
+    ? "waiting"
+    : !killed && (rawStatus === "CASCADE_RUN_STATUS_RUNNING" || rawStatus === "CASCADE_RUN_STATUS_BUSY" || notFullyIdle)
+      ? "busy"
+      : killed || rawStatus === "CASCADE_RUN_STATUS_IDLE"
+        ? "idle"
+        : null;
+  const parsedTime = typeof meta.last_modified_time === "string"
+    ? Date.parse(meta.last_modified_time)
+    : Number.NaN;
+  const summaryModifiedMs = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : null;
+  const statusUpdatedAt = status && summaryModifiedMs !== null ? summaryModifiedMs : null;
+
+  const rawParent = (typeof meta.parent_conversation_id === "string" && meta.parent_conversation_id.trim())
+    || (typeof meta.spawner_conversation_id === "string" && meta.spawner_conversation_id.trim())
+    || "";
+  const parentSessionId = rawParent && nativeId.test(rawParent) && rawParent.toLowerCase() !== id.toLowerCase()
+    ? rawParent
+    : null;
+  const subagentId = parentSessionId ? id : null;
+  const agentName = typeof meta.agent_name === "string" && meta.agent_name.trim()
+    ? meta.agent_name.trim()
+    : null;
+
+  return {
+    title,
+    cwd,
+    project,
+    status,
+    statusUpdatedAt,
+    parentSessionId,
+    subagentId,
+    agentName,
+    summaryModifiedMs,
+  };
+}
+
+function buildConversationRow(input: {
+  root: string;
+  id: string;
+  meta: SummaryRecord | null | undefined;
+  jsonlStat: { mtimeMs: number; size: number } | null;
+  convDbStat: { mtimeMs: number; size: number } | null;
+  isOpen: boolean;
+  now: number;
+}): DiscoveredTranscript | null {
+  const { root, id, meta, jsonlStat, convDbStat, isOpen, now } = input;
+  if (!nativeId.test(id)) return null;
+  const projected = projectSummaryFields(id, meta);
+  const hasJsonl = Boolean(jsonlStat && jsonlStat.size > 0);
+  const hasConvDb = Boolean(convDbStat && convDbStat.size > 0);
+  const isLiveStatus = projected.status === "busy" || projected.status === "waiting";
+
+  // Exclude unstarted `+ New Chat` empty drafts and summary rows whose backing
+  // files were deleted on disk once idle and closed.
+  if (!hasJsonl && !hasConvDb && !isOpen && !isLiveStatus) {
+    return null;
+  }
+
+  // The JSONL transcript is the primary activity clock once flushed; before it
+  // flushes, fall back to the per-conversation SQLite DB or summary timestamp.
+  const mtimeMs = hasJsonl
+    ? jsonlStat!.mtimeMs
+    : convDbStat?.mtimeMs ?? projected.summaryModifiedMs ?? now;
+
+  return {
+    source: SOURCE,
+    sessionId: id,
+    transcriptPath: canonicalTranscriptPath(root, id),
+    title: projected.title,
+    agentName: projected.agentName,
+    parentSessionId: projected.parentSessionId,
+    subagentId: projected.subagentId,
+    cwd: projected.cwd,
+    project: projected.project,
+    harness: "unattributed",
+    status: projected.status,
+    statusUpdatedAt: projected.statusUpdatedAt,
+    isOpen,
+    surface: surfaceForRoot(root),
+    ...(hasJsonl ? {} : { transcriptPending: true }),
+    mtimeMs,
+    size: hasJsonl ? jsonlStat!.size : 0,
+  };
+}
+
+function preferDiscoveredRow(candidate: DiscoveredTranscript, existing: DiscoveredTranscript): boolean {
+  if (Boolean(candidate.isOpen) !== Boolean(existing.isOpen)) return Boolean(candidate.isOpen);
+  if (Boolean(!candidate.transcriptPending) !== Boolean(!existing.transcriptPending)) {
+    return !candidate.transcriptPending;
+  }
+  return candidate.mtimeMs > existing.mtimeMs;
+}
+
+function discover(processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
+  const now = Date.now();
+  const windowMs = resolveTailDiscoveryWindowMs(scope);
+  const limit = resolveTailDiscoveryLimit(scope);
+  const lockedIds = collectLiveProcessSessionIds(processes, SOURCE);
+  const byId = new Map<string, DiscoveredTranscript>();
+
+  for (const root of dataRoots()) {
+    const jsonlById = new Map<string, { mtimeMs: number; size: number }>();
+    const convDbById = new Map<string, { mtimeMs: number; size: number }>();
+    const candidateIds = new Set<string>();
+
+    let brainEntries;
+    try { brainEntries = readdirSync(join(root, "brain"), { withFileTypes: true }); }
+    catch (error) { brainEntries = emptyIfMissing(error); }
+    for (const entry of brainEntries) {
+      if (!entry.isDirectory() || !nativeId.test(entry.name)) continue;
+      const stat = statSync(canonicalTranscriptPath(root, entry.name), { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.size > 0) {
+        jsonlById.set(entry.name, { mtimeMs: stat.mtimeMs, size: stat.size });
+        candidateIds.add(entry.name);
+      }
+    }
+
+    let convEntries;
+    try { convEntries = readdirSync(join(root, "conversations"), { withFileTypes: true }); }
+    catch (error) { convEntries = emptyIfMissing(error); }
+    for (const entry of convEntries) {
+      if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
+      const id = basename(entry.name, ".db");
+      if (!nativeId.test(id)) continue;
+      const stat = statSync(join(root, "conversations", entry.name), { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.size > 0) {
+        convDbById.set(id, { mtimeMs: stat.mtimeMs, size: stat.size });
+        candidateIds.add(id);
+      }
+    }
+
+    const summaryById = readRootSummaries(root);
+    for (const id of summaryById.keys()) candidateIds.add(id);
+
+    const presenceDir = join(root, "presence");
+    for (const id of lockedIds) {
+      if (nativeId.test(id) && existsSync(join(presenceDir, `${id}.lock`))) {
+        candidateIds.add(id);
+      }
+    }
+
+    for (const id of candidateIds) {
+      const isOpen = lockedIds.has(id);
+      const row = buildConversationRow({
+        root,
+        id,
+        meta: summaryById.get(id),
+        jsonlStat: jsonlById.get(id) ?? null,
+        convDbStat: convDbById.get(id) ?? null,
+        isOpen,
+        now,
+      });
+      if (!row) continue;
+      if (!passesTailDiscoveryWindow({ mtimeMs: row.mtimeMs, windowMs, now, status: row.status, isOpen: row.isOpen })) {
+        continue;
+      }
+      const existing = byId.get(id);
+      if (!existing || preferDiscoveredRow(row, existing)) {
+        byId.set(id, row);
+      }
     }
   }
-  return [...byId.values()].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, limit);
+
+  return sortAndBoundDiscoveredTranscripts([...byId.values()], limit);
 }
 
 function isAntigravityProcess(command: string): boolean {
   const base = commandBasename(command).toLowerCase();
-  return base === "agy" || base === "antigravity" || (base.startsWith("language_server_") && command.toLowerCase().includes("antigravity"));
+  if (base === "agy" || base === "antigravity") return true;
+  return (base === "language_server" || base.startsWith("language_server_"))
+    && command.toLowerCase().includes("antigravity");
 }
 
 async function processes(): Promise<DiscoveredProcess[]> {
@@ -163,10 +367,21 @@ async function processes(): Promise<DiscoveredProcess[]> {
   return Promise.all(clients.map(async p => {
     const parentChain = buildParentChain(p.pid, byPid);
     const ids = held.get(p.pid);
+    const sortedIds = ids && ids.size > 0 ? [...ids].sort() : null;
     const base = commandBasename(p.command);
-    return { pid: p.pid, ppid: p.ppid, command: base.toLowerCase() === "agy" ? "agy" : base, etime: p.etime, ...processResourceFields(p),
-      cwd: await readCwd(p.pid, p.etime), harness: classifyAttribution(parentChain), parentChain, source: SOURCE,
-      nativeSessionId: ids?.size === 1 ? [...ids][0] : null };
+    return {
+      pid: p.pid,
+      ppid: p.ppid,
+      command: base.toLowerCase() === "agy" ? "agy" : base,
+      etime: p.etime,
+      ...processResourceFields(p),
+      cwd: await readCwd(p.pid, p.etime),
+      harness: classifyAttribution(parentChain),
+      parentChain,
+      source: SOURCE,
+      nativeSessionId: sortedIds?.length === 1 ? sortedIds[0]! : null,
+      nativeSessionIds: sortedIds,
+    };
   }));
 }
 
@@ -669,7 +884,10 @@ function parseLine(line: string, ctx: TailContext): ParsedTailEvents {
       const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|<ADDITIONAL_METADATA>|$)/u.exec(content);
       const rawText = (request?.[1] ?? content.split("<ADDITIONAL_METADATA>", 1)[0]).trim();
       const text = expandAntigravityQuotes(rawText, content);
-      return text ? event("user", text, { content: text }) : null;
+      if (!text) return null;
+      const prompt = classifyHarnessPrompt(SOURCE, text);
+      const row = event("user", prompt?.words ?? text, { content: text });
+      return prompt ? { ...row, prompt } : row;
     }
     case "PLANNER_RESPONSE": {
       const events = content ? [event("assistant", content, { content })] : [];
@@ -717,11 +935,27 @@ function parseLine(line: string, ctx: TailContext): ParsedTailEvents {
 export const AntigravitySource: AnyTranscriptSource = {
   name: SOURCE, discoverProcesses: processes, discoverTranscripts: discover, parseLine,
   findTranscript(id) {
-    let best: { root: string; row: DiscoveredTranscript } | null = null;
+    const trimmed = id.trim();
+    if (!nativeId.test(trimmed)) return null;
+    const now = Date.now();
+    let best: DiscoveredTranscript | null = null;
     for (const root of dataRoots()) {
-      const row = transcript(root, id);
-      if (row && (!best || row.mtimeMs > best.row.mtimeMs)) best = { root, row };
+      const jsonlStat = statSync(canonicalTranscriptPath(root, trimmed), { throwIfNoEntry: false });
+      const convDbStat = statSync(join(root, "conversations", `${trimmed}.db`), { throwIfNoEntry: false });
+      const meta = readSingleSummary(root, trimmed);
+      const row = buildConversationRow({
+        root,
+        id: trimmed,
+        meta,
+        jsonlStat: jsonlStat?.isFile() ? { mtimeMs: jsonlStat.mtimeMs, size: jsonlStat.size } : null,
+        convDbStat: convDbStat?.isFile() ? { mtimeMs: convDbStat.mtimeMs, size: convDbStat.size } : null,
+        isOpen: false,
+        now,
+      });
+      if (row && (!best || preferDiscoveredRow(row, best))) {
+        best = row;
+      }
     }
-    return best ? enrich(best.root, [best.row])[0] : null;
+    return best;
   },
 };

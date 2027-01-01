@@ -9,6 +9,7 @@ import {
   detectHostPluginState,
   normalizeSetupHost,
   parseHostSetupOptions,
+  renderHostSetupHelp,
   renderHostSetupReport,
   runHostSetup,
 } from "./host-setup.ts";
@@ -105,6 +106,7 @@ describe("scout setup <host>", () => {
                 { id: "claude", skillId: "scout", harness: "claude", target: join(home, ".claude/skills/scout/SKILL.md"), status: "installed" },
                 { id: "claude", skillId: "scout-computer", harness: "claude", target: join(home, ".claude/skills/scout-computer/SKILL.md"), status: "installed" },
                 { id: "claude", skillId: "scout-skills", harness: "claude", target: join(home, ".claude/skills/scout-skills/SKILL.md"), status: "installed" },
+                { id: "claude", skillId: "scout-swarm", harness: "claude", target: join(home, ".claude/skills/scout-swarm/SKILL.md"), status: "installed" },
               ],
             };
           },
@@ -141,7 +143,8 @@ describe("scout setup <host>", () => {
       expect(report.nextSteps).toContain("Install Claude Code plugin (slash commands / channel): scout setup claude --plugin");
 
       const rendered = renderHostSetupReport(report);
-      expect(rendered).toContain("scout, scout-computer, scout-skills");
+      expect(rendered).toContain("scout, scout-computer, scout-skills, scout-swarm");
+      expect(renderHostSetupHelp("claude")).toContain("scout, scout-computer, scout-skills, scout-swarm");
       expect(rendered).toContain("Installed scout MCP for Claude Code.");
       expect(rendered).toContain("scout setup claude --plugin");
     } finally {

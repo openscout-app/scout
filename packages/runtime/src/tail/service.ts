@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
-import { watch as fsWatch, type FSWatcher } from "node:fs";
+import { unwatchFile, watchFile } from "node:fs";
+import { TranscriptWatches } from "./transcript-files.js";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -29,13 +31,14 @@ import {
   type TailSessionUsage,
   type TailSessionUsageReply,
 } from "./session-usage.js";
-import { CodexSource } from "./codex-source.js";
+import { CodexSource, literalShellWrites } from "./codex-source.js";
 import { CursorSource } from "./cursor-source.js";
 import { DevinSource } from "./devin-source.js";
 import { GrokSource } from "./grok-source.js";
 import { KimiSource } from "./kimi-source.js";
-import { OpenCodeSource } from "./opencode-source.js";
+import { OpenCodeTailSource } from "./opencode-source.js";
 import { ManagedAgentsSource } from "./managed-agents-source.js";
+import { CodexCloudSource } from "./codex-cloud-source.js";
 import { PiSource } from "./pi-source.js";
 import { compareTailTimes, normalizedFilterSet, tailEventMatchesSessionRef, tailLineKey } from "./recent-filter.js";
 import { sessionRegistryKey } from "./registry.js";
@@ -75,6 +78,10 @@ const TAIL_MAX_FS_WATCHERS = readPositiveIntEnv(
   "OPENSCOUT_TAIL_MAX_FS_WATCHERS",
   64,
 );
+// On macOS, Bun's fs.watch can defer changes to an open Codex rollout
+// until close. Supplement FSEvents only for the busiest visible writers.
+// watchFile checks metadata; the ordinary incremental reader still owns I/O.
+const OPEN_LOG_LIMIT = process.platform === "darwin" && process.versions.bun ? 4 : 0;
 const TAIL_FS_WATCH_ENABLED = process.env.OPENSCOUT_TAIL_FS_WATCH !== "0";
 const HOT_DISCOVERY_INTERVAL_MS = readPositiveIntEnv(
   "OPENSCOUT_TAIL_HOT_DISCOVERY_INTERVAL_MS",
@@ -123,6 +130,10 @@ const SESSION_TRANSCRIPT_READ_BYTES = 8 * 1024 * 1024;
 // Keep the cold inbox scan bounded, but large enough for 12k ~1 KiB records.
 const RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES = 32 * 1024 * 1024;
 const RECENT_TRANSCRIPT_LINES_PER_FILE = 200;
+// A normal watched replay opens at most four 512 KiB windows at a time.
+// Unwatched reads can grow to 8 MiB each. A targeted scan can reach 32 MiB.
+const RECENT_WATCHED_BATCH = 4;
+const RECENT_ARCHIVE_BATCH = 2;
 const RECENT_TRANSCRIPT_MAX_FILES = readPositiveIntEnv("OPENSCOUT_TAIL_RECENT_TRANSCRIPT_MAX_FILES", 24);
 // The broker's projection reducer needs a bounded catch-up after restart, but
 // the public firehose must retain its live-only startup semantics. Reconcile a
@@ -279,7 +290,8 @@ type Watcher = {
   internalObserved: boolean;
   lastInternalEvent: TailEvent | null;
   pumpInFlight: Promise<void> | null;
-  fsWatcher: FSWatcher | null;
+  changedDuringPump?: boolean;
+  openLogListener?: () => void;
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
   /** Set for a store-backed session: the file to watch in place of the transcript path. */
   storeWatchPath?: string | null;
@@ -288,7 +300,7 @@ type Watcher = {
 };
 
 // Each source's events carry the model its session runs (see session-model.ts).
-const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeSource, PiSource, DevinSource, ManagedAgentsSource]
+const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeTailSource, PiSource, DevinSource, ManagedAgentsSource, CodexCloudSource]
   .map((source) => withSessionModels(source));
 
 const watchers = new Map<string, Watcher>(); // key = `${source}:${transcriptPath}` (one watcher per file, regardless of how many processes share it)
@@ -310,28 +322,47 @@ const knownTranscripts = new Map<string, DiscoveredTranscript>();
 const persistedObservedSessions = new Map<string, PersistedObservedSessionLifecycle>();
 const quietEventLastSeen = new Map<string, number>();
 let pollTimer: ReturnType<typeof setInterval> | null = null;
-let hotDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
-let shallowDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
-let deepDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
+let stopDiscoveryPasses: (() => void) | undefined;
 let discoveryInFlight: Promise<DiscoverySnapshot> | null = null;
 let lastDiscovery: DiscoverySnapshot | null = null;
-let activeFsWatcherCount = 0;
+let readOnlyAllDiscoveryInFlight: Promise<DiscoverySnapshot> | null = null;
+let lastReadOnlyAllDiscovery: DiscoverySnapshot | null = null;
+const READ_ONLY_ALL_DISCOVERY_CACHE_TTL_MS = 5_000;
+const fileWatches = new TranscriptWatches<Watcher>(TAIL_MAX_FS_WATCHERS, scheduleFsTriggeredPump);
+
+function watchOpenLog(watcher: Watcher, needed: boolean): void {
+  if (needed === Boolean(watcher.openLogListener)) return;
+  if (watcher.openLogListener) {
+    unwatchFile(watcher.transcriptPath, watcher.openLogListener);
+    watcher.openLogListener = undefined;
+    return;
+  }
+  const changed = () => {
+    if (watcher.openLogListener === changed) scheduleFsTriggeredPump(watcher);
+  };
+  try {
+    watchFile(watcher.transcriptPath, { persistent: false, interval: 200 }, changed);
+    watcher.openLogListener = changed;
+  } catch {
+    // A disappearing file or a watch limit must not disrupt the normal pump.
+  }
+}
 
 function detachWatcherFsWatch(watcher: Watcher): void {
+  watcher.changedDuringPump = false;
+  watchOpenLog(watcher, false);
   if (watcher.fsDebounceTimer) {
     clearTimeout(watcher.fsDebounceTimer);
     watcher.fsDebounceTimer = null;
   }
-  if (watcher.fsWatcher) {
-    const handle = watcher.fsWatcher;
-    watcher.fsWatcher = null;
-    activeFsWatcherCount = Math.max(0, activeFsWatcherCount - 1);
-    try {
-      handle.close();
-    } catch {
-      /* closing an already-closed watcher is safe to ignore */
-    }
-  }
+  fileWatches.remove(watcher);
+}
+
+// A notification can arrive after the active read captured its file size.
+// Coalesce the burst without letting a second read race the first one.
+function pumpAfterChange(watcher: Watcher): void {
+  if (watcher.pumpInFlight) watcher.changedDuringPump = true;
+  else void pumpWatcher(watcher);
 }
 
 function scheduleFsTriggeredPump(watcher: Watcher): void {
@@ -339,31 +370,13 @@ function scheduleFsTriggeredPump(watcher: Watcher): void {
   watcher.fsDebounceTimer = setTimeout(() => {
     watcher.fsDebounceTimer = null;
     if (publicSubscriberCount() === 0 && internalSubscribers.size === 0) return;
-    void pumpWatcher(watcher);
+    pumpAfterChange(watcher);
   }, TAIL_FS_WATCH_DEBOUNCE_MS);
   watcher.fsDebounceTimer.unref?.();
 }
 
 function attachWatcherFsWatch(watcher: Watcher): void {
-  if (!TAIL_FS_WATCH_ENABLED || watcher.fsWatcher) return;
-  if (activeFsWatcherCount >= TAIL_MAX_FS_WATCHERS) return;
-  try {
-    const handle = fsWatch(watcher.storeWatchPath ?? watcher.transcriptPath, { persistent: false }, (eventType) => {
-      if (eventType === "rename") {
-        // Atomic replace or rotation: close the old inode handle so the next
-        // pump or discovery pass can re-attach cleanly to the new file.
-        detachWatcherFsWatch(watcher);
-      }
-      scheduleFsTriggeredPump(watcher);
-    });
-    handle.on("error", () => {
-      detachWatcherFsWatch(watcher);
-    });
-    watcher.fsWatcher = handle;
-    activeFsWatcherCount += 1;
-  } catch {
-    // Missing file, non-file source, or EMFILE: fall back to the poll timer.
-  }
+  if (TAIL_FS_WATCH_ENABLED) fileWatches.add(watcher);
 }
 
 function reconcileFsWatchers(): void {
@@ -376,12 +389,13 @@ function reconcileFsWatchers(): void {
     right.lastObservedChangeAt - left.lastObservedChangeAt
     || right.lastKnownMtimeMs - left.lastKnownMtimeMs
   ));
-  const keep = new Set(ranked.slice(0, TAIL_MAX_FS_WATCHERS));
-  for (const watcher of watchers.values()) {
-    if (!keep.has(watcher)) detachWatcherFsWatch(watcher);
-  }
-  for (const watcher of keep) {
-    attachWatcherFsWatch(watcher);
+  fileWatches.reconcile(ranked);
+  let slots = publicSubscriberCount() ? Math.min(OPEN_LOG_LIMIT, TAIL_MAX_FS_WATCHERS) : 0;
+  const hotSince = Date.now() - INTERNAL_HOT_WATCHER_WINDOW_MS;
+  for (const watcher of ranked) {
+    const needed = slots > 0 && watcher.source.name === "codex" && watcher.lastObservedChangeAt >= hotSince;
+    watchOpenLog(watcher, needed);
+    if (needed) slots--;
   }
 }
 
@@ -431,16 +445,26 @@ function virtualPidForPath(path: string): number {
   return -((hash >>> 0) % 900_000 + 1_000);
 }
 
+function processMatchesTranscriptSession(proc: DiscoveredProcess, sessionId: string | null): boolean | undefined {
+  if (Array.isArray(proc.nativeSessionIds)) {
+    return sessionId !== null && proc.nativeSessionIds.includes(sessionId);
+  }
+  if (proc.nativeSessionId !== undefined) {
+    return proc.nativeSessionId !== null && proc.nativeSessionId === sessionId;
+  }
+  return undefined;
+}
+
 function processForTranscript(
   transcript: DiscoveredTranscript,
   processes: DiscoveredProcess[],
 ): DiscoveredProcess {
   const cwd = transcript.cwd?.trim();
-  const matches = processes.filter((proc) => proc.source === transcript.source && (
-    proc.nativeSessionId !== undefined
-      ? proc.nativeSessionId !== null && proc.nativeSessionId === transcript.sessionId
-      : cwd && proc.cwd === cwd
-  ));
+  const matches = processes.filter((proc) => {
+    if (proc.source !== transcript.source) return false;
+    const bySession = processMatchesTranscriptSession(proc, transcript.sessionId);
+    return bySession !== undefined ? bySession : Boolean(cwd && proc.cwd === cwd);
+  });
   if (matches.length > 0) return pickPrimaryProcess(matches);
 
   return {
@@ -487,6 +511,14 @@ function compactRawValue(value: unknown, depth = 0): unknown {
 function compactEventRaw(event: TailEvent): unknown {
   if (!event.raw) return event.raw;
   const raw = compactRawValue(event.raw);
+  if (event.source === "codex" && event.kind === "tool-result" &&
+      raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const record = raw as Record<string, unknown>;
+    // This field belongs to Scout. Never forward a transcript-provided hint.
+    delete record.scoutShellWrites;
+    const writes = literalShellWrites(event);
+    if (writes.length) record.scoutShellWrites = writes;
+  }
   if (
     (event.kind === "assistant" || event.kind === "user") &&
     typeof event.raw === "object" && !Array.isArray(event.raw) &&
@@ -896,7 +928,7 @@ async function transcriptStatus(
   transcript: DiscoveredTranscript,
   transcriptPath: string,
 ): Promise<TranscriptStatus | null> {
-  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  const store = await source.readStoreState?.({ ...transcript, transcriptPath });
   if (store === null) return null;
   if (store) return { size: store.size, mtimeMs: store.mtimeMs, store: true, watchPath: store.watchPath ?? null };
   const stats = await stat(transcriptPath);
@@ -910,11 +942,16 @@ async function wholeFileText(
   transcriptPath: string,
   maxBytes: number,
 ): Promise<string | null> {
-  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  const store = await source.readStoreState?.({ ...transcript, transcriptPath });
   if (store === null) return null;
   if (store) return "";
   const text = await readTranscriptText(transcriptPath, maxBytes);
   return text || null;
+}
+
+async function parseWholeFile(source: TranscriptSource, text: string, ctx: TailContext, store: boolean) {
+  if (store && source.parseStore) return source.parseStore(ctx);
+  return source.parseFile!(text, ctx);
 }
 
 async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<void> {
@@ -936,13 +973,13 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
         observeWatcherStaleness(watcher, observedAt);
         return;
       }
-      const raw = watcher.source.parseFile("", {
+      const raw = await parseWholeFile(watcher.source, "", {
         process: watcher.process,
         transcript: watcher.transcript,
         transcriptPath: watcher.transcriptPath,
         lineOffset: watcher.lineCounter,
         state: watcher.state,
-      });
+      }, true);
       if (raw === null) {
         // Store read failed transiently: leave fingerprint, offset, and
         // lastPumpAt untouched so the next tick retries without waiting.
@@ -1065,11 +1102,16 @@ function pumpWatcher(watcher: Watcher, observedAt = Date.now()): Promise<void> {
     return watcher.pumpInFlight;
   }
 
-  const request = scheduleWatcherPump(() => runWatcherPump(watcher, observedAt));
+  const request = scheduleWatcherPump(() => {
+    // Changes while waiting for a scheduler slot are already covered.
+    watcher.changedDuringPump = false;
+    return runWatcherPump(watcher, observedAt);
+  });
   watcher.pumpInFlight = request;
   void request.finally(() => {
     if (watcher.pumpInFlight === request) {
       watcher.pumpInFlight = null;
+      if (watcher.changedDuringPump) void pumpWatcher(watcher);
     }
   }).catch(() => {});
   return request;
@@ -1141,13 +1183,13 @@ async function seedTail(
       return;
     }
     try {
-      const raw = watcher.source.parseFile("", {
+      const raw = await parseWholeFile(watcher.source, "", {
         process: watcher.process,
         transcript: watcher.transcript,
         transcriptPath: watcher.transcriptPath,
         lineOffset: 0,
         state: watcher.state,
-      });
+      }, true);
       if (raw === null) {
         // Transient store contention during initial reconciliation: keep offset
         // and fingerprint uncommitted so the next pump retries as internal-only.
@@ -1548,7 +1590,6 @@ async function refreshDiscoveryPass(
           internalObserved: false,
           lastInternalEvent: null,
           pumpInFlight: null,
-          fsWatcher: null,
           fsDebounceTimer: null,
         };
         const reconcileInternal = remainingInternalReconciliations > 0;
@@ -1582,7 +1623,10 @@ async function refreshDiscoveryPass(
         // Whole-file sources may use a primary metadata file as a dependency
         // root while discovery's mtime includes sibling message/part files.
         // Force one bounded reparse when that aggregate fingerprint advances.
-        if (watcher.source.parseFile) watcher.offset = 0;
+        if (watcher.source.parseFile && !(watcher.source.parseStore
+          && watcher.lastKnownMtimeMs === transcript.mtimeMs && watcher.lastKnownSize === transcript.size)) {
+          watcher.offset = 0;
+        }
       }
       watcher.process = primary;
       watcher.transcript = transcript;
@@ -1638,16 +1682,17 @@ async function refreshDiscoveryPass(
       transcripts: allTranscripts.length,
     },
   };
-  installDiscovery(snapshot);
+  installDiscovery(snapshot, scope === "hot" && cachedProcesses.length > 0);
   return snapshot;
 }
 
 function runDiscovery(
   scope: TailDiscoveryScope,
   options: { pruneMissing: boolean } = { pruneMissing: scope !== "hot" },
+  discoverySources: readonly TranscriptSource[] = sources,
 ): Promise<DiscoverySnapshot> {
   if (discoveryInFlight) return discoveryInFlight;
-  discoveryInFlight = refreshDiscovery(scope, options)
+  discoveryInFlight = refreshDiscovery(scope, options, discoverySources)
     .finally(() => {
       discoveryInFlight = null;
     });
@@ -1661,47 +1706,85 @@ function scheduleDiscovery(
   void runDiscovery(scope, options).catch(() => {});
 }
 
+const discoveryLevels = ["hot", "shallow", "deep"] as const;
+type DiscoveryLevel = typeof discoveryLevels[number];
+type DiscoveryClock = {
+  now(): number;
+  after(ms: number, wake: () => Promise<void>): () => void;
+};
+const monotonic: DiscoveryClock = {
+  now: () => performance.now(),
+  after(ms, wake) {
+    const timer = setTimeout(() => { void wake(); }, ms);
+    return () => clearTimeout(timer);
+  },
+};
+
+/**
+ * One wakeup for the next due pass. A deeper scan covers the lighter
+ * work due at the same time. A request already in progress can return a
+ * narrower scope, so credit the pass actually completed. A failed pass
+ * waits for its next deadline rather than retrying in a tight loop.
+ */
+function scheduleDiscoveryPasses(
+  periods: Record<DiscoveryLevel, number>,
+  run: (level: DiscoveryLevel) => Promise<TailDiscoveryScope>,
+  clock: DiscoveryClock = monotonic,
+): () => void {
+  const started = clock.now();
+  const jobs = discoveryLevels.map(level => ({ level, period: periods[level], due: started + periods[level] }));
+  let cancel: (() => void) | undefined;
+  let stopped = false;
+  function arm() {
+    const next = Math.min(...jobs.map(job => job.due));
+    cancel = clock.after(Math.max(0, Math.ceil(next - clock.now())), wake);
+  }
+  async function wake() {
+    if (stopped) return;
+    cancel = undefined;
+    const now = clock.now();
+    const due = jobs.filter(job => job.due <= now).at(-1);
+    if (due) {
+      let completed: TailDiscoveryScope = due.level;
+      try { completed = await run(due.level); } catch { /* wait for the next scheduled attempt */ }
+      if (stopped) return;
+      const end = clock.now();
+      for (const job of jobs) {
+        if (job.due <= end) job.due += (Math.floor((end - job.due) / job.period) + 1) * job.period;
+        if (job.level === completed) break;
+      }
+    }
+    arm();
+  }
+  arm();
+  return () => { stopped = true; cancel?.(); };
+}
+
 function ensureLoopRunning(): void {
   if (!pollTimer) {
     pollTimer = setInterval(() => {
       void pumpWatchersForCurrentDemand();
     }, TAIL_POLL_INTERVAL_MS);
   }
-  if (!hotDiscoveryTimer) {
-    hotDiscoveryTimer = setInterval(() => {
-      void runDiscovery("hot", { pruneMissing: false }).catch(() => {});
-    }, HOT_DISCOVERY_INTERVAL_MS);
-  }
-  if (!shallowDiscoveryTimer) {
-    shallowDiscoveryTimer = setInterval(() => {
-      void runDiscovery("shallow", { pruneMissing: true }).catch(() => {});
-    }, SHALLOW_DISCOVERY_INTERVAL_MS);
-  }
-  if (!deepDiscoveryTimer) {
-    deepDiscoveryTimer = setInterval(() => {
-      void runDiscovery("deep", { pruneMissing: true }).catch(() => {});
-    }, DEEP_DISCOVERY_INTERVAL_MS);
-  }
+  stopDiscoveryPasses ??= scheduleDiscoveryPasses({
+    hot: HOT_DISCOVERY_INTERVAL_MS,
+    shallow: SHALLOW_DISCOVERY_INTERVAL_MS,
+    deep: DEEP_DISCOVERY_INTERVAL_MS,
+  }, async scope => (await runDiscovery(scope)).readStatus?.scope ?? scope);
 }
 
 function stopLoopIfIdle(): void {
-  if (publicSubscriberCount() > 0 || internalSubscribers.size > 0) return;
+  if (publicSubscriberCount() > 0) return;
+  if (internalSubscribers.size > 0) {
+    for (const watcher of watchers.values()) watchOpenLog(watcher, false);
+    return;
+  }
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
   }
-  if (hotDiscoveryTimer) {
-    clearInterval(hotDiscoveryTimer);
-    hotDiscoveryTimer = null;
-  }
-  if (shallowDiscoveryTimer) {
-    clearInterval(shallowDiscoveryTimer);
-    shallowDiscoveryTimer = null;
-  }
-  if (deepDiscoveryTimer) {
-    clearInterval(deepDiscoveryTimer);
-    deepDiscoveryTimer = null;
-  }
+  stopDiscoveryPasses?.();
+  stopDiscoveryPasses = undefined;
   for (const watcher of watchers.values()) detachWatcherFsWatch(watcher);
   watchers.clear();
   persistedObservedSessions.clear();
@@ -1726,18 +1809,146 @@ export function getCachedTailDiscovery(): DiscoverySnapshot {
   return lastDiscovery ?? emptyDiscoverySnapshot();
 }
 
+/**
+ * Read-only full inventory scan (`scope === "all"`, or explicit scope) without
+ * installing live file watchers on cold historical transcripts.
+ */
+export async function scanReadOnlyTailDiscovery(
+  scope: TailDiscoveryScope = "all",
+  options: { force?: boolean } = {},
+): Promise<DiscoverySnapshot> {
+  if (
+    scope === "all"
+    && !options.force
+    && lastReadOnlyAllDiscovery
+    && Date.now() - lastReadOnlyAllDiscovery.generatedAt <= READ_ONLY_ALL_DISCOVERY_CACHE_TTL_MS
+  ) {
+    return lastReadOnlyAllDiscovery;
+  }
+  if (scope === "all" && readOnlyAllDiscoveryInFlight) {
+    return readOnlyAllDiscoveryInFlight;
+  }
+
+  const work = withProcessListPass(async (): Promise<DiscoverySnapshot> => {
+    const allProcesses: DiscoveredProcess[] = [];
+    const byKey = new Map<string, DiscoveredTranscript>();
+    const sourceStatus: NonNullable<DiscoverySnapshot["readStatus"]>["sources"] = [];
+    const discoveryIssues: TailDiscoveryIssue[] = [];
+    const discoveryIssueKeys = new Set<string>();
+    const freshCachedProcesses = lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS
+      ? lastDiscovery.processes
+      : null;
+
+    for (const source of sources) {
+      let processesAvailability: "available" | "unavailable" | "unknown" = "available";
+      let processes: DiscoveredProcess[] = [];
+      if (freshCachedProcesses) {
+        processes = freshCachedProcesses.filter((proc) => proc.source === source.name);
+        const cachedState = lastDiscovery?.readStatus?.sources.find((s) => s.harness === source.name)?.processes;
+        processesAvailability = cachedState === "available" || cachedState === "unavailable" ? cachedState : "available";
+      } else {
+        try {
+          processes = await source.discoverProcesses();
+        } catch {
+          processes = [];
+          processesAvailability = "unavailable";
+        }
+      }
+      allProcesses.push(...processes);
+
+      let transcripts: DiscoveredTranscript[] = [];
+      let transcriptAvailability: "available" | "unavailable" | "unknown" = "unavailable";
+      try {
+        transcripts = await source.discoverTranscripts(processes, scope);
+        transcriptAvailability = source.discoveryAvailability?.() ?? "available";
+      } catch {
+        transcripts = [];
+      }
+      sourceStatus.push({ harness: source.name, availability: transcriptAvailability, processes: processesAvailability });
+
+      for (const transcript of transcripts) {
+        const sessionKey = sessionRegistryKey(transcript);
+        const prior = byKey.get(sessionKey);
+        if (transcript.source !== "cursor" && prior && prior.transcriptPath !== transcript.transcriptPath) {
+          const issueKey = `${sessionKey}\u0000${prior.transcriptPath}\u0000${transcript.transcriptPath}`;
+          if (!discoveryIssueKeys.has(issueKey)) {
+            discoveryIssueKeys.add(issueKey);
+            const kept = transcript.mtimeMs >= prior.mtimeMs ? transcript.transcriptPath : prior.transcriptPath;
+            discoveryIssues.push({
+              kind: "transcript_path_collision",
+              sessionKey,
+              message: `Session ${sessionKey} maps to multiple transcript files; using ${kept}.`,
+              transcriptPaths: [prior.transcriptPath, transcript.transcriptPath],
+            });
+          }
+        }
+        if (!prior || transcript.mtimeMs >= prior.mtimeMs) {
+          byKey.set(sessionKey, transcript);
+        }
+      }
+    }
+
+    const allTranscripts = joinSessionModels(await withPendingToolCalls(
+      joinAntigravitySessionStatus(
+        joinClaudeRegistryStatus(
+          [...byKey.values()].sort((a, b) => b.mtimeMs - a.mtimeMs),
+          await readClaudeSessionRecords().catch(() => []),
+        ),
+        await readAntigravitySessionRecords().catch(() => []),
+      ),
+    ));
+
+    let scoutManaged = 0;
+    let hudsonManaged = 0;
+    let unattributed = 0;
+    for (const proc of allProcesses) {
+      if (proc.harness === "scout-managed") scoutManaged++;
+      else if (proc.harness === "hudson-managed") hudsonManaged++;
+      else unattributed++;
+    }
+
+    const snapshot: DiscoverySnapshot = {
+      generatedAt: Date.now(),
+      readStatus: { initialized: true, scope, sources: sourceStatus },
+      processes: allProcesses,
+      transcripts: allTranscripts,
+      issues: discoveryIssues.length > 0 ? discoveryIssues : undefined,
+      totals: {
+        total: allProcesses.length,
+        scoutManaged,
+        hudsonManaged,
+        unattributed,
+        transcripts: allTranscripts.length,
+      },
+    };
+    if (scope === "all") {
+      lastReadOnlyAllDiscovery = snapshot;
+    }
+    return snapshot;
+  });
+
+  if (scope === "all") {
+    readOnlyAllDiscoveryInFlight = work.finally(() => {
+      readOnlyAllDiscoveryInFlight = null;
+    });
+    return readOnlyAllDiscoveryInFlight;
+  }
+  return work;
+}
+
 export async function getTailDiscovery(
   options: boolean | TailDiscoveryOptions = false,
 ): Promise<DiscoverySnapshot> {
-  const { force, scope } = normalizeTailDiscoveryOptions(options);
-  const discoveryScope: TailDiscoveryScope = scope ?? (force ? "deep" : "shallow");
-  if (force) {
-    scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
-    return lastDiscovery ?? emptyDiscoverySnapshot();
+  const { force, scope, joinRefresh } = normalizeTailDiscoveryOptions(options);
+  if (scope === "all") {
+    return scanReadOnlyTailDiscovery("all", { force });
   }
-  if (lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS) {
+  const discoveryScope: TailDiscoveryScope = scope ?? (force ? "deep" : "shallow");
+  if (joinRefresh && discoveryInFlight) return discoveryInFlight;
+  if (!force && lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS) {
     return lastDiscovery;
   }
+  if (joinRefresh) return runDiscovery(discoveryScope);
   scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
   return lastDiscovery ?? emptyDiscoverySnapshot();
 }
@@ -1828,12 +2039,17 @@ export function subscribeTailInternal(handler: InternalSubscriber): () => void {
 
 /** What the tail holds, for the memory guard's snapshot. Counts only: cheap enough to read under pressure. */
 export function tailMemoryStats() {
-  let emittedIds = 0, carryChars = 0, sessionEvents = 0;
-  for (const watcher of watchers.values()) { emittedIds += watcher.emittedEventIds.size; carryChars += watcher.carry.length; }
+  let emittedIds = 0, carryChars = 0, sessionEvents = 0, openLogWatchers = 0;
+  for (const watcher of watchers.values()) {
+    emittedIds += watcher.emittedEventIds.size;
+    carryChars += watcher.carry.length;
+    if (watcher.openLogListener) openLogWatchers++;
+  }
   for (const bucket of perSessionBuffer.values()) sessionEvents += bucket.length;
   return {
     watchers: watchers.size,
-    fsWatchers: activeFsWatcherCount,
+    fsWatchers: fileWatches.size,
+    openLogWatchers,
     knownTranscripts: knownTranscripts.size,
     emittedIds,
     carryChars,
@@ -1890,10 +2106,16 @@ export function nudgeTailWatcher(sessionIdOrPath: string): boolean {
     ) {
       matched = true;
       attachWatcherFsWatch(watcher);
-      void pumpWatcher(watcher);
+      pumpAfterChange(watcher);
     }
   }
   return matched;
+}
+
+// Key exact reads to the last publication, even if its source timestamp
+// predates a buffered event. A busy sibling must not churn this session.
+export function latestTailSessionEventId(sessionId: string): string | undefined {
+  return perSessionBuffer.get(sessionId)?.at(-1)?.id;
 }
 
 export function snapshotRecentEvents(limit = 500): TailEvent[] {
@@ -1933,7 +2155,6 @@ async function installWatcherForTest(input: {
     internalObserved: false,
     lastInternalEvent: null,
     pumpInFlight: null,
-    fsWatcher: null,
     fsDebounceTimer: null,
   };
   await seedTail(watcher, { reconcileInternal: input.reconcileInternal === true });
@@ -1945,9 +2166,15 @@ async function installWatcherForTest(input: {
 }
 
 export const __testing = {
+  scheduleDiscoveryPasses,
   redactTailEvent,
   installDiscovery,
-  resetDiscovery: () => installDiscovery(null),
+  resetDiscovery: () => {
+    lastReadOnlyAllDiscovery = null;
+    installDiscovery(null);
+  },
+  runDiscovery: (testSources: readonly TranscriptSource[]) =>
+    runDiscovery("shallow", { pruneMissing: false }, testSources),
   refreshDiscovery: (
     testSources: readonly TranscriptSource[],
     scope: TailDiscoveryScope = "hot",
@@ -2021,7 +2248,7 @@ export const __testing = {
     knownTranscripts.clear();
     persistedObservedSessions.clear();
   },
-  fsWatcherCount: () => activeFsWatcherCount,
+  fsWatcherCount: () => fileWatches.size,
   reconcileFsWatchers,
   watcherCount: () => watchers.size,
   watcherInternalObserved: (sessionKey: string) => watchers.get(sessionKey)?.internalObserved,
@@ -2120,50 +2347,65 @@ async function memoizedTranscriptReplay(
   variant: string,
   load: (kept: KeptReplay | null) => Promise<TailEvent[] | TranscriptReplay | null>,
   dependency?: TranscriptReplayDependencyFingerprint,
+  skipActiveGrace = false,
 ): Promise<TailEvent[]> {
   const cacheKey = `${transcriptPath}\u0000${variant}`;
-  const inFlight = transcriptReplayInFlight.get(cacheKey);
-  if (inFlight) return [...await inFlight];
-  let stats: Stats;
+  let inFlight = transcriptReplayInFlight.get(cacheKey);
+  while (inFlight) {
+    if (!skipActiveGrace) return [...await inFlight];
+    // The other reader may have used the old copy or started before
+    // observation resumed. Recheck the fingerprint after it finishes.
+    await inFlight;
+    inFlight = transcriptReplayInFlight.get(cacheKey);
+  }
+  // Claim the read before stat yields. Otherwise two requests can both miss
+  // the memo and start loading the same transcript.
+  const promise = read();
+  transcriptReplayInFlight.set(cacheKey, promise);
   try {
-    stats = await stat(transcriptPath);
-  } catch {
-    forgetTranscriptReplay(cacheKey);
-    return [];
+    return [...await promise];
+  } finally {
+    if (transcriptReplayInFlight.get(cacheKey) === promise) transcriptReplayInFlight.delete(cacheKey);
   }
-  const fingerprint = [
-    stats.size,
-    stats.mtimeMs,
-    dependency?.size ?? "",
-    dependency?.mtimeMs ?? "",
-  ].join(":");
-  const effectiveMtimeMs = Math.max(stats.mtimeMs, dependency?.mtimeMs ?? 0);
-  const cached = transcriptReplayMemo.get(cacheKey);
-  const unchanged = cached && cached.fingerprint === fingerprint;
-  if (unchanged) {
-    cached.staleSinceMs = undefined;
-    return [...cached.events];
-  }
-  const now = Date.now();
-  if (cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
-    cached.staleSinceMs ??= now;
-    if (now - cached.staleSinceMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
-      return [...cached.events];
+
+  async function read(): Promise<TailEvent[]> {
+    let stats: Stats;
+    try {
+      stats = await stat(transcriptPath);
+    } catch {
+      forgetTranscriptReplay(cacheKey);
+      return [];
     }
-  }
-  const promise = (async () => {
+    const fingerprint = [
+      stats.size,
+      stats.mtimeMs,
+      dependency?.size ?? "",
+      dependency?.mtimeMs ?? "",
+    ].join(":");
+    const effectiveMtimeMs = Math.max(stats.mtimeMs, dependency?.mtimeMs ?? 0);
+    const cached = transcriptReplayMemo.get(cacheKey);
+    const unchanged = cached && cached.fingerprint === fingerprint;
+    if (unchanged) {
+      cached.staleSinceMs = undefined;
+      return cached.events;
+    }
+    const now = Date.now();
+    if (!skipActiveGrace && cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
+      cached.staleSinceMs ??= now;
+      if (now - cached.staleSinceMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
+        return cached.events;
+      }
+    }
     const loaded = await load(cached?.kept ?? null);
     if (loaded === null) {
       // Never cache an unavailable read against this fingerprint; serve prior
       // cached events if available so a transient store lock self-heals next read.
-      return cached ? [...cached.events] : [];
+      return cached?.events ?? [];
     }
     const { events, kept } = Array.isArray(loaded) ? { events: loaded, kept: null } : loaded;
     rememberTranscriptReplay(cacheKey, { events: [...events], fingerprint, kept });
     return events;
-  })().finally(() => transcriptReplayInFlight.delete(cacheKey));
-  transcriptReplayInFlight.set(cacheKey, promise);
-  return [...await promise];
+  }
 }
 
 // Replayed events carry the process and workspace discovered for this read.
@@ -2173,24 +2415,23 @@ function replayContextKey(transcript: DiscoveredTranscript, process: DiscoveredP
     process.cwd, transcript.cwd, transcript.project, transcript.harness]);
 }
 
-async function appendWatcherTranscriptEvents(
-  events: TailEvent[],
-  seenEvents: Set<string>,
+async function readWatcherTranscriptEvents(
   watcher: Watcher,
   options?: {
+    skipActiveGrace?: boolean;
     perTranscriptLineLimit?: number;
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
   },
-): Promise<void> {
+): Promise<TailEvent[]> {
   const { source, transcript, process, transcriptPath } = watcher;
   if (source.parseFile) {
     const readBytes = options?.kinds?.size
       ? RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES
       : RECENT_TRANSCRIPT_READ_BYTES;
-    const store = source.readStoreState?.(transcript);
-    if (store === null) return;
-    const parsed = await memoizedTranscriptReplay(
+    const store = await source.readStoreState?.(transcript);
+    if (store === null) return [];
+    return memoizedTranscriptReplay(
       transcriptPath,
       `recent:file:${source.name}:${replayContextKey(transcript, process)}:${readBytes}:${[...(options?.kinds ?? [])].sort().join(",")}`,
       async () => {
@@ -2198,28 +2439,24 @@ async function appendWatcherTranscriptEvents(
           ? ""
           : await wholeFileText(source, transcript, transcriptPath, readBytes);
         if (text === null) return null;
-        const raw = source.parseFile!(text, {
+        const raw = await parseWholeFile(source, text, {
           process,
           transcript,
           transcriptPath,
           lineOffset: 0,
           state: {},
-        });
+        }, store !== undefined);
         if (raw === null) return null;
         return parsedEventsToArray(raw);
       },
       store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs },
+      options?.skipActiveGrace,
     );
-    for (const event of parsed) {
-      if (options?.kinds?.size && !options.kinds.has(event.kind)) continue;
-      rememberTranscriptEvent(events, seenEvents, event);
-    }
-    return;
   }
 
   const lineLimit = options?.perTranscriptLineLimit ?? RECENT_TRANSCRIPT_LINES_PER_FILE;
   const kindKey = [...(options?.kinds ?? [])].sort().join(",");
-  const parsed = await memoizedTranscriptReplay(
+  return memoizedTranscriptReplay(
     transcriptPath,
     `recent:lines:${source.name}:${replayContextKey(transcript, process)}:${lineLimit}:${RECENT_TRANSCRIPT_READ_BYTES}:${kindKey}:${options?.kindQuota ?? ""}`,
     (kept) => replayTranscript({
@@ -2241,18 +2478,29 @@ async function appendWatcherTranscriptEvents(
       kindQuota: options?.kindQuota,
       compact: (event) => compactEvent(event),
     }, kept),
+    undefined,
+    options?.skipActiveGrace,
   );
-  for (const event of parsed) {
-    if (options?.kinds?.size && !options.kinds.has(event.kind)) continue;
-    // Antigravity numbers native steps independently of the reader offset.
-    const eventKey = source.name === AntigravitySource.name ? event.id : [
-      event.source,
-      event.sessionId,
-      event.kind,
-      event.summary,
-    ].join("\u0000");
-    rememberTranscriptEvent(events, seenEvents, event, eventKey);
+}
+
+type RecentTranscriptRead = {
+  transcript: DiscoveredTranscript;
+  read: () => Promise<TailEvent[]>;
+  groupLines?: boolean;
+};
+
+// Child logs can contain events stamped with their parent's session ID.
+// Those parsers inherit a shared model, so even parsing must stay ordered.
+function independentReads(reads: RecentTranscriptRead[], start: number, width: number) {
+  const sessions = new Set<string | null>();
+  let end = start;
+  for (; end < reads.length && end < start + width; end++) {
+    const { sessionId, parentSessionId } = reads[end]!.transcript;
+    if (sessions.has(sessionId) || (parentSessionId && sessions.has(parentSessionId))) break;
+    sessions.add(sessionId);
+    if (parentSessionId) sessions.add(parentSessionId);
   }
+  return reads.slice(start, end);
 }
 
 export async function readRecentTranscriptEvents(
@@ -2263,6 +2511,10 @@ export async function readRecentTranscriptEvents(
     perTranscriptLineLimit?: number;
     kinds?: TailEventKind[];
     perTranscriptKindLimit?: number;
+    /** A one-shot seed cannot wait for the next poll to notice new lines. */
+    skipActiveGrace?: boolean;
+    /** The session summary selects a fair slice before global recency can discard quiet logs. */
+    selectWindow?: (oldestFirst: TailEvent[], limit: number) => TailEvent[];
     accepts?: (event: TailEvent) => boolean;
     since?: number;
   },
@@ -2299,23 +2551,28 @@ export async function readRecentTranscriptEvents(
     .sort((left, right) => right.transcript.mtimeMs - left.transcript.mtimeMs)
     .slice(0, transcriptReadLimit);
 
+  const reads: RecentTranscriptRead[] = [];
   for (const watcher of activeWatchers) {
     seenSessionKeys.add(sessionRegistryKey(watcher.transcript));
-    await appendWatcherTranscriptEvents(events, seenEvents, watcher, {
-      perTranscriptLineLimit: lineLimit,
-      kinds,
-      kindQuota,
+    reads.push({
+      transcript: watcher.transcript,
+      read: () => readWatcherTranscriptEvents(watcher, {
+        perTranscriptLineLimit: lineLimit, kinds, kindQuota, skipActiveGrace: options?.skipActiveGrace,
+      }),
+      // Antigravity numbers native steps independently of the reader offset.
+      groupLines: !watcher.source.parseFile && watcher.source.name !== AntigravitySource.name,
     });
   }
 
   // Replay discovered transcripts that are not actively watched — Claude/Codex
   // archives often have no live watcher while Grok floods the firehose buffer.
-  if (options?.discovery?.transcripts?.length) {
-    const discoveryTranscripts = [...options.discovery.transcripts]
+  const discovery = options?.discovery;
+  if (discovery?.transcripts?.length) {
+    const discoveryTranscripts = [...discovery.transcripts]
       .filter((transcript) => (
         (!sourceFilter || sourceFilter.has(transcript.source))
         && !seenSessionKeys.has(sessionRegistryKey(transcript))
-        && (options.since === undefined || transcript.mtimeMs >= options.since)
+        && (options?.since === undefined || transcript.mtimeMs >= options.since)
       ))
       .sort((left, right) => right.mtimeMs - left.mtimeMs)
       .slice(0, Math.max(0, transcriptReadLimit - activeWatchers.length));
@@ -2324,31 +2581,45 @@ export async function readRecentTranscriptEvents(
       const sessionKey = sessionRegistryKey(transcript);
       if (seenSessionKeys.has(sessionKey)) continue;
       seenSessionKeys.add(sessionKey);
-      const parsed = await parseTranscriptSessionEvents(
+      reads.push({
         transcript,
-        options.discovery.processes,
-        lineLimit,
-        {
+        read: () => parseTranscriptSessionEvents(transcript, discovery.processes, lineLimit, {
           kinds,
           kindQuota,
           initialReadBytes: RECENT_TRANSCRIPT_READ_BYTES,
-          accepts: options.accepts,
-        },
-      );
-      for (const event of parsed) {
-        rememberTranscriptEvent(events, seenEvents, event);
-      }
+          skipActiveGrace: options?.skipActiveGrace,
+          accepts: options?.accepts,
+        }),
+      });
     }
   }
 
-  return events
-    .filter((event) => (
-      (!kinds || kinds.has(event.kind))
-      && (options?.since === undefined || event.ts >= options.since)
-      && (!options?.accepts || options.accepts(event))
-    ))
-    .sort((left, right) => compareTailTimes(right, left))
-    .slice(0, limit);
+  // Overlap file waits, then fold each batch in discovery order. Completion
+  // order must not decide duplicate winners or the order of timestamp ties.
+  const serial = kinds !== null || options?.accepts !== undefined;
+  for (let i = 0; i < reads.length;) {
+    const watched = activeWatchers.length - i;
+    const width = serial ? 1 : watched > 0 ? Math.min(watched, RECENT_WATCHED_BATCH) : RECENT_ARCHIVE_BATCH;
+    const batch = independentReads(reads, i, width);
+    const results = await Promise.all(batch.map(({ read }) => read()));
+    for (const [index, parsed] of results.entries()) {
+      for (const event of parsed) {
+        if (kinds && !kinds.has(event.kind)) continue;
+        const key = batch[index]!.groupLines
+          ? [event.source, event.sessionId, event.kind, event.summary].join("\u0000")
+          : undefined;
+        rememberTranscriptEvent(events, seenEvents, event, key);
+      }
+    }
+    i += batch.length;
+  }
+
+  const eligible = events.filter(event =>
+    (!kinds || kinds.has(event.kind))
+    && (options?.since === undefined || event.ts >= options.since)
+    && (!options?.accepts || options.accepts(event)));
+  if (options?.selectWindow) return options.selectWindow(eligible.sort(compareTailTimes), limit).reverse();
+  return eligible.sort((left, right) => compareTailTimes(right, left)).slice(0, limit);
 }
 
 function normalizeTailSessionRef(value: string | null | undefined): string | null {
@@ -2373,8 +2644,24 @@ function transcriptMatchesSessionRef(
 let usageAliases: Map<string, DiscoveredTranscript> | null | undefined;
 let usageLookupSeen = false;
 
-function installDiscovery(snapshot: DiscoverySnapshot | null): void {
+let discoveryToken: string | null = null;
+let processesScannedAt = -Infinity;
+
+/** Report a fresh committed inventory, never an empty warmup, a previous
+ * generation or progress on a socket. Hot passes may reuse processes until
+ * the next shallow census. Do not let a stalled census appear healthy. */
+export function tailDiscoveryRevision(snapshot = lastDiscovery): string | null {
+  if (!snapshot || snapshot !== lastDiscovery || !snapshot.readStatus?.initialized) return null;
+  const now = Date.now();
+  if (now - snapshot.generatedAt > DISCOVERY_CACHE_MAX_AGE_MS
+      || now - processesScannedAt > SHALLOW_DISCOVERY_INTERVAL_MS) return null;
+  return discoveryToken;
+}
+
+function installDiscovery(snapshot: DiscoverySnapshot | null, reusedProcesses = false): void {
   lastDiscovery = snapshot;
+  discoveryToken = snapshot ? randomUUID() : null;
+  if (!reusedProcesses) processesScannedAt = snapshot?.generatedAt ?? -Infinity;
   usageAliases = undefined;
   usageLookupSeen = false;
 }
@@ -2441,6 +2728,7 @@ async function parseTranscriptSessionEvents(
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
     initialReadBytes?: number;
+    skipActiveGrace?: boolean;
     accepts?: (event: TailEvent) => boolean;
   },
 ): Promise<TailEvent[]> {
@@ -2464,7 +2752,7 @@ async function parseTranscriptSessionEvents(
     ? `session:file:${source.name}:${replayContextKey(transcript, process)}:${maxReadBytes}:${kindKey}`
     : `session:lines:${source.name}:${replayContextKey(transcript, process)}:${lineBudget}:${maxReadBytes}:${kindKey}:${options?.kindQuota ?? ""}`;
 
-  const store = source.parseFile ? source.readStoreState?.(transcript) : undefined;
+  const store = source.parseFile ? await source.readStoreState?.(transcript) : undefined;
   if (store === null) return [];
   const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async (kept) => {
     if (source.parseFile) {
@@ -2472,7 +2760,7 @@ async function parseTranscriptSessionEvents(
         ? ""
         : await wholeFileText(source, transcript, transcript.transcriptPath, maxReadBytes);
       if (text === null) return null;
-      const raw = source.parseFile(text, ctxBase);
+      const raw = await parseWholeFile(source, text, ctxBase, store !== undefined);
       if (raw === null) return null;
       return parsedEventsToArray(raw)
         .map(redactTailEvent);
@@ -2488,7 +2776,7 @@ async function parseTranscriptSessionEvents(
       kindQuota: options?.kindQuota,
       compact: (event) => compactEvent(event),
     }, kept);
-  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
+  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined, options?.skipActiveGrace);
 
   return parsed
     .filter((event) => (!options?.kinds?.size || options.kinds.has(event.kind)) && (!options?.accepts || options.accepts(event)))

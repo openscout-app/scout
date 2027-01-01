@@ -16,6 +16,7 @@ import {
   MAX_PEER_AGENT_SNAPSHOT_BYTES,
   PeerAgentSnapshotTooLargeError,
   type MeshMessageBundle,
+  PeerRejectedError,
   PeerUnreachableError,
 } from "./mesh-forwarding.js";
 import { createMeshPeerFetch } from "./mesh-peer-client.js";
@@ -212,6 +213,25 @@ test("forwardMeshMessage uses the injected signed and pinned peer client", async
     path: "/v1/mesh/messages",
     method: "POST",
   }]);
+});
+
+test("a refused forward says what the peer answered, and names a proxy page instead of quoting it", async () => {
+  const refused = async (response: Response): Promise<PeerRejectedError> => {
+    const error = await forwardMeshMessage("https://peer-a.tailnet.example:43110", makeBundle(), { peerFetch: async () => response })
+      .catch((caught) => caught);
+    expect(error).toBeInstanceOf(PeerRejectedError);
+    return error;
+  };
+  for (const status of [400, 409, 422]) {
+    const error = await refused(Response.json({ error: "invalid_bundle", detail: `unknown field, key sk-${"a1B2".repeat(10)}` }, { status }));
+    expect(error.message).toStartWith(`peer broker rejected request: ${status}`);
+    expect(error.message).toContain("(invalid_bundle: unknown field");
+    expect(error.message).not.toContain("a1B2a1B2");
+    expect(error.retryable).toBe(false);
+  }
+  const proxy = await refused(new Response("<html><body>proxy-internal</body></html>", { status: 502, statusText: "Bad Gateway" }));
+  expect(proxy.message).toBe("peer broker rejected request: 502 Bad Gateway (the answer was an HTML page, not a Scout error)");
+  expect(proxy.retryable).toBe(true);
 });
 
 const servers = new Set<ReturnType<typeof Bun.serve>>();

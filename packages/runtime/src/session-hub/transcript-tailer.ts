@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
-import { classifyHarnessPrompt, codexTaskCompleteError } from "@openscout/agent-sessions";
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
+import { classifyHarnessPrompt, codexTaskCompleteError, promptRequestText } from "@openscout/agent-sessions";
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
 import {
@@ -17,6 +18,8 @@ export interface TranscriptTailOptions {
   projectRoot?: string;
   now?: () => number;
   maxReadBytes?: number;
+  /** A single-session grant must not follow rotation or rewind on truncation. */
+  pinned?: { dev: number; ino: number; startOffset: number };
 }
 
 export interface TranscriptTailResult {
@@ -24,6 +27,8 @@ export interface TranscriptTailResult {
   candidatePaths: string[];
   bytesRead: number;
   nextOffset: number;
+  /** Offset after the last whole line read. A reader that starts again from an offset resumes here. */
+  completeOffset?: number;
 }
 
 interface CodexUserPairEntry {
@@ -102,6 +107,26 @@ function extractTextFromContent(content: unknown): string {
   return parts.join("\n").trim();
 }
 
+function extractSafeToolSummary(input: unknown): { filePath?: string; command?: string } {
+  if (!isRecord(input)) return {};
+  const rawPath =
+    typeof input.file_path === "string" ? input.file_path
+    : typeof input.filePath === "string" ? input.filePath
+    : typeof input.path === "string" ? input.path
+    : typeof input.notebook_path === "string" ? input.notebook_path
+    : undefined;
+  const rawCmd =
+    typeof input.command === "string" ? input.command
+    : typeof input.cmd === "string" ? input.cmd
+    : typeof input.pattern === "string" ? input.pattern
+    : typeof input.query === "string" ? input.query
+    : undefined;
+  const out: { filePath?: string; command?: string } = {};
+  if (rawPath && rawPath.trim()) out.filePath = truncateText(rawPath.trim(), 200);
+  if (rawCmd && rawCmd.trim()) out.command = truncateText(rawCmd.trim().split("\n")[0]!.trim(), 160);
+  return out;
+}
+
 function parseClaudeLine(
   record: Record<string, unknown>,
   lineKey: string,
@@ -115,6 +140,7 @@ function parseClaudeLine(
   const baseKey = typeof record.uuid === "string" && record.uuid.trim() ? record.uuid.trim() : lineKey;
   const message = isRecord(record.message) ? record.message : null;
   const turnId = typeof record.parentUuid === "string" ? record.parentUuid : null;
+  const gitBranch = typeof record.gitBranch === "string" && record.gitBranch.trim() ? record.gitBranch.trim() : undefined;
 
   if (type === "assistant" && message) {
     const content = message.content;
@@ -128,18 +154,22 @@ function parseClaudeLine(
           text: truncateText(text, MAX_TEXT_CHARS),
           ...(typeof message.id === "string" ? { messageId: message.id } : {}),
           ...(typeof message.model === "string" ? { model: message.model } : {}),
+          ...(gitBranch ? { gitBranch } : {}),
         },
         at,
       });
     }
 
+    let hasToolUse = false;
     if (Array.isArray(content)) {
       let toolIndex = 0;
       for (const block of content) {
         if (!isRecord(block) || block.type !== "tool_use") continue;
+        hasToolUse = true;
         const toolName = typeof block.name === "string" ? block.name : "unknown";
         const toolUseId = typeof block.id === "string" ? block.id : `${baseKey}:tool:${toolIndex}`;
         const touched = extractCandidatePathsFromToolData(block.input, options.projectRoot);
+        const toolSummary = extractSafeToolSummary(block.input);
         candidatePaths.push(...touched);
         events.push({
           eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "tool.start", toolUseId]),
@@ -148,6 +178,7 @@ function parseClaudeLine(
           payload: {
             toolName,
             toolUseId,
+            ...toolSummary,
             ...(touched.length > 0 ? { candidatePaths: touched } : {}),
           },
           at,
@@ -155,6 +186,31 @@ function parseClaudeLine(
         toolIndex += 1;
       }
     }
+
+    if (text && !hasToolUse && message.stop_reason === "end_turn") {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.done"]),
+        kind: "turn.done",
+        turnId,
+        payload: { reason: "end_turn" },
+        at,
+      });
+    }
+    return { events, candidatePaths };
+  }
+
+  if (
+    type === "result"
+    || (type === "system" && (record.subtype === "turn_duration" || record.subtype === "stop_hook_summary"))
+  ) {
+    const reason = type === "system" && typeof record.subtype === "string" ? record.subtype : "result";
+    events.push({
+      eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.done"]),
+      kind: "turn.done",
+      turnId,
+      payload: { reason },
+      at,
+    });
     return { events, candidatePaths };
   }
 
@@ -186,29 +242,24 @@ function parseClaudeLine(
         });
         resultIndex += 1;
       }
-      if (!hasToolResult) {
-        const text = extractTextFromContent(content);
-        if (text) {
-          events.push({
-            eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
-            kind: "turn.user",
-            turnId,
-            payload: { text: truncateText(text, MAX_TEXT_CHARS) },
-            at,
-          });
-        }
-      }
-    } else {
-      const text = extractTextFromContent(content);
-      if (text) {
-        events.push({
-          eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
-          kind: "turn.user",
-          turnId,
-          payload: { text: truncateText(text, MAX_TEXT_CHARS) },
-          at,
-        });
-      }
+      if (hasToolResult) return { events, candidatePaths };
+    }
+    const raw = extractTextFromContent(content);
+    // Share reads pass a file pin; the live hub tail does not. Both are
+    // user-facing, so Claude Code's wrappers come out of either one.
+    const classified = classifyHarnessPrompt(options.harness, raw, { meta: record.isMeta === true });
+    const text = !classified ? raw : options.pinned ? classified.words : promptRequestText(classified);
+    if (text && !classified?.harnessOnly) {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
+        kind: "turn.user",
+        turnId,
+        payload: {
+          text: truncateText(text, MAX_TEXT_CHARS),
+          ...(gitBranch ? { gitBranch } : {}),
+        },
+        at,
+      });
     }
   }
 
@@ -258,6 +309,13 @@ function consumeCodexUserMessage(
   return text;
 }
 
+// Compaction can append pre-grant history as a fresh synthetic user message.
+function syntheticRecord(record: Record<string, unknown>): boolean {
+  return Boolean(record.isCompactSummary || record.isMeta || record.isSidechain ||
+    record.is_compact_summary || record.is_compaction_summary ||
+    record.type === "compacted" || record.type === "compaction_summary");
+}
+
 function parseCodexLine(
   record: Record<string, unknown>,
   lineKey: string,
@@ -275,12 +333,21 @@ function parseCodexLine(
   const payloadType = typeof payload.type === "string" ? payload.type : "";
   const turnId = typeof payload.turn_id === "string" ? payload.turn_id : null;
 
+  if (options.pinned) {
+    const text = payloadType === "message" ? extractTextFromContent(payload.content) : payload.message;
+    if (typeof text === "string" && /^\s*Another language model started to solve this problem and produced a summary/i.test(text)) {
+      return { events, candidatePaths };
+    }
+  }
+
   if (topType === "response_item") {
     if (payloadType === "message") {
       const role = typeof payload.role === "string" ? payload.role : "";
-      const text = extractTextFromContent(payload.content);
-      if (text && role === "assistant") {
+      const raw = extractTextFromContent(payload.content);
+      if (raw && role === "assistant") {
         state.codexPendingUserPairs = [];
+        const { text } = projectCodexAssistantText(raw);
+        if (!text) return { events, candidatePaths };
         events.push({
           eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.assistant"]),
           kind: "turn.assistant",
@@ -288,9 +355,9 @@ function parseCodexLine(
           payload: { text: truncateText(text, MAX_TEXT_CHARS) },
           at,
         });
-      } else if (text && role === "user") {
+      } else if (raw && role === "user") {
         const nativeId = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : null;
-        const operatorText = consumeCodexUserMessage(state, "response_item", text, nativeId);
+        const operatorText = consumeCodexUserMessage(state, "response_item", raw, nativeId);
         if (operatorText) {
           events.push({
             eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
@@ -306,6 +373,7 @@ function parseCodexLine(
       const toolUseId = typeof payload.call_id === "string" ? payload.call_id : lineKey;
       const parsedArgs = parseMaybeJson(payload.arguments ?? payload.input);
       const touched = extractCandidatePathsFromToolData(parsedArgs, options.projectRoot);
+      const toolSummary = extractSafeToolSummary(parsedArgs);
       candidatePaths.push(...touched);
       events.push({
         eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "tool.start", toolUseId]),
@@ -314,6 +382,7 @@ function parseCodexLine(
         payload: {
           toolName,
           toolUseId,
+          ...toolSummary,
           ...(touched.length > 0 ? { candidatePaths: touched } : {}),
         },
         at,
@@ -348,11 +417,13 @@ function parseCodexLine(
       state.codexPendingUserPairs = [];
     } else if (payloadType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
       state.codexPendingUserPairs = [];
+      const { text } = projectCodexAssistantText(payload.message);
+      if (!text) return { events, candidatePaths };
       events.push({
         eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.assistant"]),
         kind: "turn.assistant",
         turnId,
-        payload: { text: truncateText(payload.message.trim(), MAX_TEXT_CHARS) },
+        payload: { text: truncateText(text, MAX_TEXT_CHARS) },
         at,
       });
     } else if (payloadType === "user_message" && typeof payload.message === "string" && payload.message.trim()) {
@@ -411,17 +482,23 @@ export class TranscriptTailer {
     try {
       fileStats = await stat(filePath);
     } catch {
+      if (options.pinned) throw new Error("Shared transcript unavailable");
       return { events: [], candidatePaths: [], bytesRead: 0, nextOffset: this.getOffset(filePath) };
     }
 
     if (!fileStats.isFile()) {
+      if (options.pinned) throw new Error("Shared transcript unavailable");
       return { events: [], candidatePaths: [], bytesRead: 0, nextOffset: this.getOffset(filePath) };
     }
 
     let state = this.states.get(filePath);
+    const pin = options.pinned;
+    if (pin && (fileStats.dev !== pin.dev || fileStats.ino !== pin.ino || fileStats.size < (state?.offset ?? pin.startOffset))) {
+      throw new Error("Shared transcript changed");
+    }
     if (!state) {
       state = {
-        offset: 0,
+        offset: pin?.startOffset ?? 0,
         inode: fileStats.ino,
         partialLine: "",
         seenEventIds: new Set<string>(),
@@ -449,6 +526,12 @@ export class TranscriptTailer {
     const handle = await open(filePath, "r");
     let bytesRead = 0;
     try {
+      if (pin) {
+        const opened = await handle.stat();
+        if (opened.dev !== pin.dev || opened.ino !== pin.ino || opened.size < startOffset) {
+          throw new Error("Shared transcript changed during open");
+        }
+      }
       const readResult = await handle.read(buffer, 0, toRead, startOffset);
       bytesRead = readResult.bytesRead;
     } finally {
@@ -484,6 +567,14 @@ export class TranscriptTailer {
       }
       if (!isRecord(parsed)) continue;
 
+      if (pin) {
+        if (syntheticRecord(parsed) || (isRecord(parsed.payload) && syntheticRecord(parsed.payload))) continue;
+        const id = parsed.sessionId ?? parsed.session_id;
+        if (id !== undefined && id !== options.sessionId) continue;
+        if (parsed.type === "session_meta" && isRecord(parsed.payload) && parsed.payload.id !== options.sessionId) {
+          throw new Error("Shared transcript identity mismatch");
+        }
+      }
       const extracted = usesCodexTranscriptFormat(options.harness)
         ? parseCodexLine(parsed, lineKey, options, now, state)
         : parseClaudeLine(parsed, lineKey, options, now);
@@ -507,6 +598,7 @@ export class TranscriptTailer {
       candidatePaths: [...candidatePaths],
       bytesRead,
       nextOffset: state.offset,
+      completeOffset: startOffset + buffer.subarray(0, bytesRead).lastIndexOf(0x0a) + 1,
     };
   }
 }

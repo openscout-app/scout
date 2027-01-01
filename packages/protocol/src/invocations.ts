@@ -172,9 +172,10 @@ export interface FlightRecord {
   sessionId?: ScoutId;
 }
 
-export type FlightWaitingOnKind = "permission" | "question" | "review";
-export const FLIGHT_WAITING_ON_KINDS: readonly FlightWaitingOnKind[] = ["permission", "question", "review"];
+export type FlightWaitingOnKind = "permission" | "question" | "review" | "auth";
+export const FLIGHT_WAITING_ON_KINDS: readonly FlightWaitingOnKind[] = ["permission", "question", "review", "auth"];
 export const FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH = 500;
+const FLIGHT_WAITING_ON_URL_MAX_LENGTH = 2048;
 
 /** What a reply says it is blocked on. */
 export interface ReplyWaitingOn {
@@ -182,6 +183,8 @@ export interface ReplyWaitingOn {
   summary: string;
   /** The record that unblocks the work: a permission request, question, or task ref. */
   requestRef?: ScoutId;
+  /** Optional safe sign-in or approval URL the orchestrator can hand to the operator. */
+  actionUrl?: string;
 }
 
 /** What a waiting flight is blocked on. */
@@ -191,13 +194,52 @@ export interface FlightWaitingOn extends ReplyWaitingOn {
   replyMessageId?: ScoutId;
 }
 
+/** Parameter names, lowercased and without separators, whose value signs someone in. */
+const CREDENTIAL_PARAM_RE = /^(?:.*(?:token|secret|password|passwd|apikey|signature|credentials?)|code|codeverifier|oobcode|otp|key|sig|jwt|assertion|idtokenhint|samlresponse|authorization)$/;
+
+/** Reads the query and fragment as written and once decoded, so a credential inside a redirect counts. */
+function carriesCredential(url: URL): boolean {
+  const written = `${url.search}${url.hash}`;
+  return [written, decodeURIComponent(written)].some((text) =>
+    [...text.matchAll(/[?&#;]([^=?&#;]+)=([^?&#;]*)/g)].some(([, name, value]) => {
+      const key = name!.toLowerCase().replace(/[^a-z0-9]/g, "");
+      // `code=true` asks an authorize page to show its code; it is not one.
+      return Boolean(value) && !(key === "code" && value === "true") && CREDENTIAL_PARAM_RE.test(key);
+    }));
+}
+
+/**
+ * A URL the operator can open to sign in or approve: https on any host, or
+ * http on loopback. A URL that carries a password, token or authorization
+ * code is refused whole, because a trimmed one would not work.
+ */
+export function safeActionUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim() || value.length > FLIGHT_WAITING_ON_URL_MAX_LENGTH) return undefined;
+  try {
+    const parsed = new URL(value.trim());
+    const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname);
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) return undefined;
+    if (parsed.username || parsed.password || carriesCredential(parsed)) return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
 export function parseReplyWaitingOn(value: unknown): ReplyWaitingOn | undefined {
   if (!value || typeof value !== "object") return undefined;
   const v = value as Record<string, unknown>;
   if (!FLIGHT_WAITING_ON_KINDS.includes(v.kind as FlightWaitingOnKind)) return undefined;
   if (typeof v.summary !== "string" || !v.summary.trim() || v.summary.length > FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH) return undefined;
   if (v.requestRef !== undefined && (typeof v.requestRef !== "string" || !v.requestRef)) return undefined;
-  return { kind: v.kind as FlightWaitingOnKind, summary: v.summary, ...(v.requestRef ? { requestRef: v.requestRef as string } : {}) };
+  const actionUrl = safeActionUrl(v.actionUrl);
+  if (v.actionUrl !== undefined && !actionUrl) return undefined;
+  return {
+    kind: v.kind as FlightWaitingOnKind,
+    summary: v.summary,
+    ...(v.requestRef ? { requestRef: v.requestRef as string } : {}),
+    ...(actionUrl ? { actionUrl } : {}),
+  };
 }
 
 /** Reads `metadata.waitingOn`, the canonical store of a flight's blocker. */
@@ -207,6 +249,77 @@ export function flightWaitingOn(flight: Pick<FlightRecord, "metadata"> | null | 
   if (!parsed || typeof value?.since !== "number" || !Number.isFinite(value.since)) return undefined;
   const replyMessageId = typeof value.replyMessageId === "string" && value.replyMessageId ? value.replyMessageId : undefined;
   return { ...parsed, since: value.since, ...(replyMessageId ? { replyMessageId } : {}) };
+}
+
+/** A tool call that was refused while a flight ran, so whoever sent the work can see it. */
+export interface FlightPermissionRefusal {
+  tool: string;
+  /** Plain words. Never names the rule that matched: the refused agent can read this. */
+  reason: string;
+  refusedBy: "operator" | "rule" | "scout";
+  /** When it last happened. */
+  at: number;
+  /** How many calls of this tool were refused for this reason. */
+  count: number;
+}
+
+/** Reads `metadata.permissionRefusals`, the refusals the runtime recorded on a flight. */
+export function flightPermissionRefusals(flight: { metadata?: MetadataMap } | null | undefined): FlightPermissionRefusal[] {
+  const value = flight?.metadata?.permissionRefusals;
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry): FlightPermissionRefusal[] => {
+    const v = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+    if (typeof v.tool !== "string" || !v.tool || typeof v.reason !== "string" || typeof v.at !== "number") return [];
+    if (v.refusedBy !== "operator" && v.refusedBy !== "rule" && v.refusedBy !== "scout") return [];
+    return [{ tool: v.tool, reason: v.reason, refusedBy: v.refusedBy, at: v.at,
+      count: typeof v.count === "number" && v.count > 0 ? v.count : 1 }];
+  });
+}
+
+/** The live permission request a waiting flight is held on, as the runtime recorded it. */
+export interface FlightPermissionRequest {
+  requestId: ScoutId;
+  /** Changes with the prompt. A decision must name the version it answers. */
+  version?: string;
+  sessionId?: ScoutId;
+  /** The scopes the harness offers. Absent on flights an older runtime wrote. */
+  decisions?: string[];
+  summary?: string;
+  /** The prompt starts a sign-in the operator must finish. */
+  auth: boolean;
+  actionUrl?: string;
+}
+
+/**
+ * Reads the `permission*` metadata the runtime writes while a harness prompt
+ * holds the flight. It stays readable when a blocked reply names another
+ * blocker in `waitingOn`.
+ */
+export function flightPermissionRequest(
+  flight: { state: string; metadata?: MetadataMap } | null | undefined,
+): FlightPermissionRequest | undefined {
+  const metadata = flight?.metadata;
+  const text = (key: string) => typeof metadata?.[key] === "string" && metadata[key] ? metadata[key] as string : undefined;
+  const requestId = text("permissionRequestId");
+  if (flight?.state !== "waiting" || !requestId) return undefined;
+  const version = text("permissionVersion");
+  const sessionId = text("permissionSessionId");
+  const summary = text("permissionSummary");
+  const waitingOn = flightWaitingOn(flight);
+  const actionUrl = safeActionUrl(metadata?.permissionActionUrl);
+  const decisions = Array.isArray(metadata?.permissionDecisions)
+    ? metadata.permissionDecisions.filter((value): value is string => typeof value === "string")
+    : undefined;
+  return {
+    requestId,
+    ...(version ? { version } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(decisions?.length ? { decisions } : {}),
+    ...(summary ? { summary } : {}),
+    // Older runtimes said so only in `waitingOn`, which may instead name a sign-in the agent reported.
+    auth: metadata?.permissionAuth === true || (waitingOn?.kind === "auth" && waitingOn.requestRef === requestId),
+    ...(actionUrl ? { actionUrl } : {}),
+  };
 }
 
 /**

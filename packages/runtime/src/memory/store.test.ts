@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Database } from "bun:sqlite";
+import { captureSessionMemory } from "./session-bootstrap.js";
 
 import {
   type MemoryScope,
@@ -176,6 +177,15 @@ describe("put, get, list", () => {
     expect(() => store.put({ scope: "operator", title: "t", body: "b", tags: "a" as never })).toThrow(/tags/);
   });
 
+  test("UTF-8 limits accept exact fits and explain rejected replacements without changing the original", () => {
+    const title = "🌏".repeat(128);
+    const body = "🌏".repeat(16384);
+    const entry = store.put({ scope: "operator", title, body });
+    expect(() => store.put({ scope: "operator", title: title + "x", body })).toThrow(/513 UTF-8 bytes.*512 bytes/);
+    expect(() => store.supersede(entry.id, { title, body: body + "x" })).toThrow(/65537 UTF-8 bytes.*65536 bytes/);
+    expect(store.list()).toEqual([entry]);
+  });
+
   test("lists pinned first, then most recent, filtered by scope and pin", () => {
     const a = store.put({ scope: "operator", title: "a", body: "a" });
     tick();
@@ -251,6 +261,25 @@ describe("supersede and forget", () => {
     expect(store.forget(entry.id).forgottenAt).toBe(forgotten.forgottenAt);
     expect(() => store.supersede(entry.id, { title: "x", body: "y" })).toThrow(/forgotten/);
   });
+});
+
+test("session bootstrap respects the workspace, scope, byte ceiling and opt-out", () => {
+  const env = { OPENSCOUT_MEMORY_DB: store.path };
+  const scopes = { workspaceId: "blue", repo: "team/demo" };
+  const capture = () => captureSessionMemory(scopes, env);
+  store.put({ scope: "operator", title: "other workspace", body: "outside" });
+  store.put({ scope: "repo:other", workspaceId: "blue", title: "other repo", body: "outside" });
+  expect(capture()).toBe("");
+  store.put({ scope: "repo:team/demo", workspaceId: "blue", title: "inside", body: "included" });
+  expect(capture()).toContain("included");
+  expect(captureSessionMemory(scopes, { ...env, OPENSCOUT_MEMORY_HOT_BLOCK: "0" })).toBe("");
+  for (let i = 0; i < 14; i++) {
+    store.put({ scope: "workspace:blue", workspaceId: "blue", title: String(i), body: "界".repeat(275) });
+  }
+  const prefix = capture();
+  expect(prefix).toContain("## Memory · workspace:blue");
+  expect(prefix).not.toContain("outside");
+  expect(Buffer.byteLength(prefix)).toBeLessThanOrEqual(8192);
 });
 
 describe("hot block", () => {
@@ -412,6 +441,7 @@ describe("markdown truth", () => {
       "scope: project:scout",
       "workspace: default",
       "owner: operator",
+      'writers: {"created":{"kind":"agent"}}',
       'title: "Ports: dev"',
       'tags: ["ports"]',
       "facets: []",
@@ -435,18 +465,57 @@ describe("markdown truth", () => {
     expect(store.search("24400").map((h) => h.id)).toEqual([entry.id]);
   });
 
-  test("supersede and forget are recorded in the files", () => {
-    const old = store.put({ scope: "operator", title: "A", body: "a" });
-    tick();
-    const { entry } = store.supersede(old.id, { title: "A2", body: "a2" });
-    tick();
-    store.forget(entry.id);
-    const oldFile = parseMemoryEntryMarkdown(readFileSync(memoryEntryFilePath(dir, "operator", old.id), "utf8")).entry;
-    const newFile = parseMemoryEntryMarkdown(readFileSync(memoryEntryFilePath(dir, "operator", entry.id), "utf8")).entry;
-    expect(oldFile.supersededBy).toBe(entry.id);
-    expect(newFile.forgottenAt).toBe(clock);
-    expect(oldFile).toEqual(store.get(old.id)!);
-    expect(newFile).toEqual(store.get(entry.id)!);
+  test("scope freezes apply to already-open agents and flights, not operators, and survive rebuild", () => {
+    const scope = "repo:team/demo";
+    const input = { scope, title: "Note", body: "portable", sourceRef: "operator", ownerId: "operator" };
+    const writer = { kind: "flight", flightId: "flt-1", agentId: "worker" } as const;
+    const flight = new MemoryStore({ path: store.path, writer });
+    const operator = new MemoryStore({ path: store.path, env: {}, writer: { kind: "operator" } });
+    const claimed = new MemoryStore({ path: store.path, env: { OPENSCOUT_REPLY_MODE: "broker_reply" }, writer: { kind: "operator" } });
+    try {
+      const old = store.put({ ...input, ...{ writers: { created: { kind: "operator" } } } });
+      expect(old.writers).toEqual({ created: { kind: "agent" } });
+      operator.setAgentWrites(scope, false);
+      store.rebuildIndexFromFiles();
+      for (const caller of [store, flight, claimed]) {
+        expect(caller.policy(scope).agentWrites).toBe(false);
+        expect(() => caller.setAgentWrites(scope, true)).toThrow(/operator terminal/);
+        expect(() => caller.put(input)).toThrow(/--unfreeze/);
+        expect(() => caller.supersede(old.id, input)).toThrow(/writes frozen/);
+        expect(() => caller.forget(old.id)).toThrow(/writes frozen/);
+        expect(caller.get(old.id)).toEqual(old);
+        expect(caller.search("portable", { scope })).toHaveLength(1);
+        expect(caller.list({ scope })).toEqual([old]);
+        expect(caller.buildHotBlock({ scopes: [scope] }).text).toContain("portable");
+      }
+      flight.put({ ...input, scope: "room:demo" });
+      const direct = operator.put(input);
+      const { entry } = operator.supersede(old.id, input);
+      expect(operator.forget(direct.id).writers?.forgotten).toEqual({ kind: "operator" });
+      operator.setAgentWrites(scope, true);
+      const forgotten = flight.forget(entry.id);
+      expect(forgotten.writers).toEqual({ created: { kind: "operator" }, forgotten: writer });
+      expect(store.forget(entry.id)).toEqual(forgotten);
+      store.rebuildIndexFromFiles();
+      expect(store.get(old.id)).toMatchObject({
+        supersededBy: entry.id, writers: { created: { kind: "agent" }, superseded: { kind: "operator" } },
+      });
+      expect(store.get(entry.id)).toEqual(forgotten);
+    } finally {
+      claimed.close();
+      operator.close();
+      flight.close();
+    }
+  });
+
+  test("legacy Markdown stays unattributed until a known mutation", () => {
+    const entry = store.put({ scope: "operator", title: "Old", body: "text" });
+    const file = memoryEntryFilePath(dir, entry.scope, entry.id);
+    writeFileSync(file, readFileSync(file, "utf8").replace(/^writers: .*\n/m, ""));
+    store.rebuildIndexFromFiles();
+    expect(store.get(entry.id)?.writers).toBeUndefined();
+    expect(store.forget(entry.id).writers).toEqual({ forgotten: { kind: "agent" } });
+    expect(parseMemoryEntryMarkdown(readFileSync(file, "utf8")).entry).toEqual(store.get(entry.id)!);
   });
 
   test("deleting the cache and reopening reproduces search and hot block results", () => {

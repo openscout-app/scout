@@ -163,6 +163,8 @@ export interface BoardReadQuery {
   filter?: BoardFilter;
   /** Show items closed at or after this time (ms). Defaults to the last seven days. */
   closedSince?: number;
+  /** Include human-facing reviews aged into dormancy (`metadata.dormantAt`). Defaults to false. */
+  includeDormant?: boolean;
   /** At most this many cards. Defaults to 100, at most 500, as on `/v1/work/board`. */
   limit?: number;
   /** Opt into independently paged columns, each ordered by update time and work ID. */

@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
+import { assertAction } from "../sql-gate.js";
 import { migrateControlPlaneDatabaseSchema } from "../control-plane-migrations.js";
 import { FakeVercelBoard } from "../test-support/fake-vercel-board.js";
 import { LEAST_BUSY_POLICY, installPolicyExtension } from "../test-support/vercel-board-policy-extension.js";
@@ -19,9 +20,6 @@ import { VercelBoardLockError, VercelBoardRuntimeLock } from "./runtime-lock.js"
 import { VercelBoardOutbox, VercelBoardOutboxError } from "./outbox.js";
 import { vercelBoardActorId, vercelBoardTaskWorkItem, vercelBoardWorkId, mergeBoardProjection } from "./projection.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, vercelBoardRoomId } from "./service.js";
-import { VercelBoardLead, type VercelBoardLeadNotice } from "./lead.js";
-import type { VercelBoardPlanEventRow } from "./mirror.js";
-import type { VercelBoardLeadRow } from "./store.js";
 import { VercelBoardCursorConflictError, VercelBoardStore } from "./store.js";
 import { parseVercelBoardMessage, type VercelBoardWireMessage } from "./wire.js";
 
@@ -1528,6 +1526,95 @@ test("a lost plan response registers its lead on recovery and replay delivers th
   expect((await h.service.dispatcherStatus("c1")).leads[0]).toMatchObject({ done: true, lead: "agent-lead" });
 });
 
+test.each(["agent-next", null])("a delayed Board acknowledgment respects the lead chosen while it was missing (%s)", async lead => {
+  const h = await swarmHarness();
+  const planId = "delayed-plan";
+  const post = () => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: planId, requestId: "lost", actorId: "operator",
+    lead: "agent-first", lineage: { originHost: "origin-host" },
+    tasks: [{ text: "Build once", for: "builder" }],
+  });
+  h.board.fault({ route: "POST /tasks/batch", mode: "drop_answer" });
+  await expect(post()).rejects.toMatchObject({ code: "outcome_unknown" });
+  await h.service.setLead({
+    connectionId: "c1", channel: "work", planId, actorId: "operator", lead, lineage: { parentPlanId: "parent" },
+  });
+  const receipt = await post();
+  expect(receipt.lead ?? null).toBe(lead);
+  expect(receipt.lineage).toEqual({ originHost: "origin-host", parentPlanId: "parent" });
+  await h.service.pump("c1");
+  h.flights.set(h.flightOf("agent-build"), done("Ready."));
+  await h.service.pump("c1");
+  await h.service.pump("c1");
+  expect(h.board.count("POST", "/tasks/batch")).toBe(1);
+  expect(h.leadUpdates().map(update => update.target)).toEqual(lead ? [{ kind: "agent_id", agentId: lead }] : []);
+});
+
+test("a fresh extension can name a lead but a delayed extension cannot undo a later handoff", async () => {
+  const h = await swarmHarness();
+  const post = (requestId: string, lead: string) => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: "extend", requestId, actorId: "operator",
+    lead, lineage: { originHost: requestId }, tasks: [{ text: requestId, for: "builder" }],
+  });
+  await post("first", "agent-first");
+  expect(await post("second", "agent-second")).toMatchObject({ lead: "agent-second", lineage: { originHost: "second" } });
+  h.board.fault({ route: "POST /tasks/batch", mode: "drop_answer" });
+  await expect(post("third", "agent-third")).rejects.toMatchObject({ code: "outcome_unknown" });
+  await h.service.setLead({
+    connectionId: "c1", planId: "extend", actorId: "operator", lead: "agent-next", lineage: { originHost: "updated" },
+  });
+  expect(await post("third", "agent-third")).toMatchObject({ lead: "agent-next", lineage: { originHost: "updated" } });
+  expect(h.board.count("POST", "/tasks/batch")).toBe(3);
+  // A new extension sees the operator edit and can still choose its own lead.
+  expect(await post("fourth", "agent-fourth")).toMatchObject({ lead: "agent-fourth", lineage: { originHost: "fourth" } });
+});
+
+test("a lead that changed away and back invalidates an in-flight notice read", () => {
+  const { store } = harness();
+  const plan = { connectionId: "c1", channel: "work", planId: "p", lead: "agent-first" };
+  const before = store.setPlanLead(plan);
+  store.setPlanLead({ ...plan, lead: "agent-next" });
+  const restored = store.setPlanLead(plan);
+  expect(store.updatePlanAsRead("c1", before, { cursor: 1 })).toBe(false);
+  expect(store.plan("c1", "p")?.cursor).toBe(0);
+  expect(store.updatePlanAsRead("c1", restored, { cursor: 1 })).toBe(true);
+});
+
+test.each(["agent-first", null])("a return to the same lead still supersedes an unsettled extension (%s)", async lead => {
+  const h = await swarmHarness();
+  const planId = "round-trip";
+  const post = (requestId: string, proposed?: string) => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: planId, requestId, actorId: "operator",
+    ...(proposed ? { lead: proposed } : {}), lineage: { originHost: requestId }, tasks: [{ text: requestId, for: "builder" }],
+  });
+  await post("first", lead ?? undefined);
+  h.board.fault({ route: "POST /tasks/batch", mode: "drop_answer" });
+  await expect(post("second", "agent-proposed")).rejects.toMatchObject({ code: "outcome_unknown" });
+  const choose = (next: string | null, originHost: string) => h.service.setLead({
+    connectionId: "c1", planId, lead: next, lineage: { originHost }, actorId: "operator",
+  });
+  await choose("agent-interim", "interim");
+  await choose(lead, "first");
+  const receipt = await post("second", "agent-proposed");
+  expect(receipt.lead ?? null).toBe(lead);
+  expect(receipt.lineage).toEqual({ originHost: "first" });
+  expect(h.board.count("POST", "/tasks/batch")).toBe(2);
+});
+
+test("a lineage-only edit leaves a delayed assignment intact and fills in the original facts", async () => {
+  const h = await swarmHarness();
+  const post = () => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: "facts", requestId: "facts", actorId: "operator",
+    lead: "agent-proposed", lineage: { originHost: "before", parentPlanId: "parent" }, tasks: [{ text: "Build" }],
+  });
+  h.board.fault({ route: "POST /tasks/batch", mode: "drop_answer" });
+  await expect(post()).rejects.toMatchObject({ code: "outcome_unknown" });
+  await h.service.setLead({
+    connectionId: "c1", channel: "work", planId: "facts", actorId: "operator", lineage: { originHost: "after" },
+  });
+  expect(await post()).toMatchObject({ lead: "agent-proposed", lineage: { originHost: "after", parentPlanId: "parent" } });
+});
+
 test.each(["adopt first", "settle first"])("registers a legacy lead during remote read-back: %s", (order) => {
   const { store } = harness();
   const request = { channel: "work", tasks: [{ text: "Retry", labels: { "scout.plan": "plan-1" } }] };
@@ -1610,51 +1697,6 @@ test("the operator turns the swarm off per channel or connection, and planned ta
   expect(h.board.task(plan.tasks[0]!.taskId)!.claim!.actor).toBe(h.builder);
   await expect(h.service.setDispatch({ connectionId: "c1", actorId: "operator", dispatch: { swarm: { channels: { elsewhere: false } } } })).rejects.toMatchObject({ status: 400 });
   await expect(h.service.setDispatch({ connectionId: "c1", actorId: "agent-build", dispatch: { swarm: { enabled: true } } })).rejects.toMatchObject({ status: 403 });
-});
-
-test("the lead loop wakes on an event that lands while it is telling the lead, and tells it next", async () => {
-  const rows: VercelBoardLeadRow[] = [{ planId: "p1", channel: "work", lead: "agent-lead", lineage: null, cursor: 0, done: false, lastNoticeAt: null, lastError: null, createdAt: 1 }];
-  const events: VercelBoardPlanEventRow[] = [];
-  const event = (seq: number, taskId: string, kind: "completed" | "claimed"): VercelBoardPlanEventRow => ({
-    connectionId: "c1", cursor: String(seq), channel: "work", taskId, kind, at: seq, actor: null, to: null, epoch: 1, detail: {}, derived: false, seq, title: `Task ${taskId}`,
-  });
-  const store = {
-    plans: () => rows,
-    updatePlan: (_c: string, _p: string, patch: Partial<VercelBoardLeadRow>) => { Object.assign(rows[0]!, Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined))); },
-    followPlan: () => undefined,
-  };
-  const mirror = {
-    planEvents: (_c: string, _p: string, after: number) => events.filter(row => row.seq > after),
-    planCounts: () => ({ open: 1, completed: events.filter(row => row.kind === "completed").length, failed: 0, blocked: 0 }),
-    lastEventSeq: () => 0,
-  };
-  const told: VercelBoardLeadNotice[] = [];
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const lead = new VercelBoardLead({
-    connectionId: "c1", store: store as never, mirror: mirror as never, swarm: () => true,
-    tell: async notice => { told.push(notice); if (told.length === 1) await gate; },
-  });
-  events.push(event(1, "a", "claimed"), event(2, "a", "completed"));
-  const first = lead.pass();
-  await Promise.resolve();
-  expect(told).toHaveLength(1);
-  // Busy telling the lead: a completed event arrives and wakes the loop.
-  events.push(event(3, "b", "completed"));
-  const second = lead.pass();
-  release();
-  await Promise.all([first, second]);
-  expect(told.map(notice => notice.events.map(row => row.taskId))).toEqual([["a"], ["b"]]);
-  expect(told.map(notice => notice.from)).toEqual([1, 3]);
-  expect(rows[0]!.cursor).toBe(3);
-  // A failed telling keeps the cursor, and the next pass tells it again.
-  events.push(event(4, "c", "completed"));
-  const failing = new VercelBoardLead({ connectionId: "c1", store: store as never, mirror: mirror as never, swarm: () => true, tell: async () => { throw new Error("route down"); } });
-  await failing.pass();
-  expect(rows[0]).toMatchObject({ cursor: 3, lastError: "route down" });
-  await lead.pass();
-  expect(told.at(-1)!.events.map(row => row.taskId)).toEqual(["c"]);
-  expect(rows[0]).toMatchObject({ cursor: 4, lastError: null });
 });
 
 test("a session-addressed lead routes to session_id and carries factual plan lineage", async () => {
@@ -1764,6 +1806,64 @@ test("a declared worker can act as a player-coach lead while executing its own b
   expect(h.board.task(review)!.state).toBe("completed");
   expect(h.leadUpdates()).toHaveLength(2);
   expect(h.leadUpdates()[1]!.body).toContain("Every task in the plan has ended.");
+});
+
+test("a full plan receipt reads only its task states in one keyed query", () => {
+  const h = harness();
+  const ids = Array.from({ length: 60 }, (_, index) => {
+    const id = h.board.createTask({ channel: "work", text: `Task ${index}` });
+    h.mirror.upsert("c1", h.board.message(id)!, "scout");
+    return id;
+  });
+  const states = assertAction(h.db as never, () => h.mirror.taskStates("c1", ids.slice(0, 50)),
+    { statements: 1, rows: 50, bytes: 4_000 });
+  expect(states.size).toBe(50);
+  expect(states.get(ids[0]!)).toBe("ready");
+  expect(states.has(ids[50]!)).toBe(false);
+});
+
+test("plan replay reports the current lead, lineage and task state without reassigning or resending", async () => {
+  const h = await swarmHarness();
+  const planId = "work-handoff";
+  const post = () => h.service.plan({
+    connectionId: "c1", channel: "work", planningTaskId: planId, requestId: "handoff", actorId: "operator",
+    lead: "agent-first", lineage: { originHost: "origin-host" },
+    tasks: [{ key: "build", text: "Build once", for: "builder" }],
+  });
+  const original = await post();
+  const taskId = original.tasks[0]!.taskId;
+  const target = { connectionId: "c1", planId, actorId: "operator" };
+  await h.service.setLead({ ...target, lead: "agent-next", lineage: { parentPlanId: "parent" } });
+  expect(await post()).toMatchObject({
+    planId, lead: "agent-next", lineage: { originHost: "origin-host", parentPlanId: "parent" },
+    tasks: [{ key: "build", taskId }],
+  });
+
+  await h.service.pump("c1");
+  h.flights.set(h.flightOf("agent-build"), done("Shipped."));
+  await h.service.pump("c1");
+  await h.service.pump("c1");
+  await h.service.setLead({ ...target, lead: null });
+  const replay = await post();
+  expect(replay.lead).toBeUndefined();
+  expect(replay.tasks).toEqual([{ key: "build", taskId, state: "completed" }]);
+  await h.service.pump("c1");
+  expect(h.board.count("POST", "/tasks/batch")).toBe(1);
+  expect(h.leadUpdates().map(update => update.target)).toEqual([{ kind: "agent_id", agentId: "agent-next" }]);
+  expect((await h.service.dispatcherStatus("c1")).leads[0]).toMatchObject({ planId, lead: null, done: true });
+});
+
+test("reusing a plan request ID cannot relabel the original tasks or follow a different channel", async () => {
+  const h = await swarmHarness();
+  const first = await h.plan([{ key: "original", text: "Build once", for: "builder" }]);
+  const again = await h.service.plan({
+    connectionId: "c1", channel: "elsewhere", planningTaskId: "other", requestId: "req-1", actorId: "operator",
+    lead: "agent-other", tasks: [{ key: "replacement", text: "Unrelated work", for: "builder" }],
+  });
+  expect(again).toEqual(first);
+  expect(again.followedChannel).toBeUndefined();
+  expect(h.board.count("POST", "/tasks/batch")).toBe(1);
+  expect((await h.service.dispatcherStatus("c1")).leads).toHaveLength(1);
 });
 
 test("setLead attaches, migrates, or clears a plan's lead and merges factual lineage mid-flight", async () => {

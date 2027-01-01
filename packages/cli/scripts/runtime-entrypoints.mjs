@@ -43,6 +43,7 @@ export function bundleRuntimeEntrypoints(repoRoot, outputDirectory) {
   const standaloneWorkers = [
     // BrokerHealthResponder and SqliteWalCheckpointer resolve these sibling names from the broker bundle.
     ["health responder worker", "broker-health-responder-worker-entry.ts", "broker-health-responder-worker-entry.js"],
+    ["OpenCode reader worker", "opencode-reader-worker-entry.ts", "opencode-reader-worker-entry.js"],
     ["WAL checkpointer worker", "sqlite-wal-checkpointer-worker-entry.ts", "sqlite-wal-checkpointer-worker-entry.js"],
   ];
   for (const [label, source, output] of standaloneWorkers) {

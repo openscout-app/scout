@@ -1,14 +1,25 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { agentDirectory, registryValues } from "./registry.js";
+import {
+  actorDirectory,
+  agentDirectory,
+  endpointCandidates,
+  endpointDirectory,
+  isAgentOnActiveField,
+  isEndpointOnActiveField,
+  registryValues,
+  trueMetadataActivityAt,
+} from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
+import { steerRecovery, steerRefusalText, type SteerRecovery } from "./broker-steer-recovery.js";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
-import { brokerPrincipalAccess } from "./broker-principal-access.js";
+import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
+import { SessionShares } from "./session-hub/session-shares.js";
 import { OperatorHubStore } from "./operator-hub.js";
 import { BrokerResidency } from "./broker-residency.js";
 import { sseDrainingBytes } from "./sse-wire.js";
@@ -31,7 +42,29 @@ import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervi
 import { RoomConveneService } from "./room-convene-service.js";
 import { BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { HubCollectorService } from "./hub/collector.js";
-import { ManagedAgentsPuller } from "./hub/managed-agents.js";
+import {
+  CodexCloudPuller,
+  findCodexCloudMirrorFiles,
+  readCodexCloudSessionMeta,
+  steerCodexCloudSession,
+} from "./hub/codex-cloud.js";
+import { isCloudProviderAvailable } from "./hub/cloud-environments.js";
+import { externalCloudSteerRefusal } from "./cloud-agent-invocation.js";
+import { CLOUD_STEER_APPROVAL_REQUIRED_CODE, CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
+import {
+  findManagedAgentsMirrorFiles,
+  ManagedAgentsPuller,
+  readManagedAgentsSessionMeta,
+  resolveManagedAgentsApiConfig,
+  steerManagedAgentsSession,
+} from "./hub/managed-agents.js";
+import {
+  CLOUD_AGENT_PROVIDERS,
+  cloudProviderAcceptsHarness,
+  isCloudHost,
+  makeCodexCloudSessionEndpoint,
+  resolveCloudProviderForHarness,
+} from "./harness-adapter/runtime-descriptors.js";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
 import { BrokerDeskStore } from "./broker-desk-store.js";
@@ -76,9 +109,11 @@ import {
   steerEndpointTurn,
   type BrokerTurnActuatorDeps,
   type TurnActuationResult,
+  makeManagedAgentsSessionEndpoint,
   makeObservedSessionEndpoint,
 } from "./broker-turn-actuator.js";
 import { findLiveClaudeSession } from "./claude-session-records.js";
+import { workerTurnReader } from "./harness-adapter/worker-turn.js";
 import {
   SessionControlLedger,
   type SessionControlIntent,
@@ -93,6 +128,7 @@ import {
 } from "./runtime-session-address.js";
 import {
   REPLY_POINTS_CAPABILITY,
+  RUN_CONTRACT_SCHEMA, WATCH_SETUPS_CAPABILITY, WORK_COVERAGE_CAPABILITY,
   SCOUT_TASKS_CAPABILITY,
   SCOUT_COORDINATION_CAPABILITY,
   VERCEL_BOARD_ADAPTER_ID,
@@ -124,11 +160,22 @@ import { createMeshPing } from "./mesh-ping.js";
 import { createMeshPeerRead } from "./mesh-peer-read.js";
 import { createSignedNodeCardCache } from "./signed-node-card-cache.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
-import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
+import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, readScoutNodeBuild, type PeerRejectionRecord, type ScoutNodeBuild } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
+import { createScoutRuntime } from "@openscout/adapters";
+import { MeshForwarder } from "@openscout/mesh";
+import { createV2HttpMount } from "./v2-http-mount.js";
+import { createV2MeshBridge, loadOrCreateV2MeshIdentity } from "./v2-mesh-bridge.js";
+import { invokeLocalEndpointViaV2, isV2StructuredTransport } from "./v2-invocation-bridge.js";
+import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
 import { isolatedCodexPermissionMetadata } from "./permission-policy.js";
+import { permissionRefusalAuditEntry, PermissionRefusalReporter } from "./permission-refusal-reporter.js";
+import { drainPermissionRefusals } from "./permission-refusals.js";
+import { readOnlySessionLaunch } from "./harness-adapter/read-only-session.js";
+import { createSessionRadarRead } from "./broker-session-brief-read.js";
+import type { ObservedSessionRadar } from "@openscout/protocol";
 import {
   decideNativeToolSupervisor,
   decidePermissionSupervisor,
@@ -142,7 +189,7 @@ import { PermissionClassifier } from "./continuation/permission-classifier.js";
 import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
 import { NO_PERMISSION_VERDICT, readContinuationAudit } from "./continuation/permission-log.js";
 import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
-import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
+import { configureAcpPermissionSignals, hasLiveAcpWorker } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
 import { consultLiveDeputy, deputyLedgerEntryForPermission, withSwarmDeputy } from "./broker-permission-deputy.js";
 import { DeputyEvaluator } from "./deputy-evaluator.js";
@@ -153,7 +200,7 @@ import { configureManagedPermissionHandler, configureNativePermissionWaitChecker
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
 import { inspectMeshAccessIngressPosture } from "./mesh-access-ingress-posture.js";
 import { BrokerMcpEvents } from "./broker-mcp-events.js";
-import { ensureOperatorAttributionKey, readLocalAdminKey, preserveProtectedIngress, resolveOperatorAttributionKeyFile } from "./mesh-access-local-auth.js";
+import { ensureOperatorAttributionKey, localAdminNonceClaim, readLocalAdminKey, preserveProtectedIngress, resolveOperatorAttributionKeyFile } from "./mesh-access-local-auth.js";
 import { MeshAccessStore } from "./mesh-access-store.js";
 import { IntegrationSlackEvents } from "./integration-slack-events.js";
 import { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js";
@@ -180,6 +227,7 @@ import {
 } from "./state-storage-budget.js";
 import { rotateLogsInDirectory } from "./log-rotation.js";
 import { AvailabilityTracker } from "./availability-log.js";
+import { observeSlowRequest } from "./slow-log.js";
 import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
 import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -247,7 +295,7 @@ import { manualReviewOccurrenceOf } from "@openscout/protocol";
 import { ManualReviewBoardTickets } from "./manual-review-board-ticket.js";
 import { ManualReviewBoardService } from "./manual-review-board.js";
 import { ManualReviewBoardRoutineStore } from "./manual-review-board-routines.js";
-import { BrokerFlightLifecycleService } from "./broker-flight-lifecycle-service.js";
+import { BrokerFlightLifecycleService, transcriptActivity } from "./broker-flight-lifecycle-service.js";
 import { bootstrapSecretRedaction } from "./secret-redaction-bootstrap.js";
 import { applyRoleLifecycleForTerminalFlight } from "./role-lifecycle.js";
 import { RolePassService } from "./role-pass-service.js";
@@ -256,11 +304,17 @@ import { BrokerRendezvousService } from "./broker-rendezvous-service.js";
 import { BrokerOperatorAttentionService } from "./broker-operator-attention-service.js";
 import { BrokerLocalAgentSyncService } from "./broker-local-agent-sync-service.js";
 import { createRelayAgentRegistrySignatureReader } from "./relay-agent-registry-signature.js";
-import { relayEndpointsTakingObservation } from "./relay-endpoint-session-observation.js";
+import { relayEndpointsTakingObservation, relayObservationCandidates } from "./relay-endpoint-session-observation.js";
 import {
+  DEFAULT_FIELD_INACTIVITY_SWEEP_INTERVAL_MS,
+  FieldInactivityReaper,
+} from "./broker-field-inactivity-reaper.js";
+import {
+  activeFlightForAgent,
   DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS,
   canResumeOneOffTmuxWorker,
   isOneOffReaperEndpoint,
+  lastAgentFlightActivity,
 } from "./broker-cardless-session-reaper.js";
 import { DEFAULT_MAX_IDLE_WORKERS, idleStdioWorkers } from "./broker-stdio-session-reaper.js";
 import {
@@ -281,7 +335,8 @@ import {
 } from "./scout-dispatcher.js";
 import { assertNoReservedStoredAgentNames } from "./reserved-agent-audit.js";
 import { buildCollaborationInvocation } from "./collaboration-invocations.js";
-import { resolveOperatorName } from "./user-config.js";
+import { lifecycleInactivityMs, lifecycleReviewStaleMs, resolveRuntimeLifecycleConfig } from "./runtime-lifecycle.js";
+import { loadUserConfig, resolveOperatorName } from "./user-config.js";
 import {
   resolveIrohMeshEntrypointFromEnv,
   startIrohBridgeServeFromEnv,
@@ -299,9 +354,12 @@ import {
   invokeLocalAgentEndpoint,
   idleLocalStdioWorker,
   listRelayAgentTmuxSessionOwners,
-  listScoutLaunchedTmuxSessions,
+  listScoutLaunchedTmuxActivity,
   observeLocalAgentEndpointSession,
   loadRegisteredLocalAgentBindings,
+  markRelayAgentOverridesInactive,
+  pruneDormantRelayAgentOverrides,
+  pruneOneTimeLocalAgentCards,
   reattachTmuxPermission,
   shutdownLocalSessionEndpoint,
   shouldDisableGeneratedCodexEndpoint,
@@ -336,12 +394,15 @@ import {
 } from "./mesh-approvals.js";
 import { normalizeCodexAppServerLaunchArgs } from "./codex-app-server.js";
 import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, lastDependencyLinkReport, recordDependencyLinkReport, runtimeCheckoutRoot } from "./dependency-links.js";
+import { createFileStreamHandler } from "./broker-file-stream.js";
+import { isLocalSharedConversation } from "./spine/peer-changes.js";
 import { tailMemoryStats } from "./tail/service.js";
 import { macHostLaunchAdmission, readMacHostPressure } from "./host-launch-admission.js";
 import { withDrainReadiness } from "./broker-operator-http-routes.js";
 import { installMemorySnapshot, MemoryTrim } from "./memory-snapshot.js";
 import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
+import { BrokerWorkHandoffService } from "./broker-work-handoff.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry, placeRuntimeChange, workLifecycleDirectory } from "./broker-work-lifecycles.js";
 import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import {
@@ -457,7 +518,7 @@ import { createMeshPeerLinks } from "./mesh-peer-link.js";
 import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
-import { WorktreeRetirementService } from "./agent-workspace-retirement.js";
+import { resolveWorktreeRetirementSettings, WorktreeRetirementService } from "./agent-workspace-retirement.js";
 import { BrokerMachineService } from "./broker-machine-service.js";
 import {
   closeServer,
@@ -524,6 +585,8 @@ import {
   isInactiveLocalAgent,
 } from "./broker-endpoint-selection.js";
 import { readMeshNodeState } from "./mesh-node-state.js";
+import { loadScoutNodeBuild } from "./node-build.js";
+import { describePeerErrorBody, readPeerErrorText } from "./peer-rejection.js";
 import { searchLocalSessionKnowledge } from "./knowledge/session-search.js";
 import { BrokerHomeService } from "./broker-home-service.js";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
@@ -560,7 +623,7 @@ import {
 import { postQuantumStatus } from "./post-quantum-policy.js";
 import { MemoryRadarService } from "./memory/radar-service.js";
 import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
-import { createMeshPeerFetch, holdStaleMeshPeers, meshKeyHeldNotice, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
+import { createMeshPeerFetch, holdStaleMeshPeers, isMeshPeerTrustError, meshKeyHeldNotice, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
   TrustEnrollmentService,
@@ -570,6 +633,13 @@ import {
   resolveMeshGateMode,
 } from "./mesh-ingress-gate.js";
 import { LEGACY_RETENTION_TABLES, SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
+import {
+  spineHasActorReference,
+  spineHasAgentReference,
+  spineReferencedActorIds,
+  spineReferencedAgentIds,
+  spineReferencedAttachmentHashes,
+} from "./spine-cleanup-guards.js";
 import { AUX_PAYLOAD_MAX_BATCH, AUX_PAYLOAD_TARGETS } from "./aux-payload-compaction.js";
 import { AUX_REGISTRY_MAX_BATCH, AUX_REGISTRY_TABLES } from "./aux-registry-retention.js";
 import { SPINE_BODY_COMPACTION_MAX_BATCH } from "./spine/body-compaction.js";
@@ -968,6 +1038,8 @@ const agentRosterService = routeAliasDatabase
   ? new AgentRosterService({
       store: new AgentRosterStore(routeAliasDatabase),
       registry: () => runtime.peek(),
+      resolveActiveWindowMs: () => lifecycleInactivityMs(resolveRuntimeLifecycleConfig()),
+      resolveIdleFreeMs: () => lifecycleInactivityMs(resolveRuntimeLifecycleConfig()),
       log: (message) => console.log(message),
     })
   : undefined;
@@ -1060,12 +1132,12 @@ const meshIngressGate = createMeshIngressGate({
       ? { publicKey: grant.publicKey, grantId: grant.id, label: grant.label, ...(grant.pqPublicKey ? { pqPublicKey: grant.pqPublicKey } : {}) }
       : undefined;
   },
-  nonceClaim: trustedPeerStore
+  nonceClaim: localAdminNonceClaim(trustedPeerStore
     ? {
         claim: (keyId, nonce, now) =>
           trustedPeerStore.claimPeerNonce(keyId, nonce, now, PEER_AUTH_MAX_SKEW_MS),
       }
-    : new PeerNonceCache(),
+    : new PeerNonceCache()),
   logger: {
     warn: (message, detail) =>
       detail === undefined ? console.warn(message) : console.warn(message, detail),
@@ -1175,9 +1247,34 @@ const daemonMeshPeerFetch = createMeshPeerFetch({
   loadIdentity: () => nodeIdentity,
   trustedPeers: (baseUrl) => trustedPeersForBrokerBaseUrl(baseUrl),
   onConflictResolved: holdStalePeerKeys,
-  onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
+  onVerifiedPeerCard: (card) => {
+    notePresentedPeerVersion(card);
+    learnPeerPqKeyFromCard(card);
+  },
   localNodeCard: () => currentSignedNodeCard(),
 });
+
+/**
+ * The version in the last card each enrolled peer presented. A node record can
+ * be older: with direct discovery off, only its liveness is refreshed. A card is
+ * self-signed, so only an enrolled key may speak for its node.
+ */
+const presentedPeerVersions = new Map<string, string>();
+function notePresentedPeerVersion(card: SignedNodeCard): void {
+  try {
+    const peerNodeId = trustedPeerStore?.trustedPeer(card.keyId)?.nodeId;
+    if (peerNodeId) presentedPeerVersions.set(peerNodeId, card.version);
+  } catch {
+    // Only a diagnosis reads this; a send never waits on it.
+  }
+}
+
+function reportedBuildForNode(peerNodeId: string): ScoutNodeBuild {
+  const recorded = readScoutNodeBuild(runtime.node(peerNodeId));
+  const presented = readScoutNodeBuild({ version: presentedPeerVersions.get(peerNodeId) });
+  // A recorded commit belongs to the recorded version, not to a newer one.
+  return !presented.version || presented.version === recorded.version ? recorded : presented;
+}
 
 // Scout 0.7.2: a peer enrolled before 0.7.2 has no ML-DSA-65 key on file;
 // learn it from its verified hybrid card (bound by the enrolled Ed25519 key).
@@ -1206,6 +1303,7 @@ const threadEvents = new ThreadEventPlane({
 });
 threadEventsRef = threadEvents;
 const jetStreamService: BrokerJetStreamService | null = null;
+const sessionShares = new SessionShares(() => getCachedTailDiscovery().transcripts);
 const operatorHub = new OperatorHubStore(join(supportDirectory, "operator-hub.json"));
 const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlaneStore
   ? new BrokerMcpEvents(sharedControlPlaneStore.routeAliasDatabase, {
@@ -1254,8 +1352,12 @@ function recordFlightInterruptReceipt(flightId: string, receipt: TurnActuationRe
 function brokerTurnActuatorDeps(
   attribution?: ScoutAttribution,
   allowVerifiedLocalFleetUi = false,
-): Required<Pick<BrokerTurnActuatorDeps, "tracker" | "isUiFallbackAllowed">> {
+  steerRequester = attribution,
+): Required<Pick<BrokerTurnActuatorDeps, "tracker" | "isUiFallbackAllowed" | "externalCloudSteerRefusal">> {
   return {
+    externalCloudSteerRefusal: (endpoint, sessionId, prompt) => externalCloudSteerRefusal({
+      endpoint, sessionId, prompt, requesterId: steerRequester?.actorId, attribution: steerRequester,
+    }, { steerApprovals: cloudSteerApprovals }),
     tracker: activeTurnTracker,
     isUiFallbackAllowed: () => {
       // Never allow remote mesh peers, scoped shares, turn-restricted callers,
@@ -1319,6 +1421,7 @@ const meshForwardingService = new BrokerMeshForwardingService({
   nodeId,
   runtime,
   currentLocalNode,
+  buildForNode: reportedBuildForNode,
   invocationFor: (invocationId) => knownInvocations.get(invocationId),
   endpointForAgent: (agentId) => homeEndpointForAgent(runtime.peek(), agentId),
   projectRootForTarget: brokerTargetProjectRoot,
@@ -1511,9 +1614,21 @@ const workLifecycles = new BrokerWorkLifecycleService({
   childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(record => record.parentId === recordId),
   listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
   durableWorkItem: workId => journal.getCollaborationRecord(workId),
+  durableWorkItems: workIds => journal.getWorkItems(workIds),
   latestFlightForWork: workId => journal.newestFlightForWork(workId),
   requestReceipts: () => requestReceipts,
   createId: createRuntimeId,
+  operatorActorId,
+});
+// Handoffs: the lead offers work to one agent, and that agent accepts it here.
+const workHandoffs = new BrokerWorkHandoffService({
+  work: workLifecycles,
+  deliveryReceipt: (actorId, requestId) => deliveryAcceptanceService.deliveryReceipt(actorId, requestId),
+  directory: () => runtime.peek(),
+  flight: flightId => runtime.flight(flightId) ?? journal.getFlight(flightId) ?? undefined,
+  deliver: (request, handoffActorId) => deliveryAcceptanceService.accept(request, { handoffActorId }),
+  createId: createRuntimeId,
+  nodeId,
   operatorActorId,
 });
 // Boards: the lifecycle board with each card's content, for clients that read only the runtime.
@@ -1570,6 +1685,60 @@ async function reconcileExistingFailedWork(): Promise<void> {
     await new Promise<void>(resolve => setImmediate(resolve));
   }
 }
+async function reconcileInactiveCollaborationWork(reason: "startup" | "periodic"): Promise<void> {
+  const now = Date.now();
+  const config = resolveRuntimeLifecycleConfig({ now });
+  const inactivityMs = lifecycleInactivityMs(config);
+  const reviewStaleMs = lifecycleReviewStaleMs(config);
+  const totals = { cancelledExecution: 0, landedCompleted: 0, dormantHuman: 0 };
+  const activeFlightWorkIds = new Set<string>();
+  const snap = runtime.peek();
+  for (const flight of Object.values(snap.flights)) {
+    if (isTerminalFlightState(flight.state)) continue;
+    const inv = knownInvocations.get(flight.invocationId) ?? snap.invocations[flight.invocationId];
+    const workId = inv && workItemStore.workIdForInvocation(inv);
+    if (workId) activeFlightWorkIds.add(workId);
+  }
+  const hasActiveFlight = (workId: string) => activeFlightWorkIds.has(workId);
+  const buckets: ReadonlyArray<{ kind: "work_item" | "question"; state: string }> = [
+    { kind: "work_item", state: "working" },
+    { kind: "work_item", state: "waiting" },
+    { kind: "work_item", state: "review" },
+    { kind: "question", state: "open" },
+  ];
+  for (const bucket of buckets) {
+    let cursor: { afterCreatedAt: number; afterId: string } | undefined;
+    for (;;) {
+      const page = journal.listCollaborationRecords({
+        kind: bucket.kind,
+        state: bucket.state,
+        orderByCreatedAt: true,
+        ...cursor,
+        limit: 100,
+      });
+      if (!page.length) break;
+      const pageResult = await workItemStore.reconcileInactiveCollaborationRecords(page, {
+        now,
+        inactivityMs,
+        reviewStaleMs,
+        hasActiveFlight,
+      });
+      totals.cancelledExecution += pageResult.cancelledExecution;
+      totals.landedCompleted += pageResult.landedCompleted;
+      totals.dormantHuman += pageResult.dormantHuman;
+      const last = page.at(-1)!;
+      cursor = { afterCreatedAt: last.createdAt, afterId: last.id };
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  }
+  if (totals.cancelledExecution + totals.landedCompleted + totals.dormantHuman > 0) {
+    console.log(
+      `[openscout-runtime] collaboration lifecycle (${reason}, >${config.inactivityHours}h / ${config.reviewStaleDays}d): `
+      + `${totals.cancelledExecution} abandoned closed, ${totals.landedCompleted} completed landed, `
+      + `${totals.dormantHuman} untouched human review/question(s) aged to dormant`,
+    );
+  }
+}
 const wakeLocalSessionForBroker = (input: ExactSessionWakeInput): Promise<LocalSessionWakeResult> =>
   wakeLocalHarnessSession({
     nodeId,
@@ -1591,6 +1760,109 @@ const deliveryRouter = new BrokerDeliveryRouter({
   routeAliasService,
   rosterService: agentRosterService,
   wakeExactHarnessSession: async (input) => {
+    const requestedHost = input.host?.trim();
+    if (requestedHost) {
+      if (input.forkKey) {
+        const snapshot = runtime.peek();
+        const trustedNodeIds = new Set(
+          trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
+        );
+        const hostResolution = resolveMeshHost({
+          host: requestedHost,
+          localNode: runtime.node(nodeId) ?? { id: nodeId, meshId, name: nodeName } as NodeDefinition,
+          nodes: Object.values(snapshot.nodes),
+          trustedNodeIds,
+          isReachable: isReachableMeshNode,
+        });
+        if (hostResolution.kind !== "local") {
+          return {
+            ok: false,
+            reason: "session_fork_unavailable",
+            detail: `session ${input.nativeSessionId} runs on host "${requestedHost}" and cannot be forked for thread ${input.forkKey} from this node`,
+          };
+        }
+      }
+      const snapshot = runtime.peek();
+      const trustedNodeIds = new Set(
+        trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
+      );
+      const hostResolution = resolveMeshHost({
+        host: requestedHost,
+        localNode: runtime.node(nodeId) ?? { id: nodeId, meshId, name: nodeName } as NodeDefinition,
+        nodes: Object.values(snapshot.nodes),
+        trustedNodeIds,
+        isReachable: isReachableMeshNode,
+      });
+      if (hostResolution.kind === "local") {
+        const localWake = await wakeLocalSessionForBroker(input);
+        return localWake.ok
+          ? (localWake.forkedSession ? { ok: true, forkedSession: localWake.forkedSession } : { ok: true })
+          : localWake;
+      }
+      if (hostResolution.kind === "unknown") {
+        return {
+          ok: false,
+          reason: "session_host_unknown",
+          detail: `no mesh node is known as host "${requestedHost}"${hostResolution.knownHosts.length ? ` (known: ${hostResolution.knownHosts.join(", ")})` : ""}`,
+        };
+      }
+      if (hostResolution.kind === "ambiguous") {
+        return {
+          ok: false,
+          reason: "session_ambiguous",
+          detail: `host "${requestedHost}" matches multiple mesh nodes (${hostResolution.nodes.map((node) => node.id).join(", ")}); use an exact node id`,
+        };
+      }
+      if (hostResolution.kind === "not_trusted") {
+        return {
+          ok: false,
+          reason: "session_host_not_trusted",
+          detail: `host "${requestedHost}" (${hostResolution.node.id}) is not a trusted mesh peer`,
+        };
+      }
+      // Try the specific peer even if cached `lastSeenAt` marked it unreachable,
+      // so a stale heartbeat timestamp never blocks a live peer that answers now.
+      const targetPeer = hostResolution.node;
+      const scopedWake = await wakeSessionOnPeers({
+        localNodeId: nodeId,
+        peers: [targetPeer],
+        postJson: (brokerBaseUrl, path, payload) => postMeshPeerJson(
+          brokerBaseUrl,
+          path,
+          payload,
+          daemonMeshPeerFetch,
+          { timeoutMs: 15_000 },
+        ),
+        registry: { upsertActor: upsertActorDurably, upsertEndpoint: persistEndpoint },
+        log: (message) => console.log(message),
+      }, input);
+      if (scopedWake.ok) {
+        return scopedWake.forkedSession ? { ok: true, forkedSession: scopedWake.forkedSession } : { ok: true };
+      }
+      const peerFailure = scopedWake.failures?.[0];
+      if (peerFailure && peerFailure.reason !== "peer_unreachable") {
+        const remediationSuffix = peerFailure.remediation ? ` (${peerFailure.remediation})` : "";
+        return {
+          ok: false,
+          reason: peerFailure.reason,
+          detail: `[${peerFailure.host}] ${peerFailure.detail ?? peerFailure.reason}${remediationSuffix}`,
+          ...(peerFailure.remediation ? { remediation: peerFailure.remediation } : {}),
+        };
+      }
+      if (peerFailure?.reason === "peer_unreachable") {
+        return {
+          ok: false,
+          reason: "session_host_unreachable",
+          detail: `host "${requestedHost}" (${targetPeer.id}) could not be reached: ${peerFailure.detail ?? "unreachable"}`,
+        };
+      }
+      return {
+        ok: false,
+        reason: "session_unknown",
+        detail: `no harness session store entry for ${input.nativeSessionId} on host "${requestedHost}" (${targetPeer.id})`,
+      };
+    }
+
     const wake = await wakeLocalSessionForBroker(input);
     if (wake.ok) {
       return wake.forkedSession ? { ok: true, forkedSession: wake.forkedSession } : { ok: true };
@@ -1598,6 +1870,68 @@ const deliveryRouter = new BrokerDeliveryRouter({
     // Peers cannot make keyed forks yet; a thread's fork stays on this node.
     if (wake.reason !== "session_unknown" || input.forkKey) {
       return wake;
+    }
+    // Cloud sessions mirrored locally under ~/.openscout/hub/sessions/{codex-cloud,managed-agents}/
+    // can be addressed directly by session:codex-cloud:<id>, session:managed-agents:<id>,
+    // or their raw provider session id without needing a local transcript on disk.
+    const rawSelector = input.nativeSessionId.trim();
+    const codexCloudRaw = rawSelector.startsWith("codex-cloud:")
+      ? rawSelector.slice("codex-cloud:".length).trim()
+      : rawSelector;
+    const codexCloudMirror = codexCloudRaw ? findCodexCloudMirrorFiles(codexCloudRaw) : null;
+    if (codexCloudMirror && cloudProviderAcceptsHarness("codex-cloud", input.harness)) {
+      const meta = readCodexCloudSessionMeta(codexCloudMirror.metaPath);
+      const origin = meta?.origin === "scout" ? "scout" : "external";
+      const endpoint = makeCodexCloudSessionEndpoint({
+        sessionId: codexCloudRaw,
+        nodeId,
+        origin,
+        model: meta?.model,
+        envId: meta?.environmentId,
+      });
+      await upsertActorDurably({
+        id: endpoint.agentId,
+        kind: "agent",
+        displayName: meta?.title?.trim() || `Codex Cloud (${codexCloudRaw.slice(0, 8)})`,
+        handle: endpoint.agentId,
+        labels: ["cloud", "codex-cloud", origin],
+        metadata: {
+          source: "codex-cloud",
+          cloudProvider: "codex-cloud",
+          origin,
+          cardless: true,
+        },
+      });
+      await persistEndpoint(endpoint);
+      return { ok: true };
+    }
+    const managedRaw = rawSelector.startsWith("managed-agents:")
+      ? rawSelector.slice("managed-agents:".length).trim()
+      : rawSelector;
+    const managedMirror = managedRaw ? findManagedAgentsMirrorFiles(managedRaw) : null;
+    if (managedMirror && cloudProviderAcceptsHarness("managed-agents", input.harness)) {
+      const meta = readManagedAgentsSessionMeta(managedMirror.metaPath);
+      const origin = meta?.origin === "scout" ? "scout" : "external";
+      const endpoint = makeManagedAgentsSessionEndpoint({
+        sessionId: managedRaw,
+        nodeId,
+        origin,
+      });
+      await upsertActorDurably({
+        id: endpoint.agentId,
+        kind: "agent",
+        displayName: meta?.title?.trim() || `Claude Managed Agents (${managedRaw.slice(0, 8)})`,
+        handle: endpoint.agentId,
+        labels: ["cloud", "managed-agents", origin],
+        metadata: {
+          source: "managed-agents",
+          cloudProvider: "managed-agents",
+          origin,
+          cardless: true,
+        },
+      });
+      await persistEndpoint(endpoint);
+      return { ok: true };
     }
     // T4: this machine's harness store misses — ask trusted reachable peers to
     // wake the session in theirs and adopt the winning peer-owned endpoint.
@@ -1615,7 +1949,17 @@ const deliveryRouter = new BrokerDeliveryRouter({
       log: (message) => console.log(message),
     }, input);
     if (peerWake.ok) {
-      return { ok: true };
+      return peerWake.forkedSession ? { ok: true, forkedSession: peerWake.forkedSession } : { ok: true };
+    }
+    const domainFailure = peerWake.failures?.find((failure) => failure.reason !== "peer_unreachable");
+    if (domainFailure) {
+      const remediationSuffix = domainFailure.remediation ? ` (${domainFailure.remediation})` : "";
+      return {
+        ok: false,
+        reason: domainFailure.reason,
+        detail: `[${domainFailure.host}] ${domainFailure.detail ?? domainFailure.reason}${remediationSuffix}`,
+        ...(domainFailure.remediation ? { remediation: domainFailure.remediation } : {}),
+      };
     }
     return {
       ...wake,
@@ -1754,6 +2098,7 @@ const scoutbotService = new BrokerScoutbotService({
 const scoutbotProcessEnabled = scoutbotService.enabled();
 if (scoutbotProcessEnabled) process.env[SCOUTBOT_PROCESS_ENV] = "managed";
 const a2aExposureReader = createCachedA2AExposureReader({ supportDirectory });
+const cloudSteerApprovals = new CloudSteerApprovalStore();
 const a2aApprovalStore = createBrokerA2AApprovalStore({ supportDirectory });
 const a2aService = new BrokerA2AService({
   nodeId,
@@ -1880,8 +2225,45 @@ const rolePasses = sqliteDisabled ? null : new RolePassService({
   invocations: () => Object.values(runtime.peek().invocations),
   deliver: (request) => deliveryAcceptanceService.accept(request),
   publish: publishEphemeralRuntimeEvent,
+  watch: {
+    operatorActorId: "operator",
+    sources: {
+      records: () => Object.values(runtime.peek().collaborationRecords),
+      record: (id) => runtime.collaborationRecord(id),
+      invocations: () => Object.values(runtime.peek().invocations),
+      endpoints: () => Object.values(runtime.peek().endpoints),
+      shows: (since) => showStore.listAll(since),
+      transcripts: async () => (await getTailDiscovery(false)).transcripts,
+    },
+    sessions: readWatchSessions,
+    missionProject: (missionId) => {
+      const record = runtime.collaborationRecord(missionId);
+      const root = record?.metadata?.projectRoot ?? record?.metadata?.cwd;
+      return workOrchestrator?.detail(missionId)?.projectPath ?? (typeof root === "string" && root.trim() ? root.trim() : undefined);
+    },
+  },
   warn: (message, error) => console.warn(message, error ?? ""),
 });
+
+/** The sessions a watcher's scope covers, as `scout radar` shows them. */
+let readRadarForWatchers: ReturnType<typeof createSessionRadarRead> | undefined;
+async function readWatchSessions(scope: { sessionIds: string[] }) {
+  if (!scope.sessionIds.length) return [];
+  readRadarForWatchers ??= createSessionRadarRead({
+    nodeId,
+    readEndpoints: () => runtime.peek().endpoints,
+    defaultMaxAgeSeconds: () => Math.round(resolveRuntimeLifecycleConfig().inactivityHours * 3_600),
+  });
+  const reply = await readRadarForWatchers(new URL("http://local/v1/observed-sessions/radar?limit=100"));
+  if (reply.status !== 200) return [];
+  const ids = new Set(scope.sessionIds);
+  return (reply.body as ObservedSessionRadar).sessions
+    .filter((row) => ids.has(row.identity.nativeSessionId))
+    .map((row) => ({
+      session: row.identity.nativeSessionId.slice(0, 8), harness: row.identity.harness, where: row.repoName, branch: row.branch,
+      state: row.activity.state, headline: row.headline, blockers: row.blockers ?? [],
+    }));
+}
 
 function publishEphemeralRuntimeEvent(event: ControlEvent): void {
   controlStreams.streamEphemeralEvent(event);
@@ -1940,7 +2322,7 @@ function samplePresenceSafely(): void {
     const now = Date.now();
     hostKeepAwake.update(countWorkingLocalAgents(
       presenceService.snapshot(now).beats,
-      runtime.peek().endpoints,
+      endpointDirectory(runtime.peek().endpoints),
       nodeId,
       now,
     ));
@@ -1980,6 +2362,12 @@ if (!localAdminKey && !localIrohEntrypoint) {
   }
 }
 
+/** The build fields of this node's record. A field this runtime cannot establish is left out. */
+function advertisedNodeBuild(): Pick<NodeDefinition, "version" | "buildSha"> {
+  const { version, buildSha } = loadScoutNodeBuild();
+  return { ...(version ? { version } : {}), ...(buildSha ? { buildSha } : {}) };
+}
+
 const localNode: NodeDefinition = {
   id: nodeId,
   meshId,
@@ -1991,7 +2379,8 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
-  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
+  ...advertisedNodeBuild(),
+  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), RUN_CONTRACT_SCHEMA, WORK_COVERAGE_CAPABILITY, ...(sqliteDisabled ? [] : [WATCH_SETUPS_CAPABILITY]), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
 };
@@ -2093,6 +2482,9 @@ function localNodeWithBindState(node: NodeDefinition, state: MeshBindState): Nod
   };
 }
 
+// These writes can finish without a message or invocation to wake readers.
+const dispatchObservers = new Set<() => void>();
+
 async function recordScoutDispatchDurably(
   envelope: ScoutDispatchEnvelope,
   options: {
@@ -2140,6 +2532,9 @@ async function recordScoutDispatchDurably(
 
   return runDurableWrite(async () => {
     const appended = await commitDurableEntries(dispatchEntries, async () => {});
+    for (const wake of dispatchObservers) {
+      try { wake(); } catch { /* Notification failure cannot reverse a durable dispatch. */ }
+    }
     if (!syntheticMessage) {
       return { record, message: null, entries: appended };
     }
@@ -2184,6 +2579,9 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
   runtime,
   journal,
   durableStore,
+  resolveDeadlines: () => ({
+    deadAfterMs: lifecycleInactivityMs(resolveRuntimeLifecycleConfig()),
+  }),
   invocationFor: (invocationId) => knownInvocations.get(invocationId),
   updateDeliveryStatus: updateDeliveryStatusDurably,
   updateDeliveryStatusIf: deliveryStore.updateDeliveryStatusIf,
@@ -2221,7 +2619,7 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
   maybeForwardFlightToAuthority: (flight) => meshForwardingService.maybeForwardFlightToAuthority(flight),
   bootedAt: brokerBootedAt,
   localNodeId: () => nodeId,
-  sessionActivity: () => new Map(),
+  sessionActivity: async () => transcriptActivity((await getTailDiscovery(false)).transcripts),
   isInvocationActive: (invocationId) => flightCompletion(runtime.flightForInvocation(invocationId))?.awaitingFinal === true
     || replyCompletionRecovery.isPending(invocationId)
     || localInvocationService.hasActiveInvocation(invocationId) || externalSessionService.hasPendingInvocation(invocationId),
@@ -2425,7 +2823,7 @@ function isInvocationDispatchActive(invocationId: string, includeQueuedLaunch = 
 async function mirrorObservedTmuxSessionToRelayEndpoints(endpoint: AgentEndpoint): Promise<void> {
   if (endpoint.nodeId !== nodeId) return;
   try {
-    for (const target of relayEndpointsTakingObservation(endpoint, Object.values(runtime.peek().endpoints))) {
+    for (const target of relayEndpointsTakingObservation(endpoint, relayObservationCandidates(runtime.peek().endpoints, endpoint))) {
       await upsertEndpointRecordDurably(target);
     }
   } catch (error) {
@@ -2475,9 +2873,12 @@ async function sweepRegistryRetention(): Promise<void> {
     : Date.now() - staleRegistrationRetentionMs;
   const hasReference = (kind: "agent" | "actor", id: string): boolean => {
     try {
-      if (!sharedControlPlaneStore) {
-        return kind === "actor" && spineWorkReferencesActor(spineBridge.kernel.reader, id);
-      }
+      const spineRef = kind === "agent"
+        ? spineHasAgentReference(spineBridge.kernel.reader, id)
+        : spineHasActorReference(spineBridge.kernel.reader, id)
+          || spineWorkReferencesActor(spineBridge.kernel.reader, id);
+      if (spineRef) return true;
+      if (!sharedControlPlaneStore) return false;
       return kind === "agent"
         ? sharedControlPlaneStore.hasAgentReference(id)
         : sharedControlPlaneStore.hasActorReference(id);
@@ -2494,11 +2895,19 @@ async function sweepRegistryRetention(): Promise<void> {
     candidateIds: ReadonlyArray<string>,
     { excludeEndpointIds }: { excludeEndpointIds: ReadonlySet<string> },
   ): ReadonlySet<string> => {
-    if (!sharedControlPlaneStore || candidateIds.length === 0) return new Set();
+    if (candidateIds.length === 0) return new Set();
     try {
-      return sharedControlPlaneStore.referencedAgentIds(candidateIds, {
+      const out = spineReferencedAgentIds(spineBridge.kernel.reader, candidateIds, {
         excludeEndpointRows: excludeEndpointIds,
       });
+      if (sharedControlPlaneStore) {
+        for (const id of sharedControlPlaneStore.referencedAgentIds(candidateIds, {
+          excludeEndpointRows: excludeEndpointIds,
+        })) {
+          out.add(id);
+        }
+      }
+      return out;
     } catch {
       return new Set(candidateIds);
     }
@@ -2513,17 +2922,19 @@ async function sweepRegistryRetention(): Promise<void> {
   ): ReadonlySet<string> => {
     if (candidateIds.length === 0) return new Set();
     try {
-      if (!sharedControlPlaneStore) {
-        const out = new Set<string>();
-        for (const id of candidateIds) {
-          if (spineWorkReferencesActor(spineBridge.kernel.reader, id)) out.add(id);
-        }
-        return out;
-      }
-      return sharedControlPlaneStore.referencedActorIds(candidateIds, {
+      const out = spineReferencedActorIds(spineBridge.kernel.reader, candidateIds, {
         excludeAgentRows: excludeAgentIds,
         excludeEndpointRows: excludeEndpointIds,
       });
+      if (sharedControlPlaneStore) {
+        for (const id of sharedControlPlaneStore.referencedActorIds(candidateIds, {
+          excludeAgentRows: excludeAgentIds,
+          excludeEndpointRows: excludeEndpointIds,
+        })) {
+          out.add(id);
+        }
+      }
+      return out;
     } catch {
       return new Set(candidateIds);
     }
@@ -2634,17 +3045,33 @@ const storageMaintenance = new BrokerStorageMaintenance({
     if (shuttingDown) return;
     await attachmentBlobStore?.collect(signal);
     await slice();
-    if (retentionDays > 0 && sharedControlPlaneStore) {
+    if (retentionDays > 0) {
+      const now = Date.now();
+      const threadEventsCutoff = retentionCutoff(now, retentionDays);
+      let spineThreadEventsPruned = 0;
       try {
-        const now = Date.now();
-        const store = sharedControlPlaneStore.get();
-        // 5,000 rows a pass, deleted 500 at a time with a slice between, so a
-        // big aux table never holds the write lock for one long DELETE.
-        const threadEventsCutoff = retentionCutoff(now, retentionDays);
-        const threadEventsPruned = await runStorageSlices({
+        spineThreadEventsPruned = await runStorageSlices({
           total: 5_000, chunk: 500, slice,
-          step: (limit) => store.pruneThreadEvents({ cutoff: threadEventsCutoff, maxRows: limit }),
+          step: (limit) => durableStore.pruneThreadEvents({ cutoff: threadEventsCutoff, maxRows: limit }),
         });
+      } catch (error) {
+        console.warn("[openscout-runtime] spine thread_event pruning failed:", error);
+      }
+      await slice();
+      if (!sharedControlPlaneStore) {
+        if (spineThreadEventsPruned > 0) {
+          console.log(`[openscout-runtime] pruned spine thread_event: ${spineThreadEventsPruned} rows`);
+        }
+        storageRetention.record("thread_events", { examined: spineThreadEventsPruned, deleted: spineThreadEventsPruned });
+      } else {
+        try {
+          const store = sharedControlPlaneStore.get();
+          // 5,000 rows a pass, deleted 500 at a time with a slice between, so a
+          // big aux table never holds the write lock for one long DELETE.
+          const threadEventsPruned = spineThreadEventsPruned + await runStorageSlices({
+            total: 5_000, chunk: 500, slice,
+            step: (limit) => store.pruneThreadEvents({ cutoff: threadEventsCutoff, maxRows: limit }),
+          });
         await slice();
         const activityItemsCutoff = retentionCutoff(now, Math.max(retentionDays, 14));
         const activityItemsPruned = await runStorageSlices({
@@ -2705,8 +3132,10 @@ const storageMaintenance = new BrokerStorageMaintenance({
         if (legacyPruned.length > 0) {
           console.log(`[openscout-runtime] pruned legacy aux rows: ${legacyPruned.join(", ")}`);
         }
-        // Payloads this store duplicates: no row goes, only the second copy.
+        // Payloads this store duplicates: skip thread_events compaction now that
+        // Seam 6/7/8 backfill and reclaim aux thread_events into Spine.
         for (const target of AUX_PAYLOAD_TARGETS) {
+          if (target === "thread_events") continue;
           await slice();
           const run = await runBudgetedStorageSlices({
             total: 5_000, chunk: AUX_PAYLOAD_MAX_BATCH, ...retentionPacing(`${target}.payload`), slice,
@@ -2718,9 +3147,10 @@ const storageMaintenance = new BrokerStorageMaintenance({
           storageRetention.record(`${target}.payload`, run);
           if (run.deleted > 0) console.log(`[openscout-runtime] compacted ${run.deleted} duplicated ${target} payloads`);
         }
-      } catch (error) {
-        if (!signal.aborted) {
-          console.warn("[openscout-runtime] aux table pruning skipped:", error);
+        } catch (error) {
+          if (!signal.aborted) {
+            console.warn("[openscout-runtime] aux table pruning skipped:", error);
+          }
         }
       }
     }
@@ -2913,6 +3343,25 @@ const localOneOffTmuxEndpoints = () => Object.values(runtime.peek().endpoints)
   .filter((endpoint) => endpoint.nodeId === nodeId && endpoint.transport === "tmux"
     && isOneOffReaperEndpoint(endpoint));
 const tmuxNameForReaper = (endpoint: AgentEndpoint) => endpoint.metadata?.tmuxSession ?? endpoint.sessionId;
+const turnReaderForTmuxSession = (name: string) => workerTurnReader(Object.values(runtime.peek().endpoints)
+  .find((endpoint) => endpoint.nodeId === nodeId && endpoint.transport === "tmux"
+    && tmuxNameForReaper(endpoint) === name && workerTurnReader(endpoint.harness))?.harness);
+const markEndpointsSleptOffline = async (endpoints: AgentEndpoint[], sleepReason = "idle_worker"): Promise<void> => {
+  const sleptAt = Date.now();
+  for (const endpoint of endpoints) {
+    const latest = runtime.peek().endpoints[endpoint.id] ?? endpoint;
+    if (latest.nodeId !== nodeId || latest.state === "offline" || latest.state === "stopped") continue;
+    await persistEndpoint({
+      ...latest,
+      state: "offline",
+      metadata: {
+        ...(latest.metadata ?? {}),
+        sleepReason,
+        sleptAt,
+      },
+    });
+  }
+};
 const relayAgentReaper = new RelayAgentSessionReaper({
   maxIdleWorkers,
   ttlForSession: (name) => localOneOffTmuxEndpoints().some((endpoint) => tmuxNameForReaper(endpoint) === name)
@@ -2920,22 +3369,28 @@ const relayAgentReaper = new RelayAgentSessionReaper({
   listStdioWorkers: () => idleStdioWorkers({
     snapshot: () => runtime.peek(), nodeId, now: Date.now(),
     oneOffTtlMs: oneOffWorkerTtlMs, relayTtlMs: namedWorkerTtlMs, owner: idleLocalStdioWorker,
+    onSlept: (endpoints) => markEndpointsSleptOffline(endpoints, "idle_worker"),
   }),
   snapshot: () => runtime.peek(),
   listTmuxSessions: async () => {
     const [probe, launched] = await Promise.all([
       tmuxSessionsProbe.for({}).fresh({ maxAgeMs: 0 }),
-      listScoutLaunchedTmuxSessions(),
+      listScoutLaunchedTmuxActivity(),
     ]);
     if (probe.status !== "fresh" || probe.error) throw new Error("tmux activity is not fresh");
     return (probe.value ?? []).map((session) => ({
       name: session.name,
       attached: session.attached,
       createdAtMs: session.createdAt ? session.createdAt * 1_000 : null,
-      activityAtMs: session.activityAt ? session.activityAt * 1_000 : null,
+      // A harness that reports its own turn answers through `readTurn`. Its
+      // window clock moves with idle redraws, so it says nothing.
+      activityAtMs: Math.max(session.activityAt ? session.activityAt * 1_000 : 0,
+        turnReaderForTmuxSession(session.name) ? 0 : launched.get(session.name) ?? 0) || null,
       launchedByScout: launched.has(session.name),
     }));
   },
+  readTurn: async (name) => await turnReaderForTmuxSession(name)?.(name) ?? null,
+  closeSilentTurns: (input) => flightLifecycleService.closeSilentTurns(input),
   listSessionOwners: async () => {
     const owners = await listRelayAgentTmuxSessionOwners();
     for (const endpoint of localOneOffTmuxEndpoints()) {
@@ -2948,10 +3403,151 @@ const relayAgentReaper = new RelayAgentSessionReaper({
     }
     return owners;
   },
-  killSession: (sessionName) => sleepLocalAgentSession(sessionName),
+  killSession: async (sessionName) => {
+    await sleepLocalAgentSession(sessionName);
+    const matching = Object.values(runtime.peek().endpoints).filter((endpoint) =>
+      endpoint.nodeId === nodeId
+      && endpoint.transport === "tmux"
+      && tmuxNameForReaper(endpoint) === sessionName,
+    );
+    await markEndpointsSleptOffline(matching, "idle_worker");
+  },
   reconcileLeases: ({ liveSessionNames, owners }) => {
     reconcileRelayAgentProcessLeases({ liveSessionNames, owners });
   },
+  log: (message) => console.log(message),
+  warn: (message) => console.warn(message),
+});
+
+const fieldInactivitySweepIntervalMs = Number.parseInt(
+  process.env.OPENSCOUT_FIELD_INACTIVITY_SWEEP_INTERVAL_MS ?? String(DEFAULT_FIELD_INACTIVITY_SWEEP_INTERVAL_MS),
+  10,
+);
+const fieldInactivityReaper = new FieldInactivityReaper({
+  nodeId,
+  snapshot: () => runtime.peek(),
+  exemptAgentIds: () => new Set([
+    ...nodeLocalProductAgentIds,
+    ...configuredCoreAgentIds,
+    operatorActorId,
+    systemActor.id,
+  ]),
+  attachedTmuxSessions: async () => {
+    const probe = await tmuxSessionsProbe.for({}).fresh({ maxAgeMs: 15_000 }).catch(() => null);
+    if (!probe || probe.error || !probe.value) return new Set<string>();
+    return new Set(probe.value.filter((session) => session.attached > 0).map((session) => session.name));
+  },
+  actorCreatedAtById: () => {
+    try {
+      return sharedControlPlaneStore?.actorCreatedAtById();
+    } catch {
+      return undefined;
+    }
+  },
+  isEndpointLive: (endpoint) =>
+    endpoint.state !== "offline"
+    && endpoint.state !== "stopped"
+    && (endpoint.metadata?.placement === "attached" || endpoint.metadata?.placement === "foreground")
+    && isLocalAgentEndpointAlive(endpoint),
+  markAgentDormant: async (agentId, inactiveAt, cutoff) => {
+    const current = runtime.peek();
+    const agent = current.agents[agentId];
+    if (!agent || !isAgentOnActiveField(agent)) return false;
+    if (Object.values(current.flights).some((flight) => activeFlightForAgent(flight, agentId))) return false;
+    const endpoints = Object.values(current.endpoints).filter((ep) => ep.agentId === agentId && ep.nodeId === nodeId);
+    const latest = Math.max(
+      trueMetadataActivityAt(agent.metadata, { now: inactiveAt }),
+      lastAgentFlightActivity(current, agentId),
+      ...endpoints.map((ep) => trueMetadataActivityAt(ep.metadata, { now: inactiveAt })),
+    );
+    if (latest > cutoff) return false;
+    for (const endpoint of endpoints) {
+      if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+        await shutdownLocalSessionEndpoint(endpoint).catch(() => {});
+      }
+      await persistEndpoint({
+        ...endpoint,
+        state: "offline",
+        metadata: {
+          ...(endpoint.metadata ?? {}),
+          inactiveAt,
+        },
+      });
+    }
+    await upsertAgentDurably({
+      ...agent,
+      metadata: {
+        ...(agent.metadata ?? {}),
+        inactiveAt,
+      },
+    });
+    return true;
+  },
+  retireOneTimeAgent: async (agentId, retiredAt, cutoff) => {
+    const current = runtime.peek();
+    const agent = current.agents[agentId];
+    if (!agent || !isAgentOnActiveField(agent)) return false;
+    if (Object.values(current.flights).some((flight) => activeFlightForAgent(flight, agentId))) return false;
+    const endpoints = Object.values(current.endpoints).filter((ep) => ep.agentId === agentId && ep.nodeId === nodeId);
+    const latest = Math.max(
+      trueMetadataActivityAt(agent.metadata, { now: retiredAt }),
+      lastAgentFlightActivity(current, agentId),
+      ...endpoints.map((ep) => trueMetadataActivityAt(ep.metadata, { now: retiredAt })),
+    );
+    if (latest > cutoff) return false;
+    for (const endpoint of endpoints) {
+      if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+        await shutdownLocalSessionEndpoint(endpoint).catch(() => {});
+      }
+      await persistEndpoint({
+        ...endpoint,
+        state: "stopped",
+        metadata: {
+          ...(endpoint.metadata ?? {}),
+          retiredFromFleet: true,
+          retiredAt,
+        },
+      });
+    }
+    await upsertAgentDurably({
+      ...agent,
+      metadata: {
+        ...(agent.metadata ?? {}),
+        retiredFromFleet: true,
+        retiredAt,
+      },
+    });
+    return true;
+  },
+  stopCardlessEndpoint: async (endpointId, inactiveAt, cutoff) => {
+    const current = runtime.peek();
+    const endpoint = current.endpoints[endpointId];
+    if (!endpoint || !isEndpointOnActiveField(endpoint)) return false;
+    if (Object.values(current.flights).some((flight) => activeFlightForAgent(flight, endpoint.agentId))) return false;
+    const latest = Math.max(
+      trueMetadataActivityAt(endpoint.metadata, { now: inactiveAt }),
+      lastAgentFlightActivity(current, endpoint.agentId),
+    );
+    if (latest > cutoff) return false;
+    if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+      await shutdownLocalSessionEndpoint(endpoint).catch(() => {});
+    }
+    await persistEndpoint({
+      ...endpoint,
+      state: "stopped",
+      metadata: {
+        ...(endpoint.metadata ?? {}),
+        inactiveAt,
+      },
+    });
+    return true;
+  },
+  markRelayOverridesInactive: (agentIds, inactiveAt) => markRelayAgentOverridesInactive(agentIds, inactiveAt),
+  pruneOneTimeCards: async ({ now, maxAgeMs, excludeAgentIds }) => {
+    await pruneOneTimeLocalAgentCards({ now, maxAgeMs, excludeAgentIds: [...excludeAgentIds] });
+  },
+  pruneDormantOverrides: (input) => pruneDormantRelayAgentOverrides(input),
+  onMutated: () => scheduleAgentRosterReconcile(),
   log: (message) => console.log(message),
   warn: (message) => console.warn(message),
 });
@@ -3047,6 +3643,9 @@ if (process.env.OPENSCOUT_ATTACHMENTS_DISABLED !== "1" && !sqliteDisabled) {
         if (!sqliteDisabled && sharedControlPlaneStore) {
           for (const hash of sharedControlPlaneStore.get().referencedAttachmentHashes(candidates)) found.add(hash);
         }
+        for (const hash of spineReferencedAttachmentHashes(spineBridge.kernel.reader, candidates)) {
+          found.add(hash);
+        }
         return found;
       },
     });
@@ -3095,7 +3694,7 @@ const externalSessionService = new BrokerExternalSessionService({
   warn: (message) => console.warn(message),
   connections: () => externalSessionConnections(process.env),
   transport: (connection) => devinSessionTransport(connection),
-  endpoints: () => Object.values(runtime.peek().endpoints),
+  endpoints: selector => endpointCandidates(runtime.peek().endpoints, selector),
   agent: (id) => runtime.agent(id),
   actor: (id) => runtime.actor(id),
   persistActor: upsertActorDurably,
@@ -3248,6 +3847,11 @@ const hubCollector = process.env.OPENSCOUT_HUB_COLLECTOR === "0"
 const managedAgentsPuller = process.env.OPENSCOUT_HUB_MANAGED_AGENTS === "0"
   ? null
   : new ManagedAgentsPuller({ log: (message) => console.warn(message) });
+// OpenAI Codex Cloud: pull cloud tasks via `codex cloud list --json`. Idle until
+// `scout hub connect codex-cloud`.
+const codexCloudPuller = process.env.OPENSCOUT_HUB_CODEX_CLOUD === "0"
+  ? null
+  : new CodexCloudPuller({ log: (message) => console.warn(message) });
 const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   nodeId,
   operatorId: operatorActorId,
@@ -3260,6 +3864,8 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   persistActor: upsertActorDurably,
   placeWorkChange: (before, after, context) => placeRuntimeChange(workLifecycleRegistry.forRecord(before), before, after, context) as never,
   deliver: request => deliveryAcceptanceService.accept(request),
+  deliveryReceipt: (requestId, { close }) => deliveryAcceptanceService.deliveryReceipt(operatorActorId, requestId, close
+    ? { code: "superseded", message: "The operator named a lead again before this ran.", evidence: "closed_before_acceptance" } : undefined),
   flight: id => journal.getFlight(id),
   cancelFlight: cancelBoardFlight,
   // One room per followed channel: merge the roster, never drop anyone already in it.
@@ -3586,7 +4192,72 @@ const sandboxManager = new SandboxManager({
   ],
 });
 
+let v2Runtime: ReturnType<typeof createScoutRuntime> | null = null;
+let v2MeshBridge: ReturnType<typeof createV2MeshBridge> | null = null;
+let v2HttpMount: ReturnType<typeof createV2HttpMount> | null = null;
+try {
+  const v2MeshIdentity = loadOrCreateV2MeshIdentity(nodeId, join(controlHome, "v2-mesh-identity.json"));
+  v2Runtime = createScoutRuntime({
+    localNodeId: nodeId,
+    storePath: join(controlHome, "v2-routing.sqlite"),
+    forwarder: new MeshForwarder({ identity: v2MeshIdentity }),
+    onlyInstalledAcp: false,
+  });
+  const v2MeshListenPort = process.env.OPENSCOUT_V2_MESH_PORT
+    ? Number.parseInt(process.env.OPENSCOUT_V2_MESH_PORT, 10)
+    : undefined;
+  v2MeshBridge = createV2MeshBridge({
+    nodeId,
+    identityFilePath: join(controlHome, "v2-mesh-identity.json"),
+    runtime: v2Runtime,
+    ...(typeof v2MeshListenPort === "number" && Number.isFinite(v2MeshListenPort) ? { listenPort: v2MeshListenPort } : {}),
+  });
+  v2HttpMount = createV2HttpMount({
+    pipeline: v2Runtime.pipeline,
+    authorizeRequest: (req, pathname) => {
+      let access: ReturnType<typeof brokerPrincipalAccess>;
+      try {
+        access = brokerPrincipalAccess(req as never, pathname, operatorHub, verifyTurnCredentialHere);
+      } catch (error) {
+        return {
+          ok: false,
+          status: error instanceof PrincipalAccessError ? error.status : 503,
+          error: error instanceof PrincipalAccessError ? error.code : "principal_policy_unavailable",
+        };
+      }
+      if (
+        access.claims
+        && (access.claims.agentId === operatorActorId
+          || access.claims.agentId === "operator"
+          || actorDirectory(runtime.peek().actors ?? {})[access.claims.agentId]?.kind === "person")
+      ) {
+        return { ok: false, status: 403, error: "turn_agent_required" };
+      }
+      const tc = req.transportContext as { scoped?: boolean; guest?: unknown; peer?: unknown; transport?: string } | undefined;
+      if (tc?.scoped) return { ok: false, status: 403, error: "access_denied" };
+      if (tc && (tc.guest || tc.peer || (tc.transport && !["unix-socket", "loopback"].includes(tc.transport)))) {
+        return { ok: false, status: 403, error: "local_only" };
+      }
+      return { ok: true };
+    },
+    authorizeGateAnswer: (req, requestedSenderId) => {
+      if (!brokerAttributionRequiresOperator((req as { transportContext?: never }).transportContext)) {
+        return { ok: false, status: 403, error: "operator_attribution_required" };
+      }
+      return { ok: true, senderId: requestedSenderId || operatorActorId };
+    },
+  });
+} catch (v2BootError) {
+  console.warn(
+    `[broker] v2 runtime initialized in degraded fallback mode: ${v2BootError instanceof Error ? v2BootError.message : String(v2BootError)}`,
+  );
+  v2Runtime = null;
+  v2MeshBridge = null;
+  v2HttpMount = null;
+}
+
 const localInvocationService = new BrokerLocalInvocationService({
+  cloudSteerApprovals,
   launchAdmission: macHostLaunchAdmission,
   pendingTaskFollowups: id => journal.pendingTaskFollowups(id),
   nodeId,
@@ -3619,7 +4290,13 @@ const localInvocationService = new BrokerLocalInvocationService({
   scoutbotReplyProvenanceMetadata,
   invokePairingSessionEndpoint,
   invokeA2AHttpEndpoint,
-  invokeLocalAgentEndpoint,
+  invokeLocalAgentEndpoint: (endpoint, invocation, hooks) =>
+    v2Runtime && process.env.OPENSCOUT_V2_LOCAL_INVOCATION === "1" && isV2StructuredTransport(endpoint.transport)
+      ? invokeLocalEndpointViaV2(endpoint, invocation, hooks, {
+          runtime: v2Runtime,
+          fallbackInvoke: invokeLocalAgentEndpoint,
+        })
+      : invokeLocalAgentEndpoint(endpoint, invocation, hooks),
   sandboxManager,
   hostWorkloadPolicy,
   attachSandboxReceiptToFlight,
@@ -3762,6 +4439,7 @@ const localAgentSyncService = new BrokerLocalAgentSyncService({
   isLocalAgentEndpointAliveAsync,
   isLocalAgentSessionAlive,
   isLocalAgentSessionAliveAsync,
+  isAcpEndpointAlive: (endpoint) => hasLiveAcpWorker(endpoint.id),
   shouldDisableGeneratedCodexEndpoint,
   upsertActor: upsertActorDurably,
   upsertAgent: upsertAgentDurably,
@@ -3796,6 +4474,8 @@ async function createCardlessProjectSessionForDelivery(input: {
   projectAgent?: { handle?: string };
   workspace?: "new_worktree";
   crewRole?: string;
+  /** Start the session with no way to write or to call Scout. */
+  readOnly?: boolean;
   requesterId: string;
   createdAt: number;
 }) {
@@ -3804,10 +4484,13 @@ async function createCardlessProjectSessionForDelivery(input: {
   const projectRoot = resolve(expandHomePath(input.projectPath));
   const requestedHarness = input.execution?.harness;
   const { harness, transport } = resolveCardlessSessionSpawnTarget(requestedHarness, {
-    claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT,
+    claudeTransport: input.readOnly
+      ? "claude_stream_json"
+      : (process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT ?? process.env.OPENSCOUT_CLAUDE_TRANSPORT),
     antigravityTransport: process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT,
     cwd: projectRoot,
   });
+  const readOnly = input.readOnly ? readOnlySessionLaunch(harness, transport) : null;
   const reasoningEffort = input.execution?.reasoningEffort?.trim();
   // Grok carries effort over ACP on `session/set_model`; Kimi exposes no
   // equivalent, so it stays a hard rejection there.
@@ -3816,7 +4499,7 @@ async function createCardlessProjectSessionForDelivery(input: {
       "kimi runtime profile does not support reasoning effort through its ACP transport",
     );
   }
-  const launchArgs = launchArgsForCardlessSession(harness, input.execution);
+  const launchArgs = [...launchArgsForCardlessSession(harness, input.execution), ...(readOnly?.launchArgs ?? [])];
   const sessionId = createRuntimeId("session");
   const projectName = basename(projectRoot) || projectRoot;
   const snapshot = runtime.peek();
@@ -3871,6 +4554,7 @@ async function createCardlessProjectSessionForDelivery(input: {
     ...(input.execution?.placement ? { placement: input.execution.placement } : {}),
     ...(launchArgs.length > 0 ? { launchArgs } : {}),
     ...(input.crewRole?.trim() ? { crewRole: input.crewRole.trim() } : {}),
+    ...(readOnly ? { permissions: readOnly.permissions } : {}),
   });
   const endpoint = runtime.peek().endpoints[registered.endpointId];
   if (!endpoint) {
@@ -3936,9 +4620,83 @@ function localCandidateProjectRoots(snapshot: ReturnType<typeof runtime.snapshot
  * forwards the invocation to that machine.
  */
 async function createProjectSessionForDelivery(
-  input: Parameters<typeof createCardlessProjectSessionForDelivery>[0] & { host?: string; profile?: string },
+  input: Parameters<typeof createCardlessProjectSessionForDelivery>[0] & { host?: string; environment?: string; profile?: string },
 ) {
-  const { host, profile, ...localInput } = input;
+  const { host, environment, profile, ...localInput } = input;
+  if (environment && !isCloudHost(host)) {
+    throw new RetryablePreEffectFailure("A provider environment applies only to a cloud session.");
+  }
+  if (isCloudHost(host)) {
+    const requestedHarness = input.execution?.harness;
+    const claudeAvailable = cloudProviderAcceptsHarness("managed-agents", requestedHarness)
+      && await isCloudProviderAvailable("managed-agents");
+    const codexAvailable = cloudProviderAcceptsHarness("codex-cloud", requestedHarness)
+      && await isCloudProviderAvailable("codex-cloud");
+    const resolvedCloud = resolveCloudProviderForHarness(requestedHarness, {
+      claude: claudeAvailable,
+      codex: codexAvailable,
+    });
+    if (!resolvedCloud.ok) {
+      throw new RetryablePreEffectFailure(resolvedCloud.error);
+    }
+    if (environment && resolvedCloud.provider !== "codex-cloud") {
+      throw new RetryablePreEffectFailure(`${CLOUD_AGENT_PROVIDERS[resolvedCloud.provider].label} has one environment, so a session cannot name another.`);
+    }
+    const sessionId = createRuntimeId("cloud");
+    const actorId = sessionId;
+    const endpointId = `endpoint.${actorId}.${nodeId}.${resolvedCloud.transport}`;
+    const displayName = CLOUD_AGENT_PROVIDERS[resolvedCloud.provider].label;
+    const requestedProject = input.projectPath?.trim();
+    const contextRepo = requestedProject && requestedProject.toLowerCase() !== "cloud" ? requestedProject : undefined;
+    const actor: Parameters<typeof upsertActorDurably>[0] = {
+      id: actorId,
+      kind: "agent",
+      displayName,
+      handle: actorId,
+      labels: ["cloud", resolvedCloud.provider],
+      metadata: {
+        cardless: true,
+        cloud: true,
+        cloudProvider: resolvedCloud.provider,
+        origin: "scout",
+        nodeId,
+        ...(contextRepo ? { repo: contextRepo } : {}),
+        ...(input.execution?.model?.trim() ? { model: input.execution.model.trim() } : {}),
+      },
+    };
+    const endpoint: AgentEndpoint = {
+      id: endpointId,
+      agentId: actorId,
+      nodeId,
+      harness: resolvedCloud.harness as AgentEndpoint["harness"],
+      transport: resolvedCloud.transport as AgentEndpoint["transport"],
+      state: "idle",
+      sessionId,
+      metadata: {
+        cardless: true,
+        cloud: true,
+        cloudProvider: resolvedCloud.provider,
+        origin: "scout",
+        ...(contextRepo ? { repo: contextRepo } : {}),
+        ...(input.execution?.model?.trim() ? { model: input.execution.model.trim() } : {}),
+        ...(input.execution?.reasoningEffort?.trim() ? { reasoningEffort: input.execution.reasoningEffort.trim() } : {}),
+        // The invocation starts the provider's session from this endpoint.
+        ...(environment ? { envId: environment } : {}),
+      },
+    };
+    await upsertActorDurably(actor);
+    await persistEndpoint(endpoint);
+    return {
+      kind: "resolved_session" as const,
+      session: {
+        sessionId,
+        actorId,
+        endpoint,
+        label: displayName,
+        nodeId,
+      },
+    };
+  }
   let onlyPeer: NodeDefinition | undefined;
   if (host?.trim()) {
     const snapshot = runtime.peek();
@@ -4242,7 +5000,7 @@ async function createIsolatedAgentEndpointForInvocation(
   const { harness, transport } = resolveCardlessSessionSpawnTarget(
     requestedHarness ?? baseEndpoint?.harness,
     {
-      claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT,
+      claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT ?? process.env.OPENSCOUT_CLAUDE_TRANSPORT,
       antigravityTransport: process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT,
       cwd: projectRoot,
     },
@@ -4475,8 +5233,8 @@ async function dispatchAcceptedInvocation(invocation: InvocationRequest): Promis
   await invocationDispatchService.dispatchAcceptedInvocation(invocation);
 }
 
-async function failAcceptedInvocation(invocation: InvocationRequest, detail: string): Promise<void> {
-  await invocationDispatchService.failAcceptedInvocation(invocation, detail);
+async function failAcceptedInvocation(invocation: InvocationRequest, detail: string, rejection?: PeerRejectionRecord): Promise<void> {
+  await invocationDispatchService.failAcceptedInvocation(invocation, detail, rejection);
 }
 
 const peerDelivery: PeerDeliveryWorker = createPeerDeliveryWorker({
@@ -4486,6 +5244,7 @@ const peerDelivery: PeerDeliveryWorker = createPeerDeliveryWorker({
   localNode: currentLocalNode,
   localNodeId: nodeId,
   nodeFor: (id) => runtime.node(id),
+  buildForNode: reportedBuildForNode,
   agentFor: (id) => runtime.agent(id),
   invocationFor: (id) => knownInvocations.get(id),
   recordDelivery: recordDeliveryDurably,
@@ -4659,8 +5418,36 @@ function recordDeputyDecision(build: () => Parameters<DeputyLedger["record"]>[0]
   }
 }
 
+function findActiveInvocationForSession(
+  sessionId: string,
+): { invocationId: string; flightId: string; conversationId?: string } | null {
+  const needle = sessionId.trim();
+  if (!needle) return null;
+  const snapshot = runtime.peek();
+  const candidates = Object.values(snapshot.flights)
+    .filter((flight) => flight && flight.state !== "completed" && flight.state !== "failed" && flight.state !== "cancelled")
+    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+  for (const flight of candidates) {
+    if (runtime.flightForInvocation(flight.invocationId)?.id !== flight.id) continue;
+    const inv = knownInvocations.get(flight.invocationId);
+    const traceMatch = flightSessionTrace(flight).some((entry) => entry.sessionId === needle);
+    const metaSession = typeof flight.metadata?.sessionId === "string" ? flight.metadata.sessionId : undefined;
+    const targetSession = inv?.execution?.targetSessionId;
+    const endpoint = Object.values(snapshot.endpoints).find((ep) => ep.agentId === flight.targetAgentId);
+    if (traceMatch || metaSession === needle || targetSession === needle || endpoint?.sessionId === needle) {
+      return {
+        invocationId: flight.invocationId,
+        flightId: flight.id,
+        ...(inv?.conversationId ? { conversationId: inv.conversationId } : {}),
+      };
+    }
+  }
+  return null;
+}
+
 const permissionService = new BrokerPermissionService({
   conversationForSession: sessionId => conversationIdForSession(runtime.peek(), sessionId),
+  invocationForSession: findActiveInvocationForSession,
   operatorId: operatorActorId,
   nodeId,
   createId: () => createRuntimeId("permission"),
@@ -4693,8 +5480,8 @@ const permissionService = new BrokerPermissionService({
   },
   // A native session's request has no tmux pane to rebind: its hook went with the old runtime.
   reattach: request => request.native ? Promise.resolve({ sessionOpen: false }) : reattachTmuxPermission(request),
-  transition: (id, state, requestId) => transitionInvocation(id,
-    permissionWaitPatch(runtime.flightForInvocation(id), state, requestId, operatorActorId, Date.now())),
+  transition: (id, state, requestId, detail) => transitionInvocation(id,
+    permissionWaitPatch(runtime.flightForInvocation(id), state, requestId, operatorActorId, Date.now(), detail)),
   // A harness dialog, not a question an agent put to the operator: it reads
   // and rings as a permission request, and a tap opens the request.
   notify: (invocation, record, prompt) => {
@@ -4724,12 +5511,43 @@ const permissionService = new BrokerPermissionService({
 configureManagedPermissionHandler((invocation, prompt) =>
   permissionService.wait(withSwarmDeputy(invocation, runtime, operatorActorId), prompt));
 
+/** The flight a session was working on when a call of its was refused: a late note may be about one that has finished. */
+function flightForSessionAt(sessionId: string, at: number): FlightRecord | null {
+  const flights = runtime.peek().flights;
+  const active = flights[findActiveInvocationForSession(sessionId)?.flightId ?? ""];
+  if (active && (active.startedAt ?? 0) <= at) return active;
+  return Object.values(flights)
+    .filter((flight) => (flight.startedAt ?? 0) <= at && flightSessionTrace(flight).some((entry) => entry.sessionId === sessionId))
+    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))[0] ?? null;
+}
+
+const permissionRefusals = new PermissionRefusalReporter({
+  flightFor: flightForSessionAt,
+  updateFlight: (flightId, refusals) => durableStore.runWrite(async () => {
+    const flight = journal.getFlight(flightId) ?? runtime.peek().flights[flightId];
+    if (!flight) return;
+    const updated: FlightRecord = { ...flight, metadata: { ...flight.metadata, permissionRefusals: refusals(flight) } };
+    await durableStore.commitEntries({ kind: "flight.record", flight: updated, preserveCurrent: true }, async () => {
+      await runtime.upsertFlight(updated, { preserveCurrent: true });
+    });
+  }),
+  agentName: (actorId) => agentDisplayNameFor(actorId)?.trim() || nativeActorName(actorId) || "An agent",
+  notify: ({ refusal, text, agentId, flight }) => operatorAttentionService.recordPermissionRefused({
+    text, agentId, sessionId: refusal.sessionId, projectRoot: refusal.cwd, refusedBy: refusal.refusedBy === "rule" ? "rule" : "scout",
+    ...(flight ? { flightId: flight.id } : {}), ...(refusal.requestId ? { requestId: refusal.requestId } : {}),
+  }),
+  audit: (refusal, agentId) => writeAudit({ ...permissionRefusalAuditEntry(refusal), ...auditAgent(agentId) }),
+  warn: (message) => console.warn(message),
+});
+
 /** Claude Code permission dialogs and native Antigravity questions. */
 const permissionClassifier = new PermissionClassifier({
   warn: (message) => console.warn(message),
 });
 const nativePermissions = new NativePermissionRequests({
   permissions: permissionService,
+  createId: () => createRuntimeId("permission"),
+  onRefused: (refusal) => { void permissionRefusals.report(refusal); },
   supervisor: (ask) => {
     const policy = loadContinuationPolicy();
     return decideNativeToolSupervisor({
@@ -4801,14 +5619,18 @@ const nativePermissions = new NativePermissionRequests({
   // Structured Claude PermissionRequest hooks own Scout-launched Claude sessions too
   // (superseding tmux pane scraping); never skip them as `scout_managed`.
   notify: ({ requestId, prompt, actorId, view }) => {
+    const active = prompt.sessionId ? findActiveInvocationForSession(prompt.sessionId) : null;
     if (prompt.sessionId && prompt.harness) mcpEvents?.observeSession({ host: nodeId, harness: prompt.harness,
-      sessionId: prompt.sessionId, state: "waiting_for_approval" });
+      sessionId: prompt.sessionId, state: "waiting_for_approval", ...(active?.flightId ? { flightId: active.flightId } : {}) });
     const verdict = runtime.collaborationRecord(requestId)?.metadata?.permissionVerdict as Record<string, unknown> | undefined;
     operatorAttentionService.queuePermissionRequest({
       requestId, text: prompt.text, view: withSignalLine(view, verdict), agentId: actorId, requesterNodeId: nodeId,
       // A call an escalation signal held gets no always-allow: the next one should reach the operator too.
       ...(prompt.decisions.includes("project") && typeof verdict?.signal !== "string" ? { canAlwaysAllow: true } : {}),
       projectRoot: prompt.projectRoot, sessionId: prompt.sessionId, createdAt: Date.now(),
+      ...(active?.conversationId ? { conversationId: active.conversationId } : {}),
+      ...(active?.flightId ? { flightId: active.flightId } : {}),
+      ...(active?.invocationId ? { invocationId: active.invocationId } : {}),
     });
   },
   notifyQuestion: ({ itemId, ask, actorId, view }) => {
@@ -5187,8 +6009,10 @@ const unavailableTargetService = new BrokerUnavailableTargetService({
     try { if (!statSync(projectRoot).isDirectory()) return null; } catch { return null; }
     if (!areHarnessBinariesAvailable({ harness: endpoint.harness, transport: endpoint.transport })) return null;
     const resumesSessionId = endpoint.transport === "codex_app_server"
-      ? codexEndpointResumeThreadId(endpoint)
-      : undefined;
+      ? (codexEndpointResumeThreadId(endpoint) ?? (endpoint.state !== "offline" ? endpoint.sessionId : undefined))
+      : (isDirectLocalAgentTransport(endpoint.transport) && endpoint.state !== "offline"
+          ? endpoint.sessionId
+          : undefined);
     return { projectRoot, harness: endpoint.harness, ...(resumesSessionId ? { resumesSessionId } : {}) };
   },
   isEndpointAlive: (endpoint) => localEndpointCanReceive(endpoint, isLocalAgentEndpointAlive),
@@ -5225,10 +6049,11 @@ const taskService = new BrokerTaskService({
   },
   accept: payload => deliveryAcceptanceService.accept(payload, { receiptReserved: true, admissionReserved: true }),
   interrupt: interruptFlightSession,
-  steer: async (_invocation, flight, prompt) => {
+  steer: async (_invocation, flight, prompt, requester) => {
     const result = await steerBrokerFlight(flight.id, {
       prompt,
       taskFollowup: true,
+      ...(requester ? { requester } : {}),
       allowRemoteForward: true,
     });
     return {
@@ -5255,7 +6080,7 @@ const taskService = new BrokerTaskService({
           throw new ProvenRequestFailure(refusal.detail, refusal.error, refusal.evidence);
         }
       }
-      throw new Error(`task home rejected request (${response.status}): ${await response.text()}`);
+      throw new Error(`task home rejected request (${response.status}): ${describePeerErrorBody(await readPeerErrorText(response)) ?? "no reason given"}`);
     }
     return response.json();
   },
@@ -5434,6 +6259,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     const snapshot = runtime.peek();
     const target = payload.target;
     const host = target?.kind === "project_path" ? target.host : target?.kind === "session_id" ? target.host : undefined;
+    if (isCloudHost(host)) return;
     const actorId = target?.kind === "agent_id" ? target.agentId : target?.kind === "agent_label"
       ? Object.values(agentDirectory(snapshot.agents)).find(agent => [agent.id, agent.handle, agent.displayName].includes(target.label))?.id : undefined;
     const endpoint = actorId ? homeEndpointForAgent(snapshot, actorId) : undefined;
@@ -5449,7 +6275,11 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     for (const peer of peers) if (peer.id !== nodeId && !peer.capabilities?.includes(SCOUT_TASKS_CAPABILITY))
       throw new Error(`target runtime does not advertise ${SCOUT_TASKS_CAPABILITY}; upgrade it before dispatch`);
   },
-  submitSessionInput: input => deliverInPlace({ ...input, requireExactHarness: true }),
+  submitSessionInput: input => deliverSessionInputViaV2(input, {
+    nodeId,
+    pipeline: v2Runtime?.pipeline,
+    fallbackSubmit: next => deliverInPlace({ ...next, requireExactHarness: true }),
+  }),
   upsertSessionInputActor: upsertActorDurably,
   commandAdmission,
   readAcceptedMessage: id => runtime.readMessage(id),
@@ -5542,6 +6372,8 @@ const brokerService = createBrokerCoreService({
   readStorageStatus: () => {
     const spine = readSpineStatusForHealth();
     return {
+      // Spine is the canonical journal: this says whether its commits land.
+      journal: spineBridge.kernel.writer.writeStatus(),
       spine,
       legacyMigration: {
         status: spine.migration.status,
@@ -5561,6 +6393,7 @@ const brokerService = createBrokerCoreService({
     snapshot: () => runtime.peek(),
     nodeId,
     meshId,
+    build: loadScoutNodeBuild(),
     actorDisplayName: brokerActorDisplayName,
     sessionNamer: sessionNameService ? () => sessionNameService.endpointNamer() : undefined,
   }, query),
@@ -5568,22 +6401,9 @@ const brokerService = createBrokerCoreService({
   readRuntimeCatalog: readBrokerRuntimeCatalogSnapshot,
   executeCommand: handleCommand,
   postConversationMessage,
-  upsertMessageReaction: async (input) => {
-    if (!sharedControlPlaneStore) {
-      throw Object.assign(new Error("broker sqlite disabled"), { status: 503, reason: "sqlite_disabled" });
-    }
-    return sharedControlPlaneStore.get().upsertMessageReaction(input);
-  },
-  removeMessageReaction: async (input) => {
-    if (!sharedControlPlaneStore) {
-      throw Object.assign(new Error("broker sqlite disabled"), { status: 503, reason: "sqlite_disabled" });
-    }
-    return sharedControlPlaneStore.get().removeMessageReaction(input);
-  },
-  listMessageReactions: async (channelId) => {
-    if (!sharedControlPlaneStore) return [];
-    return sharedControlPlaneStore.get().listMessageReactions(channelId);
-  },
+  upsertMessageReaction: async (input) => durableStore.upsertMessageReaction(input),
+  removeMessageReaction: async (input) => durableStore.removeMessageReaction(input),
+  listMessageReactions: async (channelId) => durableStore.listMessageReactions(channelId),
   deliver: (payload, options) => deliveryAcceptanceService.accept(payload, options),
   invokeAgent: handleInvocationRequest,
 });
@@ -5591,7 +6411,10 @@ const brokerService = createBrokerCoreService({
 const brokerRepoTailService = new BrokerRepoTailService({
   readBrokerSnapshot: async () => runtime.peek(),
   getRepoWatchSnapshot,
-  repoWatchHintsFromBrokerSnapshot,
+  repoWatchHintsFromBrokerSnapshot: ({ agents, endpoints }) => repoWatchHintsFromBrokerSnapshot({
+    agents: agentDirectory(agents),
+    endpoints: endpointDirectory(endpoints),
+  }),
   repoWatchHintsFromTailDiscovery,
   getTailDiscovery,
   readRecentLiveEvents,
@@ -5692,26 +6515,37 @@ async function forwardAttachmentHostRead(input: import("./host-web-request.js").
   if (authority.id === nodeId) return input.path === "/v1/attachments/read"
     ? { status: 503, body: { error: "attachments_unavailable" } }
     : webControl.requestForHost(input);
-  if (!authority.brokerUrl) return { status: 503, body: { error: "Destination broker is unavailable" } };
+  const authorityUrls = httpMeshUrlsForNode(authority);
+  if (authorityUrls.length === 0) return { status: 503, body: { error: "Destination broker is unavailable" } };
   if (input.path === "/v1/attachments/read") {
-    if (!brokerUrlTrustedOnlyFor(input.nodeId, authority.brokerUrl)) return { status: 503, body: { error: "attachments_unavailable" } };
-  }
-  try {
-    const forwarded = await daemonMeshPeerFetch(authority.brokerUrl, "/v1/mesh/web-request", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: input.path, method: input.method, body: input.body }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!forwarded.ok) return { status: forwarded.status, body: { error: input.path === "/v1/attachments/read" ? "attachments_unavailable" : "Destination broker rejected host routing; check its version and mesh trust" } };
-    if (input.path === "/v1/attachments/read") return await readAttachmentHostResponse(forwarded, input.body as import("@openscout/protocol").ReadAttachment);
-    const result = await forwarded.json() as { status: number; body: unknown };
-    if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599) {
-      return { status: 502, body: { error: "Destination broker returned an invalid host response" } };
+    if (!authorityUrls.some((candidateUrl) => brokerUrlTrustedOnlyFor(input.nodeId, candidateUrl))) {
+      return { status: 503, body: { error: "attachments_unavailable" } };
     }
-    return result;
-  } catch {
-    return { status: 502, body: { error: "Destination broker could not be reached" } };
   }
+  for (const candidateUrl of authorityUrls) {
+    if (input.path === "/v1/attachments/read" && !brokerUrlTrustedOnlyFor(input.nodeId, candidateUrl)) {
+      continue;
+    }
+    try {
+      const forwarded = await daemonMeshPeerFetch(candidateUrl, "/v1/mesh/web-request", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: input.path, method: input.method, body: input.body }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!forwarded.ok) return { status: forwarded.status, body: { error: input.path === "/v1/attachments/read" ? "attachments_unavailable" : "Destination broker rejected host routing; check its version and mesh trust" } };
+      if (input.path === "/v1/attachments/read") return await readAttachmentHostResponse(forwarded, input.body as import("@openscout/protocol").ReadAttachment);
+      const result = await forwarded.json() as { status: number; body: unknown };
+      if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599) {
+        return { status: 502, body: { error: "Destination broker returned an invalid host response" } };
+      }
+      return result;
+    } catch (error) {
+      if (isMeshPeerTrustError(error)) {
+        return { status: 502, body: { error: "Destination broker could not be reached" } };
+      }
+    }
+  }
+  return { status: 502, body: { error: "Destination broker could not be reached" } };
 }
 
 const showStore = new BrokerShowStore(join(supportDirectory, "shows"), nodeId);
@@ -5957,6 +6791,7 @@ const trackerRunner = new TrackerRunner({
 const worktreeRetirement = new WorktreeRetirementService({
   nodeId,
   snapshot: () => runtime.peek(),
+  settings: () => resolveWorktreeRetirementSettings(loadUserConfig(), resolveRuntimeLifecycleConfig().inactivityHours),
   isEndpointAlive: isLocalAgentEndpointAliveAsync,
   ready: () => startupTrafficGate.snapshot().mutationsAdmitted,
   intervalMs: Number.parseInt(process.env.OPENSCOUT_WORKTREE_RETIRE_INTERVAL_MS ?? "3600000", 10) || 3_600_000,
@@ -6459,7 +7294,7 @@ const lineageService = new LineageProjectionService({
 async function steerBrokerFlight(
   id: string,
   // Task follow-ups already post their own attributed conversation message.
-  options: SteerOptions | { prompt: string; taskFollowup: true; allowRemoteForward: boolean; requestId?: never },
+  options: SteerOptions | { prompt: string; taskFollowup: true; requester?: ScoutAttribution; allowRemoteForward: boolean; requestId?: never },
 ): Promise<
   | SteerReceipt & {
       ok: true;
@@ -6474,11 +7309,12 @@ async function steerBrokerFlight(
       ok: false;
       steered: false;
       flightId: string;
-      code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+      code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt" | "external_cloud_approval_required";
       method: string | null;
       transport: string | null;
       reason?: string;
       detail: string;
+      recovery?: SteerRecovery;
     }
 > {
   const prompt = options.prompt.trim();
@@ -6580,7 +7416,10 @@ async function steerBrokerFlight(
         || code === "ui_policy_denied"
         || code === "no_live_surface"
         || code === "invalid_prompt"
+        || code === "external_cloud_approval_required"
       ) ? code : "steer_failed";
+      // This host's copy of the flight, so an older peer's refusal still says what to do.
+      const recovery = mappedCode === "steer_unsupported" ? steerRecovery(flight) : undefined;
       return {
         ok: false,
         steered: false,
@@ -6589,9 +7428,12 @@ async function steerBrokerFlight(
         method: typeof payload?.method === "string" ? payload.method : null,
         transport: typeof payload?.transport === "string" ? payload.transport : null,
         ...(typeof payload?.reason === "string" ? { reason: payload.reason } : {}),
-        detail: typeof payload?.detail === "string"
-          ? payload.detail
-          : `Remote host ${remoteHome} refused flight steer (${response.status}).`,
+        detail: recovery
+          ? steerRefusalText(`Not sent: ${remoteHome} did not accept input during the turn.`, recovery)
+          : typeof payload?.detail === "string"
+            ? payload.detail
+            : `Remote host ${remoteHome} refused flight steer (${response.status}).`,
+        ...(recovery ? { recovery } : {}),
       };
     } catch (error) {
       return {
@@ -6623,7 +7465,10 @@ async function steerBrokerFlight(
     endpoint,
     prompt,
     { flightId: flight.id, invocationId: flight.invocationId },
-    brokerTurnActuatorDeps("attribution" in options ? options.attribution : undefined),
+    // A task follow-up gets no UI fallback, but a cloud session still needs to know who asks.
+    "taskFollowup" in options
+      ? brokerTurnActuatorDeps(undefined, false, options.requester)
+      : brokerTurnActuatorDeps(options.attribution),
   );
   const steered: SteerResult = "taskFollowup" in options ? await actuate() : await recordSteer({
     target: "flight", sessionId: endpoint.sessionId ?? endpoint.id, flight,
@@ -6645,9 +7490,12 @@ async function steerBrokerFlight(
     steered.reason === "steer_unsupported"
     || steered.reason === "no_active_turn"
     || steered.reason === "ui_policy_denied"
+    || steered.reason === "external_cloud_approval_required"
     || steered.reason === "no_live_surface"
     || steered.reason === "invalid_prompt"
   ) ? steered.reason : "steer_failed";
+  const detail = steered.detail ?? `Could not steer flight ${flight.id}.`;
+  const recovery = code === "steer_unsupported" ? steerRecovery(flight) : undefined;
   return {
     ok: false,
     steered: false,
@@ -6656,7 +7504,8 @@ async function steerBrokerFlight(
     method: steered.method,
     transport: steered.transport,
     ...(steered.reason ? { reason: steered.reason } : {}),
-    detail: steered.detail ?? `Could not steer flight ${flight.id}.`,
+    detail: recovery ? steerRefusalText(detail, recovery) : detail,
+    ...(recovery ? { recovery } : {}),
   };
 }
 
@@ -6791,6 +7640,43 @@ async function resolveObservedSessionActuationTarget(
       observedExternal: true,
     };
   }
+  const managedPrefix = selector.startsWith("session:managed-agents:")
+    ? selector.slice("session:managed-agents:".length).trim()
+    : null;
+  const managedId = managedPrefix || selector;
+  const managedMirror = findManagedAgentsMirrorFiles(managedId);
+  if (
+    managedMirror
+    || (managedPrefix && resolveManagedAgentsApiConfig() !== null)
+  ) {
+    const meta = managedMirror ? readManagedAgentsSessionMeta(managedMirror.metaPath) : null;
+    const origin = meta?.origin === "scout" ? "scout" : "external";
+    return {
+      kind: "local",
+      endpoint: makeManagedAgentsSessionEndpoint({ sessionId: managedId, nodeId, origin }),
+      observedExternal: origin !== "scout",
+    };
+  }
+  const codexCloudPrefix = selector.startsWith("session:codex-cloud:")
+    ? selector.slice("session:codex-cloud:".length).trim()
+    : null;
+  const codexCloudId = codexCloudPrefix || selector;
+  const codexCloudMirror = findCodexCloudMirrorFiles(codexCloudId);
+  if (codexCloudMirror || codexCloudPrefix) {
+    const meta = codexCloudMirror ? readCodexCloudSessionMeta(codexCloudMirror.metaPath) : null;
+    const origin = meta?.origin === "scout" ? "scout" : "external";
+    return {
+      kind: "local",
+      endpoint: makeCodexCloudSessionEndpoint({
+        sessionId: codexCloudId,
+        nodeId,
+        origin,
+        model: meta?.model,
+        envId: meta?.environmentId,
+      }),
+      observedExternal: origin !== "scout",
+    };
+  }
   return direct;
 }
 
@@ -6811,6 +7697,23 @@ function isVerifiedLocalSessionId(sessionId: string): boolean {
     }
   }
   return false;
+}
+
+/** Settle a queued prompt as unsent when its author may not steer this cloud session. */
+function refuseQueuedCloudSteer(
+  endpoint: AgentEndpoint,
+  sessionId: string,
+  record: SessionControlOperationRecord,
+  leaseId: string,
+): boolean {
+  const detail = externalCloudSteerRefusal({
+    endpoint, sessionId, prompt: record.prompt ?? "", requesterId: record.attribution?.actorId, attribution: record.attribution,
+  }, { steerApprovals: cloudSteerApprovals });
+  if (!detail) return false;
+  sessionControlLedger?.settle(record.id, leaseId, {
+    status: "refused_nothing_sent", provedNothingSent: true, method: null, transport: endpoint.transport ?? null, detail,
+  });
+  return true;
 }
 
 async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
@@ -6852,6 +7755,50 @@ async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
         method: "queue:drain",
         transport: target.kind === "local" ? (target.endpoint.transport ?? "in_place") : "broker",
       });
+      if (target.kind === "local" && target.endpoint.transport === ("managed_agents" as AgentEndpoint["transport"])) {
+        const cloudSessionId = target.endpoint.sessionId ?? key;
+        if (refuseQueuedCloudSteer(target.endpoint, cloudSessionId, record, leaseId)) return false;
+        const res = await steerManagedAgentsSession(cloudSessionId, body);
+        if (res.ok) {
+          sessionControlLedger.settle(record.id, leaseId, {
+            status: "accepted",
+            method: "protocol:managed_agents_steer",
+            transport: "managed_agents",
+            detail: res.detail,
+          });
+          return true;
+        }
+        sessionControlLedger.settle(record.id, leaseId, {
+          status: "refused_nothing_sent",
+          method: null,
+          transport: "managed_agents",
+          detail: res.detail,
+        });
+        return false;
+      }
+      if (target.kind === "local" && target.endpoint.transport === ("codex_cloud" as AgentEndpoint["transport"])) {
+        const cloudSessionId = typeof target.endpoint.metadata?.externalSessionId === "string"
+          ? target.endpoint.metadata.externalSessionId
+          : (target.endpoint.sessionId ?? key);
+        if (refuseQueuedCloudSteer(target.endpoint, cloudSessionId, record, leaseId)) return false;
+        const res = await steerCodexCloudSession(cloudSessionId, body);
+        if (res.ok) {
+          sessionControlLedger.settle(record.id, leaseId, {
+            status: "accepted",
+            method: "protocol:codex_cloud_steer",
+            transport: "codex_cloud",
+            detail: res.reply?.trim() || "Codex Cloud follow-up turn delivered.",
+          });
+          return true;
+        }
+        sessionControlLedger.settle(record.id, leaseId, {
+          status: "refused_nothing_sent",
+          method: null,
+          transport: "codex_cloud",
+          detail: res.error,
+        });
+        return false;
+      }
       if (target.kind === "local" && target.observedExternal) {
         const harness = target.endpoint.harness === "codex" ? "codex" : "claude";
         const delivered = await deliverInPlace({
@@ -7215,8 +8162,10 @@ async function controlBrokerSession(
     const uiDenied = !drained
       && (updated?.status === "blocked" || updated?.status === "refused_nothing_sent")
       && typeof updated.detail === "string" && updated.detail.includes("ui_policy_denied");
+    const approvalNeeded = !drained && updated?.status === "refused_nothing_sent"
+      && Boolean(updated.detail?.includes(CLOUD_STEER_APPROVAL_REQUIRED_CODE));
     return {
-      ok: !uiDenied,
+      ok: !uiDenied && !approvalNeeded,
       status: drained ? (updated?.status ?? "accepted") : (updated?.status ?? "queued"),
       ...(updated ? { operationId: updated.id, record: updated } : {}),
       sessionId: resolvedSessionId,
@@ -7225,7 +8174,7 @@ async function controlBrokerSession(
       authorityTier: options.authorityTier,
       method: updated?.method ?? null,
       transport: updated?.transport ?? null,
-      ...(uiDenied ? { code: "ui_policy_denied" } : {}),
+      ...(uiDenied ? { code: "ui_policy_denied" } : approvalNeeded ? { code: CLOUD_STEER_APPROVAL_REQUIRED_CODE } : {}),
       detail: drained
         ? (updated?.detail ?? "Delivered immediately because session was idle.")
         : (updated?.detail ?? "Durably queued until the active turn completes."),
@@ -7437,6 +8386,7 @@ async function controlBrokerSession(
       || res.code === "turn_changed"
       || res.code === "steer_unsupported"
       || res.code === "ui_policy_denied"
+      || res.code === "external_cloud_approval_required"
       || res.code === "no_live_surface"
     );
     sessionControlLedger?.settle(record.id, claim.leaseId, {
@@ -7714,7 +8664,7 @@ async function steerBrokerSession(
       steered: false;
       sessionId: string;
       nodeId?: string;
-      code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+      code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt" | "external_cloud_approval_required";
       method: string | null;
       transport: string | null;
       reason?: string;
@@ -7793,6 +8743,7 @@ async function steerBrokerSession(
         || code === "ui_policy_denied"
         || code === "no_live_surface"
         || code === "invalid_prompt"
+        || code === "external_cloud_approval_required"
       ) ? code : "steer_failed";
       return {
         ok: false,
@@ -7857,6 +8808,7 @@ async function steerBrokerSession(
     || steered.reason === "no_active_turn"
     || steered.reason === "turn_changed"
     || steered.reason === "ui_policy_denied"
+    || steered.reason === "external_cloud_approval_required"
     || steered.reason === "no_live_surface"
     || steered.reason === "invalid_prompt"
   ) ? steered.reason : "steer_failed";
@@ -7882,8 +8834,10 @@ workOrchestrator = routeAliasDatabase
       acceptDelivery: (request) => deliveryAcceptanceService.accept(request),
       cancelFlight: cancelWorkPlanFlight,
       prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
-      upsertWorkItem: async (record) => { await recordCollaborationDurably(record); },
+      upsertWorkItem: async (record) => { await recordCollaborationDurably(record, { planRoot: true }); },
+      ...(rolePasses?.watch ? { watch: rolePasses.watch } : {}),
       getWorkItem: (workId) => runtime.collaborationRecord(workId),
+      runtimeCatalog: () => runtimeCatalogService.current(),
       getFlight: (flightId) => {
         const found = journal.getFlight(flightId) ?? runtime.flight(flightId);
         if (!found) return undefined;
@@ -7976,6 +8930,17 @@ const telemetrySessionsService = new TelemetrySessionsService({
   },
 });
 
+function trustedMeshOrigin(id: string) {
+  const node = runtime.node(id);
+  return node?.meshId === meshId && httpMeshUrlsForNode(node).find(base => {
+    let origin: URL;
+    try { origin = new URL(base); } catch { return false; }
+    return origin.protocol === "https:" && origin.pathname === "/" && !origin.search && !origin.hash
+      && !origin.username && !origin.password && origin.href === origin.origin + "/"
+      && brokerUrlTrustedOnlyFor(id, base);
+  });
+}
+
 const memoryRadar = new MemoryRadarService({
   hostId: nodeId,
   fleet: () => {
@@ -7984,14 +8949,7 @@ const memoryRadar = new MemoryRadarService({
     const peers = [...activeTrustedPeerNodeIds()].map(id => ({
       nodeId: id,
       get: async (path: string, signal: AbortSignal) => {
-        const node = runtime.node(id);
-        const url = node?.meshId === meshId && httpMeshUrlsForNode(node).find(base => {
-          let origin: URL;
-          try { origin = new URL(base); } catch { return false; }
-          return origin.protocol === "https:" && origin.pathname === "/" && !origin.search && !origin.hash
-            && !origin.username && !origin.password && origin.href === origin.origin + "/"
-            && brokerUrlTrustedOnlyFor(id, base);
-        });
+        const url = trustedMeshOrigin(id);
         if (!url) throw new Error("No authenticated memory radar route");
         return daemonMeshPeerFetch(url, path, { method: "GET", signal });
       },
@@ -8019,6 +8977,7 @@ const routeRequest = createBrokerHttpRouter({
     } catch { return { status: 502, body: { error: "remote_login_unavailable" } }; }
   },
   workLifecycles,
+  workHandoffs,
   workSweeps,
   workOrchestrator,
   cancelFlight: cancelBrokerFlight,
@@ -8048,6 +9007,7 @@ const routeRequest = createBrokerHttpRouter({
   desk: { store: deskStore, onChanged: notifyDeskChanged },
   workspaceSuggestions: { service: workspaceSuggestionService },
   worktreeRetirement: { service: worktreeRetirement },
+  defaultRadarMaxAgeSeconds: () => Math.round(resolveRuntimeLifecycleConfig().inactivityHours * 3_600),
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
     service: attachmentService, nodeId,
@@ -8088,12 +9048,22 @@ const routeRequest = createBrokerHttpRouter({
     },
   }),
   permissionService,
+  cloudSteerApprovals,
   reportPermissionDesktop: (report) => operatorAttentionService.reportPermissionDesktop(report),
   permissionClassifier,
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   coordination: routeAliasDatabase ? new CoordinationReads({
     reader: spineBridge.kernel.reader, mirror: spinePeerMirror, db: routeAliasDatabase,
     peers: activeTrustedPeerNodeIds, approvals: () => a2aApprovalStore.pendingSnapshot(), operator: operatorActorId,
+    subscribe: (changed, scope) => {
+      const spine = scope === "auxiliary" ? undefined : spineBridge.kernel.writer.subscribeHead(changed);
+      const local = runtime.subscribe(event => {
+        if (event.kind === "collaboration.upserted" || event.kind === "collaboration.event.appended") changed();
+      });
+      const access = meshAccessStore?.onGenerationChange(changed);
+      if (scope === "auxiliary") dispatchObservers.add(changed);
+      return () => { dispatchObservers.delete(changed); spine?.(); local(); access?.(); };
+    },
   }) : undefined,
   decisionCards: decisionCardService,
   memoryRadar,
@@ -8120,6 +9090,7 @@ const routeRequest = createBrokerHttpRouter({
     suspicious: permissionSignals.observeOutput(`native:${harness}:${sessionId}`, cwd, output, toolName ? `${toolName} output` : "tool output"),
   }),
   operatorHub,
+  sessionShares,
 
   harnessHooks: new HarnessHooks({
     scoutInvocation: resolveRuntimeScoutCliInvocation,
@@ -8132,6 +9103,25 @@ const routeRequest = createBrokerHttpRouter({
         ts: Date.now(), actorId: operatorActorId, nodeId, payload: { action, phase } };
       controlStreams.streamRecordedEvent(event);
       publishControlEvent(event);
+    },
+  }),
+  fileStream: createFileStreamHandler({
+    nodeId,
+    control: keyId => trustedPeerStore?.trustedPeer(keyId)?.tier === "control",
+    forward: async (id, body, signal) => {
+      const url = trustedMeshOrigin(id);
+      if (!url) return new Response(null, { status: 403 });
+      return daemonMeshPeerFetch(url, "/v1/mesh/tail/files", {
+        method: "POST", signal, redirect: "error", headers: { "content-type": "application/json" }, body,
+      });
+    },
+    messages: async (conversationId, remote) => {
+      const visible = () => !remote || isLocalSharedConversation(
+        spineBridge.kernel.reader.get("conversation", conversationId).record, nodeId);
+      if (!visible()) return;
+      const rows = await brokerService.readMessages?.({ conversationId, limit: 6, since: Date.now() - 172800000 });
+      if (!visible()) return;
+      return rows?.filter(row => !remote || row.originNodeId === nodeId);
     },
   }),
   meshPeerLinks: {
@@ -8239,6 +9229,7 @@ const routeRequest = createBrokerHttpRouter({
       ? { harness: input.harness as AgentHarness }
       : {}),
     ...(input.projectPath ? { projectPath: input.projectPath } : {}),
+    ...(input.forkIfLive === true ? { forkIfLive: true } : {}),
   }), input.peerKeyId),
   startMeshProjectSession: startMeshProjectSessionForPeer,
   threadEvents,
@@ -8476,7 +9467,8 @@ const routeRequest = createBrokerHttpRouter({
   publishEphemeralEvent: publishEphemeralRuntimeEvent,
   terminalSessions: () => sharedControlPlaneStore?.get() ?? null,
   runningRolePass: (assignmentId) => rolePasses?.runningPass(assignmentId) ?? null,
-  ...(rolePasses ? { ensureRolePass: (assignmentId: string) => rolePasses.ensure(assignmentId) } : {}),
+  ...(rolePasses ? { ensureRolePass: (assignmentId: string, run?: "always" | "if_changed") => rolePasses.ensure(assignmentId, run) } : {}),
+  ...(rolePasses?.watch ? { watchers: rolePasses.watch } : {}),
 });
 
 function openRolesControlPlaneDb() {
@@ -8497,6 +9489,7 @@ function openRolesControlPlaneDb() {
 
 function createBrokerHttpServer(listener: LocalListenerKind): ReturnType<typeof createServer> {
   return createServer((request, response) => {
+    observeSlowRequest(request, response, { source: "runtime" });
     if (listener === "unix" || isRuntimeLoopbackTcpSocket(request.socket, port)) localIngressSockets.set(request.socket, listener);
     // Mesh trust cone ingress gate: classifies the transport, and for remote
     // peers verifies the signed request before the router sees it (default
@@ -8552,6 +9545,9 @@ async function routeBrokerHttpRequest(
       }, request, response);
       return;
     }
+  }
+  if (v2HttpMount && await v2HttpMount(request as never, response as never, unixListener)) {
+    return;
   }
   if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
     return;
@@ -8643,9 +9639,9 @@ console.log(`[openscout-runtime] secret redaction armed (${secretRedaction.regis
 {
   const pq = postQuantumStatus();
   if (pq.strict) {
-    console.log(`[openscout-runtime] post-quantum: strict (mesh TLS ${pq.meshTlsGroups}, hybrid ML-DSA-65 signatures, Noise *hfs pairing, sealed push and hub v2); peers older than Scout ${pq.minimumPeerVersion} are refused`);
+    console.log(`[openscout-runtime] post-quantum: strict (mesh TLS ${pq.meshTlsGroups}, hybrid ML-DSA-65 signatures, Noise *hfs pairing, sealed push and hub v2); classical-only peers are refused`);
   } else {
-    console.warn(`[openscout-runtime] WARNING: post-quantum enforcement is OFF (${pq.classicalAllowedBy}). Classical-only peers, phones and hub reporters are accepted. Unset it once every peer runs Scout ${pq.minimumPeerVersion} or newer.`);
+    console.warn(`[openscout-runtime] WARNING: post-quantum enforcement is OFF (${pq.classicalAllowedBy}). Classical-only peers, phones and hub reporters are accepted. Unset it once every peer runs a post-quantum Scout release.`);
   }
 }
 
@@ -8785,6 +9781,7 @@ try {
   }
   await bootstrapIdentityWrite;
   startupTrafficGate.admitMutations();
+  rolePasses?.start();
   availabilityLog.transition("broker", "available", "ready", {
     pid: process.pid,
     detail: `broker listening on 127.0.0.1:${port} (scope: ${advertiseScope})`,
@@ -8898,6 +9895,23 @@ void lifecycleHooks.refreshScript()
   .finally(() => { void replaySpooledLifecycle(); });
 setInterval(() => { void replaySpooledLifecycle(); }, 30_000).unref();
 
+// A hook that could not reach the runtime denied its call and left a note. Report each one now that the runtime is back.
+let permissionRefusalSpoolBusy = false;
+const reportSpooledRefusals = async () => {
+  if (permissionRefusalSpoolBusy) return;
+  permissionRefusalSpoolBusy = true;
+  try {
+    const reported = await drainPermissionRefusals((refusal) => permissionRefusals.reportSpooled(refusal));
+    if (reported) console.log(`[openscout-runtime] reported ${reported} permission refusal(s) made while the runtime was away`);
+  } catch (error) {
+    console.warn("[openscout-runtime] permission refusal notes not reported yet:", error);
+  } finally {
+    permissionRefusalSpoolBusy = false;
+  }
+};
+void reportSpooledRefusals();
+setInterval(() => { void reportSpooledRefusals(); }, 30_000).unref();
+
 otlpReceiver = localAdminKey ? undefined : await startBrokerOtlpReceiver(controlHome);
 const otlpTracing = configureOtlpTracingFromEnv(process.env, { serviceName: "openscout-runtime", nodeId });
 
@@ -8907,7 +9921,14 @@ function recoverStartupWork(): void {
   recoverTerminalReports();
   recoverTerminalWorkPromotions();
   void workOrchestrator?.reconcileActiveRuns().catch(error => console.warn("[openscout-runtime] work orchestrator reconciliation incomplete:", error));
-  void reconcileExistingFailedWork().catch(error => console.warn("[openscout-runtime] failed-work reconciliation incomplete:", error));
+  void reconcileExistingFailedWork()
+    .catch(error => console.warn("[openscout-runtime] failed-work reconciliation incomplete:", error))
+    .then(() => {
+      if (shuttingDown) return;
+      return reconcileInactiveCollaborationWork("startup").catch(error =>
+        console.warn("[openscout-runtime] collaboration lifecycle reconciliation incomplete:", error),
+      );
+    });
   // Pending derivations are computed from records, so one pass finds what a restart left.
   derivedRecords.kick();
   // Reconcile persisted external attempts without repeating a provider send.
@@ -8916,7 +9937,10 @@ function recoverStartupWork(): void {
     .catch((error) => console.error("[openscout-runtime] external session recovery failed", error));
   replyCompletionRecovery.recover()
     .then(() => bootstrapRegisteredLocalAgents())
-    .then(() => dispatchRecoveryService.recoverQueuedFlights({ reason: "startup" }))
+    .then(() => {
+      void workHandoffs.recoverSending().catch(error => console.warn("[openscout-runtime] handoff recovery incomplete:", error));
+      return dispatchRecoveryService.recoverQueuedFlights({ reason: "startup" });
+    })
     .catch((error) => {
       console.error("[openscout-runtime] local agent bootstrap or dispatch recovery failed:", error);
     });
@@ -8947,9 +9971,16 @@ function recoverStartupWork(): void {
       }
     });
   sweepAndCompactMeshNodes();
-  relayAgentReaper.sweep("startup").catch((error) => {
-    console.error("[openscout-runtime] startup relay-agent sweep failed:", error);
-  });
+  relayAgentReaper.sweep("startup")
+    .catch((error) => {
+      console.error("[openscout-runtime] startup relay-agent sweep failed:", error);
+    })
+    .then(() => {
+      if (shuttingDown) return;
+      return fieldInactivityReaper.sweep("startup").catch((error) => {
+        console.error("[openscout-runtime] startup field inactivity sweep failed:", error);
+      });
+    });
   routeAliasService?.sweepExpired();
   reconcileAgentRoster("startup");
 }
@@ -9033,6 +10064,18 @@ function startBrokerCoordination(): void {
     }, Math.max(60_000, relayAgentSweepIntervalMs)).unref();
   }
 
+  if (Number.isFinite(fieldInactivitySweepIntervalMs) && fieldInactivitySweepIntervalMs > 0) {
+    setInterval(() => {
+      if (shuttingDown) return;
+      fieldInactivityReaper.sweep("periodic").catch((error) => {
+        console.error("[openscout-runtime] periodic field inactivity sweep failed:", error);
+      });
+      reconcileInactiveCollaborationWork("periodic").catch((error) => {
+        console.warn("[openscout-runtime] periodic collaboration lifecycle sweep failed:", error);
+      });
+    }, Math.max(60_000, fieldInactivitySweepIntervalMs)).unref();
+  }
+
   // Share macOS pressure evidence with launch admission. Under critical
   // pressure reclaim all eligible idle workers, not just the excess over cap.
   if (process.platform === "darwin" && relayAgentSweepIntervalMs > 0) {
@@ -9083,6 +10126,7 @@ function startBrokerCoordination(): void {
   fallbackRunService.start();
   hubCollector?.start();
   managedAgentsPuller?.start();
+  codexCloudPuller?.start();
   if (routeAliasService) {
     routeAliasSweepTimer = setInterval(() => {
       routeAliasService.sweepExpired();
@@ -9097,10 +10141,12 @@ function startBrokerCoordination(): void {
 
 async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise<void> {
   derivedRecords.stop();
+  rolePasses?.stop();
   if (shuttingDown) {
     return;
   }
   shuttingDown = true;
+  sessionShares.close();
   harnessLogin.shutdown();
   availabilityLog.transition("broker", "stopped", "shutdown", {
     pid: process.pid,
@@ -9121,6 +10167,8 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   meshPeerLinks?.stop();
   memoryRadar.close();
   await nativePermissions.close().catch(() => undefined);
+  await v2MeshBridge?.shutdown().catch(() => undefined);
+  await v2Runtime?.shutdown().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await observerSupervisor.stop();
   await vercelBoardService?.stop();
@@ -9128,6 +10176,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   fallbackRunService.stop();
   await hubCollector?.stop();
   await managedAgentsPuller?.stop();
+  await codexCloudPuller?.stop();
   await otlpReceiver?.close().catch(() => {
     console.warn("[openscout-runtime] OTLP receiver shutdown failed");
   });

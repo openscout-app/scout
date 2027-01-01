@@ -1,6 +1,6 @@
 {
   "name": "@openscout/protocol",
-  "version": "0.11.3",
+  "version": "0.12.4",
   "description": "Typed protocol for the OpenScout local control plane",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,6 +31,18 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./show-feedback": {
+      "bun": "./src/show-feedback.ts",
+      "types": "./dist/show-feedback.d.ts",
+      "import": "./dist/show-feedback.js",
+      "default": "./dist/show-feedback.js"
+    },
+    "./file-hashes": {
+      "bun": "./src/file-hashes.ts",
+      "types": "./dist/file-hashes.d.ts",
+      "import": "./dist/file-hashes.js",
+      "default": "./dist/file-hashes.js"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",
@@ -47,7 +59,7 @@
   },
   "scripts": {
     "prebuild": "bun ../../scripts/generate-runtime-catalog.ts",
-    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "build": "bun ../../scripts/build-package.mjs",
     "check": "bun ../../scripts/typecheck.mjs && bun ../../scripts/typecheck.mjs -p tsconfig.test.json && bun run check:catalog",
     "check:aot": "rm -rf node_modules/.cache/protocol-aot && bun build src/index.ts --target=bun --dts --external zod --outdir=node_modules/.cache/protocol-aot && test -s node_modules/.cache/protocol-aot/index.aot.ts",
     "check:catalog": "bun ../../scripts/generate-runtime-catalog.ts --check",

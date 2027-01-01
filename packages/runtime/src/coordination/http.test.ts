@@ -1,5 +1,8 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
+import type { Database } from "bun:sqlite";
+import { assertAction } from "../sql-gate.js";
+import { AUXILIARY_HEAD_SQL, type AuxiliaryHead } from "./auxiliary-head.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +16,7 @@ import { openSpineKernel } from "../spine/index.js";
 import { WORK_EDGES_BATCH_SQL, WORK_ROWS_SQL } from "../spine/work-codec.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
+import { AGENT_ROSTER_SQL, AgentRosterTooLarge, readAgentRoster } from "./agent-roster.js";
 import { CHAT_SUMMARY_SQL } from "./chat-summary.js";
 import { CoordinationReads } from "./http.js";
 import { LiveSet } from "./live-set.js";
@@ -221,6 +225,145 @@ test("scoped replay advances filtered windows, invalidates on leaving scope and 
   expect(get("stream", before.resume).status).toBe(410);
 });
 
+test("auxiliary heads distinguish dispatches, events and records without reading the pages", () => {
+  const { get, work, store, kernel, mirror } = setup();
+  const read = (): AuxiliaryHead => {
+    const { status, raw } = get("head?live=auxiliary");
+    expect(status).toBe(200);
+    expect(raw.startsWith("data: ")).toBe(true);
+    return JSON.parse(raw.slice(6)).head;
+  };
+  const db = store.writerDb as unknown as Database;
+  const first = assertAction(db, read, { statements: 1, rows: 1, bytes: 128 });
+  expect(Object.keys(first).sort()).toEqual(["collaboration", "dispatches"]);
+  expect(read()).toEqual(first);
+  expect(get("head?live=auxiliary&limit=1").status).toBe(400);
+  expect(get("head?live=auxiliary&live=1").status).toBe(400);
+  const dispatch = { id: "one", kind: "unknown", askedLabel: "worker", detail: "private",
+    candidates: [], dispatchedAt: 12, dispatcherNodeId: "local" } as const;
+  const insert = () => store.recordScoutDispatch({ ...dispatch, candidates: [] });
+  expect(() => store.writerDb.transaction(() => {
+    insert();
+    throw new Error("rollback");
+  })()).toThrow("rollback");
+  expect(read()).toEqual(first);
+  insert();
+  const second = read();
+  expect(second.dispatches).not.toBe(first.dispatches);
+  expect(second.collaboration).toBe(first.collaboration);
+  insert();
+  expect(read()).toEqual(second);
+  work("new");
+  const third = read();
+  expect(third.dispatches).toBe(second.dispatches);
+  expect(third.collaboration).not.toBe(second.collaboration);
+  store.recordCollaborationEvent({ id: "event", recordKind: "work_item", recordId: "new",
+    kind: "created", actorId: "operator", at: 50 });
+  const fourth = read();
+  expect(fourth.collaboration).not.toBe(third.collaboration);
+  expect(fourth.dispatches).toBe(third.dispatches);
+  store.writerDb.exec("INSERT INTO coord_change(topic,subject_ref,op) VALUES ('bindings','separate','UPDATE')");
+  expect(read()).toEqual(fourth);
+  // A complete new process baseline invalidates the old marks even with
+  // matching counters. No ids or display data are carried on this stream.
+  const replacement = new CoordinationReads({ reader: kernel.reader, mirror, db: store.writerDb,
+    peers: () => new Set(), approvals: () => [], operator: "operator" });
+  let raw = "";
+  const res = Object.assign(new EventEmitter(), {
+    writeHead() {}, end() {}, write(chunk: string) { raw += chunk; return true; },
+  });
+  replacement.handle({ transportContext: { transport: "loopback", operator: true }, headers: {} } as never,
+    res as never, new URL("http://localhost/v1/coordination/head?live=auxiliary"));
+  res.emit("close");
+  const fresh = JSON.parse(raw.slice(6)).head;
+  expect(fresh.collaboration).not.toBe(fourth.collaboration);
+  expect(fresh.dispatches).not.toBe(fourth.dispatches);
+});
+
+test("a change of work authority invalidates only collaboration and follows the primary writer", () => {
+  const { kernel, get } = setup();
+  const mark = (): AuxiliaryHead => JSON.parse(get("head?live=auxiliary").raw.slice(6)).head;
+  const before = mark();
+  applyWorkMigrationPreflight(kernel.writer.db);
+  kernel.writer.db.exec("UPDATE work_migration SET phase='spine_authoritative' WHERE singleton=1");
+  const after = mark();
+  expect(after.collaboration).not.toBe(before.collaboration);
+  expect(after.dispatches).toBe(before.dispatches);
+  expect(mark()).toEqual(after);
+  executeWorkCommit(kernel.writer.db, { requesterId: "operator", idem: "new", intent: "seed",
+    allowPhase: ["spine_authoritative"], changes: [{ expectedRev: 0, record: {
+      id: "w", kind: "work_item", createdAt: 10, updatedAt: 10, title: "live",
+      createdById: "operator", nextMoveOwnerId: "worker", acceptanceState: "none", state: "working",
+    } }] });
+  expect(mark().collaboration).not.toBe(after.collaboration);
+});
+
+test("a live head wakes on commits, detects silent changes, repairs missed writes and drops revoked readers", async () => {
+  const { kernel, store, mirror, work, get } = setup();
+  let clock = 0;
+  const wakes = new Set<() => void>();
+  const reads = new CoordinationReads({ reader: kernel.reader, mirror, db: store.writerDb,
+    peers: () => new Set(["peer"]), approvals: () => [], operator: "operator",
+    subscribe: fn => { wakes.add(fn); return () => { wakes.delete(fn); }; } }, () => clock);
+  expect(get("head?live=1&missionId=m").status).toBe(400);
+  expect(get("head?live=1&live=1").status).toBe(400);
+  // A plain local process is a supported reader. Scoped and remote
+  // transports are refused in the boundary test below.
+  expect(get("head?live=1", undefined, false).status).toBe(200);
+  const connect = () => {
+    const seen: { seq: number; auxSeq: number; viewEpoch: string }[] = [];
+    const socket = Object.assign(new EventEmitter(), {
+      revoked: false, ended: false, status: 0,
+      writeHead(status: number) { socket.status = status; },
+      write(chunk: string) { seen.push(JSON.parse(chunk.slice(6)).head); return true; },
+      end() { socket.ended = true; },
+    });
+    reads.handle({ transportContext: { transport: "loopback", operator: true }, headers: {} } as never,
+      socket as never, new URL("http://localhost/v1/coordination/head?live=1"), () => socket.revoked);
+    expect(socket.status).toBe(200);
+    return { socket, seen };
+  };
+  const put = (id: string) => kernel.writer.commit({ op: "actor.put", idem: id,
+    record: { id, kind: "agent", displayName: id } } as SpineCommand);
+  const timers = spyOn(globalThis, "setInterval");
+  const a = connect(), b = connect();
+  const [tick, interval] = timers.mock.calls[0]!;
+  timers.mockRestore();
+  try {
+    expect(interval).toBe(5_000);
+    expect(wakes.size).toBe(1);
+    const first = b.seen[0]!;
+    put("change");
+    for (let i = 0; i < 100; i++) for (const wake of wakes) wake();
+    for (let i = 0; i < 50 && b.seen.length < 2; i++) await Bun.sleep(15);
+    expect(b.seen).toHaveLength(2);
+    expect(b.seen[1]!.seq).toBeGreaterThan(first.seq);
+    expect(a.seen.at(-1)).toEqual(b.seen.at(-1));
+    work("silent");
+    a.socket.revoked = true;
+    clock += 5000;
+    tick();
+    expect(b.seen.at(-1)!.auxSeq).toBeGreaterThan(first.auxSeq);
+    expect(a.socket.ended).toBe(true);
+    const seq = b.seen.at(-1)!.seq;
+    put("lost");
+    clock += 15_000;
+    tick();
+    expect(b.seen.at(-1)!.seq).toBeGreaterThan(seq);
+    const c = connect();
+    expect(c.seen[0]).toEqual(b.seen.at(-1)!);
+    c.socket.emit("close");
+    expect(wakes.size).toBe(1);
+  } finally {
+    a.socket.emit("close");
+    b.socket.emit("close");
+  }
+  expect(wakes.size).toBe(0);
+  const before = b.seen.length;
+  tick();
+  expect(b.seen).toHaveLength(before);
+});
+
 test("open streams share one timer, one head read and one frame per scope; a failing one leaves alone", async () => {
   const { kernel, store, mirror, work } = setup();
   let heads = 0;
@@ -250,7 +393,11 @@ test("open streams share one timer, one head read and one frame per scope; a fai
 
   work("unrelated");
   heads = 0;
-  for (let i = 0; i < 100 && ![...streams, other].every(stream => stream.raw.includes("event: ")); i++) await Bun.sleep(50);
+  // The pulse can yield after the scoped stream but before servicing the last two sockets.
+  for (let i = 0; i < 100; i++) {
+    if (slow.writableEnded && broken.writableEnded && [...streams, other].every(stream => stream.raw.includes("event: "))) break;
+    await Bun.sleep(50);
+  }
   // One head and the scoped view's three models. A slow pass may read the head again for its next slice.
   expect(heads).toBeLessThan(streams.length);
   const frame = streams[0]!.raw.slice(": connected\n\n".length);
@@ -294,9 +441,9 @@ test("mirror resets do not acknowledge a preceding change and public reads reloa
   expect(get("chats?reach=my_hosts").body.items).toMatchObject([{ conversationId: "one", authority: "observe" }]);
 });
 
-test("the projection refuses browser, forwarded, remote and restricted principals", () => {
+test.each(["work", "head?live=1", "head?live=auxiliary"])("%s refuses browser, forwarded, remote and restricted principals", (path) => {
   const { reads } = setup();
-  const url = new URL("http://localhost/v1/coordination/work");
+  const url = new URL("http://localhost/v1/coordination/" + path);
   for (const context of [{ transport: "remote" }, { transport: "loopback", scoped: {} },
     { transport: "loopback", guest: {} }, { transport: "loopback", peer: {} }, { transport: "loopback", principal: { kind: "turn" } }]) {
     let code = 0;
@@ -380,8 +527,9 @@ test("every coordination read uses an index, never a table scan", () => {
   const ids = ["a", "b", "c"], m = "?1,?2,?3";
   // A partial index holds only the rows its predicate admits: reading it whole is bounded by that predicate.
   // A json_each list is bounded by the ids the caller passes.
-  const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b|^SCAN json_each VIRTUAL TABLE\b/;
+  const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b|^SCAN (json_each|page|p) VIRTUAL TABLE\b|^SCAN \(subquery-\d+\)/;
   const plans: [string, unknown[], typeof spine][] = [
+    [AUXILIARY_HEAD_SQL, [], aux],
     [SQL.spineChildren, ["a", 100, "b", 21], spine], [SQL.spinePending, ["pending", 100, "b", 21], spine],
     [SQL.spineOpen, ["open", 100, "b", 21], spine],
     [SQL.spineRecent.page, [100, 21], spine], [SQL.spineRecent.next, [5, "b", 21], spine],
@@ -406,6 +554,12 @@ test("every coordination read uses an index, never a table scan", () => {
     [CHAT_SUMMARY_SQL.messages, ['["a"]'], spine], [CHAT_SUMMARY_SQL.rooms, ['["a"]'], spine], [CHAT_SUMMARY_SQL.quiet, ["direct", 21], spine],
     [CHAT_SUMMARY_SQL.conversations, ['["a"]'], spine], [CHAT_SUMMARY_SQL.cursors, ['["a"]', '["operator"]'], spine],
     [CHAT_SUMMARY_SQL.bodies, ['["a"]'], spine], [CHAT_SUMMARY_SQL.actors, ['["a"]'], spine], [CHAT_SUMMARY_SQL.endpoints, ['["a"]', 21], spine],
+    [AGENT_ROSTER_SQL.flightSizes, [2 ** 53, "", 501], spine], [AGENT_ROSTER_SQL.chats, ["", 500], spine],
+    [AGENT_ROSTER_SQL.changes, [5, 21], spine], [AGENT_ROSTER_SQL.changedChats, ['["a"]'], spine],
+    [AGENT_ROSTER_SQL.recency, ['["a"]'], spine],
+    [AGENT_ROSTER_SQL.agents, ["", 21], spine], [AGENT_ROSTER_SQL.endpoints, ['["a"]', 21], spine],
+    [AGENT_ROSTER_SQL.flights, ['["a"]', 5, ""], spine], [AGENT_ROSTER_SQL.named, ['["a"]'], spine],
+    [AGENT_ROSTER_SQL.authored, ['["a"]', 5], spine], [AGENT_ROSTER_SQL.moved, ['["a"]', 5], spine],
     [SQL.flightAsks, ['["a","b"]'], spine], [SQL.deliveryAsks, ['["a","b"]'], spine],
   ];
   for (const [sql, params, db] of plans) {
@@ -508,4 +662,59 @@ test("the unlinked-ask count follows every insert, link, unlink and delete witho
   expect([count(), exact()]).toEqual([before, before]);
   const plan = db.query<{ detail: string }>("EXPLAIN QUERY PLAN " + SQL.unlinkedCount).all().map(r => r.detail);
   expect(plan.join(" | ")).not.toContain("idx_invocation_unlinked");
+});
+
+test("agent roster pages join into every agent once, at whatever size", () => {
+  const { kernel, get } = setup();
+  let serial = 0;
+  const put = (op: string, record: Record<string, unknown>) =>
+    kernel.writer.commit({ op, idem: "roster" + serial++, record } as unknown as SpineCommand);
+  expect(get("agents").body).toEqual({ schema: "scout.agent-roster/v1", nodeId: "local", items: [], next: null });
+  put("actor.put", { id: "person", kind: "person", displayName: "Person" });
+  for (const id of ["a", "b", "c", "d", "e"]) {
+    put("actor.put", { id, kind: "agent", displayName: id.toUpperCase(), wakePolicy: "manual", metadata: { secret: "not-public", retiredFromFleet: id === "e" } });
+    for (const n of [1, 2]) put("endpoint.put", { id: `${id}-${n}`, actorId: id, agentId: id, nodeId: "local", transport: "codex_app_server",
+      state: "idle", harness: "codex", metadata: { lastSeenAt: n, externalSessionId: "thread", secret: "not-public" } });
+  }
+  const whole = get("agents");
+  expect(whole.raw).not.toContain("not-public");
+  expect(whole.body.next).toBeNull();
+  expect(whole.body.items.map((item: { agent: { id: string } }) => item.agent.id)).toEqual(["a", "b", "c", "d", "e"]);
+  expect(whole.body.items[4]).toEqual({
+    agent: { id: "e", displayName: "E", selector: null, defaultSelector: null, wakePolicy: "manual", metadata: { retiredFromFleet: true } },
+    endpoints: [1, 2].map(n => ({ id: "e-" + n, agentId: "e", state: "idle", harness: "codex", transport: "codex_app_server", sessionId: null,
+      projectRoot: null, cwd: null, metadata: { lastSeenAt: n, externalSessionId: "thread" } })),
+    working: false, lastFlightAt: null, lastMessageAt: null, conversationId: null,
+  });
+
+  const paged = [];
+  let path = "agents?limit=2", pages = 0;
+  for (;; pages++) {
+    const { body } = get(path);
+    paged.push(...body.items);
+    if (!body.next) break;
+    path = "agents?limit=2&after=" + body.next;
+  }
+  expect({ pages, paged }).toEqual({ pages: 2, paged: whole.body.items });
+
+  // A page that would read too many registrations ends early instead of leaving some out.
+  const items = [];
+  let cursor: string | undefined;
+  do {
+    const page = readAgentRoster(kernel.reader, { now: 1_000, limit: 100, cursor, maxRelated: 5 });
+    expect(page.items.length).toBeLessThanOrEqual(2);
+    items.push(...page.items);
+    cursor = page.next ?? undefined;
+  } while (cursor);
+  expect(items).toEqual(whole.body.items);
+  expect(() => readAgentRoster(kernel.reader, { now: 1_000, limit: 100, maxRelated: 1 })).toThrow(AgentRosterTooLarge);
+});
+
+test("the agent roster refuses what it cannot answer", () => {
+  const { kernel, get } = setup();
+  for (const query of ["limit=0", "limit=201", "limit=1&limit=2", "query=a", "after=!", "after=" + Buffer.from("[1,2,3]").toString("base64url")]) {
+    expect({ query, status: get("agents?" + query).status }).toEqual({ query, status: 400 });
+  }
+  kernel.close();
+  expect(get("agents").status).toBe(503);
 });

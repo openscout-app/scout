@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
@@ -12,6 +13,11 @@ import {
   readCwd,
   type RawProcess,
 } from "./discover.js";
+import {
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  TAIL_METADATA_CACHE_LIMIT,
+} from "./lifecycle-policy.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
 import { visitHeadLines, type TranscriptFileStat } from "./transcript-files.js";
 import type {
@@ -20,20 +26,13 @@ import type {
   TailContext,
   TailDiscoveryScope,
   TailEvent,
-  TailEventKind,
   TranscriptSource,
 } from "./types.js";
 
 const SOURCE_NAME = "pi";
 const MAX_SUMMARY_LEN = 200;
-const DEFAULT_HOT_DISCOVERY_WINDOW_MS = 10 * 60 * 1000;
-const DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DEEP_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_HOT_DISCOVERY_LIMIT = 64;
-const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 160;
-const DEFAULT_DEEP_DISCOVERY_LIMIT = 160;
 const HEAD_READ_BYTES = 256 * 1024;
-const METADATA_CACHE_LIMIT = 512;
+const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 
 type TranscriptMetadata = { cwd: string | null; sessionId: string | null };
 
@@ -50,32 +49,12 @@ function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata
   return metadata;
 }
 
-function readPositiveIntEnv(names: string[], fallback: number): number {
-  for (const name of names) {
-    const raw = Number.parseInt(process.env[name] ?? "", 10);
-    if (Number.isFinite(raw) && raw > 0) return raw;
-  }
-  return fallback;
-}
-
-function discoveryWindowMs(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_WINDOW_MS
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_WINDOW_MS
-      : DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_WINDOW_MS`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_WINDOW_MS"], fallback);
+function discoveryCutoffMs(scope: TailDiscoveryScope): number {
+  return resolveTailDiscoveryCutoffMs(scope);
 }
 
 function discoveryLimit(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_LIMIT
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_LIMIT
-      : DEFAULT_SHALLOW_DISCOVERY_LIMIT;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_LIMIT`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_LIMIT"], fallback);
+  return resolveTailDiscoveryLimit(scope);
 }
 
 function projectsRoot(): string {
@@ -171,7 +150,7 @@ function listRecentPiProjectTranscripts(
   root: string,
   scope: TailDiscoveryScope,
 ): TranscriptFileStat[] {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
+  const cutoff = discoveryCutoffMs(scope);
   const found: TranscriptFileStat[] = [];
   const projectDirs = discoveryDirectoryEntries(root);
 
@@ -253,6 +232,7 @@ function discoverPiTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[
 }
 
 function textFromPiContent(content: unknown): string {
+  if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
   for (const block of content) {
@@ -265,13 +245,14 @@ function textFromPiContent(content: unknown): string {
   return parts.join(" ").trim();
 }
 
-function summarizePiMessage(message: Record<string, unknown>): { kind: TailEventKind; summary: string } | null {
+function summarizePiMessage(message: Record<string, unknown>): Pick<TailEvent, "kind" | "summary" | "prompt"> | null {
   const role = typeof message.role === "string" ? message.role : "";
   const content = message.content;
 
   if (role === "user") {
     const text = textFromPiContent(content);
-    return { kind: "user", summary: clip(text || "[user]") };
+    const prompt = classifyHarnessPrompt(SOURCE_NAME, text);
+    return { kind: "user", summary: clip(prompt?.words || text || "[user]"), ...(prompt ? { prompt } : {}) };
   }
 
   if (role === "toolResult") {
@@ -348,8 +329,7 @@ function parsePiLine(line: string, ctx: TailContext): TailEvent | null {
     project: cwd ? basename(cwd) : ctx.transcript.project,
     cwd,
     harness: ctx.process.harness,
-    kind: parsed.kind,
-    summary: parsed.summary,
+    ...parsed,
     raw: record,
   };
 }

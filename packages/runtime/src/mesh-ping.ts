@@ -56,7 +56,11 @@ function verifiedCard(body: unknown, peer: TrustedPeerRecord, pin: string, now: 
       const refusal = nodeCardPostQuantumRefusal(card);
       if (refusal) {
         const error = new PeerNotPostQuantumError({
-          channel: "node-card", peer: peer.label || refusal.peer, peerVersion: card.version, reason: refusal.reason,
+          channel: "node-card",
+          peer: peer.label || refusal.peer,
+          peerVersion: card.version,
+          postQuantumCapable: refusal.postQuantumCapable,
+          reason: refusal.reason,
         });
         recordPostQuantumRefusal(error, now);
         throw new MeshPingError(502, "peer_not_post_quantum", error.message);

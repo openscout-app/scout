@@ -22,7 +22,10 @@ import type {
   FlightRecord,
   InvocationRequest,
   NodeDefinition,
+  PeerRejectionRecord,
+  ScoutNodeBuild,
 } from "@openscout/protocol";
+import { PEER_REJECTION_ERROR_PREFIX, readScoutNodeBuild } from "@openscout/protocol";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { MAX_SSE_FRAME_BYTES } from "./broker-control-stream-service.js";
@@ -42,7 +45,9 @@ import {
   PeerRejectedError,
   PeerUnreachableError,
 } from "./mesh-forwarding.js";
+import { canonicalizeMeshHttpUrl } from "./mesh-dial-order.js";
 import { meshPeerFetch, type MeshPeerFetch } from "./mesh-peer-client.js";
+import { describePeerErrorBody, diagnosePeerRejection } from "./peer-rejection.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import type { SpineDeliverySearch } from "./spine-broker-store.js";
 
@@ -87,6 +92,11 @@ export interface PeerDeliveryDeps {
   localNodeId: string;
   /** Looks up a node definition by id (target peer). */
   nodeFor: (nodeId: string) => NodeDefinition | undefined;
+  /**
+   * The build a peer last reported. Defaults to its node record; the runtime
+   * prefers the version in the card the peer presented on this connection.
+   */
+  buildForNode?: (nodeId: string) => ScoutNodeBuild;
   /** Looks up an agent definition by id (used to fail when target vanished). */
   agentFor: (agentId: string) => AgentDefinition | undefined;
   /** Looks up the in-flight invocation by id (used by enqueue + dispatcher). */
@@ -116,8 +126,8 @@ export interface PeerDeliveryDeps {
   }) => Promise<void>;
   /** Persist the receiver-returned flight; evaluate eligibility inside the durable writer. */
   recordFlight: (flight: FlightRecord, eligible?: () => boolean) => Promise<void>;
-  /** Mark the originator-side flight as failed (terminal). */
-  failInvocation: (invocation: InvocationRequest, detail: string) => Promise<void>;
+  /** Mark the originator-side flight as failed (terminal). `rejection` is set when a peer refused it. */
+  failInvocation: (invocation: InvocationRequest, detail: string, rejection?: PeerRejectionRecord) => Promise<void>;
   /**
    * Emit a control event so per-invocation stream subscribers can mirror
    * delivery state transitions in real time. Optional — when absent, state
@@ -152,6 +162,23 @@ function pickFailureReason(error: unknown): DeliveryFailureReason {
     return error.retryable ? "peer_unreachable" : "peer_rejected";
   }
   return "peer_unreachable";
+}
+
+function describePeerDeliveryError(error: unknown): string {
+  const base = error instanceof Error ? error.message : String(error);
+  if (!(error instanceof PeerRejectedError)) return base;
+  const said = describePeerErrorBody(error.body);
+  return said && !base.includes(said) ? `${base} (${said})` : base;
+}
+
+/**
+ * The error a refused flight carries: what the peer said, what to do, and whose
+ * problem it is. The tag is the one agents already read on Scout errors.
+ */
+function describeRejectedInvocation(detail: string, rejection: PeerRejectionRecord): string {
+  const said = detail.replace(/^peer broker rejected (?:Iroh-forwarded )?request: /, "");
+  const next = rejection.next ? ` ${rejection.next}` : "";
+  return `${PEER_REJECTION_ERROR_PREFIX} ${said}.${next} [origin=${rejection.errorOrigin}; retryable=${rejection.retryable}]`;
 }
 
 function nextBackoffMs(attempt: number, config: PeerDeliveryConfig): number {
@@ -659,7 +686,8 @@ export function createPeerDeliveryWorker(
       }
 
       const peer = deps.nodeFor(delivery.targetNodeId);
-      const peerUrl = peer?.brokerUrl ?? readString(delivery.metadata, "peerBrokerUrl");
+      const rawPeerUrl = peer?.brokerUrl ?? readString(delivery.metadata, "peerBrokerUrl");
+      const peerUrl = rawPeerUrl ? canonicalizeMeshHttpUrl(rawPeerUrl) : undefined;
       const peerTarget: MeshForwardTarget | undefined = peerUrl || hasMeshEntrypoint(peer)
         ? (peer ?? peerUrl)
         : undefined;
@@ -718,7 +746,14 @@ export function createPeerDeliveryWorker(
         result = await forward(peerTarget, bundle);
       } catch (error) {
         const reason = pickFailureReason(error);
-        const detail = error instanceof Error ? error.message : String(error);
+        const detail = describePeerDeliveryError(error);
+        const rejection = error instanceof PeerRejectedError
+          ? diagnosePeerRejection(error, {
+              localBuild: readScoutNodeBuild(deps.localNode()),
+              peerBuild: deps.buildForNode?.(delivery.targetNodeId) ?? readScoutNodeBuild(peer),
+              peerName: peer?.name,
+            })
+          : null;
 
         await deps.recordDeliveryAttempt({
           id: createId("dlv-att"),
@@ -731,22 +766,20 @@ export function createPeerDeliveryWorker(
             peerBrokerUrl: peerUrl,
             durationMs: now() - startedAt,
             failureReason: reason,
-            httpStatus: error instanceof PeerRejectedError ? error.status : undefined,
+            httpStatus: rejection?.status,
+            ...(rejection ? { peerRejection: rejection } : {}),
           },
         });
 
-        if (reason === "peer_rejected") {
+        if (reason === "peer_rejected" && rejection) {
           // Terminal — config/trust problem, never auto-retry.
           await transition(delivery, {
             status: "failed",
-            metadata: { failureReason: reason, failureDetail: detail },
+            metadata: { failureReason: reason, failureDetail: detail, peerRejection: rejection },
             leaseOwner: null,
             leaseExpiresAt: null,
           });
-          await deps.failInvocation(
-            invocation,
-            `peer broker rejected invocation: ${detail}`,
-          );
+          await deps.failInvocation(invocation, describeRejectedInvocation(detail, rejection), rejection);
           return;
         }
 
@@ -760,6 +793,7 @@ export function createPeerDeliveryWorker(
             metadata: {
               failureReason: null,
               failureDetail: null,
+              peerRejection: null,
               peerSubmission: { version: 1, status: "unknown", startedAt, attempt: attemptNumber, reason: "retry_window_expired", detail },
               attempts: attemptNumber,
               elapsedMs: elapsed,
@@ -776,6 +810,8 @@ export function createPeerDeliveryWorker(
           metadata: {
             failureReason: reason,
             failureDetail: detail,
+            // A later miss of another kind must not keep an earlier refusal.
+            peerRejection: rejection,
             nextAttemptAt: now() + backoff,
             attempts: attemptNumber,
             backoffMs: backoff,
@@ -798,6 +834,7 @@ export function createPeerDeliveryWorker(
           status: "peer_acked",
           metadata: {
             peerAckedAt: now(), peerFlightId: acknowledgedFlight?.id ?? null, peerOriginFlightId: previousFlight?.id ?? null, peerSubmission: null,
+            ...(delivery.metadata?.peerRejection ? { peerRejection: null } : {}),
             peerAcknowledgement: { version: 1, flight: acknowledgedFlight, previousFlight, attempt: {
               id: `peer-ack-${delivery.id}-${attemptNumber}`, deliveryId: delivery.id, attempt: attemptNumber,
               status: "acknowledged", createdAt: now(), metadata: {

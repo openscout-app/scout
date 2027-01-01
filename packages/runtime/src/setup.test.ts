@@ -19,6 +19,7 @@ import {
 } from "./setup.js";
 import { encodeClaudeProjectsSlug } from "./user-project-hints.js";
 
+const originalClaudeTransport = process.env.OPENSCOUT_CLAUDE_TRANSPORT;
 const originalHome = process.env.HOME;
 const originalSupportDirectory = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
 const originalControlHome = process.env.OPENSCOUT_CONTROL_HOME;
@@ -36,6 +37,11 @@ function redactUnexpectedToken(value: string, expected: string): string {
 }
 
 afterEach(() => {
+  if (originalClaudeTransport === undefined) {
+    delete process.env.OPENSCOUT_CLAUDE_TRANSPORT;
+  } else {
+    process.env.OPENSCOUT_CLAUDE_TRANSPORT = originalClaudeTransport;
+  }
   for (const key of telegramEnvKeys) {
     const original = originalTelegramEnv[key];
     if (original === undefined) delete process.env[key]; else process.env[key] = original;
@@ -314,7 +320,10 @@ describe("setup inventory", () => {
     const installs = await readManagedInstalls();
     const skillInstalls = installs.filter((entry) => entry.name === "scout-skill");
     const scoutSkillsInstalls = installs.filter((entry) => entry.name === "scout-skills-skill");
+    const scoutSwarmInstalls = installs.filter((entry) => entry.name === "scout-swarm-skill");
     expect(scoutSkillsInstalls.some((entry) => entry.harness === "claude" && entry.targetPath?.endsWith("/.claude/skills/scout-skills/SKILL.md"))).toBe(true);
+    expect(scoutSwarmInstalls.some((entry) => entry.harness === "claude" && entry.targetPath?.endsWith("/.claude/skills/scout-swarm/SKILL.md"))).toBe(true);
+    expect(scoutSwarmInstalls.some((entry) => entry.harness === "codex" && entry.targetPath?.endsWith("/.agents/skills/scout-swarm/SKILL.md"))).toBe(true);
     expect(skillInstalls.map((entry) => entry.harness).filter(Boolean).sort()).toEqual([
       "claude",
       "codex",
@@ -554,14 +563,19 @@ describe("setup inventory", () => {
     expect(resolveOpenScoutSetupContextRoot()).toBe(overrideRoot);
   });
 
-  test("keeps new Claude project profiles on tmux even with a legacy stream-json default", async () => {
+  test.each([
+    { settings: {}, expected: "claude_stream_json" },
+    { settings: { defaultTransport: "tmux" as const }, expected: "tmux" },
+    { settings: { defaultTransport: "claude_stream_json" as const }, expected: "claude_stream_json" },
+  ])("new Claude project profiles use $expected with agent settings $settings", async ({ settings, expected }) => {
+    delete process.env.OPENSCOUT_CLAUDE_TRANSPORT;
     const home = join(tmpdir(), `openscout-setup-claude-transport-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     const sourceRoot = join(home, "dev");
-    const projectRoot = join(sourceRoot, "legacy-default");
+    const projectRoot = join(sourceRoot, "claude-project");
 
     testDirectories.add(home);
     mkdirSync(join(projectRoot, ".git"), { recursive: true });
-    writeFileSync(join(projectRoot, "CLAUDE.md"), "# Legacy default\n", "utf8");
+    writeFileSync(join(projectRoot, "CLAUDE.md"), "# Claude project\n", "utf8");
 
     process.env.HOME = home;
     process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(home, "Library", "Application Support", "OpenScout");
@@ -572,7 +586,7 @@ describe("setup inventory", () => {
     await writeOpenScoutSettings({
       agents: {
         defaultHarness: "claude",
-        defaultTransport: "claude_stream_json",
+        ...settings,
       },
       discovery: {
         workspaceRoots: [sourceRoot],
@@ -594,7 +608,7 @@ describe("setup inventory", () => {
     };
 
     expect(setup.createdProjectConfig).toBe(true);
-    expect(manifest.agent?.runtime?.profiles?.claude?.transport).toBe("tmux");
+    expect(manifest.agent?.runtime?.profiles?.claude?.transport).toBe(expected);
   });
 
   test("walks source roots recursively and records harness evidence per project", async () => {
@@ -697,7 +711,7 @@ describe("setup inventory", () => {
     };
     expect(alphaManifest.project.name).toBe("Alpha Workspace");
     expect(alphaManifest.agent?.runtime?.defaultHarness).toBe("claude");
-    expect(alphaManifest.agent?.runtime?.profiles?.claude?.transport).toBe("tmux");
+    expect(alphaManifest.agent?.runtime?.profiles?.claude?.transport).toBe("claude_stream_json");
     expect(alphaManifest.environment?.setup?.default).toBe("npm install\nnpm run build");
     expect(alphaManifest.environment?.actions?.map((action) => action.name)).toEqual(["Run"]);
     expect(alphaManifest.environment?.actions?.[0]?.scripts?.default).toBe("npm start");
@@ -763,7 +777,7 @@ describe("setup inventory", () => {
       };
     };
     expect(manifest.agent?.runtime?.defaultHarness).toBe("claude");
-    expect(manifest.agent?.runtime?.profiles?.claude?.transport).toBe("tmux");
+    expect(manifest.agent?.runtime?.profiles?.claude?.transport).toBe("claude_stream_json");
     const rootGitignore = readFileSync(join(sourceRoot, ".gitignore"), "utf8");
     expect(rootGitignore).toContain(".openscout/*.local.*");
     expect(rootGitignore).toContain(".openscout/view.json");

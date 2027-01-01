@@ -11,6 +11,7 @@ import {
   type EventInventoryAdapter,
   type SemanticEventKind,
 } from "../event-inventory.js";
+import { decodeRealtimeItem } from "./realtime.js";
 import { codexTaskCompleteError } from "./turn-error.js";
 import { isScoutPairingPath, scoutPairingAdapterRoot } from "../../scout-state-paths.js";
 
@@ -120,6 +121,17 @@ function semanticForCodexPayloadType(payloadType: string | undefined): SemanticE
   }
 }
 
+function realtimeEntry(source: string, type: string, item?: Record<string, unknown>): AdapterEventExtraction {
+  const decoded = item && decodeRealtimeItem(item);
+  const semantic = !decoded ? "unknown" : decoded.kind === "speech"
+    ? decoded.speech.role === "user" ? "prompt" : "agent_response"
+    : decoded.kind === "promotion" ? "artifact" : "metadata";
+  return extraction(source, type, semantic, {
+    rawSubtype: stringValue(item?.type),
+    detail: stringValue(recordValue(item?.presentation)?.type),
+  });
+}
+
 function extractFromAppServer(record: Record<string, unknown>): AdapterEventExtraction[] {
   const method = stringValue(record.method);
   if (!method) return [];
@@ -131,6 +143,9 @@ function extractFromAppServer(record: Record<string, unknown>): AdapterEventExtr
   const entries: AdapterEventExtraction[] = [];
   const detail = toolName ?? itemType;
 
+  if (method === "thread/realtime/item/started" || method === "thread/realtime/item/completed") {
+    return [realtimeEntry("codex-app-server", method, item)];
+  }
   if (method.startsWith("thread/")) {
     entries.push(extraction("codex-app-server", method, "session", { detail }));
   } else if (method.startsWith("turn/")) {
@@ -198,6 +213,8 @@ function extractFromCodexJsonl(record: Record<string, unknown>): AdapterEventExt
   const payloadName = stringValue(payload?.name);
   const eventType = payloadType ?? type;
   const entries: AdapterEventExtraction[] = [];
+
+  if (type === "realtime_item") return [realtimeEntry("codex-jsonl", type, payload)];
 
   if (type === "response_item") {
     const semantic = payloadType === "function_call" || payloadType === "custom_tool_call"

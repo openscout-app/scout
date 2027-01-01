@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "../test-support/temp-directory.js";
 
 import {
   classifySshFailure,
@@ -92,7 +92,7 @@ describe("machine readiness", () => {
 
 describe("probe timeouts", () => {
   test("a process that ignores TERM, and what it started, are gone after the timeout", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-probe-"));
+    const dir = testTempDir("scout-probe-");
     const script = `trap '' TERM; (trap '' TERM; echo $$ > ${dir}/child; while :; do sleep 1; done) & echo $$ > ${dir}/leader; while :; do sleep 1; done`;
     await expect(defaultSshExec({ argv: ["/bin/sh", "-c", script], timeoutMs: 300 })).rejects.toThrow("timed out");
     await Bun.sleep(900);

@@ -1,0 +1,1208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" />
+<style>
+.card{--scout-divider:var(--c-line);--scout-count:var(--c-ink)}
+.card .c-row{border-top-color:var(--scout-divider)}
+.card .c-age{color:var(--scout-count);font-variant-numeric:tabular-nums}
+</style>
+<title>Scout Handoff</title>
+<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.475 0.0138 285.9) 62%,oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.79 0.0129 286.1) 55%,oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
+:root{--sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
+--mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
+--c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
+--fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0;background:transparent}
+html{scrollbar-width:none}
+html::-webkit-scrollbar{display:none}
+body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-variant-numeric:tabular-nums;color:var(--c-ink);-webkit-font-smoothing:antialiased}
+[hidden]{display:none!important}
+.card{padding:2px 4px 6px;min-width:0;max-width:960px}
+.c-hd{display:flex;align-items:center;gap:10px;height:30px;padding:0 2px;border-bottom:1px solid var(--c-line);min-width:0}
+.scout-mark{width:16px;height:16px;flex:none;color:var(--c-ink);opacity:.9}
+.c-name{font-size:13px;font-weight:500;white-space:nowrap}
+.c-scope{font-size:12px;color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.c-fresh{margin-left:auto;padding-left:8px;font-size:12px;color:var(--c-muted);white-space:nowrap}
+.c-grp{font-size:11px;font-weight:500;color:var(--c-muted);margin:10px 0 2px;display:flex;gap:6px}
+.c-grp span{font-weight:400;color:var(--c-faint)}
+.c-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto;column-gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line);padding:3px 6px;margin:0 -4px;border-radius:6px;transition:background .12s}
+.c-hd+.c-row,.c-grp+.c-row{border-top-color:transparent}
+.c-tall{align-items:start;padding-block:5px}
+.c-tall .c-dot{margin-top:6px}
+.c-pick{cursor:pointer}
+.c-pick:hover,.c-row.sel{background:var(--c-hover);border-top-color:transparent}
+:is(.c-pick:hover,.c-row.sel)+.c-row{border-top-color:transparent}
+.c-dot{width:7px;height:7px;border-radius:50%;justify-self:center;background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-line2)}
+.c-dot.need{background:var(--c-warn);box-shadow:none}
+.c-dot.work{background:transparent;box-shadow:inset 0 0 0 1.6px var(--c-ink)}
+.c-dot.bad{background:var(--c-bad);box-shadow:none}
+.c-dot.done{background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-muted)}
+.c-dot.off{background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-line2)}
+.c-main{min-width:0}
+.c-row:not(.c-tall) .c-main{display:flex;align-items:baseline;gap:8px}
+.c-row:not(.c-tall) .c-m{margin-left:auto;max-width:46%}
+.c-t{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-m{color:var(--c-muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-ask{font-size:12px;line-height:17px;color:var(--c-ink);border-left:2px solid color-mix(in srgb,var(--c-warn) 55%,transparent);padding:1px 0 1px 8px;margin-top:3px;overflow-wrap:anywhere;white-space:pre-wrap}
+.c-age{font-size:12px;color:var(--c-muted);white-space:nowrap}
+.c-tall .c-age{align-self:start;padding-top:1px}
+.c-more{font-size:12px;color:var(--c-muted);border-top:1px solid var(--c-line);padding:6px 2px 0;margin-top:2px}
+.c-ft{display:flex;align-items:center;gap:8px;margin-top:8px;padding-top:6px;border-top:1px solid var(--c-line);flex-wrap:wrap}
+.c-note{font-size:12px;color:var(--c-muted);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.c-acts{display:flex;gap:6px;margin-left:auto}
+.c-build{font:11px var(--mono);color:var(--c-muted)}
+.c-build.stale{color:var(--c-warn)}
+.c-btn{font:inherit;font-size:12px;font-weight:500;min-height:var(--bh);padding:0 10px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
+.c-btn:hover:not([disabled]){background:var(--c-hover)}
+.c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
+.c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
+.c-btn[disabled]{opacity:.45;cursor:default}
+.c-btn:focus-visible,.c-pick:focus-visible{outline:2px solid var(--c-muted);outline-offset:1px}
+.c-empty{font-size:12px;color:var(--c-muted);padding:8px 2px 2px;overflow-wrap:anywhere}
+.c-empty b{font-size:13px;color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
+.c-cmd{font:12px var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
+.c-sel{user-select:all;-webkit-user-select:all}
+.c-input{flex:1;min-width:0;font:inherit;font-size:12px;min-height:var(--bh);padding:0 10px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink)}
+.c-input::placeholder{color:var(--c-faint)}
+.c-input:focus-visible{outline:2px solid var(--c-muted);outline-offset:1px}
+.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:6px;overflow-wrap:anywhere}
+.c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
+.c-skel{margin-top:4px}
+.c-skrow{display:grid;grid-template-columns:12px minmax(0,1fr) 36px;gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line)}
+.c-skrow:first-child{border-top-color:transparent}
+.c-sk{height:10px;border-radius:5px;background:var(--c-line2);opacity:.6}
+.c-sk.s{width:40%}.c-sk.m{width:68%}.c-sk.l{width:86%}
+.c-skdot{width:7px;height:7px;border-radius:50%}
+.c-skage{width:28px}
+@media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
+@media (pointer:coarse){:root{--rh:44px;--bh:40px}}
+@property --sweep{syntax:"<angle>";inherits:false;initial-value:0deg}
+.l-coin{position:relative;display:block;width:16px;height:16px;color:var(--tint,var(--c-ink))}
+.l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:color-mix(in srgb,var(--c-ink) 6%,var(--c-bg));box-shadow:0 0 0 1px var(--c-line2)}
+.l-coin>span svg{display:block;width:9px;height:9px}
+.l-coin>span svg:not(.scout-mark){fill:currentColor}
+.l-coin b{font:600 9px/1 var(--mono)}
+.l-coin::before,.l-coin::after{content:"";position:absolute;inset:-2.5px;border:1px solid transparent;border-radius:7px;pointer-events:none}
+:is(.m-working,.m-part) .l-coin::before{border-color:color-mix(in srgb,currentColor 40%,transparent)}
+:is(.m-working,.m-part) .l-coin::after{inset:-3px;border:0;padding:1.5px;border-radius:7.5px;background:conic-gradient(from var(--sweep),transparent 0 240deg,currentColor 345deg,transparent);mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);animation:l-orbit 2.4s linear var(--l-phase,0ms) infinite}
+.l-notch,.l-stop,.l-tick,.l-block{position:absolute;right:-4px;bottom:-4px;border:1.5px solid var(--c-bg);border-radius:50%}
+.l-notch,.l-stop{width:9px;height:9px;background:var(--c-muted)}
+.l-notch{background:var(--c-warn)}
+.l-tick,.l-block{width:11px;height:11px;fill:none;stroke:var(--c-bg);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;background:var(--c-ok)}
+.l-block{background:linear-gradient(transparent 3px,var(--c-bg) 0 5px,transparent 0) center/5px 8px no-repeat,var(--c-bad)}
+@keyframes l-orbit{to{--sweep:360deg}}
+@media (prefers-reduced-motion:reduce){.l-coin::after{animation:none}}
+.h-body{display:grid;gap:12px;padding:10px 2px 0;container:handoff/inline-size}
+.h-body :is(ul,p,h3,h4){margin:0;padding:0;list-style:none}
+.h-lead h3{font-size:19px;font-weight:600;line-height:26px;letter-spacing:-.01em;overflow-wrap:anywhere}
+.h-lead p{color:var(--c-muted);overflow-wrap:anywhere}
+.h-lead p.h-bad{color:var(--c-bad)}
+.h-say{padding:7px 10px;border-radius:var(--br);background:var(--c-inset);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.h-who{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;margin:0;padding:0;border:0;min-width:0}
+.h-who.h-two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.h-hide{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.h-agent{position:relative;z-index:0;display:grid;grid-template-columns:minmax(0,1fr);justify-items:center;align-content:start;gap:1px;padding:13px 6px 10px;border-radius:10px;text-align:center}
+.h-agent b,.h-agent>span:not(.l-coin){max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.h-agent>b{margin-top:7px;font-weight:600}
+.h-agent>span:not(.l-coin){color:var(--c-muted);font-size:12px;line-height:17px}
+.h-agent .l-coin{width:26px;height:26px}
+.h-agent .l-coin>span svg{width:15px;height:15px}
+.h-agent .l-coin b{font-size:13px}
+.h-has::before{content:"";position:absolute;z-index:-1;inset:0;border-radius:10px;background:color-mix(in srgb,var(--c-ink) 8%,transparent)}
+.h-took::before{animation:h-pass .6s cubic-bezier(.3,.9,.3,1)}
+@keyframes h-pass{from{transform:translateX(calc(-100% - 4px))}}
+label.h-agent{cursor:pointer}
+label.h-agent:hover{background:var(--c-hover)}
+.h-agent.h-on{box-shadow:inset 0 0 0 1.5px var(--c-ink)}
+.h-agent input{position:absolute;opacity:0;pointer-events:none}
+.h-agent:has(input:focus-visible){outline:2px solid var(--c-muted);outline-offset:2px}
+.h-find{display:flex;gap:8px}
+.h-body h4{margin-bottom:-8px;color:var(--c-muted);font-size:12px;font-weight:500}
+.h-items li>:is(label,div){display:grid;grid-template-columns:16px minmax(0,1fr);align-items:center;gap:11px;min-height:34px;padding:4px 0}
+.h-items li+li{border-top:1px solid var(--c-line)}
+.h-checks{margin:0 0 8px 27px;min-width:0}
+.h-checks>.c-btn{font-size:12px}
+.h-checks p{color:var(--c-muted);font-size:12px;overflow-wrap:anywhere}
+.h-items label{cursor:pointer}
+.h-items input{appearance:none;display:grid;place-items:center;width:16px;height:16px;margin:0;border:1px solid var(--c-line2);border-radius:4px;cursor:inherit}
+.h-items input:checked{border-color:transparent;background:var(--c-ink)}
+.h-items input:checked::before{content:"";width:8px;height:4px;margin-top:-2px;border:solid var(--c-bg);border-width:0 0 1.6px 1.6px;rotate:-45deg}
+.h-items li>*>span{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 9px;min-width:0}
+.h-items b{font-weight:500}
+.h-items small{min-width:0;color:var(--c-muted);font-size:12px;overflow-wrap:anywhere}
+.h-items .h-old small{color:var(--c-warn)}
+.h-items .h-off b{color:var(--c-muted);font-weight:400}
+.h-tick{width:12px;height:12px;margin:2px;fill:none;stroke:var(--c-muted);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.h-dash{width:8px;height:1px;margin:0 4px;background:var(--c-line2)}
+.h-note{display:block;width:100%;min-height:52px;padding:7px 10px;border:1px solid var(--c-line2);border-radius:var(--br);background:transparent;color:var(--c-ink);font:inherit;font-size:12px;line-height:18px;resize:vertical}
+.h-note::placeholder{color:var(--c-faint)}
+.c-acts{min-width:0}
+.c-acts .c-btn{overflow:hidden;text-overflow:ellipsis}
+.h-body :is(input,textarea):focus-visible{outline:2px solid var(--c-muted);outline-offset:1px}
+@container handoff (max-width:350px){.h-who{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (prefers-reduced-motion:reduce){.h-took::before{animation:none}}
+@media (pointer:coarse){.h-items li>:is(label,div){min-height:44px}}
+.v-body{container-type:inline-size;padding:10px 2px 2px;overflow-wrap:anywhere}
+.v-lead{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 10px}
+.v-lead strong{font-size:15px;font-weight:550;letter-spacing:-.015em}
+.v-meta{color:var(--c-muted);font-size:12px;line-height:1.5}
+.v-meta b{color:var(--c-ink);font-weight:500}
+.v-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(28px,100%),1fr));gap:5px;margin:11px 0}
+.v-cell{appearance:none;cursor:pointer;border:0;border-radius:5px;padding:0;min-width:0;min-height:27px;background:color-mix(in srgb,var(--v-color) 13%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--v-color) 27%,transparent);color:var(--v-color);font:600 14px/1 var(--sans);--v-color:var(--c-ok)}
+.v-cell[data-result="Failed"]{--v-color:var(--c-bad);font-size:17px}
+.v-cell[data-result="Unbound"]{--v-color:var(--c-warn)}
+.v-grid[data-old="true"] .v-cell{--v-color:var(--c-muted)}
+.v-cell:hover{background:color-mix(in srgb,var(--v-color) 23%,transparent)}
+.v-cell[aria-pressed="true"]{outline:1.5px solid var(--v-color);outline-offset:1px}
+.v-cell:focus-visible{outline:2px solid var(--c-ink);outline-offset:1px}
+.v-record{border-radius:var(--br);background:var(--c-inset);padding:8px 11px;overflow-wrap:anywhere}
+.v-record code{display:block;padding:3px 0;white-space:pre-wrap;font:12px/1.5 var(--mono)}
+@container (max-width:360px){.v-lead{align-items:start;flex-direction:column}}
+.c-acts{flex-wrap:wrap;justify-content:end}</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">function verificationTitle(view) {
+	const { selected, basis, laneHeadCommit } = view;
+	if (!selected) return "No checks recorded";
+	if (selected.status === "invalid") return "Invalid checkpoint";
+	if (selected.status === "unchecked") return "No checks on this checkpoint";
+	if (basis === "earlier") return "Earlier results";
+	if (basis === "different_head") return "Checked a different revision";
+	if (basis === "unknown") return "Revision unconfirmed";
+	if (basis !== "latest" || !laneHeadCommit) return "Verification unavailable";
+	if (selected.failed) return selected.failed + (selected.failed === 1 ? " check failed" : " checks failed");
+	if (selected.unbound) return "Checks need a clean revision";
+	return selected.total === 1 ? "1 check passed" : selected.total + " checks passed";
+}
+var PROTOCOL_VERSION = "2026-01-26";
+var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+var METHOD_NOT_FOUND = -32601;
+class ProtocolError extends Error {
+	code;
+	data;
+	constructor(code, message, data) {
+		super(message);
+		this.name = "ProtocolError";
+		this.code = code;
+		this.data = data;
+	}
+}
+class BridgeError extends Error {
+	code;
+	constructor(code, message) {
+		super(message);
+		this.name = "SdkError";
+		this.code = code;
+	}
+}
+function isObject(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+var timeoutError = (reason = "Request timed out") => new BridgeError("REQUEST_TIMEOUT", String(reason));
+function normalizeResult(method, result) {
+	if (!isObject(result)) return result;
+	const { resultType: _omit, ...next } = result;
+	if (method === "tools/call" && next.content === undefined)
+		next.content = [];
+	return next;
+}
+function normalizeToolResult(params) {
+	const result = isObject(params) ? { ...params } : {};
+	result.content ??= [];
+	return result;
+}
+class App {
+	appInfo;
+	appCapabilities;
+	options;
+	hostCapabilities;
+	hostInfo;
+	hostContext;
+	connected = false;
+	nextRequestId = 0;
+	pending = new Map;
+	listener = (event) => this.receive(event);
+	ontoolinput;
+	ontoolresult;
+	onhostcontextchanged;
+	constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
+		this.appInfo = appInfo;
+		this.appCapabilities = appCapabilities;
+		this.options = options;
+	}
+	getHostCapabilities() {
+		return this.hostCapabilities;
+	}
+	getHostVersion() {
+		return this.hostInfo;
+	}
+	getHostContext() {
+		return this.hostContext;
+	}
+	async connect() {
+		if (this.connected) throw new Error("Already connected");
+		this.connected = true;
+		window.addEventListener("message", this.listener);
+		try {
+			const result = await this.request({
+				method: "ui/initialize",
+				params: {
+					appCapabilities: this.appCapabilities,
+					appInfo: this.appInfo,
+					protocolVersion: PROTOCOL_VERSION
+				}
+			});
+			if (result === undefined) throw new Error("Invalid initialize result");
+			this.hostCapabilities = result.hostCapabilities;
+			this.hostInfo = result.hostInfo;
+			this.hostContext = result.hostContext;
+			this.notify("ui/notifications/initialized");
+			if (this.options.autoResize)
+				this.watchSize();
+		} catch (error) {
+			this.close();
+			throw error;
+		}
+	}
+	close() {
+		if (!this.connected) return;
+		this.connected = false;
+		window.removeEventListener("message", this.listener);
+		for (const request of [...this.pending.values()]) {
+			request.reject(new BridgeError("CONNECTION_CLOSED", "Connection closed"));
+		}
+	}
+	callServerTool(params, options) {
+		return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
+	}
+	sendMessage(params, options) {
+		return this.request({ method: "ui/message", params }, undefined, options);
+	}
+	openLink(params, options) {
+		return this.request({ method: "ui/open-link", params }, undefined, options);
+	}
+	sendSizeChanged(params) {
+		this.notify("ui/notifications/size-changed", params);
+		return Promise.resolve();
+	}
+	request(request, _resultSchema, options = {}) {
+		return new Promise((resolve, reject) => {
+			if (!this.connected) {
+				reject(new Error("Not connected"));
+				return;
+			}
+			const { signal } = options;
+			if (signal?.aborted) {
+				reject(timeoutError(signal.reason));
+				return;
+			}
+			const id = this.nextRequestId++;
+			let params = request.params;
+			if (options.onprogress) {
+				params = { ...params, _meta: { ...params?._meta, progressToken: id } };
+			}
+			const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
+			const onAbort = () => entry.cancel(timeoutError(signal?.reason));
+			const settle = () => {
+				this.pending.delete(id);
+				clearTimeout(entry.timer);
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const entry = {
+				method: request.method,
+				resolve: (result) => {
+					settle();
+					resolve(result);
+				},
+				reject: (error) => {
+					settle();
+					reject(error);
+				},
+				cancel: (error) => {
+					if (!this.pending.has(id)) return;
+					settle();
+					this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
+					reject(error);
+				},
+				timeout,
+				timer: setTimeout(() => entry.cancel(timeoutError()), timeout),
+				resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
+				onprogress: options.onprogress
+			};
+			this.pending.set(id, entry);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			this.post({ jsonrpc: "2.0", id, method: request.method, ...params !== undefined && { params } });
+		});
+	}
+	notify(method, params) {
+		if (!this.connected) throw new BridgeError("NOT_CONNECTED", "Not connected");
+		this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
+	}
+	post(message) {
+		window.parent.postMessage(message, "*");
+	}
+	receive(event) {
+		if (event.source !== window.parent) return;
+		const msg = event.data;
+		if (!isObject(msg) || msg.jsonrpc !== "2.0") return;
+		const id = msg.id, hasId = typeof id === "string" || typeof id === "number";
+		if (hasId && (("result" in msg) || ("error" in msg)))
+			this.receiveResponse(msg);
+		else if (typeof msg.method === "string" && hasId)
+			this.receiveRequest(id, msg.method, msg.params);
+		else if (typeof msg.method === "string" && !("id" in msg))
+			this.receiveNotification(msg.method, msg.params);
+	}
+	receiveResponse(message) {
+		const req = this.pending.get(Number(message.id));
+		if (!req) return;
+		if ("result" in message) {
+			req.resolve(normalizeResult(req.method, message.result));
+			return;
+		}
+		const err = isObject(message.error) ? message.error : {};
+		req.reject(new ProtocolError(typeof err.code === "number" ? err.code : 0, typeof err.message === "string" ? err.message : "Unknown error", err.data));
+	}
+	receiveRequest(id, method, _params) {
+		if (method === "ping") {
+			this.post({ jsonrpc: "2.0", id, result: {} });
+			return;
+		}
+		this.post({ jsonrpc: "2.0", id, error: { code: METHOD_NOT_FOUND, message: "Method not found" } });
+	}
+	receiveNotification(method, params) {
+		if (method === "notifications/progress") {
+			this.receiveProgress(params);
+			return;
+		}
+		queueMicrotask(() => {
+			try {
+				this.dispatch(method, params);
+			} catch (error) {
+				console.error(error);
+			}
+		});
+	}
+	dispatch(method, params) {
+		if (method === "ui/notifications/tool-input") {
+			this.ontoolinput?.(params ?? {});
+		} else if (method === "ui/notifications/tool-result") {
+			this.ontoolresult?.(normalizeToolResult(params));
+		} else if (method === "ui/notifications/host-context-changed") {
+			const changed = isObject(params) ? params : {};
+			this.hostContext = { ...this.hostContext, ...changed };
+			this.onhostcontextchanged?.(changed);
+		}
+	}
+	receiveProgress(params) {
+		if (!isObject(params)) return;
+		const { progressToken, ...progress } = params;
+		const request = this.pending.get(Number(progressToken));
+		if (!request?.onprogress) return;
+		if (request.resetTimeoutOnProgress) {
+			clearTimeout(request.timer);
+			request.timer = setTimeout(() => request.cancel(timeoutError()), request.timeout);
+		}
+		request.onprogress(progress);
+	}
+	watchSize() {
+		let scheduled = false;
+		let lastWidth = 0;
+		let lastHeight = 0;
+		const measure = () => {
+			if (scheduled) return;
+			scheduled = true;
+			requestAnimationFrame(() => {
+				scheduled = false;
+				const root = document.documentElement;
+				const previousHeight = root.style.height;
+				root.style.height = "max-content";
+				const height = Math.ceil(root.getBoundingClientRect().height);
+				root.style.height = previousHeight;
+				const width = Math.ceil(window.innerWidth);
+				if (width !== lastWidth || height !== lastHeight) {
+					lastWidth = width;
+					lastHeight = height;
+					this.sendSizeChanged({ width, height });
+				}
+			});
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(document.documentElement);
+		observer.observe(document.body);
+	}
+}
+function applyDocumentTheme(theme) {
+	const root = document.documentElement;
+	root.setAttribute("data-theme", theme);
+	root.style.colorScheme = theme;
+}
+function applyHostStyleVariables(variables, root = document.documentElement) {
+	for (const [name, value] of Object.entries(variables)) {
+		if (value !== undefined)
+			root.style.setProperty(name, value);
+	}
+}
+function esc(text) {
+	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+function scoutMark() {
+	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
+}
+var HARNESS_ALIASES = {
+	claude: "claude",
+	"claude-code": "claude",
+	claudecode: "claude",
+	anthropic: "claude",
+	codex: "codex",
+	"codex-cli": "codex",
+	openai: "codex",
+	cursor: "cursor",
+	"cursor-agent": "cursor",
+	grok: "grok",
+	xai: "grok",
+	pi: "pi",
+	antigravity: "antigravity",
+	agy: "antigravity",
+	gemini: "gemini",
+	kimi: "kimi",
+	moonshot: "kimi",
+	devin: "devin",
+	opencode: "opencode",
+	amp: "amp",
+	github: "github"
+};
+var HARNESS_NAMES = {
+	claude: "Claude Code",
+	codex: "Codex",
+	cursor: "Cursor",
+	grok: "Grok",
+	pi: "Pi",
+	antigravity: "Antigravity",
+	gemini: "Gemini",
+	kimi: "Kimi",
+	devin: "Devin",
+	opencode: "OpenCode",
+	amp: "Amp",
+	github: "GitHub"
+};
+function harnessKey(raw) {
+	if (!raw) return null;
+	return HARNESS_ALIASES[raw.trim().toLowerCase()] ?? null;
+}
+function harnessName(key) {
+	return HARNESS_NAMES[key] ?? key;
+}
+var ROW_CAP = 5;
+var ACTION_CAP = 2;
+var BUILD_META_KEY = "openscout/build";
+var WEB_META_KEY = "openscout/web";
+var RUNTIME_META_KEY = "openscout/runtime";
+function header(name, scope, fresh) {
+	return `<header class="c-hd">${scoutMark()}<span class="c-name">${esc(name)}</span>${scope ? `<span class="c-scope">· ${esc(scope)}</span>` : ""}${fresh ? `<span class="c-fresh">${esc(fresh)}</span>` : ""}</header>`;
+}
+function group(label, count) {
+	return `<div class="c-grp">${esc(label)}${count !== undefined ? ` <span>${count}</span>` : ""}</div>`;
+}
+function rows(list, selected = null) {
+	return list.map((row) => {
+		const meta = (row.meta ?? []).filter((part) => typeof part === "string" && part.trim() !== "");
+		const selectable = typeof row.key === "string" && row.key !== "";
+		const attrs = selectable ? ` data-key="${esc(row.key)}" tabindex="0" role="button" aria-pressed="${row.key === selected}"` : "";
+		return `<div class="c-row${row.detail ? " c-tall" : ""}${selectable ? " c-pick" : ""}${selectable && row.key === selected ? " sel" : ""}"${attrs}>` + `<span class="c-dot${row.tone ? ` ${row.tone}` : ""}"></span>` + `<div class="c-main"><div class="c-t">${esc(row.title)}</div>` + (meta.length ? `<div class="c-m">${meta.map(esc).join(" · ")}</div>` : "") + (row.detail ? `<div class="c-ask">${esc(row.detail)}</div>` : "") + `</div><span class="c-age">${esc(row.age ?? "")}</span></div>`;
+	}).join("");
+}
+function more(text) {
+	return text ? `<div class="c-more">${esc(text)}</div>` : "";
+}
+function empty(title, detail) {
+	return `<div class="c-empty"><b>${esc(title)}</b>${detail ? esc(detail) : ""}</div>`;
+}
+function skeleton(count = 3) {
+	let out = "";
+	for (let i = 0;i < count; i += 1) {
+		out += `<div class="c-skrow"><span class="c-sk c-skdot"></span><span class="c-sk ${["l", "m", "s"][i % 3]}"></span><span class="c-sk c-skage"></span></div>`;
+	}
+	return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
+}
+function age(ms, now = Date.now()) {
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
+	const seconds = Math.max(0, Math.round((now - ms) / 1000));
+	if (seconds < 45) return "now";
+	if (seconds < 3600)
+		return `${Math.max(1, Math.round(seconds / 60))}m`;
+	if (seconds < 86400)
+		return `${Math.round(seconds / 3600)}h`;
+	return `${Math.round(seconds / 86400)}d`;
+}
+function clock(ms = Date.now()) {
+	return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+function plural(count, one, many = `${one}s`) {
+	return `${count.toLocaleString()} ${count === 1 ? one : many}`;
+}
+function recoverStrippedStructuredContent(result) {
+	if (!result || result.structuredContent && Object.keys(result.structuredContent).length) return null;
+	const text = resultText(result, 2000);
+	const flightId = /\b(flt[_-][\w.-]+)\b/.exec(text)?.[1];
+	const workId = /\b(wrk[_-][\w.-]+)\b/.exec(text)?.[1];
+	const show = /\b(https?:\/\/[^\s<>)"']+\/show\/([\da-f-]{36}))\b/i.exec(text);
+	if (!flightId && !workId && !show) return null;
+	const out = { recoveredFromText: true };
+	if (flightId)
+		out.flightId = flightId;
+	if (workId)
+		out.workId = workId;
+	if (show) {
+		out.url = show[1];
+		out.id = show[2];
+	}
+	return out;
+}
+function resultText(result, max = 400) {
+	const text = result?.content?.find((block) => block?.type === "text")?.text;
+	return typeof text === "string" ? text.trim().slice(0, max) : "";
+}
+function readBuild(result) {
+	const raw = result?._meta?.[BUILD_META_KEY];
+	if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string") return null;
+	const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
+	const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
+	return {
+		channel: raw.channel,
+		version: raw.version.slice(0, 40),
+		...stale ? { diskVersion, stale: true } : {}
+	};
+}
+function readWeb(result) {
+	const raw = result?._meta?.[WEB_META_KEY];
+	if (typeof raw !== "string") return null;
+	try {
+		const url = new URL(raw);
+		return !url.username && !url.password && (url.protocol === "http:" || url.protocol === "https:") ? url.origin : null;
+	} catch {
+		return null;
+	}
+}
+function runtimeUnavailable(result) {
+	return result?._meta?.[RUNTIME_META_KEY] === "unavailable";
+}
+var INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
+class Card {
+	name;
+	draw;
+	app;
+	selected = null;
+	build = null;
+	web = null;
+	displayMode = "inline";
+	root;
+	actions = new Map;
+	linkFallback = null;
+	opening = null;
+	hostTheme = false;
+	onSelect = null;
+	constructor(name, draw) {
+		this.name = name;
+		this.draw = draw;
+		this.app = new App({ name: `Scout ${name}`, version: "1.0.0" }, {});
+		this.root = document.getElementById("app") ?? document.body;
+		this.root.addEventListener("click", (event) => this.click(event));
+		this.root.addEventListener("keydown", (event) => this.key(event));
+	}
+	start(handlers) {
+		this.app.ontoolinput = (input) => handlers.input?.(input);
+		this.app.ontoolresult = (result) => {
+			this.opening = this.linkFallback = null;
+			this.build = readBuild(result) ?? this.build;
+			this.web = readWeb(result);
+			const sc = recoverStrippedStructuredContent(result);
+			handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
+		};
+		this.app.onhostcontextchanged = (context) => this.applyContext(context);
+		const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+		const follow = () => {
+			if (!this.hostTheme)
+				applyDocumentTheme(scheme?.matches ? "dark" : "light");
+		};
+		follow();
+		scheme?.addEventListener?.("change", follow);
+		this.render();
+		this.app.connect().then(() => {
+			const context = this.app.getHostContext();
+			if (context)
+				this.applyContext(context);
+			this.render();
+		}).catch(() => this.render());
+	}
+	applyContext(context) {
+		if (context.theme) {
+			this.hostTheme = true;
+			applyDocumentTheme(context.theme);
+		}
+		if (context.styles?.variables)
+			applyHostStyleVariables(context.styles.variables);
+		if (context.displayMode && context.displayMode !== this.displayMode) {
+			this.displayMode = context.displayMode;
+			this.render();
+		}
+	}
+	render() {
+		this.actions.clear();
+		const body = this.draw(this);
+		const link = this.linkFallback ? `<div class="c-link-fallback" role="status"><button type="button" data-act="copy-link" class="c-btn">Copy link</button> <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		this.root.innerHTML = `<div class="card">${body}${link}</div>`;
+	}
+	can(capability) {
+		const caps = this.app.getHostCapabilities();
+		if (capability === "tools") return Boolean(caps?.serverTools);
+		return Boolean(caps?.message);
+	}
+	footer(note, actions) {
+		const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
+		for (const action of shown)
+			this.actions.set(action.id, action);
+		const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
+		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
+		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>` : "";
+		const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || a.needsSelection && !this.selected ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
+		if (!note && !label && !buttons) return "";
+		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>`;
+	}
+	page(path) {
+		return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
+	}
+	linkable(url) {
+		return typeof url === "string" && url !== "";
+	}
+	async say(text) {
+		if (!this.can("message")) return false;
+		try {
+			const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+			return !result?.isError;
+		} catch {
+			return false;
+		}
+	}
+	async call(params) {
+		return this.app.callServerTool(params);
+	}
+	async copy(text) {
+		try {
+			await navigator.clipboard.writeText(text);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	select(key) {
+		this.selected = key;
+		this.onSelect?.(key);
+		this.render();
+	}
+	click(event) {
+		const target = event.target;
+		const button = target?.closest("[data-act]");
+		if (button) {
+			if (button.dataset.act === "copy-link" && this.linkFallback) {
+				this.copy(this.linkFallback).then((ok) => {
+					button.textContent = ok ? "Copied" : "Select the link";
+				});
+				return;
+			}
+			const action = this.actions.get(button.dataset.act ?? "");
+			if (action && !button.disabled)
+				action.run();
+			return;
+		}
+		const row = target?.closest("[data-key]");
+		if (row)
+			this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
+	}
+	key(event) {
+		if (event.key !== "Enter" && event.key !== " ") return;
+		const row = event.target?.closest("[data-key]");
+		if (!row) return;
+		event.preventDefault();
+		this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
+		this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
+	}
+}
+function noRuntime(card, what) {
+	return header(card.name, "this machine") + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>` + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>` + card.footer(null, [
+		{ id: "copy-install", label: "Copy commands", run: () => card.copy(INSTALL_COMMANDS) },
+		{ id: "setup", label: "Set up Scout", primary: true, run: () => card.say("Help me set up Scout on this machine.") }
+	]);
+}
+var result = (c) => c.exitCode !== 0 ? "Failed" : c.bound ? "Passed" : "Unbound";
+function bindCheckGrid(root, count, select) {
+	root.addEventListener("click", (event) => {
+		const target = event.target;
+		const jump = target.closest("[data-next]")?.dataset.next;
+		const key = jump ?? target.closest("[data-check]")?.dataset.check;
+		if (key != null)
+			select(Number(key), jump != null);
+	});
+	root.addEventListener("keydown", (event) => {
+		const key = event.target.dataset.check;
+		const length = count();
+		if (!length || key == null) return;
+		const index = Number(key);
+		const next = event.key === "Home" ? 0 : event.key === "End" ? length - 1 : event.key === "ArrowRight" || event.key === "ArrowDown" ? (index + 1) % length : event.key === "ArrowLeft" || event.key === "ArrowUp" ? (index + length - 1) % length : null;
+		if (next != null) {
+			event.preventDefault();
+			select(next, true);
+		}
+	});
+}
+function checkGrid(checks, index, old) {
+	if (!checks.length) return "";
+	const selected = checks[index];
+	const cells = checks.map((check, i) => {
+		const label = "Check " + (i + 1) + " · " + result(check) + " · " + check.label;
+		const glyph = check.exitCode !== 0 ? "×" : check.bound ? "✓" : "–";
+		return '<button type="button" class="v-cell" data-check="' + i + '" data-result="' + result(check) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '" aria-pressed="' + (i === index) + '" tabindex="' + (i === index ? "0" : "-1") + '">' + glyph + "</button>";
+	}).join("");
+	const bar = '<div class="v-grid" role="group" aria-label="Recorded checks" data-old="' + old + '">' + cells + "</div>";
+	if (!selected) return bar;
+	const failures = checks.map((c, i) => c.exitCode !== 0 && i !== index ? i : -1).filter((i) => i >= 0);
+	const next = failures.find((i) => i > index) ?? failures[0];
+	const info = [
+		"Exit " + selected.exitCode,
+		selected.durationMs == null ? "" : selected.durationMs < 1000 ? selected.durationMs + " ms" : (selected.durationMs / 1000).toFixed(1) + " s",
+		selected.bound ? "Bound to the recorded revision" : "No clean revision binding"
+	].filter(Boolean).join(" · ");
+	const jump = next == null ? "" : '<button type="button" class="c-btn" data-next="' + next + '">' + (selected.exitCode ? "Next failure" : "Show failure") + "</button>";
+	return bar + '<div class="v-record" aria-live="polite"><div class="v-lead"><span class="v-meta"><b>' + result(selected) + "</b> · Check " + (index + 1) + " of " + checks.length + "</span>" + jump + '</div><code class="c-sel">' + esc(selected.label) + '</code><div class="v-meta">' + esc(info) + "</div></div>";
+}
+var HARNESS_MARKS = {
+	claude: { tint: "#d97757", svg: "<svg viewBox='0 0 24 24'><path d='m4.7 16l4.7-2.7 .1-.2-.1-.1h-.2l-.8-.1-2.7-.1-2.3-.1-2.3-.1-.6-.1-.5-.7 .1-.4 .4-.3 .7 .1 1.5 .1 2.3 .1 1.7 .1 2.4 .3h.4l.1-.2-.2-.1-.1-.1-2.3-1.6-2.6-1.7-1.3-.9-.7-.5-.4-.5-.2-1 .7-.7 .9 .1h.2l.9 .7 1.9 1.5 2.5 1.8 .4 .3 .1-.1v-.1l-.1-.2-1.4-2.5-1.4-2.5-.7-1-.2-.6c0-.3-.1-.5-.1-.8l.8-1 .4-.1 1 .1 .4 .4 .6 1.4 1 2.2 1.6 3.1 .4 .9 .3 .8 .1 .3h.1v-.2l.2-1.7 .2-2.1 .2-2.7 .1-.7 .4-1 .7-.4 .6 .2 .5 .7-.1 .5-.3 1.8-.5 2.9-.4 2h.2l.3-.3 1-1.3 1.6-2.1 .7-.8 .9-.9 .5-.4h1.1l.7 1.1-.3 1.2-1.1 1.3-.9 1.2-1.2 1.7-.8 1.3 .1 .1h.2l2.8-.6 1.5-.3 1.9-.3 .8 .4 .1 .4-.3 .8-2 .5-2.3 .5-3.4 .8h-.1l.1 .1 1.5 .1h.7 1.6l3 .3 .8 .5 .5 .6-.1 .5-1.2 .6-1.6-.4-3.9-.9-1.3-.3h-.2v.1l1.1 1.1 2 1.8 2.5 2.3 .2 .6-.4 .5-.3-.1-2.2-1.6-.8-.8-2-1.6h-.1v.2l.4 .6 2.4 3.5 .1 1.1-.2 .4-.6 .2-.6-.1-1.4-2-1.4-2.1-1.2-2-.1 .1-.7 7.3-.3 .3-.7 .3-.6-.5-.3-.7 .3-1.5 .4-1.9 .3-1.5 .3-1.9 .1-.7h-.1l-1.5 2-2.1 2.9-1.8 1.9-.4 .1-.7-.3 .1-.7 .4-.6 2.4-3 1.4-1.9 .9-1.1v-.2l-6.4 4.2-1.1 .1-.5-.4 .1-.8 .2-.2 1.9-1.4z'/></svg>" },
+	codex: { tint: "#4c6ef5", svg: "<svg viewBox='0 0 24 24'><path fill-rule='evenodd' d='m8.1 .5a6.1 6.1 0 0 1 3-.5c1.4 .2 2.6 .8 3.6 1.7a.1 .1 0 0 0 .1 .1c1.4-.4 2.8-.3 4.1 .3v.1h.2c1.3 .7 2.3 1.8 2.9 3.2 .3 .7 .4 1.4 .4 2.2a5.7 5.7 0 0 1-.2 1.6 .2 .2 0 0 0 .1 .2 6 6 0 0 1 1.6 2.8c.3 1.9-.1 3.7-1.2 5.2l-.2 .2a6.1 6.1 0 0 1-2.9 1.9 .2 .2 0 0 0-.1 .1c-.3 .7-.6 1.3-1 1.9-1.2 1.6-3 2.5-5 2.5-1.6 0-3-.6-4.2-1.7a.1 .1 0 0 0-.1-.1c-.6 .2-1.1 .2-1.6 .2a5.9 5.9 0 0 1-2.6-.6 6.1 6.1 0 0 1-2.2-1.8c-.2-.3-.4-.5-.5-.8a7.7 7.7 0 0 1-.5-1.3 6.1 6.1 0 0 1 0-3.1 .2 .2 0 0 0 0 0 .1 .1 0 0 0-.1-.1 6 6 0 0 1-1.4-2.2 5.2 5.2 0 0 1-.3-1.6 6.9 6.9 0 0 1 .2-2.1c.5-1.5 1.3-2.7 2.6-3.5 .3-.2 .5-.3 .8-.4 .3-.2 .6-.3 .8-.4a.1 .1 0 0 0 .1 0 6 6 0 0 1 1.1-2.2c.7-.8 1.5-1.5 2.5-1.8zm-.8 7.8a.8 .8 0 0 0-1.5 .8l1.7 3-1.7 2.9a.8 .8 0 0 0 1.5 .8l1.9-3.2a.8 .8 0 0 0 0-.9l-1.9-3.4zm5.4 6.2a.8 .8 0 0 0 0 1.7h4.9a.8 .8 0 0 0 0-1.7h-4.9z'/></svg>" },
+	cursor: { svg: "<svg viewBox='0 0 24 24'><path d='m11.5 .1l-9.6 5.6a.8 .8 0 0 0-.4 .7v11.2c0 .3 .1 .6 .4 .7l9.6 5.6a1 1 0 0 0 1 0l9.6-5.6a.8 .8 0 0 0 .4-.7v-11.2a.8 .8 0 0 0-.4-.7l-9.6-5.6a1 1 0 0 0-1 0m-8.8 6.2h18.5c.3 0 .4 .3 .3 .6l-9.3 16c0 .1-.2 .1-.2 0v-10.6a.6 .6 0 0 0-.3-.5l-9.1-5.2c-.1-.1-.1-.3 .1-.3'/></svg>" },
+	grok: { svg: "<svg viewBox='0 0 34 33'><path d='m13.2 21l11.1-8.1c.6-.5 1.3-.3 1.6 .3 1.4 3.3 .8 7.3-2 10-2.7 2.7-6.4 3.3-9.9 1.9l-3.8 1.8c5.4 3.7 12 2.8 16.1-1.3 3.3-3.3 4.3-7.7 3.3-11.7-1.3-5.9 .4-8.3 3.8-13.1 .1-.1 .2-.2 .3-.3l-4.6 4.6-15.9 15.9'/><path d='m11 23c-3.9-3.7-3.3-9.4 0-12.7 2.5-2.5 6.5-3.5 10-2l3.8-1.7c-.7-.5-1.6-1.1-2.6-1.4-4.5-1.9-9.9-1-13.5 2.7-3.5 3.5-4.7 8.9-2.8 13.6 1.5 3.4-.9 5.9-3.2 8.3-.8 .9-1.7 1.8-2.3 2.7l10.5-9.5'/></svg>" },
+	pi: { svg: "<svg viewBox='165 165 470 470'><path fill-rule='evenodd' d='m165 165h352v235h-117v117h-117v118h-118zm118 118v117h117v-117z'/><path d='m517 400h118v235h-118z'/></svg>" },
+	antigravity: { tint: "#4285f4", svg: "<svg viewBox='0 0 180 180'><path d='m144 149c8 6 19 2 9-8-31-30-25-113-63-113-39 0-32 83-63 113-11 11 1 14 8 8 30-20 28-54 55-54 27 0 25 34 54 54z'/></svg>" },
+	gemini: { tint: "#4285f4", svg: "<svg viewBox='0 0 24 24'><path d='m11 19.3q1 2.2 1 4.7 0-2.5 .9-4.7 1-2.2 2.6-3.8t3.8-2.5q2.2-1 4.7-1-2.5 0-4.7-.9a12.3 12.3 0 0 1-3.8-2.6 12.3 12.3 0 0 1-2.6-3.8q-.9-2.2-.9-4.7 0 2.5-1 4.7-.9 2.2-2.5 3.8a12.3 12.3 0 0 1-3.8 2.6q-2.2 .9-4.7 .9 2.5 0 4.7 1 2.2 .9 3.8 2.5t2.5 3.8'/></svg>" },
+	kimi: { tint: "#2f80ed", svg: "<svg viewBox='0 0 24 24'><g><path d='m4.5 3h3.4v7.4l6.8-7.4h4.5l-7.9 8.5 8.5 9.5h-4.6l-7.3-8.2v8.2h-3.4z'/><circle cx='20.2' cy='3.8' r='1.8'/></g></svg>" },
+	opencode: { tint: "#ea8c3b", svg: "<svg viewBox='0 0 24 24'><g transform='translate(-7.2 -7.2) scale(0.075)'><path d='m320 224v128h-128v-128h128z' opacity='0.4'/><path fill-rule='evenodd' d='m384 416h-256v-320h256v320zm-64-256h-128v192h128v-192z'/></g></svg>" },
+	amp: { tint: "#f2543a", svg: "<svg viewBox='0.6 1.4 8.8 8.8'><path d='m2.38 9.23l1.97-1.99 .71 2.72 1.05-.29-1.04-3.95-3.89-1.05-.28 1.06 2.68 .73-1.96 1.99 .76 .78z'/><path d='m8.06 6.92l1.04-.29-1.04-3.95-3.89-1.05-.27 1.06 3.28 .9 .88 3.33z'/><path d='m6.56 8.44l1.04-.29-1.03-3.95-3.89-1.05-.28 1.06 3.28 .89 .88 3.34z'/></svg>" }
+};
+function coin(r) {
+	const sp = r.harness === "scout" ? scoutMark() : r.harness === "channel" ? "<b>#</b>" : null;
+	const g = sp ? undefined : HARNESS_MARKS[harnessKey(r.harness) ?? ""];
+	const badge = r.mark === "part" ? `<i class="l-notch"></i>` : r.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>` : r.mark === "blocked" ? `<i class="l-block"></i>` : r.mark === "cancelled" ? `<i class="l-stop"></i>` : "";
+	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
+	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
+}
+var SHOWN = 5;
+var NOTE_LIMIT = 600;
+var read = null;
+var view = null;
+var failure = null;
+var chosen = null;
+var without = [];
+function exclusions(v) {
+	const leaveOut = v.context.filter((item) => !item.required && without.includes(item.kind)).map((item) => item.id);
+	return leaveOut.length ? { leaveOut } : {};
+}
+var note = "";
+var query = "";
+var again = false;
+var busy = null;
+var notice = null;
+var asked = null;
+var attempt = null;
+var passed = null;
+var readAt = 0;
+var stale = false;
+var errors = 0;
+var quiet = 0;
+var turn = 0;
+var timer = null;
+var drawn = "";
+var card = new Card("Handoff", () => drawn = draw());
+var may = (action) => Boolean(view?.viewer.may.includes(action));
+var own = () => read?.currentDirectory ? { currentDirectory: read.currentDirectory } : {};
+var ago = (at) => {
+	const since = age(at);
+	return since === "now" ? "just now" : since ? `${since} ago` : "";
+};
+var sentence = (...parts) => parts.filter(Boolean).join(" ");
+var composing = () => may("offer") && (view?.offer?.status !== "accepted" || again);
+var inspection;
+function includedCheckpoint() {
+	const items = composing() ? view?.context : view?.offer?.items;
+	return items?.find((item) => item.kind === "verification" && (!composing() || !without.includes(item.kind)))?.ref?.checkpointId;
+}
+async function inspectChecks() {
+	const checkpointId = includedCheckpoint();
+	if (busy || !view || !checkpointId || !card.can("tools")) return;
+	if (inspection) {
+		inspection = undefined;
+		paint();
+		return;
+	}
+	const workId = view.workId;
+	const pending = { workId, checkpointId, index: 0 };
+	inspection = pending;
+	paint();
+	try {
+		const reply = await card.call({ name: "checkpoint_review", arguments: { workId, checkpointId } });
+		const result = reply.structuredContent;
+		if (reply.isError || result?.schema !== "scout.work-verification/v1" || result.workId !== workId || result.selected?.checkpointId !== checkpointId) throw new Error;
+		pending.result = result;
+		pending.index = Math.max(0, result.selected.checks.findIndex((check) => check.exitCode !== 0));
+	} catch {
+		pending.result = null;
+	}
+	if (pending === inspection)
+		paint();
+}
+function inspectionRow(item) {
+	if (item.kind !== "verification" || !item.ref || !card.can("tools") || item.ref.checkpointId !== includedCheckpoint()) return "";
+	const data = inspection?.result;
+	const panel = !inspection ? "" : !data ? '<p role="status">' + (data === null ? "Checkpoint unavailable" : "Reading checks…") + "</p>" : '<section class="v-body"><p class="v-meta">' + esc(verificationTitle(data)) + " · " + clock(data.asOf) + "</p>" + checkGrid(data.selected.checks, inspection.index, data.basis !== "latest") + "</section>";
+	return '<section class="h-checks"><button type="button" data-h="proof" class="c-btn" aria-expanded="' + Boolean(inspection) + '">' + (inspection ? "Hide checks" : "Inspect checks") + "</button>" + panel + "</section>";
+}
+bindCheckGrid(document.getElementById("app"), () => inspection?.result?.selected?.total ?? 0, (i) => {
+	if (!inspection?.result?.selected?.checks[i]) return;
+	inspection.index = i;
+	paint();
+	document.querySelector('[data-check="' + i + '"]')?.focus({ preventScroll: true });
+});
+function adopt(next) {
+	const before = view?.offer, after = next.handoff?.offer;
+	if (after && after.id === before?.id && before.status === "pending" && after.status === "accepted")
+		passed = after.id;
+	if (after?.id !== before?.id || after?.status !== before?.status)
+		[asked, notice, quiet] = [null, null, 0];
+	else
+		quiet += 1;
+	if (next.handoff?.workId !== view?.workId)
+		[chosen, without, note, query, again] = [null, [], "", "", false];
+	read = next;
+	view = next.handoff;
+	readAt = Date.now();
+	stale = false;
+	errors = 0;
+	failure = null;
+	if (chosen && chosen.id === view?.lead?.id)
+		chosen = null;
+}
+var readOf = (result) => {
+	const content = result.structuredContent;
+	return content && (content.handoff || content.work) ? content : null;
+};
+async function refresh(workId = view?.workId) {
+	if (!workId || !card.can("tools")) return;
+	const mine = ++turn;
+	try {
+		const result = await card.call({ name: "scout_handoff_snapshot", arguments: { workId, ...query ? { query } : {}, ...own() } });
+		if (mine !== turn) return;
+		const next = result.isError ? null : readOf(result);
+		if (!next) throw new Error("unread");
+		adopt(next);
+	} catch {
+		if (mine !== turn) return;
+		errors += 1;
+		stale = true;
+		if (!view && !read)
+			failure = { text: "Scout did not answer.", down: false };
+	}
+}
+function follow(ms = errors ? Math.min(5000 * 2 ** errors, 60000) : quiet < 10 ? 4000 : quiet < 60 ? 12000 : 60000) {
+	if (timer)
+		clearTimeout(timer);
+	timer = null;
+	if (view?.offer?.status !== "pending" || !card.can("tools")) return;
+	timer = setTimeout(async () => {
+		timer = null;
+		if (document.hidden) return;
+		if (!busy) {
+			await refresh();
+			if (draw() !== drawn)
+				paint();
+		}
+		follow();
+	}, ms);
+}
+function paint() {
+	if (inspection && (inspection.workId !== view?.workId || inspection.checkpointId !== includedCheckpoint()))
+		inspection = undefined;
+	const active = document.activeElement, key = active?.dataset?.h ?? active?.dataset?.act;
+	const caret = key === "note" || key === "find" ? active.selectionStart : null;
+	card.render();
+	passed = null;
+	if (!key && active?.dataset?.check != null) {
+		document.querySelector('[data-check="' + active.dataset.check + '"]')?.focus({ preventScroll: true });
+	}
+	if (!key) return;
+	const next = document.querySelector(`:is([data-h="${CSS.escape(key)}"],[data-act="${CSS.escape(key)}"])`);
+	next?.focus();
+	if (caret !== null)
+		next?.setSelectionRange(caret, caret);
+}
+async function act(kind, args) {
+	if (busy || !view) return;
+	busy = kind;
+	notice = null;
+	turn += 1;
+	paint();
+	try {
+		const result = await card.call({ name: "scout_handoff_act", arguments: { action: kind, workId: view.workId, ...args, ...own() } });
+		const next = readOf(result);
+		if (next) {
+			attempt = null;
+			adopt(next);
+		}
+		if (result.isError)
+			notice = resultText(result, 300) || "Scout did not take that.";
+		else if (next)
+			[chosen, without, note, again] = [null, [], "", false];
+	} catch {
+		notice = kind === "offer" ? "No answer from Scout, so this may or may not have been sent. Try again: it will not be sent twice." : "No answer from Scout. Try again.";
+	}
+	busy = null;
+	paint();
+	follow();
+}
+function offer() {
+	if (!view || !chosen) return;
+	const content = { to: chosen.id, ...exclusions(view), ...note.trim() ? { note: note.trim() } : {} };
+	const key = JSON.stringify([view.workId, content]);
+	if (attempt?.key !== key)
+		attempt = { key, id: `card-${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}` };
+	if (card.can("tools"))
+		return void act("offer", { ...content, contextHash: view.contextHash, requestId: attempt.id });
+	ask(`Hand Scout work item ${view.workId} to agent ${chosen.id}. Call ${call("offer", { workId: view.workId, ...content, contextHash: view.contextHash })}`);
+}
+var call = (action, args) => `execute(${JSON.stringify({ op: `handoff.${action}`, args, ...own() })})`;
+var offerArgs = () => ({ workId: view.workId, handoffId: view.offer.id });
+async function ask(text) {
+	const sent = await card.say(text);
+	notice = sent ? "Asked in this chat." : "This chat did not take the message.";
+	paint();
+	return sent;
+}
+async function answer(kind) {
+	if (!view?.offer) return;
+	if (await ask(`${kind === "accept" ? "Take" : "Turn down"} the lead on Scout work item ${view.workId}. Call ${call(kind, offerArgs())}`)) {
+		asked = kind;
+		paint();
+		follow(2000);
+	}
+}
+async function find() {
+	if (busy) return;
+	busy = "find";
+	paint();
+	await refresh();
+	busy = null;
+	paint();
+}
+var TICK = `<svg class="h-tick" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.4 6.4 4.9 8.8 9.6 3.4"/></svg>`;
+var agentCell = (agent, status, cls = "", input = "") => {
+	const key = harnessKey(agent.harness), tag = input ? "label" : "div";
+	return `<${tag} class="h-agent${cls}" title="${esc(`${agent.name} (${agent.id})${key ? `, ${harnessName(key)}` : ""}`)}">${input}${coin({ harness: key, name: agent.name, mark: "idle" })}<b>${esc(agent.name)}</b><span>${esc(status)}</span></${tag}>`;
+};
+var itemLine = (item) => `<span><b>${esc(item.label)}</b><small>${esc(item.detail)}</small></span>`;
+function reached(offer) {
+	if (offer.delivery.state === "sending") return "Sending";
+	if (offer.delivery.state === "unknown") return "Delivery unconfirmed";
+	if (offer.delivery.state === "failed") return "Not reached";
+	switch (offer.flightState) {
+		case "running":
+			return "Working";
+		case "waiting":
+			return "Waiting";
+		case "completed":
+			return "Awaiting a decision";
+		case "failed":
+		case "cancelled":
+			return "Stopped, no answer";
+		case "queued":
+			return "Queued";
+		default:
+			return "Sent";
+	}
+}
+function leadLine(v) {
+	const { offer } = v;
+	const say = (text, bad = false) => `<p${bad ? ` class="h-bad"` : ""}>${esc(text)}</p>`;
+	if (!offer)
+		return say({ open: "Open", working: "In progress", waiting: "Waiting", review: "In review", done: "Done", cancelled: "Cancelled" }[v.state] ?? v.state);
+	const to = offer.to.name, end = offer.reason ? `: ${offer.reason}` : ".", when = ago(offer.settledAt ?? offer.offeredAt);
+	switch (offer.status) {
+		case "pending":
+			if (offer.delivery.state === "failed")
+				return say(`The offer did not reach ${to}. ${offer.delivery.reason ?? ""}`.trim(), true);
+			return say(v.viewer.role === "recipient" ? `Offered to this chat ${when}` : `Offered to ${to} ${when}`);
+		case "accepted":
+			return say(v.lead.id === offer.to.id ? `Took over from ${offer.from.name} ${when}` : `${to} took over ${when}, and has since passed it on`);
+		case "declined":
+			return say(`${to} declined ${when}${end}`);
+		case "withdrawn":
+			return say(`The offer to ${to} was taken back ${when}${end}`);
+		default:
+			return say(`The offer to ${to} lapsed. ${offer.lapsedReason ?? ""}`.trim());
+	}
+}
+var state = (candidate) => [{ active: "Active", working: "Working", idle: "Idle", waiting: "Waiting" }[candidate.state] ?? "Reachable", candidate.project].filter(Boolean).join(" · ");
+function compose(v) {
+	const found = v.candidates.filter((candidate) => candidate.id !== chosen?.id);
+	const at = v.candidates.findIndex((candidate) => candidate.id === chosen?.id);
+	const shown = !chosen ? found.slice(0, SHOWN) : at >= 0 && at < SHOWN ? v.candidates.slice(0, SHOWN) : [chosen, ...found.slice(0, SHOWN - 1)];
+	const cells = shown.map((candidate) => {
+		const on = candidate.id === chosen?.id;
+		return agentCell(candidate, on ? "Takes over" : candidate.id === v.viewer.id ? "This chat" : state(candidate), on ? " h-on" : "", `<input type="radio" name="h-to" value="${esc(candidate.id)}" data-h="to:${esc(candidate.id)}"${on ? " checked" : ""}${busy ? " disabled" : ""}>`);
+	});
+	const search = card.can("tools") && (query || v.moreCandidates || v.candidates.length > SHOWN) ? `<div class="h-find"><input class="c-input" data-h="find" type="search" maxlength="200" value="${esc(query)}" placeholder="Find another agent" aria-label="Find another agent"><button type="button" class="c-btn" data-h="go">Find</button></div>` : "";
+	const nobody = cells.length ? "" : query ? empty(`No live agent matches “${query}”.`) : empty("No other live agent can take this.", "An agent has to be running on this machine's Scout runtime.");
+	const items = v.context.map((item) => {
+		const off = without.includes(item.kind), cls = `${off ? "h-off" : ""}${item.earlierHead ? " h-old" : ""}`.trim();
+		return `<li${cls ? ` class="${cls}"` : ""}>${item.required ? `<div>${TICK}${itemLine(item)}</div>` : `<label><input type="checkbox" value="${esc(item.id)}" data-h="item:${esc(item.id)}"${off ? "" : " checked"}${busy ? " disabled" : ""}>${itemLine(item)}</label>`}${inspectionRow(item)}</li>`;
+	}).join("");
+	const to = chosen?.name;
+	return `<fieldset class="h-who"><legend class="h-hide">Who takes over</legend>${agentCell(v.lead, "Has the lead", " h-has")}${cells.join("")}</fieldset>${nobody}${search}` + (cells.length ? `<h4>${to ? `What goes to ${esc(to)}` : "What goes with it"}</h4><ul class="h-items">${items}</ul>` + `<textarea class="h-note" data-h="note" rows="2" maxlength="${NOTE_LIMIT}" aria-label="Note" placeholder="${to ? `A note to ${esc(to)}` : "Add a note"}"${busy ? " disabled" : ""}>${esc(note)}</textarea>` : "");
+}
+function standing(v, offer) {
+	const took = offer.status === "accepted" && v.lead.id === offer.to.id;
+	const pair = took ? agentCell(offer.from, "Handed it over") + agentCell(offer.to, "Has the lead", ` h-has${passed === offer.id ? " h-took" : ""}`) : agentCell(v.lead, "Has the lead", " h-has") + (offer.status === "accepted" ? "" : agentCell(offer.to, v.viewer.role === "recipient" ? "This chat" : reached(offer)));
+	const sent = offer.delivery.state === "sent", mine = v.viewer.role === "recipient" && offer.status === "pending";
+	return `<div class="h-who h-two">${pair}</div>` + `<h4>${esc(mine ? "What comes with it" : sent ? `Sent to ${offer.to.name}` : "What the offer holds")}</h4><ul class="h-items">` + offer.items.map((item) => `<li${item.earlierHead ? ` class="h-old"` : ""}><div>${sent ? TICK : `<i class="h-dash"></i>`}${itemLine(item)}</div>${inspectionRow(item)}</li>`).join("") + offer.left.map((item) => `<li class="h-off"><div><i class="h-dash"></i>${itemLine({ ...item, detail: "Not sent" })}</div></li>`).join("") + `</ul>${offer.status === "pending" && offer.checkpointsSince ? more(`${plural(offer.checkpointsSince, "checkpoint")} since the offer, not sent.`) : ""}`;
+}
+function foot(v) {
+	const { offer: stands } = v, tools = card.can("tools"), chat = card.can("message");
+	const plain = (text) => tools || chat ? "" : `<div class="c-cmd c-sel">${esc(text)}</div>`;
+	if (composing()) {
+		const to = chosen?.name;
+		const hand = { id: "hand", label: busy === "offer" ? "Sending…" : to ? `Hand to ${to}` : "Hand over", primary: true, disabled: !chosen || Boolean(busy), run: offer };
+		const cancel = again ? { id: "cancel", label: "Cancel", run: () => {
+			[again, chosen, without, note] = [false, null, [], ""];
+			paint();
+		} } : null;
+		return card.footer(!v.candidates.length && !chosen ? null : to ? `${v.lead.name} keeps the lead until ${to} accepts.` : "Choose who takes over. Nothing has been sent.", [cancel, tools || chat ? hand : null]) + (chosen ? plain(call("offer", { workId: v.workId, to: chosen.id, ...exclusions(v), ...note.trim() ? { note: note.trim() } : {}, contextHash: v.contextHash })) : "");
+	}
+	if (stands?.status === "pending" && may("accept")) {
+		return card.footer(asked ? `Asked this chat to ${asked}.` : `${stands.from.name} keeps the lead until this chat accepts.`, chat ? [
+			{ id: "decline", label: "Decline", disabled: Boolean(asked), run: () => answer("decline") },
+			{ id: "accept", label: "Take the lead", primary: true, disabled: Boolean(asked), run: () => answer("accept") }
+		] : []) + (chat ? "" : `<div class="c-cmd c-sel">${esc(call("accept", offerArgs()))}</div>`);
+	}
+	if (stands?.status === "pending") {
+		return card.footer(stands.delivery.state === "failed" ? `${v.lead.name} still has the lead.` : `${v.lead.name} keeps the lead until ${stands.to.name} accepts.`, [
+			may("withdraw") && (tools || chat) ? {
+				id: "back",
+				label: busy === "withdraw" ? "Taking back…" : "Take back",
+				disabled: Boolean(busy),
+				run: () => tools ? act("withdraw", { handoffId: stands.id }) : ask(`Take back the offer of Scout work item ${v.workId}. Call ${call("withdraw", offerArgs())}`)
+			} : null
+		]) + (may("withdraw") ? plain(call("withdraw", offerArgs())) : "");
+	}
+	return card.footer(v.viewer.cannotOffer ?? null, [
+		may("offer") ? { id: "again", label: "Hand it on", run: () => {
+			again = true;
+			notice = null;
+			paint();
+		} } : null
+	]);
+}
+function listed(work, extra) {
+	if (!work.length) return header("Handoff") + empty("Nothing to hand on.", "This chat leads no open Scout work, and none is on offer to it.") + card.footer(null, []);
+	const row = (item) => ({
+		key: card.can("tools") ? item.workId : undefined,
+		title: item.title,
+		age: age(item.updatedAt),
+		tone: item.role === "recipient" ? "need" : "idle",
+		meta: [item.role === "recipient" ? `from ${item.offered?.name ?? "its lead"}` : item.offered ? `offered to ${item.offered.name}` : null]
+	});
+	const shown = work.slice(0, ROW_CAP), offered = shown.filter((item) => item.role === "recipient"), led = shown.filter((item) => item.role === "lead");
+	return header("Handoff") + (offered.length ? group("Offered to this chat", offered.length) + rows(offered.map(row), card.selected) : "") + (led.length ? group("This chat leads", led.length) + rows(led.map(row), card.selected) : "") + more(work.length > ROW_CAP ? `+ ${work.length - ROW_CAP}${extra ? " or more" : ""} more` : extra ? "More work is not listed." : "") + card.footer(card.can("tools") ? "Choose the work to hand on." : "Ask for one of these by its ID.", []);
+}
+function draw() {
+	if (failure) {
+		if (failure.down) return noRuntime(card, "A handoff");
+		return header("Handoff") + empty("Scout could not read this handoff.", failure.text) + card.footer(null, []);
+	}
+	if (!read) return header("Handoff", null, "reading…") + skeleton(3);
+	if (!view) return listed(read.work ?? [], read.more);
+	if (!view.lead) return header("Handoff", view.title) + empty("No current lead", view.viewer.cannotOffer ?? "This work has no owner.");
+	const led = { ...view, lead: view.lead };
+	const said = notice ? `<p class="h-say" role="status">${esc(notice)}</p>` : "";
+	return header("Handoff", view.title, stale ? `as of ${clock(readAt)}` : null) + `<div class="h-body"><div class="h-lead" aria-live="polite"><h3>${esc(sentence(view.lead.name, "has the lead"))}</h3>${leadLine(led)}</div>${said}` + (composing() ? compose(led) : view.offer && (view.offer.status === "pending" || view.offer.status === "accepted") ? standing(led, view.offer) : `<div class="h-who h-two">${agentCell(view.lead, "Has the lead", " h-has")}</div>`) + `</div>${foot(led)}`;
+}
+document.addEventListener("change", (event) => {
+	const input = event.target, key = input?.dataset?.h ?? "";
+	if (busy || !view) return;
+	if (key.startsWith("to:"))
+		chosen = view.candidates.find((candidate) => candidate.id === input.value) ?? chosen;
+	else if (key.startsWith("item:")) {
+		const item = view.context.find((entry) => entry.id === input.value && !entry.required);
+		if (!item) return;
+		without = input.checked ? without.filter((kind) => kind !== item.kind) : [...without, item.kind];
+	} else
+		return;
+	notice = null;
+	paint();
+});
+document.addEventListener("input", (event) => {
+	const input = event.target;
+	if (input?.dataset?.h === "note")
+		note = input.value.slice(0, NOTE_LIMIT);
+	if (input?.dataset?.h === "find")
+		query = input.value;
+});
+document.addEventListener("keydown", (event) => {
+	if (event.key === "Enter" && !event.isComposing && event.target?.dataset?.h === "find")
+		find();
+});
+document.addEventListener("click", (event) => {
+	const target = event.target;
+	if (target?.closest?.("[data-h=go]"))
+		find();
+	if (target?.dataset?.h === "proof")
+		inspectChecks();
+});
+document.addEventListener("visibilitychange", () => {
+	if (!document.hidden) {
+		quiet = 0;
+		follow(0);
+	}
+});
+card.onSelect = (workId) => {
+	if (!workId || !card.can("tools")) return;
+	refresh(workId).then(() => {
+		card.selected = null;
+		paint();
+		follow();
+	});
+};
+card.start({
+	result: (result) => {
+		const first = result.isError ? null : readOf(result);
+		if (first) {
+			adopt(first);
+			refresh().then(() => {
+				paint();
+				follow();
+			});
+		} else if (!result.isError && card.can("tools") && typeof result.structuredContent?.workId === "string") {
+			refresh(result.structuredContent.workId).then(() => {
+				paint();
+				follow();
+			});
+		} else {
+			failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
+		}
+		paint();
+	}
+});</script>
+</body>
+</html>

@@ -10,6 +10,7 @@ import { newestWorkFlight } from "./broker-failed-work.js";
 import { createBrokerCoreService } from "./broker-core-service.js";
 import { createSpineDaemonBridge, type SpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { SpineBrokerStore } from "./spine-broker-store.js";
+import { WorkRunStore } from "./work-evidence.js";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 
 const tempDirs: string[] = [];
@@ -232,6 +233,14 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
               },
             },
             {
+              kind: "agent.endpoint.upsert",
+              endpoint: {
+                id: "e", agentId: "agent_1", nodeId: "node_restart", state: "active",
+                harness: "codex", transport: "codex_app_server", sessionId: "native",
+                metadata: { usageTurnId: "turn", lastSeenAt: 1_095, usage: { inputTokens: 100, planType: "plus" } },
+              },
+            },
+            {
               kind: "flight.record",
               flight: {
                 id: "flt_1",
@@ -242,6 +251,10 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
                 summary: "Done",
                 startedAt: 1_045,
                 completedAt: 1_090,
+                metadata: {
+                  dispatchAck: { harness: "codex", sessionId: "native", nativeTurnId: "turn" },
+                  usage: { inputTokens: 90, planType: "plus" },
+                },
               },
             },
             {
@@ -282,6 +295,53 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
     try {
       const store2 = new SpineBrokerStore({ kernel: bridge2.kernel, aux: aux2 });
       const working = store2.hydrateWorkingSnapshot();
+      // The aux invocation table is empty. A flight receipt must still link
+      // to the Spine parent, and a later endpoint replay must enrich it once.
+      expect(aux2.listBudgetUsageEvents({ workId: "work_open" })).toMatchObject([
+        { invocationId: "inv_1", flightId: "flt_1", totalTokens: 100, billingMode: "subscription" },
+      ]);
+      const endpoint = {
+        id: "e", agentId: "agent_1", nodeId: "node_restart", state: "idle",
+        harness: "codex", transport: "codex_app_server", sessionId: "route",
+        metadata: {
+          usage: { inputTokens: 100, planType: "plus" }, usageTurnId: "turn",
+          budgetContext: { sessionId: "native", flightId: "flt_1", invocationId: "inv_1", occurredAt: 1_090 },
+        },
+      } as const;
+      await store2.commitEntries({ kind: "agent.endpoint.upsert", endpoint }, async () => {});
+      const changes = () => aux2.writerDb.query("SELECT total_changes() AS writes").get();
+      const beforeHeartbeat = changes();
+      await store2.commitEntries({ kind: "agent.endpoint.upsert", endpoint: { ...endpoint, state: "active" } }, async () => {});
+      expect(changes()).toEqual(beforeHeartbeat);
+      await store2.commitEntries({ kind: "agent.endpoint.upsert", endpoint: { ...endpoint, metadata: {
+        usage: { outputTokens: 50, billedUsd: 0.02, billingMode: "api" },
+        budgetContext: { sessionId: "native", flightId: "flt_2", invocationId: "inv_1", workId: "work_open", occurredAt: 1_101 },
+      } } }, async () => {});
+      new WorkRunStore(aux2.writerDb as never).createRun({
+        id: "run", rootWorkId: "root", lifecycleId: "panel", lifecycleVersion: 1, lifecycleHash: "v1",
+        params: { kind: "work_plan", workers: [{ index: 0, stageRole: "worker", label: "worker",
+          workId: "work_open", invocationId: "inv_1", flightId: "flt_1" },
+          { index: 1, stageRole: "worker", label: "peer", host: "remote", flightId: "remote-flight" }] },
+      });
+      // After two replacements, the oldest child's additional receipt is
+      // reachable only through its retained work identity.
+      new WorkRunStore(aux2.writerDb as never).createRun({
+        id: "repaired", rootWorkId: "repaired-root", lifecycleId: "pool", lifecycleVersion: 1, lifecycleHash: "v1",
+        params: { kind: "work_plan", workers: [{ index: 0, stageRole: "item", label: "worker",
+          flightId: "flt_new", reassignedFrom: { flightId: "flt_mid", workId: "work_mid" } }],
+          retiredFlightIds: ["flt_1", "flt_mid"], retiredWorkByFlight: { flt_1: "work_open", flt_mid: "work_mid" } },
+      });
+      expect(await store2.budget({ kind: "workRun", id: "repaired" })).toMatchObject({
+        totals: { totalTokens: 150, eventCount: 2 },
+      });
+      expect(await store2.budget({ kind: "workRun", id: "root" })).toMatchObject({
+        totals: { eventCount: 2, totalTokens: 150, billedUsd: 0.02, byBillingMode: { subscription: { totalTokens: 100, billedUsd: 0 } } },
+        participants: [
+          { flightId: "flt_1", coverage: "observed" }, { flightId: "remote-flight", coverage: "unknown" },
+          { role: "lead", coverage: "unknown" },
+          { flightId: "flt_2", attempt: "additional", coverage: "observed" },
+        ],
+      });
 
       // 1. Persisted collaboration records (open work item, open/answered questions, closed work item) are hydrated.
       expect(Object.keys(working.collaborationRecords).sort()).toEqual([
@@ -757,6 +817,9 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
     );
     await store.commitEntries(entries, async () => {});
 
+    expect(store.listMessages({ limit: 3 }).map(m => m.id)).toEqual([
+      "msg_recent_mid", "msg_authored_other", "msg_recent_newest",
+    ]);
     const top3 = store.listMessages({ participantId: "operator", limit: 3 });
     expect(top3.map((m) => m.id)).toEqual([
       "msg_recent_mid",
@@ -775,6 +838,30 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
       "msg_recent_mid",
       "msg_recent_newest",
     ]);
+
+    // Two equal timestamps in different conversations. The more recent conversation
+    // wins even when its message id falls on the next page of the time index.
+    const post = (id: string, conversationId: string, createdAt: number, body: string, status = false) => ({
+      kind: "message.record" as const,
+      message: { id, conversationId, createdAt, body, actorId: "agent_a", originNodeId: "node_list",
+        class: status ? "status" as const : "agent" as const, visibility: "private" as const, policy: "durable" as const,
+        ...(status ? { metadata: { source: "broker" } } : {}) },
+    });
+    const large = "x".repeat(100_000);
+    await store.commitEntries([
+      post("z", "conv_old", 6_000, "old"),
+      post("a", "conv_recent", 6_000, large),
+      post("orphan", "conv_missing", 8_000, "unattached"),
+    ], async () => {});
+    expect(store.listMessages({ limit: 1 })).toMatchObject([{ id: "a", body: large }]);
+
+    // Filter even a blob-backed timeout and continue to the first visible message.
+    await store.commitEntries([
+      post("timeout", "conv_recent", 7_000, "Scout stopped waiting for a synchronous result" + large, true),
+    ], async () => {});
+    expect(store.listMessages({ limit: 1, since: 6_000 })).toMatchObject([{ id: "a", body: large }]);
+    expect(store.listMessages({ since: 6_000 }).map(m => m.id)).toEqual(["z", "a"]);
+    expect(store.listMessages({ since: 6_001 })).toEqual([]);
   });
 });
 
@@ -929,5 +1016,43 @@ describe("SpineBrokerStore cached durable counts for /health", () => {
     await store.commitEntries(conversationEntry("conv_cc_2"), async () => {});
     expect(store.readDurableCounts().conversations).toBe(2);
     expect(countPasses).toBe(2);
+  });
+
+  test("listActivityItems hydrates blob-backed large messages via hydrateMessageRow without crashing", async () => {
+    const dir = makeTempDir("scout-spine-large-activity-");
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_large_activity",
+      auxStore: null,
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge);
+
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    await store.commitEntries(conversationEntry("conv_la"), async () => {});
+    const largeBody = `Lead summary ${"x".repeat(100_000)}`;
+    await store.commitEntries(
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_large_blob",
+          conversationId: "conv_la",
+          actorId: "operator",
+          originNodeId: "node_large_activity",
+          class: "agent",
+          body: largeBody,
+          visibility: "private",
+          policy: "durable",
+          createdAt: 1_500,
+        },
+      },
+      async () => {},
+    );
+
+    const activity = await store.listActivityItems({ actorId: "operator", limit: 10 });
+    const item = activity.find((entry) => entry.messageId === "msg_large_blob");
+    expect(item).toBeDefined();
+    expect(item?.summary.startsWith("Lead summary xxx")).toBe(true);
+    expect(item?.summary.length).toBe(240);
   });
 });

@@ -1,8 +1,9 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { flightSettlesAsk, supersedingFlightId, type WorkRunSummary } from "@openscout/protocol";
+import { flightPermissionRequest, flightSettlesAsk, supersedingFlightId, type FlightPermissionRequest, type WorkRunSummary } from "@openscout/protocol";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import {
   lookupScoutAskRequestReceipt,
@@ -24,6 +25,7 @@ import {
   formatTargetHarnessError,
   type ScoutErrorOrigin,
 } from "../../lib/core/broker/broker-capability.ts";
+import { refusalDetailLines, waitingDetailLines, waitingNextStep } from "../../lib/waiting-guidance.ts";
 import { waitForWorkRun } from "./work.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
@@ -41,6 +43,8 @@ type ScoutWaitCommandResult = {
   resolution: Extract<ScoutWaitResolution, { found: true }> | null;
   invocationId: string | null;
   flight: ScoutFlightRecord | null;
+  /** The harness prompt that holds a waiting flight: what to answer, and with what version. */
+  pendingPermission?: FlightPermissionRequest;
   output: string | null;
   summary: string | null;
   error: string | null;
@@ -148,7 +152,7 @@ export async function runWaitCommand(
       const { run, timedOut: runTimedOut } = await waitForWorkRun(brokerUrl, options.ref, {
         timeoutSeconds,
         onUpdate: (snap) => {
-          context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.topology.completedCount}/${snap.topology.memberCount} done)`);
+          context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.coverage?.completed ?? snap.topology.completedCount}/${snap.coverage?.total ?? snap.topology.memberCount} done)`);
         },
       });
       context.output.writeValue(
@@ -157,6 +161,7 @@ export async function runWaitCommand(
           const lines = [
             `Work: ${run.workId} (${run.mode} · ${run.state})`,
             `Follow: ${run.followUrl}`,
+            ...(run.coverage ? [formatWorkCoverage(run)] : []),
             ...run.workers.map((w, i) => `  ${i + 1}. ${w.label}: ${w.state}${w.summary ? ` — ${w.summary}` : ""}`),
           ];
           if (run.synthesizer) {
@@ -242,6 +247,7 @@ export async function runWaitCommand(
   try {
     snapshot = await waitForScoutInvocation(brokerUrl, resolution.invocationId, {
       timeoutSeconds: options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS,
+      returnOnWaiting: true,
       onUpdate: (_snapshot, detail) => context.stderr(detail),
     });
   } catch (error) {
@@ -273,6 +279,7 @@ export function renderWaitCommandResult(result: ScoutWaitCommandResult): string 
     `Invocation: ${result.invocationId}`,
     result.flight ? `Flight: ${result.flight.id}` : null,
     result.flight ? `State: ${result.flight.state}` : null,
+    ...(result.flight ? [...waitingDetailLines(result.flight), ...refusalDetailLines(result.flight)] : []),
     `Resolved: ${result.resolution.kind}`,
     result.resolution.messageId ? `Message: ${result.resolution.messageId}` : null,
     result.resolution.bindingRef ? `Ref: ref:${result.resolution.bindingRef}` : null,
@@ -297,6 +304,7 @@ function buildWaitCommandResult(input: {
   const attributedError = isTargetFailure && rawError
     ? formatTargetHarnessError(rawError)
     : rawError;
+  const pendingPermission = flightPermissionRequest(flight);
   return {
     input: input.input,
     found: true,
@@ -304,6 +312,7 @@ function buildWaitCommandResult(input: {
     resolution: input.resolution,
     invocationId: input.resolution.invocationId,
     flight,
+    ...(pendingPermission ? { pendingPermission } : {}),
     output: flight?.output ?? null,
     summary: flight?.summary ?? null,
     error: attributedError,
@@ -324,6 +333,9 @@ function renderWaitNextAction(
   }
   if (flight?.state === "failed" || flight?.state === "cancelled") {
     return "Inspect the error above, then retry or follow up in the conversation.";
+  }
+  if (flight?.state === "waiting") {
+    return `${waitingNextStep(flight)} Then run \`${command}\`.`;
   }
   if (timedOut) {
     return `Still ${flight?.state ?? "pending"}; run \`${command}\` again.`;

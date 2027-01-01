@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createScoutPairingBridgeClient } from "./pairing.ts";
 import { startBridgeServerTRPC } from "./core/pairing/runtime/bridge/server-trpc.ts";
 import { trackRelayRoom } from "./core/pairing/runtime/bridge/diagnostics.ts";
-import type { Bridge } from "./core/pairing/runtime/bridge/bridge.ts";
+import { Bridge } from "./core/pairing/runtime/bridge/bridge.ts";
 
 // These bridges run plaintext; pin it rather than read this machine's config.
 const PLAINTEXT = { expectedMode: "plaintext" } as const;
@@ -28,11 +28,8 @@ afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 
 test("status clients request no event stream and release the connection", async () => {
   let eventSubscriptions = 0;
-  const bridge = {
-    listSessions: () => [],
-    getSessionSummaries: () => [],
-    onEvent: () => { eventSubscriptions++; return () => {}; },
-  } as unknown as Bridge;
+  const bridge = new Bridge({ adapters: {} });
+  bridge.onEvent = () => { eventSubscriptions++; return () => {}; };
   // The bridge helper does not expose its chosen ephemeral port.
   const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
   const port = reservation.port!;
@@ -51,7 +48,7 @@ test("status clients request no event stream and release the connection", async 
 });
 
 test("health includes admitted relay peers without a direct socket and drops retired rooms", async () => {
-  const bridge = { listSessions: () => [] } as unknown as Bridge;
+  const bridge = new Bridge({ adapters: {} });
   const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
   const port = reservation.port!;
   reservation.stop(true);
@@ -110,7 +107,7 @@ function startLimitedBridge(connectionLimits: Parameters<typeof startBridgeServe
   const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
   const port = reservation.port!;
   reservation.stop(true);
-  const bridge = { listSessions: () => [], getSessionSummaries: () => [] } as unknown as Bridge;
+  const bridge = new Bridge({ adapters: {} });
   const server = startBridgeServerTRPC({ bridge, port, connectionLimits });
   cleanup.push(() => server.stop());
   return port;
@@ -210,7 +207,7 @@ test("incomplete secure handshakes cannot retain a connection indefinitely", asy
   const port = reservation.port!;
   reservation.stop(true);
   const server = startBridgeServerTRPC({
-    bridge: {} as Bridge, port, secure: true, identity: generateKeyPair(),
+    bridge: new Bridge({ adapters: {} }), port, secure: true, identity: generateKeyPair(),
     connectionLimits: { handshakeTimeoutMs: 50 },
   });
   cleanup.push(() => server.stop());

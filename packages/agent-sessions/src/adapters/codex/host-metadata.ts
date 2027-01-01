@@ -23,42 +23,74 @@ const CODEX_HOST_DIRECTIVE_NAMES = new Set([
   "git-stage",
 ]);
 
-export function projectCodexAssistantText(rawText: string): { text: string; hostMetadata: CodexHostMetadata[] } {
-  const hostMetadata: CodexHostMetadata[] = [];
-  const withoutMemoryCitations = rawText.replace(
-    /(^|\n)[ \t]*<oai-mem-citation>\s*[\s\S]*?<\/oai-mem-citation>[ \t]*(?=\n|$)/gu,
-    (raw) => {
-      const block = raw.trim();
-      if (block) {
-        hostMetadata.push(parseCodexMemoryCitation(block));
-      }
-      return "\n";
-    },
-  );
+const CITATION_OPEN = "<oai-mem-citation>";
+const CLIPPED_OPEN = CITATION_OPEN.slice(1);
+const CITATION_ENTRIES = "<citation_entries>";
+const CITATION_CLOSE = "</oai-mem-citation>";
 
-  const lines = withoutMemoryCitations.split(/\r?\n/u);
-  const visibleLines: string[] = [];
-  for (const line of lines) {
+/** Project the original assistant text before flattening, clipping or sharing it.
+ * Standalone host markup counts. Fenced examples stay in the answer. */
+export function projectCodexAssistantText(rawText: string) {
+  return project(rawText, false);
+}
+
+export function projectCodexAssistantStreamText(rawText: string) {
+  return project(rawText, true);
+}
+
+function project(rawText: string, streaming: boolean): { text: string; hostMetadata: CodexHostMetadata[] } {
+  const hostMetadata: CodexHostMetadata[] = [];
+  if (!streaming && !rawText.includes("oai-mem-citation>") && !rawText.includes("::")) {
+    return { text: rawText.trim(), hostMetadata };
+  }
+
+  const lines = rawText.split(/\r?\n/u);
+  const visible: string[] = [];
+  let fence = "";
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    // A list marker can introduce a fenced block. Backticks in a backtick
+    // fence's info string disqualify it (for example, an inline code span).
+    const marker = /^(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*(`{3,}(?!`)(?=[^`]*$)|~{3,})/u.exec(trimmed)?.[1];
+    if (fence || marker) {
+      if (!fence) fence = marker!;
+      else if (marker?.startsWith(fence) && marker === trimmed) fence = "";
+      start = -1;
+      visible.push(line);
+      continue;
+    }
+
+    // For a clipped opener, require the citation section too.
+    const next = trimmed === CLIPPED_OPEN ? lines[i + 1]?.trimStart() : undefined;
+    if (streaming && next !== undefined && i === lines.length - 2 && CITATION_ENTRIES.startsWith(next)) break;
+    if (trimmed.startsWith(CITATION_OPEN) || next?.startsWith(CITATION_ENTRIES)) {
+      start = visible.length;
+    }
+    if (start >= 0) {
+      visible.push(line);
+      if (trimmed.endsWith(CITATION_CLOSE)) {
+        hostMetadata.push(parseCodexMemoryCitation(visible.splice(start).join("\n").trim()));
+        start = -1;
+      }
+      continue;
+    }
+
     const directive = parseCodexHostDirective(line);
     if (directive) {
       hostMetadata.push(directive);
       continue;
     }
-    visibleLines.push(line);
+    // Append-only deltas cannot retract the prefix of a split opening tag.
+    if (streaming && i === lines.length - 1
+      && (CITATION_OPEN.startsWith(trimmed) || CLIPPED_OPEN.startsWith(trimmed)
+        || isPotentialCodexHostDirectiveStart(line))) break;
+    visible.push(line);
   }
 
-  return {
-    text: collapseExcessBlankLines(visibleLines.join("\n")).trim(),
-    hostMetadata,
-  };
-}
-
-export function projectCodexAssistantStreamText(rawText: string): { text: string; hostMetadata: CodexHostMetadata[] } {
-  const projected = projectCodexAssistantText(rawText);
-  return {
-    text: holdIncompleteHostMetadata(projected.text).trim(),
-    hostMetadata: projected.hostMetadata,
-  };
+  if (streaming && start >= 0) visible.length = start;
+  return { text: visible.join("\n").trim(), hostMetadata };
 }
 
 function parseCodexHostDirective(line: string): CodexHostDirectiveMetadata | null {
@@ -99,24 +131,9 @@ function parseCodexCitationSection(raw: string, tag: "citation_entries" | "rollo
     .filter(Boolean);
 }
 
-function collapseExcessBlankLines(text: string): string {
-  return text
-    .replace(/[ \t]+\n/gu, "\n")
-    .replace(/\n{3,}/gu, "\n\n");
-}
-
-function holdIncompleteHostMetadata(text: string): string {
-  const withoutOpenMemoryCitation = text.replace(/(^|\n)[ \t]*<oai-mem-citation>[\s\S]*$/u, "\n");
-  const lines = withoutOpenMemoryCitation.split(/\r?\n/u);
-  const lastLine = lines.at(-1);
-  if (lastLine !== undefined && isPotentialCodexHostDirectiveStart(lastLine)) {
-    lines.pop();
-  }
-  return collapseExcessBlankLines(lines.join("\n"));
-}
-
 function isPotentialCodexHostDirectiveStart(line: string): boolean {
   const trimmed = line.trim();
+  if (trimmed === ":") return true;
   if (!trimmed.startsWith("::")) {
     return false;
   }

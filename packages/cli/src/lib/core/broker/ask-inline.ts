@@ -1,9 +1,10 @@
 import { SpineError } from "@openscout/client";
-import { flightSettlesAsk } from "@openscout/protocol";
+import { flightSettlesAsk, readPeerRejection } from "@openscout/protocol";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 import type { ScoutAskReceipt, ScoutAskWaitSummary } from "./ask-types.ts";
 import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS } from "./ask-types.ts";
+import { classifyFailedFlightOrigin } from "./broker-capability.ts";
 import {
   isScoutFlightWaitTimeoutError,
   ScoutFlightWaitError,
@@ -138,6 +139,7 @@ function buildResolvedOutcome(
           code: "flight_failed",
           message,
           reason: flight.state,
+          ...(readPeerRejection(flight.metadata) ? classifyFailedFlightOrigin(flight) : {}),
         },
       },
     };

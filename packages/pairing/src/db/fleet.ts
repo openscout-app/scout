@@ -16,9 +16,9 @@ import type { SQLQueryBindings } from "bun:sqlite";
 
 import { resolveOperatorName } from "@openscout/runtime/config";
 
-import { db } from "./internal/db.ts";
-import { jsonBoolean, normalizeTimestampMs } from "./internal/parse.ts";
-import { compact } from "./internal/paths.ts";
+import { db, spineDb } from "./internal/db.ts";
+import { jsonBoolean, normalizeTimestampMs, parseJson } from "./internal/parse.ts";
+import { compact, resolveHarnessSessionId } from "./internal/paths.ts";
 import {
   agentFlightPhaseFromFlightState,
   isStaleActiveFlight,
@@ -162,6 +162,152 @@ export function queryFleetActivity(opts?: {
   sessionId?: string | null;
   conversationId?: string | null;
 }): WebFleetActivity[] {
+  const spine = spineDb();
+  if (spine && !opts?.sessionId) {
+    const limit = opts?.limit ?? 80;
+    const whereClauses: string[] = [];
+    const spineParams: Array<string | number> = [];
+    if (typeof opts?.lookbackMs === "number" && opts.lookbackMs > 0) {
+      whereClauses.push("m.created_at >= ?");
+      spineParams.push(Date.now() - opts.lookbackMs);
+    }
+    if (opts?.agentId) {
+      whereClauses.push("m.actor_id = ?");
+      spineParams.push(opts.agentId);
+    }
+    if (opts?.conversationId) {
+      whereClauses.push("m.conversation_id = ?");
+      spineParams.push(opts.conversationId);
+    }
+    const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+    const msgRows = spine.prepare(
+      `SELECT
+         'activity:message:' || m.id AS id,
+         CASE WHEN m.msg_class = 'status' THEN 'status_message' ELSE 'message_posted' END AS kind,
+         m.created_at AS ts,
+         ac.display_name AS actor_name,
+         substr(COALESCE(NULLIF(m.body, ''), json_extract(m.data_json, '$.body'), ''), 1, 120) AS title,
+         substr(COALESCE(NULLIF(m.body, ''), json_extract(m.data_json, '$.body'), ''), 1, 240) AS summary,
+         m.conversation_id,
+         COALESCE(json_extract(ep.data_json, '$.projectRoot'), json_extract(ep.data_json, '$.cwd')) AS workspace_root,
+         m.actor_id,
+         CASE WHEN ac.kind = 'agent' THEN m.actor_id ELSE NULL END AS agent_id,
+         CASE WHEN ac.kind = 'agent' THEN ac.display_name ELSE NULL END AS agent_name,
+         m.id AS message_id,
+         NULL AS invocation_id,
+         NULL AS flight_id,
+         NULL AS record_id,
+         NULL AS session_id,
+         json_extract(ep.data_json, '$.harness') AS actor_harness,
+         json_extract(ep.data_json, '$.metadata.model') AS actor_model,
+         c.kind AS conversation_kind
+       FROM message m
+       LEFT JOIN actor ac ON ac.id = m.actor_id
+       LEFT JOIN conversation c ON c.id = m.conversation_id
+       LEFT JOIN endpoint ep ON ep.id = (
+         SELECT ep2.id FROM endpoint ep2
+         WHERE ep2.actor_id = m.actor_id
+         ORDER BY ep2.updated_at DESC, ep2.id DESC
+         LIMIT 1
+       )
+       ${whereSql}
+       ORDER BY m.created_at DESC, m.id DESC
+       LIMIT ?`,
+    ).all(...spineParams, limit) as Array<FleetActivityRow>;
+    const rows: FleetActivityRow[] = [...msgRows];
+    try {
+      const activityTsExpression = sqlTimestampMsExpression("ai.ts");
+      const auxClauses = ["ai.kind = 'collaboration_event'"];
+      const auxParams: Array<string | number> = [];
+      if (typeof opts?.lookbackMs === "number" && opts.lookbackMs > 0) {
+        auxClauses.push(`${activityTsExpression} >= ?`);
+        auxParams.push(Date.now() - opts.lookbackMs);
+      }
+      if (opts?.agentId) {
+        auxClauses.push("(ai.agent_id = ? OR ai.actor_id = ?)");
+        auxParams.push(opts.agentId, opts.agentId);
+      }
+      if (opts?.conversationId) {
+        auxClauses.push("ai.conversation_id = ?");
+        auxParams.push(opts.conversationId);
+      }
+      const auxRows = db().prepare(
+        `SELECT
+           ai.id,
+           ai.kind,
+           ${activityTsExpression} AS ts,
+           ai.actor_id,
+           ai.title,
+           ai.summary,
+           ai.conversation_id,
+           ai.workspace_root,
+           ai.agent_id,
+           ai.message_id,
+           ai.invocation_id,
+           ai.flight_id,
+           ai.record_id,
+           ai.session_id
+         FROM activity_items ai
+         WHERE ${auxClauses.join(" AND ")}
+         ORDER BY ${activityTsExpression} DESC
+         LIMIT ?`,
+      ).all(...auxParams, limit) as Array<{
+        id: string;
+        kind: string;
+        ts: number;
+        actor_id: string | null;
+        title: string | null;
+        summary: string | null;
+        conversation_id: string | null;
+        workspace_root: string | null;
+        agent_id: string | null;
+        message_id: string | null;
+        invocation_id: string | null;
+        flight_id: string | null;
+        record_id: string | null;
+        session_id: string | null;
+      }>;
+      if (auxRows.length > 0) {
+        const actorIds = [...new Set(auxRows.flatMap((r) => [r.actor_id, r.agent_id]).filter((id): id is string => Boolean(id)))];
+        const names = new Map<string, string>();
+        if (actorIds.length > 0) {
+          for (const a of spine.prepare(
+            "SELECT id, display_name FROM actor WHERE id IN (SELECT value FROM json_each(?))",
+          ).all(JSON.stringify(actorIds)) as Array<{ id: string; display_name: string | null }>) {
+            if (a.display_name) names.set(a.id, a.display_name);
+          }
+        }
+        for (const r of auxRows) {
+          rows.push({
+            id: r.id,
+            kind: r.kind,
+            ts: r.ts,
+            actor_name: r.actor_id ? names.get(r.actor_id) ?? null : null,
+            title: r.title,
+            summary: r.summary,
+            conversation_id: r.conversation_id,
+            workspace_root: r.workspace_root,
+            actor_id: r.actor_id,
+            agent_id: r.agent_id,
+            agent_name: r.agent_id ? names.get(r.agent_id) ?? null : null,
+            message_id: r.message_id,
+            invocation_id: r.invocation_id,
+            flight_id: r.flight_id,
+            record_id: r.record_id,
+            session_id: r.session_id,
+            actor_harness: null,
+            actor_model: null,
+            conversation_kind: null,
+          });
+        }
+      }
+    } catch {
+      // Aux activity_items optional when Spine is authoritative.
+    }
+    rows.sort((a, b) => Number(b.ts ?? 0) - Number(a.ts ?? 0));
+    return rows.slice(0, limit).map(projectFleetActivity);
+  }
+
   const filters: string[] = [];
   const params: Array<string | number> = [];
   const activityTsExpression = sqlTimestampMsExpression("ai.ts");
@@ -252,6 +398,26 @@ export function queryFleetActivity(opts?: {
   LIMIT ?`;
 
   const rows = db().prepare(sql).all(...andParams, ...params, opts?.limit ?? 80) as Array<FleetActivityRow>;
+  const missingConvIds = [...new Set(
+    rows
+      .filter((row) => row.conversation_id && !row.conversation_kind)
+      .map((row) => row.conversation_id!),
+  )];
+  if (missingConvIds.length > 0) {
+    const spine = spineDb();
+    if (spine) {
+      const kindById = new Map(
+        (spine.prepare(
+          `SELECT id, kind FROM conversation WHERE id IN (${sqlPlaceholders(missingConvIds.length)})`,
+        ).all(...missingConvIds) as Array<{ id: string; kind: string }>).map((r) => [r.id, r.kind]),
+      );
+      for (const row of rows) {
+        if (row.conversation_id && !row.conversation_kind) {
+          row.conversation_kind = kindById.get(row.conversation_id) ?? null;
+        }
+      }
+    }
+  }
   return rows.map(projectFleetActivity);
 }
 
@@ -310,7 +476,12 @@ function recentAskPage(requesters: string[]) {
      )`;
 }
 
-const ASK_STATUS_AND_ENDPOINT = `
+// Queued and flightless entries still occupy slots in the phone's active
+// window, but their status cannot depend on a reply. Keep the guard inside
+// each correlated seek so SQLite skips even the first activity index step.
+function askStatusAndEndpoint(live = false) {
+  const guard = live ? "inv.flight_id IS NOT NULL AND inv.flight_id != '' AND inv.state IN ('waking','running','waiting') AND" : "";
+  return `
      -- The newest status for the ask: an item filed under the invocation, or a
      -- reply to its message. One arm each, so the first seeks
      -- idx_activity_items_invocation_ts and the second the agent's
@@ -320,7 +491,7 @@ const ASK_STATUS_AND_ENDPOINT = `
          SELECT id, ts FROM (
            SELECT ai.id, ai.ts
            FROM activity_items ai
-           WHERE ai.invocation_id = inv.id
+           WHERE ${guard} ai.invocation_id = inv.id
              AND ai.ts >= inv.created_at
              AND ai.agent_id = inv.target_agent_id
              AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
@@ -331,7 +502,7 @@ const ASK_STATUS_AND_ENDPOINT = `
          SELECT id, ts FROM (
            SELECT ai.id, ai.ts
            FROM activity_items ai
-           WHERE inv.message_id IS NOT NULL
+           WHERE ${guard} inv.message_id IS NOT NULL
              AND ai.agent_id = inv.target_agent_id
              AND ai.ts >= inv.created_at
              AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
@@ -346,14 +517,116 @@ const ASK_STATUS_AND_ENDPOINT = `
      LEFT JOIN agent_endpoints ep ON ep.id = (
        SELECT ep2.id
        FROM agent_endpoints ep2
-       WHERE ep2.agent_id = inv.target_agent_id
+       WHERE ${guard} ep2.agent_id = inv.target_agent_id
        ORDER BY ep2.updated_at DESC
        LIMIT 1
      )`;
+}
 
 export function queryFleetAskRows(requesterIds: string[], limit: number): FleetAskRow[] {
   const requesters = [...new Set(requesterIds)];
   if (requesters.length === 0) return [];
+  const spine = spineDb();
+  if (spine) {
+    const rows = spine.prepare(
+      `WITH latest_flight AS (
+         SELECT f.*
+         FROM flight f
+         WHERE f.id = (
+           SELECT f2.id FROM flight f2
+           WHERE f2.invocation_id = f.invocation_id
+           ORDER BY f2.generation DESC, f2.id DESC
+           LIMIT 1
+         )
+       )
+       SELECT
+         inv.id AS invocation_id,
+         inv.requester_id,
+         inv.target_actor_id AS target_agent_id,
+         ac.display_name AS agent_name,
+         inv.conversation_id,
+         json_extract(inv.data_json, '$.collaborationRecordId') AS collaboration_record_id,
+         COALESCE(json_extract(inv.data_json, '$.task'), '') AS task,
+         inv.created_at,
+         f.id AS flight_id,
+         f.state AS flight_state,
+         json_extract(f.data_json, '$.summary') AS flight_summary,
+         json_extract(f.data_json, '$.error') AS flight_error,
+         f.started_at,
+         f.completed_at,
+         json_extract(f.data_json, '$.metadata.operatorAttentionDismissedAt') AS flight_dismissed_at,
+         json_extract(f.data_json, '$.metadata.failureStage') AS failure_stage,
+         json_extract(f.data_json, '$.metadata.failureSeverity') AS failure_severity,
+         json_extract(f.data_json, '$.metadata.dispatchOutcome.status') AS dispatch_outcome_status,
+         json_extract(f.data_json, '$.metadata.dispatchOutcome.reason') AS dispatch_outcome_reason,
+         json_extract(f.data_json, '$.metadata.requesterTimedOut') AS requester_timed_out,
+         json_extract(f.data_json, '$.metadata.timeoutScope') AS timeout_scope,
+         NULL AS recovered_after_failure_at,
+         NULL AS status_kind,
+         NULL AS status_title,
+         NULL AS status_summary,
+         NULL AS status_ts,
+         json_extract(ep.data_json, '$.harness') AS harness,
+         ep.transport,
+         ep.state AS endpoint_state,
+         NULL AS work_title,
+         NULL AS work_summary,
+         NULL AS record_kind,
+         NULL AS work_state,
+         NULL AS next_move_owner_id,
+         NULL AS work_updated_at
+       FROM invocation inv
+       LEFT JOIN latest_flight f ON f.invocation_id = inv.id
+       LEFT JOIN actor ac ON ac.id = inv.target_actor_id
+       LEFT JOIN endpoint ep ON ep.id = (
+         SELECT ep2.id FROM endpoint ep2
+         WHERE ep2.actor_id = inv.target_actor_id
+         ORDER BY ep2.updated_at DESC, ep2.id DESC
+         LIMIT 1
+       )
+       WHERE inv.requester_id IN (${sqlPlaceholders(requesters.length)})
+         AND NOT (COALESCE(f.state, '') = 'failed'
+           AND (COALESCE(json_extract(f.data_json, '$.error'), '') LIKE 'Stale running flight reconciled:%'
+             OR COALESCE(json_extract(f.data_json, '$.error'), '') LIKE 'Didn''t finish:%'))
+       ORDER BY COALESCE(f.completed_at, f.started_at, inv.created_at) DESC
+       LIMIT ?`,
+    ).all(...requesters, limit) as Array<FleetAskRow>;
+    const collabIds = [...new Set(rows.map((r) => r.collaboration_record_id).filter((id): id is string => Boolean(id)))];
+    if (collabIds.length > 0) {
+      try {
+        const crById = new Map(
+          (db().prepare(
+            `SELECT id, title, summary, kind, state, next_move_owner_id, updated_at
+             FROM collaboration_records
+             WHERE id IN (${sqlPlaceholders(collabIds.length)})`,
+          ).all(...collabIds) as Array<{
+            id: string;
+            title: string | null;
+            summary: string | null;
+            kind: "question" | "work_item" | null;
+            state: string | null;
+            next_move_owner_id: string | null;
+            updated_at: number | null;
+          }>).map((r) => [r.id, r]),
+        );
+        for (const row of rows) {
+          const cr = row.collaboration_record_id ? crById.get(row.collaboration_record_id) : undefined;
+          if (cr) {
+            row.work_title = cr.title;
+            row.work_summary = cr.summary;
+            row.record_kind = cr.kind;
+            row.work_state = cr.state;
+            row.next_move_owner_id = cr.next_move_owner_id;
+            row.work_updated_at = cr.updated_at;
+          }
+        }
+      } catch {
+        // optional collaboration enrichment
+      }
+    }
+    return rows;
+  }
+
   return db().prepare(
     `${recentAskPage(requesters)}
      SELECT
@@ -402,7 +675,7 @@ export function queryFleetAskRows(requesterIds: string[], limit: number): FleetA
      FROM recent_invocations recent
      JOIN invocations inv ON inv.id = recent.id
      LEFT JOIN actors ac ON ac.id = inv.target_agent_id
-     ${ASK_STATUS_AND_ENDPOINT}
+     ${askStatusAndEndpoint()}
      LEFT JOIN collaboration_records cr ON cr.id = inv.collaboration_record_id
      ORDER BY COALESCE(inv.completed_at, inv.started_at, inv.created_at) DESC`,
   ).all(...requesters, limit) as Array<FleetAskRow>;
@@ -595,7 +868,7 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
          )`;
   const params: SQLQueryBindings[] = [];
   for (const _arm of LIVE_ATTENTION_ARMS) params.push(...requesterIds, staleBefore, ...requesterIds, ...requesterIds);
-  return db().prepare(
+  const rows = db().prepare(
     // Retirement and dismissal are projection filters. Rank duplicates only
     // after both so an ineligible historical row cannot hide a live handback.
     `WITH attention_candidates AS (
@@ -637,6 +910,25 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
      ORDER BY live.updated_at DESC
      LIMIT ?`,
   ).all(...params, limit) as Array<FleetAttentionRow>;
+  const missingAgentIds = [...new Set(
+    rows.filter((r) => r.agent_id && !r.agent_name).map((r) => r.agent_id!),
+  )];
+  if (missingAgentIds.length > 0) {
+    const spine = spineDb();
+    if (spine) {
+      const nameById = new Map(
+        (spine.prepare(
+          `SELECT id, display_name FROM actor WHERE id IN (${sqlPlaceholders(missingAgentIds.length)})`,
+        ).all(...missingAgentIds) as Array<{ id: string; display_name: string }>).map((r) => [r.id, r.display_name]),
+      );
+      for (const row of rows) {
+        if (row.agent_id && !row.agent_name) {
+          row.agent_name = nameById.get(row.agent_id) ?? null;
+        }
+      }
+    }
+  }
+  return rows;
 }
 
 /**
@@ -659,40 +951,123 @@ export function queryOperatorAttentionRows(limit = 48): Array<{
   }));
 }
 
-/** Same candidate window, ordering and flight semantics as the phone, without
- * fetching the completed list, attention cards or message activity feed. */
-export function liveFleetRuns() {
-  const ids = fleetRequesterIds();
-  const rows = db().prepare(`${recentAskPage(ids)}
-     SELECT inv.id AS invocation_id, inv.target_agent_id, inv.task, inv.created_at,
-       inv.flight_id, inv.state AS flight_state, inv.started_at,
-       json_extract(inv.flight_metadata_json, '$.dispatchOutcome.status') AS dispatch_outcome_status,
-       json_extract(inv.flight_metadata_json, '$.requesterTimedOut') AS requester_timed_out,
-       json_extract(inv.flight_metadata_json, '$.timeoutScope') AS timeout_scope,
-       latest_ai.kind AS status_kind, latest_ai.ts AS status_ts,
-       ep.harness, COALESCE(ep.project_root, ep.cwd) AS workspace_root
-     FROM recent_invocations recent
-     JOIN invocations inv ON inv.id = recent.id
-     ${ASK_STATUS_AND_ENDPOINT}
-     WHERE inv.state IN ('queued','waking','running','waiting') OR inv.state IS NULL
-     ORDER BY recent.activity_at DESC LIMIT 300`).all(...ids, 300) as Array<
-       FlightStatusRow & Pick<FleetAskRow, "invocation_id" | "target_agent_id" | "task" | "status_ts" | "harness">
-       & { workspace_root: string | null }
-     >;
-  const runs = [];
+// The push watcher can outlive the socket. Cache only an empty candidate
+// page: nonempty pages can age out without a commit. data_version is local
+// to a connection and changes on other connections' commits (ours is read-only).
+const emptyLivePage = new WeakMap<ReturnType<typeof db>, { version: number; requester: string }>();
+
+type LiveFleetRow = FlightStatusRow
+  & Pick<FleetAskRow, "invocation_id" | "target_agent_id" | "conversation_id" | "task" | "status_ts" | "harness">
+  & {
+    workspace_root: string | null;
+    endpoint_transport: string | null;
+    endpoint_session_id: string | null;
+    endpoint_metadata_json: string | null;
+  };
+
+export type LiveFleetRun = Pick<
+  WebFleetAsk,
+  "invocationId" | "flightId" | "agentId" | "conversationId" | "task" | "harness" | "startedAt" | "updatedAt"
+> & {
+  /** "queued" is a flight that was accepted but hasn't started. */
+  status: "queued" | "working";
+  workspaceRoot: string | null;
+  /** The harness's own id for the session the run is in, when it is known. */
+  sessionId: string | null;
+};
+
+function projectLiveFleetRuns(rows: LiveFleetRow[]): LiveFleetRun[] {
+  const runs: LiveFleetRun[] = [];
   let active = 0;
   for (const row of rows) {
     const { status } = flightStatus(row);
     if (status !== "queued" && status !== "working") continue;
     if (++active > 100) break;
-    if (status === "working") runs.push({
-      status: "working" as const, invocationId: row.invocation_id, agentId: row.target_agent_id,
+    // An invocation without a flight reads as queued for good: not live work.
+    if (!row.flight_id) continue;
+    runs.push({
+      status, invocationId: row.invocation_id, flightId: row.flight_id, agentId: row.target_agent_id,
+      conversationId: row.conversation_id,
+      sessionId: resolveHarnessSessionId(
+        row.endpoint_transport,
+        row.endpoint_session_id,
+        parseJson<Record<string, unknown>>(row.endpoint_metadata_json, {}),
+      ),
       task: row.task, harness: row.harness, workspaceRoot: row.workspace_root,
       startedAt: normalizeTimestampMs(row.started_at ?? row.created_at),
       updatedAt: normalizeTimestampMs(row.status_ts ?? row.started_at ?? row.created_at) ?? Date.now(),
     });
   }
   return runs;
+}
+
+/** Same candidate window, ordering and flight semantics as the phone, without
+ * fetching the completed list, attention cards or message activity feed. */
+export function liveFleetRuns(): LiveFleetRun[] {
+  const ids = fleetRequesterIds();
+  const spine = spineDb();
+  if (spine) {
+    const version = spine.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+    const empty = emptyLivePage.get(spine);
+    if (empty?.version === version && empty.requester === ids[0]) return [];
+    const rows = spine.prepare(
+      `SELECT
+         inv.id AS invocation_id,
+         f.target_actor_id AS target_agent_id,
+         inv.conversation_id,
+         COALESCE(json_extract(inv.data_json, '$.task'), '') AS task,
+         inv.created_at,
+         f.id AS flight_id,
+         f.state AS flight_state,
+         f.started_at,
+         json_extract(f.data_json, '$.metadata.dispatchOutcome.status') AS dispatch_outcome_status,
+         json_extract(f.data_json, '$.metadata.requesterTimedOut') AS requester_timed_out,
+         json_extract(f.data_json, '$.metadata.timeoutScope') AS timeout_scope,
+         NULL AS status_kind,
+         f.updated_at AS status_ts,
+         json_extract(ep.data_json, '$.harness') AS harness,
+         COALESCE(json_extract(ep.data_json, '$.projectRoot'), json_extract(ep.data_json, '$.cwd')) AS workspace_root,
+         json_extract(ep.data_json, '$.transport') AS endpoint_transport,
+         json_extract(ep.data_json, '$.sessionId') AS endpoint_session_id,
+         json_extract(ep.data_json, '$.metadata') AS endpoint_metadata_json
+       FROM flight f
+       JOIN invocation inv ON inv.id = f.invocation_id
+       LEFT JOIN endpoint ep ON ep.id = (
+         SELECT ep2.id FROM endpoint ep2
+         WHERE ep2.actor_id = f.target_actor_id
+         ORDER BY ep2.updated_at DESC, ep2.id DESC
+         LIMIT 1
+       )
+       WHERE f.state IN ('queued','waking','running','waiting')
+         AND inv.requester_id IN (${sqlPlaceholders(ids.length)})
+       ORDER BY COALESCE(f.started_at, inv.created_at) DESC
+       LIMIT 300`,
+    ).all(...ids) as LiveFleetRow[];
+    if (!rows.length) emptyLivePage.set(spine, { version, requester: ids[0]! });
+    return projectLiveFleetRuns(rows);
+  }
+
+  const connection = db();
+  const version = connection.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+  const empty = emptyLivePage.get(connection);
+  if (empty?.version === version && empty.requester === ids[0]) return [];
+  const rows = connection.prepare(`${recentAskPage(ids)}
+     SELECT inv.id AS invocation_id, inv.target_agent_id, inv.conversation_id, inv.task, inv.created_at,
+       inv.flight_id, inv.state AS flight_state, inv.started_at,
+       json_extract(inv.flight_metadata_json, '$.dispatchOutcome.status') AS dispatch_outcome_status,
+       json_extract(inv.flight_metadata_json, '$.requesterTimedOut') AS requester_timed_out,
+       json_extract(inv.flight_metadata_json, '$.timeoutScope') AS timeout_scope,
+       latest_ai.kind AS status_kind, latest_ai.ts AS status_ts,
+       ep.harness, COALESCE(ep.project_root, ep.cwd) AS workspace_root,
+       ep.transport AS endpoint_transport, ep.session_id AS endpoint_session_id,
+       ep.metadata_json AS endpoint_metadata_json
+     FROM recent_invocations recent
+     JOIN invocations inv ON inv.id = recent.id
+     ${askStatusAndEndpoint(true)}
+     WHERE inv.state IN ('queued','waking','running','waiting') OR inv.state IS NULL
+     ORDER BY recent.activity_at DESC LIMIT 300`).all(...ids, 300) as LiveFleetRow[];
+  if (!rows.length) emptyLivePage.set(connection, { version, requester: ids[0]! });
+  return projectLiveFleetRuns(rows);
 }
 
 export function queryFleet(opts?: {

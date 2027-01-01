@@ -28,6 +28,7 @@ import {
   CONTROL_PLANE_TERMINAL_SESSION_SQLITE_SCHEMA,
   CONTROL_PLANE_TERMINAL_WORKSPACE_SQLITE_SCHEMA,
   CONTROL_PLANE_ROLE_SLOTS_SQLITE_SCHEMA,
+  CONTROL_PLANE_WATCH_STATES_SQLITE_SCHEMA,
   WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA,
   WORK_STEPS_SQLITE_SCHEMA,
 } from "./schema-sql.js";
@@ -253,6 +254,14 @@ export const CONTROL_PLANE_SCHEMA_MIGRATIONS: ControlPlaneSchemaMigration[] = [
     description: "Creates role_slots: one cited summary per role assignment, written through slot.write.",
     apply(database) {
       database.exec(CONTROL_PLANE_ROLE_SLOTS_SQLITE_SCHEMA);
+    },
+  },
+  {
+    // Additive, like role-slots.
+    id: "watch-states",
+    description: "Creates watch_states: what each watcher last saw, its open points and its clues.",
+    apply(database) {
+      database.exec(CONTROL_PLANE_WATCH_STATES_SQLITE_SCHEMA);
     },
   },
   {
@@ -610,6 +619,29 @@ WHERE latest.invocation_id = inv.id
     apply(database) {
       if (hasTable(database, "vercel_board_leads") && !hasColumn(database, "vercel_board_leads", "lineage_json")) {
         database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lineage_json TEXT");
+      }
+    },
+  },
+  {
+    // Additive and nullable, so no CONTROL_PLANE_SCHEMA_VERSION bump.
+    id: "vercel-board-leads-pending",
+    description: "Adds pending_json to vercel_board_leads: the notice being sent to a plan's lead, so a retry repeats it exactly.",
+    apply(database) {
+      if (hasTable(database, "vercel_board_leads") && !hasColumn(database, "vercel_board_leads", "pending_json")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN pending_json TEXT");
+      }
+    },
+  },
+  {
+    id: "vercel-board-lead-revisions",
+    description: "Keep direct lead and lineage edits ahead of delayed Board confirmations, including a change back to the original value.",
+    apply(database) {
+      if (!hasTable(database, "vercel_board_leads")) return;
+      if (!hasColumn(database, "vercel_board_leads", "lead_revision")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lead_revision INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!hasColumn(database, "vercel_board_leads", "lineage_revision")) {
+        database.exec("ALTER TABLE vercel_board_leads ADD COLUMN lineage_revision INTEGER NOT NULL DEFAULT 0");
       }
     },
   },

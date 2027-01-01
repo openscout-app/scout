@@ -43,8 +43,7 @@ const APP_VERSION_SOURCE = "packages/cli/src/lib/shared/product.ts";
 const DOCS_VERSION_SOURCE = "docs.json";
 const REGISTRY_SERVER_SOURCE = "packages/cli/server.json";
 const LOCKFILE_SOURCE = "bun.lock";
-const APP_VERSION_PATTERN =
-  /export const SCOUT_APP_VERSION = (?:process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| )?"([^"]+)";/;
+const HARDCODED_VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/;
 
 export function usage() {
   return [
@@ -226,11 +225,10 @@ export function verifyRefLockstep(readFileAtRef, version) {
   }
 
   const appContents = readFileAtRef(APP_VERSION_SOURCE);
-  const appMatch = APP_VERSION_PATTERN.exec(appContents);
-  if (!appMatch) {
-    throw new Error(`Could not read SCOUT_APP_VERSION from ${APP_VERSION_SOURCE}.`);
+  const hardcoded = HARDCODED_VERSION_PATTERN.exec(appContents);
+  if (hardcoded) {
+    drift.push(`${APP_VERSION_SOURCE}=hardcoded(${hardcoded[1]})`);
   }
-  if (appMatch[1] !== version) drift.push(`${APP_VERSION_SOURCE}=${appMatch[1]}`);
 
   const docsVersion = readJson(DOCS_VERSION_SOURCE).version;
   if (docsVersion !== version) drift.push(`${DOCS_VERSION_SOURCE}=${docsVersion}`);

@@ -47,7 +47,7 @@ import { SOCKET_LIMIT, socketPressure } from "./socket-pressure.ts";
 import type { ServerWebSocket } from "bun";
 
 import { realpathSync } from "fs";
-import { homedir, hostname as osHostname } from "os";
+import { homedir } from "os";
 import type { SessionState } from "@openscout/agent-sessions";
 import { agentNotificationForSessionAttention, pushDeliveryForLevel } from "@openscout/runtime/agent-notification-builders";
 import { broadcastApnsAlertToActiveMobileDevices } from "@openscout/runtime/mobile-push";
@@ -56,14 +56,12 @@ import { log } from "./log.ts";
 import type { Bridge } from "./bridge.ts";
 import { resolveConfig } from "./config.ts";
 import { handleRPC, type BridgeServerOptions } from "./server.ts";
-import { bridgeRouter, lookupMobileInboxItemForEvent, queryLiveActivityInboxItems, type MobileInboxItem } from "./router.ts";
-import { liveMobileRuns } from "../../../../db/mobile/fleet.ts";
+import { bridgeRouter, lookupMobileInboxItemForEvent, queryMobileInboxItems, type MobileInboxItem } from "./router.ts";
 import {
-  computeLiveActivityState,
   createLiveActivityWatcher,
-  projectNameFromWorkspaceRoot,
   type LiveActivityWatcher,
 } from "./live-activity.ts";
+import { readLiveActivityWork } from "./live-activity-read.ts";
 import {
   type ScoutBrokerConversationLifecycleRecord,
   type ScoutBrokerMessageRecord,
@@ -73,6 +71,8 @@ import {
   type SocketLike,
   type KeyPair,
   isTrustedPeer,
+  trustedPeerScope,
+  type TrustedPeerScope,
   bytesToHex,
 } from "../security/index.ts";
 
@@ -88,6 +88,7 @@ export interface BridgeContext {
   cwd: string;
   secureTransport?: boolean;
   trustedPeer?: boolean;
+  peerScope?: TrustedPeerScope;
 }
 
 // ---------------------------------------------------------------------------
@@ -111,6 +112,8 @@ interface SocketState {
   secureTransport?: boolean;
   /** True only when the phone key was already paired before this connection. */
   trustedPeer?: boolean;
+  /** Capability scope for trusted peers (e.g. browser-paired devices cannot call terminal/remote RPCs). */
+  peerScope?: TrustedPeerScope;
   /** Abort controller for the connection lifetime — aborts all subscriptions on close. */
   abortController: AbortController;
   /** Per-request abort controllers keyed by tRPC message id. */
@@ -239,28 +242,15 @@ function genericMobileInboxAlertBody(kind: string, cause?: string | null): strin
 // Live Activity
 // ---------------------------------------------------------------------------
 
-function liveActivityHostName(): string {
-  return process.env.OPENSCOUT_NODE_NAME?.trim() || osHostname().replace(/\.local$/i, "");
-}
-
 /**
- * Keeps the phone's Live Activity current while the app is suspended: reads
- * this host's working runs and open asks and pushes the summary when it
- * changes. One per bridge server, independent of any phone connection.
+ * Keeps each phone's Live Activity current while the app is suspended: reads
+ * this host once, then pushes each phone the work it tracks when that changes.
+ * One per bridge server, independent of any phone connection.
  */
 function startLiveActivityWatcher(bridge: Bridge): LiveActivityWatcher {
   const watcher = createLiveActivityWatcher({
-    read: async () => {
-      const inbox = await queryLiveActivityInboxItems(bridge);
-      const { runs, projects } = liveMobileRuns();
-      return computeLiveActivityState({
-        runs,
-        inbox,
-        hostName: liveActivityHostName(),
-        projectForAgent: (agentId) => projectNameFromWorkspaceRoot(projects.get(agentId)),
-        readAt: Date.now(),
-      });
-    },
+    read: async (targets) =>
+      (await readLiveActivityWork(queryMobileInboxItems(bridge), targets.map((target) => target.tracked))).viewFor,
     onResult: (result) => {
       if (result.deliveredCount > 0) {
         log.info("push", `Delivered ${result.deliveredCount}/${result.attemptedCount} Live Activity update(s)`);
@@ -354,6 +344,7 @@ export function startBridgeServerTRPC(options: {
   const idle = createIdleDrain(pairingIdleGraceMs(), () => {
     // The fanout aborts synchronously on last unsubscribe. Never detach
     // listeners from a concurrent consumer or interrupt an in-flight read.
+    void bridge.drainUnusedDefaults();
     clearDisposableCaches();
     clearCompletedPairingSnapshots();
     mobileReadWorker.closeIfIdle();
@@ -376,7 +367,7 @@ export function startBridgeServerTRPC(options: {
   function sampleIdle() {
     const c = consumers();
     return idle.sample(Boolean(c.directAdmittedPeers || c.relayAdmittedPeers || c.pendingHandshakes
-      || c.pendingAdmissions || c.activeRPCs || c.activeSessions || c.activeTransfers
+      || c.pendingAdmissions || c.activeRPCs || bridge.hasPersistentSessions(c.activeSessions) || c.activeTransfers
       || c.brokerWatchListeners || c.mobileReaderPending));
   }
   function diagnostics() {
@@ -755,6 +746,7 @@ export function startBridgeServerTRPC(options: {
       }
     };
 
+    void bridge.ensureConfiguredSessions();
     // Push current sessions on connect.
     for (const session of bridge.listSessions()) {
       sendEvent(
@@ -789,11 +781,8 @@ export function startBridgeServerTRPC(options: {
       }
     });
 
-    // Mobile Tail is NOT pushed the live firehose here. The phone polls a recent
-    // slice (mobile.tail) only while the Tail view is open — bandwidth/battery
-    // friendly and resilient to broker restarts, where this singleton push would
-    // silently go stale. See readScoutBrokerTailRecent / TailSurface.
-
+    // Mobile Tail subscribes on demand through mobile.tailChanges. Opening
+    // an idle bridge connection starts no tail work.
     state.brokerWatchAbort?.abort();
     const brokerWatchAbort = new AbortController();
     state.brokerWatchAbort = brokerWatchAbort;
@@ -898,6 +887,7 @@ export function startBridgeServerTRPC(options: {
                 state.deviceId = pubHex.slice(0, 16);
                 state.secureTransport = true;
                 state.trustedPeer = trusted;
+                state.peerScope = state.localService ? "full" : (trustedPeerScope(pubHex) ?? "full");
                 log.info(
                   "server-trpc",
                   `secure handshake complete (peer: ${pubHex.slice(0, 12)}..., trusted: ${trusted}, device: ${state.deviceId})`,
@@ -927,6 +917,7 @@ export function startBridgeServerTRPC(options: {
                   cwd: resolveCurrentDirectory(),
                   secureTransport: true,
                   trustedPeer: trusted,
+                  peerScope: state.peerScope,
                 };
                 state.ready = true;
 

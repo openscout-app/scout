@@ -126,6 +126,14 @@ function encodeCursor(tuple: CursorTuple): string {
   return Buffer.from(JSON.stringify(tuple), "utf8").toString("base64url");
 }
 
+/** Exact wire size for a list page, before its records have to be materialized. */
+export function listEnvelopeBytes(collection: SpineCollection, head: SpineHead) {
+  const last = Buffer.byteLength(JSON.stringify({ collection, items: [], nextCursor: null, hasMore: false, head }));
+  const more = Buffer.byteLength(JSON.stringify({ collection, items: [], nextCursor: "", hasMore: true, head }));
+  return (payloadBytes: number, next: CursorTuple | null) =>
+    payloadBytes + (next === null ? last : more + Buffer.byteLength(encodeCursor(next)));
+}
+
 function decodeCursor(raw: string, expectedLength: number): CursorTuple {
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
@@ -137,6 +145,17 @@ function decodeCursor(raw: string, expectedLength: number): CursorTuple {
   } catch {
     throw new SpineError(400, "invalid_cursor", "Malformed keyset pagination cursor.");
   }
+}
+
+// One lookahead distinguishes the terminal envelope (null cursor) from a
+// paginated one. Breaking out of the loop closes the underlying SQLite iterator.
+function* pageRows(rows: Iterable<Record<string, unknown>>) {
+  let previous: Record<string, unknown> | undefined;
+  for (const row of rows) {
+    if (previous) yield { row: previous, isTerminal: false };
+    previous = row;
+  }
+  if (previous) yield { row: previous, isTerminal: true };
 }
 
 function clampLimit(limit?: number): number {
@@ -721,39 +740,23 @@ export class SpineReaderPool {
 
     return this.withReadTx((db) => {
       const head = readSpineHead(db);
-      const rows = db.query<Record<string, unknown>>(built.sql).all(...built.params);
-      const hasExtraRow = rows.length > limit;
-      const candidates = hasExtraRow ? rows.slice(0, limit) : rows;
+      // Large records can fill the byte budget long before the row limit.
+      const statement = db.query<Record<string, unknown>>(built.sql);
+      const rows = statement.iterate?.(...built.params) ?? statement.all(...built.params);
 
-      // Account for exact worst-case JSON envelope bytes (both hasMore=false and hasMore=true+cursor).
-      const baseFalseBytes = Buffer.byteLength(
-        JSON.stringify({ collection, items: [], nextCursor: null, hasMore: false, head }),
-        "utf8",
-      );
-      const baseTrueEmptyCursorBytes = Buffer.byteLength(
-        JSON.stringify({ collection, items: [], nextCursor: "", hasMore: true, head }),
-        "utf8",
-      );
-
+      const size = listEnvelopeBytes(collection, head);
       const items: SpineRecordObject[] = [];
       let itemsPayloadBytes = 0;
-      let truncatedByBytes = false;
       let lastRow: Record<string, unknown> | null = null;
 
-      for (let idx = 0; idx < candidates.length; idx += 1) {
-        const row = candidates[idx]!;
+      let hasMore = false;
+      for (const { row, isTerminal } of pageRows(rows)) {
         const item = projectEdges(db, collection, built.hydrateRow(row));
         const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
         const commaBytes = items.length > 0 ? 1 : 0;
         const nextItemsPayloadBytes = itemsPayloadBytes + commaBytes + itemBytes;
-        const isTerminal = !hasExtraRow && idx === candidates.length - 1;
 
-        const cursorBytes = isTerminal
-          ? 0
-          : Buffer.byteLength(encodeCursor(built.cursorTuple(row)), "utf8");
-        const projectedEnvelopeBytes = isTerminal
-          ? baseFalseBytes + nextItemsPayloadBytes
-          : baseTrueEmptyCursorBytes + cursorBytes + nextItemsPayloadBytes;
+        const projectedEnvelopeBytes = size(nextItemsPayloadBytes, isTerminal ? null : built.cursorTuple(row));
 
         if (projectedEnvelopeBytes > maxBytes) {
           if (items.length === 0) {
@@ -764,16 +767,19 @@ export class SpineReaderPool {
               { collection, bytes: projectedEnvelopeBytes, maxBytes },
             );
           }
-          truncatedByBytes = true;
+          hasMore = true;
           break;
         }
 
         items.push(item);
         itemsPayloadBytes = nextItemsPayloadBytes;
         lastRow = row;
+        if (items.length === limit) {
+          hasMore = !isTerminal;
+          break;
+        }
       }
 
-      const hasMore = hasExtraRow || truncatedByBytes;
       const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
       const actualEnvelopeBytes = Buffer.byteLength(
         JSON.stringify({ collection, items, nextCursor, hasMore, head }),
@@ -946,43 +952,55 @@ export class SpineReaderPool {
    * `listMessages()` queries with early termination even under out-of-order ingestion.
    */
   listMessagesByCreatedAt(options: {
+    global?: boolean;
     conversationId?: string;
     actorId?: string;
     since?: number;
     beforeCreatedAt?: number;
     beforeId?: string;
     limit: number;
-  }): { items: Array<{ createdAt: number; id: string; record: SpineRecordObject }>; hasMore: boolean } {
+  }): {
+    items: Array<{ createdAt: number; id: string; record: SpineRecordObject; conversationSeq?: number }>;
+    hasMore: boolean;
+    nextCreatedAt?: number;
+  } {
     const col = options.conversationId !== undefined ? "conversation_id" : "actor_id";
     const val = options.conversationId !== undefined ? options.conversationId : options.actorId;
-    if (val === undefined) {
-      throw new SpineError(400, "unindexed_filter", "listMessagesByCreatedAt requires conversationId or actorId.");
+    if (val === undefined && !options.global) {
+      throw new SpineError(400, "unindexed_filter", "listMessagesByCreatedAt requires conversationId, actorId or global.");
     }
     const limit = clampLimit(options.limit);
-    const clauses: string[] = [`${col} = ?1`];
-    const params: (string | number)[] = [val];
+    const clauses: string[] = val === undefined ? ["c.message_count > 0"] : [`m.${col} = ?1`];
+    const params: (string | number)[] = val === undefined ? [] : [val];
     if (options.beforeCreatedAt !== undefined && options.beforeId !== undefined) {
       params.push(options.beforeCreatedAt, options.beforeId);
-      clauses.push(`(created_at, id) < (?${params.length - 1}, ?${params.length})`);
+      clauses.push(`(m.created_at, m.id) < (?${params.length - 1}, ?${params.length})`);
     } else {
-      clauses.push(`created_at <= ${MAX_SAFE_SQLITE_INT}`);
+      clauses.push(`m.created_at <= ${MAX_SAFE_SQLITE_INT}`);
     }
     if (options.since !== undefined && Number.isFinite(options.since)) {
       params.push(options.since);
-      clauses.push(`created_at >= ?${params.length}`);
+      clauses.push(`m.created_at >= ?${params.length}`);
     }
     params.push(limit + 1);
-    const sql = `SELECT id, created_at, data_json FROM message WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, id DESC LIMIT ?${params.length}`;
+    // The global feed must still exclude orphan messages. Start at idx_message_created
+    // and seek just the conversation heads on this page, in message order.
+    const select = val === undefined
+      ? "SELECT m.id, m.created_at, m.data_json, c.last_seq FROM message m CROSS JOIN conversation c ON c.id = m.conversation_id"
+      : "SELECT m.id, m.created_at, m.data_json FROM message m";
+    const sql = `${select} WHERE ${clauses.join(" AND ")} ORDER BY m.created_at DESC, m.id DESC LIMIT ?${params.length}`;
     return this.withReadTx((db) => {
-      const rows = db.query<{ id: string; created_at: number; data_json: string }>(sql).all(...params);
+      const rows = db.query<{ id: string; created_at: number; data_json: string; last_seq?: number }>(sql).all(...params);
       const hasMore = rows.length > limit;
       const slice = hasMore ? rows.slice(0, limit) : rows;
       return {
         hasMore,
+        nextCreatedAt: rows[limit]?.created_at,
         items: slice.map((row) => ({
           id: row.id,
           createdAt: row.created_at,
           record: parseDataJson(row),
+          conversationSeq: row.last_seq,
         })),
       };
     });

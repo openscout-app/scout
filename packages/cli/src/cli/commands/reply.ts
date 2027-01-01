@@ -12,7 +12,7 @@ export function renderReplyCommandHelp(): string {
   return [
     'Usage: scout reply (--ref <task> | --to <message>) [--progress | --failed | --waiting-on <kind> [--waiting-ref <id>]] [--point <point>]... [--image <path>] [--request-id <id>] "answer"',
     "A final reply completes the task; --failed fails it; --progress updates its work record without closing it.",
-    "--waiting-on permission|question|review says the work is blocked: the task stays open and waits. --waiting-ref names the request that unblocks it.",
+    "--waiting-on permission|question|review|auth says the work is blocked: the task stays open and waits. --waiting-ref names the request that unblocks it.",
     "While the task waits on an open permission request, a final reply is recorded as blocked on that request.",
     "Only the current recipient may answer. The first final reply wins; cancelled tasks reject replies.",
     "--to is a plain conversation reply and has no task lifecycle.",

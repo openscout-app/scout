@@ -1,3 +1,4 @@
+import { ColdRegistry, endpointCandidates, type EndpointSelector } from "./registry.js";
 import { BrokerMessageService } from "./broker-message-service.js";
 import { describe, expect, test } from "bun:test";
 import type { AgentDefinition, AgentEndpoint, DeliveryIntent, FlightRecord, InvocationRequest, MessageRecord } from "@openscout/protocol";
@@ -225,9 +226,31 @@ describe("external session attachment", () => {
     const f = fixture(); const { invocation, receipt } = await f.setup();
     const request = { ...invocation, requesterId: "remote-owner", metadata: { returnAddress: { sessionId: receipt.sessionId } } };
     const flight: FlightRecord = { ...f.flights.get(invocation.id)!, state: "completed", output: "Reviewed." };
+    const reads: string[][] = [];
+    const cold = new ColdRegistry({
+      actors: () => new Map(), agents: () => new Map(), conversations: () => new Map(),
+      endpoints: ids => { reads.push(ids); return new Map(ids.map(id => [id, f.endpoints.get(id)!])); },
+    });
+    const target = f.endpoints.get(receipt.endpointId)!;
+    cold.endpoints.add(target, false);
+    for (let i = 0; i < 1000; i++) {
+      cold.endpoints.add({ ...target, id: "unrelated-" + i, agentId: "other", metadata: {} }, false);
+    }
+    f.options.endpoints = (selector?: EndpointSelector) => endpointCandidates(cold.endpoints.view, selector);
     await f.service.forwardResult({ ...request, requesterId: "different-owner" }, flight);
+    expect(reads).toEqual([]);
     expect(f.sent).toHaveLength(0);
     await f.service.forwardResult(request, flight);
+    expect(reads).toEqual([[target.id]]);
+    expect(endpointCandidates(cold.endpoints.view, { agentId: target.agentId })).toEqual([target]);
+    const moved = { ...target, agentId: "new-agent", metadata: { ...target.metadata, ownerId: "new-owner" } };
+    cold.endpoints.view[target.id] = moved;
+    expect(endpointCandidates(cold.endpoints.view, { agentId: target.agentId })).toEqual([]);
+    expect(endpointCandidates(cold.endpoints.view, { ownerId: request.requesterId })).toEqual([]);
+    expect(endpointCandidates(cold.endpoints.view, { ownerId: "new-owner" })).toEqual([moved]);
+    delete cold.endpoints.view[target.id];
+    expect(endpointCandidates(cold.endpoints.view, { ownerId: "new-owner" })).toEqual([]);
+    cold.endpoints.add(target, false);
     await new BrokerExternalSessionService(f.options).forwardResult(request, flight);
     expect(f.sent).toHaveLength(1);
     expect(f.sent[0]).toContain("Reviewed.");

@@ -9,6 +9,7 @@ import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { installScoutMcpAppResultMeta, resolveScoutBuildChannel } from "./app-result-meta.ts";
 import type { registerBoardApp } from "./apps/board-app.ts";
+import { LedgerCards } from "./apps/ledger-cards.ts";
 import { registerScoutMcpAppSurfaces } from "./apps/register-mcp-apps.ts";
 import { registerAttachmentReaderTool } from "./tools/attachment-reader.ts";
 import type { BoardToolDeps } from "./tools/board-tools.ts";
@@ -27,12 +28,13 @@ import {
   notificationLifetimes,
   parseScoutReplyContextFromEnv,
   resolveMcpSenderId,
+  resolveMcpWorkSenderId,
   resolveScoutWebOrigin,
   resolveToolCurrentDirectory,
   sessionScopeResolvers,
 } from "./helpers.ts";
 import { herdrWorkspacesDependencies, registerHerdrWorkspaceTools } from "./tools/herdr-workspaces.ts";
-import { buildScoutMcpInstructions, SCOUT_BOARD_MCP_INSTRUCTIONS } from "./instructions.ts";
+import { buildScoutMcpInstructions, SCOUT_BOARD_MCP_INSTRUCTIONS, SCOUT_CHECKS_MCP_INSTRUCTIONS, SCOUT_HANDOFF_MCP_INSTRUCTIONS } from "./instructions.ts";
 import { registerIntegrationTools } from "./tools/integrations.ts";
 import {
   COMPUTER_PROFILE_TOOLS,
@@ -129,9 +131,12 @@ export function createServerCore(options: {
     instructions: codex ? [
       "Scout works on one machine. Start with session_radar locally. Only query connected machines when requested. Pass a returned ref to session_peek for a read-only brief.",
       SCOUT_BOARD_MCP_INSTRUCTIONS,
+      ...(!options.remotePrincipal && toolFilter("task_handoff") ? [SCOUT_HANDOFF_MCP_INSTRUCTIONS] : []),
+      ...(!options.remotePrincipal && toolFilter("checkpoint_review") ? [SCOUT_CHECKS_MCP_INSTRUCTIONS] : []),
       ...(toolFilter("ask") ? [
         "Use query with {} for a read-only local brief, or describe all before running bounded metadata queries.",
         "Only when asked to delegate, use ask with an explicit recipient or projectPath and harness codex. Follow the receipt with wait. Use reply only for an assigned task. Installing Scout authorizes no sends or launches.",
+        "Only when asked for coordinated multi-agent work, use `scout work --swarm` (panel, relay, bakeoff, pool, or sweep; preview with `--dry-run`) and read `scout-swarm/SKILL.md`.",
       ] : []),
       ...(toolFilter("feedback_send") ? [MCP_FEEDBACK_GUIDE] : []),
       "An empty board is valid. Offer to draft a plan in chat first. Create or change tasks only on explicit request. A plan does not launch workers.",
@@ -140,6 +145,7 @@ export function createServerCore(options: {
     ].join("\n") : buildScoutMcpInstructions(toolFilter, {
       env,
       shared: Boolean(options.sessionScope),
+      guest: Boolean(options.remotePrincipal),
     }),
   });
 
@@ -171,14 +177,13 @@ export function createServerCore(options: {
   registerSessionDiscoveryTools(server, sessionDiscoveryDependencies(resolveScoutWebOrigin(env), { env }));
   registerHerdrWorkspaceTools(server, herdrWorkspacesDependencies({ env }));
   registerSessionSendTool(server, sessionSendDependencies(env, deps.resolveBrokerUrl()));
-  registerExecuteTool(server, {
+  // A bridge would otherwise turn a guest call into a local runtime mutation.
+  if (!options.remotePrincipal) registerExecuteTool(server, {
     resolveBrokerUrl: () => deps.resolveBrokerUrl(),
-    resolveRequesterId: (currentDirectory) => resolveMcpSenderId(
-      deps,
-      undefined,
-      resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory),
-      env,
-    ),
+    resolveRequesterId: (currentDirectory, op) => {
+      const resolveSender = op.startsWith("handoff.") ? resolveMcpWorkSenderId : resolveMcpSenderId;
+      return resolveSender(deps, undefined, resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory), env);
+    },
   });
   registerFlightCancelTool(server, (id, cancelOptions) => cancelScoutFlight(deps.resolveBrokerUrl(), id, cancelOptions));
   registerAttachmentReaderTool(server, {
@@ -256,6 +261,8 @@ export function createServerCore(options: {
     },
   });
 
+  const ledgerCards = new LedgerCards();
+
   const ctx: McpServerContext = {
     server,
     deps,
@@ -275,6 +282,7 @@ export function createServerCore(options: {
     brokerRequest,
     aliasToolCaller,
     boardReadDeps,
+    ledgerCards,
   };
 
   registerScoutMcpAppSurfaces(ctx, { computerClient, windowManager });

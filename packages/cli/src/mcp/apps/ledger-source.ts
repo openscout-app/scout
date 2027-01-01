@@ -1,5 +1,5 @@
 /** The runtime reads behind the Work card. Every one is bounded, and what cannot change is read once. */
-import type { InvocationRequest, OperatorCardView, WorkRunSummary } from "@openscout/protocol";
+import { supersedingFlightId, type InvocationRequest, type OperatorCardView, type WorkRunSummary } from "@openscout/protocol";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import { brokerReadJson } from "../../lib/core/broker/transport.ts";
 import { createCliSpineClient, normalizeFlightRecord, normalizeInvocationRecord } from "../../lib/core/broker/spine-client.ts";
@@ -51,10 +51,17 @@ function build(baseUrl: string): LedgerReads {
       (await spine.list<Record<string, unknown>>("invocation", { filter: { requesterId }, limit })).items
         .flatMap((raw) => normalizeInvocationRecord(raw) ?? []),
 
-    // A finished flight stays finished. A live one is read on every refresh.
-    latestFlight: cached<ScoutFlightRecord | null>((flight) => (flight && isDone(phaseOf(flight.state)) ? 60_000 : 1_000), async (invocationId) => {
-      const [raw] = (await spine.list<Record<string, unknown>>("flight", { filter: { invocationId }, limit: 1 })).items;
-      return raw ? normalizeFlightRecord(raw) as ScoutFlightRecord | null : null;
+    // A finished flight stays finished unless it was a superseded placeholder. Prefer the active or non-superseded flight.
+    latestFlight: cached<ScoutFlightRecord | null>((flight) => (flight && isDone(phaseOf(flight.state)) && !supersedingFlightId(flight) ? 60_000 : 1_000), async (invocationId) => {
+      const items = (await spine.list<Record<string, unknown>>("flight", { filter: { invocationId }, limit: 10 })).items
+        .map((raw) => normalizeFlightRecord(raw) as ScoutFlightRecord | null)
+        .filter((flight): flight is ScoutFlightRecord => Boolean(flight));
+      if (!items.length) return null;
+      const canonical = items.filter((flight) => !supersedingFlightId(flight));
+      const pool = canonical.length ? canonical : items;
+      return pool.find((flight) => !isDone(phaseOf(flight.state)))
+        ?? [...pool].sort((a, b) => (b.completedAt ?? b.startedAt ?? 0) - (a.completedAt ?? a.startedAt ?? 0))[0]
+        ?? pool[0]!;
     }),
 
     workTitle: async (workId, conversationId) => (conversationId ? titles(workId, conversationId) : null),

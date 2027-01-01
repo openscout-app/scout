@@ -3,14 +3,21 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node ./hooks/scout-lifecycle.mjs",
+        "command": "node ./hooks/scout-lifecycle.mjs --harness antigravity",
+        "timeout": 4
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/scout-lifecycle.mjs --harness antigravity",
         "timeout": 4
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "node ./hooks/scout-lifecycle.mjs",
+        "command": "node ./hooks/scout-lifecycle.mjs --harness antigravity",
         "timeout": 4
       }
     ]

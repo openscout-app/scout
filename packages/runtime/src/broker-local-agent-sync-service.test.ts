@@ -4,6 +4,7 @@ import type {
   ActorIdentity,
   AgentDefinition,
   AgentEndpoint,
+  FlightRecord,
 } from "@openscout/protocol";
 
 import {
@@ -82,6 +83,7 @@ function binding(input: {
 function snapshot(input: {
   agents?: Record<string, AgentDefinition>;
   endpoints?: Record<string, AgentEndpoint>;
+  flights?: Record<string, FlightRecord>;
 } = {}): RuntimeSnapshot {
   return {
     nodes: {},
@@ -93,7 +95,7 @@ function snapshot(input: {
     messages: {},
     readCursors: {},
     invocations: {},
-    flights: {},
+    flights: input.flights ?? {},
     collaborationRecords: {},
   };
 }
@@ -785,5 +787,169 @@ describe("BrokerLocalAgentSyncService", () => {
     await harness.service.ensureCoreLocalAgentsOnline();
 
     expect(harness.persistedEndpoints.at(-1)?.metadata?.observedSessionId).toBe("claude-session-1");
+  });
+
+  test("yields to the event loop during large local agent syncs so startup HTTP probes are not starved", async () => {
+    const bindings = Array.from({ length: 45 }, (_, index) => {
+      const id = `agent-${index}.ws.node`;
+      return binding({
+        agent: agent({ id, definitionId: `agent-${index}` }),
+        endpoint: endpoint({
+          id: `endpoint.${id}.tmux`,
+          agentId: id,
+          transport: "tmux",
+          sessionId: `session-${index}`,
+        }),
+      });
+    });
+    const harness = createHarness({ bindings });
+
+    let immediateFiredDuringSync = false;
+    const syncPromise = harness.service.sync();
+    let syncDone = false;
+    void syncPromise.then(() => {
+      syncDone = true;
+    });
+    await new Promise<void>((resolve) => {
+      setImmediate(() => {
+        immediateFiredDuringSync = !syncDone && harness.upsertedAgents.length < bindings.length;
+        resolve();
+      });
+    });
+    await syncPromise;
+
+    expect(harness.upsertedAgents).toHaveLength(bindings.length);
+    expect(immediateFiredDuringSync).toBe(true);
+  });
+
+  test("reconciles dead stdio, ACP, and heartbeat endpoints offline without touching active flights", async () => {
+    const deadClaude = endpoint({
+      id: "ep.dead-claude",
+      agentId: "dead-claude",
+      transport: "claude_stream_json",
+      harness: "claude",
+      state: "idle",
+      metadata: { startedAt: 1_000 },
+    });
+    const deadAcp = endpoint({
+      id: "ep.dead-acp",
+      agentId: "dead-acp",
+      transport: "grok_acp",
+      harness: "grok",
+      state: "idle",
+      metadata: { startedAt: 1_000 },
+    });
+    const deadChannel = endpoint({
+      id: "ep.dead-channel",
+      agentId: "dead-channel",
+      transport: "claude_channel",
+      harness: "claude",
+      state: "registered",
+      metadata: { lastSeenAt: 1_000 },
+    });
+    const busyAcp = endpoint({
+      id: "ep.busy-acp",
+      agentId: "busy-acp",
+      transport: "grok_acp",
+      harness: "grok",
+      state: "active",
+      metadata: { startedAt: 1_000 },
+    });
+    const snap = snapshot({
+      endpoints: {
+        [deadClaude.id]: deadClaude,
+        [deadAcp.id]: deadAcp,
+        [deadChannel.id]: deadChannel,
+        [busyAcp.id]: busyAcp,
+      },
+      flights: {
+        "flt-busy": {
+          id: "flt-busy",
+          invocationId: "inv-busy",
+          requesterId: "operator",
+          targetAgentId: "busy-acp",
+          state: "running",
+          startedAt: 2_000,
+        },
+      },
+    });
+    const persisted: AgentEndpoint[] = [];
+    const service = new BrokerLocalAgentSyncService({
+      nodeId: "node-1",
+      configuredCoreAgentIds: [],
+      runtime: { snapshot: () => snap, peek: () => snap },
+      registrySignature: async () => "sig-reconcile",
+      migrateRelayAgentKeys: async () => {},
+      readRelayAgentOverrides: async () => ({}),
+      loadRegisteredLocalAgentBindings: async () => [],
+      clearGitBranchCache: () => {},
+      isGeneratedLocalAgentMetadata: () => false,
+      isLocalAgentEndpointAlive: () => false,
+      isLocalAgentSessionAlive: () => false,
+      isAcpEndpointAlive: async () => false,
+      shouldDisableGeneratedCodexEndpoint: () => false,
+      upsertActor: async () => {},
+      upsertAgent: async () => {},
+      persistEndpoint: async (ep) => { persisted.push(ep); },
+      retireLegacyPairingSessionAgents: async () => {},
+      reconcileManagedPairingEndpoints: async () => {},
+      reconcileStaleWorkingFlights: async () => {},
+      reconcileStaleLocalDeliveries: async () => {},
+      now: () => 50_000,
+    });
+
+    await service.sync();
+
+    const byId = new Map(persisted.map((ep) => [ep.id, ep]));
+    expect(byId.get(deadClaude.id)?.state).toBe("offline");
+    expect(byId.get(deadClaude.id)?.metadata?.sleepReason).toBe("process_not_running");
+    expect(byId.get(deadClaude.id)?.metadata?.lastFailedAt).toBeUndefined();
+
+    expect(byId.get(deadAcp.id)?.state).toBe("offline");
+    expect(byId.get(deadAcp.id)?.metadata?.sleepReason).toBe("process_not_running");
+
+    expect(byId.get(deadChannel.id)?.state).toBe("offline");
+    expect(byId.get(deadChannel.id)?.metadata?.sleepReason).toBe("heartbeat_expired");
+
+    expect(byId.has(busyAcp.id)).toBe(false);
+  });
+
+  test("preserves dormant relay agents with inactiveAt instead of marking them staleLocalRegistration", async () => {
+    const dormantAgent = agent({
+      id: "dormant.ws.node",
+      definitionId: "dormant",
+      metadata: { source: "relay-agent-registry", inactiveAt: 10_000 },
+    });
+    const dormantEndpoint = endpoint({
+      id: "ep.dormant",
+      agentId: dormantAgent.id,
+      transport: "claude_stream_json",
+      harness: "claude",
+      state: "idle",
+      metadata: { generatedLocalAgent: true, source: "relay-agent-registry" },
+    });
+    const harness = createHarness({
+      snapshot: snapshot({
+        agents: { [dormantAgent.id]: dormantAgent },
+        endpoints: { [dormantEndpoint.id]: dormantEndpoint },
+      }),
+      overrides: {
+        [dormantAgent.id]: {
+          agentId: dormantAgent.id,
+          projectRoot: "/tmp/repo",
+          source: "manual",
+          inactiveAt: 10_000,
+        },
+      },
+      bindings: [],
+    });
+
+    await harness.service.sync();
+
+    expect(harness.upsertedAgents.some((a) => a.id === dormantAgent.id && a.metadata?.staleLocalRegistration === true)).toBe(false);
+    const updated = harness.persistedEndpoints.find((ep) => ep.id === dormantEndpoint.id);
+    expect(updated?.state).toBe("offline");
+    expect(updated?.metadata?.inactiveAt).toBe(10_000);
+    expect(updated?.metadata?.staleLocalRegistration).toBeUndefined();
   });
 });

@@ -51,6 +51,23 @@ export function markRoutingRegistryVersion(snapshot: RuntimeRegistrySnapshot, ve
   routingVersions.set(snapshot, version);
 }
 
+/** Title derivation uses endpoint identities and current work. A liveness
+ * refresh changes neither. Only the in-memory writer can version this join. */
+const sessionNameVersions = new WeakMap<object, number>();
+let nextNameVersion = 0;
+export function markSessionNamesChanged(snapshot: RuntimeRegistrySnapshot): void {
+  sessionNameVersions.set(snapshot, ++nextNameVersion);
+}
+export function sessionNameVersion(snapshot: Pick<RuntimeRegistrySnapshot, "endpoints" | "collaborationRecords">) {
+  return sessionNameVersions.get(snapshot);
+}
+
+export function sameSessionIdentity(a: AgentEndpoint | undefined, b: AgentEndpoint): boolean {
+  return !!a && a.agentId === b.agentId && a.nodeId === b.nodeId && a.harness === b.harness
+    && a.sessionId === b.sessionId && a.metadata?.nativeSessionId === b.metadata?.nativeSessionId
+    && a.metadata?.externalSessionId === b.metadata?.externalSessionId;
+}
+
 /** A synchronous resolver may index an unversioned caller's view for one call. */
 export function routingRegistryView(snapshot: RuntimeRegistrySnapshot): RuntimeRegistrySnapshot {
   if (routingVersions.has(snapshot)) return snapshot;
@@ -159,9 +176,97 @@ function recordById<T extends { id: string }>(values: Iterable<T>): Record<strin
   return Object.fromEntries([...values].map((value) => [value.id, value]));
 }
 
+/**
+ * Metadata keys representing genuine participant activity (work started,
+ * completed, resumed, or observed). Housekeeping timestamps (`sleptAt`,
+ * `inactiveAt`, `retiredAt`, `lastFailedAt`, `staleAt`, `updatedAt`,
+ * `lastEnsuredAt`) are deliberately excluded so process sleep, sync, and
+ * reconciliation never reset the inactivity clock.
+ */
+export const TRUE_ACTIVITY_METADATA_KEYS = [
+  "lastStartedAt",
+  "lastCompletedAt",
+  "lastResumedAt",
+  "lastActivityAt",
+  "startedAt",
+  "lastSeenAt",
+] as const;
+
+/**
+ * Single shared predicate: is this agent currently on the runtime's active field?
+ * Retired, superseded, dormant (`inactiveAt`), and archived agents stay in
+ * history (and dormant agents remain respawnable on demand), but leave the
+ * active field and roster.
+ */
+export function isAgentOnActiveField(agent: Pick<AgentDefinition, "metadata"> | undefined): boolean {
+  if (!agent) return false;
+  const metadata = agent.metadata;
+  return metadata?.retiredFromFleet !== true
+    && metadata?.staleLocalRegistration !== true
+    && typeof metadata?.inactiveAt !== "number"
+    && typeof metadata?.archivedAt !== "number";
+}
+
+/** Is this agent dormant (off the active field due to inactivity, yet still respawnable)? */
+export function isAgentDormant(agent: Pick<AgentDefinition, "metadata"> | undefined): boolean {
+  if (!agent) return false;
+  const metadata = agent.metadata;
+  return metadata?.retiredFromFleet !== true
+    && metadata?.staleLocalRegistration !== true
+    && typeof metadata?.archivedAt !== "number"
+    && typeof metadata?.inactiveAt === "number";
+}
+
+/** Single shared predicate: is this endpoint currently on the active field? */
+export function isEndpointOnActiveField(
+  endpoint: Pick<AgentEndpoint, "state" | "metadata"> | undefined,
+): boolean {
+  if (!endpoint) return false;
+  const metadata = endpoint.metadata;
+  return endpoint.state !== "stopped"
+    && metadata?.staleLocalRegistration !== true
+    && metadata?.retiredFromFleet !== true
+    && typeof metadata?.inactiveAt !== "number"
+    && typeof metadata?.archivedAt !== "number";
+}
+
+/** Is a human-facing collaboration record aged off the active board (non-destructive)? */
+export function isCollaborationDormant(
+  record: Pick<CollaborationRecord, "metadata"> | undefined,
+): boolean {
+  return typeof record?.metadata?.dormantAt === "number";
+}
+
+function normalizeActivityEpochMs(value: unknown): number {
+  const numeric = typeof value === "number"
+    ? value
+    : typeof value === "string" && value.trim()
+      ? (/^\d+(\.\d+)?$/u.test(value.trim()) ? Number(value.trim()) : Date.parse(value))
+      : Number.NaN;
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return numeric < 1_000_000_000_000 ? Math.round(numeric * 1_000) : numeric;
+}
+
+/** Latest true activity timestamp across a record's metadata (0 if none recorded). */
+export function trueMetadataActivityAt(
+  metadata: Record<string, unknown> | undefined,
+  options: { now?: number; clockSkewMs?: number } = {},
+): number {
+  if (!metadata) return 0;
+  const now = options.now ?? Date.now();
+  const maxAllowed = now + (options.clockSkewMs ?? 5 * 60_000);
+  let latest = 0;
+  for (const key of TRUE_ACTIVITY_METADATA_KEYS) {
+    const ms = normalizeActivityEpochMs(metadata[key]);
+    if (ms > 0 && ms <= maxAllowed) {
+      latest = Math.max(latest, Math.min(ms, now));
+    }
+  }
+  return latest;
+}
+
 function currentAgent(agent: Pick<AgentDefinition, "metadata">): boolean {
-  return agent.metadata?.staleLocalRegistration !== true
-    && agent.metadata?.retiredFromFleet !== true;
+  return isAgentOnActiveField(agent);
 }
 
 /**
@@ -398,6 +503,39 @@ export async function queryRuntimeRegistrySnapshotAsync(snapshot:RuntimeRegistry
  return finishRegistryQuery(snapshot,query,cutoff,conversationScoped,messages,messageConversationIds,messageActorIds);
 }
 
+export const AGENT_ACTIVITY_KEYS = [
+  "lastSeenAt",
+  "lastActivityAt",
+  "updatedAt",
+  "registeredAt",
+  "startedAt",
+  "lastCompletedAt",
+] as const;
+
+export const ENDPOINT_ACTIVITY_KEYS = [
+  "lastSeenAt",
+  "lastEnsuredAt",
+  "lastStartedAt",
+  "lastCompletedAt",
+  "lastFailedAt",
+  "lastResumedAt",
+  "lastInterruptedAt",
+  "startedAt",
+  "updatedAt",
+  "registeredAt",
+] as const;
+
+// Keep individual timestamps: reconcile rejects future skew relative to its
+// own clock, so a single precomputed maximum could hide valid activity.
+function activityIndex(metadata: Record<string, unknown> | undefined, keys: readonly string[]) {
+  const fields: Record<string, number | string> = {};
+  for (const key of keys) {
+    const value = metadata?.[key];
+    if (typeof value === "number" || typeof value === "string") fields[key] = value;
+  }
+  return fields;
+}
+
 // Deliberately whitelist scalars. In particular never keep a reference to the
 // enclosing metadata, which can carry profiles, transcripts and prompts.
 function identityIndex({ id, kind, displayName, handle, createdAt, metadata }: RuntimeActorIdentity) {
@@ -410,9 +548,12 @@ function agentIndex(agent: RuntimeAgentDefinition) {
   const lifecycle = m?.cardLifecycle as { kind?: unknown } | undefined;
   return { id, handle, displayName, createdAt, definitionId, homeNodeId, authorityNodeId, ownerId,
     selector, defaultSelector, workspaceQualifier, nodeQualifier, metadata: {
+      ...activityIndex(m, AGENT_ACTIVITY_KEYS),
+      project: scalar(m?.project), staleMeshRegistration: m?.staleMeshRegistration === true,
       staleLocalRegistration: m?.staleLocalRegistration === true, retiredFromFleet: m?.retiredFromFleet === true,
       managedByScout: m?.managedByScout === true,
       definitionId: scalar(m?.definitionId), projectRoot: scalar(m?.projectRoot),
+      cwd: scalar(m?.cwd), workspaceRoot: scalar(m?.workspaceRoot),
       handle: scalar(m?.handle), selector: scalar(m?.selector), defaultSelector: scalar(m?.defaultSelector),
       source: scalar(m?.source), externalSource: scalar(m?.externalSource), model: scalar(m?.model),
       cardLifecycle: lifecycle ? { kind: scalar(lifecycle.kind) } : undefined,
@@ -423,8 +564,16 @@ function scalar(value: unknown) { return typeof value === "string" ? value : und
 
 function routingIndex(e: AgentEndpoint) {
   const { id, state, agentId, nodeId, sessionId, transport, harness } = e;
+  const surface = e.metadata?.terminalSurface as { sessionName?: unknown } | undefined;
   return { id, state, agentId, nodeId, sessionId, transport, harness, cwd: e.cwd, projectRoot: e.projectRoot,
-    metadata: { model: scalar(e.metadata?.model), managedByScout: e.metadata?.managedByScout === true } };
+    metadata: {
+      ...activityIndex(e.metadata, ENDPOINT_ACTIVITY_KEYS),
+      projectRoot: scalar(e.metadata?.projectRoot),
+      model: scalar(e.metadata?.model), managedByScout: e.metadata?.managedByScout === true,
+      ownerId: scalar(e.metadata?.ownerId), source: scalar(e.metadata?.source),
+      tmuxSession: scalar(e.metadata?.tmuxSession),
+      terminalSurface: surface ? { sessionName: scalar(surface.sessionName) } : undefined,
+    } };
 }
 
 function conversationIndex(c: ConversationDefinition) {
@@ -446,6 +595,7 @@ class IndexedRecords<T extends Row, I extends Row> {
   readonly index: Record<string, I> = Object.create(null);
   readonly hot = new Map<string, T>();
   byNaturalKey?: Map<string, string[]>;
+  endpointGroups?: { ownerId: Map<string, string[]>; agentId: Map<string, string[]> };
   readonly view: Record<string, T>;
   constructor(private project: (row: T) => I, private read: Batch<T>) {
     this.view = new Proxy(this.index, {
@@ -458,6 +608,7 @@ class IndexedRecords<T extends Row, I extends Row> {
       },
       deleteProperty: (target, key) => {
         this.byNaturalKey = undefined;
+        this.endpointGroups = undefined;
         this.hot.delete(String(key));
         return Reflect.deleteProperty(target, key);
       },
@@ -467,6 +618,7 @@ class IndexedRecords<T extends Row, I extends Row> {
 
   add(row: T, pin: boolean) {
     this.byNaturalKey = undefined;
+    this.endpointGroups = undefined;
     this.index[row.id] = this.project(row);
     if (pin) this.hot.set(row.id, row);
   }
@@ -499,12 +651,47 @@ export function agentDirectory(view: Record<string, RuntimeAgentDefinition>) {
   return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof agentIndex> | RuntimeAgentDefinition>;
 }
 
-export function actorDirectory(view: Record<string, RuntimeActorIdentity>) {
-  return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof identityIndex> | RuntimeActorIdentity>;
+type ActorTimes = Record<string, Pick<RuntimeActorIdentity, "createdAt">>;
+
+export function actorDirectory(view: Record<string, RuntimeActorIdentity>): Record<string, ReturnType<typeof identityIndex> | RuntimeActorIdentity>;
+export function actorDirectory(view: ActorTimes): ActorTimes;
+export function actorDirectory(view: ActorTimes) {
+  return (collections.get(view)?.index ?? view) as ActorTimes;
 }
 
 export function endpointDirectory(view: Record<string, AgentEndpoint>) {
   return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof routingIndex> | AgentEndpoint>;
+}
+
+export type EndpointSelector = { id: string } | { ownerId: string } | { agentId: string };
+
+// Select from scalar keys before touching any cold payload. The caller still
+// checks aliases, transport and ownership on the complete endpoint.
+export function endpointCandidates(view: Record<string, AgentEndpoint>, selector?: EndpointSelector): AgentEndpoint[] {
+  if (!selector) return [...registryValues(view)];
+  if ("id" in selector) return [...registryValues(view, [selector.id])];
+  const collection = collections.get(view);
+  if (!collection) return Object.values(view).filter(e =>
+    "agentId" in selector ? e.agentId === selector.agentId : e.metadata?.ownerId === selector.ownerId);
+  // Recovery can check thousands of results against the same directory. Group
+  // the scalar index once per version, preserving endpoint iteration order.
+  if (!collection.endpointGroups) {
+    const ownerId = new Map<string, string[]>();
+    const agentId = new Map<string, string[]>();
+    function add(groups: Map<string, string[]>, key: string, id: string) {
+      const group = groups.get(key);
+      if (group) group.push(id);
+      else groups.set(key, [id]);
+    }
+    for (const e of Object.values(endpointDirectory(view))) {
+      add(agentId, e.agentId, e.id);
+      if (typeof e.metadata?.ownerId === "string") add(ownerId, e.metadata.ownerId, e.id);
+    }
+    collection.endpointGroups = { ownerId, agentId };
+  }
+  const groups = collection.endpointGroups;
+  const ids = "agentId" in selector ? groups.agentId.get(selector.agentId) : groups.ownerId.get(selector.ownerId);
+  return [...registryValues(view, ids ?? [])];
 }
 
 export function conversationDirectory(view: Record<string, ConversationDefinition>) {

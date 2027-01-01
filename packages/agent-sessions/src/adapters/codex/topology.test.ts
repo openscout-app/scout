@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { CodexObservedTopologyTracker, readCodexSubagentTopology } from "./topology.ts";
+import { CodexObservedTopologyTracker, readCodexSubagentTopology, readCodexSubagentTopologyAsync } from "./topology.ts";
 
 const tempPaths = new Set<string>();
 
@@ -265,6 +265,34 @@ model = "gpt-5.4-mini"
       expect(topology?.tasks.find(task => task.assigneeId === agent?.id)?.state).toBe(state);
     }
     expect(topology?.agents.some((agent) => agent.externalSessionId === guardianThread)).toBe(false);
+  });
+
+  test("async scan yields repeatedly within one rollout and matches the sync scan", async () => {
+    const homeDir = makeTempDir("openscout-codex-yield-");
+    const options = { homeDir, sessionsRoot: homeDir, now: () => new Date(0) };
+    writeFileSync(join(homeDir, "rollout.jsonl"), [
+      JSON.stringify({ type: "session_meta", payload: { id: "parent" } }),
+      JSON.stringify({ type: "compacted", payload: "x".repeat(800_000) }),
+      JSON.stringify({ type: "subagent", id: "worker", prompt: "After the large line" }),
+    ].join("\n"));
+
+    // Force each checkpoint to exhaust its budget, independent of machine speed.
+    let time = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => time += 4);
+    let turns = 0;
+    const tick = () => {
+      turns++;
+      if (turns < 3) setImmediate(tick);
+    };
+    setImmediate(tick);
+    try {
+      const result = await readCodexSubagentTopologyAsync(options);
+      expect(turns).toBe(3); // More than directory discovery and a single file boundary.
+      expect(result?.tasks[0]?.title).toBe("After the large line");
+      expect(result).toEqual(readCodexSubagentTopology(options));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("streams rollouts with oversized noise lines, preserves repeat-call parity, and invalidates cache on update", () => {

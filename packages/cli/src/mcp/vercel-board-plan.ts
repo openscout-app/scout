@@ -37,7 +37,7 @@ export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoard
         + "Name a lead (a Scout agent ID or a concrete session address sess.<token>@<host>) to be told when the plan's tasks complete, fail, or wait on the operator. A session address targets that exact conversation and never spawns a fresh one. The lead coordinates; the operator answers the decisions. "
         + "Pass optional factual lineage (originSession, originConversationId, originHarness, originHost, originWorkspace, parentPlanId, operator) to record where the plan came from without creating a runtime dependency. "
         + "The tool creates Board tasks only. They show in the channel's Scout room (conversationId); none becomes a Scout work item unless the operator promotes it. "
-        + "Pass the Scout task you are planning for as planningTaskId (it is written on each task as a label) and a stable requestId: the same requestId returns the same tasks. "
+        + "Pass the Scout task you are planning for as planningTaskId (it is written on each task as a label) and a stable requestId: the same requestId returns the original task IDs with the latest known states. The receipt gives the stored planId, current lead (if assigned) and lineage. "
         + "The response's links.swarm (also swarmUrl) is the live swarm board view for the plan; share it with the user as 'Follow the swarm'.",
       inputSchema: z.object({
         currentDirectory: z.string().optional(),
@@ -61,6 +61,7 @@ export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoard
         connectionId: z.string(),
         channel: z.string(),
         conversationId: z.string(),
+        planId: z.string().optional(),
         tasks: z.array(z.object({ taskId: z.string(), key: z.string().optional(), state: z.string() })),
         swarm: z.boolean(),
         lead: z.string().optional(),
@@ -82,7 +83,7 @@ export function registerVercelBoardPlanTool(server: McpServer, deps: VercelBoard
         ...(lead ? { lead } : {}),
         ...(lineage ? { lineage } : {}),
       });
-      const swarmUrl = deps.resolveSwarmUrl?.(planningTaskId) ?? null;
+      const swarmUrl = deps.resolveSwarmUrl?.(result.planId ?? planningTaskId) ?? null;
       const structuredContent = { senderId: resolvedSenderId, ...result, ...(swarmUrl ? { swarmUrl, links: { swarm: swarmUrl } } : {}) };
       const content = createTextContent(structuredContent);
       return { content: swarmUrl ? [...content, { type: "text" as const, text: `Follow the swarm: ${swarmUrl}` }] : content, structuredContent };

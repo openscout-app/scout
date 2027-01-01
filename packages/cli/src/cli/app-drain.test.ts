@@ -9,6 +9,7 @@ import {
   classifyActiveFlights,
   parseDrainTimeout,
   readActiveFlights,
+  resolveDrainDbPath,
   waitForIdleFleet,
 } from "./app-drain.ts";
 
@@ -17,7 +18,59 @@ function flight(id: string, startedAt: number | null, state = "running"): Active
 }
 
 describe("readActiveFlights", () => {
-  test("returns waking and running flights, not queued or terminal ones", () => {
+  test("reads waking and running flights directly from Spine flight table", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-drain-spine-"));
+    try {
+      const dbPath = join(dir, "spine.sqlite");
+      const db = new Database(dbPath);
+      db.exec(`CREATE TABLE flight (
+        id TEXT PRIMARY KEY,
+        invocation_id TEXT NOT NULL,
+        generation INTEGER NOT NULL DEFAULT 1,
+        requester_id TEXT NOT NULL,
+        target_actor_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        started_at INTEGER,
+        completed_at INTEGER,
+        rev INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        data_json TEXT NOT NULL
+      )`);
+      const insert = db.prepare(
+        "INSERT INTO flight (id, invocation_id, requester_id, target_actor_id, state, started_at, rev, updated_at, data_json) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+      );
+      insert.run("flt-run", "inv-1", "op", "agent-a", "running", 20, 20, JSON.stringify({ summary: "running task" }));
+      insert.run("flt-wake", "inv-2", "op", "agent-b", "waking", 10, 10, JSON.stringify({ summary: "waking agent" }));
+      insert.run("flt-queued", "inv-3", "op", "agent-c", "queued", 5, 5, JSON.stringify({ summary: "queued" }));
+      insert.run("flt-done", "inv-4", "op", "agent-d", "completed", 1, 2, JSON.stringify({ summary: "done" }));
+      db.close();
+
+      expect(readActiveFlights(dbPath)).toEqual([
+        { id: "flt-wake", targetAgentId: "agent-b", state: "waking", startedAt: 10, summary: "waking agent" },
+        { id: "flt-run", targetAgentId: "agent-a", state: "running", startedAt: 20, summary: "running task" },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("prefers spine.sqlite over control-plane.sqlite when resolving drain DB path", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-drain-resolve-"));
+    try {
+      const controlPath = join(dir, "control-plane.sqlite");
+      const spinePath = join(dir, "spine.sqlite");
+      expect(resolveDrainDbPath({ OPENSCOUT_CONTROL_HOME: dir })).toBe(controlPath);
+
+      const db = new Database(spinePath);
+      db.close();
+      expect(resolveDrainDbPath({ OPENSCOUT_CONTROL_HOME: dir })).toBe(spinePath);
+      expect(resolveDrainDbPath({ OPENSCOUT_CONTROL_HOME: dir, OPENSCOUT_CONTROL_PLANE_DB: controlPath })).toBe(controlPath);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("falls back to legacy control-plane flights table when Spine flight table is absent", () => {
     const dir = mkdtempSync(join(tmpdir(), "scout-drain-"));
     try {
       const dbPath = join(dir, "control-plane.sqlite");

@@ -5,7 +5,7 @@
  * chats, so a read that loads "every active row" fails here. The history tests
  * in `http.test` cannot see that, because their active set never grows.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,13 +14,15 @@ import type { CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
 
 import { FEED_WORK_SQL, queryFeedWorkFromSpine } from "../feed-work.js";
 import { SpineBrokerStore } from "../spine-broker-store.js";
-import type { Verdict } from "../sql-gate.js";
-import { SQLiteControlPlaneStore } from "../sqlite-store.js";
+import { assertAction, type Verdict } from "../sql-gate.js";
+import { SQLiteControlPlaneStore, spineWorkRecords } from "../sqlite-store.js";
+import { BrokerWorkLifecycleService, type BrokerWorkLifecycleServiceOptions } from "../broker-work-lifecycles.js";
 import { openSpineKernel } from "../spine/index.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
 import { applyWorkMigrationPreflight, executeWorkCommit } from "../spine/work-commit.js";
 import { countWork, heaviest, planRefusals, type Work } from "../test-helpers/counted-work.js";
+import { readAgentRoster } from "./agent-roster.js";
 import { ChatSummaries } from "./chat-summary.js";
 import { CoordinationReads } from "./http.js";
 
@@ -58,11 +60,15 @@ function open(phase: Phase, n: number) {
 
   put({ op: "actor.put", record: { id: "worker", kind: "agent", displayName: "Worker" } });
   for (let i = 0; i < n; i++) {
+    store.recordScoutDispatch({ id: "d" + i, kind: "unknown", askedLabel: "worker",
+      detail: "not visible", candidates: [], dispatchedAt: START + i, dispatcherNodeId: "local" });
     put({ op: "conversation.put", record: { id: "c" + i, title: "Chat " + i, kind: "direct", visibility: "private",
       shareMode: "local", authorityNodeId: "local", createdAt: tick() } });
     put({ op: "member.put", record: { conversationId: "c" + i, actorId: "operator", readSeq: 0, lastReadAt: 0 } });
     // Finished work: one in four has a result the operator has not reviewed.
-    records.push(item("done" + i, { state: "done", conversationId: "c" + i }));
+    const lane = i === 0 ? { workSwarm: { version: 1, taskWorkIds: ["done1", "done2"] } }
+      : i < 3 ? { workSwarmNode: { rootWorkId: "done0", lane: "code" } } : undefined;
+    records.push(item("done" + i, { state: "done", conversationId: "c" + i, metadata: lane }));
     ask("done-ask" + i, { conversationId: "c" + i, collaborationRecordId: "done" + i });
     flight("done-run" + i, "done-ask" + i, "completed", i % 4 ? undefined
       : { ready: { state: "ready", at: clock, summary: "Review " + i, nodeId: "local" } });
@@ -106,7 +112,7 @@ function open(phase: Phase, n: number) {
   mirror.finishSnapshot("peer", remote, seq, fence);
 
   const reads = new CoordinationReads({ reader, mirror, db: store.writerDb, peers: () => new Set(["peer"]),
-    approvals: () => [], operator: "operator" }, () => clock);
+    approvals: () => [], operator: "operator", subscribe: changed => writer.subscribeHead(changed) }, () => clock);
   const get = (path: string) => {
     let status = 0, raw = "";
     const response = Object.assign(new EventEmitter(), { writeHead(code: number) { status = code; }, end(chunk?: string) { raw += chunk ?? ""; } });
@@ -125,7 +131,7 @@ function open(phase: Phase, n: number) {
         originNodeId: "local", class: "agent", body: "Progress", visibility: "private", policy: "durable", createdAt: tick() } },
     ] as SpineCommand[]);
   };
-  return { n, store, kernel, get, touch, tick, now: () => clock };
+  return { n, store, kernel, get, touch, tick, now: () => clock, reads, advance: (ms: number) => { clock += ms; } };
 }
 
 type Sample = Work & { ms: number };
@@ -183,6 +189,65 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     return stores.get(n)!;
   };
 
+  test("two auxiliary readers share one bounded observation per 15 seconds", () => {
+    compare(`auxiliary heads (${phase})`, n => {
+      const { reads, advance } = at(n);
+      const timers = spyOn(globalThis, "setInterval");
+      const clients = [0, 1].map(() => Object.assign(new EventEmitter(), {
+        writeHead() {}, write() { return true; }, end() {},
+      }));
+      try {
+        for (const client of clients) reads.handle({ transportContext: { transport: "loopback", operator: true },
+          headers: {} } as never, client as never, new URL("http://localhost/v1/coordination/head?live=auxiliary"));
+        expect(timers).toHaveBeenCalledTimes(1);
+        const [sample, ms] = timers.mock.calls[0]!;
+        expect(ms).toBe(15_000);
+        const idle = sampled(() => {
+          for (let sec = 15; sec <= 121; sec += 15) { advance(15_000); sample(); }
+        });
+        expect(idle.statements).toBeGreaterThanOrEqual(8);
+        expect(idle.rows).toBeLessThanOrEqual(8 * 4);
+        return idle;
+      } finally {
+        timers.mockRestore();
+        for (const client of clients) client.emit("close");
+      }
+    }, { statements: 8 * (phase === "spine" ? 4 : 2) });
+  }, 120_000);
+
+  test("two idle readers cost less than one polling the head over 121 seconds", () => {
+    compare(`live heads (${phase})`, n => {
+      const { reads, get, advance } = at(n);
+      const full = sampled(() => get("head"));
+      const timers = spyOn(globalThis, "setInterval");
+      const clients = [0, 1].map(() => Object.assign(new EventEmitter(), {
+        writeHead() {}, write() { return true; }, end() {},
+      }));
+      try {
+        for (const client of clients) reads.handle({ transportContext: { transport: "loopback", operator: true },
+          headers: {} } as never, client as never, new URL("http://localhost/v1/coordination/head?live=1"));
+        expect(timers).toHaveBeenCalledTimes(1);
+        const [sample, ms] = timers.mock.calls[0]!;
+        expect(ms).toBe(5_000);
+        const idle = sampled(() => {
+          for (let sec = 5; sec <= 121; sec += 5) { advance(5_000); sample(); }
+        });
+        expect(idle.statements).toBeGreaterThan(0);
+        expect(idle.statements).toBeLessThan(full.statements * 24);
+        expect(idle.rows).toBeLessThan(full.rows * 24);
+        if (process.env.COUNTED_WORK_REPORT) console.log("head polling vs live", { n, reads: full.statements * 24,
+          observed: idle.statements, rows: full.rows * 24, observedRows: idle.rows });
+        return idle;
+      } finally {
+        timers.mockRestore();
+        for (const client of clients) client.emit("close");
+      }
+    // Each observation reads the auxiliary head, one peer cursor and the
+    // mirror head. Every third checks store metadata, log head, visibility
+    // and, once that table exists, work migration.
+    }, { statements: 24 * 3 + 8 * (phase === "spine" ? 4 : 3) });
+  }, 120_000);
+
   if (phase === "spine") test("registry totals and point faults stay flat as history grows", () => {
     compare("registry", n => {
       const store = new SpineBrokerStore({ kernel: at(n).kernel, aux: null });
@@ -208,6 +273,33 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     }, { statements: 3 });
   }, 120_000);
 
+  test("a batch of work items by id costs the same at 40 and at 400", () => {
+    compare(`work items (${phase})`, n => {
+      const { kernel, store: aux } = at(n);
+      const store = new SpineBrokerStore({ kernel, aux });
+      const ids = Array.from({ length: LIMIT }, (_, i) => (i % 2 ? "w" : "done") + i);
+      const sample = sampled(() => expect(store.getWorkItems([...ids, "missing"]).map(item => item.id).sort()).toEqual([...ids].sort()));
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      return sample;
+    }, { statements: 3 });
+  }, 120_000);
+
+  test("verification reads only the requested task, its plan and the scoped sibling batch", () => {
+    const review = (durableWorkItems: (ids: readonly string[]) => WorkItemRecord[]) =>
+      new BrokerWorkLifecycleService({ durableWorkItems } as BrokerWorkLifecycleServiceOptions).verification("done1");
+    compare(`verification (${phase})`, n => {
+      const { kernel, store: aux } = at(n);
+      const store = new SpineBrokerStore({ kernel, aux });
+      if (phase === "spine") {
+        const db = kernel.writer.db;
+        assertAction(db, () => review(ids => spineWorkRecords(db, ids)), { statements: 6, rows: 6, bytes: 8192 });
+      }
+      const sample = sampled(() => expect(review(ids => store.getWorkItems(ids)).workId).toBe("done1"));
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      return sample;
+    }, { statements: 9 });
+  }, 120_000);
+
   test.each(COORDINATION)("%s costs the same at 40 and at 400", (name, path, statements) => {
     compare(`${name} (${phase})`, (n) => {
       const ctx = at(n);
@@ -225,6 +317,37 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     }, { statements });
   }, 120_000);
 });
+
+test("global messages and empty polls cost the same at 40 and 400 chats", () => {
+  compare("global messages", n => {
+    const dir = mkdtempSync(join(tmpdir(), "counted-messages-"));
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "local" });
+    cleanups.push(() => { kernel.close(); rmSync(dir, { recursive: true, force: true }); });
+    const store = new SpineBrokerStore({ kernel, aux: null });
+    const commands: SpineCommand[] = [];
+    for (let i = 0; i < n; i++) {
+      const id = "c" + i;
+      commands.push({ op: "conversation.put", idem: id, record: { id, title: id, kind: "direct",
+        visibility: "private", shareMode: "local", authorityNodeId: "local", createdAt: START + i } });
+      for (let k = 0; k < 2; k++) {
+        const message = "m" + (2 * i + k);
+        commands.push({ op: "message.post", idem: message, record: { id: message, conversationId: id, actorId: "worker",
+          originNodeId: "local", class: "agent", body: "Progress", visibility: "private", policy: "durable",
+          createdAt: START + 2 * i + k } });
+      }
+    }
+    for (let i = 0; i < commands.length; i += 500) kernel.writer.commitBatch(commands.slice(i, i + 500));
+    const read = () => store.listMessages({ limit: LIMIT });
+    const sample = sampled(() => {
+      expect(read().map(m => m.id)).toEqual(Array.from({ length: LIMIT }, (_, i) => "m" + (2 * n - LIMIT + i)));
+      expect(store.listMessages({ limit: LIMIT, since: START + 2 * n })).toEqual([]);
+    });
+    expect(planRefusals(sample)).toEqual([]);
+    expect(sample.rows).toBeLessThanOrEqual(LIMIT + 1);
+    sample.ms = median(read);
+    return sample;
+  }, { statements: 2 });
+}, 120_000);
 
 describe("chat summaries", () => {
   const DAY = 24 * 3_600_000, NOW = 1_800_000_000_000;
@@ -285,6 +408,58 @@ describe("chat summaries", () => {
       sample.ms = median(() => { ctx.touch(); ctx.read(kind); });
       return sample;
     }, { statements });
+  }, 120_000);
+});
+
+describe("agent roster", () => {
+  const DAY = 24 * 3_600_000, NOW = 1_800_000_000_000;
+  /** `n` agents, each with a chat, a message and a flight today, and a history of `n` older messages and closed chats among them. */
+  function open(n: number) {
+    const dir = mkdtempSync(join(tmpdir(), "counted-roster-"));
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "local" });
+    cleanups.push(() => { kernel.close(); rmSync(dir, { recursive: true, force: true }); });
+    const commands: SpineCommand[] = [];
+    const put = (op: string, record: Record<string, unknown>) => commands.push({ op, idem: "seed-" + commands.length, record } as unknown as SpineCommand);
+    const say = (id: string, conversationId: string, actorId: string, createdAt: number) => put("message.post", { id, conversationId, actorId,
+      originNodeId: "local", class: "agent", body: "Text", visibility: "private", policy: "durable", createdAt });
+    // More recent flights than fit on one page.
+    for (let i = 0; i < 600; i++) put("flight.put", { id: "f" + i, generation: 1, requesterId: "operator", targetActorId: "x" + i, invocationId: "i" + i,
+      state: "completed", startedAt: NOW - 2_000, completedAt: NOW - 1_000, updatedAt: NOW - 1_000 });
+    for (let i = 0; i < n; i++) {
+      // Ids of one length keep the page the same agents at both sizes.
+      const id = "a" + String(i).padStart(4, "0");
+      put("actor.put", { id, kind: "agent", displayName: "Agent " + i });
+      put("endpoint.put", { id: "e" + id, actorId: id, nodeId: "local", transport: "codex_app_server", state: "idle", cwd: "/repo" });
+      for (const chat of ["one", "two"]) {
+        put("conversation.put", { id: chat + id, title: "Chat", kind: "direct", visibility: "private", shareMode: "local", authorityNodeId: "local",
+          participantIds: ["peer", id] });
+        put("member.put", { conversationId: chat + id, actorId: id, readSeq: 0, lastReadAt: 0 });
+      }
+      for (let k = 0; k < n / 10; k++) say(`old${id}-${k}`, "two" + id, id, NOW - 2 * DAY + k);
+      say("new" + id, "one" + id, id, NOW - 1_000);
+      put("flight.put", { id: "live" + id, generation: 1, requesterId: "operator", targetActorId: id, invocationId: "live" + id, state: "running",
+        startedAt: NOW - 500, updatedAt: NOW - 500, output: "Long ".repeat(200) });
+    }
+    for (let i = 0; i < commands.length; i += 500) kernel.writer.commitBatch(commands.slice(i, i + 500));
+    return kernel.reader;
+  }
+
+  test("one page costs the same at 40 and at 400", () => {
+    compare("agent roster", (n) => {
+      const reader = open(n);
+      readAgentRoster(reader, { now: NOW, limit: LIMIT }); // Build the chat index before counting hot reads.
+      const sample = sampled(() => {
+        const page = readAgentRoster(reader, { now: NOW, limit: LIMIT });
+        expect(page.items).toHaveLength(LIMIT);
+        expect(page.next).not.toBeNull();
+        for (const { agent, ...item } of page.items) {
+          expect(item).toMatchObject({ working: true, lastFlightAt: NOW - 500, lastMessageAt: NOW - 1_000, conversationId: "one" + agent.id });
+        }
+      });
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      sample.ms = median(() => { readAgentRoster(reader, { now: NOW, limit: LIMIT }); });
+      return sample;
+    }, { statements: 10 });
   }, 120_000);
 });
 

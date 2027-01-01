@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, test } from "bun:test";
 
+import { testTempDir } from "./test-support/temp-directory.js";
 import {
   buildSignedNodeCard,
   canonicalJson,
@@ -16,6 +16,7 @@ import {
   nodeFingerprint,
   nodeIdentityPath,
   nodeKeyId,
+  readStableLocalNodeId,
   readStableNodeQualifier,
   resolveNodeIdentityHome,
   resolveNodeIdentitySupportDirectory,
@@ -29,7 +30,7 @@ import { MESH_PQ_REQUESTS_CAPABILITY, nativeMlDsa65Available, nodeCardPostQuantu
 import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 
 function tempSupportDirectory(): string {
-  return mkdtempSync(join(tmpdir(), "openscout-node-identity-test-"));
+  return testTempDir("openscout-node-identity-test-");
 }
 
 describe("node identity", () => {
@@ -472,6 +473,20 @@ describe("node identity home", () => {
     expect(JSON.parse(readFileSync(join(host.stateDir, "node-identity.json"), "utf8")).nodeQualifier).toBeUndefined();
   });
 
+  test("reads the node id a runtime on this host starts with, without creating an identity", () => {
+    const host = fakeHost();
+    expect(readStableLocalNodeId("openscout", host.location)).toBeNull();
+    expect(existsSync(host.identityFile)).toBe(false);
+    loadOrCreateStableNodeQualifier("Studio-Mac-372.local", undefined, host.location);
+    // The runtime's own derivation, over the same file.
+    for (const meshId of ["openscout", "Lab Mesh", ""]) {
+      expect(readStableLocalNodeId(meshId, host.location)).toBe(resolveStableLocalNodeId({
+        nodeName: "renamed-host", meshId, supportDirectory: host.identityDir,
+      }));
+    }
+    expect(readStableLocalNodeId("openscout", host.location)).toBe("studio-mac-local-openscout");
+  });
+
   test("non-darwin prod adopts from ~/.openscout/state and the old XDG store", () => {
     const host = fakeHost("linux");
     const xdgDir = join(host.home, ".local", "share", "openscout");
@@ -501,7 +516,7 @@ describe("Scout 0.7.2 node-card policy", () => {
     expect(verifySignedNodeCard(card)).toBe(false);
     expect(verifySignedNodeCard(card, Date.now(), { requirePostQuantum: false })).toBe(true);
     expect(nodeCardPostQuantumRefusal(card)?.message)
-      .toBe("peer_not_post_quantum: Scout 0.7.0 on Mac (n) is not post-quantum (its node card has no ML-DSA-65 key); it must upgrade to Scout 0.7.2 or newer: run `scout update` on that machine.");
+      .toBe("peer_not_post_quantum: Scout 0.7.0 on Mac (n) is not post-quantum (its node card has no ML-DSA-65 key); it must upgrade to a post-quantum Scout release: run `scout update` on that machine.");
     const previous = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
     process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
     try {

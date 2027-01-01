@@ -40,8 +40,8 @@ export type WorkloadGrantClaims = {
   iss: string;
   /** Opaque, immutable, never-reassigned workload identifier. */
   sub: string;
-  /** Target Authorization Server issuer identifier (no trailing slash). */
-  aud: string;
+  /** Target Authorization Server issuer identifier (string or non-empty array per RFC 7519 §4.1.3). */
+  aud: string | readonly string[];
   /** Issued-at timestamp in Unix seconds. */
   iat: number;
   /** Optional not-before timestamp in Unix seconds (RFC 7519 §4.1.5). */
@@ -348,6 +348,18 @@ export function validateWorkloadGrantHeader(value: unknown): asserts value is Wo
   }
 }
 
+export const WORKLOAD_GRANT_MAX_AUDIENCES = 16;
+
+export function workloadGrantMatchesAudience(
+  aud: string | readonly string[],
+  expectedAudience: string,
+): boolean {
+  if (typeof aud === "string") {
+    return aud === expectedAudience;
+  }
+  return Array.isArray(aud) && aud.includes(expectedAudience);
+}
+
 export function validateWorkloadGrantClaims(
   value: unknown,
   options: { allowLoopbackHttp?: boolean } = {},
@@ -362,7 +374,13 @@ export function validateWorkloadGrantClaims(
   if (typeof claims.sub !== "string" || !SUB_PATTERN.test(claims.sub) || !isWellFormedUnicode(claims.sub)) {
     throw new WorkloadGrantError("malformed_workload_grant", "invalid sub claim");
   }
-  if (typeof claims.aud !== "string" || !isValidWorkloadIssuerUrl(claims.aud, options)) {
+  const validAud = typeof claims.aud === "string"
+    ? isValidWorkloadIssuerUrl(claims.aud, options)
+    : Array.isArray(claims.aud)
+      && claims.aud.length >= 1
+      && claims.aud.length <= WORKLOAD_GRANT_MAX_AUDIENCES
+      && claims.aud.every((entry) => typeof entry === "string" && isValidWorkloadIssuerUrl(entry, options));
+  if (!validAud) {
     throw new WorkloadGrantError("invalid_audience", "invalid aud claim");
   }
   if (typeof claims.jti !== "string" || !JTI_PATTERN.test(claims.jti) || !isWellFormedUnicode(claims.jti)) {
@@ -504,7 +522,7 @@ export async function verifyWorkloadGrantWithJwks(
   if (decoded.claims.iss !== options.expectedIssuer) {
     throw new WorkloadGrantError("invalid_issuer", "workload grant issuer does not match expected issuer");
   }
-  if (decoded.claims.aud !== options.expectedAudience) {
+  if (!workloadGrantMatchesAudience(decoded.claims.aud, options.expectedAudience)) {
     throw new WorkloadGrantError("invalid_audience", "workload grant audience does not match expected audience");
   }
 

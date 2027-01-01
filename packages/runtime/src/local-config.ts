@@ -355,3 +355,9 @@ export function resolveWebAuthToken(env: NodeJS.ProcessEnv = process.env): strin
   }
   return generated;
 }
+
+/** Opinionated horizon (72 hours) separating recent `idle` sessions from historical `done` ones. */
+export const SESSION_ACTIVE_HORIZON_MS = 72 * 60 * 60 * 1_000;
+
+/** Documented default page limit for CLI `scout who` listings. */
+export const WHO_DEFAULT_PAGE_LIMIT = 50;

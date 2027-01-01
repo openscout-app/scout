@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import {
   listBuiltinCrewSlotProfiles,
   type CrewCheckReport,
@@ -5,6 +6,8 @@ import {
   type CrewPreset,
   type CrewSlotProfile,
   type ResolvedCrewRole,
+  type WatchAttachment,
+  type WatchSetup,
 } from "@openscout/protocol";
 import {
   checkCrewState,
@@ -15,12 +18,15 @@ import {
   useCrewPreset,
   type CrewReachabilityChecker,
   type CrewScope,
+  type LoadedCrewState,
 } from "@openscout/runtime/crew";
 
 import { createCliCrewReachabilityChecker } from "../../lib/core/crew.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { formatWatch } from "../../lib/watch-flags.ts";
+import { assignWatcher, requestRoleJson, type WatcherAssignment } from "../role-requests.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h", "help"]);
 
@@ -64,7 +70,8 @@ export type CrewCommandOptions =
   | {
       command: "check";
       currentDirectory: string;
-    };
+    }
+  | { command: "arm"; currentDirectory: string };
 
 export function renderCrewCommandHelp(): string {
   return [
@@ -87,9 +94,12 @@ export function renderCrewCommandHelp(): string {
     "                                             Save current roles as a named preset",
     "  preset use <name> [--project]              Switch active roles to a saved preset",
     "  preset list [--json]                       List saved presets",
-    "  check [--json]                             Validate configured roles against live harnesses & mesh",
+    "  check [--json]                             Validate roles and watchers against live harnesses & mesh",
+    "  arm [--json]                               Start the watchers the project's crew.json declares, and stop",
+    "                                             the ones it no longer does. Declaring one starts nothing",
     "",
-    "Built-in slot profiles: architect, lane, worker, systems, stylist, advisor (custom names also supported).",
+    "Built-in slot profiles: architect, lane, worker, systems, stylist, advisor, watcher (custom names also supported).",
+    "Watcher setups and a project's watchers are the `setups` and `watchers` keys of crew.json (docs/crew.md).",
     "",
     "Examples:",
     "  scout crew list",
@@ -98,6 +108,8 @@ export function renderCrewCommandHelp(): string {
     "  scout crew preset save balanced --note \"Everyday mix\"",
     "  scout crew preset use balanced",
     "  scout crew check",
+    "  scout crew set watcher claude/opus",
+    "  scout crew arm",
   ].join("\n");
 }
 
@@ -158,11 +170,11 @@ export function parseCrewCommandOptions(
     return { command: "list", currentDirectory };
   }
 
-  if (subcommand === "check") {
+  if (subcommand === "check" || subcommand === "arm") {
     if (rest.length > 0) {
-      throw new ScoutCliError(`unexpected arguments for crew check: ${rest.join(" ")}`);
+      throw new ScoutCliError(`unexpected arguments for crew ${subcommand}: ${rest.join(" ")}`);
     }
-    return { command: "check", currentDirectory };
+    return { command: subcommand, currentDirectory };
   }
 
   if (subcommand === "set") {
@@ -336,6 +348,37 @@ function renderIssuesLines(issues: CrewConfigIssue[]): string[] {
   ];
 }
 
+function describeWatch(setup: WatchSetup): string {
+  return [
+    setup.every ? `every ${setup.every}` : null,
+    setup.seat ? `seat ${setup.seat}` : null,
+    setup.session === "warm" ? "warm session" : null,
+    setup.paths?.length ? `paths ${setup.paths.join(", ")}` : null,
+    setup.anchors?.length ? `anchors ${setup.anchors.join(", ")}` : null,
+    setup.note ?? null,
+  ].filter(Boolean).join(" · ");
+}
+
+interface WatcherCheck {
+  setup: string;
+  ok: boolean;
+  detail: string;
+}
+
+/** Check each watcher the project declares the way attaching it would. */
+async function checkWatchers(state: LoadedCrewState, checker: CrewReachabilityChecker): Promise<WatcherCheck[]> {
+  if (!state.watchers.length) return [];
+  const { bindWatch } = await import("@openscout/runtime/setup");
+  const checks: WatcherCheck[] = [];
+  for (const watcher of state.watchers) {
+    checks.push(await bindWatch({ request: watcher, scope: "project", projectRoot: state.projectRoot!, state, checker }).then(
+      (binding) => ({ setup: watcher.setup, ok: true, detail: formatWatch(binding).replace(/^watcher\s+/, "") }),
+      (error) => ({ setup: watcher.setup, ok: false, detail: error instanceof Error ? error.message : String(error) }),
+    ));
+  }
+  return checks;
+}
+
 function renderCrewListText(payload: {
   globalPath: string;
   projectPath: string | null;
@@ -343,6 +386,8 @@ function renderCrewListText(payload: {
   roles: ResolvedCrewRole[];
   presets: Array<{ name: string; active: boolean; roleCount: number; note?: string }>;
   profiles: CrewSlotProfile[];
+  setups: Record<string, WatchSetup>;
+  watchers: WatchAttachment[];
   issues: CrewConfigIssue[];
 }): string {
   const lines: string[] = [
@@ -376,6 +421,16 @@ function renderCrewListText(payload: {
       const note = preset.note ? ` — ${preset.note}` : "";
       lines.push(`${marker}${preset.name.padEnd(12, " ")} ${preset.roleCount} role${preset.roleCount === 1 ? "" : "s"}${note}`);
     }
+  }
+
+  const setups = Object.entries(payload.setups);
+  if (setups.length > 0) {
+    lines.push("", "Watcher setups:");
+    for (const [name, setup] of setups) lines.push(`  ${name.padEnd(12, " ")} ${describeWatch(setup)}`);
+  }
+  if (payload.watchers.length > 0) {
+    lines.push("", "Project watchers (start with: scout crew arm):");
+    for (const { setup, ...changes } of payload.watchers) lines.push(`  ${setup.padEnd(12, " ")} ${describeWatch(changes)}`.trimEnd());
   }
 
   lines.push("", "Built-in slot profiles:");
@@ -413,8 +468,8 @@ function renderCrewPresetsText(payload: {
   return lines.join("\n");
 }
 
-function renderCrewCheckText(report: CrewCheckReport & { ok: boolean }): string {
-  if (report.roles.length === 0) {
+function renderCrewCheckText(report: CrewCheckReport & { ok: boolean; watchers: WatcherCheck[] }): string {
+  if (report.roles.length === 0 && report.watchers.length === 0) {
     return [
       "No crew roles configured.",
       "Configure a slot with: scout crew set <role> <runtime>",
@@ -438,6 +493,10 @@ function renderCrewCheckText(report: CrewCheckReport & { ok: boolean }): string 
       const target = `${rung.runtime}${rung.host ? `@${rung.host}` : ""}`;
       lines.push(`      ${mark} ${target}: ${rung.reason}`);
     }
+  }
+  if (report.watchers.length > 0) {
+    lines.push("", "Project watchers:");
+    for (const watcher of report.watchers) lines.push(`  [${watcher.ok ? "OK" : "INVALID"}] ${watcher.ok ? "" : `${watcher.setup}: `}${watcher.detail}`);
   }
   lines.push(...renderIssuesLines(report.issues));
   return lines.join("\n");
@@ -475,6 +534,8 @@ export async function runCrewCommand(
       roles,
       presets,
       profiles: listBuiltinCrewSlotProfiles(),
+      setups: state.setups,
+      watchers: state.watchers,
       issues: state.issues,
     };
     context.output.writeValue(payload, renderCrewListText);
@@ -591,7 +652,56 @@ export async function runCrewCommand(
     });
     const checker = deps.checker ?? createCliCrewReachabilityChecker({ env: context.env });
     const report = await checkCrewState(state, checker);
-    const ok = report.roles.every((role) => role.available) && report.issues.length === 0;
-    context.output.writeValue({ ok, ...report }, renderCrewCheckText);
+    const watchers = await checkWatchers(state, checker);
+    const ok = report.roles.every((role) => role.available) && watchers.every((watcher) => watcher.ok) && report.issues.length === 0;
+    context.output.writeValue({ ok, ...report, watchers }, renderCrewCheckText);
+    return;
+  }
+
+  if (options.command === "arm") {
+    const state = loadCrewState({ currentDirectory: options.currentDirectory, env: context.env });
+    if (!state.projectRoot) throw new ScoutCliError("scout crew arm needs a project. Run it inside a repository.");
+    const armBlockingCodes = new Set<CrewConfigIssue["code"]>([
+      "symlink_rejected",
+      "invalid_json",
+      "invalid_schema",
+      "read_error",
+      "invalid_setup",
+      "invalid_watcher",
+    ]);
+    const fileBlockingCodes = new Set<CrewConfigIssue["code"]>([
+      "symlink_rejected",
+      "invalid_json",
+      "invalid_schema",
+      "read_error",
+    ]);
+    const wantedSetups = new Set(state.watchers.map((watcher) => watcher.setup));
+    const invalid = state.issues.filter((issue) =>
+      (issue.source === "project" && armBlockingCodes.has(issue.code))
+      || (issue.source === "global" && (fileBlockingCodes.has(issue.code) || (issue.code === "invalid_setup" && Boolean(issue.setup && wantedSetups.has(issue.setup))))),
+    );
+    // A watcher config that no longer parses is a mistake to fix, not a request to stop running watchers.
+    if (invalid.length) {
+      const paths = [...new Set(invalid.map((issue) => issue.path || state.projectPath).filter(Boolean))].join(" and ");
+      throw new ScoutCliError(`Fix ${paths} first:\n${invalid.map((issue) => `  - ${issue.message}`).join("\n")}`);
+    }
+    const armed: WatcherAssignment[] = [];
+    for (const watch of state.watchers) {
+      armed.push(await assignWatcher(context, {
+        watch, scope: { kind: "project", projectRoot: state.projectRoot }, assignedById: "operator", allowMultiple: true, source: "crew",
+      }));
+    }
+    const keep = new Set(armed.map((assignment) => assignment.id));
+    const { assignments } = await requestRoleJson<{ assignments: WatcherAssignment[] }>(context, "/v1/roles/assignments?roleId=watcher&limit=500");
+    const root = realpathSync(state.projectRoot);
+    const stopped = assignments.filter((assignment) => assignment.metadata?.source === "crew" && assignment.scope.projectRoot === root && !keep.has(assignment.id));
+    for (const assignment of stopped) {
+      await requestRoleJson(context, `/v1/roles/assignments/${encodeURIComponent(assignment.id)}/revoke`, { revokedById: "operator" });
+    }
+    context.output.writeValue({ armed, stopped }, () => [
+      ...armed.map((assignment) => assignment.metadata?.watch ? formatWatch({ ...assignment.metadata.watch, assignmentId: assignment.id }) : assignment.id),
+      ...stopped.map((assignment) => `stopped   ${assignment.agentId} · ${assignment.id}`),
+      ...(armed.length + stopped.length ? [] : [`No watchers in ${state.projectPath}. Add a \`watchers\` list (docs/crew.md).`]),
+    ].join("\n"));
   }
 }

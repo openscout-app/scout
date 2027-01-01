@@ -21,25 +21,26 @@ import type {
   TranscriptSource,
   ParsedTailEvents,
 } from "./types.js";
+import {
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  TAIL_METADATA_CACHE_LIMIT,
+} from "./lifecycle-policy.js";
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
+import { promptHeadline } from "@openscout/agent-sessions";
 import { oneLine } from "./tool-format.js";
 import {
   visitAppendedLines,
   visitHeadLines,
-  walkRecentFiles,
+  walkRecentFilesAsync,
   type FollowPoint,
   type TranscriptFileStat,
 } from "./transcript-files.js";
 
 const SOURCE_NAME = "grok";
 const MAX_SUMMARY_LEN = 200;
-const DEFAULT_HOT_DISCOVERY_WINDOW_MS = 10 * 60 * 1000;
-const DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DEEP_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_HOT_DISCOVERY_LIMIT = 64;
-const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 160;
-const DEFAULT_DEEP_DISCOVERY_LIMIT = 160;
 const HEAD_READ_BYTES = 256 * 1024;
-const METADATA_CACHE_LIMIT = 512;
+const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 const TOOL_CALL_MATCH_WINDOW_MS = 10_000;
 const TOOL_CALL_INDEX_CACHE_LIMIT = 64;
 
@@ -103,32 +104,12 @@ function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata
   return metadata;
 }
 
-function readPositiveIntEnv(names: string[], fallback: number): number {
-  for (const name of names) {
-    const raw = Number.parseInt(process.env[name] ?? "", 10);
-    if (Number.isFinite(raw) && raw > 0) return raw;
-  }
-  return fallback;
-}
-
-function discoveryWindowMs(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_WINDOW_MS
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_WINDOW_MS
-      : DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_WINDOW_MS`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_WINDOW_MS"], fallback);
+function discoveryCutoffMs(scope: TailDiscoveryScope): number {
+  return resolveTailDiscoveryCutoffMs(scope);
 }
 
 function discoveryLimit(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_LIMIT
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_LIMIT
-      : DEFAULT_SHALLOW_DISCOVERY_LIMIT;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_LIMIT`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_LIMIT"], fallback);
+  return resolveTailDiscoveryLimit(scope);
 }
 
 function grokSessionRoots(): string[] {
@@ -248,18 +229,11 @@ function readGrokMetadata(file: TranscriptFileStat): TranscriptMetadata {
   return rememberMetadata(file, { cwd, sessionId, modelId, title });
 }
 
-function walkRecentGrokEventFiles(
-  root: string,
-  scope: TailDiscoveryScope,
-): TranscriptFileStat[] {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
-  return walkRecentFiles(root, cutoff, (name) => name === "events.jsonl");
-}
-
-function discoverGrokTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
+async function discoverGrokTranscripts(scope: TailDiscoveryScope): Promise<DiscoveredTranscript[]> {
+  const cutoff = discoveryCutoffMs(scope);
   const byPath = new Map<string, TranscriptFileStat>();
   for (const root of grokSessionRoots()) {
-    for (const file of walkRecentGrokEventFiles(root, scope)) {
+    for (const file of await walkRecentFilesAsync(root, cutoff, (name) => name === "events.jsonl")) {
       const existing = byPath.get(file.path);
       if (!existing || file.mtimeMs > existing.mtimeMs) byPath.set(file.path, file);
     }
@@ -677,6 +651,7 @@ function parseGrokLine(line: string, ctx: TailContext): ParsedTailEvents {
     raw: enriched,
   };
   if (message) {
+    const prompt = message.kind === "user" ? classifyHarnessPrompt(SOURCE_NAME, message.text) : null;
     const reply: TailEvent = {
       id: `${SOURCE_NAME}:${sessionId}:${ctx.lineOffset}`,
       ts: eventTs,
@@ -688,7 +663,8 @@ function parseGrokLine(line: string, ctx: TailContext): ParsedTailEvents {
       cwd,
       harness: ctx.process.harness,
       kind: message.kind,
-      summary: clip(message.text),
+      summary: clip(prompt ? promptHeadline(prompt) : message.text),
+      ...(prompt ? { prompt } : {}),
       raw: { ...enriched, text: message.text },
     };
     return type === "turn_ended" ? [reply, lifecycle] : reply;
@@ -702,7 +678,7 @@ export const GrokSource: TranscriptSource<ParsedTailEvents> = {
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverGrokProcesses();
   },
-  discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
+  discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): Promise<DiscoveredTranscript[]> {
     return discoverGrokTranscripts(scope);
   },
   parseLine(line: string, ctx: TailContext): ParsedTailEvents {

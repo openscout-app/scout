@@ -138,4 +138,32 @@ describe("Scout composer route operator", () => {
       end: 4,
     }]);
   });
+
+  test("parses canonical <nodeId>/<harness>/<sessionId> refs and host-qualified session routes", () => {
+    expect(parseScoutComposerRouteTarget("build-host-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38")).toEqual({
+      kind: "session_id",
+      sessionId: "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      harness: "claude",
+      host: "build-host-openscout",
+      value: "session:claude:5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38@build-host-openscout",
+    });
+    expect(parseScoutComposerRouteTarget("session:build-host/codex/thread-123")).toEqual({
+      kind: "session_id",
+      sessionId: "thread-123",
+      harness: "codex",
+      host: "build-host",
+      value: "session:codex:thread-123@build-host",
+    });
+    expect(parseScoutComposerRouteTarget("session:claude:abc-123@build-host.local.")).toEqual({
+      kind: "session_id",
+      sessionId: "abc-123",
+      harness: "claude",
+      host: "build-host",
+      value: "session:claude:abc-123@build-host",
+    });
+    // Never misparse filesystem paths or 2-segment repo slugs as session refs.
+    expect(parseScoutComposerRouteTarget("/Users/dev/claude/abc")?.kind).not.toBe("session_id");
+    expect(parseScoutComposerRouteTarget("./node/claude/abc")?.kind).not.toBe("session_id");
+    expect(parseScoutComposerRouteTarget("openscout-app/scout")?.kind).not.toBe("session_id");
+  });
 });

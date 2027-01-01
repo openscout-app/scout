@@ -347,4 +347,123 @@ describe("unified MCP search tool", () => {
       await server.close();
     }
   });
+
+  test("discovers remote observed sessions across answering mesh hosts, parses 'on <host>' queries, and keeps title + headline searchable", async () => {
+    const now = Date.now();
+    const radarCalls: Array<string | undefined> = [];
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/tmp/repo",
+      dependencies: {
+        resolveBrokerUrl: () => "http://127.0.0.1:9",
+        resolveSenderId: async () => "agent.caller",
+        searchAgents: async () => [
+          {
+            agentId: "old-site-worker.remote-box",
+            label: "@old-site-worker",
+            defaultLabel: "@old-site-worker",
+            displayName: "Old Site Worker",
+            handle: "old-site-worker",
+            selector: "@old-site-worker",
+            defaultSelector: "@old-site-worker",
+            state: "offline",
+            registrationKind: "broker",
+            routable: false,
+            harness: "codex",
+            model: "gpt-6.3-astra",
+            workspace: "main",
+            node: "remote-box",
+            projectRoot: "/Users/dev/site",
+            transport: "codex_app_server",
+            sessionId: null,
+          },
+        ],
+        loadMeshOverview: async () => ({
+          howTo: "Use ask with on and projectPath.",
+          machines: [
+            {
+              host: "remote-box",
+              nodeId: "remote-box-openscout",
+              nodeName: "remote-box.local",
+              local: false,
+              reach: "answering",
+              activity: { agents: 1, working: 1, liveSessions: 1, runningWork: 0 },
+              projects: {
+                total: 1,
+                truncated: false,
+                items: [{ name: "site", root: "/Users/dev/site", agents: 0, liveSessions: 1 }],
+              },
+              startWork: "scout ask --on remote-box --project /Users/dev/site --harness claude",
+            },
+          ],
+        }),
+        readSessionRadar: async (input) => {
+          radarCalls.push(input.on);
+          if (input.on === "remote-box") {
+            return {
+              schema: OBSERVED_SESSION_RADAR_SCHEMA,
+              nodeId: "remote-box-openscout",
+              scannedAt: now,
+              availability: "available" as const,
+              totalMatched: 1,
+              truncated: false,
+              sessions: [
+                {
+                  identity: { nodeId: "remote-box-openscout", harness: "claude", nativeSessionId: "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38" },
+                  links: [],
+                  title: "Marketing website redesign",
+                  cwd: "/Users/dev/site",
+                  repoName: "site",
+                  branch: "feat/landing",
+                  activity: { state: "working", lastActivityAt: now - 30_000, ageSeconds: 30, activeTool: null },
+                  headline: "Updated hero palette to cream and navy",
+                  changedFileCount: 5,
+                  hasBlocker: false,
+                  goal: "Redesign website landing page",
+                  files: ["src/app/page.tsx"],
+                  model: "claude-opus-4-6",
+                },
+              ],
+            };
+          }
+          return {
+            schema: OBSERVED_SESSION_RADAR_SCHEMA,
+            nodeId: "local-box-openscout",
+            scannedAt: now,
+            availability: "available" as const,
+            totalMatched: 0,
+            truncated: false,
+            sessions: [],
+          };
+        },
+      },
+    });
+
+    const client = new Client({ name: "fleet-search-test", version: "1.0.0" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(b), client.connect(a)]);
+    try {
+      // Natural "website on remote-box" finds the remote observed session in one call,
+      // matches `row.title` even when `row.headline` is different, and ranks the live
+      // session ahead of the dead offline agent card.
+      const res = await client.callTool({
+        name: "search",
+        arguments: { query: "website on remote-box" },
+      });
+      expect(res.isError).toBeFalsy();
+      const data = res.structuredContent as any;
+      expect(radarCalls).toContain("remote-box");
+      expect(data.results[0]).toMatchObject({
+        kind: "session",
+        address: "remote-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+        displayName: "Marketing website redesign",
+        state: "working",
+        routable: true,
+      });
+      expect(data.results[0].detail).toContain("Updated hero palette to cream and navy");
+      expect(data.results[0].detail).toContain('session="fork"');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });

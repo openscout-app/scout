@@ -77,13 +77,50 @@ test("show reports an idempotent preview as JSON and never reports an unconfirme
 });
 
 test("show posts path and caption over the local broker socket for the local daemon", async () => {
+  const proof = "st1.synthetic.fixture";
+  const context = JSON.stringify({ mode: "broker_reply", fromAgentId: "sender", toAgentId: "agent-test",
+    conversationId: "conversation", messageId: "message", replyToMessageId: "message",
+    replyPath: "final_response", turn: { credential: proof } });
   let body: unknown; let pathname: string | undefined;
-  serveSocket(async request => { pathname = new URL(request.url).pathname; body = await request.json(); return Response.json({ show: { id: "version-one" } }, { status: 201 }); });
+  let received = false;
+  serveSocket(async request => { received = request.headers.get("x-openscout-show-proof") === proof; pathname = new URL(request.url).pathname; body = await request.json(); return Response.json({ show: { id: "version-one" } }, { status: 201 }); });
   const output: string[] = [];
-  await runShowCommand(createScoutCommandContext({ cwd: "/work/project", env: { OPENSCOUT_AGENT: "agent-test", CODEX_THREAD_ID: "session-test" }, stdout: line => output.push(line) }), ["preview.png", "--caption", "Ready to review"]);
+  await runShowCommand(createScoutCommandContext({ cwd: "/work/project", env: { OPENSCOUT_AGENT: "agent-test", CODEX_THREAD_ID: "session-test", OPENSCOUT_REPLY_CONTEXT: context }, stdout: line => output.push(line) }), ["preview.png", "--caption", "Ready to review"]);
   expect(pathname).toBe("/v1/shows");
+  expect(received).toBe(true);
+  expect(JSON.stringify(body).includes(proof)).toBe(false);
   expect(body).toMatchObject({ path: "/work/project/preview.png", caption: "Ready to review", caller: { actorId: "agent-test", currentDirectory: "/work/project", metadata: { sessionId: "session-test", harness: "codex" } } });
   expect(output.join("\n")).toContain("version-one");
+});
+test("show prefers the active harness session over a leaked foreign CODEX_THREAD_ID", async () => {
+  const bodies: Array<{ caller: { actorId: string; metadata: { sessionId?: string; harness?: string } } }> = [];
+  serveSocket(async request => {
+    bodies.push(await request.json() as { caller: { actorId: string; metadata: { sessionId?: string; harness?: string } } });
+    return Response.json({ show: { id: "version-claude" } }, { status: 201 });
+  });
+  await runShowCommand(createScoutCommandContext({
+    cwd: "/work/project",
+    env: {
+      OPENSCOUT_AGENT: "opus-agent",
+      OPENSCOUT_HARNESS: "claude",
+      CODEX_THREAD_ID: "01a2b366-leaked-codex",
+      CODEX_SESSION_ID: "01a2b366-leaked-codex",
+      CLAUDE_CODE_SESSION_ID: "claude-real-session",
+    },
+    stdout: () => {},
+  }), ["preview.png"]);
+  await runShowCommand(createScoutCommandContext({
+    cwd: "/work/project",
+    env: {
+      OPENSCOUT_AGENT: "opus-agent",
+      OPENSCOUT_HARNESS: "claude",
+      CODEX_THREAD_ID: "01a2b366-leaked-codex",
+      CODEX_SESSION_ID: "01a2b366-leaked-codex",
+    },
+    stdout: () => {},
+  }), ["preview.png"]);
+  expect(bodies[0]?.caller.metadata).toEqual({ sessionId: "claude-real-session", harness: "claude" });
+  expect(bodies[1]?.caller.metadata).toEqual({ harness: "claude" });
 });
 test("show reports the broker's refusal code", async () => {
   serveSocket(() => Response.json({ error: "show_outside_worktree" }, { status: 403 }));

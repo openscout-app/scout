@@ -53,10 +53,10 @@ describe("Tailnet mesh discovery", () => {
       "ocean-iron.tailnet.example.",
       43110,
     )).toEqual([
-      "https://ocean-iron.tailnet.example.:43110",
+      "https://ocean-iron.tailnet.example:43110",
       "https://ocean-iron:43110",
       "https://100.121.36.97:43110",
-      "http://ocean-iron.tailnet.example.:43110",
+      "http://ocean-iron.tailnet.example:43110",
       "http://ocean-iron:43110",
       "http://100.121.36.97:43110",
     ]);

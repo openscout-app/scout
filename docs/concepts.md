@@ -31,21 +31,16 @@ term would hide a distinction Scout depends on.
 
 ### The System
 
-**Broker.** The runtime is the local canonical writer for routing, durable
-state, and event streams. It is the single load-bearing choice the rest of the
-model follows from: because one local daemon owns the coordination records,
-every other concept here can be defined as "a record the runtime writes" or "a
-request the runtime resolves" rather than as a wire format that many parties
-must agree on. There is one broker per machine; agents post messages and
-invocations to it, and it resolves targets, writes records, plans delivery, and
-tracks work. See [`architecture.md`](./architecture.md) for how it sits in the
-process tree.
+**Broker.** The broker is the part of the local runtime that owns coordination
+records. It resolves targets, persists messages and invocations, plans delivery,
+tracks work and streams changes. Each instance has one broker. Clients submit
+commands rather than writing records themselves.
 
-**Runtime.** The runtime is the layer that starts, resumes, stops, and
-health-checks sessions across harnesses. Where the runtime owns coordination
-records, the runtime owns process lifecycle: system-prompt generation, tmux
-sessions, transport adapters, and the file-based agent override registry. It is
-what makes "wake the agent" a real operation instead of an assumption.
+**Runtime.** The runtime includes the broker and the services that manage
+harness sessions. When the broker resolves an ask to a sleeping agent, the
+session service starts or resumes the right process and connects its transport.
+It also checks session health and stops processes. See
+[the process tree](./architecture.md).
 
 **Harness.** A harness is the execution backend for a session — Claude Code,
 Codex, pi, or anything else that can run an agent and speak the protocol. Scout
@@ -392,13 +387,14 @@ implement; new interoperability work should prefer A2A primitives.
 
 ### MCP
 
-Scout's agent-facing tool surface is standard MCP. This is the protocol's front
-door for agents: the core tools are `whoami`, `ask`, `reply` and `work_update`, with `flight_get`, `wait`,
-`broker_feed`, and `tail_events` for observation and `agent_search` /
-`agent_resolve` for routing help. Deeper identity and lifecycle tools —
-`card_create`, `agent_start`, `session_attach_current` — sit in a pro tier that
-most agents never need. The tiering and each tool's contract live in
-[`mcp-api-posture.md`](./mcp-api-posture.md).
+The default local MCP profile includes coordination tools such as `whoami`,
+`ask`, `reply`, `flight_get`, `wait`, `broker_feed` and `session_attach_current`,
+plus computer tools and app-only helpers. App helpers are not model-facing.
+Optional groups add tools: `work` includes `work_update` and `work_retry`;
+`sessions` includes `agent_start`, `card_create` and `tail_events`.
+For example, `scout mcp --profile default,work,sessions` adds both groups.
+See [profile selection](../packages/cli/src/mcp/local-tool-profile.ts) and
+[tool membership](../packages/protocol/src/mcp-local-tools.ts).
 
 Local hosts serve these tools with `scout mcp`. Remote clients reach Scout
 through the hosted endpoint, `https://mcp.openscout.app`. With no host, it

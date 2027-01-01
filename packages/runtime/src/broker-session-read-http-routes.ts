@@ -2,6 +2,8 @@
 import { performance } from "node:perf_hooks";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
 import { readSessionCausalGraph } from "./broker-session-graph-read.js";
+import { tailDiscoveryRevision } from "./tail/service.js";
+import { serveTailPage } from "./tail/page-stream.js";
 import { serveTailSseStream } from "./tail/sse-stream.js";
 import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
 import { readProviderQuotas, summarizeLocalHarnessReadiness } from "./broker-provider-quota-read.js";
@@ -13,13 +15,13 @@ import {
   readRequestBody,
   serverTimingHeader,
 } from "./broker-http-helpers.js";
-import { parseTailRecentFilters } from "./broker-repo-tail-service.js";
+import { parseTailLimit, parseTailRecentFilters } from "./broker-repo-tail-service.js";
 import type { DiscoverySnapshot, TailDiscoveryOptions, TailDiscoveryScope } from "./tail/types.js";
 import { TAIL_SESSION_USAGE_MAX_REFS } from "./tail/session-usage.js";
 import type { BrokerRouteContext } from "./broker-http-route-context.js";
 import { badRequest } from "./broker-http-route-helpers.js";
 
-const tailDiscoveryScopes = new Set<TailDiscoveryScope>(["hot", "shallow", "deep"]);
+const tailDiscoveryScopes = new Set<TailDiscoveryScope>(["hot", "shallow", "deep", "all"]);
 
 function parseTailDiscoveryScope(value: string | null): TailDiscoveryScope | undefined {
   const normalized = value?.trim();
@@ -154,10 +156,34 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     return true;
   }
 
-  if (method === "GET" && url.pathname === "/v1/tail/discover") {
-    const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+  const sessionProjection = url.searchParams.get("projection") === "sessions";
+  const transport = request.transportContext;
+  const localReader = transport && ["loopback", "unix-socket"].includes(transport.transport)
+    && !transport.peer && !transport.guest && !transport.scoped && request.headers["x-openscout-forwarded-node-id"] === undefined
+    && (!transport.principal || ["local_process", "local_operator"].includes(transport.principal.kind));
+  if (sessionProjection && (url.pathname === "/v1/tail/recent" || url.pathname === "/v1/tail/stream")) {
+    if (!localReader) {
+      json(response, 403, { error: "local_session_projection_only" });
+      return true;
+    }
+  }
+
+  // Only the unfiltered local inventory can use this token. The owner
+  // stamps the exact snapshot it returned and the authority on its titles.
+  const observe = localReader && request.headers["x-scout-observe-discovery"] === "1";
+  function discoveryRevision(snapshot?: DiscoverySnapshot) {
+    const current = tailDiscoveryRevision(snapshot);
+    if (!current || !sessionNameService) return current;
+    const names = sessionNameService.revision();
+    return names ? current + "." + names : null;
+  }
+
+  if (method === "GET" && (url.pathname === "/v1/tail/discover" || url.pathname === "/v1/mesh/tail/discover")) {
+    const isMeshRead = url.pathname === "/v1/mesh/tail/discover";
+    const force = !isMeshRead && (url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true");
     const scope = parseTailDiscoveryScope(url.searchParams.get("scope"));
-    const limit = parseTailDiscoveryLimit(url.searchParams.get("limit"));
+    const parsedLimit = parseTailDiscoveryLimit(url.searchParams.get("limit"));
+    const limit = isMeshRead ? Math.min(parsedLimit ?? 500, 500) : parsedLimit;
     const start = performance.now();
     const discoveryOptions: TailDiscoveryOptions = {
       force,
@@ -166,17 +192,21 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     };
     const timingDesc = [scope, limit ? `limit-${limit}` : null].filter(Boolean).join("-");
     const parentChainParam = url.searchParams.get("parentChain")?.trim().toLowerCase();
+    const snapshot = await getTailDiscovery(discoveryOptions);
+    const revision = observe && !isMeshRead && !url.search ? discoveryRevision(snapshot) : null;
     const shaped = trimTailDiscoverySnapshot(
-      shapeTailDiscoverySnapshot(await getTailDiscovery(discoveryOptions), {
-        includeParentChain: !(parentChainParam === "0" || parentChainParam === "false"),
-        pid: parseTailDiscoveryPid(url.searchParams.get("pid")),
+      shapeTailDiscoverySnapshot(snapshot, {
+        includeParentChain: !isMeshRead && !(parentChainParam === "0" || parentChainParam === "false"),
+        pid: isMeshRead ? undefined : parseTailDiscoveryPid(url.searchParams.get("pid")),
       }),
       limit,
     );
-    const payload = sessionNameService
+    const named = sessionNameService
       ? { ...shaped, transcripts: sessionNameService.applyToTranscripts(shaped.transcripts) }
       : shaped;
+    const payload = isMeshRead ? redactSecretsDeep(named) : named;
     jsonWithHeaders(response, 200, payload, {
+      ...(revision ? { "X-Scout-Discovery-Revision": revision } : {}),
       "Server-Timing": serverTimingHeader([{
         name: force ? "tail-discover-force" : "tail-discover",
         dur: performance.now() - start,
@@ -241,16 +271,40 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     return true;
   }
 
+  if (method === "POST" && url.pathname === "/v1/tail/files") {
+    if (!ctx.services.fileStream) json(response, 503, { error: "file_stream_unavailable" });
+    else await ctx.services.fileStream(request, response, false);
+    return true;
+  }
+  if (method === "POST" && url.pathname === "/v1/mesh/tail/files") {
+    if (!ctx.services.fileStream) json(response, 503, { error: "file_stream_unavailable" });
+    else await ctx.services.fileStream(request, response, true);
+    return true;
+  }
+
   if (method === "GET" && url.pathname === "/v1/tail/recent") {
     try { parseTailRecentFilters(url); } catch { json(response, 400, { error: "invalid_tail_filters" }); return true; }
     const requestedNodeId = url.searchParams.get("nodeId")?.trim();
-    if (requestedNodeId && requestedNodeId !== nodeId) {
+    if (!sessionProjection && requestedNodeId && requestedNodeId !== nodeId) {
       if (!proxyRemoteTailRecent) {
         json(response, 503, { error: "remote_tail_unavailable" });
         return true;
       }
       const proxied = await proxyRemoteTailRecent(requestedNodeId, url);
       json(response, proxied.status, proxied.body);
+      return true;
+    }
+    if (sessionProjection) {
+      // This projection has a single scope: the complete local tail. Never
+      // answer a restricted query with the unfiltered page.
+      const allowed = new Set(["limit", "transcripts", "projection", "wait"]);
+      if ([...url.searchParams.keys()].some(key => !allowed.has(key))
+        || !["1", "true"].includes(url.searchParams.get("transcripts") ?? "")) {
+        json(response, 400, { error: "invalid_session_projection" });
+        return true;
+      }
+      const page = await brokerRepoTailService.sessions.read(parseTailLimit(url), url.searchParams.get("wait") === "1");
+      jsonWithHeaders(response, 200, page, { "cache-control": "no-store" });
       return true;
     }
     const result = await brokerRepoTailService.readTailRecentPayloadWithTiming(url);
@@ -279,7 +333,22 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
   }
 
   if (method === "GET" && url.pathname === "/v1/tail/stream") {
-    serveTailSseStream({ request, response, url });
+    if (sessionProjection && url.searchParams.get("format") === "page") {
+      const allowed = new Set(["limit", "projection", "format"]);
+      if ([...url.searchParams.keys()].some(key => !allowed.has(key))) {
+        json(response, 400, { error: "invalid_session_projection" });
+        return true;
+      }
+      serveTailPage(request, response, brokerRepoTailService.sessions, parseTailLimit(url));
+      return true;
+    }
+    serveTailSseStream({
+      request, response, url,
+      sessions: sessionProjection ? brokerRepoTailService.sessions : undefined,
+      discovery: observe && sessionProjection && [...url.searchParams.keys()].every(
+        key => ["projection", "limit", "since", "sinceEpoch"].includes(key),
+      ) ? discoveryRevision : undefined,
+    });
     return true;
   }
 

@@ -37,7 +37,7 @@ import {
   type MetadataMap,
 } from "@openscout/protocol";
 
-import { db } from "./internal/db.ts";
+import { db, spineDb } from "./internal/db.ts";
 import {
   configuredOperatorActorIds,
   conversationIdAliases,
@@ -515,6 +515,12 @@ export function queryFlights(opts?: {
 }
 
 export function queryFlightRecordById(id: string): FlightRecord | null {
+  const spine = spineDb();
+  if (spine) {
+    const row = spine.prepare("SELECT data_json FROM flight WHERE id = ? LIMIT 1").get(id) as { data_json: string } | null;
+    return row ? parseJson<FlightRecord | null>(row.data_json, null) : null;
+  }
+
   const row = db().prepare(
     `SELECT
        flight_id AS id,
@@ -608,6 +614,11 @@ const DURABLE_INVOCATION_SELECT_SQL = `SELECT
 export function queryInvocationById(id: string): InvocationRequest | null {
   const trimmed = id.trim();
   if (!trimmed) return null;
+  const spine = spineDb();
+  if (spine) {
+    const row = spine.prepare("SELECT data_json FROM invocation WHERE id = ? LIMIT 1").get(trimmed) as { data_json: string } | null;
+    return row ? parseJson<InvocationRequest | null>(row.data_json, null) : null;
+  }
   const row = db().prepare(
     `${DURABLE_INVOCATION_SELECT_SQL}
      WHERE inv.id = ?
@@ -624,6 +635,21 @@ export function queryInvocations(opts: {
     ? conversationIdAliases(opts.conversationId)
     : [];
   if (conversationIds.length === 0) return [];
+  const spine = spineDb();
+  if (spine) {
+    const rows = spine.prepare(
+      `SELECT data_json
+       FROM invocation
+       WHERE conversation_id IN (${sqlPlaceholders(conversationIds.length)})
+         ${opts.targetAgentId ? "AND target_actor_id = ?" : ""}
+       ORDER BY created_at DESC, id DESC
+       LIMIT 200`,
+    ).all(...conversationIds, ...(opts.targetAgentId ? [opts.targetAgentId] : [])) as Array<{ data_json: string }>;
+    return rows
+      .map((row) => parseJson<InvocationRequest | null>(row.data_json, null))
+      .filter((inv): inv is InvocationRequest => inv !== null)
+      .reverse();
+  }
   // Newest-first LIMIT so the overlay window tracks the rotation boundary —
   // the broker's hot set already covers the oldest rows' successors, while an
   // ASC LIMIT would pin the overlay to the oldest 200 forever.
@@ -645,6 +671,22 @@ export function queryFlightRecords(opts: {
     ? conversationIdAliases(opts.conversationId)
     : [];
   if (conversationIds.length === 0) return [];
+  const spine = spineDb();
+  if (spine) {
+    const rows = spine.prepare(
+      `SELECT f.data_json
+       FROM flight f
+       JOIN invocation i ON i.id = f.invocation_id
+       WHERE i.conversation_id IN (${sqlPlaceholders(conversationIds.length)})
+         ${opts.targetAgentId ? "AND f.target_actor_id = ?" : ""}
+       ORDER BY COALESCE(f.started_at, i.created_at, 0) DESC, f.id DESC
+       LIMIT 200`,
+    ).all(...conversationIds, ...(opts.targetAgentId ? [opts.targetAgentId] : [])) as Array<{ data_json: string }>;
+    return rows
+      .map((row) => parseJson<FlightRecord | null>(row.data_json, null))
+      .filter((flight): flight is FlightRecord => flight !== null)
+      .reverse();
+  }
   const rows = db().prepare(
     `${DURABLE_INVOCATION_SELECT_SQL}
      WHERE inv.flight_id IS NOT NULL
@@ -669,6 +711,21 @@ export function queryFlightRecords(opts: {
 function harnessSessionIdForEndpoint(
   by: { endpointId: string } | { sessionId: string },
 ): string | null {
+  const spine = spineDb();
+  if (spine) {
+    const row = ("endpointId" in by
+      ? spine.prepare(`SELECT data_json FROM endpoint WHERE id = ? LIMIT 1`).get(by.endpointId)
+      : spine.prepare(
+        `SELECT data_json FROM endpoint
+         WHERE json_extract(data_json, '$.sessionId') = ? OR actor_id = ?
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      ).get(by.sessionId, by.sessionId)) as { data_json: string } | null;
+    if (!row) return null;
+    const ep = parseJson<{ transport?: string | null; sessionId?: string | null; metadata?: Record<string, unknown> } | null>(row.data_json, null);
+    if (!ep) return null;
+    return resolveHarnessSessionId(ep.transport ?? null, ep.sessionId ?? null, ep.metadata ?? {});
+  }
   const row = ("endpointId" in by
     ? db().prepare(
       `SELECT transport, session_id, metadata_json FROM agent_endpoints WHERE id = ? LIMIT 1`,
@@ -709,48 +766,136 @@ export function queryFollowTarget(opts: {
     harnessSessionId: null,
   };
 
+  const spine = spineDb();
+
   // A ticket link can arrive before its flight/session exists. Resolve its
   // latest invocation on every read rather than borrowing a chat's session.
   if (target.workId && !target.flightId && !target.invocationId) {
-    const invocation = db().prepare(
-      `SELECT id FROM invocations WHERE collaboration_record_id = ?
-       ORDER BY ${sqlTimestampMsExpression("created_at")} DESC, id DESC LIMIT 1`,
-    ).get(target.workId) as { id: string } | null;
-    target.invocationId = invocation?.id ?? null;
+    if (spine) {
+      const invocation = spine.prepare(
+        `SELECT id FROM invocation
+         WHERE json_extract(data_json, '$.collaborationRecordId') = ?
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+      ).get(target.workId) as { id: string } | null;
+      target.invocationId = invocation?.id ?? null;
+    } else {
+      const invocation = db().prepare(
+        `SELECT id FROM invocations WHERE collaboration_record_id = ?
+         ORDER BY ${sqlTimestampMsExpression("created_at")} DESC, id DESC LIMIT 1`,
+      ).get(target.workId) as { id: string } | null;
+      target.invocationId = invocation?.id ?? null;
+    }
   }
 
   if (target.flightId || target.invocationId) {
-    const where = target.flightId ? "inv.flight_id = ?" : "inv.id = ?";
-    const param = target.flightId ?? target.invocationId ?? "";
-    const row = db().prepare(
-      `SELECT
-         inv.flight_id AS flight_id,
-         inv.id AS invocation_id,
-         inv.conversation_id,
-         inv.collaboration_record_id,
-         inv.target_agent_id,
-         inv.flight_metadata_json
-       FROM invocations inv
-       WHERE ${where}
-       LIMIT 1`,
-    ).get(param) as {
-      flight_id: string | null;
-      invocation_id: string;
-      conversation_id: string | null;
-      collaboration_record_id: string | null;
-      target_agent_id: string | null;
-      flight_metadata_json: string | null;
-    } | null;
+    let resolvedFlightId: string | null = null;
+    let resolvedInvocationId: string | null = null;
+    let resolvedConversationId: string | null = null;
+    let resolvedWorkId: string | null = null;
+    let resolvedTargetAgentId: string | null = null;
+    let resolvedFlightMetadata: Record<string, unknown> = {};
 
-    if (row) {
-      target.flightId = target.flightId ?? row.flight_id;
-      target.invocationId = target.invocationId ?? row.invocation_id;
-      target.conversationId = target.conversationId ?? row.conversation_id;
-      target.workId = target.workId ?? row.collaboration_record_id;
-      target.targetAgentId = target.targetAgentId ?? row.target_agent_id;
-      const lastTrace = flightSessionTrace(
-        parseJson<Record<string, unknown>>(row.flight_metadata_json, {}),
-      ).at(-1);
+    if (spine) {
+      if (target.flightId) {
+        const fRow = spine.prepare(
+          `SELECT f.id, f.invocation_id, f.target_actor_id, f.data_json,
+                  i.conversation_id,
+                  json_extract(i.data_json, '$.collaborationRecordId') AS collaboration_record_id,
+                  i.target_actor_id AS inv_target_actor_id
+           FROM flight f
+           LEFT JOIN invocation i ON i.id = f.invocation_id
+           WHERE f.id = ? LIMIT 1`,
+        ).get(target.flightId) as {
+          id: string;
+          invocation_id: string | null;
+          target_actor_id: string | null;
+          data_json: string;
+          conversation_id: string | null;
+          collaboration_record_id: string | null;
+          inv_target_actor_id: string | null;
+        } | null;
+        if (fRow) {
+          const parsedFlight = parseJson<{ metadata?: Record<string, unknown> } | null>(fRow.data_json, null);
+          resolvedFlightId = fRow.id;
+          resolvedInvocationId = fRow.invocation_id;
+          resolvedConversationId = fRow.conversation_id;
+          resolvedWorkId = fRow.collaboration_record_id;
+          resolvedTargetAgentId = fRow.target_actor_id ?? fRow.inv_target_actor_id;
+          resolvedFlightMetadata = parsedFlight?.metadata ?? {};
+        }
+      } else if (target.invocationId) {
+        const iRow = spine.prepare(
+          `SELECT i.id, i.conversation_id,
+                  json_extract(i.data_json, '$.collaborationRecordId') AS collaboration_record_id,
+                  i.target_actor_id,
+                  f.id AS flight_id, f.data_json AS flight_data_json
+           FROM invocation i
+           LEFT JOIN flight f ON f.id = (
+             SELECT f2.id FROM flight f2
+             WHERE f2.invocation_id = i.id
+             ORDER BY COALESCE(f2.started_at, f2.updated_at, 0) DESC, f2.id DESC
+             LIMIT 1
+           )
+           WHERE i.id = ? LIMIT 1`,
+        ).get(target.invocationId) as {
+          id: string;
+          conversation_id: string | null;
+          collaboration_record_id: string | null;
+          target_actor_id: string | null;
+          flight_id: string | null;
+          flight_data_json: string | null;
+        } | null;
+        if (iRow) {
+          const parsedFlight = iRow.flight_data_json
+            ? parseJson<{ metadata?: Record<string, unknown> } | null>(iRow.flight_data_json, null)
+            : null;
+          resolvedFlightId = iRow.flight_id;
+          resolvedInvocationId = iRow.id;
+          resolvedConversationId = iRow.conversation_id;
+          resolvedWorkId = iRow.collaboration_record_id;
+          resolvedTargetAgentId = iRow.target_actor_id;
+          resolvedFlightMetadata = parsedFlight?.metadata ?? {};
+        }
+      }
+    } else {
+      const where = target.flightId ? "inv.flight_id = ?" : "inv.id = ?";
+      const param = target.flightId ?? target.invocationId ?? "";
+      const row = db().prepare(
+        `SELECT
+           inv.flight_id AS flight_id,
+           inv.id AS invocation_id,
+           inv.conversation_id,
+           inv.collaboration_record_id,
+           inv.target_agent_id,
+           inv.flight_metadata_json
+         FROM invocations inv
+         WHERE ${where}
+         LIMIT 1`,
+      ).get(param) as {
+        flight_id: string | null;
+        invocation_id: string;
+        conversation_id: string | null;
+        collaboration_record_id: string | null;
+        target_agent_id: string | null;
+        flight_metadata_json: string | null;
+      } | null;
+      if (row) {
+        resolvedFlightId = row.flight_id;
+        resolvedInvocationId = row.invocation_id;
+        resolvedConversationId = row.conversation_id;
+        resolvedWorkId = row.collaboration_record_id;
+        resolvedTargetAgentId = row.target_agent_id;
+        resolvedFlightMetadata = parseJson<Record<string, unknown>>(row.flight_metadata_json, {});
+      }
+    }
+
+    if (resolvedFlightId || resolvedInvocationId) {
+      target.flightId = target.flightId ?? resolvedFlightId;
+      target.invocationId = target.invocationId ?? resolvedInvocationId;
+      target.conversationId = target.conversationId ?? resolvedConversationId;
+      target.workId = target.workId ?? resolvedWorkId;
+      target.targetAgentId = target.targetAgentId ?? resolvedTargetAgentId;
+      const lastTrace = flightSessionTrace(resolvedFlightMetadata).at(-1);
       target.sessionId = lastTrace?.sessionId
         ?? target.sessionId;
       // A queued task may not have a session yet. Never borrow the agent's

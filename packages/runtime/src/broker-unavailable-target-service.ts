@@ -21,6 +21,7 @@ import {
   latestEndpointForAgent,
 } from "./broker-endpoint-selection.js";
 import { isA2AHttpEndpoint } from "./a2a-http-endpoint.js";
+import { isCloudAgentEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import { isBrokerRunnableLocalAgentTransport, isDirectLocalAgentTransport } from "./local-agent-transports.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
@@ -40,7 +41,8 @@ export function localEndpointSupportsQueue(
   if (isExternalSessionEndpoint(endpoint)) return endpoint.transport === "mcp_poll";
   return isBrokerRunnableLocalAgentTransport(endpoint.transport)
     || endpoint.transport === "pairing_bridge"
-    || isA2AHttpEndpoint(endpoint);
+    || isA2AHttpEndpoint(endpoint)
+    || isCloudAgentEndpoint(endpoint);
 }
 
 type BrokerUnavailableTargetServiceDeps = {

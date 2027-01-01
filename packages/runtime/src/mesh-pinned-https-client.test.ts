@@ -1,11 +1,10 @@
 import { createServer as createHttpsServer } from "node:https";
 import { createServer } from "node:net";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, test } from "bun:test";
 
+import { testTempDir } from "./test-support/temp-directory.js";
 import {
   PeerTlsPinError,
   PeerTlsConnectionError,
@@ -48,7 +47,7 @@ afterEach(() => {
 
 async function freshTlsIdentity(): Promise<NodeTlsIdentity> {
   return loadOrCreateTlsIdentity(
-    mkdtempSync(join(tmpdir(), "openscout-pinned-tls-test-")),
+    testTempDir("openscout-pinned-tls-test-"),
     { algorithm: "ec-p256" },
   );
 }
@@ -234,7 +233,7 @@ describe("pinned https client", () => {
       return Response.json({ ok: true, path });
     });
 
-    const workDir = mkdtempSync(join(tmpdir(), "openscout-pinned-node-conformance-"));
+    const workDir = testTempDir("openscout-pinned-node-conformance-");
     const bundlePath = join(workDir, "pinned-client.mjs");
     const build = await Bun.build({
       entrypoints: [new URL("./mesh-pinned-https-client.ts", import.meta.url).pathname],

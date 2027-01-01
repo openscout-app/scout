@@ -109,7 +109,7 @@ test("Scout 0.7.2 refuses a remote broker without a signed node card and says ho
   const machines = JSON.parse(result.stdout).machines;
   const remoteMachine = machines.find(machine => machine.nodeId === "mini-openscout");
   assert.equal(remoteMachine.status, "unavailable");
-  assert.match(remoteMachine.error, /peer_not_post_quantum: .* must upgrade to Scout 0\.7\.2 or newer: run `scout update` on that machine/);
+  assert.match(remoteMachine.error, /peer_not_post_quantum: .* must upgrade to a post-quantum Scout release: run `scout update` on that machine/);
 });
 
 test("unknown machine names fail instead of silently returning an empty success", async () => {

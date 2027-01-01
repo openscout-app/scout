@@ -1,3 +1,5 @@
+import { __testing as tailTest, tailDiscoveryRevision } from "./tail/service.js";
+import type { DiscoverySnapshot as TailScan } from "./tail/types.js";
 import { MemoryTrim } from "./memory-snapshot.js";
 import { MeshPeerReadError } from "./mesh-peer-read.js";
 import { contractedWork, probe } from "./test-helpers/contracted-work.js";
@@ -6,6 +8,7 @@ import { createSteerRecorder, type SteerOptions } from "./broker-steer.js";
 import { runContractProbeKey, cloneDefaultComputerPolicy, type ControlEvent, type MessageRecord } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
+import { SessionShares } from "./session-hub/session-shares.js";
 import { OperatorHubStore } from "./operator-hub.js";
 
 function createTestDurableStore(onEntries?: (entries: BrokerJournalEntry[]) => void): BrokerDurableStoreLike {
@@ -57,6 +60,8 @@ import {
   type BrokerHttpRouterDeps,
 } from "./broker-http-router.js";
 import { createHostAgentComputer } from "./broker-host-agent-computer.js";
+import { assignRole } from "./assigned-roles-store.js";
+import { WatchSetupError } from "./watch-setup.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { SessionNameService, SessionNameStore } from "./session-names.js";
@@ -670,6 +675,27 @@ describe("createBrokerHttpRouter", () => {
     }
   });
 
+  test("contracted delivery binds the caller before receipt reservation and refuses changed retries", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "broker-contract-"));
+    try {
+      const receipts = new BrokerRequestReceipts(directory);
+      const h = createHarness({ requestReceipts: receipts });
+      const contract = contractedWork().runContract;
+      contract.budgets.deadlineAt = Date.now() + 60_000;
+      const send = (runContract: unknown) => requestRouter(h, "POST", "/v1/deliver", { body: {
+        requestId: "bound", caller: { actorId: "scoutbot" }, intent: "task_ask", task: { version: 1 },
+        body: "Review", target: { kind: "agent_id", agentId: "agent-a" }, runContract,
+      } });
+      expect((await send(contract)).response.status).toBe(400);
+      expect(await receipts.get("scoutbot", "bound", "deliver")).toBeNull();
+      const authored = { ...contract, acceptance: undefined };
+      expect((await send(authored)).response.status).toBe(202);
+      expect(h.deliverCalls[0]?.payload).toMatchObject({ runContract: { acceptance: { by: "scoutbot", required: true } } });
+      expect((await send({ ...authored, writer: { ...contract.writer, branch: "other" } })).response.status).toBe(400);
+      expect(h.deliverCalls).toHaveLength(1);
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
   test("requestId dedupes ask/send acceptance at the broker and exposes the original receipt", async () => {
     const directory = mkdtempSync(join(tmpdir(), "broker-keyed-deliver-"));
     const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory) });
@@ -1036,6 +1062,42 @@ describe("createBrokerHttpRouter", () => {
       expect(result.response.status).toBe(200);
     }
     expect(calls).toEqual(["list", "set", "import", "resolve"]);
+  });
+
+  test("only the current unfiltered local discovery can carry a revision", async () => {
+    const snapshot: TailScan = {
+      generatedAt: Date.now(), processes: [], transcripts: [],
+      readStatus: { initialized: true, scope: "shallow", sources: [] },
+      totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 0 },
+    };
+    const harness = createHarness({ getTailDiscovery: async () => snapshot });
+    const path = "/v1/tail/discover";
+    const headers = { "x-scout-observe-discovery": "1" };
+    const local = { headers, transportContext: { transport: "loopback" as const } };
+    const probe = async (suffix = "", options: Parameters<typeof requestRouter>[3] = local) => {
+      const { response } = await requestRouter(harness, "GET", path + suffix, options);
+      return new Headers(response.headers).get("X-Scout-Discovery-Revision");
+    };
+    tailTest.installDiscovery(snapshot);
+    try {
+      const first = await probe();
+      expect(first).toBeTruthy();
+      expect(first).toBe(tailDiscoveryRevision());
+      expect(await probe("?scope=hot")).toBeNull();
+      expect(await probe("?force=1")).toBeNull();
+      expect(await probe("?parentChain=0")).toBeNull();
+      expect(await probe("", { transportContext: local.transportContext })).toBeNull();
+      expect(await probe("", { headers, transportContext: { transport: "remote" } })).toBeNull();
+      expect(await probe("", { ...local, headers: { ...headers, "x-openscout-forwarded-node-id": "x" } })).toBeNull();
+      expect(await probe("", { headers, transportContext: { transport: "loopback", peer: true } })).toBeNull();
+      tailTest.installDiscovery({ ...snapshot });
+      expect(tailDiscoveryRevision()).not.toBe(first);
+      expect(await probe()).toBeNull(); // earlier snapshot bearing the same timestamp
+      tailTest.installDiscovery({ ...snapshot, generatedAt: 0 });
+      expect(tailDiscoveryRevision()).toBeNull();
+      tailTest.installDiscovery({ ...snapshot, readStatus: undefined });
+      expect(tailDiscoveryRevision()).toBeNull();
+    } finally { tailTest.resetDiscovery(); }
   });
 
   test("tail discovery can leave out parent chains and narrow to one pid", async () => {
@@ -1798,6 +1860,53 @@ describe("createBrokerHttpRouter", () => {
     }
   });
 
+  test("a watcher is attached by the watch service, reports its looks, and runs only when asked", async () => {
+    const db = new Database(":memory:");
+    try {
+      migrateControlPlaneDatabaseSchema(db);
+      const body = { roleId: "watcher", scope: { kind: "project", projectRoot: "/repo" }, assignedById: "agent-lead", watch: { setup: "design", every: "4h" } };
+      expect((await requestRouter(createHarness({ openRolesDb: () => db }), "POST", "/v1/roles/assignments", { body })).response.status).toBe(503);
+
+      const attached: unknown[] = [];
+      const runs: unknown[] = [];
+      const harness = createHarness({
+        openRolesDb: () => db,
+        ensureRolePass: async (id, run) => { runs.push([id, run]); return { flightId: null, started: false, behind: false }; },
+        watchers: {
+          attach: async (input) => {
+            attached.push(input);
+            if (input.watch === "missing") throw new WatchSetupError("no watcher setup \"missing\" in crew.json", 404);
+            return assignRole(db as never, { roleId: "watcher", agentId: "watcher:design", scope: input.scope, assignedById: input.assignedById });
+          },
+          statuses: (assignments) => new Map(assignments.map(({ id }) => [id, {
+            assignmentId: id, lastCheckedAt: 5, nextCheckAt: 10, lastPassAt: null, lastOutcome: "unchanged" as const, quietChecks: 3, openPoints: [], clues: [],
+          }])),
+        },
+      });
+      const created = await requestRouter(harness, "POST", "/v1/roles/assignments", { body });
+      expect(created.response.status).toBe(201);
+      const { id } = (created.body as { assignment: { id: string } }).assignment;
+      expect(attached[0]).toMatchObject({ watch: body.watch, scope: body.scope });
+
+      const refused = await requestRouter(harness, "POST", "/v1/roles/assignments", { body: { ...body, watch: "missing" } });
+      expect(refused.response.status).toBe(404);
+      expect(refused.body).toMatchObject({ code: "invalid_watch", error: expect.stringContaining("missing") });
+      const misplaced = await requestRouter(harness, "POST", "/v1/roles/assignments", { body: { ...body, roleId: "pm", agentId: "a" } });
+      expect(misplaced.response.status).toBe(400);
+
+      const slots = await requestRouter(harness, "GET", "/v1/roles/slots?roleId=watcher");
+      expect(slots.body).toMatchObject({ slots: [{ assignment: { id }, slot: null, behind: null, watch: { quietChecks: 3, nextCheckAt: 10 } }] });
+
+      const pass = `/v1/roles/slots/${encodeURIComponent(id)}/pass`;
+      await requestRouter(harness, "POST", pass);
+      await requestRouter(harness, "POST", pass, { body: { trigger: "manual" } });
+      await requestRouter(harness, "POST", pass, { body: { trigger: "manual", ifChanged: true } });
+      expect(runs).toEqual([[id, undefined], [id, "always"], [id, "if_changed"]]);
+    } finally {
+      db.close();
+    }
+  });
+
   test("routes assigned-role and mission-log writes through the broker database", async () => {
     const unavailable = createHarness();
     const unavailableResult = await requestRouter(
@@ -1815,7 +1924,7 @@ describe("createBrokerHttpRouter", () => {
       const catalog = await requestRouter(harness, "GET", "/v1/roles/catalog");
       expect(catalog.response.status).toBe(200);
       expect(catalog.body).toMatchObject({
-        roles: [expect.objectContaining({ id: "orchestrator" }), expect.objectContaining({ id: "pm", actions: ["slot.write"] })],
+        roles: [expect.objectContaining({ id: "orchestrator" }), expect.objectContaining({ id: "pm", actions: ["slot.write"] }), expect.objectContaining({ id: "watcher", actions: ["slot.write"] })],
       });
 
       const assigned = await requestRouter(harness, "POST", "/v1/roles/assignments", {
@@ -2654,6 +2763,37 @@ test("permission decision route is machine-local and forwards the exact decision
   expect(remote.response.status).toBe(403); expect(decisions).toHaveLength(1);
   const invalid = await requestRouter(harness, "POST", "/v1/permissions/decide", { transportContext: verifiedOperator, body: { ...body, decision: "allow-all" } });
   expect(invalid.response.status).toBe(409); expect(decisions).toHaveLength(1);
+});
+
+test("pending permissions are a local read that names the next step and shows no secret", async () => {
+  const pending = (id: string, extra: Record<string, unknown> = {}) => ({
+    id, sessionId: "scout-1", projectRoot: "/work/app", version: "v1", text: "Run command", title: "Approve Command", actionKind: "command",
+    detail: "npm login", invocationId: "inv-1", flightId: "flt-1", decisions: ["once", "deny"], summary: "Bash: npm login",
+    auth: true, actionUrl: "https://example.com/login", createdAt: 5, ...extra,
+  });
+  const harness = createHarness({ permissionService: { listPending: () => [
+    pending("permission-1"),
+    pending("permission-2", { sessionId: "scout-2", harnessSessionId: "native-2", detail: "deploy --password swordfish1", auth: false, actionUrl: null }),
+  ] } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });
+  const path = "/v1/permissions/pending";
+  const local = { transport: "loopback" } as const;
+
+  const all = await requestRouter(harness, "GET", path, { transportContext: local });
+  expect(all.response.status).toBe(200);
+  expect(all.body).toMatchObject({ permissions: [pending("permission-1"), { id: "permission-2" }] });
+  expect(JSON.stringify(all.body)).not.toContain("swordfish1");
+  for (const query of ["sessionId=scout-2", "sessionId=native-2", "id=permission-2"]) {
+    expect((await requestRouter(harness, "GET", `${path}?${query}`, { transportContext: local })).body)
+      .toMatchObject({ permissions: [{ id: "permission-2" }] });
+  }
+  expect((await requestRouter(harness, "GET", `${path}?sessionId=other`, { transportContext: local })).body).toEqual({ permissions: [] });
+
+  for (const transportContext of [{ transport: "remote" }, { ...local, guest: true }, { ...local, peer: true }, { ...local, scoped: true }] as const) {
+    expect((await requestRouter(harness, "GET", path, { transportContext })).response.status).toBe(403);
+  }
+  for (const headers of [{ origin: "null" }, { "x-openscout-forwarded-node-id": "other" }] as const) {
+    expect((await requestRouter(harness, "GET", path, { transportContext: local, headers })).response.status).toBe(403);
+  }
 });
 
 test("permission decision conflicts do not become successful receipts", async () => {
@@ -4135,6 +4275,21 @@ test("POST /v1/work/update applies atomic updates, enforces revision/task/claim 
   }
 });
 
+test("single-session shares require a verified local operator, not hub enrollment", async () => {
+  const shares = new SessionShares(() => []);
+  const h = createHarness({ sessionShares: shares });
+  const send = (method: string, path: string, operator: boolean) =>
+    requestRouter(h, method, `/v1/hub/share/${path}`, {
+      transportContext: { transport: "loopback", operator },
+      body: method === "POST" ? { sessionId: "chosen" } : undefined,
+    });
+  expect((await send("POST", "start", false)).response.status).toBe(403);
+  expect((await send("POST", "stop", false)).response.status).toBe(403);
+  expect((await send("GET", "status?sessionId=chosen", true)).body).toEqual({ sessionId: "chosen", active: false });
+  expect((await send("POST", "start", true)).response.status).toBe(400);
+  expect((await send("POST", "stop", true)).body).toEqual({ sessionId: "chosen", active: false });
+});
+
 test("Hub prefs persist and only a verified local operator can apply or decline proposals", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scout-operator-hub-"));
   try {
@@ -4935,6 +5090,28 @@ describe("mesh orchestration parity routes", () => {
         requesterId: "agent-1",
       },
     ]);
+  });
+
+  test("file stream routes enforce transport, origin and command limits before session lookup", async () => {
+    const { createFileStreamHandler } = await import("./broker-file-stream.js");
+    const harness = createHarness({ fileStream: createFileStreamHandler({
+      nodeId: "host", control: key => key === "trusted",
+      forward: async () => { throw Error("unexpected forward"); },
+    }) });
+    const local = { transport: "loopback" } as const;
+    const remote = { transport: "remote", peer: { keyId: "trusted", tier: "control" } } as const;
+    const body = { ref: "host/codex/session", watch: crypto.randomUUID(), path: "unknown.ts" };
+    for (const [route, transportContext, wrong] of [
+      ["/v1/tail/files", local, remote], ["/v1/mesh/tail/files", remote, local],
+    ] as const) {
+      const post = (options: Parameters<typeof requestRouter>[3]) =>
+        requestRouter(harness, "POST", route, { body, transportContext, ...options });
+      expect((await post({})).body).toMatchObject({ error: "file_not_observed" });
+      expect((await post({ transportContext: wrong })).response.status).toBe(403);
+      expect((await post({ headers: { origin: "https://example.org" } })).response.status).toBe(403);
+      expect((await post({ body: { ...body, padding: "x".repeat(8192) } })).response.status).toBe(400);
+      expect((await post({ body: { ...body, conversations: ["a", "b", "c"] } })).response.status).toBe(400);
+    }
   });
 
   test("GET /v1/mesh/tail/recent requires sessionId or query, caps limit at 100, and redacts secrets", async () => {

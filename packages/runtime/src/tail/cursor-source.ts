@@ -20,45 +20,22 @@ import type {
   TailEvent,
   TranscriptSource,
 } from "./types.js";
+import {
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+} from "./lifecycle-policy.js";
 import { visitHeadLines, type TranscriptFileStat } from "./transcript-files.js";
 
 const SOURCE_NAME = "cursor";
 const MAX_SUMMARY_LEN = 200;
-const DEFAULT_HOT_DISCOVERY_WINDOW_MS = 10 * 60 * 1000;
-const DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DEEP_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_HOT_DISCOVERY_LIMIT = 32;
-const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 80;
-const DEFAULT_DEEP_DISCOVERY_LIMIT = 80;
 const HEAD_READ_BYTES = 512 * 1024;
 
-
-function readPositiveIntEnv(names: string[], fallback: number): number {
-  for (const name of names) {
-    const raw = Number.parseInt(process.env[name] ?? "", 10);
-    if (Number.isFinite(raw) && raw > 0) return raw;
-  }
-  return fallback;
-}
-
-function discoveryWindowMs(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_WINDOW_MS
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_WINDOW_MS
-      : DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_WINDOW_MS`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_WINDOW_MS"], fallback);
+function discoveryCutoffMs(scope: TailDiscoveryScope): number {
+  return resolveTailDiscoveryCutoffMs(scope);
 }
 
 function discoveryLimit(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_LIMIT
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_LIMIT
-      : DEFAULT_SHALLOW_DISCOVERY_LIMIT;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_LIMIT`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_LIMIT"], fallback);
+  return resolveTailDiscoveryLimit(scope);
 }
 
 function cursorProcessMonitorRoots(): string[] {
@@ -137,7 +114,7 @@ function firstCursorMonitorRecord(filePath: string): Record<string, unknown> | n
 }
 
 function walkRecentMonitorLogs(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
+  const cutoff = discoveryCutoffMs(scope);
   const found: TranscriptFileStat[] = [];
   const entries = discoveryDirectoryEntries(root);
   for (const entry of entries) {

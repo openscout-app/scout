@@ -62,7 +62,7 @@ describe("broker daemon invocation dispatch", () => {
     expect(Object.keys(snapshot.flights)).toHaveLength(0);
   }, 15_000);
 
-  test("drains queued local invocations when the endpoint comes online", async () => {
+  test.each(["online", "after restart"])("drains queued local invocations when the endpoint returns (%s)", async mode => {
     const pairing = broker.startPairingBridgeServer({
       sessions: [
         {
@@ -75,11 +75,8 @@ describe("broker daemon invocation dispatch", () => {
       ],
     });
     const home = broker.configurePairingHome(pairing.port);
-    const harness = await broker.startBroker({
-      env: {
-        HOME: home,
-      },
-    });
+    const env = { HOME: home };
+    let harness = await broker.startBroker({ env });
     await broker.seedBasicConversation(harness);
 
     await broker.postJson(harness.baseUrl, "/v1/agents", {
@@ -115,12 +112,26 @@ describe("broker daemon invocation dispatch", () => {
     });
 
     expect(response.accepted).toBe(true);
-    await broker.waitFor(
+    const parked = await broker.waitFor(
       () => broker.readSnapshot<{
-        flights: Record<string, { state: string }>;
+        flights: Record<string, { metadata?: { dispatchOutcome?: { reason?: string } } }>;
       }>(harness.baseUrl),
-      (snapshot) => snapshot.flights[response.flightId]?.state === "queued",
+      (snapshot) => snapshot.flights[response.flightId]?.metadata?.dispatchOutcome?.reason === "no_runnable_endpoint",
     );
+
+    expect(parked.flights[response.flightId]).toMatchObject({
+      state: "queued",
+      metadata: { dispatchOutcome: { status: "queued_until_online", reason: "no_runnable_endpoint" } },
+    });
+    // The sender does nothing after admission. Even a hard stop while
+    // parked must leave enough evidence to finish the original flight.
+    if (mode === "after restart") {
+      harness.child.kill("SIGKILL");
+      await harness.child.exited;
+      await Promise.all(harness.outputDrain);
+      broker.harnesses.delete(harness);
+      harness = await broker.startBroker({ controlHome: harness.controlHome, env });
+    }
 
     await broker.postJson(harness.baseUrl, "/v1/endpoints", {
       id: "endpoint-sleepy-pairing",
@@ -155,6 +166,7 @@ describe("broker daemon invocation dispatch", () => {
       endpointId: "endpoint-sleepy-pairing",
       transport: "pairing_bridge",
     }));
+    expect(pairing.turnCount("session-sleepy-1")).toBe(1);
   }, 15_000);
 
   test("dispatches to an active broker-only tmux endpoint instead of queueing until online", async () => {
@@ -311,6 +323,7 @@ describe("broker daemon invocation dispatch", () => {
           dispatchOutcome?: {
             status?: string;
             reason?: string;
+            checkedAt?: number;
           };
         };
       } | null;
@@ -325,11 +338,16 @@ describe("broker daemon invocation dispatch", () => {
       targetAgentId: "ghost",
     }));
     expect(["waking", "queued"]).toContain(snapshot.flight?.state);
+    // This shutdown is immediate. A bare waking flight cannot prove whether
+    // work was submitted. A queued flight must carry a concrete pre-submit
+    // checkpoint, either at launch admission or after endpoint resolution.
     if (snapshot.flight?.state === "queued") {
-      expect(snapshot.flight.metadata?.dispatchOutcome).toEqual(expect.objectContaining({
-        status: "queued_until_online",
-        reason: "no_runnable_endpoint",
-      }));
+      const outcome = snapshot.flight.metadata?.dispatchOutcome;
+      expect(outcome?.checkedAt).toBeGreaterThan(0);
+      expect([
+        ["not_submitted", "host_launch_admission"],
+        ["queued_until_online", "no_runnable_endpoint"],
+      ]).toContainEqual([outcome?.status, outcome?.reason]);
     }
 
     const lifecycle = await broker.getJson<{

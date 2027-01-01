@@ -13,7 +13,7 @@ import {
 } from "@openscout/protocol";
 import { explicitReplyMatchesFlight } from "./broker-explicit-completion.js";
 import { isFinalReplyForInvocation } from "./broker-conversation-helpers.js";
-import { holdBlockedFlight } from "./broker-blocked-reply.js";
+import { holdBlockedFlight, keepFlightRefusals } from "./broker-blocked-reply.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { isDeepStrictEqual } from "node:util";
 
@@ -35,9 +35,13 @@ import {
   endpointLifecycleAt,
   endpointStartedAt,
 } from "./broker-endpoint-selection.js";
+import { isResumableInPlaceFlight } from "./in-place/checkpoint.js";
+import { matchesReaperAgentId } from "./broker-cardless-session-reaper.js";
 import {
+  AWAITING_FINAL_REPLY_IDLE_MS,
   closedAsSupersededTwin,
   deadFlightCorrectionMetadata,
+  flightDispatchedAt,
   isSupersededTwinCopy,
   interruptedCodexFlight,
   isTerminalFlightState,
@@ -56,6 +60,7 @@ type FlightLifecycleRuntime = {
 };
 
 type FlightLifecycleJournal = {
+  repliesTo?: (conversationId: string, requestId: string) => Iterable<MessageRecord>;
   getMessage?: (id: string) => MessageRecord | undefined;
   getFlight?: (id: string) => FlightRecord | undefined;
   getCurrentFlightForInvocation?: (invocationId: string) => FlightRecord | undefined;
@@ -110,8 +115,10 @@ export type BrokerFlightLifecycleServiceOptions = {
    */
   localNodeId?: () => string | null | undefined;
   /** Newest transcript activity per harness session id, as liveness evidence. */
-  sessionActivity?: () => ReadonlyMap<string, number>;
+  sessionActivity?: () => ReadonlyMap<string, number> | Promise<ReadonlyMap<string, number>>;
   deadlines?: Partial<SupervisorDeadlines>;
+  /** Optional dynamic deadline resolver (e.g. host `lifecycle.inactivityHours`). */
+  resolveDeadlines?: () => Partial<SupervisorDeadlines>;
   /** Runs inside the writer; the report intent commits with terminal truth. */
   prepareTerminalReport?: (flight: FlightRecord, invocation: InvocationRequest | undefined) => FlightRecord;
   deliverTerminalReport?: (flightId: string) => Promise<unknown>;
@@ -312,11 +319,37 @@ function normalizeRecordedFlight(
     },
   };
 }
-function flightSessionId(flight: FlightRecord): string | null {
-  const ack = flight.metadata?.dispatchAck;
-  if (!ack || typeof ack !== "object" || Array.isArray(ack)) return flight.sessionId ?? null;
-  const sessionId = (ack as Record<string, unknown>).sessionId;
-  return typeof sessionId === "string" && sessionId ? sessionId : flight.sessionId ?? null;
+/**
+ * Every id the flight's session goes by. A tmux session has Scout's id on the
+ * dispatch receipt and the harness's own id, which names its transcript, on
+ * the execution resolution.
+ */
+function flightSessionIds(flight: FlightRecord): string[] {
+  const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
+  const ack = record(flight.metadata?.dispatchAck);
+  const ids = [ack.sessionId, record(ack.executionResolution).sessionId, flight.sessionId];
+  return [...new Set(ids.filter((id): id is string => typeof id === "string" && id !== ""))];
+}
+
+/** When each session last wrote to its transcript. */
+export function transcriptActivity(
+  transcripts: readonly { sessionId: string | null; mtimeMs: number }[],
+): Map<string, number> {
+  const latest = new Map<string, number>();
+  for (const { sessionId, mtimeMs } of transcripts) {
+    if (sessionId) latest.set(sessionId, Math.max(latest.get(sessionId) ?? 0, mtimeMs));
+  }
+  return latest;
+}
+
+// A cancelled placeholder points *to* the worker. Copying its terminal
+// record back onto that worker would reverse the edge and cancel the worker
+// with its own id in the summary. Only original outcomes can settle twins.
+function outcomeSources(snapshot: RuntimeSnapshot): Pick<RuntimeSnapshot, "flights"> {
+  return { flights: Object.fromEntries(Object.entries(snapshot.flights)
+    .filter(([, candidate]) => isTerminalFlightState(candidate.state)
+      && !candidate.metadata?.supersededByFlightId && !candidate.metadata?.twinCopy)) };
 }
 
 export class BrokerFlightLifecycleService {
@@ -329,6 +362,7 @@ export class BrokerFlightLifecycleService {
 
   /** Resolves true when a record was written. */
   readonly recordFlight = async (flight: FlightRecord, eligible?: () => boolean): Promise<boolean> => {
+    if (flight.metadata?.supersededByFlightId === flight.id) return false;
     const invocation = this.options.invocationFor(flight.invocationId)
       ?? this.live().invocations[flight.invocationId];
     // Single chokepoint before journal/sqlite persistence, work-item promotion,
@@ -400,7 +434,7 @@ export class BrokerFlightLifecycleService {
           metadata: { ...flightToRecord.metadata, ...deadFlightCorrectionMetadata(now) },
         };
       }
-      flightToRecord = holdBlockedFlight(previous, flightToRecord);
+      flightToRecord = keepFlightRefusals(previous, holdBlockedFlight(previous, flightToRecord));
       flightToRecord = normalizeRecordedFlight(flightToRecord, invocation, this.now());
       // A delayed adapter/status update cannot erase an acknowledged reply
       // while its separate completion write is being recovered.
@@ -593,10 +627,12 @@ export class BrokerFlightLifecycleService {
     // Operator-owned tasks settle through their own answer path.
     if (invocation?.metadata?.humanOwned === true) return;
     const snapshot = this.options.runtime.peek?.() ?? this.options.runtime.snapshot();
+    if (twin.metadata?.supersededByFlightId || twin.metadata?.twinCopy) return;
+    const sources = outcomeSources(snapshot);
     const open = Object.values(snapshot.flights).filter((flight) => (
       flight.id !== twin.id
       && flight.invocationId === twin.invocationId
-      && supersedingTwinFlight(snapshot, flight)?.id === twin.id
+      && supersedingTwinFlight(sources, flight)?.id === twin.id
     ));
     if (open.length === 0 || this.options.isInvocationActive(twin.invocationId)) return;
     for (const flight of open) {
@@ -637,20 +673,25 @@ export class BrokerFlightLifecycleService {
   }
 
   private deadlines(): SupervisorDeadlines {
-    return { ...DEFAULT_SUPERVISOR_DEADLINES, ...(this.options.deadlines ?? {}) };
+    return {
+      ...DEFAULT_SUPERVISOR_DEADLINES,
+      ...(this.options.deadlines ?? {}),
+      ...(this.options.resolveDeadlines?.() ?? {}),
+    };
   }
 
   private async superviseOnce(): Promise<void> {
     const snapshot = this.options.runtime.snapshot();
     const now = this.now();
     const deadlines = this.deadlines();
+    const sources = outcomeSources(snapshot);
     let activity: ReadonlyMap<string, number> | null = null;
 
     for (const flight of Object.values(snapshot.flights)) {
       if (snapshot.invocations[flight.invocationId]?.metadata?.humanOwned === true) continue;
       if (isTerminalFlightState(flight.state)) continue;
       if (this.isMirroredFlight(flight)) continue;
-      const twin = supersedingTwinFlight(snapshot, flight);
+      const twin = supersedingTwinFlight(sources, flight);
       if (twin && !this.options.isInvocationActive(flight.invocationId)) {
         if (await this.recordFlight(closedAsSupersededTwin(flight, twin, now))) {
           this.options.warn?.(`[openscout-runtime] closed flight ${flight.id}: superseded by ${twin.state} flight ${twin.id}`);
@@ -675,11 +716,9 @@ export class BrokerFlightLifecycleService {
         await this.declareDead(flight, failure, now);
         continue;
       }
-      if (flight.state !== "running") continue;
 
-      activity ??= this.options.sessionActivity?.() ?? new Map();
-      const sessionId = flightSessionId(flight);
-      const observedAt = sessionId ? activity.get(sessionId) ?? 0 : 0;
+      const seen: ReadonlyMap<string, number> = activity ??= await this.options.sessionActivity?.() ?? new Map();
+      const observedAt = Math.max(0, ...flightSessionIds(flight).map((id) => seen.get(id) ?? 0));
       const lastEvidenceAt = Math.max(flightLastEvidenceAt(flight), observedAt);
       if (deadlines.deadAfterMs !== null && lastEvidenceAt > 0 && now - lastEvidenceAt >= deadlines.deadAfterMs
         && !this.options.isInvocationActive(flight.invocationId)) {
@@ -689,6 +728,7 @@ export class BrokerFlightLifecycleService {
         }, now);
         continue;
       }
+      if (flight.state !== "running") continue;
       const liveness = flightLiveness({ lastEvidenceAt, now, deadlines });
       if (liveness === recordedFlightLiveness(flight)) continue;
       // Only a change of level is written, so a quiet flight costs one write
@@ -704,10 +744,61 @@ export class BrokerFlightLifecycleService {
     }
   }
 
+  // A later dispatch is circumstantial evidence. Leave actual completion to
+  // reply recovery (including its authorization and explicit-completion gates).
+  private hasTurnEvidence(flight: FlightRecord, failure: StaleWorkingFlightFailure): boolean {
+    if (flight.output?.trim() || flight.metadata?.acceptedReply || flight.metadata?.taskFinalReplyMessageId
+      || flight.metadata?.supersededByFlightId) return true;
+    const live = this.live();
+    const current = this.options.journal.getCurrentFlightForInvocation?.(flight.invocationId);
+    if (current && current.id !== flight.id && !current.metadata?.supersededByFlightId) return true;
+    const later = failure.movedOnToFlightId && live.flights[failure.movedOnToFlightId];
+    const turn = (flight.metadata?.dispatchAck as { nativeTurnId?: string } | undefined)?.nativeTurnId;
+    if (later && turn && turn === (later.metadata?.dispatchAck as { nativeTurnId?: string } | undefined)?.nativeTurnId) return true;
+
+    const invocation = this.options.invocationFor(flight.invocationId) ?? live.invocations[flight.invocationId];
+    if (!invocation?.conversationId || !invocation.messageId) return false;
+    const replies = this.options.journal.repliesTo?.(invocation.conversationId, invocation.messageId)
+      ?? Object.values(live.messages);
+    for (const message of replies) {
+      if (message.conversationId !== invocation.conversationId || message.replyToMessageId !== invocation.messageId) continue;
+      if (message.createdAt >= (flight.startedAt ?? invocation.createdAt) - 5_000
+        && isFinalReplyForInvocation(message, invocation)
+        && explicitReplyMatchesFlight(message, invocation, flight, live.flights, this.options.journal.getFlight?.bind(this.options.journal))) return true;
+      const followup = message.metadata?.taskFollowup as { invocationId?: string; flightId?: string; steer?: boolean } | undefined;
+      if (message.metadata?.workerSteered === true && followup?.steer && followup.invocationId === invocation.id
+        && (followup.flightId ? followup.flightId === flight.id : message.createdAt >= (flight.startedAt ?? invocation.createdAt))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * The harness itself reports that the session ended its turn at `idleSince`.
+   * A running flight dispatched before then, with no reply for the idle window,
+   * will not get one from this turn. A late reply still corrects it.
+   */
+  readonly closeSilentTurns = async (input: { agentId: string; idleSince: number }): Promise<void> => {
+    const now = this.now();
+    const idleMs = now - input.idleSince;
+    if (idleMs < AWAITING_FINAL_REPLY_IDLE_MS) return;
+    for (const flight of Object.values(this.live().flights)) {
+      if (flight.state !== "running" || !matchesReaperAgentId(flight.targetAgentId, input.agentId)) continue;
+      if (this.isMirroredFlight(flight) || isResumableInPlaceFlight(flight)) continue;
+      const dispatchedAt = flightDispatchedAt(flight);
+      if (dispatchedAt <= 0 || dispatchedAt >= input.idleSince || this.options.isInvocationActive(flight.invocationId)) continue;
+      await this.declareDead(flight, {
+        cause: "no_progress",
+        why: "turn_ended_silent",
+        detail: `the session ended its turn without a task reply and stayed idle for ${Math.floor(idleMs / 60_000)} min`,
+      }, now, true);
+    }
+  };
+
   private async declareDead(
     flight: FlightRecord,
     failure: StaleWorkingFlightFailure,
     now: number,
+    circumstantial = failure.cause === "session_moved_on",
   ): Promise<void> {
     const agent = this.live().agents[flight.targetAgentId] as AgentDefinition | undefined;
     const unrepliedOutput = flight.metadata?.awaitingFinalOutput;
@@ -736,7 +827,12 @@ export class BrokerFlightLifecycleService {
         reconciledAt: now,
       },
     };
-    await this.recordFlight(deadFlight);
+    const recorded = await this.recordFlight(deadFlight, !circumstantial ? undefined : () => {
+      const current = this.options.journal.getFlight?.(flight.id) ?? this.live().flights[flight.id];
+      if (this.options.isInvocationActive(flight.invocationId) || !isDeepStrictEqual(current, flight)) return false;
+      return !this.hasTurnEvidence(flight, failure);
+    });
+    if (!recorded) return;
     this.options.warn?.(`[openscout-runtime] flight ${flight.id} didn't finish (${failure.cause}): ${failure.detail}`);
   }
 

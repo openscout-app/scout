@@ -1,0 +1,8 @@
+{
+  "api": 1,
+  "version": "0.2.0",
+  "summary": "Follow one agent's tool events and saved source on its Scout host",
+  "command": "bin/scout-file-stream",
+  "docs": "README.md",
+  "completion": ["--conversation", "--control", "--json", "--help"]
+}

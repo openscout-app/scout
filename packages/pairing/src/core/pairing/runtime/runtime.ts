@@ -1,11 +1,10 @@
 import type { AdmitAccountDevice } from "./account-admission.ts";
 import type { PairingRequestBinding, LocalApprovalPairingOpportunity } from "@openscout/runtime/daemon";
 import { pairingTrustOwner, type PairingOpportunity } from "@openscout/runtime/pairing-security";
-import { homedir } from "node:os";
 
 import type { AdapterFactory } from "@openscout/agent-sessions";
 import { Bridge } from "./bridge/bridge.ts";
-import { type AdapterEntry, resolveConfig, type SessionEntry } from "./bridge/config.ts";
+import { type AdapterEntry, resolveConfig } from "./bridge/config.ts";
 import { startFileServer, type FileServer } from "./bridge/fileserver.ts";
 import type { RelayConnection, RelayEventHandlers } from "./bridge/relay-client.ts";
 import { createQRPayload, loadOrCreateIdentity, type KeyPair, type QRPayload } from "./security.ts";
@@ -92,6 +91,7 @@ export async function startPairingRuntime(options?: {
   const bridge = new Bridge({
     port: config.port,
     adapters,
+    sessions: config.sessions,
   });
 
   let qrPayload: QRPayload;
@@ -256,8 +256,6 @@ export async function startPairingRuntime(options?: {
     throw error;
   }
 
-  await autoStartConfiguredSessions(bridge, config.sessions);
-
   return {
     bridge,
     fileServer,
@@ -355,25 +353,4 @@ function dedupeRelayUrls(urls: string[]): string[] {
     out.push(trimmed);
   }
   return out;
-}
-
-async function autoStartConfiguredSessions(bridge: Bridge, sessions: SessionEntry[] | undefined) {
-  if (!sessions?.length) {
-    return;
-  }
-
-  console.log(`[bridge] auto-starting ${sessions.length} session(s)...`);
-  for (const entry of sessions) {
-    try {
-      const session = await bridge.createSession(entry.adapter, {
-        name: entry.name,
-        cwd: entry.cwd?.replace(/^~/, homedir()),
-        options: entry.options,
-      });
-      console.log(`[bridge] session started: ${session.name} (${entry.adapter})`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`[bridge] failed to start session "${entry.name}": ${message}`);
-    }
-  }
 }

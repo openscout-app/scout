@@ -24,6 +24,7 @@ import {
   type AgentSelectorCandidate,
   type AgentState,
   type ControlEvent,
+  type FlightWaitingOn,
   type MessageRecord,
   type ScoutDeliverRequest,
   type ScoutDeliverResponse,
@@ -193,6 +194,7 @@ export type ScoutFlightRecord = {
   error?: string;
   startedAt?: number;
   completedAt?: number;
+  waitingOn?: FlightWaitingOn;
   metadata?: Record<string, unknown>;
 };
 
@@ -1203,7 +1205,7 @@ async function ensureTargetRelayAgentRegistered(
   }
 
   await syncBrokerBinding(baseUrl, snapshot, binding, {
-    includeEndpoint: binding.endpoint.state !== "waiting",
+    includeEndpoint: binding.endpoint.state !== "waiting" && binding.endpoint.state !== "offline",
   });
   return Boolean(binding);
 }
@@ -1689,7 +1691,8 @@ export async function waitForScoutFlight(
     signal?: AbortSignal;
     invocationId?: string;
     exactFlight?: boolean;
-    waitUntil?: "acknowledged" | "completed";
+    waitUntil?: "acknowledged" | "waiting" | "completed";
+    returnOnWaiting?: boolean;
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {

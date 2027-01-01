@@ -165,7 +165,7 @@ export function createBrokerHttpRouter(
   }
   if (request.transportContext?.scoped) { json(response, 403, { error: "access_denied" }); return; }
   if (method === "GET" && (url.pathname === "/v1/coordination/head" || url.pathname === "/v1/coordination/inbox"
-    || url.pathname === "/v1/coordination/chats" || url.pathname === "/v1/coordination/work"
+    || url.pathname === "/v1/coordination/agents" || url.pathname === "/v1/coordination/chats" || url.pathname === "/v1/coordination/work"
     || url.pathname === "/v1/coordination/stream" || url.pathname === "/v1/coordination/changes/stream")) {
     if (!deps.coordination) { json(response, 503, { error: "coordination_unavailable" }); return; }
     deps.coordination.handle(request, response, url, access.restricted);
@@ -203,7 +203,7 @@ export function createBrokerHttpRouter(
       return;
     }
   }
-  if (await handleShowRoute(request, response, url, { snapshot: () => ({ agents: {}, endpoints: {} }), ...deps.shows, personActorIds })) return;
+  if (await handleShowRoute(request, response, url, { snapshot: () => ({ agents: {}, endpoints: {} }), ...deps.shows, verifyTurnCredential: deps.verifyTurnCredential, personActorIds })) return;
   if (await handlePostRoute(request, response, url, { snapshot: () => ({ agents: {}, endpoints: {} }), ...deps.posts, personActorIds })) return;
   if (await handleRoutineRoute(request, response, url, deps.routines ?? {})) return;
   if (await handleTrackerRoute(request, response, url, deps.trackers ?? {})) return;

@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
-import { mkdtempSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testTempDir } from "./test-support/temp-directory.js";
 
 import type { RuntimeModelCatalogInput } from "./capability-matrix.js";
 import {
@@ -88,7 +88,7 @@ describe("BrokerCapabilityMatrixService", () => {
   });
 
   test("uses in-memory cache before regenerating or reading persisted cache", async () => {
-    const home = mkdtempSync(join(tmpdir(), "openscout-capability-cache-"));
+    const home = testTempDir("openscout-capability-cache-");
     const cachePath = join(home, "capability-matrix.json");
     let now = 1_000;
     const calls = { generated: 0 };
@@ -113,7 +113,7 @@ describe("BrokerCapabilityMatrixService", () => {
   });
 
   test("loads fresh persisted cache before invoking discovery loaders", async () => {
-    const home = mkdtempSync(join(tmpdir(), "openscout-capability-persisted-"));
+    const home = testTempDir("openscout-capability-persisted-");
     const cachePath = join(home, "capability-matrix.json");
     const persisted = {
       generatedAt: 2_000,
@@ -134,7 +134,7 @@ describe("BrokerCapabilityMatrixService", () => {
   });
 
   test("force and zero TTL bypass caches", async () => {
-    const home = mkdtempSync(join(tmpdir(), "openscout-capability-force-"));
+    const home = testTempDir("openscout-capability-force-");
     const cachePath = join(home, "capability-matrix.json");
     let now = 3_000;
     const calls = { generated: 0 };

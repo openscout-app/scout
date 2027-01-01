@@ -1,4 +1,4 @@
-import type { ControlEvent, ScoutRoleAssignment, ScoutRolePassPolicy } from "@openscout/protocol";
+import type { ControlEvent, ScoutRoleAssignment, ScoutRoleWorkPassPolicy } from "@openscout/protocol";
 import { rolePassAssignmentId } from "@openscout/protocol";
 
 /**
@@ -11,8 +11,8 @@ import { rolePassAssignmentId } from "@openscout/protocol";
  * change does.
  */
 export interface RolePassSchedulerDeps {
-  /** Active assignments whose role defines a pass, with that pass policy. */
-  passAssignments(): ReadonlyArray<{ assignment: ScoutRoleAssignment; policy: ScoutRolePassPolicy }>;
+  /** Active assignments whose role runs a pass on work changes, with that pass policy. */
+  passAssignments(): ReadonlyArray<{ assignment: ScoutRoleAssignment; policy: ScoutRoleWorkPassPolicy }>;
   /** The unended flight that holds this assignment's pass lock, if any. */
   runningPass(assignmentId: string): { flightId: string } | null;
   /** Whether the slot is behind the board. Page opens start a pass only then. */
@@ -121,13 +121,13 @@ export class RolePassScheduler {
     return state;
   }
 
-  private markDirty(assignmentId: string, policy: ScoutRolePassPolicy): void {
+  private markDirty(assignmentId: string, policy: ScoutRoleWorkPassPolicy): void {
     const state = this.state(assignmentId);
     state.dirtySince ??= this.now();
     this.schedule(assignmentId, policy);
   }
 
-  private schedule(assignmentId: string, policy: ScoutRolePassPolicy): void {
+  private schedule(assignmentId: string, policy: ScoutRoleWorkPassPolicy): void {
     const state = this.state(assignmentId);
     if (state.dirtySince == null) return;
     if (state.timer != null) this.clearTimer(state.timer);

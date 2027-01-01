@@ -17,6 +17,7 @@ import { BrokerRouteAliasService } from "./broker-route-alias-service.js";
 import { BrokerRouteAliasStore } from "./broker-route-alias-store.js";
 import { configureControlPlaneDatabase, migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
+import { ColdRegistry } from "./registry.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
 const NODE = "node-local";
@@ -64,7 +65,7 @@ afterEach(() => {
   for (const database of databases.splice(0)) database.close?.();
 });
 
-function setup() {
+function setup(overrides: Partial<Pick<ConstructorParameters<typeof AgentRosterService>[0], "resolveActiveWindowMs" | "resolveIdleFreeMs">> = {}) {
   const database = openControlPlaneSqliteDatabase(":memory:", { create: true }) as ControlPlaneSqliteTransactionalDatabase;
   configureControlPlaneDatabase(database);
   migrateControlPlaneDatabaseSchema(database);
@@ -77,6 +78,7 @@ function setup() {
     registry: () => registry as AgentRosterRegistryView,
     now: () => clock.now,
     log: (message) => logs.push(message),
+    ...overrides,
   });
   const add = (id: string, handle: string, project: string | null, createdAt = clock.now, metadata: Record<string, unknown> = {}) => {
     registry.agents[id] = agent(id, handle, project, metadata);
@@ -91,6 +93,31 @@ function numbers(service: AgentRosterService): Record<string, string> {
 }
 
 describe("AgentRosterService assignment", () => {
+  test("reconciles cold newcomers and holders without reading full registry rows", () => {
+    const { registry, service } = setup();
+    const unexpectedRead = (): never => { throw new Error("roster faulted a cold payload"); };
+    const cold = new ColdRegistry({
+      actors: unexpectedRead, agents: unexpectedRead, endpoints: unexpectedRead, conversations: unexpectedRead,
+    });
+    registry.actors = cold.actors.view;
+    registry.agents = cold.agents.view;
+    registry.endpoints = cold.endpoints.view;
+    cold.actors.add({ id: "z", kind: "agent", displayName: "Z", createdAt: START - 30 * DAY }, false);
+    cold.agents.add(agent("z", "z", "Scout", { staleLocalRegistration: true, staleMeshRegistration: true }), false);
+    cold.endpoints.add(endpoint("e", "z", {
+      lastResumedAt: new Date(START).toISOString(), lastSeenAt: START + DAY,
+    }), false);
+    cold.agents.add(agent("a", "a", null, { registeredAt: String(START / 1000) }), false);
+    cold.agents.add(agent("b", "b", null, { updatedAt: START, staleLocalRegistration: true }), false);
+
+    expect(service.reconcile().assigned).toEqual([{ agentId: "z", number: 1 }, { agentId: "a", number: 2 }]);
+    expect(service.entry("z")?.project).toBe("Scout");
+    registry.agents.a = agent("a", "a", null, { retiredFromFleet: true });
+    expect(service.reconcile().assigned).toEqual([]);
+    expect(service.entry("a")?.goneAt).toBe(START);
+    expect(service.entry("z")?.goneAt).toBeUndefined();
+  });
+
   test("numbers agents in the order the runtime first saw them, one roster across projects", () => {
     const { service, add } = setup();
     add("agent.c", "c", "openscout", START + 3);
@@ -842,5 +869,31 @@ describe("BrokerDeliveryRouter roster codes", () => {
     registry.endpoints["ep.box"] = endpoint("ep.box", "agent.box");
     expect(await router.resolveWithImplicitProjectAgent({ target: { kind: "agent_label", label: "box100" } }, options))
       .toMatchObject({ kind: "resolved", agent: { id: "agent.box" } });
+  });
+
+  test("dormant inactiveAt agents release roster slots after gone grace and respect dynamic inactivity windows", () => {
+    const { registry, clock, service, add } = setup({
+      resolveActiveWindowMs: () => DAY,
+      resolveIdleFreeMs: () => DAY,
+    });
+    add("agent.a", "alpha", "openscout", START);
+    add("agent.b", "beta", "openscout", START);
+    service.reconcile();
+    expect(service.entry("agent.a")?.code).toBe("OS-001");
+    expect(service.entry("agent.b")?.code).toBe("OS-002");
+
+    // Marking agent.a dormant (inactiveAt) immediately puts it into gone grace and frees its number.
+    registry.agents["agent.a"] = {
+      ...registry.agents["agent.a"]!,
+      metadata: { ...registry.agents["agent.a"]!.metadata, inactiveAt: clock.now },
+    };
+    service.reconcile();
+    expect(service.entry("agent.a")?.goneAt).toBe(clock.now);
+    clock.now += 10 * 60_000;
+    expect(service.reconcile().freed).toEqual([{ agentId: "agent.a", number: 1, reason: "gone" }]);
+
+    // Dynamic 24h idleFreeMs also frees quiet agent.b after 24h without activity.
+    clock.now = START + DAY;
+    expect(service.reconcile().freed).toEqual([{ agentId: "agent.b", number: 2, reason: "idle" }]);
   });
 });

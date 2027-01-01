@@ -19,7 +19,8 @@ const MAX_ENDPOINTS = 4_000;
 const TOP = 2 ** 53;
 /** `epochMs()` reads a smaller value as seconds. */
 const SECONDS_BELOW = 1_000_000_000_000;
-const ENDPOINT_FACTS = ["retiredFromFleet", "staleLocalRegistration", "lastSeenAt", "lastEnsuredAt", "lastStartedAt",
+/** Endpoint metadata that says whether a registration counts and how fresh it is. */
+export const ENDPOINT_FACTS = ["retiredFromFleet", "staleLocalRegistration", "lastSeenAt", "lastEnsuredAt", "lastStartedAt",
   "lastCompletedAt", "lastFailedAt", "startedAt"];
 
 const MESSAGE_COLUMNS = "id, conversation_id, seq, actor_id, created_at, json_extract(data_json,'$.metadata') AS metadata";
@@ -59,6 +60,23 @@ export class ChatSummaryTooLarge extends Error {}
 const newerFirst = (a: { lastSeq: number; id: string }, b: { lastSeq: number; id: string }) =>
   b.lastSeq - a.lastSeq || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
 
+// Copy at most 140 UTF-16 units. A substring of a normalized multi-MiB
+// message can otherwise keep the full backing string alive in the cache.
+function preview(body: string): string {
+  const units: number[] = [];
+  let space = false;
+  for (let i = 0; i < body.length && units.length < 140; i++) {
+    if (/\s/.test(body[i]!)) {
+      space = units.length > 0;
+      continue;
+    }
+    if (space) units.push(32);
+    if (units.length < 140) units.push(body.charCodeAt(i));
+    space = false;
+  }
+  return String.fromCharCode(...units);
+}
+
 function visible(room: Room): Entry[] {
   return room.visible ??= [...room.entries.values()]
     .filter(entry => !(entry.hidden === "in_board_room" ? room.board : entry.hidden))
@@ -79,6 +97,9 @@ export class ChatSummaries {
   private seq = 0;
   private since = 0;
   private readonly rooms = new Map<string, Room>();
+  // Replacing a message or reloading the window creates a new Entry, even
+  // for the same id. Never reuse previews across revisions or store epochs.
+  private previews = new Map<Entry, string>();
   private readonly roomOf = new Map<string, string>();
 
   constructor(private readonly reader: SpineReaderPool) {}
@@ -112,6 +133,7 @@ export class ChatSummaries {
   }
 
   private load(db: ControlPlaneSqliteDatabase, since: number) {
+    this.previews.clear();
     this.rooms.clear();
     this.roomOf.clear();
     for (const [from, to] of [[since, TOP], [since / 1_000, SECONDS_BELOW]] as const) {
@@ -212,11 +234,23 @@ export class ChatSummaries {
       const room = this.rooms.get(id), entry = room && visible(room).at(-1);
       return entry ? [[id, entry] as const] : [];
     }));
-    const previews = new Map(db.query<{ id: string; sha: string | null; body: unknown }>(CHAT_SUMMARY_SQL.bodies)
-      .all(JSON.stringify([...last.values()].map(entry => entry.id))).map(row => {
+    const missing = new Map<string, Entry>();
+    const previews = new Map<Entry, string>();
+    for (const entry of last.values()) {
+      const cached = this.previews.get(entry);
+      if (cached === undefined) missing.set(entry.id, entry);
+      else previews.set(entry, cached);
+    }
+    if (missing.size) {
+      const rows = db.query<{ id: string; sha: string | null; body: unknown }>(CHAT_SUMMARY_SQL.bodies)
+        .all(JSON.stringify([...missing.keys()]));
+      for (const row of rows) {
         const body = row.sha ? this.reader.blobs.readUtf8(row.sha) : row.body;
-        return [row.id, typeof body === "string" ? body.replace(/\s+/g, " ").trim().slice(0, 140) : null];
-      }));
+        if (typeof body === "string") previews.set(missing.get(row.id)!, preview(body));
+      }
+    }
+    // Keep one ordinary page, not the union of pages visited over a day.
+    this.previews = previews.size <= 100 ? previews : new Map();
 
     const actors = new Set<string>(), counterparts = new Set<string>();
     for (const id of ids) {
@@ -229,7 +263,7 @@ export class ChatSummaries {
         if (!self.has(entries[i]!.actorId)) unreadCount++;
       }
       page.items.push({ id, kind: chat.kind, title: chat.title, topic: chat.topic, participantIds,
-        last: entry ? { actorId: entry.actorId, at: entry.at, preview: previews.get(entry.id) ?? null } : null,
+        last: entry ? { actorId: entry.actorId, at: entry.at, preview: previews.get(entry) ?? null } : null,
         messageCount: entries.length, unreadCount } satisfies ChatSummary);
       for (const actor of participantIds) actors.add(actor);
       if (entry) actors.add(entry.actorId);

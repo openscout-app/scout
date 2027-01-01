@@ -13,6 +13,13 @@ boundary.
 | --- | --- |
 | `packages/protocol` | `@openscout/protocol`: contracts, identities, routing metadata, record types |
 | `packages/runtime` | `@openscout/runtime`: the runtime, persistence, service custody, mesh, delivery |
+| `packages/core` | V2 invocation pipeline, registry, guards and event store |
+| `packages/mesh` | V2 peer resolution, signing and forwarding, not the MCP extension |
+| `packages/adapters` | V2 harness invocation and runtime bridge, not transcript extraction. Local structured invocation requires `OPENSCOUT_V2_LOCAL_INVOCATION=1`. |
+| `packages/client` | HTTP, Unix socket and cursor-stream client for Spine |
+| `packages/board-app` | Host-served Vercel Board MCP App |
+| `packages/vercel-board-worker` | Supervised Node worker for Board operations |
+| `packages/scoutd-darwin-arm64` | Prebuilt Apple silicon supervisor |
 | `packages/cli` | `@openscout/scout`: the CLI and MCP server, with the runtime and pairing bundled into its install |
 | `packages/pairing` | `@openscout/pairing`: host side of phone pairing: encrypted bridge, controller, phone RPC |
 | `packages/agent-sessions` | `@openscout/agent-sessions`: harness adapters and session extraction |
@@ -29,6 +36,8 @@ into a package here first.
 
 ## Rules
 
+- Prose and UI say `runtime`; code, script, and spec filename identifiers remain stable.
+  Keep `runtime:broker`, `broker-daemon.ts` and `broker.agent.md` literal.
 - The runtime is the only writer of Scout records. Clients and adapters send
   commands through its API.
 - Harness transcripts are observed source material. Do not import them as
@@ -61,9 +70,15 @@ person whose machine it is.
 
 ## Checks
 
+- For core, mesh or adapters, run `bun run check:v2` separately. It checks
+  the v2 boundaries and all three packages.
+
 - Run the check for each package you change:
-  `bun run --cwd packages/<name> check`. Protocol, runtime, pairing, cli,
+  `bun run --cwd packages/<name> check`. Protocol, runtime, pairing, cli, client,
   agent-sessions, session-trace, and mesh-extension have one.
+- Pairing tests need `--isolate`. Use `bun run --cwd packages/pairing test`.
+- `bun run build:aot` builds experimental shared-runtime programs. Launch
+  remains opt-in with `OPENSCOUT_USE_AOT=1`.
 - Run the narrowest affected tests while you work.
 - When changing tests or removing behavior, use [test hygiene](.agents/skills/test-hygiene/SKILL.md) to tidy the suite through judgment.
 - New or changed process spawning or shell execution: `bun run sync-exec:fence`.

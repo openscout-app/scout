@@ -242,7 +242,7 @@ Examples:
 | `/scout:ask >> ref:8kj4pd Continue.` | `target: { kind: "binding_ref", ref: "8kj4pd" }` | `Continue.` |
 | `/scout:ask >> project:../talkie Compare auth.` | `projectPath: "../talkie"` | `Compare auth.` |
 | `/scout:ask --project ../talkie --harness claude Review.` | `projectPath: "../talkie", harness: "claude"` | `Review.` |
-| `/scout:send >> channel:ops Status is green.` | `target: { kind: "channel", channel: "ops" }` | `Status is green.` |
+| `/scout:ask --fyi >> channel:ops Status is green.` | `target: { kind: "channel", channel: "ops" }` | `Status is green.` |
 
 Supported route target forms: agent labels, `agent:<label>`, `alias:<name>`, `target:<handle>`,
 `ref:<id>`, `project:<path>`, `id:<agentId>`, `channel:<name>`, and
@@ -312,10 +312,10 @@ Contact line properties:
 
 | State | Meaning |
 |---|---|
-| `accepted` | local broker journaled/planned |
+| `accepted` | local broker persisted and planned delivery |
 | `queued` | target known, dispatch or compatible endpoint readiness pending |
 | `waking` | Scout starting/resuming compatible harness session |
-| `peer_acked` | remote broker journaled |
+| `peer_acked` | remote broker persisted the message |
 | `running` | target agent claimed |
 | `waiting` | blocked on named dependency |
 | `completed` | terminal success for layer |
@@ -346,7 +346,7 @@ event for semantic completion.
 | dispatch/routing | `packages/protocol/src/scout-dispatch.ts` |
 | composer route parser | `packages/protocol/src/scout-composer.ts` |
 | reply context | `packages/protocol/src/scout-reply-context.ts` |
-| broker | `packages/runtime/src/scout-broker.ts` |
+| broker | `packages/runtime/src/broker-daemon.ts` |
 | prompt projection | `packages/runtime/src/local-agents.ts` |
 
 ## Replying into a native Codex app thread

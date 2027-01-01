@@ -41,14 +41,14 @@ const read = (source: LedgerSource, id: string, card: object = {}, cards = new L
 const titles = (ledger: Awaited<ReturnType<typeof read>>) => ledger?.rows?.map((row) => row.title);
 
 describe("the stack", () => {
-  test("lists this chat's active and recent tasks in the order they were sent", async () => {
+  test("lists active tasks newest-first ahead of recent finished tasks", async () => {
     const { source } = runtime([
       { id: "new", sent: 2 }, { id: "recent", sent: 40, state: "completed", done: 10 }, { id: "old", sent: 90, state: "completed", done: 60 },
       { id: "other-chat", chat: "chat-2" }, { id: "no-chat", chat: null }, { id: "first", sent: 50 },
     ]);
     const ledger = await read(source, "new");
-    expect(titles(ledger)).toEqual(["Title of work-first", "Title of work-recent", "Title of work-new"]);
-    expect(ledger).toMatchObject({ superseded: false, more: 0, rows: [{ mark: "working" }, { mark: "done" }, { mark: "working", name: "new", workUrl: "http://127.0.0.1:1/work/work-new" }] });
+    expect(titles(ledger)).toEqual(["Title of work-new", "Title of work-first", "Title of work-recent"]);
+    expect(ledger).toMatchObject({ superseded: false, more: 0, rows: [{ mark: "working", name: "new", workUrl: "http://127.0.0.1:1/work/work-new" }, { mark: "working" }, { mark: "done" }] });
   });
 
   test("an ask that names no chat shows alone, since one requester covers many chats", async () => {
@@ -57,12 +57,25 @@ describe("the stack", () => {
     expect(reads).toEqual(["flight"]);
   });
 
-  test("keeps five rows with its own task among them, and counts the rest", async () => {
+  test("keeps five rows with its own task among them, counts the rest, and expands on request", async () => {
     const { source, reads } = runtime(Array.from({ length: 8 }, (_, i) => ({ id: `t${i}`, sent: i + 1, ...(i === 7 ? { state: "completed", done: 5 } : {}) })));
     const ledger = await read(source, "t7");
-    expect(titles(ledger)).toEqual(["t7", "t3", "t2", "t1", "t0"].map((id) => `Title of work-${id}`));
+    expect(titles(ledger)).toEqual(["t0", "t1", "t2", "t3", "t7"].map((id) => `Title of work-${id}`));
     expect(ledger?.more).toBe(3);
     expect(reads).toEqual(["flight", "asks:24"]);
+    const expanded = await read(source, "t7", { expanded: true });
+    expect(expanded?.rows).toHaveLength(8);
+    expect(expanded?.more).toBe(0);
+  });
+
+  test("follows supersededByFlightId so a cancelled placeholder shows the live replacement flight", async () => {
+    const { source } = runtime([
+      { id: "placeholder", sent: 2, state: "cancelled", done: 2, agent: "scout-platform-virgil-5.host", meta: { supersededByFlightId: "flt-real", harness: null } },
+      { id: "real", sent: 2, state: "running", agent: "scout-drover-10.host", meta: { harness: "claude", model: "claude-opus-5-6" } },
+    ]);
+    const ledger = await read(source, "placeholder");
+    expect(ledger?.rows?.find((row) => row.flightId === "flt-real")).toMatchObject({ flightId: "flt-real", mark: "working", harness: "claude", actor: "Opus" });
+    expect(ledger?.summary).toContain("Opus is working");
   });
 
   test("falls back to the flight's title, then the target, when the work record does not answer", async () => {
@@ -77,7 +90,7 @@ describe("the stack", () => {
     const { source } = runtime([...members, { id: "solo", sent: 1 }], { run: async () => run as unknown as WorkRunSummary });
     const ledger = await read(source, "one");
     expect(ledger?.rows).toHaveLength(2);
-    expect(ledger?.rows?.[0]).toMatchObject({
+    expect(ledger?.rows?.[1]).toMatchObject({
       key: "work-run", title: "Publish everywhere", mark: "part", lead: "1 of 3 waiting on ", status: "Chrome", canCancel: false,
       parts: [{ label: "Listing one" }, { label: "Listing two" }, { label: "Listing three", state: "Chrome", waits: true, since: ago(8) }],
     });
@@ -89,8 +102,8 @@ describe("the stack", () => {
       openQuestions: async () => [view("early", 20), view("late", 4), view("before", 40), view("stranger", 4, "someone.host")],
     });
     const rows = (await read(source, "b"))?.rows;
-    expect(rows?.map((row) => row.questions.map((question) => question.id))).toEqual([["early"], ["late"]]);
-    expect(rows?.[1]).toMatchObject({ mark: "part", status: "1 question waiting", questions: [{ text: "Cover Android?", options: ["Yes", "No"], since: ago(4) }] });
+    expect(rows?.map((row) => row.questions.map((question) => question.id))).toEqual([["late"], ["early"]]);
+    expect(rows?.[0]).toMatchObject({ mark: "part", status: "1 question waiting", questions: [{ text: "Cover Android?", options: ["Yes", "No"], since: ago(4) }] });
   });
 
   test("shows only steps from after the ask, read under the harness's own session id", async () => {
@@ -167,5 +180,53 @@ describe("older cards", () => {
 
   test("an unknown task has no ledger", async () => {
     expect(await read(both(), "missing")).toBeNull();
+  });
+
+  test("consecutive flightless FYI notes in one chat fold into the newest card and expand on request", async () => {
+    const cards = new LedgerCards();
+    const { source } = runtime([]);
+    for (let i = 1; i <= 6; i += 1) {
+      cards.recordNote({
+        key: `note:m-${i}`,
+        chat: "chat-1",
+        requesterId: "builder.host",
+        at: NOW + i,
+        row: {
+          key: `note:m-${i}`,
+          flightId: null,
+          kind: "note",
+          title: `Session ${i}`,
+          name: null,
+          project: "repo",
+          harness: i % 2 === 0 ? "antigravity" : "claude",
+          host: null,
+          mark: "done",
+          status: "FYI · Runtime update complete.",
+          lead: null,
+          onYou: false,
+          since: NOW + i,
+          canCancel: false,
+          wait: null,
+          said: "FYI: Runtime update complete.",
+          parts: [],
+          questions: [],
+          latest: [],
+          workUrl: null,
+          followUrl: `http://127.0.0.1:1/sessions/s-${i}`,
+        },
+      });
+    }
+    const newest = await readWorkLedger(source, cards, { flightId: "note:m-6", card: { at: NOW + 6 } }, NOW + 10);
+    expect(newest?.superseded).toBe(false);
+    expect(newest?.summary).toBe("6 notes sent");
+    expect(newest?.more).toBe(1);
+    expect(newest?.rows?.map((r) => r.title)).toEqual(["Session 6", "Session 5", "Session 4", "Session 3", "Session 2"]);
+
+    const older = await readWorkLedger(source, cards, { flightId: "note:m-1", card: { at: NOW + 1 } }, NOW + 10);
+    expect(older).toEqual({ superseded: true, rows: null, more: 0 });
+
+    const expanded = await readWorkLedger(source, cards, { flightId: "note:m-6", card: { at: NOW + 6, expanded: true } }, NOW + 10);
+    expect(expanded?.rows).toHaveLength(6);
+    expect(expanded?.more).toBe(0);
   });
 });

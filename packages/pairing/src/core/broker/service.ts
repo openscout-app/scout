@@ -22,6 +22,8 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 
 import {
+  type AgentRosterItem,
+  type AgentRosterPage,
   type ChatSummaryKind,
   type ChatSummaryPage,
   buildScoutReturnAddress as buildScoutReturnAddressRecord,
@@ -249,6 +251,9 @@ export type ScoutBrokerContext = {
   baseUrl: string;
   node: ScoutBrokerNodeRecord;
   snapshot: ScoutBrokerSnapshot;
+  /** Set by `scope: "roster"`, whose snapshot holds these agents and endpoints
+   * only. Absent there when the runtime does not serve the roster. */
+  agentRoster?: AgentRosterItem[];
   freshness?: {
     lastSuccessAt: number;
     ageMs: number;
@@ -1265,6 +1270,8 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
     params?: Record<string, string>;
     /** Override the default 200-page cap for full-snapshot reads on mature hosts. */
     maxPages?: number;
+    /** Keep just the rows in the window when the index is not ordered by time. */
+    include?: (item: T) => boolean;
     /** Stop paginating early once a DESC-ordered collection passes the requested window. */
     stopWhen?: (items: T[]) => boolean;
   } = {},
@@ -1292,7 +1299,7 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
       throw new Error(`Spine /v1/${segment} returned invalid page payload`);
     }
     for (const item of page.items) {
-      if (item && typeof item === "object") out.push(item);
+      if (item && typeof item === "object" && (!options.include || options.include(item))) out.push(item);
     }
     if (!page.hasMore || options.stopWhen?.(page.items)) return out;
     // Spine pages carry `nextCursor`; `nextBefore` is the pre-Spine name.
@@ -1434,7 +1441,9 @@ async function readPairingSpineContext(
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "member", { signal, maxPages: fullContextMaxPages }),
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", {
       signal, limit: 500, maxPages: fullContextMaxPages,
-      stopWhen: (items) => stopBeforeSince(items, (item) => item.createdAt),
+      // The message cursor is (conversation_id, seq), not a timestamp.
+      // Discard old rows as each page arrives. A later chat can still be new.
+      include: row => sinceMs === undefined || (typeof row.createdAt === "number" && (epochMs(row.createdAt) ?? 0) >= sinceMs),
     }),
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "invocation", {
       signal,
@@ -1481,8 +1490,6 @@ async function readPairingSpineContext(
   const messages: Record<string, MessageRecord> = {};
   for (const raw of rawMessages) {
     if (typeof raw.id !== "string" || !raw.id) continue;
-    const createdAt = typeof raw.createdAt === "number" ? raw.createdAt : 0;
-    if (sinceMs !== undefined && (epochMs(createdAt) ?? 0) < sinceMs) continue;
     let record = raw as unknown as MessageRecord & { refOnly?: boolean };
     if (record.refOnly) {
       const hydrated = await brokerReadJson<{ record?: MessageRecord }>(
@@ -1769,6 +1776,85 @@ export async function readScoutBrokerConversation(
   }
 }
 
+/** The most rows the runtime serves in one `/v1/messages` read. */
+export const SCOUT_THREAD_MAX_MESSAGES = 500;
+
+/**
+ * One chat as the runtime has it now: its record, its newest messages from the
+ * last day, and the actors the caller names. Every read is by index, so the
+ * cost follows the page and not this host's history. Nothing is cached here: a
+ * phone reads again because something changed. A chat the runtime does not
+ * have is absent from `conversations`. A failed read throws, and is never
+ * retried as a full one.
+ */
+export async function readScoutThread(
+  conversationId: string,
+  options: {
+    /** How many messages normally fill the page. */
+    messages: number;
+    /** Whether these messages fill the page. Some are never shown, and some pages start further back. */
+    fills: (thread: ScoutBrokerSnapshot) => boolean;
+    actors: (thread: ScoutBrokerSnapshot) => string[];
+    /** Also read those actors' endpoints and open runs. */
+    work?: boolean;
+  },
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutBrokerSnapshot> {
+  const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
+  const since = Date.now() - DEFAULT_SCOUT_BROKER_SNAPSHOT_WINDOW_MS;
+  const thread = createRuntimeRegistrySnapshot();
+  let limit = Math.min(options.messages, SCOUT_THREAD_MAX_MESSAGES);
+  /** Resolves to whether there may be older messages than these. */
+  const readNewest = async (): Promise<boolean> => {
+    const query = new URLSearchParams({ conversationId, since: String(since), limit: String(limit) });
+    const rows = await brokerReadJson<MessageRecord[]>(baseUrl, `/v1/messages?${query}`, { signal });
+    if (!Array.isArray(rows)) throw new Error("Invalid message page");
+    thread.messages = Object.fromEntries(rows.map((row) => [row.id, row]));
+    return rows.length >= limit;
+  };
+  let [conversation, more] = await Promise.all([
+    readPairingSpineRecord<Record<string, unknown>>(baseUrl, "conversation", conversationId, { signal }),
+    readNewest(),
+  ]);
+  if (conversation) thread.conversations[conversationId] = conversation as unknown as ConversationDefinition;
+  if (more && limit < SCOUT_THREAD_MAX_MESSAGES && !options.fills(thread)) {
+    limit = SCOUT_THREAD_MAX_MESSAGES;
+    more = await readNewest();
+  }
+  if (more && !options.fills(thread)) {
+    // Older than one read serves. The day's cached records have those, and
+    // the rows just read stay newer than any copy there.
+    const day = await loadScoutBrokerContext(baseUrl);
+    if (!day) throw new Error("The day's records are unavailable");
+    const older = Object.values(day.snapshot.messages).filter((message) => message.conversationId === conversationId);
+    thread.messages = { ...Object.fromEntries(older.map((message) => [message.id, message])), ...thread.messages };
+  }
+
+  await Promise.all(options.actors(thread).map(async (actorId) => {
+    const readActor = async () => {
+      const actor = await readPairingSpineRecord<Record<string, unknown>>(baseUrl, "actor", actorId, { signal });
+      if (!actor) return;
+      thread.actors[actorId] = actor as unknown as ActorIdentity;
+      if (actor.kind === "agent") thread.agents[actorId] = actor as unknown as AgentDefinition;
+    };
+    const readEndpoints = async () => {
+      for (const endpoint of await listPairingSpineCollection<AgentEndpoint & Record<string, unknown>>(baseUrl, "endpoint",
+        { signal, params: { actorId } })) thread.endpoints[endpoint.id] = { ...endpoint, agentId: actorId };
+    };
+    const readRuns = async (state: FlightRecord["state"]) => {
+      for (const flight of await listPairingSpineCollection<FlightRecord & Record<string, unknown>>(baseUrl, "flight", {
+        signal,
+        params: { targetActorId: actorId, state },
+        // Newest first, and a run older than the day is not shown.
+        stopWhen: (page) => (epochMs(page.at(-1)?.startedAt ?? since) ?? since) < since,
+      })) thread.flights[flight.id] = flight;
+    };
+    await Promise.all([readActor(),
+      ...(options.work ? [readEndpoints(), readRuns("queued"), readRuns("running"), readRuns("waiting")] : [])]);
+  }));
+  return thread;
+}
+
 /**
  * One bounded page of this host's chats, or null where the runtime does not
  * serve it (an older one refuses the view). An unreachable or failing runtime
@@ -1793,6 +1879,65 @@ export async function readScoutChatSummaries(
         (error.status === 404 || (error.status === 400 && error.code === "invalid_filter"))) return null;
     throw error;
   }
+}
+
+const AGENT_ROSTER_MAX_PAGES = 1_000;
+
+/**
+ * Every agent of this host with what a roster row needs, or no `agentRoster`
+ * where the runtime does not serve it. Any other failure, on any page, throws:
+ * part of a roster is not a roster.
+ */
+async function readScoutAgentRosterContext(baseUrl: string, signal: AbortSignal): Promise<ScoutBrokerContext> {
+  const agentRoster: AgentRosterItem[] = [];
+  const cursors = new Set<string>();
+  const agentsSeen = new Set<string>();
+  const endpointsSeen = new Set<string>();
+  let nodeId = "";
+  let after: string | null = null;
+  const context = (roster?: AgentRosterItem[]): ScoutBrokerContext => {
+    const { localNode, nodes, actors, agents, endpoints } = buildPairingRegistryRecords(nodeId, [],
+      (roster ?? []).map(({ agent }) => ({ ...agent, kind: "agent" })), (roster ?? []).flatMap((entry) => entry.endpoints));
+    return { baseUrl, node: localNode, snapshot: createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints }),
+      ...(roster ? { agentRoster: roster } : {}) };
+  };
+  for (let pages = 0; pages < AGENT_ROSTER_MAX_PAGES; pages += 1) {
+    let page: AgentRosterPage;
+    try {
+      page = await brokerReadJson<AgentRosterPage>(baseUrl,
+        `${scoutBrokerPaths.v1.coordinationAgents}${after ? `?${new URLSearchParams({ after })}` : ""}`, { signal });
+    } catch (error) {
+      // An older runtime has no such route. A runtime that has it refuses an
+      // agent too large for one page, which only the whole registry can hold.
+      // Never retry a denied, overloaded or failed read as a full one.
+      if (error instanceof ScoutBrokerHttpError
+        && ((pages === 0 && error.status === 404) || (error.status === 413 && error.code === "narrow_filters"))) return context();
+      throw error;
+    }
+    if (page?.schema !== "scout.agent-roster/v1" || !page.nodeId || !Array.isArray(page.items)) throw new Error("Invalid agent roster page");
+    if (nodeId && nodeId !== page.nodeId) throw new Error("The roster changed hosts while paging");
+    nodeId = page.nodeId;
+    for (const item of page.items) {
+      const id = item.agent?.id;
+      if (typeof id !== "string" || !id || agentsSeen.has(id) || typeof item.agent.displayName !== "string"
+          || typeof item.working !== "boolean" || !Array.isArray(item.endpoints)) {
+        throw new Error("Invalid roster agent");
+      }
+      agentsSeen.add(id);
+      for (const endpoint of item.endpoints) {
+        if (!endpoint.id || endpoint.agentId !== id || endpointsSeen.has(endpoint.id)) throw new Error("Invalid roster registration");
+        endpointsSeen.add(endpoint.id);
+      }
+      agentRoster.push(item);
+    }
+    if (page.next === null) return context(agentRoster);
+    if (!page.items.length || typeof page.next !== "string" || !page.next || cursors.has(page.next)) {
+      throw new Error("Invalid agent roster cursor");
+    }
+    cursors.add(page.next);
+    after = page.next;
+  }
+  throw new Error("The agent roster exceeded the page budget before the last page");
 }
 
 /** Resolve only the participants needed for mobile startup. An incomplete
@@ -1940,7 +2085,8 @@ export async function loadScoutBrokerContext(
     signal?: AbortSignal;
     since?: number | null;
     force?: boolean;
-    scope?: "conversations" | "agents";
+    /** `roster` reads `agentRoster` and none of the day's records. */
+    scope?: "conversations" | "agents" | "roster";
     /**
      * Cold UI reads can paint from the durable projection while this large
      * snapshot warms. Once a value exists, callers still receive it
@@ -1981,12 +2127,14 @@ export async function loadScoutBrokerContext(
     // every other waiter.
     const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
     try {
-      const { node, snapshot } = await readPairingSpineContext(baseUrl, {
-        signal,
-        since: since && since > 0 ? Math.trunc(since) : undefined,
-        scope: options.scope,
-      });
-      return { baseUrl, node, snapshot, freshness: {
+      const context = options.scope === "roster"
+        ? await readScoutAgentRosterContext(baseUrl, signal)
+        : { baseUrl, ...await readPairingSpineContext(baseUrl, {
+            signal,
+            since: since && since > 0 ? Math.trunc(since) : undefined,
+            scope: options.scope,
+          }) };
+      return { ...context, freshness: {
         lastSuccessAt: Date.now(), ageMs: 0, stale: false, refreshing: false, lastFailureAt: null,
       } };
     } catch {
@@ -2636,7 +2784,7 @@ async function ensureTargetRelayAgentRegistered(
   }
 
   await syncBrokerBinding(baseUrl, snapshot, binding, {
-    includeEndpoint: binding.endpoint.state !== "waiting",
+    includeEndpoint: binding.endpoint.state !== "waiting" && binding.endpoint.state !== "offline",
   });
   return Boolean(binding);
 }
@@ -3765,6 +3913,19 @@ export async function sendScoutDirectMessage(input: {
     messageId: delivery.message.id,
     flight: delivery.flight,
   };
+}
+
+/**
+ * The agent a keyed operator message already went to, or null when this runtime
+ * has no record of the key. Reads only: the key stays open for the same message.
+ */
+export async function findScoutDirectMessageAgent(clientMessageId: string): Promise<string | null> {
+  const query = new URLSearchParams({ requesterId: OPERATOR_ID, operation: "deliver" });
+  const { receipt } = await brokerReadJson<{ receipt: { result?: ScoutDeliverResponse } | null }>(
+    resolveScoutBrokerUrl(),
+    `/v1/request-receipts/${encodeURIComponent(scoutDeliveryRequestId(clientMessageId))}?${query}`,
+  );
+  return receipt?.result?.kind === "delivery" ? receipt.result.targetAgentId ?? null : null;
 }
 
 /** Pending approvals on other machines that share them with this one (runtime mesh-approvals.ts). */

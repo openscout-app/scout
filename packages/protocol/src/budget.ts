@@ -122,3 +122,32 @@ export interface BudgetQuotaWindowSnapshot {
   metadata?: MetadataMap;
   createdAt?: number;
 }
+
+/** GET /v1/work/runs/:id?usage=1. Local harness receipts only, not a bill. */
+export interface WorkRunUsage {
+  runId: ScoutId;
+  workId: ScoutId;
+  participants: WorkUsageParticipant[];
+  totals: WorkUsageTotals;
+  /** A safety limit was reached; even observed amounts may be incomplete. */
+  truncated: boolean;
+}
+
+export interface WorkUsageTotals extends BudgetUsageTotals {
+  /** Null prices are omitted from sums, never inferred from equivalent cost. */
+  missingBilledEventCount: number;
+  byBillingMode: Record<BudgetBillingMode, BudgetUsageTotals>;
+}
+
+export interface WorkUsageParticipant {
+  role: "worker" | "synthesizer" | "stage" | "item" | "lead" | "retired";
+  label: string;
+  index?: number;
+  workId?: ScoutId;
+  flightId?: ScoutId;
+  invocationId?: ScoutId;
+  attempt: "current" | "retired" | "additional";
+  /** Observed means at least one event, not necessarily a whole turn. */
+  coverage: "observed" | "missing" | "unknown" | "not_started";
+  totals: WorkUsageTotals;
+}

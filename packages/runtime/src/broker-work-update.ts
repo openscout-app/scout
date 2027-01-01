@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 
 import {
   WORK_CLAIM_METADATA_KEY,
+  WORK_HANDOFF_METADATA_KEY,
   WORK_REVISION_METADATA_KEY,
   assertValidCollaborationEvent,
   assertValidCollaborationRecord,
@@ -72,6 +73,7 @@ const RUNTIME_OWNED_METADATA_KEYS = new Set<string>([
   WORK_CLAIM_METADATA_KEY,
   "workClaimGeneration",
   "workPlacement",
+  WORK_HANDOFF_METADATA_KEY,
   WORK_REVISION_METADATA_KEY,
   "derivedRecords",
   "deliveryRequestId",
@@ -478,7 +480,7 @@ export function planWorkUpdate(
   const mergedMetadata: Record<string, unknown> = { ...(workingBase.metadata ?? {}) };
   if (request.metadata) {
     for (const [key, value] of Object.entries(request.metadata)) {
-      if (RUNTIME_OWNED_METADATA_KEYS.has(key) || (current.runContract && key === "runState")) continue;
+      if (RUNTIME_OWNED_METADATA_KEYS.has(key) || (current.runContract && (key === "runState" || key === "planIntegrationReady"))) continue;
       mergedMetadata[key] = value;
     }
   }

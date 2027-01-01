@@ -403,7 +403,7 @@ test("dispatcher --assurance maps at-least-once and at-most-once to trust.anyEpo
 
 test("plain output says when posting followed the channel, which ID a role names, and why an agent or a dispatch is not routable", async () => {
   const responses: Record<string, unknown> = {
-    "/v1/integrations/vercel-board/plan": { connectionId: "c1", channel: "search", conversationId: "room-2", tasks: [{ taskId: "t9", state: "ready" }], swarm: true, followedChannel: true },
+    "/v1/integrations/vercel-board/plan": { connectionId: "c1", channel: "search", conversationId: "room-2", planId: "p1", lead: "agent-next", tasks: [{ taskId: "t9", state: "ready" }], swarm: true, followedChannel: true },
     "/v1/integrations/vercel-board/roles": { connectionId: "c1", notes: ["session-abc is agent session-abc.main.laptop; the role names session-abc.main.laptop, the ID a dispatch routes to."],
       declared: [{ agentId: "session-abc.main.laptop", role: "builder", declaredAt: 1, route: { agentId: "session-abc.main.laptop", state: "unroutable", detail: "Session Abc is Gone: not_alive." } }] },
     "/v1/integrations/vercel-board/dispatcher": { connectionId: "c1", enabled: true, policy: "manual", channels: [], capabilities: {}, policies: {}, steps: [], wakes: { events: true, sweepMs: 5000 },
@@ -418,6 +418,7 @@ test("plain output says when posting followed the channel, which ID a role names
       const run = (args: string[]) => runVercelBoardCommand(createScoutCommandContext({ cwd: dir, env, outputMode: "plain", stdout: line => output.push(line) }), args);
       await run(["plan", "--connection", "c1", "--channel", "search", "--file", "plan.json", "--post"]);
       expect(output.join("\n")).toContain("Followed search on c1, so Scout keeps a copy of the plan and dispatches from it.");
+      expect(output.join("\n")).toContain("Plan p1 · Lead agent-next");
       output.length = 0;
       await run(["role", "--connection", "c1", "--role", "builder", "--agent", "session-abc"]);
       expect(output.join("\n")).toBe([

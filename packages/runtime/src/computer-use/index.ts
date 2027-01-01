@@ -326,7 +326,8 @@ export function normalizeDriveNoteLine(raw: string): { line: string; truncated: 
 export interface ScoutComputerClient {
   /** Remote capture paths belong to this host, not the caller's filesystem. */
   readonly remoteHost?: string;
-  status(): Promise<ComputerStatus>;
+  /** Restart verification must observe the current agent, even within the capability cache lifetime. */
+  status(options?: { forceRefresh?: boolean }): Promise<ComputerStatus>;
   /** Ask the runtime to start Scout Computer on demand (subject to computer policy). */
   start?(options?: { wait?: boolean; timeoutMs?: number; agent?: string }): Promise<ComputerReceipt>;
   driveStatus(): Promise<{ connected: boolean; state: string; leases: ComputerDriveLeaseSummary[] }>;
@@ -1068,8 +1069,8 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
 
   return {
     ...(remoteHost ? { remoteHost } : {}),
-    async status(): Promise<ComputerStatus> {
-      const detailed = await runtimeCapabilitiesDetailed();
+    async status({ forceRefresh } = {}): Promise<ComputerStatus> {
+      const detailed = await runtimeCapabilitiesDetailed({ forceRefresh });
       if (!detailed.ok) {
         const reason = detailed.code === "host_agent_unavailable"
           ? detailed.detail
@@ -1115,8 +1116,17 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           ...(capabilities.agentBuild.version ? { version: capabilities.agentBuild.version } : {}),
         };
         if (reportedBundle && runningMtimeMs && (!remoteHost || options.statMtimeMs)) {
-          const execName = reportedBundle.endsWith("ScoutComputerAgent.app") ? "ScoutComputerAgent" : "ScoutComputer";
-          const installedMtimeMs = await statMtimeMs(join(reportedBundle, "Contents", "MacOS", execName));
+          const candidates = reportedBundle.endsWith("ScoutComputerAgent.app")
+            ? [join(reportedBundle, "Contents", "MacOS", "ScoutComputerAgent")]
+            : [
+                join(reportedBundle, "Contents", "MacOS", "ScoutComputerAgent"),
+                join(reportedBundle, "Contents", "MacOS", "ScoutComputer"),
+              ];
+          let installedMtimeMs: number | null = null;
+          for (const candidate of candidates) {
+            installedMtimeMs = await statMtimeMs(candidate);
+            if (installedMtimeMs !== null) break;
+          }
           if (installedMtimeMs !== null) {
             build.installedMtimeMs = installedMtimeMs;
             if (installedMtimeMs > runningMtimeMs + 1_000) {

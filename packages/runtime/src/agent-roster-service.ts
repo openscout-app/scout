@@ -27,6 +27,14 @@ import {
 } from "@openscout/protocol";
 
 import type { AgentRosterStore, RosterAgentRow, RosterProjectRow } from "./agent-roster-store.js";
+import { isAgentOnActiveField } from "./registry.js";
+import {
+  AGENT_ACTIVITY_KEYS,
+  ENDPOINT_ACTIVITY_KEYS,
+  actorDirectory,
+  agentDirectory,
+  endpointDirectory,
+} from "./registry.js";
 
 /**
  * The agent roster (docs/agent-roster.md): a three-digit number per agent,
@@ -81,6 +89,20 @@ export type AgentRosterRegistryView = {
   endpoints?: Readonly<Record<string, AgentEndpoint>>;
 };
 
+type RosterAgent = Pick<AgentDefinition, "metadata">;
+
+// Read the same scalar fields from plain snapshots and indexed registries.
+// Enumerating a cold registry proxy directly would fault a payload per id.
+function rosterDirectory(registry: AgentRosterRegistryView) {
+  return {
+    agents: agentDirectory(registry.agents),
+    actors: actorDirectory(registry.actors ?? {}),
+    endpoints: endpointDirectory(registry.endpoints ?? {}),
+  };
+}
+
+type RosterDirectory = ReturnType<typeof rosterDirectory>;
+
 export type AgentRosterServiceOptions = {
   store: AgentRosterStore;
   registry: () => AgentRosterRegistryView;
@@ -88,6 +110,9 @@ export type AgentRosterServiceOptions = {
   goneGraceMs?: number;
   activeWindowMs?: number;
   idleFreeMs?: number;
+  /** Optional dynamic resolvers (e.g. from host `lifecycle.inactivityHours`). */
+  resolveActiveWindowMs?: () => number;
+  resolveIdleFreeMs?: () => number;
   log?: (message: string) => void;
 };
 
@@ -114,28 +139,6 @@ export class AgentRosterError extends Error {
   }
 }
 
-const AGENT_ACTIVITY_KEYS = [
-  "lastSeenAt",
-  "lastActivityAt",
-  "updatedAt",
-  "registeredAt",
-  "startedAt",
-  "lastCompletedAt",
-] as const;
-
-const ENDPOINT_ACTIVITY_KEYS = [
-  "lastSeenAt",
-  "lastEnsuredAt",
-  "lastStartedAt",
-  "lastCompletedAt",
-  "lastFailedAt",
-  "lastResumedAt",
-  "lastInterruptedAt",
-  "startedAt",
-  "updatedAt",
-  "registeredAt",
-] as const;
-
 function timestampMs(value: unknown): number {
   const numeric = typeof value === "number"
     ? value
@@ -159,9 +162,9 @@ function latestMetadataTimestamp(metadata: Record<string, unknown> | undefined, 
 }
 
 /** Each agent's latest endpoint activity. */
-function endpointActivityByAgent(registry: AgentRosterRegistryView, now: number): Map<string, number> {
+function endpointActivityByAgent(registry: RosterDirectory, now: number): Map<string, number> {
   const activity = new Map<string, number>();
-  for (const endpoint of Object.values(registry.endpoints ?? {})) {
+  for (const endpoint of Object.values(registry.endpoints)) {
     const at = latestMetadataTimestamp(endpoint.metadata, ENDPOINT_ACTIVITY_KEYS, now);
     if (at > (activity.get(endpoint.agentId) ?? 0)) activity.set(endpoint.agentId, at);
   }
@@ -173,13 +176,13 @@ function endpointActivityByAgent(registry: AgentRosterRegistryView, now: number)
  * endpoints was last active. The activity is never later than now.
  */
 function agentActivityAt(
-  registry: AgentRosterRegistryView,
+  registry: RosterDirectory,
   agentId: string,
-  agent: AgentDefinition,
+  agent: RosterAgent,
   endpointActivity: ReadonlyMap<string, number>,
   now: number,
 ): { firstSeenAt: number; activeAt: number } {
-  const firstSeenAt = timestampMs(registry.actors?.[agentId]?.createdAt)
+  const firstSeenAt = timestampMs(registry.actors[agentId]?.createdAt)
     || timestampMs(agent.metadata?.["registeredAt"]);
   const activeAt = Math.max(
     activityAt(firstSeenAt, now),
@@ -190,7 +193,7 @@ function agentActivityAt(
 }
 
 /** The agent's project name as its record carries it (the apps read the same field). */
-export function rosterProjectNameForAgent(agent: AgentDefinition | undefined): string | null {
+export function rosterProjectNameForAgent(agent: RosterAgent | undefined): string | null {
   const value = agent?.metadata?.["project"];
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -200,11 +203,17 @@ export function rosterProjectNameForAgent(agent: AgentDefinition | undefined): s
  * Retired from the fleet, or superseded locally. A mesh agent whose peer has
  * gone quiet is not retired; it keeps its number until its record is deleted.
  */
-export function isRosterRetiredAgent(agent: AgentDefinition | undefined): boolean {
+export function isRosterRetiredAgent(agent: RosterAgent | undefined): boolean {
   if (!agent) return true;
   const metadata = agent.metadata ?? {};
-  if (metadata["retiredFromFleet"] === true) return true;
-  return metadata["staleLocalRegistration"] === true && metadata["staleMeshRegistration"] !== true;
+  // A remote mesh agent whose peer went quiet keeps its number until idle,
+  // unless retired, dormant (`inactiveAt`), or archived.
+  if (metadata["staleLocalRegistration"] === true && metadata["staleMeshRegistration"] === true) {
+    return metadata["retiredFromFleet"] === true
+      || typeof metadata["inactiveAt"] === "number"
+      || typeof metadata["archivedAt"] === "number";
+  }
+  return !isAgentOnActiveField(agent);
 }
 
 /**
@@ -256,6 +265,8 @@ export class AgentRosterService {
   private readonly goneGraceMs: number;
   private readonly activeWindowMs: number;
   private readonly idleFreeMs: number;
+  private readonly resolveActiveWindowMs?: () => number;
+  private readonly resolveIdleFreeMs?: () => number;
   /** The latest activity reconcile has seen per agent, which can be ahead of the store by less than ROSTER_ACTIVITY_WRITE_STEP_MS. */
   private readonly seenActivity = new Map<string, number>();
   private fullWarned = false;
@@ -265,12 +276,30 @@ export class AgentRosterService {
     this.goneGraceMs = options.goneGraceMs ?? ROSTER_GONE_GRACE_MS;
     this.activeWindowMs = options.activeWindowMs ?? ROSTER_ACTIVE_WINDOW_MS;
     this.idleFreeMs = options.idleFreeMs ?? ROSTER_IDLE_FREE_MS;
+    this.resolveActiveWindowMs = options.resolveActiveWindowMs;
+    this.resolveIdleFreeMs = options.resolveIdleFreeMs;
+  }
+
+  private currentActiveWindowMs(): number {
+    const dynamic = this.resolveActiveWindowMs?.();
+    return typeof dynamic === "number" && Number.isFinite(dynamic) && dynamic > 0
+      ? dynamic
+      : this.activeWindowMs;
+  }
+
+  private currentIdleFreeMs(): number {
+    const dynamic = this.resolveIdleFreeMs?.();
+    return typeof dynamic === "number" && Number.isFinite(dynamic) && dynamic > 0
+      ? dynamic
+      : this.idleFreeMs;
   }
 
   /** Number newly active agents, mark deleted and retired ones, and free numbers past their grace or idle too long. */
   reconcile(): AgentRosterReconcileResult {
-    const registry = this.options.registry();
+    const registry = rosterDirectory(this.options.registry());
     const now = this.now();
+    const activeWindowMs = this.currentActiveWindowMs();
+    const idleFreeMs = this.currentIdleFreeMs();
     const endpointActivity = endpointActivityByAgent(registry, now);
     return this.options.store.transaction(() => {
       const state = this.load();
@@ -283,14 +312,14 @@ export class AgentRosterService {
         if (agent && !isRosterRetiredAgent(agent)) {
           const seenAt = agentActivityAt(registry, row.agentId, agent, endpointActivity, now).activeAt;
           const activeAt = this.latestActivity(row, seenAt);
-          if (now - Math.max(activeAt, row.assignedAt) >= this.idleFreeMs) {
+          if (now - Math.max(activeAt, row.assignedAt) >= idleFreeMs) {
             this.removeAgent(state, row.agentId);
             this.seenActivity.delete(row.agentId);
             result.freed.push({ agentId: row.agentId, number: row.number, reason: "idle" });
             continue;
           }
           this.seenActivity.set(row.agentId, activeAt);
-          if (row.source === "auto" && now - Math.max(activeAt, row.assignedAt) >= this.activeWindowMs) {
+          if (row.source === "auto" && now - Math.max(activeAt, row.assignedAt) >= activeWindowMs) {
             reclaimable.push({ agentId: row.agentId, number: row.number, activeAt, stale: agent.metadata?.["staleLocalRegistration"] === true });
           }
           const project = rosterProjectNameForAgent(agent);
@@ -390,7 +419,7 @@ export class AgentRosterService {
       const state = this.load();
       let project = state.projects.get(key);
       if (!project) {
-        const known = Object.values(this.options.registry().agents)
+        const known = Object.values(agentDirectory(this.options.registry().agents))
           .map(rosterProjectNameForAgent)
           .find((candidate) => candidate !== null && rosterProjectKey(candidate) === key);
         if (!known) {
@@ -430,7 +459,7 @@ export class AgentRosterService {
    */
   importEntries(request: AgentRosterImportRequest): AgentRosterImportResult {
     const dryRun = request.dryRun === true;
-    const registry = this.options.registry();
+    const registry = rosterDirectory(this.options.registry());
     const now = this.now();
     const endpointActivity = endpointActivityByAgent(registry, now);
     const run = (): AgentRosterImportResult => {
@@ -746,13 +775,13 @@ export class AgentRosterService {
 
   /** Listed agents without a number, active within the window, in the order the runtime first saw them. */
   private activeNewcomers(
-    registry: AgentRosterRegistryView,
+    registry: RosterDirectory,
     state: RosterState,
     now: number,
     endpointActivity: ReadonlyMap<string, number>,
-  ): Array<{ agentId: string; agent: AgentDefinition; firstSeenAt: number; activeAt: number }> {
-    const cutoff = now - this.activeWindowMs;
-    const newcomers: Array<{ agentId: string; agent: AgentDefinition; firstSeenAt: number; activeAt: number }> = [];
+  ): Array<{ agentId: string; agent: RosterAgent; firstSeenAt: number; activeAt: number }> {
+    const cutoff = now - this.currentActiveWindowMs();
+    const newcomers: Array<{ agentId: string; agent: RosterAgent; firstSeenAt: number; activeAt: number }> = [];
     for (const [agentId, agent] of Object.entries(registry.agents)) {
       if (state.agents.has(agentId) || isRosterRetiredAgent(agent)) continue;
       const { firstSeenAt, activeAt } = agentActivityAt(registry, agentId, agent, endpointActivity, now);

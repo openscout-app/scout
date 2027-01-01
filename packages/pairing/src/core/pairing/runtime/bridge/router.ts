@@ -1,3 +1,4 @@
+import { followMobileTail } from "./mobile-tail-feed.ts";
 import { mobileReadWorker } from "../../../../db/mobile-read.ts";
 import { resolveLegacyWebEntry } from "@openscout/runtime/client";
 // tRPC v11 router for the Bridge server.
@@ -55,7 +56,8 @@ import {
 
 import { getTailFanout } from "./tail-fanout.ts";
 import { bridgeDiagnostics } from "./diagnostics.ts";
-import { liveActivityTokenRegistered } from "./live-activity.ts";
+import { liveActivityTokenRegistered, trackedItemActivity } from "./live-activity.ts";
+import { readLiveActivityWork } from "./live-activity-read.ts";
 import type { TailEvent } from "@openscout/runtime/harnesses";
 
 import { log } from "./log.ts";
@@ -94,6 +96,7 @@ import {
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
 import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID, scoutStateFreeDiskBytes } from "../../../mobile/ask-session.ts";
+import { getMobileCloudStatus, startMobileCloudSession } from "../../../mobile/cloud-session.ts";
 import { readTranscriptPage, readTranscriptReplay } from "../../../mobile/transcript-page.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
@@ -104,7 +107,6 @@ import { collectHerdrHostAttention } from "../../../attention/herdr-host-attenti
 import { answerHerdrPermission } from "../../../attention/herdr-permission-answer.ts";
 import {
   decideMobilePermission,
-  liveActivityQuestions,
   queryPermissionInboxItems,
 } from "../../../attention/runtime-permissions.ts";
 import {
@@ -127,7 +129,12 @@ import {
 } from "./mobile-remote.ts";
 import { requireCredentialIdentity } from "./credential-binding.ts";
 import { InvalidMobileTerminalSessionError } from "./mobile-terminal-session.ts";
-import { syncLiveActivityPushToken, syncMobilePushRegistrationWithRelay } from "@openscout/runtime/mobile-push";
+import {
+  LIVE_ACTIVITY_MAX_TRACKED_ITEMS,
+  normalizeLiveActivityTrackedItems,
+  syncLiveActivityPushToken,
+  syncMobilePushRegistrationWithRelay,
+} from "@openscout/runtime/mobile-push";
 import {
   connectCodexDeckThread,
   getCodexDeckThreadSnapshot,
@@ -162,6 +169,8 @@ import { homedir } from "os";
 // Context
 // ---------------------------------------------------------------------------
 
+import type { TrustedPeerScope } from "@openscout/runtime/pairing-security";
+
 export interface BridgeContext {
   bridge: Bridge;
   cwd: string;
@@ -169,6 +178,7 @@ export interface BridgeContext {
   credentialBinding?: object;
   secureTransport?: boolean;
   trustedPeer?: boolean;
+  peerScope?: TrustedPeerScope;
   reconnectRoom?: string;
   relayUrls?: string[];
 }
@@ -212,11 +222,29 @@ const protectedMobileProcedure = procedure.use(({ ctx, next }) => {
   return next({ ctx });
 });
 
+const BROWSER_DENIED_MESSAGE = "Terminal and remote desktop procedures are not available to browser-paired devices.";
+
+const nativeDeviceProcedure = procedure.use(({ ctx, next }) => {
+  if (ctx.peerScope === "browser") {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: BROWSER_DENIED_MESSAGE,
+    });
+  }
+  return next({ ctx });
+});
+
 const remoteControlProcedure = procedure.use(({ ctx, next }) => {
   if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
     throw new TRPCError({
       code: "UNAUTHORIZED",
       message: "Remote control requires a trusted paired device over the encrypted bridge.",
+    });
+  }
+  if (ctx.peerScope === "browser") {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: BROWSER_DENIED_MESSAGE,
     });
   }
   let identity: ReturnType<typeof requireCredentialIdentity>;
@@ -593,8 +621,34 @@ function compactTranscriptStepLine(line: string): string | null {
   }
 }
 
+// A prompt delivered while Claude is working appears once as a queued
+// command attachment. Queue operations and rendered reminders are bookkeeping.
+// Project only the delivered human text into the existing user-line schema.
+function transcriptPrompt(line: string): string {
+  if (!line.includes('"queued_command"') || !line.includes('"attachment"')) return line;
+  try {
+    const entry = JSON.parse(line);
+    const command = entry?.attachment;
+    if (entry?.type !== "attachment" || entry.isMeta || entry.isSidechain || entry.isCompactSummary
+      || command?.type !== "queued_command" || command.commandMode !== "prompt"
+      || command.origin?.kind !== "human" || typeof command.prompt !== "string" || !command.prompt.trim()) return line;
+    return JSON.stringify({
+      type: "user",
+      timestamp: entry.timestamp ?? command.timestamp,
+      message: { role: "user", content: command.prompt },
+    });
+  } catch {
+    return line;
+  }
+}
+
+function transcriptMessage(line: string): string | null {
+  const prompt = transcriptPrompt(line);
+  return isTranscriptMessageLine(prompt) ? prompt : null;
+}
+
 function indexedTranscriptStep(line: string, index: number): string | null {
-  const compact = compactTranscriptStepLine(line);
+  const compact = compactTranscriptStepLine(transcriptPrompt(line));
   return compact ? `{"_line":${index},${compact.slice(1)}` : null;
 }
 
@@ -1013,16 +1067,7 @@ async function queryHerdrInboxItems(): Promise<MobileInboxItem[]> {
   }));
 }
 
-/**
- * The open asks the phone's Live Activity counts: declared needs, runtime
- * permission requests, and session approvals and questions. Herdr terminal
- * prompts are left out, as the phone leaves them out of its count.
- */
-export async function queryLiveActivityInboxItems(bridge: Bridge): Promise<MobileInboxItem[]> {
-  return [...await liveActivityQuestions(), ...queryMobileInboxItems(bridge)];
-}
-
-function queryMobileInboxItems(bridge: Bridge): MobileInboxItem[] {
+export function queryMobileInboxItems(bridge: Bridge): MobileInboxItem[] {
   const items: MobileInboxItem[] = [];
 
   for (const session of bridge.getSessionSummaries()) {
@@ -1077,7 +1122,8 @@ const sessionRouter = t.router({
       });
     }),
 
-  list: procedure.query(({ ctx }) => {
+  list: procedure.query(async ({ ctx }) => {
+    await ctx.bridge.ensureConfiguredSessions();
     return ctx.bridge.listSessions();
   }),
 
@@ -1165,6 +1211,13 @@ const mobileAskSessionProcedure = procedure
       });
     });
 
+const liveActivityTrackedInput = z.array(z.object({
+  flightId: z.string().max(200).optional(),
+  conversationId: z.string().max(300).optional(),
+  sessionId: z.string().max(300).optional(),
+  harness: z.string().max(64).optional(),
+})).max(LIVE_ACTIVITY_MAX_TRACKED_ITEMS);
+
 const mobileRouter = t.router({
   runtimeCapabilities: procedure
     .input(z.object({ projectRoot: z.string().optional() }).optional())
@@ -1204,9 +1257,31 @@ const mobileRouter = t.router({
       };
     }),
 
+  // What this host has going for the sessions and runs a phone tracks, and
+  // which of them are live. The phone starts, updates and ends its Live
+  // Activity from this while it is open. A host without this route can't
+  // scope its pushes either, so the phone hands that host no token.
+  liveActivityState: procedure
+    .input(z.object({ tracked: liveActivityTrackedInput }))
+    .query(async ({ input, ctx }) => {
+      const tracked = normalizeLiveActivityTrackedItems(input.tracked);
+      const work = await readLiveActivityWork(queryMobileInboxItems(ctx.bridge), [tracked]);
+      const view = work.viewFor(tracked);
+      const active = trackedItemActivity(work.inputFor(tracked));
+      return {
+        state: view.state,
+        // False when a tracked session could not be read just now: "nothing
+        // live" then means "not known", and the phone keeps what it shows.
+        complete: !view.unknown,
+        items: tracked.map((item, index) => ({ ...item, active: active[index] === true })),
+      };
+    }),
+
   // A Live Activity's ActivityKit push token ("update") or the app's
   // push-to-start token ("start"). The host then pushes its summary there
-  // while the app is suspended. A null token removes it.
+  // while the app is suspended, for the `tracked` items only. An older app
+  // sends no list and gets the whole-host summary. `shared` says another host
+  // pushes to the same activity. A null token removes it.
   liveActivitySync: procedure
     .input(z.object({
       kind: z.enum(["update", "start"]),
@@ -1214,6 +1289,8 @@ const mobileRouter = t.router({
       activityId: z.string().max(200).nullable().optional(),
       appBundleId: z.string().min(1).max(200),
       apnsEnvironment: z.enum(["development", "production"]),
+      tracked: liveActivityTrackedInput.nullable().optional(),
+      shared: z.boolean().optional(),
     }))
     .mutation(({ input, ctx }) => {
       if (!ctx.deviceId) {
@@ -1229,6 +1306,8 @@ const mobileRouter = t.router({
         apnsEnvironment: input.apnsEnvironment,
         pushToken: input.pushToken,
         activityId: input.activityId ?? null,
+        tracked: input.tracked ?? null,
+        shared: input.shared ?? false,
       });
       if (result.registered) liveActivityTokenRegistered();
       return result;
@@ -1490,6 +1569,7 @@ const mobileRouter = t.router({
         model: z.string().optional(),
         reasoningEffort: z.string().optional(),
         forceNew: z.boolean().optional(),
+        clientMessageId: z.string().nullable().optional(),
         seed: z
           .object({
             instructions: z.string().nullable().optional(),
@@ -1518,6 +1598,24 @@ const mobileRouter = t.router({
         ctx.deviceId,
       );
     }),
+
+  /** Where this host can start a cloud session, and the models each place runs. */
+  cloudStatus: protectedMobileProcedure
+    .query(() => getMobileCloudStatus()),
+
+  /** Strict, so a file sent to a cloud session is refused rather than dropped. */
+  startCloudSession: protectedMobileProcedure
+    .input(z.strictObject({
+      harness: z.string().min(1),
+      prompt: z.string(),
+      model: z.string().nullable().optional(),
+      environmentId: z.string().nullable().optional(),
+      idempotencyKey: z.string(),
+    }))
+    .mutation(({ input, ctx }) => startMobileCloudSession(input, {
+      currentDirectory: resolveMobileCurrentDirectory(),
+      deviceId: ctx.deviceId,
+    })),
 
   sendMessage: procedure
     .input(
@@ -1575,18 +1673,21 @@ const mobileRouter = t.router({
 
   // Recent terminal sessions. No params; the phone just asks for the recent
   // sessions and gets one flat row per registry record (most recent first).
-  terminalSessions: procedure
+  terminalSessions: nativeDeviceProcedure
     .input(z.object({}).optional())
     .query(async () => {
       return getScoutMobileTerminals();
     }),
 
-  // Mobile Tail is a polled snapshot, not a live firehose: the phone fetches a
-  // recent slice every few seconds while the Tail view is open. The query hits
-  // the broker fresh each call (re-resolving the URL), so it survives broker
-  // restarts where the singleton tail-fanout push would silently go stale, and
-  // it never streams the full firehose across cellular when nobody's watching.
-  //
+  // Only visible paired native readers ask for Tail changes. The existing
+  // snapshot query remains available to earlier clients and for reply mode.
+  tailChanges: protectedMobileProcedure
+    .input(z.object({ limit: z.number().int().min(1).max(200) }))
+    .subscription(async function* ({ ctx, input, signal }) {
+      if (ctx.peerScope === "browser") throw new TRPCError({ code: "FORBIDDEN" });
+      yield* followMobileTail(input.limit, signal);
+    }),
+
   // The Agents feed on Home asks for `mode: "assistant-replies"`: each harness
   // session's latest reply, Scout-started or not, the same slice the web feed
   // reads from /api/tail/recent.
@@ -1815,7 +1916,7 @@ const mobileRouter = t.router({
   // Approve / Deny a Claude permission prompt in a Herdr pane: presses the
   // dialog's Yes or No, only while the dialog the phone was shown (`version`)
   // is still up. Expected refusals return { ok: false }, not errors.
-  answerTerminalPermission: procedure
+  answerTerminalPermission: nativeDeviceProcedure
     .input(z.object({
       itemId: z.string(),
       version: z.number().int(),
@@ -1967,7 +2068,7 @@ const mobileRouter = t.router({
     }),
 
   // -- Terminal (in-app SSH/PTY) ------------------------------------------
-  terminalProvision: procedure
+  terminalProvision: nativeDeviceProcedure
     .input(z.object({ sshPublicKey: z.string(), deviceClass: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
       if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
@@ -1979,7 +2080,7 @@ const mobileRouter = t.router({
       return await provisionMobileTerminalAccess(input.sshPublicKey, ctx.deviceId, input.deviceClass, ctx.credentialBinding);
     }),
 
-  terminalStatus: procedure
+  terminalStatus: nativeDeviceProcedure
     .input(z.object({ sessionName: z.string() }).optional())
     .query(async ({ input, ctx }) => {
       if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
@@ -2000,7 +2101,7 @@ const mobileRouter = t.router({
 
   // Other terminal apps this host offers the device (Rex), each only after the
   // operator turned it on. Read-only: Scout never starts or configures them.
-  terminalHandoffs: procedure
+  terminalHandoffs: nativeDeviceProcedure
     .input(z.object({}).optional())
     .query(async ({ ctx }) => {
       if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
@@ -2320,7 +2421,7 @@ const historyRouter = t.router({
           before: input.before,
           limit: input.limit ?? (input.steps ? 120 : 500),
           project: input.steps ? indexedTranscriptStep
-            : input.messages ? (line) => isTranscriptMessageLine(line) ? line : null : undefined,
+            : input.messages ? transcriptMessage : undefined,
           checkOlderMatches: !input.steps && input.messages,
         });
         if (!input.steps && input.before === undefined && input.limit === undefined && !input.messages) {

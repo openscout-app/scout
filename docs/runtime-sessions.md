@@ -16,7 +16,7 @@ MCP, skill, or broker semantics around harness lifecycle.
 
 | Noun | Meaning |
 | --- | --- |
-| Agent | Durable addressable domain identity, such as `hudson.main.air-local` |
+| Agent | Durable addressable domain identity, such as `reviewer.main.build` |
 | Session | An opaque broker handle resolving to one concrete harness context |
 | Endpoint | The routable attachment between one agent identity and one session |
 | Invocation | A runtime-owned request for an agent to do something |
@@ -67,7 +67,7 @@ topology by hand.
 When a sender tries a reasonable capability command such as:
 
 ```bash
-scout ask --project ../talkie --harness codex "Review this."
+scout ask --project ../sample-app --harness codex "Review this."
 ```
 
 the runtime should infer the likely intent, inspect identity/session/endpoint
@@ -367,17 +367,26 @@ sess.<token>@<host>
 Discover and use one:
 
 ```bash
-scout session address                  # this session's own address
+scout session address                  # this session's own address, or why it has none
 scout session address <selector>       # a handle, native id, actor id, or address
 scout session address --all            # known live/resumable sessions
 scout ask --to sess.<token>@<host> "..."
 ```
 
+With no selector, the command returns an address only when it can prove that the
+address is this session's own. JSON output gives the result in `status`. To use
+the address as a return address or a Board lead, run the
+[address check](./vercel-board-guide.md#check-your-address-before-you-lead-a-plan)
+first.
+
 `session:sess.<token>@<host>` is the typed form. A bare `sess.<token>@<host>`
 works anywhere a route target does: CLI `--to`, the composer `>>` operator, and
 MCP `ask` `to` or `targetSessionId`. `session:sess.<token>` without a host and
-every legacy selector keep their meaning. A host is parsed only after a
-canonical `sess.*` handle, so a native id containing `@` is unchanged.
+an unqualified native ID such as `session:tmux@pane` keep their meaning.
+For a remote native session, use the `<nodeId>/<harness>/<id>` reference
+returned by Scout, `session:<harness>:<id>@<host>`, or a separate `--on <host>`.
+Scout reads `@` as a host separator only for a canonical `sess.*` handle or
+an ID qualified with a recognized harness.
 
 Routing is an exact-session route scoped to the host:
 
@@ -586,7 +595,6 @@ primitive, while the fork source is only a continuity input.
 
 ## Message And Work Semantics
 
-The old "tell means no reply needed" wording is too weak for agent experience.
 Agents need two separate signals: a broker receipt that proves Scout accepted
 and recorded the interaction, and a target-authored acknowledgement that the
 receiving agent has started working.
@@ -599,11 +607,11 @@ Use this model instead:
 | Invocation | Question, review, investigation, or owned work | Broker receipt plus flight ids, then target acknowledgement and later completion in the same conversation |
 | Work item | Durable multi-step ownership | Work id plus progress states |
 
-The CLI verbs can remain `send` and `ask` for compatibility, but docs and
-skills should teach them as:
+Use the CLI according to the outcome you need:
 
-- `send`: post a message and return a durable receipt
-- `ask`: create an invocation, return a durable receipt plus lifecycle state, and let the target acknowledge quickly before final completion
+- `scout ask --fyi`: post an update without requesting work
+- `scout reply`: answer an existing request
+- `scout ask`: create an invocation, return a durable receipt plus lifecycle state, and let the target acknowledge quickly before final completion
 
 No route should depend on fire-and-forget behavior. Even a channel post should
 have a receipt.
@@ -641,9 +649,8 @@ scout who
 scout latest
 ```
 
-Use Send only when no reply, judgment, investigation, or owned work is
-expected. If work should happen asynchronously, keep it as an Ask and use
-`--notify`; do not turn it into Send merely to avoid blocking.
+Use `--fyi` only when no reply or work is expected. For asynchronous work,
+use `scout ask --notify` instead.
 
 Reply mode is separate from session placement. Background is the default for
 new Scout-routed sessions. Preserve foreground as an explicit requirement when

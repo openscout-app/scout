@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ANTIGRAVITY_PLUGIN_SKILLS, BUNDLED_PLUGIN_SKILLS, generateAllPlugins } from "./build-plugins.ts";
+import { ANTIGRAVITY_PLUGIN_SKILLS, BUNDLED_PLUGIN_SKILLS, copyTree, generateAllPlugins, pruneUnlistedEntries } from "./build-plugins.ts";
 import { deployPlugins, syncDirectoryIfParentExists } from "./deploy-plugins.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -66,15 +66,29 @@ describe("build-plugins multi-ADE generator", () => {
 
     const shared = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/shared/manifest.json"), "utf8"));
 
-    // Antigravity (thin companion: hosted chat + hooks + listener + liaison; core `scout` MCP handles local tools)
+    // Antigravity (single canonical `scout` plugin bundling `scout` MCP + hosted chat + hooks + sidecar + agents + skills)
+    const agyPlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/antigravity/plugin.json"), "utf8"));
+    expect(agyPlugin.name).toBe("scout");
+    expect(agyPlugin.displayName).toBe("Scout");
     const agyMcp = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/antigravity/mcp_config.json"), "utf8"));
+    expect(agyMcp.mcpServers.scout).toEqual({
+      command: "scout",
+      args: ["mcp"],
+      env: {
+        OPENSCOUT_HARNESS: "antigravity",
+        OPENSCOUT_MCP_PROFILE: shared.profiles.ui,
+      },
+    });
     expect(agyMcp.mcpServers["scout-local"]).toBeUndefined();
     expect(agyMcp.mcpServers["scout-chat-hosted"].url).toBe(shared.hostedChatUrl);
     const agyRules = readFileSync(join(REPO_ROOT, "plugins/antigravity/rules/AGENTS.md"), "utf8");
-    expect(agyRules).toContain("core **`scout`** MCP");
+    expect(agyRules).toContain("single canonical Scout plugin");
+    expect(agyRules).toContain("`scout` MCP");
     expect(agyRules).not.toContain("scout-local");
     expect(agyRules).toContain("/swarm");
     expect(agyRules).toContain("swarm-liaison");
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/agents/scout-liaison.md"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/scripts/run-scout-mcp.sh"))).toBe(true);
     const agySidecarManifest = JSON.parse(
       readFileSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/sidecar.json"), "utf8"),
     );
@@ -151,17 +165,16 @@ describe("build-plugins multi-ADE generator", () => {
     expect(hermesYaml).toContain(`OPENSCOUT_MCP_PROFILE: "${shared.profiles.cli}"`);
     expect(existsSync(join(REPO_ROOT, "plugins/hermes/skills/scout-listener/SKILL.md"))).toBe(true);
 
-    // Antigravity stays thin (Antigravity-only companion skills; core skills come from core `scout`)
+    // Canonical Antigravity plugin bundles the full shared Scout skill suite plus /show and swarm-liaison
+    const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
+    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-swarm", "scout-listener", "board", "vercel-board"]);
     const agySkillIds = ANTIGRAVITY_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(agySkillIds).toEqual(["scout-listener", "swarm-liaison"]);
-    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills/scout-listener/SKILL.md"))).toBe(true);
-    for (const retired of ["scout", "scout-computer", "scout-skills", "board", "vercel-board"]) {
-      expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills", retired))).toBe(false);
+    expect(agySkillIds).toEqual([...expectedSkills, "show", "swarm-liaison"]);
+    for (const skillId of agySkillIds) {
+      expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills", skillId, "SKILL.md")), skillId).toBe(true);
     }
 
     // Other targets bundle the full canonical Scout skill suite
-    const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-listener", "board", "vercel-board"]);
     const targetSkillRoots = [
       join(REPO_ROOT, "plugins/claude-code/skills"),
       join(REPO_ROOT, "plugins/claude-desktop/skills"),
@@ -198,9 +211,11 @@ describe("build-plugins multi-ADE generator", () => {
     const fakeBin = join(fakeHome, "scout-bin");
     writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
-    // Seed existing host dirs (including stale duplicate skill dir under scout-antigravity to verify cleanup)
-    mkdirSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", "scout-computer"), { recursive: true });
-    writeFileSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", "scout-computer", "SKILL.md"), "# stale\n", "utf8");
+    // Seed existing host dirs (including legacy scout-antigravity duplicate and stale skill under scout to verify cleanup)
+    mkdirSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity"), { recursive: true });
+    writeFileSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "plugin.json"), "{\"name\":\"scout-antigravity\"}\n", "utf8");
+    mkdirSync(join(fakeHome, ".gemini", "config", "plugins", "scout", "skills", "retired-stale-skill"), { recursive: true });
+    writeFileSync(join(fakeHome, ".gemini", "config", "plugins", "scout", "skills", "retired-stale-skill", "SKILL.md"), "# stale\n", "utf8");
     mkdirSync(join(fakeHome, ".t3", "userdata"), { recursive: true });
     writeFileSync(
       join(fakeHome, ".t3", "userdata", "settings.json"),
@@ -227,16 +242,22 @@ describe("build-plugins multi-ADE generator", () => {
       });
 
       expect(actions.every((a) => a.status === "installed")).toBe(true);
-      const agy = join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity");
+      const agy = join(fakeHome, ".gemini", "config", "plugins", "scout");
+      expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity"))).toBe(false);
       expect(existsSync(join(agy, "plugin.json"))).toBe(true);
+      expect(existsSync(join(agy, "mcp_config.json"))).toBe(true);
+      expect(existsSync(join(agy, "skills/scout/SKILL.md"))).toBe(true);
+      expect(existsSync(join(agy, "skills/board/SKILL.md"))).toBe(true);
+      expect(existsSync(join(agy, "skills/scout-computer/SKILL.md"))).toBe(true);
+      expect(existsSync(join(agy, "skills/show/SKILL.md"))).toBe(true);
       expect(existsSync(join(agy, "skills/scout-listener/SKILL.md"))).toBe(true);
-      expect(existsSync(join(agy, "skills/scout-computer"))).toBe(false);
+      expect(existsSync(join(agy, "skills/retired-stale-skill"))).toBe(false);
       const liaison = readFileSync(join(agy, "skills/swarm-liaison/SKILL.md"), "utf8");
       expect(liaison).toContain("name: swarm-liaison");
       expect(liaison).toContain("scout ask --continue <last-ref> --prompt-file <abs-path>");
       expect(liaison).toContain("scout wait <flightId> --timeout 600");
       expect(liaison).toContain("mentions_only: true");
-      for (const skillId of ["scout", "scout-computer", "scout-skills", "scout-listener"]) {
+      for (const skillId of ["scout", "scout-computer", "scout-skills", "scout-swarm", "scout-listener"]) {
         expect(existsSync(join(fakeHome, ".t3", "skills", skillId, "SKILL.md"))).toBe(true);
         expect(existsSync(join(fakeHome, ".config", "opencode", "skills", skillId, "SKILL.md"))).toBe(true);
         expect(existsSync(join(fakeHome, ".hermes", "skills", skillId, "SKILL.md"))).toBe(true);
@@ -300,6 +321,17 @@ describe("build-plugins multi-ADE generator", () => {
       expect(replaced.status).toBe("installed");
       expect(lstatSync(destLink).isSymbolicLink()).toBe(false);
       expect(readFileSync(join(destLink, "SKILL.md"), "utf8")).toBe("# fresh\n");
+
+      // build-plugins copyTree/pruneUnlistedEntries unlink destination symlinks without deleting files inside symlink targets.
+      writeFileSync(join(targetDir, "EXTRA.md"), "keep me\n", "utf8");
+      const buildLink = join(tempRoot, "generated-skill");
+      symlinkSync(targetDir, buildLink);
+      pruneUnlistedEntries(buildLink, new Set(["SKILL.md"]));
+      expect(existsSync(join(targetDir, "EXTRA.md"))).toBe(true);
+      symlinkSync(targetDir, buildLink);
+      copyTree(srcDir, buildLink);
+      expect(lstatSync(buildLink).isSymbolicLink()).toBe(false);
+      expect(existsSync(join(targetDir, "EXTRA.md"))).toBe(true);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

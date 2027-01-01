@@ -1,6 +1,6 @@
-import { closeSync, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, statSync, watch, type FSWatcher } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 import { discoveryDirectoryDirents } from "./discovery-directory.js";
 
@@ -228,12 +228,42 @@ export function walkRecentFiles(
   matches: (name: string) => boolean,
   options: { followLinks?: boolean } = {},
 ): TranscriptFileStat[] {
-  const followLinks = options.followLinks ?? true;
+  const walk = recentFileBatches(root, cutoff, matches, options.followLinks ?? true);
+  let step = walk.next();
+  while (!step.done) step = walk.next();
+  return step.value;
+}
+
+/** Give broker probes an event-loop turn between batches, even in trees with no matches. */
+export async function walkRecentFilesAsync(
+  root: string,
+  cutoff: number,
+  matches: (name: string) => boolean,
+): Promise<TranscriptFileStat[]> {
+  const walk = recentFileBatches(root, cutoff, matches, true);
+  for (;;) {
+    const step = walk.next();
+    if (step.done) return step.value;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+function* recentFileBatches(
+  root: string,
+  cutoff: number,
+  matches: (name: string) => boolean,
+  followLinks: boolean,
+): Generator<void, TranscriptFileStat[]> {
+  // Count both directory reads and entries so empty folders and wide folders both yield.
+  const batchSize = 64;
+  let work = 0;
   const found: TranscriptFileStat[] = [];
   const stack = [root];
   while (stack.length > 0) {
+    if (++work % batchSize === 0) yield;
     const dir = stack.pop()!;
     for (const entry of discoveryDirectoryDirents(dir)) {
+      if (++work % batchSize === 0) yield;
       const path = join(dir, entry.name);
       if (entry.isDirectory()) {
         stack.push(path);
@@ -258,4 +288,139 @@ export function walkRecentFiles(
     }
   }
   return found;
+}
+
+type Transcript = {
+  source: { name: string };
+  transcriptPath: string;
+  storeWatchPath?: string | null;
+};
+
+// Only share known rollout folders. Store-backed sessions watch a separate
+// file, and a shared directory must never discover or open an unknown path.
+function folder(row: Transcript): string | undefined {
+  if (row.storeWatchPath || (row.source.name !== "codex" && row.source.name !== "claude")) return;
+  if (isAbsolute(row.transcriptPath) && row.transcriptPath.endsWith(".jsonl")) return dirname(row.transcriptPath);
+}
+
+type Group<T> = { handle: FSWatcher; files: Map<string, Set<T>> };
+
+function closeWatch(handle: FSWatcher) {
+  try {
+    handle.close();
+  } catch {
+    // An OS error or a concurrent close may have released the handle.
+  }
+}
+
+/** Keep direct watches for small inventories. Under pressure, count a
+ * directory of related transcripts once against the same handle budget. */
+export class TranscriptWatches<T extends Transcript> {
+  private readonly groups = new Map<T | string, Group<T>>();
+  private readonly assigned = new Map<T, T | string>();
+
+  constructor(private readonly limit: number, private readonly changed: (row: T) => void) {}
+  get size() { return this.groups.size; }
+
+  reconcile(ranked: readonly T[]) {
+    const counts = new Map<string, number>();
+    if (ranked.length > this.limit) {
+      for (const row of ranked) {
+        const dir = folder(row);
+        if (dir) counts.set(dir, (counts.get(dir) ?? 0) + 1);
+      }
+    }
+    // Take the highest-ranked watch targets, then keep every sibling
+    // covered by one of them, even at the end of the ranking.
+    const wanted = new Map<T, T | string>();
+    const keys = new Set<T | string>();
+    for (const row of ranked) {
+      const dir = counts.size ? folder(row) : undefined;
+      const key = dir && (counts.get(dir) ?? 0) > 1 ? dir : row;
+      if (keys.size >= this.limit && !keys.has(key)) continue;
+      wanted.set(row, key);
+      keys.add(key);
+    }
+    for (const [row, key] of this.assigned) if (wanted.get(row) !== key) this.remove(row);
+    const failed = new Set<string>();
+    for (const [row, key] of wanted) {
+      if (this.assigned.has(row)) continue;
+      if (typeof key === "string" && !failed.has(key)) {
+        if (this.attach(row, key)) continue;
+        failed.add(key);
+      }
+      this.attach(row, row);
+    }
+  }
+
+  add(row: T) {
+    const dir = folder(row);
+    this.attach(row, dir && this.groups.has(dir) ? dir : row);
+  }
+
+  private attach(row: T, key: T | string): boolean {
+    if (this.assigned.has(row)) return true;
+    let group = this.groups.get(key);
+    if (!group) {
+      if (this.groups.size >= this.limit) return false;
+      const path = typeof key === "string" ? key : row.storeWatchPath ?? row.transcriptPath;
+      try {
+        const handle = watch(path, { persistent: false }, (event, name) => {
+          const current = this.groups.get(key);
+          if (current?.handle !== handle) return;
+          if (typeof key !== "string") {
+            // After an atomic replacement the old inode is no longer useful.
+            if (event === "rename") this.remove(key);
+            this.changed(key);
+          } else if (name) {
+            // An ambiguous event waits for normal reconciliation.
+            for (const member of current.files.get(name) ?? []) this.changed(member);
+          }
+        });
+        const forget = () => {
+          const current = this.groups.get(key);
+          if (current?.handle !== handle) return;
+          this.groups.delete(key);
+          for (const members of current.files.values()) {
+            for (const member of members) this.assigned.delete(member);
+          }
+        };
+        handle.on("error", () => {
+          forget();
+          closeWatch(handle);
+        });
+        handle.once("close", forget);
+        group = { handle, files: new Map() };
+        this.groups.set(key, group);
+      } catch {
+        // Retry a file watch if the directory cannot be observed. If both
+        // fail the ordinary periodic pump still owns repair.
+        return false;
+      }
+    }
+    const name = basename(row.transcriptPath);
+    let members = group.files.get(name);
+    if (!members) {
+      members = new Set();
+      group.files.set(name, members);
+    }
+    members.add(row);
+    this.assigned.set(row, key);
+    return true;
+  }
+
+  remove(row: T) {
+    const key = this.assigned.get(row);
+    if (!key) return;
+    this.assigned.delete(row);
+    const group = this.groups.get(key)!;
+    const name = basename(row.transcriptPath);
+    const members = group.files.get(name)!;
+    members.delete(row);
+    if (!members.size) group.files.delete(name);
+    if (!group.files.size) {
+      this.groups.delete(key);
+      closeWatch(group.handle);
+    }
+  }
 }

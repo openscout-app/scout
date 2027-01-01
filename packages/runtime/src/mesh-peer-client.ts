@@ -1,6 +1,6 @@
 import { isLocalBrokerOrigin } from "./broker-transport.js";
 import type { NodeDefinition, TrustedPeerHold, TrustedPeerRecord } from "@openscout/protocol";
-import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
+import { canonicalizeMeshHttpUrl, httpMeshUrlsForNode } from "./mesh-dial-order.js";
 import {
   PeerNotPostQuantumError,
   allowClassical,
@@ -263,7 +263,7 @@ type PeerResolution = {
 };
 
 function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.replace(/\/$/, "");
+  return canonicalizeMeshHttpUrl(baseUrl);
 }
 
 /**

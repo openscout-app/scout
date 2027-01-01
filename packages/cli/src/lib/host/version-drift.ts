@@ -143,19 +143,46 @@ export function classifyParentHarness(commandLine: string | null | undefined): s
   return basename(lower.split(/\s+/)[0] || "unknown") || "unknown";
 }
 
+function hasPositiveScoutCliPackageOwnership(entryToken: string): boolean {
+  if (entryToken.startsWith("/")) {
+    let cursor = dirname(entryToken);
+    for (let depth = 0; depth < 4; depth += 1) {
+      const pkgPath = join(cursor, "package.json");
+      if (existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
+          return pkg.name === "@openscout/scout" || pkg.name === "@openscout/cli";
+        } catch {
+          return false;
+        }
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  return /(?:^|\/)node_modules\/@openscout\/(?:scout|cli)\/(?:dist\/(?:node\/)?main\.mjs|src\/main\.ts)$/.test(entryToken)
+    || /(?:^|\/)(?:openscout|scout)\/packages\/cli\/(?:dist\/(?:node\/)?main\.mjs|src\/main\.ts)$/.test(entryToken);
+}
+
 /** True when a process command line represents a stdio `scout mcp` child (not a shell wrapper or `serve`/`install`/`describe`). */
 export function isStdioMcpProcessArgs(args: string): boolean {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
   if (tokens.length < 2) return false;
   const isScoutEntry = (token: string | undefined): boolean => {
     if (!token) return false;
-    const base = basename(token);
-    return base === "scout" || base === "scout.mjs" || base === "main.mjs" || base === "main.ts";
+    const normalized = token.replace(/^['"]+|['"]+$/g, "").replace(/\\/g, "/");
+    const base = basename(normalized);
+    if (base === "scout" || base === "scout.mjs") return true;
+    if (base === "main.mjs" || base === "main.ts") {
+      return hasPositiveScoutCliPackageOwnership(normalized);
+    }
+    return false;
   };
   const isRuntimeWrapper = (token: string | undefined): boolean => {
     if (!token) return false;
-    const base = basename(token);
-    return base === "bun" || base === "node" || base === "env";
+    const base = basename(token.replace(/^['"]+|['"]+$/g, "").replace(/\\/g, "/"));
+    return base === "bun" || base === "node" || base === "env" || /^node(?:\d+(?:\.\d+)*)?$/.test(base);
   };
   let mcpIdx = -1;
   if (isScoutEntry(tokens[0]) && tokens[1] === "mcp") {
@@ -225,7 +252,7 @@ export function findMcpStdioClients(
     }
     const elapsedSeconds = Number.isFinite(record.elapsedSeconds) ? record.elapsedSeconds : null;
     const startedMs = elapsedSeconds !== null ? nowMs - elapsedSeconds * 1_000 : null;
-    const effectiveDistMtimeMs = cliDistMtimeMs ?? resolveDistMtimeForLaunchArgs(record.args);
+    const effectiveDistMtimeMs = resolveDistMtimeForLaunchArgs(record.args) ?? cliDistMtimeMs;
     const superseded = Boolean(
       effectiveDistMtimeMs !== null
       && startedMs !== null

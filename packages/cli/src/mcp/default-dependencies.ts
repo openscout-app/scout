@@ -11,6 +11,9 @@ import { resolveScoutSenderId } from "../lib/core/broker/sender.ts";
 // Loaded by the first tool call that needs them. See lazy.ts.
 const agentDirectory = deferred(() => import("./agent-directory.ts"));
 const agents = deferred(() => import("../lib/core/agents.ts"));
+const ask = deferred(() => import("../lib/core/broker/ask.ts"));
+const askInline = deferred(() => import("../lib/core/broker/ask-inline.ts"));
+export const loadAskContextSplice = deferred(() => import("../lib/core/broker/context-splice.ts"));
 const board = deferred(() => import("../lib/core/broker/board.ts"));
 const crew = deferred(() => import("../lib/core/crew.ts"));
 const flights = deferred(() => import("../lib/core/broker/flights.ts"));
@@ -29,7 +32,13 @@ const transport = deferred(() => import("../lib/core/broker/transport.ts"));
 
 /** One value, so a tool can tell the default handler from an injected one. */
 export const defaultScoutAskHandler: ScoutMcpDependencies["scoutAskHandler"] =
-  lazyCall(() => import("../lib/core/broker/ask.ts"), "scoutAskHandler");
+  lazyCall(ask, "scoutAskHandler");
+export const waitInlineForAskReceipt = lazyCall(askInline, "waitInlineForAskReceipt");
+
+/** Keep the first Ask and its recovery path available from the moment the shared listener opens. */
+export async function loadAskModules(): Promise<void> {
+  await Promise.all([ask(), askInline(), loadAskContextSplice(), flights(), runtimeRead(), crew()]);
+}
 
 export function defaultScoutMcpDependencies(
   env: NodeJS.ProcessEnv,
@@ -39,8 +48,14 @@ export function defaultScoutMcpDependencies(
       const opener = process.platform === "darwin" ? "/usr/bin/open"
         : process.platform === "linux" && (env.DISPLAY || env.WAYLAND_DISPLAY) ? "xdg-open" : null;
       if (!opener) return false;
-      const { execSystemFile } = await runtimeTools();
-      const result = await execSystemFile(opener, [url], { timeoutMs: 5_000 });
+      // The card handler already rebuilt this URL on the configured local origin.
+      // execSystemFile maps single-argument openers to scoutd's file-only reveal.open.
+      const { execProbeFile } = await runtimeTools();
+      const timeoutMs = 5_000;
+      const args = process.platform === "darwin" ? ["-u", url] : [url];
+      const result = await execProbeFile({
+        probeId: "scout_work_open", startedAt: Date.now(), timeoutMs, signal: AbortSignal.timeout(timeoutMs),
+      }, opener, args);
       return result.exitCode === 0;
     },
     replyTask: async (input) => (await messages()).replyToScoutTask(input),

@@ -25,6 +25,12 @@ import {
   reconcileBundledExtensions,
   type BundledExtensionReconcileEntry,
 } from "../../lib/host/reconcile.ts";
+import {
+  renderHostSweepSummary,
+  runHostSweep,
+  type HostSweepOptions,
+  type HostSweepResult,
+} from "../../lib/host/sweep.ts";
 import { planLinuxUpdate } from "../linux-update.ts";
 import { updateInstalledDesktop } from "./install.ts";
 import type { ScoutCommandContext } from "../context.ts";
@@ -60,6 +66,7 @@ export type ScoutUpdateReceipt = {
   parts: InstallAllPartResult[];
   extensions: BundledExtensionReconcileEntry[];
   continuity: RuntimeContinuityCheck | null;
+  sweep?: HostSweepResult | null;
   backup: string | null;
 };
 
@@ -77,6 +84,8 @@ export type ScoutUpdateDependencies = {
     dryRun: boolean;
     cliVersion?: string;
   }) => BundledExtensionReconcileEntry[];
+  /** Optional zero-lingering host sweep override for tests. */
+  sweepHost?: (options: HostSweepOptions) => Promise<HostSweepResult>;
   /** Optional runtime continuity probe override for tests. */
   readContinuity?: (host: HostInventory) => Promise<RuntimeContinuitySnapshot>;
   /** Optional durable receipt writer override for tests; returns saved path or null. */
@@ -90,6 +99,7 @@ type ScoutUpdateOptions = {
   cliOnly: boolean;
   check: boolean;
   force: boolean;
+  sweep: boolean;
   version: string | null;
   help: boolean;
 };
@@ -183,6 +193,8 @@ export function renderUpdateCommandHelp(): string {
     "  --check, --dry-run  Show what would change; install nothing.",
     "  --force             Reinstall when current, and move parts that run from a",
     "                      checkout onto the npm package.",
+    "  --sweep             Also sync IDE plugins/skills, clean shadow binaries, and",
+    "                      reap idle cardless tmux sessions after updating.",
     "  --version <ver>     Install this published version instead of the latest",
     "                      (0.7.1 or v0.7.1).",
     "  --json              Print the result as JSON.",
@@ -213,6 +225,7 @@ export function parseUpdateArgs(args: string[]): ScoutUpdateOptions {
     cliOnly: false,
     check: false,
     force: false,
+    sweep: false,
     version: null,
     help: false,
   };
@@ -228,6 +241,8 @@ export function parseUpdateArgs(args: string[]): ScoutUpdateOptions {
       options.check = true;
     } else if (arg === "--force" || arg === "-f") {
       options.force = true;
+    } else if (arg === "--sweep") {
+      options.sweep = true;
     } else if (arg === "--json") {
       // The global argv parser owns output mode; accept it here too.
     } else if (arg === "--version" || arg === "--tag") {
@@ -478,7 +493,26 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
   }
 
   const extensionFailed = extensions.some((entry) => entry.status === "error");
-  const failed = parts.some((p) => p.status === "failed") || extensionFailed;
+  let sweep: HostSweepResult | null = null;
+  if (
+    (options.sweep || Boolean(deps.sweepHost))
+    && cliPart?.status !== "failed"
+    && (!linux || (cliPart?.status !== "held" && runtimePart?.status !== "failed"))
+    && (deps.sweepHost || !deps.inspect)
+  ) {
+    const sweepFn = deps.sweepHost ?? ((opts: HostSweepOptions) => runHostSweep(opts));
+    try {
+      sweep = await sweepFn({
+        env,
+        dryRun: options.check,
+        force: options.force,
+        cliVersion: target ?? undefined,
+      });
+    } catch {
+      sweep = null;
+    }
+  }
+  const failed = parts.some((p) => p.status === "failed") || extensionFailed || Boolean(sweep && !sweep.ok);
   let receiptPath: string | null = null;
   if (!options.check) {
     const receipt: ScoutUpdateReceipt = {
@@ -490,6 +524,7 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
       parts,
       extensions,
       continuity,
+      ...(sweep ? { sweep } : {}),
       backup,
     };
     if (deps.writeReceipt) {
@@ -507,6 +542,7 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
     parts,
     extensions,
     continuity,
+    ...(sweep ? { sweep } : {}),
     backup,
     receiptPath,
     facets: host.facets,
@@ -520,6 +556,7 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
         lines.push(`extension:${ext.name}: ${ext.status}${ext.error ? ` — ${ext.error}` : ""}`);
       }
     }
+    if (sweep) lines.push(renderHostSweepSummary(sweep));
     if (receiptPath) lines.push(`receipt: ${receiptPath}`);
     context.output.writeText(lines.join("\n"));
   }

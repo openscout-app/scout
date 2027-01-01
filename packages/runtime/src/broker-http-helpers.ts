@@ -3,6 +3,7 @@ import { AssistantClaimError } from "./broker-assistant-claims.js";
 import { SenderUnverifiedError } from "./broker-attribution.js";
 import { BrokerRecordCacheUnavailable } from "./broker-record-reader.js";
 import { BrokerMessageBodyCacheUnavailable } from "./broker-message-body-cache.js";
+import { PeerRejectedError } from "./peer-rejected-error.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
 import { A2A_JSON_RPC_CONTENT_TYPE } from "@openscout/protocol";
@@ -263,6 +264,15 @@ export function badRequest(response: RuntimeHttpResponseLike, error: unknown): v
     json(response, error.status, {
       error: error.code,
       detail: error.message,
+    });
+    return;
+  }
+  if (error instanceof PeerRejectedError) {
+    // Still 400: clients take 502 for a runtime that is down, and send again.
+    json(response, 400, {
+      error: "peer_rejected",
+      detail: [`${error.message}.`, error.rejection?.next].filter(Boolean).join(" "),
+      ...(error.rejection ? { peerRejection: error.rejection } : {}),
     });
     return;
   }

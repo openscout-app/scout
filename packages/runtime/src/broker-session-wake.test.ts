@@ -508,6 +508,86 @@ describe("wakeSessionOnPeers", () => {
     expect(result).toEqual({ ok: false, peersTried: 0 });
     expect(posts).toEqual([]);
   });
+
+  test("falls back across peer meshEntrypoints, forwards forkIfLive, and preserves authoritative peer refusals", async () => {
+    const peerEndpoint = endpoint({
+      id: "ep-fork",
+      nodeId: "node-b",
+      sessionId: "flat-claude-fork-1",
+    });
+    const { deps, posts } = createPeerDeps({
+      responses: {
+        "https://b.tailnet.ts.net:43110": new Error("connect ETIMEDOUT"),
+        "https://100.64.0.20:43110": {
+          ok: true,
+          endpoint: peerEndpoint,
+          forkedSession: { sourceSessionId: NATIVE_SESSION_ID, sessionId: "fork-1" },
+        },
+      },
+    });
+
+    const woken = await wakeSessionOnPeers(
+      {
+        ...deps,
+        peers: [
+          node({
+            id: "node-b",
+            name: "build-host",
+            brokerUrl: "https://b.tailnet.ts.net.:43110",
+            meshEntrypoints: [{ kind: "http", url: "https://100.64.0.20:43110" }],
+          }),
+        ],
+      },
+      { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkIfLive: true },
+    );
+
+    expect(woken).toEqual({
+      ok: true,
+      peerNodeId: "node-b",
+      endpoint: peerEndpoint,
+      forkedSession: { sourceSessionId: NATIVE_SESSION_ID, sessionId: "fork-1" },
+    });
+    expect(posts.map((post) => post.brokerBaseUrl)).toEqual([
+      "https://b.tailnet.ts.net:43110",
+      "https://100.64.0.20:43110",
+    ]);
+    expect(posts[1]?.payload).toEqual({
+      nativeSessionId: NATIVE_SESSION_ID,
+      harness: "claude",
+      forkIfLive: true,
+    });
+
+    const refusalDeps = createPeerDeps({
+      responses: {
+        "http://b.example:43110": {
+          ok: false,
+          reason: "session_live_unbound",
+          detail: "session is running in a standalone terminal",
+          remediation: "pass session=fork or close the terminal",
+        },
+      },
+    });
+    const refused = await wakeSessionOnPeers(
+      {
+        ...refusalDeps.deps,
+        peers: [node({ id: "node-b", name: "build-host", brokerUrl: "http://b.example:43110" })],
+      },
+      { nativeSessionId: NATIVE_SESSION_ID, harness: "claude" },
+    );
+    expect(refused).toEqual({
+      ok: false,
+      peersTried: 1,
+      failures: [
+        {
+          peerNodeId: "node-b",
+          host: "build-host",
+          reason: "session_live_unbound",
+          detail: "session is running in a standalone terminal",
+          remediation: "pass session=fork or close the terminal",
+        },
+      ],
+    });
+  });
 });
 
 describe("startSessionOnPeers", () => {
@@ -658,7 +738,7 @@ describe("wakeLocalHarnessSession fork-if-live", () => {
     expect(upsertedEndpoints).toHaveLength(1);
     const fork = upsertedEndpoints[0]!;
     expect(fork.agentId).toBe(flatDispatchSessionId("claude", FORK_SESSION_ID));
-    expect(fork.transport).toBe("tmux");
+    expect(fork.transport).toBe("claude_stream_json");
     expect(fork.metadata).toMatchObject({
       flatDispatch: true,
       nativeSessionId: FORK_SESSION_ID,
@@ -742,6 +822,55 @@ describe("wakeLocalHarnessSession fork-if-live", () => {
     deps.isCodexThreadLive = async () => { throw new Error("must not probe without opt-in"); };
     expect((await wakeLocalHarnessSession(deps, { nativeSessionId: CODEX_THREAD_ID, harness: "codex" })).ok).toBe(true);
   });
+
+  test("reuses and promotes a live Scout-owned Codex endpoint during its first turn instead of refusing fork-if-live", async () => {
+    const pendingEndpoint: AgentEndpoint = {
+      id: "endpoint.session-prokofiev.node-local.codex_app_server",
+      agentId: "session-prokofiev",
+      nodeId: "node-local",
+      harness: "codex",
+      transport: "codex_app_server",
+      state: "active",
+      cwd: "/Users/me/dev/app",
+      projectRoot: "/Users/me/dev/app",
+      sessionId: "session-prokofiev",
+      metadata: {
+        cardless: true,
+        sessionBacked: true,
+        placement: "background",
+        pendingExternalSession: true,
+      },
+    };
+    const { deps, upsertedEndpoints } = createLocalDeps({
+      locate: locatedCodexSession(),
+      endpoints: { [pendingEndpoint.id]: pendingEndpoint },
+    });
+    deps.observeCodexEndpointThreadId = (endpoint) =>
+      endpoint.id === pendingEndpoint.id ? CODEX_THREAD_ID : null;
+    deps.isCodexThreadLive = async () => {
+      throw new Error("must not treat Scout's own live Codex endpoint as another app");
+    };
+
+    const result = await wakeLocalHarnessSession(deps, {
+      nativeSessionId: CODEX_THREAD_ID,
+      harness: "codex",
+      forkIfLive: true,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      endpoint: {
+        id: pendingEndpoint.id,
+        agentId: "session-prokofiev",
+        metadata: {
+          externalSessionId: CODEX_THREAD_ID,
+          threadId: CODEX_THREAD_ID,
+          pendingExternalSession: false,
+        },
+      },
+    });
+    expect(upsertedEndpoints).toHaveLength(1);
+    expect(upsertedEndpoints[0]?.id).toBe(pendingEndpoint.id);
+  });
 });
 
 describe("isCodexThreadHeldByWriter", () => {
@@ -755,6 +884,21 @@ describe("isCodexThreadHeldByWriter", () => {
     expect(await isCodexThreadHeldByWriter("t1", { codexHome: "/codex", exists: () => true, holders })).toBe(true);
     expect(seen).toEqual(["/codex/thread-writer-locks/t1.lock"]);
     expect(await isCodexThreadHeldByWriter("t1", { codexHome: "/codex", exists: () => true, holders: async () => [] })).toBe(false);
+  });
+
+  test("ignores a lock held only by Scout's own Codex app-server process", async () => {
+    expect(await isCodexThreadHeldByWriter("t1", {
+      codexHome: "/codex",
+      exists: () => true,
+      holders: async () => ["73504"],
+      ownsThreadProcess: (threadId, pid) => threadId === "t1" && pid === 73504,
+    })).toBe(false);
+    expect(await isCodexThreadHeldByWriter("t1", {
+      codexHome: "/codex",
+      exists: () => true,
+      holders: async () => ["73504", "99999"],
+      ownsThreadProcess: (threadId, pid) => threadId === "t1" && pid === 73504,
+    })).toBe(true);
   });
 });
 

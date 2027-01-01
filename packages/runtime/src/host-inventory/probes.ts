@@ -305,7 +305,9 @@ export function createHostInventoryDeps(input: HostInventoryInput = {}): HostInv
       env,
     }),
     legacyApps: () => readLegacyAppsSettings(support.settingsPath),
-    webEntryConfig: () => readLegacyWebEntryConfig({ ...env, HOME: home }),
+    webEntryConfig: (supportDirectory) => readLegacyWebEntryConfig({
+      ...env, HOME: home, ...(supportDirectory ? { OPENSCOUT_SUPPORT_DIRECTORY: supportDirectory } : {}),
+    }),
     browserCompanion: () => readBrowserCompanion({ env, home }),
   };
 }

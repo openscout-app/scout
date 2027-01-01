@@ -269,6 +269,10 @@ export type RelayAgentOverride = {
   // persisted override so it survives config edits (the override converter
   // spreads existing fields) and the local→broker sync.
   archivedAt?: number;
+  // Set when the runtime moves a quiet agent off the active field after
+  // `lifecycle.inactivityHours`. Unlike `archivedAt` or retirement, a dormant
+  // agent stays searchable in trace history and respawns on demand.
+  inactiveAt?: number;
   // How top-level messages to this agent are handled: "fork" opens a thread
   // with its own forked session. Absent means "off". Like archivedAt, it
   // lives on the persisted override and survives config edits.
@@ -465,7 +469,7 @@ function guessedOperatorName(): string {
 
 export const DEFAULT_OPERATOR_NAME = guessedOperatorName();
 const DEFAULT_CAPABILITIES: AgentCapability[] = ["chat", "invoke", "deliver"];
-const DEFAULT_TRANSPORT: RelayRuntimeTransport = "tmux";
+const DEFAULT_TRANSPORT: RelayRuntimeTransport = "claude_stream_json";
 const DEFAULT_TELEGRAM_MODE: TelegramBridgeMode = "polling";
 const DEFAULT_TELEGRAM_CONVERSATION_ID = "";
 const SETTINGS_VERSION = 1;
@@ -1080,7 +1084,15 @@ function normalizeTransport(
     return "tmux";
   }
 
-  return harness === "claude" || harness === "grok" ? "tmux" : fallback;
+  if (harness === "claude") {
+    const chosen = value ?? process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim();
+    if (chosen === "tmux" || (!chosen && fallback === "tmux")) {
+      return "tmux";
+    }
+    return "claude_stream_json";
+  }
+
+  return harness === "grok" ? "tmux" : fallback;
 }
 
 function normalizeHarnessProfile(
@@ -2160,6 +2172,7 @@ const BUNDLED_SCOUT_SKILLS = [
   { id: "scout", name: "scout-skill", title: "Scout harness skill" },
   { id: "scout-computer", name: "scout-computer-skill", title: "Scout Computer skill" },
   { id: "scout-skills", name: "scout-skills-skill", title: "Scout Skills entry skill" },
+  { id: "scout-swarm", name: "scout-swarm-skill", title: "Scout Swarms skill" },
 ] as const;
 
 const SETUP_MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));

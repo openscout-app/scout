@@ -48,6 +48,7 @@ function primaryAddress(machine: MachineRecord): string {
 
 function sourceSummary(report: MachinesReport): string[] {
   const lines: string[] = [];
+  if (report.observedAt === null) return ["  Discovery sources have not reported yet."];
   const { tailscale, lan } = report.sources;
 
   if (!tailscale.available) {
@@ -73,6 +74,11 @@ function sourceSummary(report: MachinesReport): string[] {
 export function renderMachines(report: MachinesReport): string {
   const now = Date.now();
   const lines: string[] = [];
+
+  if (report.stale || report.refreshing) {
+    lines.push(report.refreshing ? "Showing saved hosts while discovery runs." : "Discovery failed. Showing saved hosts.");
+    lines.push("");
+  }
 
   if (report.machines.length === 0) {
     lines.push("No machines on record.");
@@ -109,7 +115,8 @@ export function renderMachines(report: MachinesReport): string {
   lines.push("Sources:");
   lines.push(...sourceSummary(report));
   lines.push("");
-  lines.push(`Scanned ${ago(report.generatedAt, now)}. \`scout machines show <name>\` for detail.`);
+  const age = report.observedAt === null ? "" : `Scanned ${ago(report.observedAt ?? report.generatedAt, now)}. `;
+  lines.push(age + "`scout machines show <name>` for detail.");
 
   return lines.join("\n");
 }

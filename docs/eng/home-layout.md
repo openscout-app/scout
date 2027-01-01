@@ -1,6 +1,7 @@
 # Home layout
 
-Status: decided, 27 November 2026 (revised from 26 November 2026 proposal). For implementation in order below.
+Status: The one-home layout ships in core. The inventory and rollout
+sequence below document the migration from the previous layout.
 
 ## Outcome
 
@@ -25,7 +26,7 @@ macOS's 104-byte socket limit (see Sockets).
 `${XDG_STATE_HOME:-~/.local/state}/openscout` on Linux) all fold into
 `~/.openscout` through an explicit `scout home migrate` command.
 
-## Current layout
+## Layout before migration
 
 Measured on one operator's Mac, 26 November 2026:
 

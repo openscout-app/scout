@@ -14,7 +14,7 @@ import {
   type ScoutProfileSetupReport,
 } from "@openscout/runtime/browser-use";
 
-const companionRevision = "f99d58cc6dddc89877e0709e050dc27f87a2f9bb";
+const companionRevision = "3120a803481eadee7c64be533f1a40ba8ec65f49";
 const entries = ["service-worker", "setup-page", "bridge-page"];
 const assets = ["setup.html", "bridge.html", "manifest.json"];
 const inputs = [...assets, ...entries.map(name => `src/${name}.ts`), "src/messages.ts", "src/page-actions.ts"];
@@ -123,7 +123,7 @@ export async function prepareStore(id: string, dryRun: boolean, home = homedir()
 }
 
 export type ScoutProfileSetupRunner = (options: {
-  dryRun: boolean; background?: boolean; personal?: boolean; profile?: string; guide?: (message: string) => void;
+  dryRun: boolean; background?: boolean; personal?: boolean; repair?: boolean; resume?: "wait" | "wake"; profile?: string; guide?: (message: string) => void;
 }) => Promise<ScoutProfileSetupReport>;
 
 export const defaultScoutProfileSetup: ScoutProfileSetupRunner = async (options) => {
@@ -144,16 +144,41 @@ export const defaultScoutProfileSetup: ScoutProfileSetupRunner = async (options)
   });
 };
 
+function readyAdaptersOf(adapters: BrowserAdapterHealth[]): BrowserAdapterHealth["id"][] {
+  const ready: BrowserAdapterHealth["id"][] = [];
+  for (const adapter of adapters) {
+    if (!adapter.available) continue;
+    if (adapter.id === "scout-companion") {
+      if (adapter.profiles?.some((p) => p.profileScope === "scout-scoped")) {
+        ready.push(adapter.id);
+      }
+      continue;
+    }
+    if (adapter.id === "scout-desktop" || adapter.id === "scout-safari" || adapter.id === "browser-use") {
+      ready.push(adapter.id);
+    }
+  }
+  return ready;
+}
+
 export function readiness(adapters: BrowserAdapterHealth[], setup: ScoutProfileSetupReport) {
   const working: string[] = [];
   const notWorking: string[] = [];
   const needsApproval: string[] = [];
+  const optionalSetup: string[] = [];
+  const readyAdapters = readyAdaptersOf(adapters);
+  const recommendedAdapter = readyAdapters[0] ?? null;
+  const ready = setup.ok || readyAdapters.length > 0;
+
   for (const step of setup.steps) {
+    if (step.status === "optional") continue;
     const good = step.status === "ok" || step.status === "created";
     const label = step.id === "bridge" ? "Companion bridge" : step.id;
     (good ? working : notWorking).push(`${label}: ${step.detail}`);
     if (step.id === "extension" && ["not_set_up", "missing"].includes(step.status)) {
-      needsApproval.push("Confirm profile identity, permitted origins and Chrome extension enablement.");
+      const note = "Confirm profile identity, permitted origins and Chrome extension enablement.";
+      if (readyAdapters.length > 0) optionalSetup.push(note);
+      else needsApproval.push(note);
     }
   }
   for (const adapter of adapters) {
@@ -167,7 +192,25 @@ export function readiness(adapters: BrowserAdapterHealth[], setup: ScoutProfileS
     if (adapter.available) working.push(name);
     else notWorking.push(name + ": " + (adapter.reason?.split(". ")[0] ?? "unavailable"));
   }
-  return { working, notWorking, autoFixed: setup.autoFixed ?? [], needsApproval, next: setup.next };
+
+  let next = setup.next;
+  if (recommendedAdapter && !setup.ok && !setup.steps.some(s => s.status === "disconnected")) {
+    const others = readyAdapters.slice(1);
+    const othersNote = others.length ? ` (also available: ${others.join(", ")})` : "";
+    next = `Ready now with adapter '${recommendedAdapter}'${othersNote}.${setup.next ? ` Optional for dedicated Chrome profile: ${setup.next}` : ""}`;
+  }
+
+  return {
+    ready,
+    recommendedAdapter,
+    readyAdapters,
+    working,
+    notWorking,
+    autoFixed: setup.autoFixed ?? [],
+    needsApproval,
+    optionalSetup,
+    next,
+  };
 }
 
 /** Keep adapter metadata but leave instructions to the single readiness decision. */
@@ -205,8 +248,17 @@ export async function executeBrowser(router: Router, request: BrowserActionReque
   const prepare = regular && permitted && (!lease || lease.driverId === request.driverId)
     && (!personal || request.allowPersonalProfile || lease?.personalProfilePermitted)
     && ["profiles", "open", "snapshot", "tabs"].includes(request.action);
-  const initial = prepare ? await setup({ dryRun: false, background: true, personal }) : undefined;
-  const result = await router.execute(request);
+  const regularChrome = mode === "regular" || (!mode && !adapter && process.platform === "darwin");
+  const resume = request.action === "open" && url && url.ok && regularChrome && (!adapter || adapter === "scout-companion")
+    && !personal && !lease && !request.profile && request.tabId === undefined;
+  const initial = prepare ? await setup({
+    dryRun: false, background: true, personal,
+    ...(resume ? { resume: request.background ? "wait" : "wake" } : {}),
+  }) : undefined;
+  // A reconnect targets the saved role. Even if the socket drops between
+  // setup and dispatch, do not let native fallback create a profile or open the URL.
+  const result = await router.execute(resume && initial?.lastScoutHelloAt
+    ? { ...request, adapter: "scout-companion", mode: "regular" } : request);
   if (!profiles && result.ok && result.controlAvailable && !initial?.autoFixed?.length) return result;
   const data = result.data as Record<string, unknown> | undefined;
   const report = initial ?? await setup({ dryRun: true, background: true, personal });

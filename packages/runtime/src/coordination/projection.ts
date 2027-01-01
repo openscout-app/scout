@@ -20,6 +20,9 @@ export type Inputs = {
   db: ControlPlaneSqliteDatabase;
   peers: () => Set<string>;
   approvals: () => A2APendingApprovalRecord[];
+  /** Committed spine, collaboration and access changes. Other inputs can
+   * still change silently, including approvals and peer progress. */
+  subscribe?: (changed: () => void, scope?: "auxiliary") => () => void;
   operator: string;
 };
 export type Scope = CoordinationScope & { projectId?: string; chatRef?: string; rootRef?: string };

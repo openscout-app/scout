@@ -266,8 +266,7 @@ function locateClaudeSessions(root: string, nativeSessionId: string, mirror: boo
 function antigravityWorkspaceCwd(root: string, sessionId: string): string {
   const dbPath = join(root, "conversation_summaries.db");
   if (!pathExists(dbPath)) return "";
-  for (const filename of [dbPath, pathToFileURL(dbPath).href + "?immutable=1"]) {
-    if (filename !== dbPath && pathExists(dbPath + "-wal")) break;
+  for (const filename of [dbPath, `${pathToFileURL(dbPath).href}?immutable=1`]) {
     let db: Database | undefined;
     try {
       db = new Database(filename, { readonly: true, create: false });
@@ -284,7 +283,7 @@ function antigravityWorkspaceCwd(root: string, sessionId: string): string {
       }
       break;
     } catch {
-      // Missing, locked, or incompatible index never blocks locating the transcript.
+      // Missing, locked, or sandboxed WAL index tries immutable URI fallback next.
     } finally {
       db?.close();
     }
@@ -298,21 +297,30 @@ function locateAntigravitySessions(roots: readonly string[], nativeSessionId: st
   const hits: LocatedHarnessSession[] = [];
   for (const root of roots) {
     const transcriptPath = join(root, "brain", trimmed, ".system_generated", "logs", "transcript.jsonl");
-    let stat;
-    try {
-      stat = statSync(transcriptPath);
-    } catch {
+    const convDbPath = join(root, "conversations", `${trimmed}.db`);
+    let stat = statSync(transcriptPath, { throwIfNoEntry: false });
+    if (stat?.isFile()) {
+      hits.push({
+        harness: ANTIGRAVITY_HARNESS,
+        nativeSessionId: trimmed,
+        cwd: antigravityWorkspaceCwd(root, trimmed),
+        path: transcriptPath,
+        lastActivityAt: stat.mtimeMs,
+        match: "brain_dir",
+      });
       continue;
     }
-    if (!stat.isFile()) continue;
-    hits.push({
-      harness: ANTIGRAVITY_HARNESS,
-      nativeSessionId: trimmed,
-      cwd: antigravityWorkspaceCwd(root, trimmed),
-      path: transcriptPath,
-      lastActivityAt: stat.mtimeMs,
-      match: "brain_dir",
-    });
+    stat = statSync(convDbPath, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.size > 0) {
+      hits.push({
+        harness: ANTIGRAVITY_HARNESS,
+        nativeSessionId: trimmed,
+        cwd: antigravityWorkspaceCwd(root, trimmed),
+        path: convDbPath,
+        lastActivityAt: stat.mtimeMs,
+        match: "conversations_db",
+      });
+    }
   }
   return hits;
 }

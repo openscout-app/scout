@@ -943,7 +943,15 @@ function sessionHostScope(
   const nodeIds = new Set(sessionHostNodeIds(snapshot, host));
   // The local broker always answers for itself, even before its own node
   // record is registered in the snapshot.
-  if (localNodeId && sessionHostForNodeId(snapshot, localNodeId) === host) {
+  const normalizedWanted = normalizeScoutSessionHost(host);
+  if (
+    localNodeId
+    && normalizedWanted
+    && (
+      sessionHostForNodeId(snapshot, localNodeId) === normalizedWanted
+      || normalizeScoutSessionHost(localNodeId) === normalizedWanted
+    )
+  ) {
     nodeIds.add(localNodeId);
   }
   return { nodeIds, includesLocal: Boolean(localNodeId && nodeIds.has(localNodeId)) };
@@ -1095,6 +1103,11 @@ export function resolveBrokerRouteTarget(
     }
     if (agent && !options.helpers.isStale(agent)) {
       return { kind: "resolved", agent };
+    }
+    // A conversation names its participants by actor id, and a session that
+    // has no agent card is one of them. A reply there goes to that session.
+    if (!agent && !routeTarget && endpointsForAgent(snapshot, directId).length > 0) {
+      return resolveSessionTarget(snapshot, directId, { helpers: options.helpers, preferLocalNodeId });
     }
   }
 

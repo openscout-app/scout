@@ -17,6 +17,7 @@ import {
   STALE_LOCAL_DELIVERY_GRACE_MS,
   shouldIgnoreFlightUpdate,
   staleLocalDeliveryReason,
+  transcriptActivity,
 } from "./broker-flight-lifecycle-service.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
@@ -826,6 +827,18 @@ describe("flights superseded by a finished twin", () => {
     expect(harness.terminalCallbacks).toEqual([]);
   });
 
+  test("a cancelled placeholder cannot supersede its own active replacement", async () => {
+    const worker = testFlight({ id: "worker", startedAt: 900, metadata: { dispatchAck: { acknowledgedAt: 900 } } });
+    const cancelled = testFlight({ ...placeholder, state: "cancelled", completedAt: 1_200,
+      summary: "Superseded by flight worker; this placeholder never ran and will not run.",
+      metadata: { ...placeholder.metadata, supersededByFlightId: worker.id } });
+    const h = twinHarness([worker, cancelled], { now: 1_300 });
+    await h.service.superviseFlights();
+    expect(await h.service.recordFlight({ ...cancelled, id: worker.id })).toBe(false);
+    expect(h.snapshot.flights.worker.state).toBe("running");
+    expect(h.snapshot.flights.worker.metadata?.supersededByFlightId).toBeUndefined();
+  });
+
   test("a failed twin closes its placeholder as failed without a second failure report", async () => {
     const twin = testFlight({ id: "twin", state: "failed", startedAt: 1_100, completedAt: 9_000, error: "boom" });
     const harness = twinHarness([placeholder, twin]);
@@ -910,13 +923,32 @@ describe("flights superseded by a finished twin", () => {
   });
 });
 
-test("a session that finished a later turn closes the earlier one with a typed cause and the later flight", async () => {
+const movedOnCases = ["silent", "different steer", "steered", "reply during write", "output", "same turn", "superseded"];
+test.each(movedOnCases)("a later finish only proves abandonment absent evidence for this flight: %s", async (scenario) => {
   const ack = { endpointId: "endpoint-1", nodeId: "node-1", harness: "codex", sessionId: "one-session" };
   const endpoint = testEndpoint({ state: "active" });
-  const older = testFlight({ state: "running", startedAt: 10, metadata: { dispatchAck: { ...ack, acknowledgedAt: 10 } } });
-  const newer = testFlight({ id: "newer", invocationId: "newer-ask", startedAt: 20, completedAt: 30, state: "completed", output: "Done", metadata: { dispatchAck: { ...ack, acknowledgedAt: 20 } } });
-  const h = createHarness({ snapshot: testSnapshot({ endpoints: { [endpoint.id]: endpoint }, flights: { older, newer } }), now: 40 });
+  const older = testFlight({ id: "older", state: "running", startedAt: 10,
+    output: scenario === "output" ? "Done" : undefined,
+    metadata: { dispatchAck: { ...ack, acknowledgedAt: 10, nativeTurnId: "first" },
+      ...(scenario === "superseded" ? { supersededByFlightId: "replacement" } : {}) } });
+  const newer = testFlight({ id: "newer", invocationId: "newer-ask", startedAt: 20, completedAt: 30, state: "completed", output: "Done", metadata: { dispatchAck: { ...ack, acknowledgedAt: 20, nativeTurnId: scenario === "same turn" ? "first" : "second" } } });
+  const invocation = testInvocation({ conversationId: "conversation-1", createdAt: 5 });
+  const snapshot = testSnapshot({ endpoints: { [endpoint.id]: endpoint }, flights: { older, newer } });
+  if (scenario === "steered" || scenario === "different steer") {
+    snapshot.messages.steer = testMessage({ id: "steer", class: "status", replyToMessageId: invocation.messageId, createdAt: 15,
+      metadata: { workerSteered: true, taskFollowup: { steer: true, invocationId: invocation.id,
+        flightId: scenario === "steered" ? older.id : "another" } } });
+  }
+  const h = createHarness({ snapshot, invocation, now: 40, beforeWrite: () => {
+    if (scenario === "reply during write") snapshot.messages.reply = testMessage({ id: "reply", actorId: older.targetAgentId,
+      replyToMessageId: invocation.messageId, createdAt: 35 });
+  } });
   await h.service.reconcileStaleWorkingFlights();
+  if (scenario !== "silent" && scenario !== "different steer") {
+    expect(h.committedFlights).toEqual([]);
+    expect(h.warnings).toEqual([]);
+    return;
+  }
   expect(h.committedFlights[0]).toMatchObject({ state: "failed", metadata: { outcome: "dead", deathCause: "session_moved_on", movedOnToFlightId: "newer" } });
 });
 
@@ -1027,6 +1059,30 @@ describe("flight supervisor", () => {
     expect(stalled.snapshot.flights[running.id].state).toBe("running");
   });
 
+  test("a tmux session that keeps writing under the harness's own id is active, even after it was marked stalled", async () => {
+    const minute = 60_000;
+    const running = testFlight({
+      state: "running", startedAt: 1_000,
+      metadata: {
+        liveness: "stalled", lastEvidenceAt: 1_000,
+        dispatchAck: { ...ack, sessionId: "session-scout", acknowledgedAt: 1_000, executionResolution: { sessionId: "claude-native" } },
+      },
+    });
+    const now = 40 * minute;
+    const h = createHarness({
+      snapshot: testSnapshot({ flights: { [running.id]: running } }),
+      localNodeId: "node-1", activeInvocationIds: ["invocation-1"], now, deadAfterMs: 30 * minute,
+      sessionActivity: transcriptActivity([
+        { sessionId: "claude-native", mtimeMs: now - 5 * minute },
+        { sessionId: "claude-native", mtimeMs: now - minute },
+        { sessionId: null, mtimeMs: now },
+      ]),
+    });
+    await h.service.superviseFlights();
+    expect(h.snapshot.flights[running.id].state).toBe("running");
+    expect(h.snapshot.flights[running.id].metadata).toMatchObject({ liveness: "active", lastEvidenceAt: now - minute });
+  });
+
   test("silence ends a flight only when deadAfter is configured", async () => {
     const endpoint = testEndpoint({ state: "active", metadata: { lastInvocationId: "invocation-1", lastStartedAt: 1_000 } });
     const running = testFlight({ state: "running", startedAt: 1_000, metadata: { dispatchAck: { ...ack, acknowledgedAt: 1_000 } } });
@@ -1036,6 +1092,39 @@ describe("flight supervisor", () => {
     });
     await h.service.superviseFlights();
     expect(h.snapshot.flights[running.id].metadata).toMatchObject({ outcome: "dead", deathCause: "no_progress" });
+  });
+
+  test("a turn the harness reports ended, with no reply for the idle window, ends its flight", async () => {
+    const minute = 60_000;
+    const endpoint = testEndpoint({ state: "active", metadata: { lastInvocationId: "invocation-1", lastStartedAt: 1_000 } });
+    const open = (state: FlightRecord["state"]) =>
+      testFlight({ state, startedAt: 1_000, metadata: { dispatchAck: { ...ack, acknowledgedAt: 1_000 } } });
+    const at = (flight: FlightRecord, now: number, extra: Partial<Parameters<typeof createHarness>[0]> = {}) => createHarness({
+      snapshot: testSnapshot({ endpoints: { [endpoint.id]: endpoint }, flights: { [flight.id]: flight } }),
+      localNodeId: "node-1", now, ...extra,
+    });
+    const idleSince = 5 * minute;
+
+    const silent = at(open("running"), idleSince + 30 * minute);
+    await silent.service.closeSilentTurns({ agentId: "agent-1", idleSince });
+    expect(silent.snapshot.flights["flight-1"]).toMatchObject({ state: "failed",
+      error: expect.stringContaining("ended its turn without replying"), metadata: { outcome: "dead", deathCause: "no_progress" } });
+
+    for (const [h, input] of [
+      // Not idle long enough.
+      [at(open("running"), idleSince + 29 * minute), { agentId: "agent-1", idleSince }],
+      // Dispatched after the turn that ended.
+      [at(open("running"), 40 * minute), { agentId: "agent-1", idleSince: 500 }],
+      // Waiting on a permission, a question or a review.
+      [at(open("waiting"), idleSince + 90 * minute), { agentId: "agent-1", idleSince }],
+      // The runtime still holds the run.
+      [at(open("running"), idleSince + 90 * minute, { activeInvocationIds: ["invocation-1"] }), { agentId: "agent-1", idleSince }],
+      // Another agent's flight.
+      [at(open("running"), idleSince + 90 * minute), { agentId: "agent-2", idleSince }],
+    ] as const) {
+      await h.service.closeSilentTurns(input);
+      expect(h.committedFlights).toEqual([]);
+    }
   });
 
   test("a waiting flight has no deadlines", async () => {

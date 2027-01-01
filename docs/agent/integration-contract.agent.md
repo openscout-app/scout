@@ -68,7 +68,7 @@ this digest does not add wire fields or assert Poppy compatibility.
 | inspect flight | `flight_get` |
 | bounded follow-up wait | `wait` |
 | work progress/waiting/review/done | `work_update` |
-| session lifecycle | future `sessions_start`, `session_attach`, `sessions_inspect`, `sessions_stop` |
+| session access | default `session_radar`, `session_peek`, `session_attach_current`; mailbox group `session_attach`, `session_get`, `session_poll`, `session_ack` |
 
 Card/session creation belongs to the pro integration layer for hosts and
 Scout-native agents that intentionally manage identity infrastructure. Core

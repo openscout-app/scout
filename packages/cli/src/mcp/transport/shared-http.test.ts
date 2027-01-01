@@ -1,6 +1,7 @@
+import { BrokerRequestReceipts } from "../../../../runtime/src/broker-request-receipts.ts";
 import { sharedMcpDiagnosticsHeaders, probeSharedMcpServer } from "@openscout/runtime/extensions";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -381,7 +382,7 @@ describe("shared tool definitions", () => {
 test("diagnostics require a fresh proof for this listener, method and target", async () => {
   const directory = mkdtempSync(join(tmpdir(), "scout-shared-proof-"));
   const start = (port = 0) => startSharedScoutMcpServer({ port, env: { ...process.env, OPENSCOUT_STATE_DIR: directory } });
-  let handle = start();
+  let handle = await start();
   const port = handle.port;
   const read = (path: string, headers?: Record<string, string>, method = "GET") => fetch(new URL(path, handle.url), { headers, method });
   try {
@@ -393,7 +394,7 @@ test("diagnostics require a fresh proof for this listener, method and target", a
     expect((await read("/sessions", proof)).status).toBe(403);
     const beforeRestart = sharedMcpDiagnosticsHeaders(directory, port, "/stats");
     await handle.stop();
-    handle = start(port);
+    handle = await start(port);
     expect((await read("/stats", beforeRestart)).status).toBe(403);
     expect(await probeSharedMcpServer(port, 1_000, directory)).toMatchObject({ reachable: true });
   } finally { await handle.stop(); rmSync(directory, { recursive: true, force: true }); }
@@ -408,8 +409,85 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
   afterEach(async () => { await handle?.stop(); handle = undefined; rmSync(directory, { recursive: true, force: true }); });
 
+  test("a cold Ask with an inline reply survives replacement of the installed bundle", async () => {
+    const dist = join(directory, "dist");
+    const build = await Bun.build({
+      entrypoints: [join(import.meta.dir, "shared-http.ts")], outdir: dist,
+      target: "bun", format: "esm", splitting: true, minify: true, external: ["varlock"],
+    });
+    expect(build.success).toBe(true);
+    // An update can replace the manifest before the running bundle loads its server code.
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "@openscout/scout", version: "0.0.0-replacement" }));
+    const flight = { id: "flt-update", invocationId: "inv-update", requesterId: "test", state: "completed", output: "Still here", targetAgentId: "session-probe" };
+    const receipts = new BrokerRequestReceipts(join(directory, "receipts"));
+    let attempts = 0;
+    let effects = 0;
+    const { home } = codexHomeWithRollout(directory);
+    // The critical path cannot depend on when the background timer fires.
+    const env = { HOME: directory, CODEX_HOME: home, OPENSCOUT_STATE_DIR: directory, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_MCP_PRELOAD: "0" };
+    const originalFetch = globalThis.fetch;
+    const previousUrl = process.env.OPENSCOUT_BROKER_URL;
+    try {
+      // Only the SDK may open a socket. Deliberately give the process a
+      // different runtime so falling back to that address fails this test.
+      process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:2";
+      globalThis.fetch = (async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.href === handle?.url) return originalFetch(input, init);
+        if (url.origin !== env.OPENSCOUT_BROKER_URL || (init && "unix" in init && init.unix)) throw new Error("Unexpected runtime");
+        const path = url.pathname;
+        if (path === "/v1/node") return Response.json({ id: "node-update", capabilities: ["ask-reply/1"] });
+        if (path === "/v1/spine/head") return Response.json({ seq: 1, nodeId: "node-update", storeEpoch: "test:1" });
+        if (path === "/v1/invocations/inv-update/lifecycle") return Response.json({ ...flight, flightId: flight.id });
+        if (path === "/v1/spine/flight") return Response.json({ items: [flight], hasMore: false });
+        if (path === "/v1/deliver") {
+          const body = await (input instanceof Request ? input : new Request(input, init)).json() as {
+            caller: { actorId: string }; requestId: string;
+          };
+          const result = await receipts.run(body.caller.actorId, body.requestId, "deliver", body, async () => {
+            effects++;
+            return { kind: "delivery", accepted: true, conversation: { id: "test" },
+              message: { id: "msg-update" }, flight, receipt: { flightId: flight.id } };
+          });
+          // Lose the response only after recording acceptance.
+          if (++attempts === 1) throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+          return Response.json(result);
+        }
+        if (path === "/v1/spine/flight/" + flight.id || path === "/v1/flight/" + flight.id) return Response.json({ record: flight });
+        if (path === "/v1/flights/" + flight.id) return Response.json({ flight });
+        return Response.json({ ok: true });
+      }) as typeof fetch;
+      const shared: typeof import("./shared-http.ts") = await import(join(dist, "shared-http.js"));
+      handle = await shared.startSharedScoutMcpServer({ port: 0, env, resolveIdentity: stubIdentity({ env }), log: () => {} });
+      const { client } = await connectClient(handle.url);
+      try {
+        // The handshake must identify the loaded bundle, even beside a newer manifest.
+        const manifest = await Bun.file(join(import.meta.dir, "../../../package.json")).json();
+        expect(client.getServerVersion()?.version).toBe(manifest.version);
+        await client.listTools();
+        renameSync(dist, join(directory, "previous"));
+        writeFileSync(join(directory, "context.txt"), "Include the last edit.");
+        const result = await client.callTool({ name: "ask", _meta: codexMeta(THREAD, "turn-2"),
+          arguments: { projectPath: directory, runtime: "codex", body: "Check the update", attachFiles: ["context.txt"], replyMode: "inline", timeoutSeconds: 2 },
+        });
+        expect(result.structuredContent ?? result.content).toMatchObject({
+          ok: true, reply: flight.output, ids: { flightId: flight.id },
+          contextSplice: { items: [{ label: "context.txt" }] },
+        });
+        const lookup = await client.callTool({ name: "flight_get", _meta: codexMeta(THREAD, "turn-2"), arguments: { flightId: flight.id } });
+        expect(lookup.structuredContent ?? lookup.content).toMatchObject({ found: true, flight: { id: flight.id } });
+        expect({ attempts, effects }).toEqual({ attempts: 2, effects: 1 });
+      } finally { await client.close(); }
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previousUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = previousUrl;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   test("serves the selected profile to every connection, regardless of peer environment", async () => {
-    handle = start({ profile: resolveLocalMcpProfile("git"), log: () => {},
+    handle = await start({ profile: resolveLocalMcpProfile("git"), log: () => {},
       resolveIdentity: stubIdentity({ env: { OPENSCOUT_MCP_PROFILE: "full" } }),
     });
     const clients = await Promise.all([0, 1, 2].map(async () => {
@@ -438,7 +516,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
       fetch: async () => { await held; return Response.json({ ok: true }); },
     });
     try {
-      handle = start({
+      handle = await start({
         env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: `http://127.0.0.1:${runtime.port}` },
         log: () => {},
         resolveIdentity: stubIdentity({ harness: "claude", processName: "claude", env: { HOME: "/h", PATH: process.env.PATH ?? "" } }),
@@ -476,7 +554,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("an unknown session id gets 404 so the client starts over", async () => {
-    handle = start({ log: () => {} });
+    handle = await start({ log: () => {} });
     const response = await fetch(handle.url, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": "missing" },
@@ -489,7 +567,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
     const runtime = recordingRuntime();
     const { home } = codexHomeWithRollout("/work/latest-turn");
     try {
-      handle = start({
+      handle = await start({
         env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: runtime.url },
         log: () => {},
         resolveIdentity: stubIdentity({ env: { HOME: "/h", PATH: process.env.PATH ?? "", CODEX_HOME: home } }),
@@ -525,7 +603,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
     const { home, rollout } = codexHomeWithRollout("/work/thread-a");
     writeRollout(home, OTHER_THREAD, [JSON.stringify({ type: "turn_context", payload: { turn_id: "turn-b", cwd: "/work/thread-b" } }), ""]);
     try {
-      handle = start({
+      handle = await start({
         env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: runtime.url },
         log: () => {},
         resolveIdentity: stubIdentity({ env: { HOME: "/h", PATH: process.env.PATH ?? "", CODEX_HOME: home } }),
@@ -554,7 +632,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
     const runtime = recordingRuntime();
     const home = mkdtempSync(join(tmpdir(), "scout-codex-home-"));
     try {
-      handle = start({
+      handle = await start({
         env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: runtime.url },
         log: () => {},
         resolveIdentity: stubIdentity({ env: { HOME: "/h", PATH: process.env.PATH ?? "", CODEX_HOME: home } }),
@@ -573,7 +651,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("a session id works only from the process that opened it", async () => {
-    handle = start({ log: () => {} });
+    handle = await start({ log: () => {} });
     const { client } = await connectClient(handle.url);
     const sessionId = handle.connections()[0]!.id;
     const script = `const r = await fetch(${JSON.stringify(handle.url)}, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": ${JSON.stringify(sessionId)} }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }); process.stdout.write(String(r.status));`;
@@ -590,7 +668,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   }, 15_000);
 
   test("refuses foreign hosts and browser origins", async () => {
-    handle = start({ log: () => {} });
+    handle = await start({ log: () => {} });
     const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } };
     expect((await rpc(handle.url, init, { origin: "https://example.com" })).status).toBe(403);
     expect((await rpc(handle.url, init, { host: "attacker.example" })).status).toBe(403);
@@ -601,7 +679,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   test("answers a probe without a session before resolving the peer", async () => {
     let resolved = 0;
     const resolveIdentity = stubIdentity();
-    handle = start({ log: () => {}, resolveIdentity: (pid) => { resolved += 1; return resolveIdentity(pid); } });
+    handle = await start({ log: () => {}, resolveIdentity: (pid) => { resolved += 1; return resolveIdentity(pid); } });
     // Claude sends server/discover before initialize.
     const response = await rpc(handle.url, { jsonrpc: "2.0", id: 0, method: "server/discover", params: {} });
     expect(response.status).toBe(400);
@@ -610,7 +688,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("refuses a session that names another runtime", async () => {
-    handle = start({
+    handle = await start({
       env: { HOME: "/h", PATH: process.env.PATH, OPENSCOUT_BROKER_URL: "http://127.0.0.1:43110" },
       log: () => {},
       resolveIdentity: stubIdentity({ env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:24400" } }),
@@ -622,7 +700,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("drops an idle Codex connection; Codex gets 404 and starts over", async () => {
-    handle = start({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity() });
+    handle = await start({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity() });
     const { client } = await connectClient(handle.url);
     const sessionId = handle.connections()[0]!.id;
     expect(await waitUntil(() => handle!.connections().length === 0, 3_000)).toBe(true);
@@ -634,8 +712,8 @@ describe.if(process.platform === "darwin")("shared server", () => {
   }, 15_000);
 
   test("registers each process it serves on disk before answering, for a drain", async () => {
-    const clientsDir = join(mkdtempSync(join(tmpdir(), "scout-shared-clients-")), "clients");
-    handle = start({
+    const clientsDir = join(directory, "clients");
+    handle = await start({
       log: () => {}, resolveIdentity: stubIdentity(),
       env: { ...process.env, OPENSCOUT_MCP_SHARED_CLIENTS_DIR: clientsDir },
     });
@@ -645,7 +723,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   });
 
   test("keeps an idle Claude connection: its process exiting ends it", async () => {
-    handle = start({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity({ harness: "claude", processName: "claude" }) });
+    handle = await start({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity({ harness: "claude", processName: "claude" }) });
     const { client } = await connectClient(handle.url);
     await Bun.sleep(400);
     expect(handle.connections()).toHaveLength(1);

@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import {
   findFootprintFailures,
+  PACKED_FOOTPRINT_BUDGETS,
   findCorePackedFilesFailures,
   SCOUT_INSTALL_DEPENDENCIES,
   SCOUT_OPTIONAL_DEPENDENCIES,
@@ -57,7 +58,7 @@ test("public release plan is reviewed-source-only and complete-state idempotent"
   assert.equal(result.status, 0, result.stderr);
   assert.ok(result.stdout.includes(`@openscout/protocol@${currentVersion}`));
   assert.ok(result.stdout.includes(`@openscout/scout@${currentVersion}`));
-  assert.ok(result.stdout.includes(`packages/cli/src/lib/shared/product.ts: ${currentVersion}`));
+  assert.ok(result.stdout.includes(`packages/cli/src/lib/shared/product.ts: derived (${currentVersion})`));
   assert.ok(result.stdout.includes(`docs.json: ${currentVersion}`));
   assert.ok(result.stdout.includes(`packages/cli/server.json: ${currentVersion}`));
   assert.match(result.stdout, /git fetch --no-tags origin refs\/heads\/main/);
@@ -280,7 +281,7 @@ test("SCOUT_APP_VERSION and the MCP Registry server version participate in relea
       encoding: "utf8",
     });
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /product\.ts=0\.2\.87/);
+    assert.match(result.stderr, /product\.ts=hardcoded\(0\.2\.87\)/);
     assert.match(result.stderr, /server\.json=0\.2\.98/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
@@ -1306,6 +1307,7 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
   try {
     mkdirSync(join(fixture, "scripts"), { recursive: true });
     mkdirSync(join(fixture, "packages/runtime"), { recursive: true });
+    mkdirSync(join(fixture, "packages/cli/bin"), { recursive: true });
     mkdirSync(join(fixture, "candidate/bin"), { recursive: true });
     mkdirSync(join(fixture, "candidate/dist"), { recursive: true });
     copyFileSync(
@@ -1315,6 +1317,11 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     copyFileSync(
       new URL("check-packed-manifests.mjs", import.meta.url),
       join(fixture, "scripts/check-packed-manifests.mjs"),
+    );
+    // The isolated audit imports the launcher’s minimum Bun version.
+    copyFileSync(
+      new URL("packages/cli/bin/bun-preflight.mjs", repoRoot),
+      join(fixture, "packages/cli/bin/bun-preflight.mjs"),
     );
     writeFileSync(
       join(fixture, "package.json"),
@@ -1329,6 +1336,7 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
       JSON.stringify({
         name: "@openscout/scout",
         version: "0.2.99",
+        engines: JSON.parse(readFileSync(new URL("packages/cli/package.json", repoRoot), "utf8")).engines,
         files: ["bin", "!bin/scoutd", "dist", "README.md"],
         bin: { scout: "./bin/scout" },
         dependencies: { ...SCOUT_INSTALL_DEPENDENCIES },
@@ -1476,15 +1484,19 @@ test("packed core rejects stale client assets, server shims and bundled app sour
 });
 
 test("Package limits still reject excess bytes and file growth", () => {
-  const oversized = findFootprintFailures("@openscout/scout", {
-    packedBytes: 26_000_001,
-    unpackedBytes: 60_000_001,
-    fileCount: 671,
-    fileSizes: new Map([["package/dist/scout-web-server.mjs", 103]]),
+  const name = "@openscout/scout";
+  const { maxPackedBytes, maxUnpackedBytes, maxFileCount } = PACKED_FOOTPRINT_BUDGETS[name];
+  const audit = (extra) => findFootprintFailures(name, {
+    packedBytes: maxPackedBytes + extra,
+    unpackedBytes: maxUnpackedBytes + extra,
+    fileCount: maxFileCount + extra,
+    fileSizes: new Map(),
   });
-  assert.match(oversized.join("\n"), /packed size .* exceeds/);
-  assert.match(oversized.join("\n"), /unpacked size .* exceeds/);
-  assert.match(oversized.join("\n"), /file count .* exceeds/);
+  assert.deepEqual(audit(0), []);
+  const oversized = audit(1).join("\n");
+  assert.match(oversized, /^packed size .* exceeds/m);
+  assert.match(oversized, /^unpacked size .* exceeds/m);
+  assert.match(oversized, /^file count .* exceeds/m);
 });
 
 test("npm publication is pinned, OIDC-compatible, and exactly scoped", () => {
@@ -1613,7 +1625,7 @@ function createLocalReleaseFixture({ corruptReceipt = false, initialRelease = "f
   }
   writeFileSync(join(fixture, "bun.lock"), '{\n"workspaces": {\n' + manifests.filter(p => p !== ".").map(p => `    "${p}": {\n      "version": "${version}",\n    },`).join("\n") + '\n}\n}');
   mkdirSync(join(fixture, "packages/cli/src/lib/shared"), { recursive: true });
-  writeFileSync(join(fixture, "packages/cli/src/lib/shared/product.ts"), `export const SCOUT_APP_VERSION = process.env.SCOUT_APP_VERSION?.trim() || "${version}";`);
+  copyFileSync(new URL("../packages/cli/src/lib/shared/product.ts", import.meta.url), join(fixture, "packages/cli/src/lib/shared/product.ts"));
   writeFileSync(join(fixture, "docs.json"), JSON.stringify({ version }));
   writeFileSync(join(fixture, "packages/cli/server.json"), JSON.stringify({ version, packages: [{ identifier: "@openscout/scout", version }] }));
   const receipt = readFileSync(join(fixture, "release-state/receipt.json"));

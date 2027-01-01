@@ -3,6 +3,21 @@
 This directory holds the Codex adapter implementation and its local support
 material. The runnable adapter entrypoint is [adapter.ts](./adapter.ts).
 
+## Voice playback
+
+From the core repository root, run the local check after upgrading Codex.
+
+```bash
+bun run --cwd packages/agent-sessions codex:check-voice
+```
+
+It exports the experimental app-server schema to an empty temporary Codex
+home and runs synthetic replays. Set `OPENSCOUT_CODEX_BIN` to an absolute
+executable path to check another build. A failure calls for checking the
+changed item, role, presentation or notification against the adapter and
+adding a replay before updating the expected shape. The export covers the
+app-server contract. Saved rollout spellings are exercised by fixtures.
+
 ## Tooling
 
 Protocol extractor:

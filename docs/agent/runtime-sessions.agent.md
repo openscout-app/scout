@@ -116,9 +116,23 @@ eligible workers remain. On macOS, critical memory pressure triggers a sweep
 with a cap of zero. The broker keeps the registrations. The next ask
 wakes the worker and resumes its session when supported.
 
-A nonterminal flight or an attached tmux client protects a worker. A work
-item or question that awaits an operator does not. The broker leaves
+A nonterminal flight, an attached tmux client, or an unanswered question that
+the worker asked protects it. An open work item does not. The broker leaves
 operator-owned processes and workers without a safe resume path alone.
+
+For Claude in tmux, idle time comes from Claude's own session record, matched
+to the exact process in the pane. `busy` and `waiting` protect the worker.
+`shell` (a background command still runs) protects it for four hours. A record
+that is missing or does not match also protects it. The tmux clocks are not
+used: `session_activity` does not move for a detached session, and
+`window_activity` moves when an idle Claude redraws. Other harnesses use the
+later of the two.
+
+A task reply sent to another node's task home also closes the local flight. If
+a Claude turn ended before a running flight got a reply and Claude stayed idle
+for 30 minutes, the sweep marks that flight dead (`no_progress`,
+`turn_ended_silent`). A late reply corrects it.
+
 On POSIX, managed stdio workers run in private process groups so the broker
 can stop their child MCP servers too.
 
@@ -135,8 +149,12 @@ The older TTL variables remain accepted when the new variables are unset.
 
 ## Adapter Registry (pairing/runtime)
 
-Built-in Pairing adapter keys include: `claude-code`, `codex`, `acp`,
-`antigravity-acp`, `grok-acp`, `kimi-acp`, `pi`, `opencode`, `opencode-v2`, `opencode-acp`, and
+Tmux pane logging uses `scoutd pipe-log --max-bytes <N> <path>` rather
+than a dedicated Bun VM (#1003). Load tail only when ACP turns or Claude
+transcript discovery need it (#1017).
+
+Pairing dynamically imports the selected adapter from 12 keys (#1007): `claude-code`, `codex`, `acp`,
+`antigravity-acp`, `devin-acp`, `grok-acp`, `kimi-acp`, `pi`, `opencode`, `opencode-v2`, `opencode-acp`, and
 `openai`. `opencode` preserves the legacy V1 server contract; `opencode-v2`
 uses the breaking product-V2 shared-service API. Runtime-created OpenCode work
 continues to default to `opencode_acp`; V2 server use is explicit until its

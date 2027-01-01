@@ -86,6 +86,31 @@ export * from "./harness-model-preferences.js";
 export * from "./runtime-list-preferences.js";
 export * from "./local-config.js";
 export * from "./layered-config.js";
+export {
+  clearRuntimeLifecycleConfigCache,
+  DEFAULT_LIFECYCLE_INACTIVITY_HOURS,
+  DEFAULT_LIFECYCLE_RETENTION_DAYS,
+  DEFAULT_LIFECYCLE_REVIEW_STALE_DAYS,
+  LIFECYCLE_ENV_VARS,
+  lifecycleInactivityMs,
+  lifecycleReviewStaleMs,
+  MAX_LIFECYCLE_INACTIVITY_HOURS,
+  MAX_LIFECYCLE_RETENTION_DAYS,
+  MAX_LIFECYCLE_REVIEW_STALE_DAYS,
+  MIN_LIFECYCLE_INACTIVITY_HOURS,
+  MIN_LIFECYCLE_RETENTION_DAYS,
+  MIN_LIFECYCLE_REVIEW_STALE_DAYS,
+  normalizeRuntimeLifecycleConfig,
+  parseLifecycleInactivityHours,
+  parseLifecycleRetentionDays,
+  parseLifecycleReviewStaleDays,
+  readStoredRuntimeLifecycleSettings,
+  resolveRuntimeLifecycleConfig,
+  writeStoredRuntimeLifecycleSettings,
+  type RuntimeLifecycleConfig,
+  type RuntimeLifecycleSettingsPatch,
+  type StoredRuntimeLifecycleSettings,
+} from "./runtime-lifecycle.js";
 export * from "./open-scout-network.js";
 export * from "./thread-events.js";
 export * from "./mobile-push.js";
@@ -103,6 +128,34 @@ export * from "./session-display-projection.js";
 export * from "./issue-runner.js";
 export * from "./issue-runner-service.js";
 export * from "./session-attention.js";
+export {
+  AGENTS_DIRECTORY_PAGE_SIZE,
+  AGENTS_HOME_FEED_RECENT_REPLY_LIMIT,
+  AGENTS_HOME_FEED_RECENT_WINDOW_MS,
+  SESSION_ACTIVE_HORIZON_MS,
+  TAIL_ALL_DISCOVERY_LIMIT,
+  TAIL_ALL_DISCOVERY_WINDOW_MS,
+  TAIL_DEEP_DISCOVERY_LIMIT,
+  TAIL_DEEP_DISCOVERY_WINDOW_MS,
+  TAIL_HOT_DISCOVERY_LIMIT,
+  TAIL_HOT_DISCOVERY_WINDOW_MS,
+  TAIL_METADATA_CACHE_LIMIT,
+  TAIL_SHALLOW_DISCOVERY_LIMIT,
+  TAIL_SHALLOW_DISCOVERY_WINDOW_MS,
+  TAIL_TOOL_CALL_STATE_LIMIT,
+  WHO_DEFAULT_PAGE_LIMIT,
+  classifyProjectedSessionLifecycle,
+  collectLiveProcessSessionIds,
+  isTailSessionLiveOrOpen,
+  lifecycleSortRank,
+  passesTailDiscoveryWindow,
+  readPositiveIntEnvVars,
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  resolveTailDiscoveryWindowMs,
+  sortAndBoundDiscoveredTranscripts,
+  type ProjectedSessionLifecycle,
+} from "./tail/lifecycle-policy.js";
 export * from "./conversations/index.js";
 export * from "./knowledge/index.js";
 export * from "./tool-use-index/index.js";
@@ -158,6 +211,9 @@ export {
 export * from "./runtime-session-address.js";
 export { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 export type { NativePermissionDisplay, NativePermissionQuestion } from "./native-permission.js";
+export { NATIVE_PERMISSION_BODY_LIMIT_BYTES, OPERATOR_DENIED_REASON, nativePermissionDisplay } from "./native-permission.js";
+export { CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS } from "./harness-hooks.js";
+export { permissionRefusalMessage, permissionRefusalSpoolPath, spoolPermissionRefusal, type PermissionRefusal } from "./permission-refusals.js";
 export { isOperatorPromptTool, isOperatorQuestionTool } from "./permission-supervisor.js";
 export { conversationIdForSession, conversationIdForAgent } from "./session-conversation.js";
 export {
@@ -216,6 +272,19 @@ export * from "./turn-recovery.js";
 export * from "./trace-context.js";
 export * from "./log-rotation.js";
 export * from "./availability-log.js";
+export {
+  SLOW_LOG_ENV,
+  SLOW_LOG_FILENAME,
+  SLOW_LOG_MAX_BYTES,
+  expectResponseWait,
+  observeSlowRequest,
+  recordSlowEvent,
+  resolveSlowLogPath,
+  slowRequestName,
+  type RecordSlowEventInput,
+  type SlowEvent,
+  type SlowEventKind,
+} from "./slow-log.js";
 export * from "./macos-storage-hygiene.js";
 export * from "./trace-rotation/index.js";
 export * from "./scope-taxonomy-loader.js";

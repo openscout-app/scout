@@ -1,21 +1,40 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ManagedAgentsSource } from "../tail/managed-agents-source.js";
 import type { DiscoveredTranscript, TailContext } from "../tail/types.js";
-import { connectManagedAgents, loadManagedAgentsConfig, ManagedAgentsPuller, saveManagedAgentsConfig, type ManagedAgentsConfig } from "./managed-agents.js";
+import {
+  confirmManagedAgentsTool,
+  connectManagedAgents,
+  downloadManagedAgentsArtifact,
+  findManagedAgentsMirrorFiles,
+  interruptManagedAgentsSession,
+  listManagedAgentsArtifacts,
+  loadManagedAgentsConfig,
+  ManagedAgentsPuller,
+  resolveManagedAgentsApiConfig,
+  saveManagedAgentsConfig,
+  steerManagedAgentsSession,
+  type ManagedAgentsConfig,
+  type ManagedAgentsSendEvent,
+} from "./managed-agents.js";
 
 const KEY = "sk-ant-test-key";
 type FakeEvent = { id: string; type: string; processed_at: string | null; [key: string]: unknown };
 type FakeSession = { id: string; title: string | null; status: string; updated_at: string; created_at: string; agent: { id: string; name: string; version: number }; archived_at: null; events: FakeEvent[] };
 
+type FakeFile = { id: string; filename: string; scope_id: string; size_bytes: number; mime_type: string; created_at: string; downloadable: boolean; body: string };
+
 // A small stand-in for the Managed Agents API: page cursors, the processed_at
 // filter, the beta header and the API key, and a switch to fail one page.
 const fake = {
   sessions: [] as FakeSession[],
+  files: [] as FakeFile[],
+  sentEvents: [] as Array<{ sessionId: string; events: ManagedAgentsSendEvent[] }>,
   failEventsPage: null as string | null,
+  failSendStatus: null as { status: number; message: string } | null,
   requests: [] as string[],
 };
 
@@ -25,50 +44,90 @@ function page<T>(items: T[], url: URL, size: number) {
   return { data, next_page: start + size < items.length ? String(start + size) : null };
 }
 
-let server: ReturnType<typeof Bun.serve>;
-beforeAll(() => {
-  server = Bun.serve({
-    port: 0,
-    fetch(request) {
-      const url = new URL(request.url);
-      fake.requests.push(`${url.pathname}${url.search}`);
-      // SDK 1.x sends the key as a bearer token; older clients use x-api-key.
-      const key = request.headers.get("x-api-key") ?? request.headers.get("authorization")?.replace(/^Bearer /u, "");
-      if (key !== KEY) {
-        return Response.json({ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } }, { status: 401 });
-      }
-      if (!(request.headers.get("anthropic-beta") ?? "").includes("managed-agents-2026-04-01")) {
-        return Response.json({ type: "error", error: { type: "not_found_error", message: "no beta" } }, { status: 404 });
-      }
-      if (url.pathname === "/v1/sessions") {
-        const since = url.searchParams.get("created_at[gte]") ?? "";
-        const sorted = fake.sessions.filter((s) => s.created_at >= since).sort((a, b) => b.created_at.localeCompare(a.created_at));
-        return Response.json({ ...page(sorted.map(({ events: _events, ...rest }) => ({ type: "session", ...rest })), url, 1), prev_page: null });
-      }
-      const match = /^\/v1\/sessions\/([^/]+)\/events$/u.exec(url.pathname);
-      const session = match ? fake.sessions.find((s) => s.id === match[1]) : undefined;
-      if (session) {
-        if (fake.failEventsPage !== null && (url.searchParams.get("page") ?? "0") === fake.failEventsPage) {
-          fake.failEventsPage = null;
-          return Response.json({ type: "error", error: { type: "api_error", message: "boom" } }, { status: 500 });
-        }
-        const gte = url.searchParams.get("created_at[gte]");
-        // Like the API: queued events have no processed_at and still list without a filter.
-        const events = session.events.filter((event) => !gte || (event.processed_at !== null && event.processed_at >= gte));
-        return Response.json(page(events, url, 2));
-      }
-      return new Response("not found", { status: 404 });
-    },
-  });
-});
-afterAll(() => server.stop(true));
+const FAKE_BASE_URL = "https://managed-agents.test";
+
+async function handleFakeAnthropicRequest(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  fake.requests.push(`${url.pathname}${url.search}`);
+  // SDK 1.x sends the key as a bearer token; older clients use x-api-key.
+  const key = request.headers.get("x-api-key") ?? request.headers.get("authorization")?.replace(/^Bearer /u, "");
+  if (key !== KEY) {
+    return Response.json({ type: "error", error: { type: "authentication_error", message: `invalid x-api-key ${key ?? ""}` } }, { status: 401 });
+  }
+  if (!(request.headers.get("anthropic-beta") ?? "").includes("managed-agents-2026-04-01")) {
+    return Response.json({ type: "error", error: { type: "not_found_error", message: "no beta" } }, { status: 404 });
+  }
+  if (url.pathname === "/v1/sessions") {
+    const since = url.searchParams.get("created_at[gte]") ?? "";
+    const sorted = fake.sessions.filter((s) => s.created_at >= since).sort((a, b) => b.created_at.localeCompare(a.created_at));
+    return Response.json({ ...page(sorted.map(({ events: _events, ...rest }) => ({ type: "session", ...rest })), url, 1), prev_page: null });
+  }
+  const retrieveMatch = /^\/v1\/sessions\/([^/]+)$/u.exec(url.pathname);
+  if (retrieveMatch && request.method === "GET") {
+    const found = fake.sessions.find((s) => s.id === retrieveMatch[1]);
+    if (!found) return Response.json({ type: "error", error: { type: "not_found_error", message: "missing" } }, { status: 404 });
+    const { events: _events, ...rest } = found;
+    return Response.json({ type: "session", ...rest });
+  }
+  const match = /^\/v1\/sessions\/([^/]+)\/events$/u.exec(url.pathname);
+  const session = match ? fake.sessions.find((s) => s.id === match[1]) : undefined;
+  if (match && request.method === "POST") {
+    if (fake.failSendStatus) {
+      const { status, message } = fake.failSendStatus;
+      fake.failSendStatus = null;
+      return Response.json({ type: "error", error: { type: "api_error", message } }, { status });
+    }
+    if (!session) return Response.json({ type: "error", error: { type: "not_found_error", message: "session not found" } }, { status: 404 });
+    const body = (await request.json()) as { events: ManagedAgentsSendEvent[] };
+    fake.sentEvents.push({ sessionId: session.id, events: body.events });
+    const created: FakeEvent[] = body.events.map((ev) => {
+      const seq = session.events.length + 1;
+      const ts = new Date(NOW + seq * 1000).toISOString();
+      const item: FakeEvent = { ...ev, id: `sevt_sent_${seq}`, processed_at: ts };
+      session.events.push(item);
+      return item;
+    });
+    session.updated_at = created.at(-1)?.processed_at ?? session.updated_at;
+    return Response.json({ data: created });
+  }
+  if (session) {
+    if (fake.failEventsPage !== null && (url.searchParams.get("page") ?? "0") === fake.failEventsPage) {
+      fake.failEventsPage = null;
+      return Response.json({ type: "error", error: { type: "api_error", message: "boom" } }, { status: 500 });
+    }
+    const gte = url.searchParams.get("created_at[gte]");
+    // Like the API: queued events have no processed_at and still list without a filter.
+    const events = session.events.filter((event) => !gte || (event.processed_at !== null && event.processed_at >= gte));
+    return Response.json(page(events, url, 2));
+  }
+  if (url.pathname === "/v1/files" && request.method === "GET") {
+    const scopeId = url.searchParams.get("scope_id");
+    const matched = fake.files.filter((file) => !scopeId || file.scope_id === scopeId);
+    return Response.json(page(matched.map(({ body: _body, ...rest }) => rest), url, 10));
+  }
+  const fileContentMatch = /^\/v1\/files\/([^/]+)\/content$/u.exec(url.pathname);
+  if (fileContentMatch && request.method === "GET") {
+    const file = fake.files.find((item) => item.id === fileContentMatch[1]);
+    if (!file) return Response.json({ type: "error", error: { type: "not_found_error", message: "file not found" } }, { status: 404 });
+    return new Response(file.body, { headers: { "content-type": file.mime_type } });
+  }
+  return new Response("not found", { status: 404 });
+}
+
+const fakeFetch = ((input: string | URL | Request, init?: RequestInit) => {
+  const req = input instanceof Request ? input : new Request(String(input), init);
+  return handleFakeAnthropicRequest(req);
+}) as unknown as typeof fetch;
 
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   delete process.env.OPENSCOUT_HUB_MANAGED_AGENTS_MIRROR_ROOT;
   fake.sessions = [];
+  fake.files = [];
+  fake.sentEvents = [];
   fake.failEventsPage = null;
+  fake.failSendStatus = null;
   fake.requests = [];
 });
 
@@ -79,10 +138,10 @@ function setup(apiKey = KEY) {
   const home = mkdtempSync(join(tmpdir(), "scout-ma-home-"));
   const mirror = mkdtempSync(join(tmpdir(), "scout-ma-mirror-"));
   dirs.push(home, mirror);
-  const config: ManagedAgentsConfig = { v: 1, label: "acme", apiKey, baseURL: server.url.origin, lookbackDays: 7, createdAt: "" };
+  const config: ManagedAgentsConfig = { v: 1, label: "acme", apiKey, baseURL: FAKE_BASE_URL, lookbackDays: 7, createdAt: "" };
   saveManagedAgentsConfig(config, home);
   const puller = new ManagedAgentsPuller({
-    home, mirrorRoot: mirror, now: () => NOW, maxRetries: 0,
+    home, mirrorRoot: mirror, now: () => NOW, maxRetries: 0, fetchImpl: fakeFetch,
   });
   return { home, mirror, puller };
 }
@@ -169,10 +228,10 @@ describe("Managed Agents puller", () => {
 
 describe("Managed Agents connect", () => {
   const options = (home: string, mirror: string) => ({
-    home, mirrorRoot: mirror, now: () => NOW, maxRetries: 0,
+    home, mirrorRoot: mirror, now: () => NOW, maxRetries: 0, fetchImpl: fakeFetch,
   });
   const withKey = (apiKey: string, label = "acme"): ManagedAgentsConfig =>
-    ({ v: 1, label, apiKey, baseURL: server.url.origin, lookbackDays: 7, createdAt: "" });
+    ({ v: 1, label, apiKey, baseURL: FAKE_BASE_URL, lookbackDays: 7, createdAt: "" });
 
   test("reconnecting with a bad key leaves the previous config and status intact", async () => {
     const { home, mirror, puller } = setup();
@@ -271,5 +330,124 @@ describe("Managed Agents tail source", () => {
     } finally {
       delete process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT;
     }
+  });
+});
+
+describe("Managed Agents cloud actuator & artifacts", () => {
+  test("steers, interrupts (with optional redirect), confirms tool calls, and immediately refreshes the local mirror", async () => {
+    const { home, mirror, puller } = setup();
+    fake.sessions = [session("sesn_live_1", 1, [
+      { id: "e1", type: "user.message", processed_at: at(2), content: [{ type: "text", text: "Initial task" }] },
+    ])];
+    await puller.pullOnce();
+
+    const steerRes = await steerManagedAgentsSession("sesn_live_1", "Pivot to plan B", { home, mirrorRoot: mirror, fetchImpl: fakeFetch });
+    expect(steerRes).toMatchObject({ ok: true, code: "accepted", refreshed: true, appended: 1 });
+    expect(fake.sentEvents[0]).toEqual({
+      sessionId: "sesn_live_1",
+      events: [{ type: "user.message", content: [{ type: "text", text: "Pivot to plan B" }] }],
+    });
+
+    const interruptRes = await interruptManagedAgentsSession("sesn_live_1", { home, mirrorRoot: mirror, prompt: "Stop and summarize", fetchImpl: fakeFetch });
+    expect(interruptRes).toMatchObject({ ok: true, code: "accepted", refreshed: true, appended: 2 });
+    expect(fake.sentEvents[1]).toEqual({
+      sessionId: "sesn_live_1",
+      events: [
+        { type: "user.interrupt" },
+        { type: "user.message", content: [{ type: "text", text: "Stop and summarize" }] },
+      ],
+    });
+
+    const confirmRes = await confirmManagedAgentsTool("sesn_live_1", "sevt_call_99", "allow", { home, mirrorRoot: mirror, fetchImpl: fakeFetch });
+    expect(confirmRes).toMatchObject({ ok: true, code: "accepted", refreshed: true, appended: 1 });
+    expect(fake.sentEvents[2]).toEqual({
+      sessionId: "sesn_live_1",
+      events: [{ type: "user.tool_confirmation", tool_use_id: "sevt_call_99", result: "allow" }],
+    });
+
+    const mirrored = findManagedAgentsMirrorFiles("sesn_live_1", mirror);
+    expect(mirrored).not.toBeNull();
+    const mirroredEvents = lines(mirrored!.eventsPath);
+    expect(mirroredEvents.map((e) => e.type)).toEqual([
+      "user.message",
+      "user.message",
+      "user.interrupt",
+      "user.message",
+      "user.tool_confirmation",
+    ]);
+  });
+
+  test("falls back to ANTHROPIC_API_KEY when managed-agents.json is absent and never leaks API keys in errors", async () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), "scout-ma-env-"));
+    const mirror = mkdtempSync(join(tmpdir(), "scout-ma-env-mirror-"));
+    dirs.push(emptyHome, mirror);
+    const resolved = resolveManagedAgentsApiConfig({
+      home: emptyHome,
+      env: { ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: FAKE_BASE_URL },
+    });
+    expect(resolved).toMatchObject({ label: "anthropic", apiKey: KEY, baseURL: FAKE_BASE_URL });
+
+    const secretKey = "sk-ant-super-secret-value-12345";
+    fake.sessions = [session("sesn_err", 1, [])];
+    fake.failSendStatus = { status: 500, message: `upstream failure echoing ${secretKey}` };
+    const failed = await steerManagedAgentsSession("sesn_err", "hello", {
+      home: emptyHome,
+      mirrorRoot: mirror,
+      env: { ANTHROPIC_API_KEY: secretKey, ANTHROPIC_BASE_URL: FAKE_BASE_URL },
+      fetchImpl: fakeFetch,
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.detail).not.toContain(secretKey);
+    expect(JSON.stringify(failed)).not.toContain(secretKey);
+  });
+
+  test("lists and downloads session-scoped artifacts and rejects cross-session file downloads", async () => {
+    const { home, mirror } = setup();
+    fake.files = [
+      {
+        id: "file_1",
+        filename: "result.json",
+        scope_id: "sesn_art_1",
+        size_bytes: 18,
+        mime_type: "application/json",
+        created_at: at(5),
+        downloadable: true,
+        body: "{\"ok\":true}\n",
+      },
+      {
+        id: "file_other",
+        filename: "secret.txt",
+        scope_id: "sesn_other",
+        size_bytes: 6,
+        mime_type: "text/plain",
+        created_at: at(5),
+        downloadable: true,
+        body: "secret",
+      },
+    ];
+
+    const listed = await listManagedAgentsArtifacts("sesn_art_1", { home, mirrorRoot: mirror, fetchImpl: fakeFetch });
+    expect(listed.ok).toBe(true);
+    expect(listed.artifacts).toEqual([
+      {
+        id: "file_1",
+        filename: "result.json",
+        sizeBytes: 18,
+        mimeType: "application/json",
+        createdAt: at(5),
+        downloadable: true,
+      },
+    ]);
+
+    const downloaded = await downloadManagedAgentsArtifact("sesn_art_1", "file_1", { home, mirrorRoot: mirror, fetchImpl: fakeFetch });
+    expect(downloaded.ok).toBe(true);
+    if (downloaded.ok) {
+      expect(downloaded.filename).toBe("result.json");
+      expect(downloaded.contentType).toContain("application/json");
+      expect(new TextDecoder().decode(downloaded.bytes)).toBe("{\"ok\":true}\n");
+    }
+
+    const crossSession = await downloadManagedAgentsArtifact("sesn_art_1", "file_other", { home, mirrorRoot: mirror, fetchImpl: fakeFetch });
+    expect(crossSession).toMatchObject({ ok: false, code: "not_found", httpStatus: 404 });
   });
 });

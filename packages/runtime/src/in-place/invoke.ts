@@ -13,6 +13,11 @@
 // the start, and a task already typed is only watched for its answer.
 
 import { DeliveryBlockedError } from "../delivery-blocked.js";
+import {
+  isAntigravityHarness,
+  isInPlaceSessionHarness,
+  type ManagedLocalSessionHarness,
+} from "../harness-adapter/runtime-descriptors.js";
 import { RequesterWaitTimeoutError } from "../requester-timeout.js";
 
 import { inPlaceReceipt, sameOwner } from "./ladder.js";
@@ -51,7 +56,7 @@ const UNCONFIRMED_QUIET_READINGS = 3;
 
 export type InPlaceInvokeInput = {
   sessionId: string;
-  harness: "claude" | "codex";
+  harness: ManagedLocalSessionHarness;
   /** Folders the session may run in, for finding a Claude transcript. */
   cwds?: Array<string | null | undefined>;
   /** The session's name in summaries and errors. */
@@ -66,8 +71,10 @@ export type InPlaceInvokeInput = {
   marker: string;
   /** A message that expects no reply. */
   wake: boolean;
-  /** Optional explicit mid-turn steer mode; defaults to waiting for idle ("submit"). */
+  /** Optional explicit mid-turn steer mode; Antigravity App defaults to steer unless `queueIfBusy` is set. */
   mode?: "submit" | "steer";
+  /** Explicit opt-in to hold until turn end instead of steering immediately on steer-capable app surfaces. */
+  queueIfBusy?: boolean;
   holdMs?: number;
   replyWaitMs?: number;
 };
@@ -84,12 +91,12 @@ export type InPlaceInvokeDeps = {
   }) => Promise<InPlaceDelivery>;
   openReplyReader: (input: {
     sessionId: string;
-    harness: "claude" | "codex";
+    harness: ManagedLocalSessionHarness;
     marker: string;
     cwds?: Array<string | null | undefined>;
     fromOffset?: number;
   }) => Promise<SessionReplyReader | null>;
-  holderState: (sessionId: string, harness: "claude" | "codex") => Promise<{ live: boolean; idle: boolean }>;
+  holderState: (sessionId: string, harness: ManagedLocalSessionHarness) => Promise<{ live: boolean; idle: boolean }>;
   /** A reply the session posted through Scout itself, if any. */
   explicitReply?: () => Promise<string | null>;
   onProgress?: (summary: string) => Promise<void> | void;
@@ -122,12 +129,12 @@ export type InPlaceInvokeResult = {
 export function inPlaceSessionForEndpoint(endpoint: {
   harness?: string | null;
   metadata?: Record<string, unknown> | null;
-}): { sessionId: string; harness: "claude" | "codex" } | null {
+}): { sessionId: string; harness: ManagedLocalSessionHarness } | null {
   const metadata = endpoint.metadata ?? {};
-  if (metadata.flatDispatch !== true) return null;
+  if (metadata.flatDispatch !== true && metadata.inPlace !== true) return null;
   if (typeof metadata.forkedFromSessionId === "string" && metadata.forkedFromSessionId.trim()) return null;
   const harness = endpoint.harness;
-  if (harness !== "claude" && harness !== "codex") return null;
+  if (!isInPlaceSessionHarness(harness)) return null;
   const sessionId = [metadata.nativeSessionId, metadata.externalSessionId]
     .find((value): value is string => typeof value === "string" && value.trim().length > 0)
     ?.trim();
@@ -254,6 +261,13 @@ export async function invokeSessionInPlace(
       // Claude Code has no second-writer guard: a session running where Scout
       // cannot type must not get a second copy resumed beside it. Codex parks
       // on its own thread lock, so the caller's resume path handles it.
+      if (probe.code === "not_live" && probe.held && isAntigravityHarness(harness)) {
+        throw blocked(
+          "in_place_unreachable",
+          "it is open in Antigravity App without the Scout plugin bridge.",
+          "This conversation is open in Antigravity App. Enable the Scout plugin in Antigravity App to message it in place, or close it there to resume headlessly.",
+        );
+      }
       if (probe.code === "not_live" && probe.held && harness === "claude") {
         throw blocked(
           "in_place_unreachable",
@@ -278,17 +292,24 @@ export async function invokeSessionInPlace(
     // From here a restart finds the task and delivers it again from the start.
     if (probe.activity !== "idle" && !saved) await save({ phase: "held", since: startedAt }).catch(() => undefined);
 
+    const steerByDefault = probe.via === "antigravity-app" && input.queueIfBusy !== true;
     const deliverNow = probe.activity === "idle"
-      || (input.mode === "steer" && probe.activity === "busy" && probe.via !== "claude-attach");
+      || ((input.mode === "steer" || steerByDefault) && probe.activity === "busy" && probe.via !== "claude-attach");
     if (deliverNow) {
       unknownSince = null;
       const midTurn = probe.activity === "busy";
       // Mid-turn deliveries (channel notifications, Codex daemon/GUI steers,
       // or busy terminal steers) must NEVER bind to an unrelated in-progress
       // turn's `task_complete` in the transcript: require explicit `scout reply`.
+      // Antigravity's transcript records `USER_INPUT` with the unique task
+      // marker before any post-steer `PLANNER_RESPONSE`, so both `scout reply`
+      // and post-marker transcript replies are unambiguous.
       const viaChannel = probe.via === "claude-channel";
-      reader = input.wake || viaChannel || midTurn ? null : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
-      const words = input.wake || reader
+      const allowMidTurnTranscript = probe.via === "antigravity-app";
+      reader = input.wake || viaChannel || (midTurn && !allowMidTurnTranscript)
+        ? null
+        : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
+      const words = input.wake || (reader && !midTurn)
         ? (probe.via === "claude-attach" ? input.backgroundPrompt ?? input.prompt : input.prompt)
         : input.explicitReplyPrompt;
       // A plain terminal is typed key by key, where a newline submits.

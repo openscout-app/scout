@@ -1,3 +1,4 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { cachedWithTtl, type TtlCacheEntry } from "../ttl-cache.ts";
 import { readWorkPage } from "../work-read.ts";
 import { channelReadFailure } from "../schemas.ts";
@@ -12,20 +13,22 @@ import {
 import { metadataStringValue } from "../target-text.ts";
 import type { McpServerContext } from "../context.ts";
 import {
+  flightPermissionRequest,
   CHECKPOINT_SHOW_MEDIA_TYPE,
+  scoutBrokerPaths,
+  type WorkVerification,
   type WorkRunSummary,
   deriveWorkTopology,
   normalizeWorkTopologyPhase,
+  supersedingFlightId,
   type WorkTopologyMember,
 } from "@openscout/protocol";
 import { isLoopbackProofOrigin, requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
-import { readBrokerDecisions } from "../../lib/core/decisions.ts";
 import { readBoardForTool } from "../tools/board-tools.ts";
 import { deferred, lazyCall } from "../lazy.ts";
 import { extractFlightRuntimeMetadata, isPlainObject } from "./flight-metadata.ts";
 import { LedgerCards } from "./ledger-cards.ts";
-import { readWorkLedger } from "./ledger-read.ts";
 import { cleanTitle } from "./ledger.ts";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import {
@@ -47,16 +50,19 @@ import type { ScoutComputerClient } from "@openscout/runtime";
 import type { WindowToolManager } from "../tools/window-tools.ts";
 
 const runtimeRead = deferred(() => import("../../lib/core/runtime-read.ts"));
+const readBrokerDecisions = lazyCall(() => import("../../lib/core/decisions.ts"), "readBrokerDecisions");
+const readWorkLedger = lazyCall(() => import("./ledger-read.ts"), "readWorkLedger");
 const cancelScoutFlight = lazyCall(() => import("../../lib/core/broker/flights.ts"), "cancelScoutFlight");
 const describeScoutChannelRead = lazyCall(() => import("../../lib/core/broker/messages.ts"), "describeScoutChannelRead");
+const readScoutWorkSwarm = lazyCall(() => import("../../lib/core/broker/board.ts"), "readScoutWorkSwarm");
 const loadScoutBrokerContext = lazyCall(() => import("../../lib/core/broker/transport.ts"), "loadScoutBrokerContext");
 const loadScoutMeshOverview = lazyCall(() => import("../../lib/core/mesh/overview.ts"), "loadScoutMeshOverview");
 const readObservedSessionBrief = lazyCall(runtimeRead, "readObservedSessionBrief");
 const readObservedSessionFleetRadar = lazyCall(runtimeRead, "readObservedSessionFleetRadar");
 const readObservedSessionRadar = lazyCall(runtimeRead, "readObservedSessionRadar");
 
-/** One registry per process: a host may reconnect while its cards stay on screen. */
-const ledgerCards = new LedgerCards();
+/** Fallback registry when a standalone test context omits `ctx.ledgerCards`. */
+const fallbackLedgerCards = new LedgerCards();
 
 /** Prompts and target nodes are fixed per invocation, not per connection. */
 export function createInvocationContextReader(load: McpServerContext["deps"]["getInvocationContext"]) {
@@ -176,6 +182,7 @@ export function registerScoutMcpAppSurfaces(
 
   registerScoutMcpApps(ctx.server, {
     codex: ctx.codex,
+    handoffs: !ctx.remotePrincipal && ctx.toolFilter("task_handoff"),
     readCoordinationWork: ctx.remotePrincipal ? undefined : async input => {
       if (ctx.call().scope || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) {
         throw new Error("Work requires a local runtime.");
@@ -183,34 +190,69 @@ export function registerScoutMcpAppSurfaces(
       return readWorkPage(ctx.brokerRequest, input);
     },
     frameDomains: extraFrameDomains,
-    openWork: async (workId, origin) => {
+    reviewPermission: async ({ sessionId, flightId }) => {
+      // A local stdio bridge has a session scope. Like openCardPage it can
+      // request presentation, while decisions stay outside the MCP server.
+      if (ctx.remotePrincipal || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
+      const web = new URL(resolveScoutWebOrigin(ctx.call().env));
+      if (!isLoopbackProofOrigin(web) || web.href !== web.origin + "/") return false;
+      type Pending = { id: string; version: string; flightId: string | null; auth: boolean };
+      const flight = flightId ? await ctx.deps.getFlight(ctx.deps.resolveBrokerUrl(), flightId) : null;
+      const pinned = flightPermissionRequest(flight);
+      if (flightId && (!pinned?.version || pinned.auth)) return false;
+      const query = pinned ? "?id=" + encodeURIComponent(pinned.requestId) : "?sessionId=" + encodeURIComponent(sessionId!);
+      const { permissions } = await ctx.brokerRequest<{ permissions: Pending[] }>("/v1/permissions/pending" + query);
+      const current = permissions[0];
+      if (permissions.length !== 1 || !current?.id || !current.version || current.auth) return false;
+      if (pinned && (current.id !== pinned.requestId || current.version !== pinned.version || current.flightId !== flightId)) return false;
+      const response = await fetch(new URL("/api/operator-attention/permissions/review", web), {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(12_000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requestId: current.id, version: current.version }),
+      });
+      return response.ok && (await response.json() as { opened?: boolean }).opened === true;
+    },
+    openCardPage: async (path, origin) => {
+      if (ctx.remotePrincipal || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
       // Never pass an iframe-supplied URL to the OS or silently switch instances.
       const web = new URL(resolveScoutWebOrigin(ctx.call().env));
       if (!isLoopbackProofOrigin(web) || web.origin !== origin || web.href !== web.origin + "/") return false;
-      const url = buildScoutPath(web.origin, `/work/${encodeURIComponent(workId)}`);
+      const url = buildScoutPath(web.origin, path);
       return ctx.deps.openWorkPage(url).catch(() => false);
     },
     allowedPreviewRoots: resolveAllowedPreviewRoots,
     getFlight: async (flightId) => {
       const brokerUrl = ctx.deps.resolveBrokerUrl();
-      const flight = await ctx.deps.getFlight(brokerUrl, flightId);
+      let flight = await ctx.deps.getFlight(brokerUrl, flightId);
       if (!flight) return null;
+      const seen = new Set<string>([flight.id]);
+      for (let hop = 0; hop < 5; hop += 1) {
+        const nextId = supersedingFlightId(flight);
+        if (!nextId || seen.has(nextId)) break;
+        seen.add(nextId);
+        const next = await ctx.deps.getFlight(brokerUrl, nextId).catch(() => null);
+        if (!next) break;
+        flight = next;
+      }
       return toAppFlightSummary(brokerUrl, flight);
     },
+    readPlan: ctx.remotePrincipal ? undefined : (rootWorkId) =>
+      (ctx.deps.readWorkSwarm ?? readScoutWorkSwarm)(ctx.deps.resolveBrokerUrl(), rootWorkId),
     // The stack names other tasks of the chat and the operator's open questions, so a guest never reads it.
     readLedger: ctx.remotePrincipal ? undefined : async (request) => {
       const brokerUrl = ctx.deps.resolveBrokerUrl();
+      const cards = ctx.ledgerCards ?? fallbackLedgerCards;
       const reads = ctx.deps.ledgerReads?.(brokerUrl);
-      if (!reads) return null;
+      if (!reads && !request.flightId.startsWith("note:")) return null;
       return readWorkLedger({
-        invocation: (id) => reads.invocation(id),
-        asksFrom: (requesterId, limit) => reads.asksFrom(requesterId, limit),
-        latestFlight: (invocationId) => reads.latestFlight(invocationId),
-        workTitle: (workId, conversationId) => reads.workTitle(workId, conversationId),
-        openQuestions: () => reads.openQuestions(),
-        run: (rootWorkId) => reads.run(rootWorkId),
-        nativeSession: (endpointId) => reads.nativeSession(endpointId),
-        steps: (input) => reads.steps(input),
+        invocation: async (id) => await reads?.invocation(id) ?? null,
+        asksFrom: async (requesterId, limit) => await reads?.asksFrom(requesterId, limit) ?? [],
+        latestFlight: async (invocationId) => await reads?.latestFlight(invocationId) ?? null,
+        workTitle: async (workId, conversationId) => await reads?.workTitle(workId, conversationId) ?? null,
+        openQuestions: async () => await reads?.openQuestions() ?? [],
+        run: async (rootWorkId) => await reads?.run(rootWorkId) ?? null,
+        nativeSession: async (endpointId) => await reads?.nativeSession(endpointId) ?? null,
+        steps: async (input) => await reads?.steps(input) ?? [],
         flight: (flightId) => ctx.deps.getFlight(brokerUrl, flightId),
         links: ({ flight, workId, conversationId }) => {
           const { links, followUrl } = buildScoutFollowArtifacts({
@@ -218,7 +260,7 @@ export function registerScoutMcpAppSurfaces(
           }, ctx.call().env);
           return { workUrl: links.work ?? null, followUrl: followUrl ?? links.follow ?? null };
         },
-      }, ledgerCards, request);
+      }, cards, request);
     },
     cancelFlight: (flightId) => cancelScoutFlight(ctx.deps.resolveBrokerUrl(), flightId),
     readFlightTail: async ({ sessionId, flightId, nodeId, limit }) => {
@@ -543,10 +585,12 @@ export function registerScoutMcpAppSurfaces(
         || null;
 
       const workState =
-        matchedSweep?.run.state
+        matchedWorkRun?.state
+        ?? matchedSweep?.run.state
         ?? primarySummary?.state
         ?? (typeof rootRecord?.state === "string" ? rootRecord.state : "unknown");
-      const workPhase = normalizeWorkTopologyPhase(workState);
+      const workPhase = workState === "partial" ? "failed"
+        : workState === "active" ? "running" : normalizeWorkTopologyPhase(workState);
 
       return {
         workId: rootWorkId,
@@ -558,7 +602,8 @@ export function registerScoutMcpAppSurfaces(
         phase: workPhase,
         terminal: workPhase === "completed" || workPhase === "failed" || workPhase === "cancelled",
         prompt: truncatePrompt(primarySummary?.prompt ?? matchedSweep?.params.brief ?? null),
-        summary: primarySummary?.summary ?? tailFlightSummary?.summary ?? null,
+        summary: matchedWorkRun?.coverage ? formatWorkCoverage(matchedWorkRun) : primarySummary?.summary ?? tailFlightSummary?.summary ?? null,
+        coverage: matchedWorkRun?.coverage,
         output: primarySummary?.output ?? tailFlightSummary?.output ?? null,
         error: primarySummary?.error ?? tailFlightSummary?.error ?? null,
         waitingOn: primarySummary?.waitingOnLabel ?? tailFlightSummary?.waitingOnLabel ?? null,
@@ -864,7 +909,14 @@ export function registerScoutMcpAppSurfaces(
       };
     },
     readBoard: input => readBoardForTool(ctx.boardReadDeps, input),
-    readCheckpointReview: async ({ showId }) => {
+    readWorkVerification: ctx.remotePrincipal ? undefined : async ({ workId, checkpointId }) => {
+      if (!isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return null;
+      const query = new URLSearchParams({ workId });
+      if (checkpointId) query.set("checkpointId", checkpointId);
+      return ctx.brokerRequest<WorkVerification>(scoutBrokerPaths.v1.workCheckpoint + "?" + query);
+    },
+    // Reading a Show still requires the apps group, even where local work checks are available.
+    readCheckpointReview: !ctx.toolFilter("artifact_view") ? undefined : async ({ showId }) => {
       const baseUrl = ctx.deps.resolveBrokerUrl();
       const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl);
       const detail = await requestScoutBrokerJson<{

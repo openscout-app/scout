@@ -1,9 +1,6 @@
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import { describe, expect, test } from "bun:test";
 
+import { testTempDir } from "./test-support/temp-directory.js";
 import {
   PEER_AUTH_PQ_HEADERS,
   PeerNonceCache,
@@ -17,7 +14,7 @@ import { loadOrCreateNodeIdentity, nodeKeyId, type NodeIdentity } from "./node-i
 import { ALLOW_CLASSICAL_CRYPTO_ENV, resetPostQuantumState } from "./post-quantum-policy.js";
 
 function freshIdentity() {
-  return loadOrCreateNodeIdentity(mkdtempSync(join(tmpdir(), "openscout-peer-auth-test-")));
+  return loadOrCreateNodeIdentity(testTempDir("openscout-peer-auth-test-"));
 }
 
 const DEST = "a".repeat(64);
@@ -257,7 +254,7 @@ describe("peer request signing", () => {
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.reason).toStartWith("peer_not_post_quantum: old-mac (");
-        expect(result.reason).toContain("Scout 0.7.2 or newer: run `scout update` on that machine");
+        expect(result.reason).toContain("a post-quantum Scout release: run `scout update` on that machine");
       }
     });
 

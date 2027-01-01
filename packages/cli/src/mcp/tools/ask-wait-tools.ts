@@ -1,3 +1,6 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
+import { parseRunContractInput, type ObservedSessionRadarRow } from "@openscout/protocol";
+import { requireRunContracts, requireWatchSetups, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
 import {
   REPLY_MODE_VALUES,
   LOCAL_AGENT_HARNESS_VALUES,
@@ -38,14 +41,15 @@ import {
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
 import { buildExactTargetIdsDiagnostic } from "../target-text.ts";
-import { defaultScoutAskHandler } from "../default-dependencies.ts";
+import { defaultScoutAskHandler, loadAskContextSplice, waitInlineForAskReceipt } from "../default-dependencies.ts";
 import { lazyCall } from "../lazy.ts";
 import type { McpServerContext } from "../context.ts";
-import { appendContextSpliceToBody, buildCallerContextSplice, ContextSpliceError } from "../../lib/core/broker/context-splice.ts";
+import type { BuiltContextSplice } from "../../lib/core/broker/context-splice.ts";
 import { isRemoteA2AUrl } from "../../lib/core/a2a/url.ts";
 import { randomUUID } from "node:crypto";
 import {
   flightSettlesAsk,
+  parseScoutComposerRouteTarget,
   resolveRuntimeProfileFromTo,
   validateTaskAsk,
   WORK_PLAN_MODES,
@@ -79,18 +83,97 @@ import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import { isScoutFlightWaitTimeoutError, ScoutFlightWaitError } from "@openscout/runtime/client";
 import { skillClient, skillAskReceipt } from "../../lib/core/broker/skill-client.ts";
 import { SCOUT_FLIGHT_TAIL_TOOL_META } from "../mcp-apps.ts";
-import { resolve } from "node:path";
+import type { LedgerMark, LedgerRow } from "../apps/ledger-row.ts";
+import { cleanTitle, compactActor, compactTarget, firstSentence, inferTargetHarness, shortSessionRef } from "../apps/ledger.ts";
+import { harnessKey, harnessName } from "../apps/ui-kit.ts";
+import { cachedWithTtl, type TtlCacheEntry } from "../ttl-cache.ts";
+import { basename, resolve } from "node:path";
 import * as z from "zod/v4";
 import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS, nativeSessionUuid, type ScoutAskCommand, type ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
 import { resolveExplicitSessionId } from "../../lib/session-env.ts";
 
+const runContractField = z.record(z.string(), z.unknown()).optional()
+  .describe("scout.run-contract/v1: doneWhen, writer, mode, budgets. Omit acceptance to bind requester; omit writer.ownerId on asks to bind target. Plans require one root writer.");
+
 const buildStartSuggestionForTarget = lazyCall(() => import("../agent-directory.ts"), "buildStartSuggestionForTarget");
 const diagnosePreciseTargetLabel = lazyCall(() => import("../agent-directory.ts"), "diagnosePreciseTargetLabel");
+const formatWatch = lazyCall(() => import("../../lib/watch-flags.ts"), "formatWatch");
 const reportFallbackRun = lazyCall(() => import("../../lib/core/broker/transport.ts"), "reportFallbackRun");
 const resolveCliCrewRoleForAsk = lazyCall(() => import("../../lib/core/crew.ts"), "resolveCliCrewRoleForAsk");
-const waitInlineForAskReceipt = lazyCall(() => import("../../lib/core/broker/ask-inline.ts"), "waitInlineForAskReceipt");
+
+const PROFILE_HARNESS_HINTS: Record<string, string> = {
+  opus: "claude",
+  sonnet: "claude",
+  haiku: "claude",
+  fable: "codex",
+  kimi: "kimi",
+  grok: "grok",
+};
+
+type RadarTargetHint = {
+  title: string | null;
+  harness: string | null;
+  model: string | null;
+  repoName: string | null;
+  nativeSessionId: string | null;
+};
+
+const RADAR_HINT_TTL_MS = 5_000;
+const RADAR_HINT_TIMEOUT_MS = 250;
 
 export function registerAskAndWaitTools(ctx: McpServerContext): void {
+  const radarCache = new Map<string, TtlCacheEntry<ObservedSessionRadarRow[]>>();
+
+  async function lookupRadarTargetHint(
+    targetAgentId: string | null | undefined,
+    targetSessionId: string | null | undefined,
+  ): Promise<RadarTargetHint | null> {
+    if (ctx.remotePrincipal) return null;
+    if (ctx.deps.scoutAskHandler !== defaultScoutAskHandler && !ctx.hasCustomBrokerSectionDeps) return null;
+    if (!ctx.deps.readSessionRadar) return null;
+    const rawAgent = targetAgentId?.trim() || "";
+    const bareAgent = rawAgent.split(".")[0] || "";
+    const rawSession = targetSessionId?.trim().replace(/^session:/i, "") || "";
+    if (!bareAgent && !rawSession) return null;
+
+    const env = ctx.call().env;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<null>((resolvePromise) => {
+      timer = setTimeout(() => resolvePromise(null), RADAR_HINT_TIMEOUT_MS);
+    });
+    const load = cachedWithTtl(
+      radarCache,
+      "local-radar",
+      RADAR_HINT_TTL_MS,
+      async () => (await ctx.deps.readSessionRadar!({ limit: 80 }, env)).sessions ?? [],
+      false,
+      4,
+    ).catch(() => null);
+    const sessions = await Promise.race([load, deadline]).finally(() => clearTimeout(timer));
+    if (!sessions?.length) return null;
+
+    const hit = sessions.find((row) => {
+      const nativeId = row.identity?.nativeSessionId?.trim() || "";
+      if (rawSession && (nativeId === rawSession || `session-${nativeId}` === rawSession)) return true;
+      if (bareAgent && nativeId && (bareAgent === nativeId || bareAgent.endsWith(`-${nativeId}`))) return true;
+      return (row.links ?? []).some((link) => {
+        const linked = link.id?.trim() || "";
+        const bareLinked = linked.split(".")[0] || "";
+        return Boolean(
+          (bareAgent && (linked === rawAgent || bareLinked === bareAgent))
+          || (rawSession && (linked === rawSession || bareLinked === rawSession)),
+        );
+      });
+    });
+    if (!hit) return null;
+    return {
+      title: cleanTitle(hit.title) ?? cleanTitle(hit.goal) ?? null,
+      harness: hit.identity?.harness ?? null,
+      model: hit.model ?? null,
+      repoName: hit.repoName ?? (hit.cwd ? basename(hit.cwd) : null),
+      nativeSessionId: hit.identity?.nativeSessionId ?? null,
+    };
+  }
   const askConfig = {
       title: "Ask",
       description: "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel/steer), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` or `steer=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
@@ -111,14 +194,14 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           .string()
           .min(1)
           .optional()
-          .describe("Agent id, label, profile (fable/opus/kimi/grok/deepseek), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly."),
+          .describe("Agent id, label, profile (fable/opus/kimi/grok/deepseek), canonical session ref (<nodeId>/<harness>/<sessionId> from search/session_radar/session_peek), session address (sess.<token>@<host>), bare session UUID, target:<name>, or ⌖name. Pass session='fork' to branch a live terminal session without interrupting it."),
         targetSessionId: targetSessionIdInputSchema,
         projectPath: projectPathInputSchema,
         on: z
           .string()
           .min(1)
           .optional()
-          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `search({ scope: \"hosts\" })`)."),
+          .describe("Mesh machine name, e.g. build-host (requires `projectPath` when starting fresh work on that host, or scopes an exact session target to that host; list via `search({ scope: \"hosts\" })`)."),
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
         body: z.string().min(1).optional().describe("Inline prompt text (omit when passing promptFile)."),
@@ -142,7 +225,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         traceparent: z.string().optional().describe("W3C traceparent for correlation."),
         replyToSessionId: z.string().optional().describe("Requester session id for replies (auto-detected when omitted)."),
         labels: z.array(z.string()).optional().describe("Tags for grouping/cancelling tasks."),
-        workItem: workItemInputSchema.optional(),
+        runContract: runContractField,
+        workItem: workItemInputSchema.extend({ runContract: z.never().optional() }).optional(),
         channel: z.string().optional(),
         replyMode: z
           .enum(REPLY_MODE_VALUES)
@@ -206,7 +290,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           .optional()
           .describe("Sandbox profile name or `{ profile, require }` policy."),
         workspace: z.enum(["same", "new_worktree"]).optional(),
-        session: z.enum(["reuse", "new"]).optional().describe("Session reuse hint (use targetSessionId for exact continuation)."),
+        session: z.enum(["reuse", "new", "fork"]).optional().describe("Session reuse hint: 'reuse' (default), 'new' (fresh session), or 'fork' (branch a live observed session non-destructively without interrupting its terminal)."),
         wait: z.boolean().optional().describe("Alias for replyMode='inline'."),
       }).strict(),
       outputSchema: askReceiptSchema,
@@ -229,6 +313,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
     };
   const handleAsk = async ({
       requestId,
+      runContract: contractInput,
       operator, ref, continue: predecessor, cancel, steer, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window, callback, image, decision, subject,
       completion,
       relation,
@@ -283,6 +368,11 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         resolvedCurrentDirectory,
         ctx.call().env,
       );
+      const runContract = contractInput === undefined ? undefined : parseRunContractInput(contractInput, { ask: true, executionMode: resolvedExecutionMode, workload: inputWorkload });
+      if (runContract && (operator || ref || predecessor || fyi || (workItem?.acceptanceState && workItem.acceptanceState !== "pending")
+        || workItem?.metadata?.runState !== undefined)) {
+        throw new Error("runContract requires a new agent ask with pending acceptance and no caller-supplied runState");
+      }
       const allowMetaSession = !ctx.remotePrincipal;
       const resolvedReplyToSessionId = resolveMcpReplyToSessionId(
         replyToSessionId,
@@ -308,15 +398,20 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         replyMode,
       });
       if (to && targetSessionId) throw new Error("use exactly one of to or targetSessionId");
-      const targetSession = targetSessionId?.trim() || nativeSessionUuid(to);
-      const rawTargetTo = targetSession ? `session:${targetSession}` : to?.trim();
+      const rawSessionInput = targetSessionId?.trim().replace(/^session:/i, "") || nativeSessionUuid(to);
+      const rawTargetTo = rawSessionInput ? `session:${rawSessionInput}` : to?.trim();
+      const parsedRouteTarget = rawTargetTo ? parseScoutComposerRouteTarget(rawTargetTo) : null;
+      const isSessionTarget = parsedRouteTarget?.kind === "session_id";
+      const embeddedSessionHost = parsedRouteTarget?.kind === "session_id" ? parsedRouteTarget.host : undefined;
       const promotedProfile =
         !profile
-        && !targetSession
+        && !rawSessionInput
+        && !isSessionTarget
         && !completion
         && !relation
           ? resolveRuntimeProfileFromTo(rawTargetTo)
           : null;
+      const targetSession = rawSessionInput;
       const effectiveProfile = profile ?? promotedProfile ?? undefined;
       const targetTo = promotedProfile ? undefined : rawTargetTo;
       const harness = normalizeScoutLaunchableHarness(inputHarness) ?? undefined;
@@ -363,8 +458,11 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ?? (parsedRuntime?.ok ? parsedRuntime.value.reasoningEffort : undefined)
         ?? (crewResolution?.ok ? crewResolution.selectedSpec.reasoningEffort : undefined);
       // A path on another machine is that machine's to resolve.
-      const targetProjectPath = projectPath?.trim() && effectiveOnHost
+      const isCloudTargetHost = effectiveOnHost?.toLowerCase() === "cloud";
+      const targetProjectPath = projectPath?.trim() && (effectiveOnHost || embeddedSessionHost)
         ? projectPath.trim()
+        : isCloudTargetHost
+        ? "cloud"
         : projectPath?.trim()
         ? resolve(resolvedCurrentDirectory, projectPath.trim())
         : !operator && !ref && !predecessor && !channel && !targetTo && (effectiveProfile && effectiveOnHost || (!effectiveProfile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)))
@@ -410,30 +508,31 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       const resolvedSandbox = typeof inputSandbox === "string"
         ? { profile: inputSandbox }
         : inputSandbox;
-      validateTaskAsk(task, { to: targetTo, channel, capability: !predecessor && Boolean(targetProjectPath || effectiveProfile),
-        execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
+      validateTaskAsk(task, { to: targetTo, channel, capability: !isSessionTarget && !predecessor && Boolean(targetProjectPath || effectiveProfile),
+        execution: isSessionTarget
+          ? Boolean(effectiveRuntime || model || reasoningEffort || placement || resolvedSandbox || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new" || session === "fork")
+          : Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
-      let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
+      const splice = hasContextSplice ? await loadAskContextSplice() : null;
+      let contextSplice: BuiltContextSplice | null = null;
       let contextSpliceError: string | null = null;
-      if (hasContextSplice) {
+      if (splice) {
         // Pin caller-side context splicing strictly to the trusted session workspace
         // (`options.defaultCurrentDirectory`), never letting the tool argument
         // `currentDirectory` override the containment root.
         try {
-          contextSplice = await buildCallerContextSplice({
+          contextSplice = await splice.buildCallerContextSplice({
             currentDirectory: ctx.call().defaultCurrentDirectory,
             attachDiff,
             attachFiles,
           });
         } catch (error) {
-          contextSpliceError = error instanceof ContextSpliceError
-            ? error.message
-            : (error instanceof Error ? error.message : String(error));
+          contextSpliceError = error instanceof Error ? error.message : String(error);
         }
       }
       const resolvedPromptBody = await resolveMcpPromptBody({ body: rawBody, promptFile }, "prompt");
-      const body = appendContextSpliceToBody(resolvedPromptBody, contextSplice);
+      const body = splice ? splice.appendContextSpliceToBody(resolvedPromptBody, contextSplice) : resolvedPromptBody;
       const effectiveRequestId = requestId ?? `ask-${randomUUID()}`;
       let askDispatchError: unknown = null;
       let structuredContent: ScoutAskReceipt | null = contextSpliceError
@@ -467,6 +566,16 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
                 message: `runtime_conflict: conflicting runtime ${runtimeConflict[0]}: explicit ${runtimeConflict[1]} and literal ${runtimeConflict[2]}`,
               },
             }
+        : session === "fork" && !isSessionTarget
+          ? {
+              ok: false,
+              state: "failed" as const,
+              ids: {},
+              error: {
+                code: "invalid_request" as const,
+                message: "session=fork requires an exact session target (targetSessionId, session:<id>, or <nodeId>/<harness>/<id>)",
+              },
+            }
         : effectiveProfile && targetTo
           ? {
               ok: false,
@@ -477,7 +586,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
                 message: "runtime_conflict: profile is a launch target; do not combine it with to",
               },
             }
-        : targetTo && targetProjectPath
+        : targetTo && targetProjectPath && !isSessionTarget
         ? {
             ok: false,
             state: "failed" as const,
@@ -511,11 +620,15 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         outcomeUncertain,
         explicitRequestId: Boolean(requestId?.trim()),
       });
+      // A shared server may be bound to a different runtime from the
+      // parent process. Keep submission, retry and lookup on one listener.
+      const brokerUrl = ctx.deps.resolveBrokerUrl();
       let transientFallbackTrigger: unknown = null;
       let outcomeUncertain = false;
       if (!structuredContent) {
         const askCommand: ScoutAskCommand = {
           requestId: effectiveRequestId,
+          ...(runContract ? { runContract } : {}),
           task,
           ...(taskImage ? { image: taskImage } : {}),
           ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
@@ -527,9 +640,12 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
                 runtimeProfile: effectiveProfile,
                 ...(targetProjectPath ? { projectPath: targetProjectPath } : {}),
               }
-            : targetProjectPath
+            : targetProjectPath && !isSessionTarget
             ? { projectPath: targetProjectPath }
-            : { to: targetTo ?? "" }),
+            : {
+                to: targetTo ?? "",
+                ...(isSessionTarget && targetProjectPath ? { sessionProjectPath: targetProjectPath } : {}),
+              }),
           body,
           ...(resolvedHarness ? { harness: resolvedHarness } : {}),
           ...(resolvedModel ? { model: resolvedModel } : {}),
@@ -572,18 +688,18 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             ...(aliasHost ? { nodeId: aliasHost } : {}),
           } : undefined,
         };
-        const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(ctx.deps.resolveBrokerUrl(), askCommand);
+        const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(brokerUrl, askCommand);
         const reconcileReceipt = ctx.deps.reconcileRequestReceipt
           ? () => ctx.deps.reconcileRequestReceipt!(effectiveRequestId, resolveReconcileRequesterId())
           : ctx.deps.scoutAskHandler === defaultScoutAskHandler
-            ? () => recoverScoutAskRequestReceipt(ctx.deps.resolveBrokerUrl(), {
+            ? () => recoverScoutAskRequestReceipt(brokerUrl, {
                 requestId: effectiveRequestId,
                 requesterId: resolveReconcileRequesterId(),
               })
             : undefined;
         const outcome = await askRuntimeWithRetry({
-          ask: () => ctx.deps.scoutAskHandler(askCommand),
-          baseUrl: () => ctx.deps.resolveBrokerUrl(),
+          ask: () => ctx.deps.scoutAskHandler(askCommand, brokerUrl),
+          baseUrl: () => brokerUrl,
           canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
           reconcileReceipt,
           retry: ctx.deps.runtimeRetry,
@@ -595,7 +711,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       }
 
       if (transientFallbackTrigger) {
-        const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger, outcomeUncertain));
+        const fallbackPlan = runContract ? null : resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger, outcomeUncertain));
         if (fallbackPlan) {
           const fallback = await executeDirectHarnessFallback({
             plan: fallbackPlan,
@@ -606,7 +722,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             runner: ctx.deps.directFallbackRunner,
             // An ask that never went to the real runtime must not be recorded there.
             report: ctx.deps.reportFallbackRun ?? (ctx.deps.scoutAskHandler === defaultScoutAskHandler
-              ? (run) => reportFallbackRun(ctx.deps.resolveBrokerUrl(), run) : undefined),
+              ? (run) => reportFallbackRun(brokerUrl, run) : undefined),
           });
           structuredContent = {
             ok: fallback.ok,
@@ -648,14 +764,14 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
             throw new BrokerTransientError(
               `Ask outcome is uncertain for requestId ${effectiveRequestId} after transport disconnect; reuse requestId "${effectiveRequestId}" on retry or call wait with "${effectiveRequestId}" once the runtime is back. (${detail})`,
-              { baseUrl: ctx.deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+              { baseUrl: brokerUrl, reason: "unreachable", cause: askDispatchError },
             );
           }
           if (isBrokerTransientFailure(askDispatchError) && !(askDispatchError instanceof BrokerTransientError)) {
             const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
             throw new BrokerTransientError(
-              `Broker temporarily unavailable at ${ctx.deps.resolveBrokerUrl()} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
-              { baseUrl: ctx.deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+              `Broker temporarily unavailable at ${brokerUrl} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
+              { baseUrl: brokerUrl, reason: "unreachable", cause: askDispatchError },
             );
           }
           throw askDispatchError;
@@ -671,20 +787,62 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         };
       }
 
-      return presentAskReceipt(structuredContent, { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId,
-        targetLabel: targetTo ?? targetProjectPath, targetSession, swarmId: resolveAskSwarmId({ workItem, labels, relation }) });
+      return presentAskReceipt(structuredContent, {
+        brokerUrl,
+        resolvedReplyMode,
+        timeoutSeconds,
+        resolvedCurrentDirectory,
+        resolvedSenderId,
+        resolvedReplyToSessionId,
+        targetLabel: targetTo ?? targetProjectPath,
+        targetSession,
+        swarmId: resolveAskSwarmId({ workItem, labels, relation }),
+        cardHint: {
+          operator: Boolean(operator),
+          channel: channel?.trim() || null,
+          fyi: Boolean(fyi),
+          steer: Boolean(steer),
+          cancel: Boolean(cancel),
+          notify: Boolean(notify),
+          body: resolvedPromptBody,
+          workTitle: workItem?.title ?? null,
+          harness: resolvedHarness ?? (effectiveProfile ? PROFILE_HARNESS_HINTS[effectiveProfile.toLowerCase()] ?? null : null),
+          model: resolvedModel ?? null,
+          profile: effectiveProfile ?? null,
+          project: targetProjectPath ? basename(targetProjectPath) : null,
+          host: effectiveOnHost ?? null,
+        },
+      });
     };
+
+  type AskCardHint = {
+    operator?: boolean;
+    channel?: string | null;
+    fyi?: boolean;
+    steer?: boolean;
+    cancel?: boolean;
+    notify?: boolean;
+    body?: string | null;
+    workTitle?: string | null;
+    harness?: string | null;
+    model?: string | null;
+    profile?: string | null;
+    project?: string | null;
+    host?: string | null;
+  };
 
   async function presentAskReceipt(structuredContent: ScoutAskReceipt, context: {
     resolvedReplyMode: "notify" | "inline" | "none"; timeoutSeconds?: number; resolvedCurrentDirectory: string;
-    resolvedSenderId: string; targetLabel?: string; targetSession?: string; followUrl?: string; swarmId?: string | null;
+    resolvedSenderId: string; resolvedReplyToSessionId?: string; targetLabel?: string; targetSession?: string;
+    brokerUrl?: string; followUrl?: string; swarmId?: string | null; cardHint?: AskCardHint;
   }) {
     const { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId, targetSession } = context;
+    const brokerUrl = context.brokerUrl ?? ctx.deps.resolveBrokerUrl();
     let observedFlight: ScoutFlightRecord | null = null;
     if (structuredContent.ok && resolvedReplyMode === "inline" && structuredContent.ids.flightId) {
       const inlineResult = await waitInlineForAskReceipt({
         receipt: structuredContent,
-        brokerUrl: ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         timeoutSeconds,
         waitForFlight: ctx.deps.waitForFlight,
         getFlight: ctx.deps.getFlight,
@@ -700,7 +858,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       // returns, so schedule by flight id and let the scheduler's wait
       // absorb materialization instead of gating on an immediate fetch.
       const flight = await ctx.deps.getFlight(
-        ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         structuredContent.ids.flightId,
       ).catch(() => null);
       const followArtifacts = buildScoutFollowArtifacts(
@@ -720,7 +878,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       scheduleScoutReplyNotification({
         server: ctx.server,
         deps: ctx.deps,
-        brokerUrl: ctx.deps.resolveBrokerUrl(),
+        brokerUrl,
         flight: flight ?? { id: structuredContent.ids.flightId },
         context: {
           currentDirectory: resolvedCurrentDirectory,
@@ -765,6 +923,13 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       };
     }
 
+    const radarHint = structuredContent.ok
+      ? await lookupRadarTargetHint(
+          structuredContent.ids.targetAgentId ?? context.targetLabel,
+          targetSession ?? structuredContent.ids.sessionId,
+        )
+      : null;
+
     const followArtifacts = buildScoutFollowArtifacts({
       flight: observedFlight,
       flightId: structuredContent.ids.flightId,
@@ -774,7 +939,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       workItem: null,
       conversationId: structuredContent.ids.conversationId ?? null,
       targetAgentId: structuredContent.ids.targetAgentId ?? null,
-      targetSessionId: targetSession ?? null,
+      targetSessionId: targetSession ?? structuredContent.ids.sessionId ?? radarHint?.nativeSessionId ?? null,
       swarmId: context.swarmId ?? null,
     }, ctx.call().env, context.followUrl);
     if (!structuredContent.ok || structuredContent.error || structuredContent.wait?.status === "terminal_failure" || structuredContent.wait?.status === "transport_error") {
@@ -804,6 +969,20 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       && structuredContent.wait?.status !== "terminal_failure"
       ? buildReactiveWaitGuidance(structuredContent.ids.flightId)
       : undefined;
+
+    const cardAt = Date.now();
+    const cardRow = ctx.codex ? null : buildAskCardRow(structuredContent, context, followArtifacts, radarHint, cardAt);
+    if (cardRow && cardRow.kind === "note" && structuredContent.ok && !ctx.remotePrincipal) {
+      const chat = context.resolvedReplyToSessionId ?? resolveExplicitSessionId(ctx.call().env) ?? null;
+      ctx.ledgerCards?.recordNote({
+        key: cardRow.key,
+        chat,
+        requesterId: resolvedSenderId,
+        at: cardAt,
+        row: cardRow,
+      });
+    }
+
     return {
       content: createPlainTextContent(
         renderMcpAskPrimitiveSummary(structuredContent) + (context.followUrl ? ` Follow the task: ${context.followUrl}${renderSwarmLinkText(followArtifacts.links)}` : renderFollowLinkText(followArtifacts)),
@@ -814,6 +993,180 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         links: followArtifacts.links,
         followUrl: followArtifacts.followUrl,
       },
+      ...(cardRow ? { _meta: { "openscout/card-row": cardRow, "openscout/card-at": cardAt } } : {}),
+    };
+  }
+
+  function buildAskCardRow(
+    receipt: ScoutAskReceipt,
+    context: { targetLabel?: string; targetSession?: string; cardHint?: AskCardHint },
+    followArtifacts: ReturnType<typeof buildScoutFollowArtifacts>,
+    radarHint: RadarTargetHint | null,
+    now: number,
+  ): LedgerRow {
+    const hint = context.cardHint ?? {};
+    const targetId = receipt.ids.targetAgentId ?? context.targetLabel ?? null;
+    const isOperator = Boolean(hint.operator || targetId === "operator");
+    const channelName = hint.channel
+      ?? (targetId?.startsWith("channel:") ? targetId.slice("channel:".length) : null);
+    const flightId = receipt.ids.flightId ?? null;
+    const isFlightless = !flightId && receipt.ok;
+
+    const resolvedHarnessRaw = isOperator
+      ? "scout"
+      : channelName
+        ? "channel"
+        : hint.harness
+          ?? receipt.harness
+          ?? (typeof (receipt.executionResolution as { harness?: { resolved?: unknown } } | undefined)?.harness?.resolved === "string"
+            ? String((receipt.executionResolution as { harness: { resolved: string } }).harness.resolved)
+            : null)
+          ?? inferTargetHarness(targetId)
+          ?? radarHint?.harness
+          ?? null;
+    const hKey = harnessKey(resolvedHarnessRaw);
+    const hDisplay = hKey ? harnessName(hKey) : null;
+
+    const shortAgent = channelName
+      ? `#${channelName.replace(/^#+/, "")}`
+      : isOperator
+        ? "You"
+        : compactTarget(targetId, radarHint?.title);
+    const project = radarHint?.repoName ?? hint.project ?? null;
+    const sessionShort = shortSessionRef(targetId, context.targetSession ?? receipt.ids.sessionId ?? radarHint?.nativeSessionId);
+    const actor = compactActor(
+      compactTarget(targetId),
+      hint.model ?? receipt.model ?? radarHint?.model ?? hint.profile ?? null,
+    );
+    const hostFromTarget = !isOperator && !channelName && targetId?.includes(".")
+      ? targetId.slice(targetId.lastIndexOf(".") + 1).replace(/-openscout$/, "")
+      : null;
+    const host = hint.host ?? hostFromTarget;
+
+    const recipientTitle = radarHint?.title
+      ?? shortAgent
+      ?? (hDisplay && project ? `${hDisplay} · ${project}` : null)
+      ?? (hDisplay && sessionShort ? `${hDisplay} · ${sessionShort}` : null)
+      ?? (project && sessionShort ? `${project} · ${sessionShort}` : null)
+      ?? (sessionShort ? `Session ${sessionShort}` : null)
+      ?? (hDisplay ? `${hDisplay} session` : null)
+      ?? "Scout";
+
+    if (!receipt.ok) {
+      const errLine = receipt.state === "ambiguous"
+        ? (receipt.candidates?.length
+          ? `Ambiguous target (${receipt.candidates.map((c) => c.selector).join(", ")})`
+          : "Ambiguous target")
+        : firstSentence(receipt.next?.reason ?? receipt.error?.message, 96) ?? "Not sent";
+      return {
+        key: `failed:${receipt.ids.messageId ?? now}`,
+        flightId: null,
+        kind: "task",
+        title: cleanTitle(hint.workTitle) ?? recipientTitle,
+        name: shortAgent && shortAgent !== recipientTitle ? shortAgent : null,
+        actor: actor && actor !== recipientTitle ? actor : null,
+        project,
+        harness: resolvedHarnessRaw,
+        host,
+        mark: "failed",
+        status: errLine,
+        lead: null,
+        onYou: false,
+        since: now,
+        canCancel: false,
+        wait: null,
+        said: (receipt.next?.reason ?? receipt.error?.message)?.slice(0, 600) ?? null,
+        parts: [],
+        questions: [],
+        latest: [],
+        workUrl: followArtifacts.links.work,
+        followUrl: followArtifacts.followUrl,
+      };
+    }
+
+    if (isFlightless) {
+      const msgKey = `note:${receipt.ids.messageId ?? `${now}-${Math.random().toString(36).slice(2, 7)}`}`;
+      const preview = firstSentence(hint.body, 76);
+      const status = hint.cancel
+        ? "Cancel sent"
+        : hint.steer
+          ? (preview ? `Steer · ${preview}` : "Steer sent")
+          : isOperator && hint.notify
+            ? (preview ?? "Notification sent")
+            : preview
+              ? (/^fyi\b[:\s·-]*/i.test(preview) ? preview.replace(/^fyi\b[:\s·-]*/i, "FYI · ") : `FYI · ${preview}`)
+              : channelName
+                ? "Posted"
+                : "FYI sent";
+      return {
+        key: msgKey,
+        flightId: null,
+        kind: "note",
+        title: recipientTitle,
+        name: shortAgent && shortAgent !== recipientTitle ? shortAgent : null,
+        actor: actor && actor !== recipientTitle ? actor : null,
+        project,
+        harness: resolvedHarnessRaw,
+        host,
+        mark: hint.cancel ? "cancelled" : "done",
+        status,
+        lead: null,
+        onYou: false,
+        since: now,
+        canCancel: false,
+        wait: null,
+        said: hint.cancel ? null : (hint.body?.trim().slice(0, 600) || null),
+        parts: [],
+        questions: [],
+        latest: [],
+        workUrl: followArtifacts.links.work,
+        followUrl: followArtifacts.links.observe ?? followArtifacts.links.chat ?? followArtifacts.followUrl,
+      };
+    }
+
+    const mark: LedgerMark = receipt.state === "completed"
+      ? "done"
+      : receipt.wait?.status === "terminal_failure"
+        ? "failed"
+        : isOperator
+          ? "waiting"
+          : receipt.wait?.status === "acknowledged"
+            ? "working"
+            : "starting";
+    const taskTitle = cleanTitle(hint.workTitle) ?? recipientTitle;
+    const status = mark === "done"
+      ? (firstSentence(receipt.reply, 76) ?? "Done")
+      : mark === "failed"
+        ? (firstSentence(receipt.wait?.error ?? receipt.error?.message, 76) ?? "Failed")
+        : isOperator
+          ? "Waiting on you"
+          : mark === "working"
+            ? "Working"
+            : "Sent";
+
+    return {
+      key: flightId!,
+      flightId,
+      kind: "task",
+      title: taskTitle,
+      name: shortAgent && shortAgent !== taskTitle ? shortAgent : null,
+      actor: actor && actor !== taskTitle ? actor : null,
+      project,
+      harness: resolvedHarnessRaw,
+      host,
+      mark,
+      status,
+      lead: null,
+      onYou: isOperator && mark === "waiting",
+      since: now,
+      canCancel: mark === "starting" && !isOperator,
+      wait: null,
+      said: mark === "done" ? (receipt.reply?.trim().slice(0, 600) || null) : null,
+      parts: [],
+      questions: [],
+      latest: [],
+      workUrl: followArtifacts.links.work,
+      followUrl: followArtifacts.followUrl,
     };
   }
 
@@ -1375,12 +1728,15 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       description:
         "Start multi-agent Scout work (panel, relay, bakeoff, pool, or sweep). Returns workId and Follow URL; pass dryRun=true to preview resolved workers.",
       inputSchema: z.object({
+        runContract: runContractField,
         brief: z.string().min(1).describe("Task brief."),
         title: z.string().min(1).optional().describe("Concise title."),
         mode: z.enum(WORK_PLAN_MODES).optional().describe("panel (default) | relay | bakeoff | pool | sweep."),
         workers: z.array(z.string().min(1)).optional().describe("Worker specs (roles, harnesses, profiles, RuntimeSpecs, or @host)."),
         synthesize: z.union([z.string().min(1), z.literal(false)]).optional().describe("Synthesizer/judge target, or false to disable."),
         items: z.array(z.string().min(1)).optional().describe("Work items (pool mode)."),
+        minCompleted: z.number().int().min(1).optional().describe("Minimum non-optional completions. Pool defaults to all, panel/bakeoff to one."),
+        optionalIndices: z.array(z.number().int().min(0)).optional().describe("Zero-based item (pool) or worker (panel/bakeoff) indices excluded from coverage."),
         concurrency: z.number().int().min(1).optional().describe("Max concurrent items (pool mode)."),
         worktrees: z.boolean().optional().describe("Isolate contenders in git worktrees (default true for bakeoff)."),
         projectPath: z.string().min(1).optional().describe("Project root (default cwd)."),
@@ -1390,6 +1746,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         channel: z.string().min(1).optional(),
         role: z.string().min(1).optional(),
         lead: z.string().min(1).optional(),
+        watch: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional()
+          .describe("Watcher for this work: a setup name from crew.json (\"watcher\" is built in), or {setup?, every?, anchors?, paths?, session?, instructions?}. It stops with the work."),
         requestId: z.string().min(1).max(256).optional().describe("Idempotency key."),
         dryRun: z.boolean().optional().describe("Preview plan without dispatching."),
         currentDirectory: z.string().optional(),
@@ -1416,6 +1774,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ...(input.workers?.length ? { workers: input.workers } : {}),
         ...(input.synthesize !== undefined ? { synthesize: input.synthesize } : {}),
         ...(input.items?.length ? { items: input.items } : {}),
+        ...(input.minCompleted !== undefined ? { minCompleted: input.minCompleted } : {}),
+        ...(input.optionalIndices ? { optionalIndices: input.optionalIndices } : {}),
         ...(input.concurrency !== undefined ? { concurrency: input.concurrency } : {}),
         ...(input.worktrees !== undefined ? { worktrees: input.worktrees } : {}),
         ...(input.representativePage ? { representativePage: input.representativePage } : {}),
@@ -1424,10 +1784,20 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ...(input.channel ? { channel: input.channel } : {}),
         ...(input.role ? { role: input.role } : {}),
         ...(input.lead ? { lead: input.lead } : {}),
+        // The runtime checks the setup, so every client gets the same answer.
+        ...(input.watch !== undefined ? { watch: input.watch as WorkPlanSpec["watch"] } : {}),
         ...(input.requestId ? { requestId: input.requestId } : {}),
         ...(input.dryRun ? { dryRun: true } : {}),
         requesterId: await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env),
       };
+      if (input.runContract !== undefined) {
+        spec.runContract = parseRunContractInput(input.runContract, { ask: false });
+        if (!ctx.deps.startWorkPlan) await requireRunContracts(brokerUrl);
+      }
+      if (!ctx.deps.startWorkPlan && (spec.minCompleted !== undefined || spec.optionalIndices !== undefined)) {
+        await requireWorkCoverage(brokerUrl);
+      }
+      if (!ctx.deps.startWorkPlan && spec.watch !== undefined) await requireWatchSetups(brokerUrl);
       const result = ctx.deps.startWorkPlan
         ? await ctx.deps.startWorkPlan(brokerUrl, spec)
         : await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
@@ -1448,9 +1818,12 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         workerLines.push(`  -> ${result.synthesizer.label} — ${result.synthesizer.state}`);
       }
       const text = [
-        `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind})`,
+        `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind} · ${result.state})`,
         `Follow: ${result.followUrl}`,
+        ...(result.coverage ? [formatWorkCoverage(result)] : []),
+        ...(result.watch ? [await formatWatch(result.watch)] : []),
         ...workerLines,
+        ...(result.warnings ?? []).map((warning) => `Warning: ${warning}`),
       ].join("\n");
       return {
         content: [{ type: "text" as const, text }],
@@ -1607,11 +1980,12 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         trimmedFlightId,
         {
           timeoutSeconds,
+          returnOnWaiting: true,
           ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
           ...(extra?.signal ? { signal: extra.signal } : {}),
         },
       );
-      waitStatus = "completed";
+      waitStatus = flight?.state === "completed" ? "completed" : "pending";
     } catch (error) {
       if (error instanceof ScoutFlightWaitError && error.flight) {
         flight = error.flight;

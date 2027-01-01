@@ -40,7 +40,7 @@ import {
   loadResolvedRelayAgents,
 } from "@openscout/runtime/setup";
 
-import { upScoutAgent } from "../agents/service.ts";
+import { upScoutAgent, type ScoutAgentStatus } from "../agents/service.ts";
 import type { queryMobileFleet } from "../../db/mobile/fleet.ts";
 import {
   loadServiceBudgets,
@@ -50,6 +50,8 @@ import {
   loadScoutBrokerContext,
   readScoutBrokerConversation,
   readScoutChatSummaries,
+  readScoutThread,
+  SCOUT_THREAD_MAX_MESSAGES,
   loadScoutBrokerFocusedContext,
   readScoutBrokerHome,
   readScoutBrokerRuntimeCatalog,
@@ -57,6 +59,7 @@ import {
   recordScoutBrokerReadCursor,
   registerScoutLocalAgentBinding,
   ScoutDirectDeliveryUnavailableError,
+  findScoutDirectMessageAgent,
   sendScoutConversationMessage,
   sendScoutDirectMessage,
   sendScoutMessage,
@@ -72,6 +75,7 @@ import { postScoutbotOperatorMessage } from "../../scoutbot/runner.ts";
 import type { AgentAttentionEntry } from "../attention/agent-attention.ts";
 import { createAgentAttentionIndexReader } from "../attention/build-agent-attention-index.ts";
 import { mobileCoordinationKind } from "./coordination.ts";
+import { readLatestPerKey } from "../../coalesce.ts";
 
 export async function getScoutMobileRuntimeCapabilities(
   projectRoot?: string,
@@ -218,6 +222,8 @@ export type CreateScoutSessionInput = {
   model?: string;
   reasoningEffort?: string;
   forceNew?: boolean;
+  /** The caller's stable key for this thread. A retry with it returns the same thread. */
+  clientMessageId?: string | null;
   seed?: {
     instructions?: string | null;
     fromMessageId?: string | null;
@@ -748,19 +754,18 @@ export function buildMobileAgentSummary(
     ...flights.map(flightActivityAt),
   ]);
 
-  return hydrateMobileAgent(snapshot, agent, {
+  return hydrateMobileAgent(resolveMobileConversation(snapshot, agent.id)?.id ?? null, agent, {
     endpoint, hasActiveFlight, lastActiveAt,
     hasAvailableEndpoint: endpoints.some((candidate) => candidate.state !== "offline"),
   }, attention, repositoryRoots);
 }
 
 function hydrateMobileAgent(
-  snapshot: ScoutBrokerSnapshot,
+  conversationId: string | null,
   agent: AgentDefinition,
   { endpoint, hasActiveFlight, hasAvailableEndpoint, lastActiveAt }: MobileAgentFacts,
   attention?: ReadonlyMap<string, AgentAttentionEntry>,
   repositoryRoots?: ReadonlyMap<string, string | null>,
-  conversationActivity?: ReadonlyMap<string, number>,
 ): ScoutMobileAgentSummary {
   const state = hasActiveFlight
     ? "working"
@@ -785,7 +790,7 @@ function hydrateMobileAgent(
     statusLabel: state === "working" ? "Working" : state === "available" ? "Available" : "Offline",
     sessionId: endpoint?.sessionId ?? null,
     harnessSessionId: mobileEndpointHarnessSessionId(endpoint),
-    conversationId: resolveMobileConversation(snapshot, agent.id, conversationActivity)?.id ?? null,
+    conversationId,
     lastActiveAt,
     needsAttention: attentionEntry !== null,
     pendingAsk: attentionEntry?.ask ?? null,
@@ -805,6 +810,7 @@ function mobileEndpointHarnessSessionId(
 
 function buildMobileSessionSummaries(snapshot: ScoutBrokerSnapshot, limit?: number) {
   const messagesByConversation = latestMessageByConversation(snapshot);
+  const held = startsHeldForMemory(snapshot);
   const summaries = Object.values(snapshot.conversations)
     .filter((conversation) => conversation.kind === "direct")
     .flatMap((conversation) => {
@@ -817,7 +823,8 @@ function buildMobileSessionSummaries(snapshot: ScoutBrokerSnapshot, limit?: numb
         return [];
       }
       const endpoint = endpointForAgent(snapshot, directAgentId);
-      if (!endpoint || endpoint.state === "offline") {
+      // A thread whose first worker is held has no live endpoint yet.
+      if (!endpoint || (endpoint.state === "offline" && !held.has(directAgentId))) {
         return [];
       }
       return [{
@@ -943,6 +950,19 @@ function latestActiveFlightForAgent(
       && !isRequesterWaitTimeoutFlight(flight)
     ))
     .sort((left, right) => (normalizeTimestamp(right.startedAt) ?? 0) - (normalizeTimestamp(left.startedAt) ?? 0))[0] ?? null;
+}
+
+/** Recorded starts the runtime is holding until this host has memory for a worker, by agent. */
+function startsHeldForMemory(snapshot: ScoutBrokerSnapshot): Map<string, FlightRecord> {
+  const held = new Map<string, FlightRecord>();
+  for (const flight of Object.values(snapshot.flights as Record<string, FlightRecord>)) {
+    const outcome = flight.metadata?.dispatchOutcome;
+    if (flight.state === "queued" && typeof outcome === "object" && outcome !== null
+      && "reason" in outcome && outcome.reason === "host_launch_admission") {
+      held.set(flight.targetAgentId, flight);
+    }
+  }
+  return held;
 }
 
 async function loadMobileRelayState(agentLimit?: number, sessionLimit?: number): Promise<{
@@ -1074,24 +1094,27 @@ export async function buildMobileAgentPage(
   } else {
     ({ page, agentTotal } = oversizedAgentPage(snapshot, agentLimit));
   }
-  const workspaceRoots = new Set(page.flatMap((agent) => {
-    const endpoint = index ? index.facts.get(agent.id)!.endpoint : endpointForAgent(snapshot, agent.id);
-    const root = endpoint?.projectRoot ?? endpoint?.cwd;
-    return root ? [root] : [];
-  }));
+  const agents = page
+    .map((agent) => index
+      ? hydrateMobileAgent(resolveMobileConversation(snapshot, agent.id, index.conversationActivity)?.id ?? null,
+          agent, index.facts.get(agent.id)!, attention)
+      : buildMobileAgentSummary(snapshot, agent, attention))
+    .sort(compareMobileAgents);
+
+  return { agents: await withRepositoryRoots(agents), agentTotal };
+}
+
+function compareMobileAgents(left: ScoutMobileAgentSummary, right: ScoutMobileAgentSummary) {
+  return (right.lastActiveAt ?? 0) - (left.lastActiveAt ?? 0) || left.title.localeCompare(right.title);
+}
+
+/** Ranking and search need only the workspace. Look up repositories for the returned rows. */
+async function withRepositoryRoots(agents: ScoutMobileAgentSummary[]): Promise<ScoutMobileAgentSummary[]> {
+  const workspaceRoots = new Set(agents.flatMap((agent) => agent.workspaceRoot ? [agent.workspaceRoot] : []));
   const repositoryRoots = new Map(await Promise.all(
     [...workspaceRoots].map(async (root) => [root, await readMobileRepositoryRoot(root)] as const),
   ));
-  const agents = page
-    .map((agent) => index
-      ? hydrateMobileAgent(snapshot, agent, index.facts.get(agent.id)!, attention, repositoryRoots, index.conversationActivity)
-      : buildMobileAgentSummary(snapshot, agent, attention, repositoryRoots))
-    .sort((left, right) => (right.lastActiveAt ?? 0) - (left.lastActiveAt ?? 0) || left.title.localeCompare(right.title));
-
-  return {
-    agents,
-    agentTotal,
-  };
+  return agents.map((agent) => ({ ...agent, repositoryRoot: repositoryRoots.get(agent.workspaceRoot ?? "") ?? null }));
 }
 
 function matchesWorkspace(workspace: ScoutMobileWorkspaceSummary, query: string): boolean {
@@ -1170,8 +1193,33 @@ export async function getScoutMobileAgents(
   currentDirectory?: string,
 ): Promise<ScoutMobileAgentSummary[]> {
   void currentDirectory;
-  const relay = await loadMobileRelayState(pageLimit(filters), 0);
-  return withQueryAndLimit(relay.agents, filters, matchesAgent);
+  const broker = await loadScoutBrokerContext(undefined, { scope: "roster" });
+  if (!broker) throw new Error("Agents and sessions are unavailable. Try again when the runtime is reachable.");
+  if (!broker.agentRoster) {
+    // A runtime without this projection still serves the full registry.
+    const relay = await loadMobileRelayState(pageLimit(filters), 0);
+    return withQueryAndLimit(relay.agents, filters, matchesAgent);
+  }
+
+  const { snapshot, agentRoster } = broker;
+  const attention = await readMobileAgentAttentionIndex(broker);
+  const rows: ScoutMobileAgentSummary[] = [];
+  for (const item of agentRoster) {
+    const agent = snapshot.agents[item.agent.id]!;
+    if (isInactiveAgent(agent)) continue;
+    const endpoints = item.endpoints
+      .map(({ id }) => snapshot.endpoints[id]!)
+      .filter((endpoint) => !isInactiveEndpoint(snapshot, endpoint))
+      .sort(compareMobileEndpoints);
+    if (item.endpoints.length && !endpoints.length) continue;
+    rows.push(hydrateMobileAgent(item.conversationId, agent, {
+      endpoint: endpoints[0] ?? null,
+      hasActiveFlight: item.working,
+      hasAvailableEndpoint: endpoints.some((endpoint) => endpoint.state !== "offline"),
+      lastActiveAt: maxTimestampMs([item.lastMessageAt, item.lastFlightAt, ...endpoints.map(endpointActivityAt)]),
+    }, attention));
+  }
+  return withRepositoryRoots(withQueryAndLimit(rows.sort(compareMobileAgents), filters, matchesAgent));
 }
 
 export async function getScoutMobileSessions(
@@ -1235,8 +1283,45 @@ export async function getScoutMobileSessionSnapshot(
   currentDirectory?: string,
 ): Promise<ScoutMobileSessionSnapshot> {
   void currentDirectory;
-  const broker = await requireMobileRelayContext();
-  return buildMobileSessionSnapshot(broker.snapshot, conversationId, options);
+  const read = (chatId: string) => readMobileSessionThread(chatId, options);
+  return readLatestSession(JSON.stringify([conversationId, options.beforeTurnId, options.limit]), async () => {
+    const thread = await read(conversationId);
+    if (thread.conversations[conversationId]) return buildMobileSessionSnapshot(thread, conversationId, options);
+    // An agent's id. The day's cached records say which chat it opens, if any.
+    const { snapshot } = await requireMobileRelayContext();
+    const chat = resolveMobileConversation(snapshot, conversationId);
+    return chat
+      ? buildMobileSessionSnapshot(await read(chat.id), chat.id, options)
+      : buildMobileSessionSnapshot(snapshot, conversationId, options);
+  });
+}
+
+const readLatestSession = readLatestPerKey<ScoutMobileSessionSnapshot>();
+
+/** The records `buildMobileSessionSnapshot` shows for one chat, as they are now. */
+async function readMobileSessionThread(
+  chatId: string,
+  options: { beforeTurnId?: string | null; limit?: number | null },
+): Promise<ScoutBrokerSnapshot> {
+  const { beforeTurnId, limit } = options;
+  try {
+    return await readScoutThread(chatId, {
+      // One more than the page, to tell whether there is an older one.
+      messages: beforeTurnId
+        ? SCOUT_THREAD_MAX_MESSAGES
+        : Math.max(1, Math.floor(limit ?? DEFAULT_MOBILE_RECENT_TURN_LIMIT)) + 1,
+      fills: (thread) => (!beforeTurnId || Boolean(thread.messages[beforeTurnId]))
+        && pageMessagesForConversation(thread, chatId, options).hasOlder,
+      actors: (thread) => {
+        const chat = thread.conversations[chatId];
+        const agentId = chat?.kind === "direct" && chat.participantIds.find((participantId) => participantId !== "operator");
+        return agentId ? [agentId] : [];
+      },
+      work: true,
+    });
+  } catch (error) {
+    throw new Error("Relay is not reachable.", { cause: error });
+  }
 }
 
 export function buildMobileSessionSnapshot(
@@ -1340,22 +1425,25 @@ export function buildMobileSessionSnapshot(
     clientMessageId: metadataString(message.metadata, "clientMessageId"),
   }));
 
-  if (!options.beforeTurnId && shouldShowWorkingTurn && activeFlight) {
+  // A held start says what it waits for, but is not the current turn: nothing runs yet.
+  const statusFlight = shouldShowWorkingTurn ? activeFlight
+    : directAgentId ? startsHeldForMemory(snapshot).get(directAgentId) : null;
+  if (!options.beforeTurnId && statusFlight) {
     turns.push({
-      id: `flight:${activeFlight.id}`,
+      id: `flight:${statusFlight.id}`,
       status: "streaming",
       blocks: [{
         block: {
-          id: `flight:${activeFlight.id}:status`,
-          turnId: `flight:${activeFlight.id}`,
+          id: `flight:${statusFlight.id}:status`,
+          turnId: `flight:${statusFlight.id}`,
           type: "reasoning",
           status: "streaming",
           index: 0,
-          text: activeFlight.summary?.trim() || "Working…",
+          text: statusFlight.summary?.trim() || "Working…",
         },
         status: "streaming",
       }],
-      startedAt: normalizeTimestampMs(activeFlight.startedAt) ?? Date.now(),
+      startedAt: normalizeTimestampMs(statusFlight.startedAt) ?? Date.now(),
       isUserTurn: false,
     });
   }
@@ -1397,6 +1485,16 @@ export function buildMobileSessionSnapshot(
   };
 }
 
+type OpenedMobileThread = Omit<ScoutMobileSessionHandle, "messageId" | "flightId">;
+
+/** Threads this process opened for a caller's key. The runtime remembers the keyed message itself. */
+const openedThreads = new Map<string, Promise<OpenedMobileThread>>();
+
+/**
+ * Answers once the thread and its first message are on record. The runtime
+ * starts the worker afterwards, and holds that start while the host is short on
+ * memory, so a caller never waits for a launch.
+ */
 export async function createScoutSession(
   input: CreateScoutSessionInput,
   currentDirectory?: string,
@@ -1410,6 +1508,63 @@ export async function createScoutSession(
     throw new Error(`Invalid workspaceId.`);
   }
   const workspaceRoot = await resolveMobileWorkspaceRoot(rawWorkspaceId, currentDirectory);
+  const clientMessageId = input.clientMessageId?.trim() || undefined;
+  const thread = await openMobileThread(input, workspaceRoot, currentDirectory, clientMessageId);
+
+  const seedInstructions = input.seed?.instructions?.trim() ?? "";
+  const seedAttachments = input.seed?.attachments;
+  const seedDelivery = seedInstructions || seedAttachments?.length
+    ? await sendScoutDirectMessage({
+        agentId: thread.agent.id,
+        body: seedInstructions,
+        attachments: seedAttachments,
+        currentDirectory: currentDirectory ?? workspaceRoot,
+        clientMessageId,
+        executionHarness: input.harness,
+        executionModel: input.model,
+        executionReasoningEffort: input.reasoningEffort,
+        source: "scout-mobile",
+        deviceId,
+      })
+    : null;
+
+  return {
+    ...thread,
+    session: {
+      ...thread.session,
+      conversationId: seedDelivery?.conversationId ?? thread.session.conversationId,
+    },
+    messageId: seedDelivery?.messageId ?? null,
+    flightId: seedDelivery?.flight?.id ?? null,
+  };
+}
+
+/** A retry must address the same agent, or its message would be a second thread's. */
+async function openMobileThread(
+  input: CreateScoutSessionInput,
+  workspaceRoot: string,
+  currentDirectory: string | undefined,
+  clientMessageId: string | undefined,
+): Promise<OpenedMobileThread> {
+  if (!clientMessageId) return registerMobileThread(input, workspaceRoot, currentDirectory, null);
+
+  const key = JSON.stringify([clientMessageId, workspaceRoot]);
+  const opened = openedThreads.get(key);
+  if (opened) return opened;
+  // This process may have restarted since the first attempt reached the runtime.
+  const opening = findScoutDirectMessageAgent(clientMessageId)
+    .then((agentId) => registerMobileThread(input, workspaceRoot, currentDirectory, agentId));
+  openedThreads.set(key, opening);
+  opening.catch(() => openedThreads.delete(key));
+  return opening;
+}
+
+async function registerMobileThread(
+  input: CreateScoutSessionInput,
+  workspaceRoot: string,
+  currentDirectory: string | undefined,
+  startedAgentId: string | null,
+): Promise<OpenedMobileThread> {
   const projectName = basename(workspaceRoot) || workspaceRoot;
   const checkout = await readGitCheckout(workspaceRoot);
   const workspace: ScoutMobileWorkspaceSummary = {
@@ -1426,6 +1581,65 @@ export async function createScoutSession(
     harnesses: [],
   };
 
+  const registered = startedAgentId ? null : await registerMobileThreadAgent(input, workspace, currentDirectory);
+  const localAgent = registered?.status;
+  const resolvedAgentId = registered?.agentId ?? startedAgentId!;
+  const broker = await loadScoutBrokerFocusedContext(["operator", resolvedAgentId]);
+
+  const directSession = await openScoutPeerSession({
+    sourceId: "operator",
+    targetId: resolvedAgentId,
+    currentDirectory: currentDirectory ?? workspace.root,
+    broker,
+  });
+
+  const snapshot = broker.snapshot;
+  const targetAgentId = directSession.targetId;
+  const brokerAgent = snapshot?.agents[targetAgentId] ?? null;
+  const brokerEndpoint = snapshot ? endpointForAgent(snapshot, targetAgentId) : null;
+  const agentTitle = brokerAgent && snapshot
+    ? agentDisplayName(snapshot, brokerAgent.id)
+    : localAgent?.projectName ?? projectName;
+  // With no worker yet, the first message is what starts one.
+  const available = brokerEndpoint?.state !== "offline" || brokerAgent?.wakePolicy !== "manual";
+
+  const agentSummary: ScoutMobileAgentSummary = {
+    id: targetAgentId,
+    title: agentTitle,
+    selector: brokerAgent?.selector ?? null,
+    defaultSelector: brokerAgent?.defaultSelector ?? null,
+    workspaceRoot: brokerEndpoint?.projectRoot ?? brokerEndpoint?.cwd ?? workspace.root,
+    repositoryRoot: null,
+    harness: brokerEndpoint?.harness ?? localAgent?.harness ?? null,
+    transport: localAgent?.transport ?? brokerEndpoint?.transport ?? null,
+    state: available ? "available" : "offline",
+    statusLabel: available ? "Available" : "Offline",
+    sessionId: localAgent?.sessionId ?? brokerEndpoint?.sessionId ?? null,
+    harnessSessionId: mobileEndpointHarnessSessionId(brokerEndpoint),
+    conversationId: directSession.conversation.id,
+    lastActiveAt: null,
+    needsAttention: false,
+    pendingAsk: null,
+  };
+
+  return {
+    workspace,
+    agent: agentSummary,
+    session: {
+      conversationId: directSession.conversation.id,
+      title: agentTitle,
+      existed: directSession.existed,
+    },
+    unsupported: input.worktree && registered && !registered.worktreeCreated ? ["worktree"] : [],
+  };
+}
+
+/** Registers the agent a new thread talks to, without starting its worker. */
+async function registerMobileThreadAgent(
+  input: CreateScoutSessionInput,
+  workspace: ScoutMobileWorkspaceSummary,
+  currentDirectory: string | undefined,
+): Promise<{ agentId: string; status: ScoutAgentStatus; worktreeCreated: boolean }> {
   // When forceNew is true, generate a unique agent name so it gets
   // a fresh agent ID and conversation (the broker derives conversation ID
   // deterministically from the agent ID).
@@ -1456,77 +1670,17 @@ export async function createScoutSession(
     reasoningEffort: input.reasoningEffort,
     permissionProfile: input.profile?.trim() || undefined,
     branch: input.branch,
+    // The runtime starts the worker with the first message, under its launch budget.
+    ensureOnline: false,
   });
 
   // Registration can canonicalize the agent id. Read its memberships only
   // after registration so we do not look up a stale or unrelated identity.
   const bindingSync = await registerScoutLocalAgentBinding({ agentId: localAgent.agentId });
-  const resolvedAgentId = bindingSync?.binding.agent.id ?? localAgent.agentId;
-  const broker = await loadScoutBrokerFocusedContext(["operator", resolvedAgentId]);
-
-  const directSession = await openScoutPeerSession({
-    sourceId: "operator",
-    targetId: resolvedAgentId,
-    currentDirectory: currentDirectory ?? workspace.root,
-    broker,
-  });
-
-  const snapshot = broker.snapshot;
-  const targetAgentId = directSession.targetId;
-  const brokerAgent = snapshot?.agents[targetAgentId] ?? null;
-  const brokerEndpoint = snapshot ? endpointForAgent(snapshot, targetAgentId) : null;
-  const agentTitle = brokerAgent && snapshot
-    ? agentDisplayName(snapshot, brokerAgent.id)
-    : localAgent.projectName;
-
-  const agentSummary: ScoutMobileAgentSummary = {
-    id: targetAgentId,
-    title: agentTitle,
-    selector: brokerAgent?.selector ?? null,
-    defaultSelector: brokerAgent?.defaultSelector ?? null,
-    workspaceRoot: brokerEndpoint?.projectRoot ?? brokerEndpoint?.cwd ?? workspace.root,
-    repositoryRoot: null,
-    harness: brokerEndpoint?.harness ?? localAgent.harness,
-    transport: localAgent.transport,
-    state: brokerEndpoint?.state === "offline" ? "offline" : "available",
-    statusLabel: brokerEndpoint?.state === "offline" ? "Offline" : "Available",
-    sessionId: localAgent.sessionId,
-    harnessSessionId: mobileEndpointHarnessSessionId(brokerEndpoint),
-    conversationId: directSession.conversation.id,
-    lastActiveAt: null,
-    needsAttention: false,
-    pendingAsk: null,
-  };
-
-  const seedInstructions = input.seed?.instructions?.trim() ?? "";
-  const seedAttachments = input.seed?.attachments;
-  const seedDelivery = seedInstructions || seedAttachments?.length
-    ? await sendScoutDirectMessage({
-        agentId: targetAgentId,
-        body: seedInstructions,
-        attachments: seedAttachments,
-        currentDirectory: currentDirectory ?? workspace.root,
-        executionHarness: input.harness,
-        executionModel: input.model,
-        executionReasoningEffort: input.reasoningEffort,
-        source: "scout-mobile",
-        deviceId,
-      })
-    : null;
-
   return {
-    workspace,
-    agent: agentSummary,
-    session: {
-      conversationId: seedDelivery?.conversationId ?? directSession.conversation.id,
-      title: agentTitle,
-      existed: directSession.existed,
-    },
-    messageId: seedDelivery?.messageId ?? null,
-    flightId: seedDelivery?.flight?.id ?? null,
-    unsupported: [
-      ...(input.worktree && !worktreeCreated ? ["worktree" as const] : []),
-    ],
+    agentId: bindingSync?.binding.agent.id ?? localAgent.agentId,
+    status: localAgent,
+    worktreeCreated,
   };
 }
 
@@ -2076,19 +2230,41 @@ async function readMobileConversationsFromSnapshot(
   return rows.slice(0, limit);
 }
 
+const readLatestCommsMessages = readLatestPerKey<ScoutMobileCommsMessage[]>();
+
 export async function getScoutMobileConversationMessages(
   conversationId: string,
   limit = 200,
 ): Promise<ScoutMobileCommsMessage[]> {
-  const snapshot = await requireMobileCommsSnapshot();
-  const selfIds = operatorActorIds();
+  return readLatestCommsMessages(JSON.stringify([conversationId, limit]), () =>
+    readMobileConversationMessages(conversationId, limit));
+}
 
-  const messages = Object.values(snapshot.messages ?? {})
-    .filter((m) => m.conversationId === conversationId && !isCoordination(snapshot, m))
-    .sort((a, b) => requireTimestampMs(a.createdAt) - requireTimestampMs(b.createdAt));
-  const trimmed = limit > 0 && messages.length > limit
-    ? messages.slice(messages.length - limit)
-    : messages;
+async function readMobileConversationMessages(
+  conversationId: string,
+  limit: number,
+): Promise<ScoutMobileCommsMessage[]> {
+  const selfIds = operatorActorIds();
+  /** The newest `limit`, or all of them. */
+  const page = (thread: ScoutBrokerSnapshot) => {
+    const messages = Object.values(thread.messages)
+      .filter((m) => m.conversationId === conversationId && !isCoordination(thread, m))
+      .sort((a, b) => requireTimestampMs(a.createdAt) - requireTimestampMs(b.createdAt));
+    return limit > 0 && messages.length > limit
+      ? messages.slice(messages.length - limit)
+      : messages;
+  };
+  let snapshot: ScoutBrokerSnapshot;
+  try {
+    snapshot = await readScoutThread(conversationId, {
+      messages: limit > 0 ? Math.ceil(limit) : SCOUT_THREAD_MAX_MESSAGES,
+      fills: (thread) => limit > 0 && page(thread).length >= limit,
+      actors: (thread) => [...new Set(page(thread).map((m) => m.actorId))].filter((id) => !selfIds.has(id)),
+    });
+  } catch (error) {
+    throw new Error(COMMS_UNAVAILABLE, { cause: error });
+  }
+  const trimmed = page(snapshot);
 
   return trimmed.map((m) => ({
     id: m.id,

@@ -11,6 +11,12 @@ import {
   readCwd,
   type RawProcess,
 } from "./discover.js";
+import {
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  TAIL_METADATA_CACHE_LIMIT,
+  TAIL_TOOL_CALL_STATE_LIMIT,
+} from "./lifecycle-policy.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
 import { walkRecentFiles, type TranscriptFileStat } from "./transcript-files.js";
 import type {
@@ -25,15 +31,9 @@ import type {
 
 const SOURCE_NAME = "kimi";
 const MAX_SUMMARY_LEN = 200;
-const DEFAULT_HOT_DISCOVERY_WINDOW_MS = 10 * 60 * 1000;
-const DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DEEP_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_HOT_DISCOVERY_LIMIT = 96;
-const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 256;
-const DEFAULT_DEEP_DISCOVERY_LIMIT = 256;
-const METADATA_CACHE_LIMIT = 512;
+const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 const TOOL_CALL_STATE_KEY = "kimiToolCallSummaries";
-const TOOL_CALL_STATE_LIMIT = 512;
+const TOOL_CALL_STATE_LIMIT = TAIL_TOOL_CALL_STATE_LIMIT;
 
 type KimiTranscriptMetadata = {
   cwd: string | null;
@@ -68,36 +68,12 @@ function parseJsonRecord(line: string): Record<string, unknown> | null {
   }
 }
 
-function readPositiveIntEnv(names: string[], fallback: number): number {
-  for (const name of names) {
-    const raw = Number.parseInt(process.env[name] ?? "", 10);
-    if (Number.isFinite(raw) && raw > 0) return raw;
-  }
-  return fallback;
-}
-
-function discoveryWindowMs(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_WINDOW_MS
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_WINDOW_MS
-      : DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS;
-  return readPositiveIntEnv([
-    `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_WINDOW_MS`,
-    "OPENSCOUT_TAIL_DISCOVERY_WINDOW_MS",
-  ], fallback);
+function discoveryCutoffMs(scope: TailDiscoveryScope): number {
+  return resolveTailDiscoveryCutoffMs(scope);
 }
 
 function discoveryLimit(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_LIMIT
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_LIMIT
-      : DEFAULT_SHALLOW_DISCOVERY_LIMIT;
-  return readPositiveIntEnv([
-    `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_LIMIT`,
-    "OPENSCOUT_TAIL_DISCOVERY_LIMIT",
-  ], fallback);
+  return resolveTailDiscoveryLimit(scope);
 }
 
 function kimiSessionsRoot(): string {
@@ -138,7 +114,7 @@ export async function discoverKimiProcesses(): Promise<DiscoveredProcess[]> {
 }
 
 function walkRecentKimiWireFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
+  const cutoff = discoveryCutoffMs(scope);
   return walkRecentFiles(root, cutoff, (name) => name === "wire.jsonl")
     .sort((left, right) => right.mtimeMs - left.mtimeMs)
     .slice(0, discoveryLimit(scope));
@@ -301,6 +277,13 @@ function summarizeKimiRecord(
 ): { kind: TailEventKind; summary: string } | null {
   const type = typeof record.type === "string" ? record.type : "";
   if (type === "turn.prompt") {
+    // Task notifications arrive in the prompt slot. Trust the native
+    // event discriminator so an operator can still paste notification XML.
+    const origin = recordValue(record.origin);
+    if (record.trigger === "notify" && origin?.kind === "task") {
+      const status = typeof origin.status === "string" ? origin.status : "update";
+      return { kind: "system", summary: clip(`background task ${status}`) };
+    }
     return { kind: "user", summary: clip(contentText(record.input) || "[user]") };
   }
   if (type === "turn.steer") {

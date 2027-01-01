@@ -46,6 +46,7 @@ import type {
   moveScoutWorkItem,
   claimScoutWorkItem,
   planScoutWorkSwarm,
+  readScoutWorkSwarm,
   checkpointScoutWorkItem,
   readScoutBoard,
   retryScoutWorkItem,
@@ -59,6 +60,11 @@ import type {
   ScoutWorkItemUpdate,
   ScoutWorkItemInput,
 } from "../lib/core/broker/board.ts";
+import type {
+  applyScoutWorkHandoff,
+  listScoutWorkHandoffs,
+  readScoutWorkHandoff,
+} from "../lib/core/broker/handoff.ts";
 import type {
   ScoutAgentBrokerFeed,
   ScoutFlightRecord,
@@ -300,7 +306,7 @@ export const targetAgentIdInputSchema = z
 
 export const targetSessionIdInputSchema = z
   .string()
-  .describe("Exact Scout session to continue: a copyable session address (sess.<token>@<host>, from `scout session address` or a receipt's targetSessionAddress / returnAddress.sessionAddress) or a session id. Agent-card targets create fresh sessions; pass targetSessionId only when you intentionally want prior context from a specific CODEX_THREAD_ID or attached runtime session. An address never falls back to a fresh session.")
+  .describe("Exact Scout session to continue: a canonical session ref (<nodeId>/<harness>/<sessionId> from search/session_radar/session_peek), a copyable session address (sess.<token>@<host>), or a session id. Pair with session='fork' to branch a live terminal session without interrupting it. An address never falls back to a fresh session.")
   .optional();
 
 export const projectPathInputSchema = z
@@ -548,7 +554,11 @@ export type ScoutMcpDependencies = {
   moveWorkItem?: typeof moveScoutWorkItem;
   readBoard?: typeof readScoutBoard;
   claimWorkItem?: typeof claimScoutWorkItem;
+  readWorkHandoff?: typeof readScoutWorkHandoff;
+  listWorkHandoffs?: typeof listScoutWorkHandoffs;
+  applyWorkHandoff?: typeof applyScoutWorkHandoff;
   planWorkSwarm?: typeof planScoutWorkSwarm;
+  readWorkSwarm?: typeof readScoutWorkSwarm;
   checkpointWorkItem?: typeof checkpointScoutWorkItem;
   retryWorkItem?: typeof retryScoutWorkItem;
   planBoardTasks?: typeof planScoutBoardTasks;
@@ -566,7 +576,8 @@ export type ScoutMcpDependencies = {
       signal?: AbortSignal;
       invocationId?: string;
       exactFlight?: boolean;
-      waitUntil?: "acknowledged" | "completed";
+      waitUntil?: "acknowledged" | "waiting" | "completed";
+      returnOnWaiting?: boolean;
       onHandoff?: (event: ScoutFlightHandoffEvent) => void;
       onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
     },
@@ -677,6 +688,7 @@ export const flightSchema = z.object({
   waitingOn: z.object({
     kind: z.enum(FLIGHT_WAITING_ON_KINDS), summary: z.string(), since: z.number(),
     requestRef: z.string().optional(), replyMessageId: z.string().optional(),
+    actionUrl: z.string().optional(),
   }).optional(),
   invocationId: z.string(),
   requesterId: z.string(),
@@ -1541,6 +1553,16 @@ export const invocationLookupResultSchema = z.object({
   terminal: z.boolean(),
   supersededByFlightId: z.string().optional(),
   flight: flightSchema.nullable(),
+  /** The harness prompt that holds a waiting flight. Only the operator can answer it. */
+  pendingPermission: z.object({
+    requestId: z.string(),
+    version: z.string().optional(),
+    sessionId: z.string().optional(),
+    decisions: z.array(z.string()).optional(),
+    summary: z.string().optional(),
+    auth: z.boolean(),
+    actionUrl: z.string().optional(),
+  }).optional(),
   lifecycle: invocationLifecycleSchema.nullable().optional(),
   output: z.string().nullable(),
   error: z.string().nullable(),

@@ -796,7 +796,7 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     expect(brief.activity.activeTool).toBeNull();
   });
 
-  test("default radar roll call constrains idle history to 2h while keeping live processes and honoring maxAgeSeconds/all", async () => {
+  test("default radar roll call uses runtime lifecycle inactivityHours (default 24h) while keeping live processes and honoring maxAgeSeconds/all", async () => {
     const dir = join(root, "radar-roll-call");
     mkdirSync(dir, { recursive: true });
     const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
@@ -820,9 +820,9 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     };
 
     const cached = makeCache([
-      makeIdleTranscript("recent-idle", "2026-11-29T11:30:00.000Z"),
-      makeIdleTranscript("old-live-proc", "2026-11-29T06:00:00.000Z"),
-      makeIdleTranscript("old-idle", "2026-11-29T06:00:00.000Z"),
+      makeIdleTranscript("recent-idle", "2026-11-29T06:00:00.000Z"),
+      makeIdleTranscript("old-live-proc", "2026-11-28T06:00:00.000Z"),
+      makeIdleTranscript("old-idle", "2026-11-28T06:00:00.000Z"),
     ]);
     cached.processes = [
       {
@@ -830,7 +830,7 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
         pid: 4242,
         ppid: 1,
         command: "claude",
-        etime: "06:00:00",
+        etime: "30:00:00",
         cwd: dir,
         harness: "unattributed",
         parentChain: [],
@@ -845,12 +845,12 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
       readWorkspaceFootprint: async () => STUB_WORKSPACE,
     });
 
-    // Default 2h window keeps recent-idle + live process, drops 6h-old idle.
+    // Default 24h runtime lifecycle window keeps recent-idle (6h) + live process, drops 30h-old idle.
     const defaultRadar = (await radarRead(new URL("http://local/v1/observed-sessions/radar"))).body as ObservedSessionRadar;
     expect(defaultRadar.sessions.map((row) => row.identity.nativeSessionId)).toEqual(["recent-idle", "old-live-proc"]);
 
-    // Explicit maxAgeSeconds=28800 (8h) and all=1 both include old-idle.
-    const widened = (await radarRead(new URL("http://local/v1/observed-sessions/radar?maxAgeSeconds=28800"))).body as ObservedSessionRadar;
+    // Explicit maxAgeSeconds=129600 (36h) and all=1 both include old-idle.
+    const widened = (await radarRead(new URL("http://local/v1/observed-sessions/radar?maxAgeSeconds=129600"))).body as ObservedSessionRadar;
     expect(widened.sessions.map((row) => row.identity.nativeSessionId)).toEqual(["recent-idle", "old-idle", "old-live-proc"]);
 
     const allRadar = (await radarRead(new URL("http://local/v1/observed-sessions/radar?all=1"))).body as ObservedSessionRadar;
@@ -1312,5 +1312,120 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     } finally {
       attrStore.close();
     }
+  });
+
+  test("unwraps Antigravity string-wrapped tool args so radar and brief report unquoted file paths", async () => {
+    const repoDir = join(root, "agy-repo");
+    mkdirSync(repoDir, { recursive: true });
+    const targetFile = join(repoDir, "src", "index.ts");
+    const agyTranscript = writeJsonl([
+      {
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        step_index: 1,
+        timestamp: "2026-06-15T12:00:00.000Z",
+        content: "<USER_REQUEST>\nFix Antigravity radar file paths\n</USER_REQUEST>",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        timestamp: "2026-06-15T12:00:10.000Z",
+        content: "Editing index.ts",
+        tool_calls: [
+          {
+            name: "edit_file",
+            args: {
+              Path: JSON.stringify(targetFile),
+              Target: JSON.stringify("old"),
+              Replacement: JSON.stringify("new"),
+            },
+          },
+        ],
+      },
+      {
+        type: "GENERIC",
+        source: "MODEL",
+        step_index: 3,
+        status: "OK",
+        timestamp: "2026-06-15T12:00:12.000Z",
+        content: "Edited file",
+      },
+    ]);
+
+    const cached = makeCache(
+      [
+        transcriptEntry({
+          source: "antigravity",
+          sessionId: "agy-conv-1",
+          transcriptPath: agyTranscript,
+          cwd: repoDir,
+          mtimeMs: BASE_NOW_MS,
+        }),
+      ],
+      [
+        { harness: "claude", availability: "available" },
+        { harness: "codex", availability: "available" },
+        { harness: "pi", availability: "available" },
+        { harness: "antigravity", availability: "available" },
+      ],
+    );
+
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => ({
+        ...STUB_WORKSPACE,
+        repoRoot: repoDir,
+        repoName: "agy-repo",
+        branch: "main",
+        dirtyFiles: [],
+        changedCount: 0,
+      }),
+    });
+
+    const radar = (await radarRead(new URL("http://local/v1/observed-sessions/radar"))).body as ObservedSessionRadar;
+    const row = radar.sessions.find((s) => s.identity.nativeSessionId === "agy-conv-1")!;
+    expect(row.files).toEqual(["src/index.ts"]);
+    expect(row.files.some((f) => f.includes('"'))).toBe(false);
+  });
+
+  test("surfaces live pending broker permissions in brief blockers and flips activity to waiting_for_approval", async () => {
+    const transcriptPath = writeJsonl([
+      { type: "system", subtype: "init", session_id: "claude-perm-live", cwd: root, timestamp: "2026-06-15T12:00:00Z" },
+      { type: "user", timestamp: "2026-06-15T12:00:01Z", message: { role: "user", content: "Inspect repository status" } },
+      { type: "assistant", timestamp: "2026-06-15T12:00:05Z", message: { role: "assistant", content: "Running command now." } },
+    ]);
+    const cached = makeCache([
+      transcriptEntry({
+        source: "claude",
+        sessionId: "claude-perm-live",
+        transcriptPath,
+        cwd: root,
+        mtimeMs: BASE_NOW_MS,
+      }),
+    ]);
+
+    const briefRead = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readCache: () => cached,
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+      pendingPermissionsForSession: (sessionId) => sessionId === "claude-perm-live"
+        ? [{
+          id: "permission-77",
+          title: "Approve Command",
+          detail: "gh repo view example/repo",
+          actionKind: "command",
+          createdAt: BASE_NOW_MS - 1_000,
+        }]
+        : [],
+    });
+
+    const res = await briefRead(new URL("http://local/v1/observed-sessions/brief?ref=claude-perm-live"));
+    expect(res.status).toBe(200);
+    const brief = res.body as ObservedSessionBrief;
+    expect(brief.activity.state).toBe("waiting_for_approval");
+    expect(brief.blockers).toContain("Waiting on permission (permission-77): gh repo view example/repo");
   });
 });

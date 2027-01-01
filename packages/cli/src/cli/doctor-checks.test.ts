@@ -11,6 +11,7 @@ import {
   doctorExitCode,
   doctorMeshBridgeCheck,
   doctorMeshIdentityCheck,
+  doctorMeshVersionsCheck,
   doctorBrokerCheck,
   doctorNativeCheck,
   doctorSharedMcpCheck,
@@ -305,6 +306,23 @@ test("mesh-identity doctor calls out a new identity and a second key on the same
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("mesh-versions doctor names drifted machines without failing readiness", () => {
+  const build = (version: string | null) => ({ version, buildSha: null });
+  const machine = (host: string, drift?: "behind" | "ahead" | "match" | "unknown", version: string | null = null) => ({
+    host, nodeId: host, nodeName: host, local: drift === undefined, build: build(version), ...(drift ? { drift } : {}),
+    reach: "answering" as const, activity: { agents: 0, working: 0, liveSessions: 0, runningWork: 0 }, startWork: "",
+  });
+  const check = (...machines: ReturnType<typeof machine>[]) => doctorMeshVersionsCheck({ machines: [machine("here"), ...machines], localBuild: build("0.11.2"), howTo: "" });
+
+  const drifted = check(machine("peer-a", "behind", "0.10.0"), machine("peer-b", "ahead", "0.12.0"), machine("peer-c", "match", "0.11.2"), machine("peer-d", "unknown"));
+  expect(drifted.state).toBe("working");
+  expect(drifted.detail).toBe("This runtime runs Scout 0.11.2. Drift: peer-a behind (0.10.0), peer-b ahead (0.12.0). "
+    + "Run `scout update` here and on each machine that is behind. 1 matches. 1 unknown (no answer, or no build reported).");
+  expect(check(machine("peer-c", "match", "0.11.2")).detail).toBe("This runtime runs Scout 0.11.2. 1 matches.");
+  expect(check().detail).toContain("No other machines in the mesh.");
+  expect(doctorMeshVersionsCheck(null, "ECONNREFUSED")).toMatchObject({ state: "inconclusive", next: "scout hosts" });
 });
 
 test("store doctor verifies CLI and service store directory alignment without mutating state", () => {

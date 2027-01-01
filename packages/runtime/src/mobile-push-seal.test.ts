@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "./test-support/temp-directory.js";
 
 import {
   findTrustedPhoneKeyForDevice,
@@ -154,7 +154,7 @@ describe("sealed push content", () => {
   });
 
   test("a registration's deviceId finds its trusted phone by key prefix", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-push-seal-"));
+    const dir = testTempDir("scout-push-seal-");
     const phoneHex = Buffer.from(phone.publicKey).toString("hex");
     writeFileSync(join(dir, "identity.json"), JSON.stringify({
       publicKey: Buffer.from(mac.publicKey).toString("hex"),
@@ -169,7 +169,7 @@ describe("sealed push content", () => {
   });
 
   test("an agent notification seals for a trusted device and falls back to text when too large", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-push-seal-"));
+    const dir = testTempDir("scout-push-seal-");
     const phoneHex = Buffer.from(phone.publicKey).toString("hex");
     writeFileSync(join(dir, "trusted-peers.json"), JSON.stringify([{ publicKey: phoneHex, pairedAt: "2026-09-24" }]));
     const base = { v: 1 as const, itemId: "item-9", sender: { name: "fab" }, level: "time-sensitive" as const, createdAt: 1 };

@@ -36,14 +36,23 @@ export class VercelBoardOutbox {
     return this.waitFor<VercelBoardWireMessage>(input.lane, clientId);
   }
 
-  /** Queue a plan (one task batch) and send it. */
-  async plan(input: { scoutId: string; lane: string; request: VercelBoardPlanBatchRequest; follow: PlanFollow }): Promise<VercelBoardWireMessage[]> {
+  /** A replay must not follow a new channel on the strength of an old request ID. */
+  hasPlan(scoutId: string): boolean {
+    const id = this.deps.connection.id;
+    return this.deps.store.outboxRow(id, vercelBoardClientId(id, scoutId))?.kind === "plan";
+  }
+
+  /** Queue a plan (one task batch) and return the original batch with the confirmed roots. */
+  async plan(input: { scoutId: string; lane: string; request: VercelBoardPlanBatchRequest; follow: PlanFollow }): Promise<{ batch: VercelBoardPlanBatchRequest; roots: VercelBoardWireMessage[] }> {
     if (this.deps.connection.readOnly === true) throw new VercelBoardReadOnlyError(this.deps.connection.id, "createBatch");
     const clientId = vercelBoardClientId(this.deps.connection.id, input.scoutId);
+    const prior = this.deps.store.plan(this.deps.connection.id, input.follow.planId);
+    const follow = { ...input.follow, leadRevision: prior?.leadRevision ?? 0, lineageRevision: prior?.lineageRevision ?? 0 };
     const row = this.deps.store.enqueue({ connectionId: this.deps.connection.id, clientId, lane: input.lane,
-      kind: "plan", request: { ...input.request, follow: input.follow } });
+      kind: "plan", request: { ...input.request, follow } });
     this.deps.store.adoptLegacyPlan(row, input.follow);
-    return this.waitFor<VercelBoardWireMessage[]>(input.lane, clientId);
+    const roots = await this.waitFor<VercelBoardWireMessage[]>(row.lane, clientId);
+    return { batch: row.request as VercelBoardPlanBatchRequest, roots };
   }
 
   /** Send every lane with work queued. Used on start and on a timer. */

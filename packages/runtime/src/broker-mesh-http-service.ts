@@ -1,3 +1,4 @@
+import { stripExternalCloudSteerMetadata } from "./cloud-steer-approvals.js";
 import { MessageIdConflictError } from "./broker-message-idempotency.js";
 import { stampForwardedAskContext } from "./ask-context.js";
 import { readRuntimeMessage } from "./broker-message-records.js";
@@ -201,6 +202,8 @@ export class BrokerMeshHttpService {
     )) {
       throw new Error("mesh invocation message does not match its request anchor");
     }
+    // A peer cannot approve steering a session on this host.
+    bundle.invocation.metadata = stripExternalCloudSteerMetadata(bundle.invocation.metadata);
     const result = await this.deps.runDurableWrite(async () => {
       // A retry may repair a missing anchor, but cannot replace the identity
       // of the persisted request. Validate before applying any bundle records.

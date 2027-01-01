@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { testRunContract } from "../../../test-run-contract.ts";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { isIdempotentMessageRetry } from "../../../../../runtime/src/broker-message-idempotency.ts";
 import type { MessageRecord } from "@openscout/protocol";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -39,6 +40,7 @@ import {
 } from "./service.ts";
 import {
   cancelScoutFlight,
+  steerScoutFlight,
   loadScoutFlight,
   waitForScoutFlight,
 } from "./flights.ts";
@@ -233,6 +235,11 @@ afterEach(() => {
   }
   registerActiveScoutBrokerService(null);
   globalThis.fetch = originalFetch;
+});
+
+// Catalog initialization can finish after a case returns and recreate its
+// support directory. Each case has its own home. Retire them together.
+afterAll(() => {
   for (const directory of testDirectories) {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -2178,9 +2185,8 @@ describe("askScoutQuestion", () => {
   }, 15000);
 
   test("prefers the current project agent over a stale worktree alias", async () => {
-    useIsolatedOpenScoutHome();
-
-    const workspaceRoot = join(tmpdir(), "openscout-current-project");
+    const home = useIsolatedOpenScoutHome();
+    const workspaceRoot = join(home, "openscout-current-project");
     const currentRoot = join(workspaceRoot, "openscout");
     const staleRoot = join(workspaceRoot, "openscout-pr9-merge");
     mkdirSync(join(currentRoot, ".git"), { recursive: true });
@@ -4963,6 +4969,34 @@ describe("scoutAskHandler preflight diagnostics", () => {
 });
 
 
+test("CLI contracted ask validates before fetch, fences old brokers and forwards the normalized command", async () => {
+  const cwd = useIsolatedOpenScoutHome();
+  const context = createScoutCommandContext({ cwd, env: {}, stdout: () => {}, stderr: () => {} });
+  const runContract = testRunContract();
+  const requests: string[] = [];
+  let capable = false;
+  let body: unknown;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    requests.push(path);
+    if (path === "/v1/node") return jsonResponse({ id: "node-1", capabilities: ["ask-reply/1", ...(capable ? [runContract.schema] : [])] });
+    body = await request.json();
+    return jsonResponse({ kind: "delivery", accepted: true, conversation: { id: "dm.test" }, message: { id: "msg-1" },
+      workItem: { id: "work-1", kind: "work_item", title: "Check", state: "working", runContract, acceptanceState: "pending" },
+      flight: { id: "flt-1", invocationId: "inv-1", targetAgentId: "agent-1", state: "queued" } });
+  }) as typeof fetch;
+  const ask = (value: unknown) => runAskCommand(context, ["--as", "operator", "--to", "id:agent-1", "--request-id", "check",
+    "--run-contract", JSON.stringify(value), "Check"]);
+  await expect(ask({ ...runContract, doneWhen: [] })).rejects.toThrow("doneWhen");
+  expect(requests).toEqual([]);
+  await expect(ask(runContract)).rejects.toThrow("scout.run-contract/v1");
+  expect(requests).toEqual(["/v1/node"]);
+  capable = true;
+  await ask(runContract);
+  expect(body).toMatchObject({ intent: "task_ask", requestId: "check", runContract });
+});
+
 describe("explicit completion client fences", () => {
   const completion = { mode: "explicit" as const };
   const replyCompletion = { kind: "final" as const, invocationId: "inv-1", flightId: "flt-1", revision: 3 };
@@ -5143,6 +5177,16 @@ describe("explicit completion client fences", () => {
 });
 
 describe("flight cancellation", () => {
+  test("steerScoutFlight keeps what a refusal says to do next", async () => {
+    const refusal = {
+      ok: false, steered: false, flightId: "flt-1", code: "steer_unsupported", method: null, transport: "claude_stream_json",
+      reason: "steer_unsupported", detail: "Not sent.",
+      recovery: { queue: 'scout ask --to worker "<message>"', replace: ["scout flight cancel flt-1", 'scout ask --continue inv-1 "<message>"'] },
+    };
+    globalThis.fetch = (async () => Response.json(refusal, { status: 409 })) as unknown as typeof fetch;
+    expect(await steerScoutFlight("https://broker.test", "flt-1", { prompt: "Use the beta tag" })).toEqual(refusal as never);
+  });
+
   test("cancels running and remote flights via POST /v1/flights/:id/cancel without hitting A2A -32004", async () => {
     const paths: string[] = [];
     globalThis.fetch = (async (input, init) => {

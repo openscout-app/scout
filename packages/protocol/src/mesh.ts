@@ -121,6 +121,13 @@ export interface NodeDefinition {
   tailnetName?: string;
   capabilities?: string[];
   labels?: string[];
+  /**
+   * The Scout release this node runs, and the commit it was built from. The node
+   * states both itself; read them with `readScoutNodeBuild`. Absent from nodes
+   * older than these fields, which means unknown.
+   */
+  version?: string;
+  buildSha?: string;
   metadata?: MetadataMap;
   lastSeenAt?: number;
   registeredAt: number;

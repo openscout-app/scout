@@ -1,5 +1,15 @@
 {
   "mcpServers": {
+    "scout": {
+      "command": "scout",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "OPENSCOUT_HARNESS": "antigravity",
+        "OPENSCOUT_MCP_PROFILE": "default,chat,routing,operator,apps,tasks"
+      }
+    },
     "scout-chat-hosted": {
       "url": "https://chat.openscout.app/mcp"
     }

@@ -4,6 +4,7 @@ import { SessionRegistryError } from "@openscout/agent-sessions";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testTempDir } from "../../../../../../runtime/src/test-support/temp-directory.ts";
 
 import type { Bridge } from "./bridge.ts";
 import { readTranscriptReplay, REPLAY_BYTES } from "../../../mobile/transcript-page.ts";
@@ -71,6 +72,7 @@ function createCaller(
     deviceId?: string;
     secureTransport?: boolean;
     trustedPeer?: boolean;
+    peerScope?: "full" | "browser";
     reconnectRoom?: string;
     relayUrls?: string[];
   } = {},
@@ -81,6 +83,7 @@ function createCaller(
     deviceId: context.deviceId,
     secureTransport: context.secureTransport,
     trustedPeer: context.trustedPeer,
+    peerScope: context.peerScope,
     reconnectRoom: context.reconnectRoom,
     relayUrls: context.relayUrls,
   });
@@ -171,7 +174,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousWebEntry = process.env.OPENSCOUT_WEB_SERVER_ENTRY;
     process.env.OPENSCOUT_WEB_SERVER_ENTRY = "";
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.SCOUT_RTC_PORT = "18090";
     globalThis.fetch = (async () => {
@@ -220,7 +223,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousHost = process.env.OPENSCOUT_HOST;
     const previousRtcPort = process.env.SCOUT_RTC_PORT;
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.OPENSCOUT_HOST = "192.0.2.10";
     process.env.SCOUT_RTC_PORT = "18091";
@@ -264,7 +267,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousHost = process.env.OPENSCOUT_HOST;
     const previousRtcPort = process.env.SCOUT_RTC_PORT;
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.OPENSCOUT_HOST = "127.0.0.1";
     process.env.SCOUT_RTC_PORT = "18092";
@@ -297,7 +300,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousHost = process.env.OPENSCOUT_HOST;
     const previousRtcPort = process.env.SCOUT_RTC_PORT;
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.OPENSCOUT_HOST = "192.0.2.11";
     process.env.SCOUT_RTC_PORT = "18093";
@@ -326,7 +329,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousHost = process.env.OPENSCOUT_HOST;
     const previousRtcPort = process.env.SCOUT_RTC_PORT;
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.OPENSCOUT_HOST = "192.0.2.12";
     process.env.SCOUT_RTC_PORT = "18094";
@@ -433,6 +436,35 @@ test("mobile endpoints advertise web/voice only when apps explicitly provide the
 describe("pairing transcript pages", () => {
   const message = (content: string) => JSON.stringify({ type: "user", message: { content } });
 
+  test("a mid-turn human prompt appears once between replies with its original line ID", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-transcript-"));
+    try {
+      const path = join(dir, "session.jsonl");
+      const history = createCaller(createBridgeStub().bridge).history;
+      const timestamp = "2026-11-19T10:20:30Z";
+      const attachment = { type: "queued_command", prompt: "Use violet", commandMode: "prompt", origin: { kind: "human" } };
+      const row = { type: "attachment", timestamp, attachment, rendered: [{ content: "internal reminder" }] };
+      const answer = (content: string) => JSON.stringify({ type: "assistant", message: { content } });
+      const lines = [
+        answer("Working"), JSON.stringify({ type: "queue-operation", content: attachment.prompt }),
+        JSON.stringify({ ...row, isSidechain: true }),
+        JSON.stringify({ ...row, attachment: { ...attachment, origin: { kind: "system" } } }),
+        JSON.stringify({ ...row, attachment: { ...attachment, commandMode: "bash" } }),
+        JSON.stringify(row), answer("Violet"),
+      ];
+      writeFileSync(path, lines.join("\n"));
+      const steps = await history.read({ path, steps: true, limit: 3 });
+      expect(steps.lines.map(line => JSON.parse(line)._line)).toEqual([0, 5, 6]);
+      const prompt = { type: "user", timestamp, message: { role: "user", content: "Use violet" } };
+      expect(JSON.parse(steps.lines[1]!)).toEqual({ ...prompt, _line: 5 });
+      const page = await history.read({ path, messages: true, before: 6, limit: 2 });
+      expect(page.lines).toEqual([lines[0], JSON.stringify(prompt)]);
+      expect((await history.read({ path })).lines).toEqual(lines);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("keeps nonblank cursors and step ids across chunk boundaries, filters and appends", async () => {
     const dir = mkdtempSync(join(tmpdir(), "scout-transcript-"));
     try {
@@ -483,5 +515,45 @@ describe("pairing transcript pages", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("browser-scoped device key restrictions", () => {
+  test("browser-paired peers are denied all terminal and remote desktop procedures while keeping safe session queries", async () => {
+    const stub = createBridgeStub();
+    const browser = createCaller(stub.bridge, {
+      deviceId: "browser-dev-1",
+      secureTransport: true,
+      trustedPeer: true,
+      peerScope: "browser",
+    });
+
+    const deniedCalls: Array<() => Promise<unknown>> = [
+      () => browser.mobile.terminalProvision({ sshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test" }),
+      () => browser.mobile.terminalStatus(),
+      () => browser.mobile.terminalHandoffs(),
+      () => browser.mobile.terminalSessions(),
+      () => browser.mobile.answerTerminalPermission({ itemId: "item-1", version: 1, decision: "approve" }),
+      () => browser.mobile.remoteState(),
+      () => browser.mobile.remoteType({ text: "ls" }),
+      () => browser.mobile.remoteInsertText({ text: "ls" }),
+      () => browser.mobile.remoteTrackpad({ event: "click" }),
+      () => browser.mobile.remoteScreenFrame(),
+      () => browser.mobile.remoteApps(),
+      () => browser.mobile.remoteActivateApp({ name: "Finder" }),
+      () => browser.mobile.remotePasteImage({ base64: "AAAA", mimeType: "image/png" }),
+      () => browser.mobile.remoteDictate({ action: "status" }),
+    ];
+
+    for (const call of deniedCalls) {
+      await expect(call()).rejects.toMatchObject({
+        code: "FORBIDDEN",
+        message: "Terminal and remote desktop procedures are not available to browser-paired devices.",
+      });
+    }
+
+    // Safe non-terminal/non-remote reads remain allowed for browser-paired devices.
+    const status = await browser.bridgeStatus();
+    expect(status.sessions).toHaveLength(2);
   });
 });

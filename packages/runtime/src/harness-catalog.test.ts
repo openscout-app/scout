@@ -26,8 +26,8 @@ describe("harness catalog", () => {
     expect(entries.find((entry) => entry.name === "claude")?.support.collaboration).toBe(true);
     expect(entries.find((entry) => entry.name === "codex")?.support.workspace).toBe(true);
     expect(entries.find((entry) => entry.name === "claude")?.sessionDefaults).toEqual({
-      defaultTransport: "tmux",
-      fallbackTransports: ["claude_stream_json"],
+      defaultTransport: "claude_stream_json",
+      fallbackTransports: ["tmux"],
     });
     expect(entries.find((entry) => entry.name === "grok-acp")?.metadata?.adapterType).toBe("grok-acp");
     expect(entries.find((entry) => entry.name === "kimi")?.metadata?.adapterType).toBe("kimi-acp");
@@ -64,9 +64,11 @@ describe("harness catalog", () => {
   test("declaratively resolves default harnesses and transports for new sessions", () => {
     expect(resolveHarnessSessionDefaults("claude")).toEqual({
       harness: "claude",
-      transport: "tmux",
-      fallbackTransports: ["claude_stream_json"],
+      transport: "claude_stream_json",
+      fallbackTransports: ["tmux"],
     });
+    expect(resolveHarnessSessionDefaults("claude", { transportOverride: "tmux" })?.transport)
+      .toBe("tmux");
     expect(resolveHarnessSessionDefaults("claude", { transportOverride: "claude_stream_json" })?.transport)
       .toBe("claude_stream_json");
     expect(resolveHarnessSessionDefaults("agy")?.transport).toBe("antigravity_acp");
@@ -100,7 +102,7 @@ describe("harness catalog", () => {
           verify: "claude --version >/dev/null 2>&1",
         },
         sessionDefaults: {
-          fallbackTransports: ["claude_stream_json", "local_socket"],
+          fallbackTransports: ["tmux", "local_socket"],
         },
       },
     });
@@ -110,8 +112,8 @@ describe("harness catalog", () => {
     expect(claude?.install?.binary).toBe("claude");
     expect(claude?.install?.verify).toBe("claude --version >/dev/null 2>&1");
     expect(claude?.sessionDefaults).toEqual({
-      defaultTransport: "tmux",
-      fallbackTransports: ["claude_stream_json", "local_socket"],
+      defaultTransport: "claude_stream_json",
+      fallbackTransports: ["tmux", "local_socket"],
     });
   });
 
@@ -385,6 +387,7 @@ describe("harness catalog", () => {
         overridePath,
         env: {},
         whichBinary: () => null,
+        runCommand: () => false,
         requirementExists: () => false,
       });
 

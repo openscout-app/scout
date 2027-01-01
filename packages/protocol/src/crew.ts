@@ -4,6 +4,15 @@ import {
   type ScoutReasoningEffort,
   type ScoutRuntimeSpec,
 } from "./runtime-execution.js";
+import {
+  isWatchSetupName,
+  mergeWatchSetups,
+  parseWatchAttachment,
+  parseWatchSetup,
+  resolveWatchSetup,
+  type WatchAttachment,
+  type WatchSetup,
+} from "./watch.js";
 
 export const CREW_CONFIG_VERSION = 1 as const;
 
@@ -14,6 +23,7 @@ export const BUILTIN_CREW_SLOT_IDS = [
   "systems",
   "stylist",
   "advisor",
+  "watcher",
 ] as const;
 
 export type BuiltinCrewSlotId = typeof BUILTIN_CREW_SLOT_IDS[number];
@@ -69,6 +79,12 @@ export const BUILTIN_CREW_SLOT_PROFILES: Readonly<Record<BuiltinCrewSlotId, Crew
     economics: "Second-opinion reasoning · targeted consults",
     posture: "Provides independent design critique, risk checks, and trade-off analysis without taking ownership of implementation.",
   },
+  watcher: {
+    id: "watcher",
+    label: "Watcher",
+    economics: "Broad product, engineering & design judgment · clean context · a short look on an interval",
+    posture: "A peer who looks in with fresh eyes, compares landed work and side-steers with the goal and the mocks, and says at most a few cited points. Owns no code and dispatches no work.",
+  },
 };
 
 export interface CrewRoleBinding {
@@ -91,6 +107,13 @@ export interface CrewConfig {
   activePreset?: string;
   roles: Record<string, CrewRoleBinding>;
   presets?: Record<string, CrewPreset>;
+  /** Named watcher setups. A setup is a template: it runs only where it is attached. */
+  setups?: Record<string, WatchSetup>;
+  /**
+   * Watchers this project wants. Read only from the project's crew.json, and
+   * only started by \`scout crew arm\`.
+   */
+  watchers?: WatchAttachment[];
 }
 
 export type CrewLayerSource = "global" | "project" | "preset";
@@ -103,6 +126,8 @@ export type CrewConfigIssueCode =
   | "invalid_role_binding"
   | "invalid_runtime_spec"
   | "invalid_preset"
+  | "invalid_setup"
+  | "invalid_watcher"
   | "read_error";
 
 export interface CrewConfigIssue {
@@ -110,6 +135,7 @@ export interface CrewConfigIssue {
   path: string;
   role?: string;
   preset?: string;
+  setup?: string;
   code: CrewConfigIssueCode;
   message: string;
 }
@@ -377,6 +403,64 @@ export interface SanitizedCrewLayer {
   activePreset?: string;
   roles: Record<string, CrewRolePartialOverride>;
   presets: Record<string, CrewPreset>;
+  setups: Record<string, WatchSetup>;
+  watchers: WatchAttachment[];
+}
+
+function sanitizeWatchSetups(
+  raw: unknown,
+  meta: { source: "global" | "project"; path: string },
+): { setups: Record<string, WatchSetup>; issues: CrewConfigIssue[] } {
+  const setups: Record<string, WatchSetup> = {};
+  const issues: CrewConfigIssue[] = [];
+  if (raw === undefined) return { setups, issues };
+  const issue = (message: string, setup?: string) => issues.push({
+    source: meta.source, path: meta.path, ...(setup ? { setup } : {}), code: "invalid_setup", message,
+  });
+  if (!isPlainRecord(raw)) {
+    issue("crew.json setups must be an object");
+    return { setups, issues };
+  }
+  for (const [rawName, rawSetup] of safeOwnEntries(raw)) {
+    const name = normalizeCrewKey(rawName);
+    if (!isWatchSetupName(name)) {
+      issue(`ignoring invalid setup name "${rawName}"`, rawName);
+      continue;
+    }
+    const parsed = parseWatchSetup(rawSetup);
+    if (parsed.ok) setSafeProp(setups, name, parsed.setup);
+    else issue(`setup "${name}": ${parsed.errors.join("; ")}`, name);
+  }
+  return { setups, issues };
+}
+
+/** Watchers are read from the project's file only: a global one would run everywhere without being asked to. */
+function sanitizeWatchers(
+  raw: unknown,
+  meta: { source: "global" | "project"; path: string },
+): { watchers: WatchAttachment[]; issues: CrewConfigIssue[] } {
+  const watchers: WatchAttachment[] = [];
+  const issues: CrewConfigIssue[] = [];
+  if (raw === undefined) return { watchers, issues };
+  const issue = (message: string, setup?: string) => issues.push({
+    source: meta.source, path: meta.path, ...(setup ? { setup } : {}), code: "invalid_watcher", message,
+  });
+  if (meta.source === "global") {
+    issue("watchers belong in a project's .openscout/crew.json; the global file holds only setups");
+    return { watchers, issues };
+  }
+  if (!Array.isArray(raw)) {
+    issue("crew.json watchers must be a list");
+    return { watchers, issues };
+  }
+  raw.forEach((entry, index) => {
+    const parsed = parseWatchAttachment(entry);
+    if (!parsed.ok) issue(`watcher ${index + 1}: ${parsed.errors.join("; ")}`);
+    else if (watchers.some((watcher) => watcher.setup === parsed.attachment.setup)) {
+      issue(`watcher ${index + 1} repeats setup "${parsed.attachment.setup}"`, parsed.attachment.setup);
+    } else watchers.push(parsed.attachment);
+  });
+  return { watchers, issues };
 }
 
 export function sanitizeCrewLayer(
@@ -392,6 +476,8 @@ export function sanitizeCrewLayer(
     version: CREW_CONFIG_VERSION,
     roles: {},
     presets: {},
+    setups: {},
+    watchers: [],
   };
 
   if (!isPlainRecord(raw)) {
@@ -545,12 +631,18 @@ export function sanitizeCrewLayer(
     }
   }
 
+  const watchSetups = sanitizeWatchSetups(raw.setups, meta);
+  const declared = sanitizeWatchers(raw.watchers, meta);
+  issues.push(...watchSetups.issues, ...declared.issues);
+
   return {
     layer: {
       version: CREW_CONFIG_VERSION,
       ...(activePreset ? { activePreset } : {}),
       roles,
       presets,
+      setups: watchSetups.setups,
+      watchers: declared.watchers,
     },
     issues,
   };
@@ -576,6 +668,8 @@ export function sanitizeCrewConfig(
       ...(layer.activePreset ? { activePreset: layer.activePreset } : {}),
       roles,
       presets: layer.presets,
+      ...(Object.keys(layer.setups).length ? { setups: layer.setups } : {}),
+      ...(layer.watchers.length ? { watchers: layer.watchers } : {}),
     },
     issues,
   };
@@ -585,6 +679,10 @@ export interface MergedCrewResult {
   activePreset?: string;
   roles: Record<string, ResolvedCrewRole>;
   presets: Record<string, CrewPreset>;
+  /** Setups by name: a project setup is laid over the global one field by field. */
+  setups: Record<string, WatchSetup>;
+  /** Watchers the project declares, each naming a setup that exists. */
+  watchers: WatchAttachment[];
   issues: CrewConfigIssue[];
 }
 
@@ -707,10 +805,31 @@ export function mergeCrewLayers(input: {
     }
   }
 
+  const setups: Record<string, WatchSetup> = {};
+  for (const layer of [input.global.setups, input.project?.setups]) {
+    for (const [name, setup] of Object.entries(layer ?? {})) {
+      setSafeProp(setups, name, mergeWatchSetups(setups[name] ?? {}, setup));
+    }
+  }
+  const watchers = (input.project?.watchers ?? []).filter((watcher) => {
+    const resolved = resolveWatchSetup(watcher, setups);
+    if (resolved.ok) return true;
+    issues.push({
+      source: "project",
+      path: input.projectPath ?? ".openscout/crew.json",
+      setup: watcher.setup,
+      code: "invalid_watcher",
+      message: `project watcher: ${resolved.error}`,
+    });
+    return false;
+  });
+
   return {
     ...(activePreset ? { activePreset } : {}),
     roles,
     presets,
+    setups,
+    watchers,
     issues,
   };
 }

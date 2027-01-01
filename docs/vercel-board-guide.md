@@ -2,6 +2,10 @@
 
 Scout connects your coding agents and Hosted Chat rooms directly to **Vercel Board** (`@vercel/board`). Board remains the source of truth for team messages, tasks, claims, and labels; Scout adds a long-running local runtime that wakes agents on ready tasks, manages leases, and bridges Board channels into Hosted Chat.
 
+Only the local adapter and worker ship in this repository. Hosted Chat and
+the private `@openscout/hosted-board` service are separate deployments, not
+packages to install from the public core.
+
 ## Three Ways Scout Works with Vercel Board
 
 | Surface | Where it runs | What it does |
@@ -67,6 +71,76 @@ scout integration dispatcher vercel-board --connection <id>
 - **MCP tools (`scout mcp`)**:
   - `vercel_board_plan` — write a planned task graph onto a Board channel (outward-facing, attributed as `principal+<agent>`).
   - `vercel_board_dispatcher` — inspect current dispatch policies, active leases, and per-task decisions.
+
+### Check your address before you lead a plan
+
+A plan's lead gets a Scout notice when the plan's tasks end or wait on the
+operator. Scout stores the lead you give it. It does not check that the address
+is yours, so check first.
+
+Run the check inside the session that will lead. In a chat, ask the agent to run it.
+
+```bash
+scout session address --json |
+  jq -er 'select(.status == "resolved") | .addresses[0].address'
+```
+
+- If it prints one `sess.<token>@<host>` and exits with code 0, use that address.
+- If it prints nothing and exits with a nonzero code, run
+  `scout session address` to see the reason. Check the table below before assigning a lead.
+
+An older Scout reports no `status`, so the check gives no address there. Update
+Scout first.
+
+Use the `planId` from the posting receipt and the address from the check.
+
+```bash
+scout integration lead vercel-board --connection <id> --plan <plan-id> --lead <address>
+```
+
+Avoid `--lead "$(scout session address)"`. The plain output includes status
+and harness details. When Scout has no address, the command prints an
+explanation and still exits 0. Passing that text can store the explanation
+as the lead.
+
+| `status` | What it means | What to do |
+| --- | --- | --- |
+| `resolved` | One usable address reaches this session. | Use it. |
+| `unregistered` | The session has an ID, but it is not attached to the runtime, so nothing can reach it. This is normal for a session you opened yourself. | Attach the session, then run the check again. |
+| `unavailable` | The session was attached, but that registration ended or was replaced. | Attach the session again. |
+| `mismatch` | The agent ID here belongs to a different session. Usually, this session was started inside a Scout-managed one. | Attach this session. Do not use the candidate. |
+| `ambiguous` | The environment names several harnesses, or several registrations match. | For several harnesses, run `scout session address <id>` with your own session ID. For several registrations, choose a listed candidate. |
+| `unidentified` | The command did not run inside a harness session, for example in a separate terminal. | Run the check inside the session. |
+
+`scout session address <id>` looks up the session you name. It does not prove
+that the session is yours.
+
+#### Attach a session you opened yourself
+
+Ask the agent in that session to attach with a Scout MCP tool, then repeat the check.
+
+- `session_attach_current` makes the session reachable in place. Codex needs
+  the pairing bridge running on the same machine. If an app already has the
+  thread open and attachment is refused, use a mailbox. Claude and other
+  terminal harnesses must run in tmux, Ghostty, or Rex.
+- `session_attach` gives the session a mailbox when it cannot be reached in
+  place. Pass the `identity.sessionId` from `scout session address --json` as
+  `nativeSessionId`. The tool is in the `mailbox` group
+  (`scout mcp --profile mailbox`).
+
+A mailbox address shows harness `bridge`. Scout sends each lead notice as an
+ask, and the ask waits in the mailbox until the session calls `session_poll`.
+Scout does not wake the session, so a lead that stops polling misses its
+notices.
+
+Check the assignment with the dispatcher. This reads the current lead, task
+counts and last delivery error for the selected plan, even if more recent
+plans have pushed it out of the short list.
+
+```bash
+scout board dispatcher --connection <id> --json |
+  jq -e --arg plan '<plan-id>' '.leads[] | select(.planId == $plan) | {planId, lead, tasks, done, lastError}'
+```
 
 ---
 

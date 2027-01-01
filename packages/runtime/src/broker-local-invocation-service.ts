@@ -20,6 +20,7 @@ import {
   inferExecutionMode,
   isExecutionMode,
   runtimeDimensionResolution,
+  sessionTaskHeadline,
   validateWorkloadSlug,
   type ActorIdentity,
   type AgentDefinition,
@@ -44,6 +45,9 @@ import {
   isA2AHttpEndpoint,
   type A2AHttpInvocationResult,
 } from "./a2a-http-endpoint.js";
+import { invokeCloudAgentEndpoint } from "./cloud-agent-invocation.js";
+import type { CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
+import { isCloudAgentEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { latestEndpointForAgent } from "./broker-endpoint-selection.js";
 import {
   localEndpointProviderSessionId,
@@ -220,6 +224,9 @@ export type SandboxedInvocationResult = {
 };
 
 export type BrokerLocalInvocationServiceOptions = {
+  invokeCloudAgentEndpoint?: typeof invokeCloudAgentEndpoint;
+  /** Operator approvals an agent needs to steer a cloud session started outside Scout. */
+  cloudSteerApprovals?: CloudSteerApprovalStore;
   pendingTaskFollowups?: (invocationId: string) => Promise<MessageRecord[]>;
   nodeId: string;
   runtime: LocalInvocationRuntime;
@@ -985,7 +992,8 @@ export class BrokerLocalInvocationService {
       if (actor && endpoint) {
         // Resolution can precede another turn on this lane. Use its latest
         // provider metadata, but never follow an endpoint into another session.
-        const latest = this.options.runtime.snapshot().endpoints[endpoint.id];
+        const snapshot = this.options.runtime.snapshot();
+        const latest = snapshot.endpoints[endpoint.id];
         if (latest) {
           if (latest.nodeId !== endpoint.nodeId || latest.harness !== endpoint.harness
             || latest.agentId !== endpoint.agentId || latest.sessionId !== endpoint.sessionId) {
@@ -999,6 +1007,16 @@ export class BrokerLocalInvocationService {
         }
         assertLocalPlacement(invocation.execution?.permissionProfile, actor.metadata?.permissionProfile, endpoint.metadata?.permissionProfile);
         this.assertLaunchAllowed(invocation);
+        // Preparation can start the native thread before the prompt is built.
+        // Keep its original name on the endpoint across promotion and follow-ups.
+        if (endpoint.metadata?.placement === "foreground"
+          && !endpoint.metadata.initialTaskTitle && !localEndpointProviderSessionId(endpoint)) {
+          const workId = invocationWorkId(invocation);
+          const work = workId ? snapshot.collaborationRecords[workId] : undefined;
+          const name = (work?.kind === "work_item" && sessionTaskHeadline(work.title, 160))
+            || sessionTaskHeadline(invocation.task, 160);
+          if (name) endpoint = { ...endpoint, metadata: { ...endpoint.metadata, initialTaskTitle: name } };
+        }
         endpoint = await this.options.endpointResolver.prepareLocalEndpointForInvocation(endpoint);
       }
     } catch (error) {
@@ -1045,6 +1063,7 @@ export class BrokerLocalInvocationService {
     if (
       endpoint.transport !== "pairing_bridge"
       && !isA2AHttpEndpoint(endpoint)
+      && !isCloudAgentEndpoint(endpoint)
       && !isBrokerRunnableLocalAgentTransport(endpoint.transport)
     ) {
       const failedFlight = await this.options.transitionInvocation(invocation.id, {
@@ -1198,6 +1217,19 @@ export class BrokerLocalInvocationService {
                 if (!turnId) throw new Error("Flight closed before Codex submission.");
                 return;
               }
+              if (
+                turnId
+                && threadId
+                && (
+                  liveEndpoint.metadata?.pendingExternalSession === true
+                  || localEndpointProviderSessionId(liveEndpoint) !== threadId
+                )
+              ) {
+                liveEndpoint = promoteLocalEndpointProviderSession(liveEndpoint, {
+                  externalSessionId: threadId,
+                });
+                await this.options.persistEndpoint(liveEndpoint);
+              }
               codexDispatch = {
                 sessionId: threadId,
                 ...(dispatchAck.sessionId && dispatchAck.sessionId !== threadId
@@ -1207,7 +1239,17 @@ export class BrokerLocalInvocationService {
               };
               const flight = await this.options.transitionInvocation(invocation.id, {
                 metadata: {
-                  dispatchAck: { ...dispatchAck, ...codexDispatch },
+                  dispatchAck: {
+                    ...dispatchAck,
+                    ...codexDispatch,
+                    ...(turnId ? {
+                      executionResolution: executionResolutionWithObservedEndpoint(
+                        invocation.executionResolution,
+                        liveEndpoint,
+                        this.now(),
+                      ),
+                    } : {}),
+                  },
                   dispatchOutcome: {
                     status: turnId ? "submitted" : "submission_unknown",
                     reason: turnId ? "codex_rpc_acknowledged" : "codex_send_boundary",
@@ -1266,6 +1308,7 @@ export class BrokerLocalInvocationService {
       if (meta?.usage || meta?.observeUsage || provider?.usage || provider?.observeUsage || acp?.usage) {
         completedEndpoint.metadata = {
           ...completedEndpoint.metadata,
+          usageTurnId: meta?.usageTurnId ?? (meta?.usage ? codexDispatch?.nativeTurnId : undefined),
           budgetContext: {
             flightId: runningFlight.id, invocationId: invocation.id, workId: invocationWorkId(invocation),
             conversationId: invocation.conversationId, messageId: invocation.messageId, sessionId: completedSessionId,
@@ -1461,6 +1504,11 @@ export class BrokerLocalInvocationService {
     if (isA2AHttpEndpoint(endpoint)) {
       return (this.options.invokeA2AHttpEndpoint ?? invokeA2AHttpEndpoint)(endpoint, invocation);
     }
+    if (isCloudAgentEndpoint(endpoint)) {
+      return (this.options.invokeCloudAgentEndpoint ?? invokeCloudAgentEndpoint)(endpoint, invocation, hooks, {
+        steerApprovals: this.options.cloudSteerApprovals,
+      });
+    }
     return this.options.invokeLocalAgentEndpoint(endpoint, invocation, hooks);
   }
 
@@ -1468,7 +1516,25 @@ export class BrokerLocalInvocationService {
     runningEndpoint: AgentEndpoint,
     result: InvocationExecutorResult,
   ): AgentEndpoint {
-    const prepared = promoteLocalEndpointProviderSession(runningEndpoint, {
+    // Promotion merges metadata. Strip stale turn counters before merging,
+    // including when a warm endpoint switches to a nested receipt.
+    const metadata = { ...runningEndpoint.metadata };
+    delete metadata.budgetContext;
+    delete metadata.usage;
+    delete metadata.usageTurnId;
+    if (metadata.providerMeta && typeof metadata.providerMeta === "object") {
+      const provider = { ...metadata.providerMeta as Record<string, unknown> };
+      delete provider.usage;
+      delete provider.usageTurnId;
+      if (provider.acp && typeof provider.acp === "object") {
+        const acp = { ...provider.acp as Record<string, unknown> };
+        delete acp.usage;
+        delete acp.usageTurnId;
+        provider.acp = acp;
+      }
+      metadata.providerMeta = provider;
+    }
+    const prepared = promoteLocalEndpointProviderSession({ ...runningEndpoint, metadata }, {
       externalSessionId: "externalSessionId" in result ? result.externalSessionId : undefined,
       metadata: "metadata" in result && result.metadata && typeof result.metadata === "object" && !Array.isArray(result.metadata)
         ? result.metadata as Record<string, unknown>
@@ -1570,42 +1636,34 @@ export class BrokerLocalInvocationService {
     }
 
     if (isDispatchStalledError(error)) {
-      // A late transport error must not overwrite terminal truth another
-      // writer already recorded (broker-reply completion, cancellation).
-      // Endpoint bookkeeping below still records the transport failure.
-      const stalledFlight = this.currentFlightIsTerminal(invocation.id)
-        ? null
-        : await this.options.transitionInvocation(invocation.id, {
-          state: "failed",
-          summary: `${target.displayName} dispatch stalled — prompt left in composer after submit + retry.`,
-          error: message,
-          completedAt: this.now(),
-          metadata: {
-            failureStage: "dispatch_stalled",
-            failureCause: "harness_start",
-            dispatchStalledSession: error.sessionName,
-            dispatchStalledRetries: error.retries,
-            dispatchStalledPaneTail: error.paneTail.slice(0, 1_000),
-          },
-        });
-
-      await this.options.persistEndpoint({
-        ...runningEndpoint,
-        // A stalled submit verification says nothing about endpoint liveness:
-        // every tmux operation, including the final pane capture, succeeded.
-        // Restore the state we replaced with "active" for this invocation and
-        // leave offline transitions to an actual endpoint/session probe.
-        state: priorEndpointState,
+      // The paste reached the terminal. An uncleared composer is ambiguous:
+      // keep the original task replyable, without enqueueing another send.
+      const stillCurrent = () => {
+        const current = this.options.runtime.flightForInvocation(invocation.id);
+        return current?.id === runningFlight.id && !isTerminalFlightState(current.state);
+      };
+      const checkedAt = this.now();
+      if (stillCurrent()) await this.options.transitionInvocation(invocation.id, {
+        state: "waiting",
+        summary: `Waiting for ${target.displayName} to confirm submission. Check the original session before retrying.`,
+        error: undefined,
+        completedAt: undefined,
         metadata: {
-          ...(runningEndpoint.metadata ?? {}),
-          lastError: message,
-          lastFailedAt: this.now(),
-          lastFailureStage: "dispatch_stalled",
+          dispatchOutcome: { status: "submission_unknown", reason: "dispatch_stalled", method: "tmux", checkedAt },
+          dispatchStalledSession: error.sessionName,
+          dispatchStalledRetries: error.retries,
         },
-      });
-
-      if (stalledFlight) {
-        await this.options.postInvocationStatusMessage(invocation, stalledFlight);
+      }, stillCurrent);
+      await this.options.persistEndpointWithoutRecovery({ ...runningEndpoint, state: priorEndpointState });
+      // A reply can race the pane check. Later arrivals take the normal
+      // authorized completion path, including after a broker restart.
+      if (stillCurrent()) {
+        const posted = await this.options.existingBrokerReplyForInvocation(
+          invocation, target.id, runningFlight.startedAt ?? checkedAt,
+        );
+        if (posted && stillCurrent()) {
+          await this.options.completeInvocationForBrokerReply(invocation, posted);
+        }
       }
       return;
     }

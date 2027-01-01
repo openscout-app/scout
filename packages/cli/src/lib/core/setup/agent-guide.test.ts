@@ -74,6 +74,8 @@ describe("AGENTS.md block", () => {
     expect(runAgentGuide({ directory: dir }).change).toBe("added");
     const written = readFileSync(join(dir, "AGENTS.md"), "utf8");
     expect(written).toContain("scout ask --on <host>");
+    expect(written).toContain("scout work --swarm");
+    expect(written).toContain("work_start");
     expect(written).toContain("scout wait <id> --timeout 1800");
     expect(written).toContain("scout search");
     expect(written).toContain("scout radar --all-hosts");
@@ -81,6 +83,7 @@ describe("AGENTS.md block", () => {
     expect(written).toContain("scout show <path...>");
     expect(written).toContain("/show/agent.md");
     expect(written).toContain("scout/SKILL.md");
+    expect(written).toContain("scout-swarm/SKILL.md");
     expect(written).toContain("scout-computer/SKILL.md");
     expect(runAgentGuide({ directory: dir, remove: true }).change).toBe("removed");
     expect(readFileSync(join(dir, "AGENTS.md"), "utf8")).toBe("# Rules\n");
@@ -101,6 +104,8 @@ describe("AGENTS.md block", () => {
     expect(added.change).toBe("added");
     const content = readFileSync(codexAgentsPath, "utf8");
     expect(content).toContain("scout/SKILL.md");
+    expect(content).toContain("scout-swarm/SKILL.md");
+    expect(content).toContain("scout work --swarm");
     expect(content).toContain("scout-computer/SKILL.md");
     expect(content).toContain("scout wait <id> --timeout 1800");
 
@@ -127,6 +132,6 @@ describe("AGENTS.md block", () => {
     // The other browser reads can prepare Companion on first use.
     expect(allow.filter((name) => name.startsWith("mcp__scout__scua_browser_")))
       .toEqual(["mcp__scout__scua_browser_status"]);
-    expect(allow.some((entry) => /__(ask|messages_send|agent_start)$/.test(entry))).toBe(false);
+    expect(allow.some((entry) => /__(ask|work_start|messages_send|agent_start)$/.test(entry))).toBe(false);
   });
 });

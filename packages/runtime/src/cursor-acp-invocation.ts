@@ -7,6 +7,7 @@ export interface CursorAcpInvocationOptions {
   resumeSessionId?: string;
   cwd: string;
   prompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   /** Provider-native ACP session id, reported as soon as the session exists. */
   onNativeSession?: (nativeSessionId: string) => Promise<void> | void;
   name?: string;

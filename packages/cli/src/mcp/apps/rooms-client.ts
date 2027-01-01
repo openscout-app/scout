@@ -7,13 +7,16 @@
  * rooms this agent listens to. Replies go through the chat, not the card.
  */
 import type { CallToolResult } from "./host-bridge.ts";
-import { channelRead, type ChannelQuery } from "./channel-read.ts";
-import { Card, ROW_CAP, age, empty, esc, header, more, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
+import { channelRead, messagesPath, type ChannelQuery } from "./channel-read.ts";
+import { openCardLink } from "./work-link.ts";
+import { Card, ROW_CAP, age, empty, esc, header, noRuntime, more, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
 
 type Kind = "inbox" | "channel" | "feed" | "room" | "chat";
 type Message = Record<string, unknown>;
 
 let kind: Kind = "inbox";
+let conversationId: string | null = null;
+let messages = "/messages";
 let scope: string | null = null;
 let items: Row[] = [];
 let total = 0;
@@ -76,6 +79,8 @@ function hydrate(result: CallToolResult, query?: ChannelQuery): void {
   ready = true;
   const sc = (result.structuredContent ?? {}) as Record<string, any>;
   kind = query ? "channel" : pick(sc);
+  conversationId = null;
+  messages = messagesPath(sc.senderId);
   channel = kind === "channel" ? channelRead(result, query) : null;
   if (channel?.error) {
     failure = { text: channel.error, down: false };
@@ -88,6 +93,7 @@ function hydrate(result: CallToolResult, query?: ChannelQuery): void {
     return;
   }
   failure = null;
+  if (kind === "channel" || kind === "room") conversationId = str(sc.conversationId) ?? str(sc.room?.conversationId);
   if (kind === "chat") {
     const subs: Message[] = sc.subscriptions ?? sc.rooms ?? sc.chatStatus?.subscriptions ?? [];
     total = subs.length;
@@ -111,9 +117,9 @@ function hydrate(result: CallToolResult, query?: ChannelQuery): void {
 }
 
 function openPath(): string {
-  if (kind === "inbox") return "/inbox";
-  if (kind === "feed") return "/activity";
-  return "/chats";
+  if (kind === "inbox") return messages;
+  if (kind === "feed") return "/ops/tail";
+  return conversationId ? `/c/${encodeURIComponent(conversationId)}` : "/chats";
 }
 
 function draw(): string {
@@ -123,7 +129,7 @@ function draw(): string {
     openAction(),
   ];
   if (failure) {
-    if (failure.down) return card.noRuntime("Messages");
+    if (failure.down) return noRuntime(card, "Messages");
     return header("Messages", channel?.query.channel) + empty("Scout could not read messages.", failure.text) + identity + card.footer(null, actions);
   }
   if (!ready) return header("Messages", null, "reading…") + skeleton(3);
@@ -137,8 +143,8 @@ function draw(): string {
 
 function openAction() {
   const url = card.page(openPath());
-  const label = kind === "inbox" ? "Open inbox" : kind === "feed" ? "Open activity" : "Open conversation";
-  return card.linkable(url) ? { id: "open", label, primary: true, run: () => card.open(url) } : null;
+  const label = kind === "inbox" ? "Open messages" : kind === "feed" ? "Open activity" : conversationId ? "Open conversation" : "Open chats";
+  return card.linkable(url) ? { id: "open", label, run: () => openCardLink(card, url) } : null;
 }
 
 card.start({ result: hydrate });

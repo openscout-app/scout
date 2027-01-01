@@ -1,3 +1,4 @@
+import { showProofHeaders } from "../../lib/core/broker/show-proof.ts";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
@@ -26,6 +27,7 @@ import {
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { resolveCallerSessionEnv } from "../../lib/session-env.ts";
 
 const CHECKPOINT_HELP = `scout checkpoint — create or verify a revision-bound checkpoint (scout.checkpoint/v1)
 
@@ -33,10 +35,14 @@ Usage:
   scout checkpoint [--base <ref>] [--check "<cmd>"]... [--cwd <dir>] [--attach <path>]...
                    [--note <text>] [--session <id> --harness <name> [--model <id>]]
                    [--out <file>|-] [--show [--title <text>] [--audience pair|review|social]] [--json]
+                   [--work-id <id> --lease-generation <n> --expected-head <commit|none>]
   scout checkpoint verify <file> [--strict] [--json]
 
 Rules:
-  - Works offline with no runtime dependency unless --show is passed.
+  - Works offline unless --show or --work-id is passed.
+  - --work-id records progress on an already claimed task, including failed checks.
+    Use the published head from checkpoint_review or none for the first publication.
+    Only use trusted local checks. The task stores the checkpoint, including command text.
   - A check binds to HEAD only when \`git status --porcelain\` is empty before and after the run.
   - Assets must be explicitly named, sit inside the worktree, and pass secret-path checks.
   - Never stores raw transcripts, tool stdout, absolute paths, or host names.
@@ -44,6 +50,7 @@ Rules:
 Examples:
   scout checkpoint --check "bun test" --out checkpoint.json
   scout checkpoint --base upstream/main --check "bun test" --attach docs/shot.png --note "Verified pass" --show
+  scout checkpoint --check "bun test" --work-id work-123 --lease-generation 1 --expected-head none
   scout checkpoint verify checkpoint.json --strict`;
 
 const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
@@ -307,6 +314,9 @@ function readFlagValue(args: string[], index: number, flag: string): { value: st
 export interface CreateCheckpointOptions {
   base?: string;
   checks: string[];
+  workId?: string;
+  leaseGeneration?: number;
+  expectedHead?: string;
   checkCwd?: string;
   attaches: string[];
   note?: string;
@@ -354,6 +364,27 @@ function parseCreateArgs(args: string[]): CreateCheckpointOptions | "help" {
     if (arg === "--base" || arg.startsWith("--base=")) {
       const { value, nextIndex } = readFlagValue(args, i, "--base");
       options.base = value;
+      i = nextIndex;
+      continue;
+    }
+    if (arg === "--work-id" || arg.startsWith("--work-id=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--work-id");
+      options.workId = value.trim();
+      i = nextIndex;
+      continue;
+    }
+    if (arg === "--lease-generation" || arg.startsWith("--lease-generation=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--lease-generation");
+      if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+        throw new ScoutCliError("--lease-generation requires a positive integer");
+      }
+      options.leaseGeneration = Number(value);
+      i = nextIndex;
+      continue;
+    }
+    if (arg === "--expected-head" || arg.startsWith("--expected-head=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--expected-head");
+      options.expectedHead = value.trim();
       i = nextIndex;
       continue;
     }
@@ -416,6 +447,7 @@ function renderCheckpointPlain(
   checkpointId: string,
   outPath?: string,
   showResult?: CheckpointShowPublishResult,
+  publication?: { workId: string; checkpointId: string },
 ): string {
   const lines: string[] = [];
   lines.push(`Checkpoint ${checkpointId.slice(0, 12)} (${checkpoint.schema})`);
@@ -450,7 +482,9 @@ function renderCheckpointPlain(
   if (outPath) {
     lines.push(`  wrote:   ${outPath}`);
   }
-  if (showResult?.url) {
+  if (publication) {
+    lines.push("  task:    " + publication.workId + " · " + publication.checkpointId);
+  } else if (showResult?.url) {
     const count = showResult.shows && showResult.shows.length > 1 ? ` (${showResult.shows.length} exhibits)` : "";
     lines.push(`  shown:   ${showResult.url}${count}`);
   } else if (!outPath) {
@@ -485,11 +519,7 @@ async function publishCheckpointToShow(
     ]);
 
   const agentId = await resolveScoutSenderId(null, context.cwd, context.env);
-  const sessionId =
-    context.env.OPENSCOUT_SESSION_ID ||
-    context.env.CODEX_THREAD_ID ||
-    context.env.CLAUDE_CODE_SESSION_ID ||
-    context.env.ANTIGRAVITY_CONVERSATION_ID;
+  const { sessionId, harness } = resolveCallerSessionEnv(context.env);
   const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl();
   const assetPaths = input.checkpoint.assets.map((asset) => resolve(input.worktreeRoot, asset.path));
   const defaultTitle = input.title
@@ -509,22 +539,18 @@ async function publishCheckpointToShow(
       currentDirectory: input.worktreeRoot,
       metadata: {
         sessionId,
-        harness: context.env.CODEX_THREAD_ID
-          ? "codex"
-          : context.env.CLAUDE_CODE_SESSION_ID
-            ? "claude"
-            : context.env.ANTIGRAVITY_CONVERSATION_ID
-              ? "antigravity"
-              : undefined,
+        harness,
       },
     },
   };
 
+  const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined;
   try {
     return await requestScoutBrokerJson<CheckpointShowPublishResult>(baseUrl, "/v1/shows", {
       method: "POST",
       body,
-      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined,
+      socketPath,
+      headers: showProofHeaders(context.env, socketPath),
     });
   } catch (error) {
     if (error instanceof ScoutBrokerHttpError) {
@@ -539,10 +565,46 @@ async function publishCheckpointToShow(
   }
 }
 
+type WorkTarget = { workId: string; leaseGeneration: number; expectedHeadCommit: string | null };
+
+function workTarget(options: CreateCheckpointOptions): WorkTarget | undefined {
+  const { workId, leaseGeneration, expectedHead } = options;
+  if (workId === undefined && leaseGeneration === undefined && expectedHead === undefined) return;
+  if (!workId || !/^[a-zA-Z0-9][\w.:-]{0,199}$/.test(workId) || !leaseGeneration || !expectedHead) {
+    throw new ScoutCliError("Supply --work-id, --lease-generation and --expected-head <commit|none> together.");
+  }
+  if (!options.checks.length || options.show || options.out === "-") {
+    throw new ScoutCliError("--work-id requires --check and cannot be combined with --show or --out -.");
+  }
+  return { workId, leaseGeneration, expectedHeadCommit: expectedHead === "none" ? null : expectedHead };
+}
+
+/** Publish through the same fenced task writer as MCP. Never claim, force, or complete work here. */
+async function publishToWork(context: ScoutCommandContext, target: WorkTarget, verification: ScoutCheckpoint, digest: string) {
+  const [{ checkpointScoutWorkItem }, { resolveScoutBrokerUrl }, { claimedSessionId, resolveScoutSenderId }, { workSenderHint }] =
+    await Promise.all([
+      import("../../lib/core/broker/board.ts"),
+      import("../../lib/core/broker/url.ts"),
+      import("../../lib/core/broker/sender.ts"),
+      import("../../lib/core/broker/work-sender.ts"),
+    ]);
+  const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl();
+  const actorId = await resolveScoutSenderId(await workSenderHint(baseUrl, context.env, undefined, target), context.cwd, context.env);
+  const result = await checkpointScoutWorkItem(baseUrl, {
+    ...target, actorId, sessionAddress: claimedSessionId(context.env), requestId: "verify-" + digest, status: "progress",
+    // The score belongs to the optional Checks item. Progress always travels in a handoff.
+    summary: "Recorded checks for " + verification.subject.head.slice(0, 9),
+    branch: verification.subject.branch, headCommit: verification.subject.head, verification,
+  });
+  if (!result.ok) throw new ScoutCliError(result.conflict.error + " " + result.conflict.hint);
+  return { workId: target.workId, checkpointId: result.result.checkpoint.id };
+}
+
 async function runCreateCheckpoint(
   context: ScoutCommandContext,
   options: CreateCheckpointOptions,
 ): Promise<void> {
+  const target = workTarget(options);
   if (options.checks.length > CHECKPOINT_LIMITS.maxChecks) {
     throw new ScoutCliError(`too many --check commands (max ${CHECKPOINT_LIMITS.maxChecks})`);
   }
@@ -698,15 +760,20 @@ async function runCreateCheckpoint(
     });
   }
 
-  if (outAbs || showResult) {
+  if (target && await readHeadOid(worktreeRoot, objectFormat) !== head) {
+    throw new ScoutCliError("HEAD changed while checking. The checkpoint was not published to the task.");
+  }
+  const publication = target && await publishToWork(context, target, validated.checkpoint, checkpointId);
+  if (outAbs || showResult || publication) {
     context.output.writeValue(
       {
         id: checkpointId,
         ...(outAbs ? { path: outAbs } : {}),
+        ...(publication ? { publication } : {}),
         ...(showResult ? { show: showResult.show, shows: showResult.shows, url: showResult.url } : {}),
         checkpoint: validated.checkpoint,
       },
-      () => renderCheckpointPlain(validated.checkpoint, checkpointId, options.out, showResult),
+      () => renderCheckpointPlain(validated.checkpoint, checkpointId, options.out, showResult, publication),
     );
     return;
   }

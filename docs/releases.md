@@ -150,6 +150,112 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.12.4 live Codex edits, session handoffs and verification
+
+Scout picks up edits while Codex is still writing. You can follow shell changes
+before a commit, hand work to a specific session and see which revision a check
+actually covered.
+
+### What's changed
+
+* Follow live Codex edits while the transcript is still open.
+* Follow the cursor to the line the commentary explains in the companion app’s Stream view.
+* Preserve file targets from long shell commands and read independent transcript windows in small batches.
+* Offer work to a local session, track its response and retry interrupted handoffs without repeating a delivery.
+* Keep check results with the revision that ran them and step through failures from an inline card.
+* Surface permission and sign-in requests on waiting tasks, and explain peer refusals and build differences across machines.
+* See the last known status of a machine while Scout refreshes it.
+* Keep late Claude replies out of the next turn and surface the current update first in Session Peek.
+* Require operator approval to steer external cloud sessions.
+
+## 0.12.3 crew watchers, mobile roster projection, and Codex voice history
+
+Scout 0.12.3 (`v0.12.2` stopped at the pre-upload packed file-count ceiling before any npm upload) adds change-gated crew watcher setups for projects and missions,
+sends work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`
+while returning early from Codex Cloud starts and attaching existing cloud
+sessions, keeps Ask and Board deliveries and handoffs recoverable across
+updates, retries, and restarts while resolving a caller's own session address,
+unifies cross-machine observed session discovery across mesh hosts
+with canonical `<nodeId>/<harness>/<sessionId>` routing, `session="fork"`, and
+trailing-dot MagicDNS peer URL normalization, upgrades the inline Radar MCP App
+with zero-token scope switching, wide side-panel layout, and shared MCP module
+prewarming, streams observed
+session file changes locally and over trusted mesh connections, projects paired
+mobile agent rosters in bounded pages with opt-in relay timing traces and Live
+Activities scoped to tracked work, replays Codex realtime voice transcripts and
+promoted Markdown in session history, names foreground Codex threads and
+releases them between turns, checks Claude folder trust per repository and
+connects directly to untrusted repositories, stops marking working agents as
+stalled, hardens Claude Desktop composer preflight and Accessibility checks,
+delivers in-place Antigravity sidecar wakes without incompatible `--title`
+flags, defaults Claude Code local sessions to `stream-json` with opt-in
+`scout deliver --sweep` and `scout update --sweep` host hygiene, derives CLI
+and runtime versions directly from package manifests, hydrates large
+blob-backed activity feed messages, unwraps Codex automation `<heartbeat>`
+summaries and Antigravity Radar paths, adds multi-harness wakes, Show feedback
+contracts, and MCP App local-network link fallbacks, adds an opt-in Cursor
+cloud sandbox adapter with
+idempotent cloud-start and Session Hub command retry deduplication, introduces
+host lifecycle dormancy, two-tier endpoint pruning, sleep reconciliation, and
+idle Claude `tmux` worker retirement, applies that lifecycle to the roster,
+Radar, agent directory, search, worktree retirement and abandoned work, lets
+MCP `show`, `post` and `notify` take the caller's directory, batches cold Home
+reads, retries missed Codex bundle probes, surfaces classifier review holds and
+stale permission hooks, builds and checks packages with Bun instead of `tsc`,
+and documents the v2 packages and how to fork sessions safely.
+Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Add crew watchers, mobile roster projection, and Codex voice history
+* Send work to Claude Managed Agents and Codex Cloud with `scout ask --on cloud`, return early from Codex Cloud starts, and attach existing cloud sessions
+* Keep Ask and Board deliveries recoverable across updates and restarts
+* Keep Board plan handoffs accurate across retries, resolve a caller's own session return address in `scout session address --json`, preserve exact fork targets across MCP transports, and drain interrupted Claude `stream-json` output before queued prompts
+* Unify cross-machine session discovery in `search`, accept `<nodeId>/<harness>/<sessionId>` refs and `session="fork"` in `ask`, and strip trailing root dots from MagicDNS peer URLs
+* Upgrade the inline Radar MCP App with scope switching and Peek, fix wide side-panel layout, and prewarm shared MCP modules
+* Stream observed session file changes locally and over trusted mesh connections
+* Harden Claude Desktop composer preflight, rich-text readback, code-block submission, and Accessibility lease checks
+* Deliver in-place Antigravity sidecar wakes without `--title` on `--as-user` messages
+* Default Claude Code local sessions to `stream-json` and preview or apply host hygiene for stale plugins, broken shims, dead sidecar sockets, and idle cardless `tmux` panes via `scout deliver --sweep` (`--apply`, plus `--force` for unreferenced shadow shims and live stdio MCP pipes)
+* Derive CLI, runtime, and release script versions directly from package manifests without hardcoded version literals
+* Hydrate large blob-backed activity feed messages, deduplicate overlapping terminal status prefixes, unwrap Codex `<heartbeat>` summaries and Antigravity Radar file paths, and detect unified Antigravity plugin configs in `scout computer doctor`
+* Add multi-harness wakes, Show feedback contracts, cardless session registration exports, and MCP App local-network link fallbacks
+* Wake crew watcher setups only when repository or mission facts change
+* Project paired mobile agent rosters in bounded pages and trace reads
+* Limit phone Live Activities to tracked work; phones that register no tracked work no longer get new Live Activities automatically
+* Replay Codex voice transcripts and promoted Markdown in session history
+* Name foreground Codex threads and release them between turns for other clients
+* Check Claude folder trust per repository and connect directly to untrusted repositories
+* Stop marking working agents as stalled
+* Add an opt-in Cursor cloud sandbox adapter and deduplicate slow starts
+* Reconcile sleeping endpoints, relay-agent dormancy, and idle reapers
+* Use one host inactivity window for roster, Radar, search, and worktrees
+* Settle abandoned work in the runtime and drop the 24-hour board cutoff
+* Publish from the right project when an MCP server starts outside it
+* Batch cold Home reads, retry Codex bundle probes, and preview hook drift
+* Build and check packages with Bun instead of `tsc` and omit private launcher declarations from the CLI tarball
+* Document the v2 packages and how to fork sessions safely
+
+## 0.12.1 unified Antigravity setup, inline MCP App cards, and cloud sessions
+
+Scout 0.12.1 unifies the Antigravity plugin and disk-projected session
+discovery across Desktop, CLI, and IDE stores, upgrades the inline MCP App
+suite with a five-view Control Plane, live Swarm Plan preview, and shared
+ledger cards, adds Codex Cloud and Claude Managed Agents session support,
+scopes browser-paired device keys away from terminal and remote-desktop RPCs,
+and keeps the runtime responsive during cold registry and transcript scans.
+Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Unify Antigravity setup, inline MCP App cards, and cloud sessions
+* Project Antigravity Desktop, CLI, and IDE sessions from disk and locks
+* Deliver open Antigravity Desktop turns over a local sidecar socket
+* Add the five-view Control Plane, inline Swarm Plan, and ledger cards
+* Support Codex Cloud live threads and Claude Managed Agents sessions
+* Restrict browser-paired device keys from terminal and desktop RPCs
+* Keep runtime requests responsive during cold registry and tail scans
+
 ## 0.11.0 canonical search, operator notify, and OTLP telemetry
 
 Scout 0.11.0 adds the canonical `search` MCP verb with narrow observed-session

@@ -14,7 +14,7 @@ import {
 } from "@openscout/protocol";
 
 import { resolveOpenScoutHomeForEnv } from "../support-paths.js";
-import { MemoryStore, MemoryValidationError, type MemoryEntry } from "./store.js";
+import { MEMORY_TRUST_LEVELS, readMemoryScopeFiles, MemoryValidationError, type MemoryEntry } from "./store.js";
 
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_TITLE_BYTES = 512;
@@ -308,18 +308,30 @@ function mine(paths: Locations, scope: MemoryProposalScope, days: number, entrie
   return candidates;
 }
 
-function activeEntries(paths: Locations, scope: MemoryProposalScope): MemoryEntry[] {
-  // Index the Markdown truth in a private, disposable database. Even opening
-  // the ordinary cache with legacy migration disabled can write to disk.
-  const store = new MemoryStore({
-    memoryDir: paths.memory, ephemeralIndex: true, autoMigrateLegacy: false, now: () => paths.now,
-  });
-  try {
-    // Include older updates for pin checks and entries verified more recently.
-    return [...store.activeRadarEntries(scope, -1, paths.now)];
-  } finally {
-    store.close();
+function entryKey(entry: MemoryEntry): string {
+  return contentKey({ title: boundedText(entry.title, MAX_TITLE_BYTES), body: boundedBody(entry.body) });
+}
+
+function dreamInputs(paths: Locations, scope: MemoryProposalScope) {
+  const entries: MemoryEntry[] = [];
+  const cooling = new Set<string>();
+  const pinned = new Set<string>();
+  const cutoff = paths.now - 14 * DAY;
+  for (const entry of readMemoryScopeFiles(paths.memory, scope)) {
+    if (entry.forgottenAt !== null || entry.supersededBy !== null) {
+      // Supersede stamps updatedAt; a later forget starts a new window.
+      if ((entry.forgottenAt ?? entry.updatedAt) > cutoff) {
+        cooling.add(entryKey(entry));
+      }
+    } else if (entry.ttlAt === null || entry.ttlAt > paths.now) {
+      if (entry.pinned && entry.ttlAt === null) pinned.add(entryKey(entry));
+      entries.push(entry);
+    }
   }
+  // Preserve radar priority when the proposal budget cuts off the tail.
+  entries.sort((a, b) => MEMORY_TRUST_LEVELS.indexOf(a.trust) - MEMORY_TRUST_LEVELS.indexOf(b.trust)
+    || b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return { entries, cooling, pinned };
 }
 
 function publish(paths: Locations, batch: MemoryProposalBatch, text: string): string {
@@ -375,18 +387,18 @@ export function runSupervisedDream(options: SupervisedDreamOptions) {
     invalid(`maxProposals must be 1..${MEMORY_PROPOSAL_LIMITS.maxProposalsPerRun}.`);
   }
   if (options.candidates !== undefined && !Array.isArray(options.candidates)) invalid("candidates must be an array.");
-  const entries = activeEntries(paths, scope);
-  const pinned = new Set(entries.filter((e) => e.pinned && e.ttlAt === null)
-    .map((e) => contentKey({ title: boundedText(e.title, MAX_TITLE_BYTES), body: boundedBody(e.body) })));
+  const { entries, cooling, pinned } = dreamInputs(paths, scope);
   const candidates = options.candidates ?? mine(paths, scope, windowDays, entries);
   const { pending } = scanInbox(paths);
   const proposals: MemoryProposal[] = [];
   for (const input of candidates) {
     const candidate = canonicalProposal(input);
     if (candidate.scope !== scope) invalid("Candidate scope does not match the requested scope.");
+    const key = contentKey(candidate);
     if (proposals.length >= maxProposals || candidate.expiresAt <= now
       || pending.has(candidate.id) || hasReceipt(paths, candidate.id)
-      || (candidate.kind === "promote_concept" && pinned.has(contentKey(candidate)))) continue;
+      || (candidate.kind !== "update_guidance" && cooling.has(key))
+      || (candidate.kind === "promote_concept" && pinned.has(key))) continue;
     pending.set(candidate.id, candidate);
     candidate.generatedAt = now;
     candidate.expiresAt = Math.min(candidate.expiresAt, defaultMemoryProposalExpiry(now));

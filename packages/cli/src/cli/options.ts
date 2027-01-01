@@ -54,6 +54,7 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   /** `--attach-file <path>`: splice caller-side repo-contained file(s) into the ask body with SHA-256 seal. */
   attachFiles?: string[];
   agentName: string | null;
+  runContract?: string;
   requestId?: string;
   completion?: ScoutCompletionRequest;
   relation?: ScoutCompletionRelation;
@@ -69,7 +70,7 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   projectPath?: string;
   channel?: string;
   harness?: string;
-  session?: "new";
+  session?: "new" | "fork";
   timeoutSeconds?: number;
   replyMode?: "inline" | "notify" | "none";
   placement?: "background" | "foreground" | "attached" | "sandboxed";
@@ -243,7 +244,7 @@ function rejectMixedBodySources(kind: "message" | "question"): never {
 function parseAskSessionPreference(
   value: string,
 ): NonNullable<ScoutAskCommandOptions["session"]> {
-  if (value === "new") {
+  if (value === "new" || value === "fork") {
     return value;
   }
   throw new ScoutCliError(`invalid session: ${value}`);
@@ -589,6 +590,7 @@ export function parseAskCommandOptions(
 ): ScoutAskCommandOptions {
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
   let agentName: string | null = null;
+  let runContract: string | undefined;
   let requestId: string | undefined;
   let completion: ScoutCompletionRequest | undefined;
   let relation: ScoutCompletionRelation | undefined;
@@ -694,6 +696,12 @@ export function parseAskCommandOptions(
       if (relation) throw new ScoutCliError("--join-to and --continue-for are mutually exclusive and may appear only once");
       if (!value.value.trim()) throw new ScoutCliError(`${flag} requires a parent flight id`);
       relation = { kind: flag === "--join-to" ? "joined" : "continuation", parentFlightId: value.value.trim() };
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--run-contract" || current.startsWith("--run-contract=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--run-contract");
+      runContract = value.value;
       index = value.nextIndex;
       continue;
     }
@@ -1016,16 +1024,36 @@ export function parseAskCommandOptions(
       targets.length = 0;
     }
   }
+  const isExactSessionCliTarget = (candidate: string | null | undefined): boolean => {
+    const trimmed = candidate?.trim();
+    if (!trimmed) return false;
+    return Boolean(nativeSessionUuid(trimmed) || parseScoutComposerRouteTarget(trimmed)?.kind === "session_id");
+  };
+  const allTargetsAreExactSession = targets.length > 0 && targets.every((item) => isExactSessionCliTarget(item));
+  if (session === "fork" && !allTargetsAreExactSession) {
+    throw new ScoutCliError("--session fork requires an exact session target (--to session:<id> or <nodeId>/<harness>/<id>)");
+  }
   if (onHost) {
-    if (!rawProjectPath?.trim() && !runtimeProfile) {
-      throw new ScoutCliError(`--on ${onHost} needs --project <path on ${onHost}>: the folder the new session starts in, as it exists on ${onHost}`);
+    const isCloud = onHost.trim().toLowerCase() === "cloud";
+    if (allTargetsAreExactSession && !isCloud) {
+      // `--on <host>` qualifies which mesh host owns the addressed session;
+      // keep rawProjectPath un-resolved so a remote path stays verbatim.
+      projectPath = rawProjectPath?.trim() || undefined;
+    } else {
+      if (!rawProjectPath?.trim() && !runtimeProfile && !isCloud) {
+        throw new ScoutCliError(`--on ${onHost} needs --project <path on ${onHost}>: the folder the new session starts in, as it exists on ${onHost}`);
+      }
+      if (targetLabel || existingTargetHandle) {
+        throw new ScoutCliError(
+          isCloud
+            ? `--on ${onHost} starts a fresh cloud session; drop --to/--ref`
+            : `--on ${onHost} starts a fresh session from --project; drop --to/--ref`,
+        );
+      }
+      // The path belongs to the other machine; resolving it here would bake in this machine's home and cwd.
+      projectPath = rawProjectPath?.trim() || (isCloud ? "cloud" : parsed.currentDirectory);
+      session ??= "new";
     }
-    if (targetLabel || existingTargetHandle) {
-      throw new ScoutCliError(`--on ${onHost} starts a fresh session from --project; drop --to/--ref`);
-    }
-    // The path belongs to the other machine; resolving it here would bake in this machine's home and cwd.
-    projectPath = rawProjectPath?.trim() || parsed.currentDirectory;
-    session ??= "new";
   }
   if (!task.operator && !task.ref && !task.continue && !channel && !runtimeProfile && shouldInferCurrentProjectAskTarget({ targetLabel, projectPath, harness, model, reasoningEffort, role, session })) {
     projectPath = parsed.currentDirectory;
@@ -1062,8 +1090,10 @@ export function parseAskCommandOptions(
   // which flags it can be combined with.
   validateTaskAsk(callbackFile ? { ...task, callback: { code: "export default () => {};" } } : task, {
     to: targetLabel ?? undefined, channel,
-    capability: !task.continue && Boolean(projectPath || runtimeProfile || (role && !targetLabel)),
-    execution: Boolean(harness || model || reasoningEffort || onHost || projectPath || runtimeProfile || runtimeLiteral || (role && !targetLabel) || session || placement),
+    capability: !allTargetsAreExactSession && !task.continue && Boolean(projectPath || runtimeProfile || (role && !targetLabel)),
+    execution: allTargetsAreExactSession
+      ? Boolean(model || reasoningEffort || runtimeProfile || runtimeLiteral || session === "new" || session === "fork" || placement)
+      : Boolean(harness || model || reasoningEffort || onHost || projectPath || runtimeProfile || runtimeLiteral || (role && !targetLabel) || session || placement),
     relation: Boolean(relation),
   });
   if (runtimeProfile) {
@@ -1104,6 +1134,7 @@ export function parseAskCommandOptions(
     ...(attachDiff !== undefined ? { attachDiff } : {}),
     ...(attachFiles.length ? { attachFiles } : {}),
     ...(targetLabel ? { targetLabel } : {}),
+    ...(runContract !== undefined ? { runContract } : {}),
     ...(requestId ? { requestId } : {}),
     ...(completion ? { completion } : {}),
     ...(relation ? { relation } : {}),

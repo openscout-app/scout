@@ -5,15 +5,16 @@ noun is **task**. Internal records remain invocations, flights and work items.
 
 ## Choose a local tool profile
 
-Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **64
-model-facing tools by default**, plus 13 app-only tools that back the MCP App
-cards. Unregistered tools are absent from `tools/list` and cannot be called. A profile selects tools; it does not grant runtime permissions.
+Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register local
+model-facing tools and app-only tools that keep the cards up to date. Unregistered tools are absent from `tools/list` and cannot be called. A profile selects tools; it does not grant runtime permissions.
 Opting into a group does not add it to Claude's default tool allowlist.
 
 | Default tools | Use |
 | --- | --- |
 | `whoami`, `feedback_send`, `host_list`, `agent_search`, `agent_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
-| `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts multi-agent work (panel, relay, bakeoff, pool or sweep). |
+| `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts coordinated multi-agent work (panel, relay, bakeoff, pool or sweep; see [Scout Swarms](./swarms.md)). |
+| `checkpoint_review` | Read the [Checks card](./mcp-apps.md#living-verification) for a local work ID and optional checkpoint ID. |
+| `task_handoff` | Inspect a local task’s lead, offer, receipt and eligible recipients. Omit the work ID to see your tasks and incoming offers. |
 | `execute` | Run one Scout action by name: `execute({ op, args })`. `execute({})` lists the operations and their argument schemas. See [One action verb](#one-action-verb-execute). |
 | `message_inbox`, `message_channel`, `broker_feed`, `attachment_read`, `show`, `announce` | Read recent runtime context, inspect inbound attachments, publish visuals on the project canvas, and speak a short milestone to the operator. |
 | `room_convene`, `room_convene_status`, `room_read`, `room_say` | Convene and participate in multi-agent rooms. |
@@ -29,20 +30,27 @@ group adds to the default; selecting two groups gives you their union.
 | Group | Additional tools |
 | --- | --- |
 | `aliases` | `alias_list`, `alias_resolve`, `alias_set`, `alias_repoint`, `alias_unset` |
-| `apps` | `artifact_view`, `checkpoint_review` |
+| `apps` | `artifact_view` and the `showId` option for `checkpoint_review` |
 | `board` | The Vercel Board viewer tools (`show_board_inline`, `view_board`, `vb_*`). Not Scout's board. |
 | `chat` | `chat_status`, `chat_catch_up`, `chat_ack`, `chat_post`, `chat_react` |
 | `git` | `worktree_changes`, `diff_read` |
 | `integrations` | `integration_setup`, `integration_get`, `integration_verify`, `integration_manifest`, `integration_start`, `integration_pause`, `integration_disconnect`, `integration_resume`, `vercel_board_plan`, `vercel_board_dispatcher` |
 | `mailbox` | `session_attach`, `session_get`, `session_poll`, `session_ack` |
-| `memory` | `memory_search`, `memory_get`, `memory_put`, `memory_supersede`, `memory_forget` |
+| `memory` | `memory_radar`, `memory_search`, `memory_get`, `memory_policy`, `memory_history`, `memory_put`, `memory_supersede`, `memory_forget` |
 | `operator` | `decision_read`, `post` |
 | `query` | `query` (read-only local brief and JavaScript query sandbox) |
 | `routing` | `where`, `check`, `route_context` (also enables the Scout routing prompt) |
 | `sessions` | `agent_start`, `card_create`, `session_inventory`, `session_search`, `session_names`, `session_rename`, `tail_events` |
 | `terminals` | `herdr_workspaces`, `rex_start_agent`, `rex_status`, `session_send` |
-| `tasks` | `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` (Scout's board; every generated plugin loads it) |
+| `tasks` | `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` (native Scout Board; every generated plugin loads it; see [Scout Swarms & Scout Boards](./swarms.md)) |
 | `work` | `skill_list`, `skill_run`, `flight_cancel`, `label_brief`, `label_feed`, `label_cancel`, `work_update`, `work_retry`, `work_move`, `work_review`, `work_lifecycle`, `derived_read`, `derived_write`, `derived_pending` |
+
+`memory_history` returns local audit metadata, never recovery snapshots or note
+text. Use `scout memory undo <mutation-id>` to reverse a current revision
+(subject to scope policy) or `scout memory redact <mutation-id>` from an
+operator terminal to remove its snapshot. Neither is an MCP tool. Redaction
+does not erase Markdown. Writes prune snapshots after 90 days or above 1,024
+snapshots. Set `sensitive: true` on a mutation to skip recovery.
 
 ```sh
 scout mcp --profile git,work
@@ -123,6 +131,31 @@ scout execute profiles.add id=review-bot runtime=claude/opus/high --dry-run
 scout execute profiles.add id=review-bot runtime=claude/opus/high
 scout ask --profile review-bot "review the open diff"
 ```
+
+### Handing work to another agent
+
+`handoff.offer`, `handoff.accept`, `handoff.decline` and `handoff.withdraw`
+change who leads a work item. An offer sends the other agent one ask with the
+context the lead chose. The lead keeps the work until that agent accepts, and
+only that agent can. `task_handoff` reads the same state
+and, on MCP Apps hosts, opens [the Handoff card](./mcp-apps.md#the-handoff-card).
+
+```sh
+scout execute handoff.offer workId=work-1 to=builder-2 --dry-run
+scout execute handoff.offer workId=work-1 to=builder-2 note="Mind the lexer"
+scout execute handoff.accept workId=work-1 handoffId=handoff-1
+```
+
+For a live local Scout session without an agent card, set `to` to the session
+actor ID from the picker or its `sess.<token>@<host>` address. Only that actor
+can accept. If the route disappears, Scout does not start a replacement or
+forward the offer to another machine.
+
+The dry run of an offer returns what would be sent, a `contextHash` for exactly
+that context, and the agents that can take it. Pass the `contextHash` with the
+offer to refuse it when the work has changed since. Included checks link to the
+exact `checkpoint_review({ workId, checkpointId })` receipt. Over HTTP, `GET` and `POST`
+`/v1/work/handoff` serve the same view and actions to local callers.
 
 ## Hosted endpoint
 
@@ -211,9 +244,13 @@ server lists `reply` and `send` and still accepts `scout_reply` and
 2. Keep the receipt's task, message and delivery handles. Acceptance is not
    completion. Reuse `requestId` after an uncertain result.
 3. Follow the task with `flight_get` or `wait`. A wait timeout
-   ends only the caller's wait; it does not cancel the task.
+   ends only the caller's wait; it does not cancel the task. A `waiting` task
+   that a harness prompt holds returns `pendingPermission`. Show it to the
+   operator: only they can answer it. `decision_read` gives the full prompt.
 4. Add context with `ask({ref, body})` while the task is unfinished. Cancel
-   explicitly with `cancel: true`; text never cancels.
+   explicitly with `cancel: true`; text never cancels. During a turn,
+   `steer: true` reaches harnesses that take input. Claude stream-json does not:
+   queue a separate task with `to`, or cancel and then use `continue`.
 5. After completion, failure or cancellation, `ask({continue: ref, body})`
    starts a successor with the previous outcome as context.
 

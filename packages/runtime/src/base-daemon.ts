@@ -713,7 +713,7 @@ async function startWebWhenBrokerIsReady(): Promise<void> {
       const response = await fetchLocalBroker(new URL("/v1/web/start", brokerControlUrl), {
         method: "POST",
         headers: { accept: "application/json", ...webStartRequestHeaders(edgeConfig.portalHost, scheme) },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(30_000),
       });
       const body = await response.json() as { ok?: boolean; pid?: number | null; error?: string | null };
       if (!response.ok || body.ok !== true) {
@@ -1432,14 +1432,17 @@ anchorBaseDaemonLifetime();
 // feature is off, which is the default.
 await startJetStreamSidecar();
 await spawnBroker();
+// Start polling broker health for scout-web immediately alongside edge and
+// companion supervision so macOS login boot does not serialize web startup
+// behind Tailscale/Caddy initialization.
+void startWebWhenBrokerIsReady();
 listeningActivation = activateRoomListening({
   controlHome: config.controlHome,
   port: Number(process.env.OPENSCOUT_LISTENING_PORT ?? OPENSCOUT_PORTS.roomListening),
   start: roomListeningSupervisor.start,
   warn: message => warn(message),
 });
-await startLocalEdge();
+void startLocalEdge();
 startPairingSupervision();
 startMeshBridgeSupervision();
 startSharedMcpSupervision();
-void startWebWhenBrokerIsReady();

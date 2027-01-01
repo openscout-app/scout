@@ -1,4 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { join } from "node:path";
+import { testTempDir } from "../../../../runtime/src/test-support/temp-directory.ts";
 
 import { deliverDirectSessionInput } from "./session.ts";
 
@@ -11,15 +13,12 @@ const endpoint = {
   metadata: { cardless: true, tmuxSession: session, externalSessionId: native },
 };
 
-let server: ReturnType<typeof Bun.serve> | null = null;
-afterEach(() => { server?.stop(true); server = null; });
-
-/** A local broker that serves the bounded reads and records every request. */
+/** Use a private runtime socket so a managed caller never needs a loopback TCP exception. */
 function startBroker(): { url: string; requests: string[] } {
   const requests: string[] = [];
-  server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+  const socket = join(testTempDir("direct-"), "r.sock");
+  const server = Bun.serve({
+    unix: socket,
     fetch(request) {
       const url = new URL(request.url);
       requests.push(`${url.pathname}${url.search}`);
@@ -29,7 +28,17 @@ function startBroker(): { url: string; requests: string[] } {
       return Response.json({ error: "unexpected read" }, { status: 500 });
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, requests };
+  const prior = { OPENSCOUT_BROKER_PORT: process.env.OPENSCOUT_BROKER_PORT, OPENSCOUT_BROKER_SOCKET_PATH: process.env.OPENSCOUT_BROKER_SOCKET_PATH };
+  onTestFinished(() => {
+    server.stop(true);
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.OPENSCOUT_BROKER_PORT = "9";
+  process.env.OPENSCOUT_BROKER_SOCKET_PATH = socket;
+  return { url: "http://127.0.0.1:9", requests };
 }
 
 function probes(prompts: string[]) {

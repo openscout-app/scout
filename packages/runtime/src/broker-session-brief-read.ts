@@ -2,7 +2,9 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { codexTaskCompleteError } from "@openscout/agent-sessions";
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
+import { codexTaskCompleteError, unwrapAntigravityToolArgs } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import {
@@ -34,7 +36,11 @@ import { claudeRadarReader } from "./in-place/claude-radar.js";
 import { redactSessionText } from "./session-text-redaction.js";
 import { readRadarWorkspace, readWorkspaceFootprint } from "./session-workspace.js";
 import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
-import { getCachedTailDiscovery } from "./tail/index.js";
+import {
+  getCachedTailDiscovery,
+  scanReadOnlyTailDiscovery,
+  TAIL_SHALLOW_DISCOVERY_WINDOW_MS,
+} from "./tail/index.js";
 import { CodexSource } from "./tail/codex-source.js";
 import { modelFromTailRaw } from "./tail/session-model.js";
 import type { DiscoveredTranscript } from "./tail/types.js";
@@ -63,17 +69,26 @@ const RADAR_DEFAULT_LIMIT = 25;
 const RADAR_MAX_LIMIT = 100;
 const RADAR_MAX_CANDIDATE_SCANS = 200;
 const RADAR_SCAN_CONCURRENCY = 8;
-/** Default active roll-call window for radar: active, live process, or touched within 2h. */
-export const RADAR_DEFAULT_MAX_AGE_SECONDS = 2 * 3_600;
+/** Default active roll-call window for radar: aligned to runtime `lifecycle.inactivityHours` (24h). */
+export const RADAR_DEFAULT_MAX_AGE_SECONDS = 24 * 3_600;
 export const RADAR_MAX_AGE_SECONDS_CAP = 365 * 86_400;
 
 export type SessionBriefReadDeps = ObservedSessionReadDeps & {
   readClaudeDelivery?: ReturnType<typeof claudeRadarReader>;
   now?: () => number;
+  /** Optional override for the default roll-call window in seconds (defaults to host `lifecycle.inactivityHours`). */
+  defaultMaxAgeSeconds?: () => number;
   onActivity?: (harness: string, sessionId: string, state: string) => void;
   readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
   /** Optional persistent local swarm attribution store (cached incremental brief + FTS5). */
   attributionStore?: SessionAttributionStore | null;
+  /** Live pending permission prompts owned by the broker for a given native session ID. */
+  pendingPermissionsForSession?: (sessionId: string) => Array<{
+    id: string;
+    title: string;
+    detail: string | null;
+    text: string;
+  }>;
 };
 
 export class SessionBriefError extends Error {
@@ -253,11 +268,8 @@ function parseMaybeJsonObject(value: unknown): unknown {
 }
 
 function stripCodexHostDirectives(rawText: string): string {
-  const withoutCitations = rawText.replace(
-    /(^|\n)[ \t]*<oai-mem-citation>\s*[\s\S]*?<\/oai-mem-citation>[ \t]*(?=\n|$)/gu,
-    "\n",
-  );
-  return withoutCitations
+  // The brief also omits unknown host directives from its single-line preview.
+  return projectCodexAssistantText(rawText).text
     .split(/\r?\n/u)
     .filter((line) => !/^::[a-z][a-z0-9-]*\{.*\}$/u.test(line.trim()))
     .join("\n")
@@ -774,7 +786,7 @@ function extractHeadGoalAndTouches(
         const msg = record.message;
         if (!goal && msg.role === "user") {
           const text = extractContentText(msg.content, new Set(["text", "input_text"]));
-          if (text) goal = text;
+          if (text) goal = classifyHarnessPrompt(harness, text)?.words ?? text;
         } else if (includeTouches && msg.role === "assistant" && Array.isArray(msg.content)) {
           for (const part of msg.content) {
             if (!isRecord(part) || part.type !== "toolCall") continue;
@@ -799,10 +811,36 @@ function extractHeadGoalAndTouches(
         }
       }
     } else if (harness === "antigravity") {
+      const stepIndex = typeof record.step_index === "number" && Number.isSafeInteger(record.step_index)
+        ? record.step_index
+        : null;
       if (!goal && record.type === "USER_INPUT" && record.source === "USER_EXPLICIT" && typeof record.content === "string") {
         const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|<ADDITIONAL_METADATA>|$)/u.exec(record.content);
         const text = (request?.[1] ?? record.content.split("<ADDITIONAL_METADATA>", 1)[0] ?? "").trim();
-        if (text) goal = text;
+        if (text) goal = classifyHarnessPrompt(harness, text)?.words ?? text;
+      } else if (includeTouches && record.type === "PLANNER_RESPONSE" && stepIndex !== null) {
+        const calls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
+        for (const [offset, call] of calls.entries()) {
+          if (!isRecord(call) || typeof call.name !== "string") continue;
+          const id = `ag:${stepIndex + offset + 1}`;
+          openHeadTools.set(id, {
+            ...classifyToolAction(call.name, unwrapAntigravityToolArgs(call.args), cwd),
+            id,
+            status: "running",
+            at: ts,
+          });
+        }
+      } else if (includeTouches && record.type === "GENERIC" && record.source === "MODEL" && stepIndex !== null) {
+        const id = `ag:${stepIndex}`;
+        const tracked = openHeadTools.get(id);
+        const exitCode = extractHeaderExitCode(record.content);
+        const failed = record.status === "ERROR" || (exitCode !== null && exitCode !== 0);
+        if (tracked && !failed) {
+          for (const touch of tracked.touchedPaths) {
+            recordTouchMapAdd(touchedMap, touch.path, touch.state, ts ?? tracked.at);
+          }
+        }
+        openHeadTools.delete(id);
       }
     }
 
@@ -1208,7 +1246,7 @@ export function projectTranscriptBrief(input: {
           for (const [offset, call] of calls.entries()) {
             if (!isRecord(call) || typeof call.name !== "string") continue;
             const callKey = `ag:${stepIndex + offset + 1}`;
-            pushAction(callKey, call.name, call.args, ts);
+            pushAction(callKey, call.name, unwrapAntigravityToolArgs(call.args), ts);
           }
         } else {
           turnOpen = false;
@@ -1451,11 +1489,17 @@ function findUniqueTranscriptForRow(
 // A standalone broker has no tail subscriber to populate the discovery cache.
 // Read recent Codex rollouts on demand. Do not start watchers, attach to a
 // session, enumerate running processes or reconcile persisted agent state.
-async function sessionDiscovery(deps: SessionBriefReadDeps, options?: { transcriptsOnly: boolean }) {
+async function sessionDiscovery(
+  deps: SessionBriefReadDeps,
+  options?: { transcriptsOnly?: boolean; fullInventory?: boolean },
+) {
   if (deps.readCache) return deps.readCache();
+  if (options?.fullInventory) {
+    return scanReadOnlyTailDiscovery("all");
+  }
   const cached = getCachedTailDiscovery();
   if (cached.readStatus?.initialized) return cached;
-  const recent = await CodexSource.discoverTranscripts([], "shallow", options);
+  const recent = await CodexSource.discoverTranscripts([], "shallow", { transcriptsOnly: options?.transcriptsOnly ?? false });
   const transcripts = [...recent, ...cached.transcripts.filter(row => row.source !== "codex")];
   const sources = cached.readStatus?.sources.map(row => row.harness === "codex"
     ? { ...row, availability: "available" as const } : row) ?? [];
@@ -1502,15 +1546,62 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
 
       const { row, transcript } = await resolveBriefTranscript(deps, url);
       const nowMs = clock();
-      const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
-      const projected = projectTranscriptBrief({
-        identity: row.identity,
-        transcript,
-        window,
-        fallbackCwd: row.cwd,
-        nowMs,
-      });
-      deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, projected.activity.state);
+      let projected: ProjectedTranscript;
+      let transcriptBytes = 0;
+      let headTailTruncated = false;
+      if (transcript.transcriptPending) {
+        const lastActivityAt = Number.isFinite(transcript.mtimeMs) && transcript.mtimeMs > 0
+          ? Math.trunc(transcript.mtimeMs)
+          : null;
+        projected = {
+          cwd: row.cwd ?? transcript.cwd ?? null,
+          model: redactAndClip(transcript.model, OBSERVED_SESSION_BRIEF_LIMITS.modelChars),
+          activity: {
+            state: transcript.status === "waiting"
+              ? "waiting_for_approval"
+              : transcript.status === "busy" || transcript.status === "shell"
+                ? "working"
+                : "idle",
+            lastActivityAt,
+            ageSeconds: lastActivityAt !== null ? Math.max(0, Math.floor((nowMs - lastActivityAt) / 1_000)) : null,
+            activeTool: null,
+          },
+          goal: null,
+          latestIntent: null,
+          recentActions: [],
+          touchedFiles: [],
+          blockers: transcript.waitingFor ? [transcript.waitingFor] : [],
+          blockerDetails: transcript.waitingFor
+            ? [{ kind: "question" as const, text: transcript.waitingFor }]
+            : [],
+          endOfTurnAsk: null,
+          changesAt: null,
+        };
+      } else {
+        const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
+        transcriptBytes = window.transcriptBytes;
+        headTailTruncated = window.headTailTruncated;
+        projected = projectTranscriptBrief({
+          identity: row.identity,
+          transcript,
+          window,
+          fallbackCwd: row.cwd,
+          nowMs,
+        });
+      }
+      const livePermissions = deps.pendingPermissionsForSession?.(row.identity.nativeSessionId) ?? [];
+      const livePermissionBlockers = livePermissions.map((perm) =>
+        `Waiting on permission (${perm.id}): ${redactAndClip(perm.detail ?? perm.title ?? perm.text, 160)}`,
+      );
+      const mergedBlockers = [
+        ...livePermissionBlockers,
+        ...projected.blockers.filter((b) => !livePermissionBlockers.includes(b)),
+      ];
+      const effectiveActivity = livePermissionBlockers.length > 0
+        ? { ...projected.activity, state: "waiting_for_approval" as const }
+        : projected.activity;
+
+      deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, effectiveActivity.state);
       const workspace = await readWorkspace(projected.cwd);
 
       const body: ObservedSessionBrief = {
@@ -1520,16 +1611,16 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         title: redactAndClip(row.title, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
         cwd: projected.cwd,
         ...(projected.model ? { model: projected.model } : {}),
-        activity: projected.activity,
+        activity: effectiveActivity,
         workspace,
         goal: projected.goal,
         latestIntent: projected.latestIntent,
         recentActions: projected.recentActions,
         touchedFiles: projected.touchedFiles,
-        blockers: projected.blockers,
+        blockers: mergedBlockers,
         coverage: {
-          transcriptBytes: window.transcriptBytes,
-          headTailTruncated: window.headTailTruncated,
+          transcriptBytes,
+          headTailTruncated,
           gitAvailable: workspace.available,
           redacted: true,
           scannedAt: nowMs,
@@ -1822,9 +1913,12 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
       if (includeAll && explicitMaxAgeSeconds !== null) {
         throw new ObservedSessionReadError(400, "invalid_session_query");
       }
+      const resolvedDefaultMaxAgeSeconds = deps.defaultMaxAgeSeconds
+        ? deps.defaultMaxAgeSeconds()
+        : RADAR_DEFAULT_MAX_AGE_SECONDS;
       effectiveMaxAgeSeconds = includeAll
         ? null
-        : (explicitMaxAgeSeconds ?? RADAR_DEFAULT_MAX_AGE_SECONDS);
+        : (explicitMaxAgeSeconds ?? resolvedDefaultMaxAgeSeconds);
     } catch (error) {
       if (error instanceof ObservedSessionReadError) {
         return { status: error.status, body: { error: error.code } };
@@ -1845,20 +1939,30 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
     let work!: Promise<{ status: number; body: unknown }>;
     work = Promise.resolve().then(async (): Promise<{ status: number; body: unknown }> => {
       try {
-        const cached = await sessionDiscovery(deps);
+        const fullInventory = effectiveMaxAgeSeconds === null
+          || effectiveMaxAgeSeconds * 1_000 > TAIL_SHALLOW_DISCOVERY_WINDOW_MS;
+        const cached = await sessionDiscovery(deps, { fullInventory });
         const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
         const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
 
         const liveProcessKeys = new Set<string>();
         for (const proc of cached.processes ?? []) {
-          if (!proc.nativeSessionId || !proc.source) continue;
-          liveProcessKeys.add(
-            observedSessionKey({
-              nodeId: deps.nodeId,
-              harness: observedHarness(proc.source),
-              nativeSessionId: proc.nativeSessionId,
-            }),
-          );
+          if (!proc.source) continue;
+          const procSessionIds = Array.isArray(proc.nativeSessionIds) && proc.nativeSessionIds.length > 0
+            ? proc.nativeSessionIds
+            : proc.nativeSessionId
+              ? [proc.nativeSessionId]
+              : [];
+          for (const nativeSessionId of procSessionIds) {
+            if (!nativeSessionId) continue;
+            liveProcessKeys.add(
+              observedSessionKey({
+                nodeId: deps.nodeId,
+                harness: observedHarness(proc.source),
+                nativeSessionId,
+              }),
+            );
+          }
         }
 
         const transcriptByKey = new Map<string, DiscoveredTranscript>();
@@ -1871,6 +1975,9 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           });
           if (!transcriptByKey.has(key)) {
             transcriptByKey.set(key, transcript);
+          }
+          if (transcript.isOpen) {
+            liveProcessKeys.add(key);
           }
         }
 
@@ -1935,49 +2042,68 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           let file: PendingRadarCandidate["file"] = null;
 
           if (transcript && !row.identityConflict && row.availability === "available") {
-            try {
-              const fileStat = await stat(transcript.transcriptPath);
-              file = { mtimeMs: Math.trunc(fileStat.mtimeMs), sizeBytes: fileStat.size };
-              const cachedProj = projectionCache.get(sessionKey);
-              let projected: ProjectedTranscript;
-              if (
-                cachedProj
-                && cachedProj.mtimeMs === file.mtimeMs
-                && cachedProj.sizeBytes === file.sizeBytes
-                && cachedProj.cwd === row.cwd
-                && sameProjectionInput(cachedProj.transcript, transcript)
-                && (cachedProj.projected.changesAt === null || nowMs < cachedProj.projected.changesAt)
-              ) {
-                const lastActivityAt = cachedProj.projected.activity.lastActivityAt;
-                projected = {
-                  ...cachedProj.projected,
-                  activity: {
-                    ...cachedProj.projected.activity,
-                    ageSeconds: lastActivityAt !== null ? Math.max(0, Math.floor((nowMs - lastActivityAt) / 1_000)) : null,
-                  },
-                };
-              } else {
-                const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
-                projected = projectTranscriptBrief({
-                  identity: row.identity,
-                  transcript,
-                  window,
-                  fallbackCwd: row.cwd,
-                  nowMs,
-                });
-                holdRadarEntry(projectionCache, sessionKey, { transcript, cwd: row.cwd, ...file, projected });
-              }
-              cwd = projected.cwd;
-              model = projected.model ?? model;
-              activity = projected.activity;
+            if (transcript.transcriptPending) {
+              const lastActivityAt = Number.isFinite(transcript.mtimeMs) && transcript.mtimeMs > 0
+                ? Math.trunc(transcript.mtimeMs)
+                : null;
+              activity = {
+                state: transcript.status === "waiting"
+                  ? "waiting_for_approval"
+                  : transcript.status === "busy" || transcript.status === "shell"
+                    ? "working"
+                    : "idle",
+                lastActivityAt,
+                ageSeconds: lastActivityAt !== null ? Math.max(0, Math.floor((nowMs - lastActivityAt) / 1_000)) : null,
+                activeTool: null,
+              };
+              blockers = transcript.waitingFor ? [transcript.waitingFor] : [];
+              hasBlocker = blockers.length > 0 || activity.state === "waiting_for_approval";
               deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, activity.state);
-              goal = projected.goal;
-              latestIntent = projected.latestIntent;
-              blockers = projected.blockers;
-              touchedFiles = projected.touchedFiles;
-              hasBlocker = projected.blockers.length > 0 || projected.activity.state === "waiting_for_approval";
-            } catch {
-              // Unreadable or replaced transcript degrades to unknown activity without failing the fleet radar.
+            } else {
+              try {
+                const fileStat = await stat(transcript.transcriptPath);
+                file = { mtimeMs: Math.trunc(fileStat.mtimeMs), sizeBytes: fileStat.size };
+                const cachedProj = projectionCache.get(sessionKey);
+                let projected: ProjectedTranscript;
+                if (
+                  cachedProj
+                  && cachedProj.mtimeMs === file.mtimeMs
+                  && cachedProj.sizeBytes === file.sizeBytes
+                  && cachedProj.cwd === row.cwd
+                  && sameProjectionInput(cachedProj.transcript, transcript)
+                  && (cachedProj.projected.changesAt === null || nowMs < cachedProj.projected.changesAt)
+                ) {
+                  const lastActivityAt = cachedProj.projected.activity.lastActivityAt;
+                  projected = {
+                    ...cachedProj.projected,
+                    activity: {
+                      ...cachedProj.projected.activity,
+                      ageSeconds: lastActivityAt !== null ? Math.max(0, Math.floor((nowMs - lastActivityAt) / 1_000)) : null,
+                    },
+                  };
+                } else {
+                  const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
+                  projected = projectTranscriptBrief({
+                    identity: row.identity,
+                    transcript,
+                    window,
+                    fallbackCwd: row.cwd,
+                    nowMs,
+                  });
+                  holdRadarEntry(projectionCache, sessionKey, { transcript, cwd: row.cwd, ...file, projected });
+                }
+                cwd = projected.cwd;
+                model = projected.model ?? model;
+                activity = projected.activity;
+                deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, activity.state);
+                goal = projected.goal;
+                latestIntent = projected.latestIntent;
+                blockers = projected.blockers;
+                touchedFiles = projected.touchedFiles;
+                hasBlocker = projected.blockers.length > 0 || projected.activity.state === "waiting_for_approval";
+              } catch {
+                // Unreadable or replaced transcript degrades to unknown activity without failing the fleet radar.
+              }
             }
           }
 

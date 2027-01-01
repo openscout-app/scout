@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/relay-agent-retirement.tmux.test.ts",
+  "symbol": "spawnSync",
+  "category": "test",
+  "reason": "drives a private tmux server under a temporary TMUX_TMPDIR and checks that the retired worker's own processes exit; the server is killed after each test",
+  "owner": "tests"
+}

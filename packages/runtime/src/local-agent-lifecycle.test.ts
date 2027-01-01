@@ -8,6 +8,7 @@ import {
   inferLocalAgentBinding,
   listLocalAgents,
   loadRegisteredLocalAgentBindings,
+  markRelayAgentOverridesInactive,
   pruneOneTimeLocalAgentCards,
   retireLocalAgent,
   retireConsumedOneTimeLocalAgentCards,
@@ -311,7 +312,7 @@ describe("local agent lifecycle", () => {
       model: "claude-opus-4-7",
       runtime: {
         harness: "claude",
-        transport: "tmux",
+        transport: "claude_stream_json",
       },
     });
     expect(updated?.runtime.sessionId).toContain("claude");
@@ -458,7 +459,7 @@ describe("local agent lifecycle", () => {
     expect(resolved.instanceId).toContain("test-node");
   });
 
-  test("starts a new Claude local agent with tmux as the default transport", async () => {
+  test("starts a new Claude local agent with claude_stream_json as the default transport", async () => {
     const home = useIsolatedOpenScoutHome();
     const workspaceRoot = join(home, "dev");
     const projectRoot = join(workspaceRoot, "gamma");
@@ -477,16 +478,30 @@ describe("local agent lifecycle", () => {
     expect(status).toMatchObject({
       definitionId: "gamma",
       harness: "claude",
-      transport: "tmux",
+      transport: "claude_stream_json",
       isOnline: false,
     });
     expect(override?.runtime).toMatchObject({
       harness: "claude",
-      transport: "tmux",
+      transport: "claude_stream_json",
     });
     expect(override?.runtime?.sessionId).not.toContain(".");
-    expect(override?.harnessProfiles?.claude?.transport).toBe("tmux");
+    expect(override?.harnessProfiles?.claude?.transport).toBe("claude_stream_json");
     expect(override?.harnessProfiles?.claude?.sessionId).not.toContain(".");
+  });
+
+  test("registering a dormant agent for new work makes it active again", async () => {
+    const home = useIsolatedOpenScoutHome();
+    const projectRoot = join(home, "dev", "gamma");
+    mkdirSync(join(projectRoot, ".git"), { recursive: true });
+    const input = { projectPath: projectRoot, agentName: "gamma", harness: "claude", ensureOnline: false } as const;
+
+    const { agentId } = await startLocalAgent(input);
+    await markRelayAgentOverridesInactive([agentId]);
+    expect((await readRelayAgentOverrides())[agentId]?.inactiveAt).toBeNumber();
+
+    expect((await startLocalAgent(input)).agentId).toBe(agentId);
+    expect((await readRelayAgentOverrides())[agentId]?.inactiveAt).toBeUndefined();
   });
 
   test("starts a new Grok local agent with tmux as the default transport", async () => {
@@ -747,7 +762,7 @@ describe("local agent lifecycle", () => {
     expect(binding?.endpoint.metadata?.runtimeInstanceId).toBe("batch-runner-claude");
   });
 
-  test("forks a new same-project Claude agent with tmux even when sibling used stream-json", async () => {
+  test("forks a new same-project Claude agent with claude_stream_json even when sibling used tmux", async () => {
     const home = useIsolatedOpenScoutHome();
     const workspaceRoot = join(home, "dev");
     const projectRoot = join(workspaceRoot, "preframe");
@@ -765,7 +780,7 @@ describe("local agent lifecycle", () => {
         harnessProfiles: {
           claude: {
             cwd: projectRoot,
-            transport: "claude_stream_json",
+            transport: "tmux",
             sessionId: "relay-preframe-claude",
             launchArgs: [],
           },
@@ -773,7 +788,7 @@ describe("local agent lifecycle", () => {
         runtime: {
           cwd: projectRoot,
           harness: "claude",
-          transport: "claude_stream_json",
+          transport: "tmux",
           sessionId: "relay-preframe-claude",
           wakePolicy: "on_demand",
         },
@@ -792,13 +807,13 @@ describe("local agent lifecycle", () => {
     expect(status).toMatchObject({
       definitionId: "preframux",
       harness: "claude",
-      transport: "tmux",
+      transport: "claude_stream_json",
     });
-    expect(override?.runtime?.transport).toBe("tmux");
+    expect(override?.runtime?.transport).toBe("claude_stream_json");
     expect(override?.runtime?.sessionId).not.toContain(".");
-    expect(override?.harnessProfiles?.claude?.transport).toBe("tmux");
+    expect(override?.harnessProfiles?.claude?.transport).toBe("claude_stream_json");
     expect(override?.harnessProfiles?.claude?.sessionId).not.toContain(".");
-    expect(overrides["preframe.test-node"]?.runtime?.transport).toBe("claude_stream_json");
+    expect(overrides["preframe.test-node"]?.runtime?.transport).toBe("tmux");
   });
 
   test("forks a same-root probe without replacing the configured main agent", async () => {

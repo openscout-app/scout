@@ -1,12 +1,6 @@
 /**
- * The frame every Scout MCP App card shares: a header (Scout mark, view name,
- * scope, freshness), at most five rows, and a footer with a note, the build
- * label and at most two actions. Pages build HTML strings with these helpers
- * and register what each action does; the card owns theme, events and links.
- *
- * Cards draw the same tool result whose text output a text-only host shows,
- * so they never hold data the text lacks. The full experience lives in Scout:
- * each card's primary action opens it.
+ * Shared frame for every Scout MCP App card: header, up to five rows, and a
+ * footer with build label and up to two actions.
  */
 import {
   App,
@@ -19,7 +13,6 @@ import {
   type ToolInput,
 } from "./host-bridge.ts";
 import { esc, scoutMark } from "./ui-kit.ts";
-import { openWorkLink } from "./work-link.ts";
 
 export { esc };
 
@@ -128,7 +121,25 @@ export function clock(ms = Date.now()): string {
 }
 
 export function plural(count: number, one: string, many = `${one}s`): string {
-  return `${count} ${count === 1 ? one : many}`;
+  return `${count.toLocaleString()} ${count === 1 ? one : many}`;
+}
+
+/** Recover IDs from text when a host PostToolUse hook strips structuredContent. */
+export function recoverStrippedStructuredContent(result: CallToolResult | null | undefined): Record<string, unknown> | null {
+  if (!result || (result.structuredContent && Object.keys(result.structuredContent).length)) return null;
+  const text = resultText(result, 2000);
+  const flightId = /\b(flt[_-][\w.-]+)\b/.exec(text)?.[1];
+  const workId = /\b(wrk[_-][\w.-]+)\b/.exec(text)?.[1];
+  const show = /\b(https?:\/\/[^\s<>)"']+\/show\/([\da-f-]{36}))\b/i.exec(text);
+  if (!flightId && !workId && !show) return null;
+  const out: Record<string, unknown> = { recoveredFromText: true };
+  if (flightId) out.flightId = flightId;
+  if (workId) out.workId = workId;
+  if (show) {
+    out.url = show[1];
+    out.id = show[2];
+  }
+  return out;
 }
 
 /** First text block of a tool result, trimmed and bounded. */
@@ -159,7 +170,7 @@ export function readWeb(result: CallToolResult | null | undefined): string | nul
   if (typeof raw !== "string") return null;
   try {
     const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+    return !url.username && !url.password && (url.protocol === "http:" || url.protocol === "https:") ? url.origin : null;
   } catch {
     return null;
   }
@@ -169,7 +180,7 @@ export function runtimeUnavailable(result: CallToolResult | null | undefined): b
   return (result?._meta as Record<string, unknown> | undefined)?.[RUNTIME_META_KEY] === "unavailable";
 }
 
-const INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
+export const INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
 
 /**
  * One card mounted in `#app`. Pages pass a draw function that returns the
@@ -185,12 +196,13 @@ export class Card {
   displayMode: DisplayMode = "inline";
   private readonly root: HTMLElement;
   private readonly actions = new Map<string, Action>();
-  private linkFallback: string | null = null;
+  linkFallback: string | null = null;
+  opening: URL | null = null;
   private hostTheme = false;
   onSelect: ((key: string | null) => void) | null = null;
 
   constructor(
-    private readonly name: string,
+    readonly name: string,
     private readonly draw: (card: Card) => string,
   ) {
     this.app = new App({ name: `Scout ${name}`, version: "1.0.0" }, {});
@@ -202,9 +214,11 @@ export class Card {
   start(handlers: CardHandlers): void {
     this.app.ontoolinput = (input) => handlers.input?.(input);
     this.app.ontoolresult = (result) => {
+      this.opening = this.linkFallback = null;
       this.build = readBuild(result) ?? this.build;
-      this.web = readWeb(result) ?? this.web;
-      handlers.result?.(result);
+      this.web = readWeb(result);
+      const sc = recoverStrippedStructuredContent(result);
+      handlers.result?.(sc ? { ...result, structuredContent: sc } : result);
     };
     this.app.onhostcontextchanged = (context) => this.applyContext(context);
     const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -235,52 +249,33 @@ export class Card {
 
   render(): void {
     this.actions.clear();
-    this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+    const body = this.draw(this);
+    const link = this.linkFallback ? `<div class="c-link-fallback" role="status"><button type="button" data-act="copy-link" class="c-btn">Copy link</button> <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+    this.root.innerHTML = `<div class="card">${body}${link}</div>`;
   }
 
-  can(capability: "links" | "tools" | "message"): boolean {
+  can(capability: "tools" | "message"): boolean {
     const caps = this.app.getHostCapabilities();
-    if (capability === "links") return Boolean(caps?.openLinks);
     if (capability === "tools") return Boolean(caps?.serverTools);
     return Boolean(caps?.message);
   }
 
-  /** The footer: note and build label on the left, at most two actions on the right. */
+  /** The footer: note and stale/dev build label on the left, at most two actions on the right. */
   footer(note: string | null, actions: Array<Action | null | false | undefined>): string {
     const shown = actions.filter((action): action is Action => Boolean(action)).slice(0, ACTION_CAP);
     for (const action of shown) this.actions.set(action.id, action);
-    const buildLabelText = this.build
+    const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
+    const buildLabelText = showBuild && this.build
       ? this.build.stale && this.build.diskVersion
-        ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}`
-        : `${this.build.channel} · ${this.build.version}`
+        ? `${this.build.version} → ${this.build.diskVersion}`
+        : `dev · ${this.build.version}`
       : "";
-    const buildTitle = this.build?.stale && this.build.diskVersion
-      ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk`
-      : "Scout build";
-    const label = this.build
-      ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>`
+    const label = buildLabelText
+      ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build")}">${esc(buildLabelText)}</span>`
       : "";
-    const buttons = shown
-      .map((action) => {
-        const off = action.disabled || (action.needsSelection && !this.selected);
-        return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
-      })
-      .join("");
-    const fallback = this.linkFallback
-      ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>`
-      : "";
-    return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
-  }
-
-  /** The state every card shows when the Scout runtime does not answer. */
-  noRuntime(what: string): string {
-    return header(this.name, "this machine")
-      + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>`
-      + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>`
-      + this.footer(null, [
-        { id: "copy-install", label: "Copy commands", run: () => this.copy(INSTALL_COMMANDS) },
-        { id: "setup", label: "Set up Scout", primary: true, run: () => this.say("Help me set up Scout on this machine.") },
-      ]);
+    const buttons = shown.map((a) => `<button type="button" class="c-btn${a.primary ? " pri" : ""}" data-act="${esc(a.id)}"${a.disabled || (a.needsSelection && !this.selected) ? " disabled" : ""}>${esc(a.label)}</button>`).join("");
+    if (!note && !label && !buttons) return "";
+    return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>`;
   }
 
   /** A Scout web page on this server's instance, or null when links are off. */
@@ -291,30 +286,6 @@ export class Card {
   /** Whether a link action can do anything: the host opens links or the card shows the URL. */
   linkable(url: string | null | undefined): url is string {
     return typeof url === "string" && url !== "";
-  }
-
-  async open(url: string | URL | null | undefined): Promise<void> {
-    if (!url) return;
-    const href = typeof url === "string" ? url : url.href;
-    let parsed: URL | null = null;
-    try {
-      parsed = new URL(href);
-    } catch {
-      parsed = null;
-    }
-    if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
-      // Work pages go through the Codex loopback workaround when it applies.
-      if ((await openWorkLink(this.app, parsed)) === "opened") return;
-    } else if (this.can("links")) {
-      try {
-        const result = await this.app.openLink({ url: href });
-        if (!result?.isError) return;
-      } catch {
-        // Fall through to the copyable link.
-      }
-    }
-    this.linkFallback = href;
-    this.render();
   }
 
   /** Sends the user's message to the chat. Only call from a click or key handler. */
@@ -332,12 +303,9 @@ export class Card {
     return this.app.callServerTool(params);
   }
 
-  async copy(text: string): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // The command stays visible and selectable.
-    }
+  async copy(text: string): Promise<boolean> {
+    try { await navigator.clipboard.writeText(text); return true; }
+    catch { return false; }
   }
 
   private select(key: string | null): void {
@@ -350,6 +318,10 @@ export class Card {
     const target = event.target as HTMLElement | null;
     const button = target?.closest<HTMLElement>("[data-act]");
     if (button) {
+      if (button.dataset.act === "copy-link" && this.linkFallback) {
+        void this.copy(this.linkFallback).then(ok => { button.textContent = ok ? "Copied" : "Select the link"; });
+        return;
+      }
       const action = this.actions.get(button.dataset.act ?? "");
       if (action && !(button as HTMLButtonElement).disabled) void action.run();
       return;
@@ -366,4 +338,15 @@ export class Card {
     this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
     this.root.querySelector<HTMLElement>(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
   }
+}
+
+/** The state a card shows when the Scout runtime does not answer. */
+export function noRuntime(card: Card, what: string): string {
+  return header(card.name, "this machine")
+    + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>`
+    + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>`
+    + card.footer(null, [
+      { id: "copy-install", label: "Copy commands", run: () => card.copy(INSTALL_COMMANDS) },
+      { id: "setup", label: "Set up Scout", primary: true, run: () => card.say("Help me set up Scout on this machine.") },
+    ]);
 }

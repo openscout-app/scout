@@ -12,12 +12,14 @@ import {
 } from "./schemas.ts";
 import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./target-text.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
-import { classifyAskReceiptErrorOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
+import { classifyAskReceiptErrorOrigin, classifyFailedFlightOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { readFileSync } from "node:fs";
+import { workSenderHint, type WorkLeaseHint } from "../lib/core/broker/work-sender.ts";
+import { parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
+export { isScoutReplyContext, parseScoutReplyContextFromEnv } from "../lib/core/reply-context.ts";
 import { resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { flightSettlesAsk, supersedingFlightId, type ScoutReplyContext } from "@openscout/protocol";
+import { flightPermissionRequest, flightSettlesAsk, flightWaitingOn, supersedingFlightId } from "@openscout/protocol";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
 import * as z from "zod/v4";
 import type { ScoutAgentBrokerFeed, ScoutFlightRecord } from "../lib/core/broker/transport.ts";
@@ -25,6 +27,7 @@ import type { ScoutInvocationLifecycleRecord } from "../lib/core/broker/flights.
 import type { ScoutLabelBrief, ScoutLabelFeed } from "../lib/core/broker/labels.ts";
 import type { ScoutTrackedWorkItem } from "../lib/core/broker/board.ts";
 import type { ScoutAskReceipt } from "../lib/core/broker/ask-types.ts";
+import { refusalDetailLines, waitingNextStep } from "../lib/waiting-guidance.ts";
 
 export function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
   const replyContext = parseScoutReplyContextFromEnv(env);
@@ -55,71 +58,14 @@ export async function resolveMcpSenderId(
   );
 }
 
-export function parseScoutReplyContextFromEnv(env: NodeJS.ProcessEnv): ScoutReplyContext | null {
-  const contextFile = env.OPENSCOUT_REPLY_CONTEXT_FILE?.trim();
-  if (contextFile) {
-    try {
-      const rawFileJson = readFileSync(contextFile, "utf8").trim();
-      if (rawFileJson) {
-        const parsed = JSON.parse(rawFileJson) as Partial<ScoutReplyContext>;
-        if (isScoutReplyContext(parsed)) {
-          return parsed;
-        }
-      }
-    } catch {
-      // A missing or partially-written reply context file just means there is no
-      // active broker reply turn for this long-lived MCP server right now.
-    }
-  }
-
-  const rawJson = env.OPENSCOUT_REPLY_CONTEXT?.trim();
-  if (rawJson) {
-    try {
-      const parsed = JSON.parse(rawJson) as Partial<ScoutReplyContext>;
-      if (isScoutReplyContext(parsed)) {
-        return parsed;
-      }
-    } catch {
-      return null;
-    }
-  }
-
-  const mode = env.OPENSCOUT_REPLY_MODE?.trim();
-  const fromAgentId = env.OPENSCOUT_REPLY_FROM_AGENT_ID?.trim();
-  const toAgentId = env.OPENSCOUT_REPLY_TO_AGENT_ID?.trim();
-  const conversationId = env.OPENSCOUT_REPLY_CONVERSATION_ID?.trim();
-  const messageId = env.OPENSCOUT_REPLY_MESSAGE_ID?.trim();
-  const replyToMessageId = env.OPENSCOUT_REPLY_TO_MESSAGE_ID?.trim() || messageId;
-  const replyPath = env.OPENSCOUT_REPLY_PATH?.trim() || "mcp_reply";
-  if (mode === "broker_reply" && fromAgentId && toAgentId && conversationId && messageId && replyToMessageId && (replyPath === "final_response" || replyPath === "mcp_reply")) {
-    return {
-      mode: "broker_reply",
-      fromAgentId,
-      toAgentId,
-      conversationId,
-      messageId,
-      replyToMessageId,
-      replyPath,
-      ...(env.OPENSCOUT_REPLY_ACTION?.trim() ? { action: env.OPENSCOUT_REPLY_ACTION.trim() as ScoutReplyContext["action"] } : {}),
-    };
-  }
-
-  return null;
-}
-
-export function isScoutReplyContext(value: Partial<ScoutReplyContext>): value is ScoutReplyContext {
-  return value.mode === "broker_reply"
-    && typeof value.fromAgentId === "string"
-    && value.fromAgentId.length > 0
-    && typeof value.toAgentId === "string"
-    && value.toAgentId.length > 0
-    && typeof value.conversationId === "string"
-    && value.conversationId.length > 0
-    && typeof value.messageId === "string"
-    && value.messageId.length > 0
-    && typeof value.replyToMessageId === "string"
-    && value.replyToMessageId.length > 0
-    && (value.replyPath === "final_response" || value.replyPath === "mcp_reply");
+export async function resolveMcpWorkSenderId(
+  deps: Pick<ScoutMcpDependencies, "resolveSenderId" | "resolveBrokerUrl">,
+  senderId: string | undefined,
+  currentDirectory: string,
+  env: NodeJS.ProcessEnv,
+  lease?: WorkLeaseHint,
+): Promise<string> {
+  return deps.resolveSenderId(await workSenderHint(deps.resolveBrokerUrl(), env, senderId, lease), currentDirectory, env);
 }
 
 export function createTextContent(value: unknown): [{ type: "text"; text: string }] {
@@ -780,9 +726,10 @@ export function buildInvocationLookupContent(input: {
   const reactiveWait = (!terminal || replaced) && input.flightId
     ? buildReactiveWaitGuidance(input.flightId)
     : undefined;
+  const pendingPermission = flightPermissionRequest(input.flight);
   const isTargetFailure = !replaced && (input.flight?.state === "failed" || input.flight?.state === "cancelled");
   const lookupErrorOrigin = isTargetFailure
-    ? { errorOrigin: "target_harness" as const, retryable: false }
+    ? classifyFailedFlightOrigin(input.flight)
     : !input.flight
       ? { errorOrigin: "caller_input" as const, retryable: false }
       : undefined;
@@ -794,6 +741,7 @@ export function buildInvocationLookupContent(input: {
     terminal,
     ...(supersededByFlightId ? { supersededByFlightId } : {}),
     flight,
+    ...(pendingPermission ? { pendingPermission } : {}),
     lifecycle: input.lifecycle ?? null,
     output,
     error: input.flight?.error
@@ -821,8 +769,9 @@ export function renderInvocationLookupSummary(result: {
   if (!result.found || !result.flight) {
     return `Flight ${result.flightId} was not found. [origin=caller_input; Scout broker is healthy]`;
   }
+  const refusals = refusalDetailLines(result.flight).map((line) => `\n${line}`).join("");
   if (result.flight.state === "completed" && result.output) {
-    return result.output;
+    return refusals ? `${result.output}\n${refusals}` : result.output;
   }
   const replacementId = supersedingFlightId(result.flight);
   if (replacementId && !flightSettlesAsk(result.flight)) {
@@ -830,9 +779,18 @@ export function renderInvocationLookupSummary(result: {
     return `Flight ${result.flightId} is ${result.flight.state}. ${replacementId} replaced it for the same ask.${waitText} Do not send the ask again.`;
   }
   if ((result.flight.state === "failed" || result.flight.state === "cancelled") && result.error) {
-    return formatTargetHarnessError(result.error);
+    return `${formatTargetHarnessError(result.error)}${refusals}`;
   }
-  const followText = renderFollowLinkText(result);
+  const followText = `${renderFollowLinkText(result)}${refusals}`;
+  if (result.flight.state === "waiting") {
+    const waitingOn = result.flight.waitingOn ?? flightWaitingOn(result.flight);
+    const permission = flightPermissionRequest(result.flight);
+    if (waitingOn || permission) {
+      const kind = waitingOn?.kind ?? "permission";
+      const readHint = permission ? ` \`decision_read\` with id ${permission.requestId} shows the full prompt.` : "";
+      return `Flight ${result.flightId} is waiting on ${kind}. ${waitingNextStep(result.flight)}${readHint} Then resume waiting.${followText}`;
+    }
+  }
   if (result.waitStatus === "pending") {
     const hintText = result.waitHint ? ` ${result.waitHint}` : "";
     return `Flight ${result.flightId} is still ${result.flight.state}.${followText}${hintText}`;

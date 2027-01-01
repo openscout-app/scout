@@ -97,7 +97,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   chat: ["chat_status", "chat_catch_up", "chat_ack", "chat_post", "chat_react"],
   terminals: ["herdr_workspaces", "rex_start_agent", "rex_status", "session_send"],
   git: ["worktree_changes", "diff_read"],
-  memory: ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"],
+  memory: ["memory_radar", "memory_search", "memory_get", "memory_policy", "memory_history", "memory_put", "memory_supersede", "memory_forget"],
   work: ["skill_list", "skill_run", "flight_cancel", "work_read", "label_brief", "label_feed", "label_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
   // Scout's own board: what `/board` opens in the generated plugins.
@@ -117,7 +117,6 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   query: ["query"],
   apps: [
     "artifact_view",
-    "checkpoint_review",
   ],
 } as const;
 
@@ -129,7 +128,7 @@ const LOCAL_MCP_GROUP_APP_BACKING_TOOLS: Partial<
   Record<keyof typeof LOCAL_MCP_TOOL_GROUPS, readonly string[]>
 > = {
   work: ["scout_work_snapshot"],
-  tasks: ["scout_board_snapshot"],
+  tasks: ["scout_board_snapshot", "scout_flight_tail", "scout_handoff_snapshot", "scout_handoff_act"],
 };
 
 export type LocalMcpProfile = {
@@ -163,13 +162,17 @@ export const COORDINATION_PROFILE_TOOLS: readonly string[] = [
  */
 export const COMPUTER_PROFILE_TOOLS: readonly string[] = [...SCOUT_MCP_LOCAL_COMPUTER_TOOLS];
 
+/** An offer sends another agent a message, which the directory package never does. */
+const HANDOFF_TOOLS: readonly string[] = ["task_handoff", "scout_handoff_snapshot", "scout_handoff_act"];
+
 /** Directory reviewers get the same views and lease tools without routing or a JS sandbox. */
 export function codexProfile(directory = false): LocalMcpProfile {
   const names = new Set<string>([
     ...(directory ? [] : LEAN_PROFILE_TOOLS),
     "session_radar", "session_peek", "show", "scout_radar_snapshot", "scout_session_peek",
-    ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot",
+    ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot", "checkpoint_review", ...HANDOFF_TOOLS,
   ]);
+  if (directory) for (const tool of HANDOFF_TOOLS) names.delete(tool);
   const includes = (tool: string) => names.has(tool);
   return {
     name: "codex",
@@ -256,6 +259,9 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
     for (const backingTool of LOCAL_MCP_GROUP_APP_BACKING_TOOLS[groupKey] ?? []) tools.add(backingTool);
   }
 
+  // Keep the work cards available when tasks is added to a minimal base.
+  if (tokens.has("tasks")) tools.add("task_handoff");
+  if (tokens.has("apps") || tokens.has("tasks")) tools.add("checkpoint_review");
   const includes = (tool: string) => tools.has(tool);
   const leanGrantSet = hasLean ? new Set<ScoutQueryGrant>(LEAN_PROFILE_QUERY_GRANTS) : null;
   const fallbackGrants = deriveScoutQueryGrantsFromToolFilter(includes);
@@ -281,7 +287,7 @@ export const LOCAL_MCP_TOOL_GROUP_DESCRIPTIONS: Record<keyof typeof LOCAL_MCP_TO
   git: "Read worktree changes and diffs",
   memory: "Catch up on, search, store, supersede, and forget scoped memory",
   work: "Skills, work runs, labels, retries, reviews, and derived views",
-  tasks: "Plan swarms, claim, checkpoint, renew and release Scout board tasks",
+  tasks: "Plan swarms, and claim, checkpoint, renew, release and hand over Scout board tasks",
   integrations: "Connect and manage Slack, Vercel Board, and external bridges",
   operator: "Read decision cards and post feed updates",
   board: "Vercel Board interactive MCP App viewer tools",

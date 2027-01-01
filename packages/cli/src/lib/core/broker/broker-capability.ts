@@ -6,6 +6,7 @@
  * restarted or dropped a connection — transient errors are surfaced explicitly
  * as retryable so callers retry instead of assuming Scout is permanently broken.
  */
+import { PEER_REJECTION_ERROR_PREFIX, readPeerRejection } from "@openscout/protocol";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 export const SCOUT_ERROR_ORIGINS = [
@@ -90,9 +91,24 @@ export class BrokerVersionSkewError extends Error {
   }
 }
 
+/** A peer refusal states its own origin. No harness ran, so none is blamed. */
+const PEER_REJECTION_TAG = /\[origin=(?:caller_input|scout_transport|scout_version); retryable=(?:true|false)\]$/;
+
+/** Whose problem a failed flight is: the harness that ran, unless a peer refused the work first. */
+export function classifyFailedFlightOrigin(flight: { metadata?: Record<string, unknown> } | null | undefined): {
+  readonly errorOrigin: ScoutErrorOrigin;
+  readonly retryable: boolean;
+} {
+  const rejection = readPeerRejection(flight?.metadata);
+  return rejection
+    ? { errorOrigin: rejection.errorOrigin, retryable: rejection.retryable }
+    : { errorOrigin: "target_harness", retryable: false };
+}
+
 export function formatTargetHarnessError(detail: string, harness?: string): string {
   const clean = detail.trim() || "target execution failed";
   if (clean.includes("[origin=target_harness")) return clean;
+  if (clean.startsWith(PEER_REJECTION_ERROR_PREFIX) && PEER_REJECTION_TAG.test(clean)) return clean;
   const label = harness?.trim() ? `Target harness (${harness.trim()}) failed` : "Target harness failed";
   return `${label}: ${clean} [origin=target_harness; Scout routing succeeded]`;
 }
@@ -146,6 +162,8 @@ export function classifyErrorOrigin(error: unknown): {
     }
   }
   if (error instanceof ScoutBrokerHttpError) {
+    const rejection = readPeerRejectionBody(error);
+    if (rejection) return { errorOrigin: rejection.errorOrigin, retryable: rejection.retryable };
     if (TRANSIENT_HTTP_STATUSES.has(error.status)) {
       return { errorOrigin: "scout_transport", retryable: true };
     }
@@ -157,6 +175,16 @@ export function classifyErrorOrigin(error: unknown): {
     return { errorOrigin: "scout_transport", retryable: true };
   }
   return { errorOrigin: "caller_input", retryable: false };
+}
+
+/** The refusal in a `peer_rejected` answer: the runtime here is fine, another machine said no. */
+function readPeerRejectionBody(error: ScoutBrokerHttpError) {
+  if (error.code !== "peer_rejected") return null;
+  try {
+    return readPeerRejection(JSON.parse(error.body) as Record<string, unknown>);
+  } catch {
+    return null;
+  }
 }
 
 function readNestedErrorCode(error: unknown): string | undefined {

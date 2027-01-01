@@ -1026,10 +1026,29 @@ export async function broadcastApnsAlertToActiveMobileDevices(
 // it can't read that itself, so the host pushes the summary to the activity's
 // ActivityKit push token. Content-state is plain JSON by Apple's design: the
 // widget renders it directly and no extension can decrypt it first.
+//
+// A phone registers its token with the sessions and runs it tracks: the ones
+// the operator engaged from the phone or chose to follow. The host then pushes
+// about those only. A token without that list comes from an older app and
+// still gets the whole-host summary, but never a remote start.
 // ---------------------------------------------------------------------------
 
 /** "update" tokens address one running activity; "start" tokens can start one. */
 export type LiveActivityTokenKind = "update" | "start";
+
+/**
+ * One session or run a phone tracks. Any id that matches is enough: `flightId`
+ * names one run, `conversationId` a Scout thread, and `sessionId` a harness
+ * session, with its `harness` when the phone knows it.
+ */
+export type LiveActivityTrackedItem = {
+  flightId?: string;
+  conversationId?: string;
+  sessionId?: string;
+  harness?: string;
+};
+
+export const LIVE_ACTIVITY_MAX_TRACKED_ITEMS = 32;
 
 export type LiveActivityPushToken = {
   id: string;
@@ -1039,6 +1058,10 @@ export type LiveActivityPushToken = {
   appBundleId: string;
   apnsEnvironment: MobilePushEnvironment;
   pushToken: string;
+  /** What this phone tracks here; null when the app sent no list. */
+  tracked: LiveActivityTrackedItem[] | null;
+  /** Another host pushes to the same activity, so this one must not end it. */
+  shared: boolean;
   updatedAt: number;
 };
 
@@ -1050,12 +1073,16 @@ export type SyncLiveActivityPushTokenInput = {
   /** Null or empty removes the device's token of this kind. */
   pushToken?: string | null;
   activityId?: string | null;
+  /** Limits pushes to these items. Omitted by apps that predate the filter. */
+  tracked?: readonly LiveActivityTrackedItem[] | null;
+  shared?: boolean;
 };
 
 /**
  * The same summary the phone derives for `ScoutWorkAttributes.ContentState`.
  * Times are epoch milliseconds here; `liveActivityContentState` converts them
- * to the phone's encoding.
+ * to the phone's encoding. Nothing working and nothing asking is the settled
+ * state: the last headline, shown for a moment before the activity goes.
  */
 export type ScoutWorkActivityState = {
   working: number;
@@ -1068,6 +1095,8 @@ export type ScoutWorkActivityState = {
 };
 
 export type LiveActivityPushOptions = {
+  /** The tokens to push to. Defaults to `liveActivityPushTargets()`. */
+  tokens?: readonly LiveActivityPushToken[];
   /** 10 for something the operator should see now (a new ask); 5 otherwise. */
   priority?: 5 | 10;
   /** Shown when a start token starts a new activity. Required by APNs for "start". */
@@ -1086,7 +1115,9 @@ CREATE TABLE IF NOT EXISTS live_activity_push_tokens (
   app_bundle_id TEXT NOT NULL,
   apns_environment TEXT NOT NULL,
   push_token TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  tracked_json TEXT,
+  shared INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_live_activity_push_tokens_device_kind
   ON live_activity_push_tokens (device_id, kind, app_bundle_id, apns_environment);
@@ -1109,6 +1140,8 @@ END;
 const FOUNDATION_REFERENCE_DATE_OFFSET_SECONDS = 978_307_200;
 /** Matches the phone's own stale window for the activity. */
 const LIVE_ACTIVITY_STALE_AFTER_MS = 15 * 60 * 1000;
+/** How long the settled state stays on the Lock Screen. */
+const LIVE_ACTIVITY_SETTLED_MS = 5 * 60 * 1000;
 /** A start token is spent until the phone registers the new activity's token. */
 const LIVE_ACTIVITY_START_RETRY_MS = 10 * 60 * 1000;
 const LIVE_ACTIVITY_ATTRIBUTES_TYPE = "ScoutWorkAttributes";
@@ -1119,7 +1152,15 @@ const initializedActivityDbs = new WeakSet<Database>();
 function liveActivityDb(): Database {
   const database = writeDb();
   if (!initializedActivityDbs.has(database)) {
-    database.transaction(() => database.exec(LIVE_ACTIVITY_SCHEMA)).immediate();
+    database.transaction(() => {
+      database.exec(LIVE_ACTIVITY_SCHEMA);
+      // A table made before the tracked-items filter.
+      const columns = new Set(
+        (database.query("PRAGMA table_info(live_activity_push_tokens)").all() as Array<{ name: string }>).map((column) => column.name),
+      );
+      if (!columns.has("tracked_json")) database.exec("ALTER TABLE live_activity_push_tokens ADD COLUMN tracked_json TEXT");
+      if (!columns.has("shared")) database.exec("ALTER TABLE live_activity_push_tokens ADD COLUMN shared INTEGER NOT NULL DEFAULT 0");
+    }).immediate();
     initializedActivityDbs.add(database);
   }
   return database;
@@ -1134,7 +1175,36 @@ type LiveActivityPushTokenRow = {
   apns_environment: MobilePushEnvironment;
   push_token: string;
   updated_at: number;
+  tracked_json: string | null;
+  shared: number;
 };
+
+const TRACKED_ITEM_KEYS = ["flightId", "conversationId", "sessionId", "harness"] as const;
+
+/** Trims ids and drops items that name nothing to match. */
+export function normalizeLiveActivityTrackedItems(
+  items: readonly LiveActivityTrackedItem[],
+): LiveActivityTrackedItem[] {
+  return items.flatMap((item) => {
+    const clean: LiveActivityTrackedItem = {};
+    for (const key of TRACKED_ITEM_KEYS) {
+      const value = item[key];
+      if (typeof value === "string" && value.trim()) clean[key] = value.trim();
+    }
+    return clean.flightId || clean.conversationId || clean.sessionId ? [clean] : [];
+  }).slice(0, LIVE_ACTIVITY_MAX_TRACKED_ITEMS);
+}
+
+function parseTrackedItems(json: string | null): LiveActivityTrackedItem[] | null {
+  if (json === null) return null;
+  try {
+    const items: unknown = JSON.parse(json);
+    // A list that can't be read tracks nothing; it never widens to everything.
+    return Array.isArray(items) ? normalizeLiveActivityTrackedItems(items.filter((item) => item && typeof item === "object")) : [];
+  } catch {
+    return [];
+  }
+}
 
 function rowToLiveActivityToken(row: LiveActivityPushTokenRow): LiveActivityPushToken {
   return {
@@ -1145,6 +1215,8 @@ function rowToLiveActivityToken(row: LiveActivityPushTokenRow): LiveActivityPush
     appBundleId: row.app_bundle_id,
     apnsEnvironment: row.apns_environment,
     pushToken: row.push_token,
+    tracked: parseTrackedItems(row.tracked_json),
+    shared: row.shared !== 0,
     updatedAt: row.updated_at,
   };
 }
@@ -1177,13 +1249,15 @@ export function syncLiveActivityPushToken(
     .replace(/[^a-zA-Z0-9._-]+/g, "-");
   database.query(
     `INSERT INTO live_activity_push_tokens (
-       id, device_id, kind, activity_id, app_bundle_id, apns_environment, push_token, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+       id, device_id, kind, activity_id, app_bundle_id, apns_environment, push_token, updated_at, tracked_json, shared
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
      ON CONFLICT(device_id, kind, app_bundle_id, apns_environment)
      DO UPDATE SET
        activity_id = excluded.activity_id,
        push_token = excluded.push_token,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at,
+       tracked_json = excluded.tracked_json,
+       shared = excluded.shared`,
   ).run(
     id,
     deviceId,
@@ -1193,6 +1267,8 @@ export function syncLiveActivityPushToken(
     input.apnsEnvironment,
     pushToken,
     Date.now(),
+    input.tracked ? JSON.stringify(normalizeLiveActivityTrackedItems(input.tracked)) : null,
+    input.shared ? 1 : 0,
   );
   return { ok: true, registered: true, removed: false };
 }
@@ -1209,7 +1285,8 @@ export function liveActivityTargetCounts(database = liveActivityDb()) {
 
 export function listLiveActivityPushTokens(): LiveActivityPushToken[] {
   const rows = liveActivityDb().query(
-    `SELECT id, device_id, kind, activity_id, app_bundle_id, apns_environment, push_token, updated_at FROM live_activity_push_tokens ORDER BY updated_at DESC, id ASC`,
+    `SELECT id, device_id, kind, activity_id, app_bundle_id, apns_environment, push_token, updated_at, tracked_json, shared
+     FROM live_activity_push_tokens ORDER BY updated_at DESC, id ASC LIMIT 200`,
   ).all() as LiveActivityPushTokenRow[];
   return rows.map(rowToLiveActivityToken);
 }
@@ -1267,7 +1344,9 @@ export function liveActivityApnsPayload(input: {
     aps["content-state"] = liveActivityContentState(input.state);
   }
   if (input.event === "end") {
-    aps["dismissal-date"] = nowSeconds;
+    aps["dismissal-date"] = input.state
+      ? Math.floor((input.now + LIVE_ACTIVITY_SETTLED_MS) / 1000)
+      : nowSeconds;
   } else {
     aps["stale-date"] = Math.floor((input.now + LIVE_ACTIVITY_STALE_AFTER_MS) / 1000);
   }
@@ -1286,31 +1365,43 @@ type LiveActivityTarget = {
   event: LiveActivityPushEvent;
 };
 
-// One target per device: its running activity if it has one, otherwise a
-// start, and only while there is something to show.
-function liveActivityTargets(
-  tokens: LiveActivityPushToken[],
+/**
+ * One token per phone: its running activity if it has one, otherwise a start
+ * token that says what the phone tracks. A start token without that list would
+ * open an activity for any run on this host, so it is never used.
+ */
+export function liveActivityPushTargets(): LiveActivityPushToken[] {
+  const byDevice = new Map<string, LiveActivityPushToken>();
+  for (const token of listLiveActivityPushTokens()) {
+    if (token.kind === "start" && !token.tracked?.length) continue;
+    const current = byDevice.get(token.deviceId);
+    if (!current || (current.kind === "start" && token.kind === "update")) byDevice.set(token.deviceId, token);
+  }
+  return [...byDevice.values()];
+}
+
+/** Nothing is working or asking: the state only says what finished. */
+function isSettled(state: ScoutWorkActivityState): boolean {
+  return state.working <= 0 && state.asking <= 0;
+}
+
+function liveActivityTarget(
+  token: LiveActivityPushToken,
   state: ScoutWorkActivityState | null,
   now: number,
-): LiveActivityTarget[] {
-  const byDevice = new Map<string, { update?: LiveActivityPushToken; start?: LiveActivityPushToken }>();
-  for (const token of tokens) {
-    const entry = byDevice.get(token.deviceId) ?? {};
-    entry[token.kind] ??= token;
-    byDevice.set(token.deviceId, entry);
+): LiveActivityTarget | null {
+  const live = state !== null && !isSettled(state);
+  if (token.kind === "update") {
+    if (live) return { token, event: "update" };
+    // Another host may still be working for this activity. Show what finished
+    // here, but leave ending it to the phone.
+    if (token.shared) return state ? { token, event: "update" } : null;
+    return { token, event: "end" };
   }
-  const targets: LiveActivityTarget[] = [];
-  for (const [deviceId, entry] of byDevice) {
-    if (entry.update) {
-      targets.push({ token: entry.update, event: state ? "update" : "end" });
-      continue;
-    }
-    if (!entry.start || !state) continue;
-    const lastStart = liveActivityStartSentAt.get(deviceId);
-    if (lastStart !== undefined && now - lastStart < LIVE_ACTIVITY_START_RETRY_MS) continue;
-    targets.push({ token: entry.start, event: "start" });
-  }
-  return targets;
+  if (!live || !token.tracked?.length) return null;
+  const lastStart = liveActivityStartSentAt.get(token.deviceId);
+  if (lastStart !== undefined && now - lastStart < LIVE_ACTIVITY_START_RETRY_MS) return null;
+  return { token, event: "start" };
 }
 
 function defaultStartAlert(state: ScoutWorkActivityState): { title: string; body: string } {
@@ -1321,17 +1412,21 @@ function defaultStartAlert(state: ScoutWorkActivityState): { title: string; body
 }
 
 /**
- * Sends `state` to every registered Live Activity on the paired phones:
- * an update to a running activity, an end when `state` is null, or a start
- * where the phone has only a push-to-start token. Goes through the Push Relay
- * when one is configured, otherwise straight to APNs.
+ * Sends `state` to Live Activities on the paired phones: an update to a
+ * running activity, an end when nothing is working or asking, or a start where
+ * the phone has only a push-to-start token with tracked items. Ending with a
+ * settled state leaves it up for a few minutes; ending with null clears the
+ * activity at once. Goes through the Push Relay when one is configured,
+ * otherwise straight to APNs.
  */
 export async function sendLiveActivityPush(
   state: ScoutWorkActivityState | null,
   options: LiveActivityPushOptions = {},
 ): Promise<MobilePushBroadcastResult> {
   const now = options.now ?? Date.now();
-  const targets = liveActivityTargets(listLiveActivityPushTokens(), state, now);
+  const targets = (options.tokens ?? liveActivityPushTargets())
+    .map((token) => liveActivityTarget(token, state, now))
+    .filter((target) => target !== null);
   const relay = resolvePushRelayConfig();
   let deliveredCount = 0;
   let skippedCount = 0;

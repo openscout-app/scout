@@ -5,15 +5,29 @@ This reference captures the protocol assumptions encoded by the current
 
 ## Process Model
 
-- The adapter starts one persistent `claude` subprocess.
-- It uses:
-  - `--print`
-  - `--input-format stream-json`
-  - `--output-format stream-json`
-  - `--include-partial-messages`
-- Optional adapter options currently used:
-  - `model`
-  - `resume`
+The adapter keeps one `claude` process across ordinary turns. It launches
+with `--print`, `--verbose`, `--input-format stream-json`,
+`--output-format stream-json` and `--include-partial-messages`.
+
+### Interrupting a turn
+
+For a prompt already sent, the adapter sends a `control_request` with
+subtype `interrupt`. A matching `control_response` acknowledges or rejects
+the request. Acknowledgement alone does not end the turn. The adapter waits
+for the turn to finish, with a timeout. A genuine failure still surfaces.
+
+A late `result` can arrive without a turn identifier. Once the interrupted
+turn ends, the next prompt waits while the adapter retires the old process.
+Only the replacement process can answer that prompt. It uses `--resume`
+with the same Claude conversation ID. A fork resumes its own ID without
+forking again.
+
+If the conversation was never saved or its ID is unknown, the adapter
+fails each waiting prompt before sending it. If the replacement reports a
+missing or different conversation, the adapter rejects that response and
+holds back the remaining prompts. A prompt stopped while it is still
+waiting for the replacement never reaches Claude. If the new process has
+already received a prompt, check for side effects before resending it.
 
 ## Ownership Boundary
 
@@ -32,34 +46,30 @@ operation, not adapter runtime behavior.
 
 ## Outbound Messages
 
-The adapter writes newline-delimited JSON objects to stdin.
-
-Observed outbound message types:
-
-- `user`
-- `tool_result`
-
-`user` carries:
+The adapter writes newline-delimited JSON to stdin. A `user` message
+carries these fields.
 
 - `session_id`
 - `message.role = "user"`
 - `message.content`
 - `parent_tool_use_id = null`
 
-`tool_result` is used to answer `AskUserQuestion`.
+Answers to `AskUserQuestion` use `tool_result` content inside a `user`
+message. Interrupts use `control_request`.
 
 ## Inbound Event Types
 
-The adapter currently routes these event types:
+The adapter routes the following events.
 
 - `system`
+- `control_response`
+- `stream_event`
 - `assistant`
+- `user`
 - `tool_use`
 - `tool_result`
 - `result`
 - `error`
-
-It currently ignores `stream_event` and similar auxiliary events.
 
 ## Normalized Behavior
 

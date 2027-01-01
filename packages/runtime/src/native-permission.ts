@@ -18,7 +18,8 @@ import {
 } from "./claude-session-records.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
-import { isOperatorPromptTool, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
+import type { PermissionRefusal } from "./permission-refusals.js";
+import { isOperatorPromptTool, permissionHold, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /**
  * Permission requests from native Claude Code sessions: ones the operator
@@ -35,6 +36,13 @@ import { isOperatorPromptTool, type PermissionSupervisorVerdict } from "./permis
  *
  * Nothing here types into a session. A request ends when its session stops
  * waiting, when its session ends, or when its hook stops polling.
+ *
+ * A headless session (one Scout dispatched, or any `claude --print`) has no
+ * dialog. Handing its request back unanswered makes Claude Code refuse the call
+ * on its own, and nobody hears of it. Its hook says so (`dialog: "none"`), and
+ * the request is then never skipped: it is registered before anything is
+ * reviewed, and it ends in an approval by policy or the operator, or in a
+ * denial with a reason. A failure is never an approval.
  */
 
 export type NativePermissionAsk = {
@@ -65,7 +73,14 @@ export type NativePermissionAsk = {
    * longer knew it. Opened only while the session still waits on its dialog.
    */
   reopen?: boolean;
+  /** The session has no dialog to fall back to, so this request must be held or decided. */
+  dialog?: "none";
+  /** The hook shortened `toolInput` to fit a request. What it cut was never reviewed, so only the operator may approve it. */
+  truncated?: boolean;
 };
+
+/** The largest request a hook may send. It keeps one call's input from holding up the runtime's event loop. */
+export const NATIVE_PERMISSION_BODY_LIMIT_BYTES = 64 * 1024;
 
 export type NativePermissionOpened =
   | { requestId: string }
@@ -84,7 +99,9 @@ export type NativeAllowRuleUpdate = {
 
 export type NativePermissionOutcome =
   | { state: "open" }
-  | { state: "decided"; decision: "allow" | "deny"; updatedPermissions?: NativeAllowRuleUpdate[] }
+  | { state: "decided"; decision: "allow" | "deny"; updatedPermissions?: NativeAllowRuleUpdate[];
+    /** Why it was denied, for an agent with no dialog. */
+    reason?: string }
   /** `unknown`: this runtime holds no such request (it restarted); the hook may open it again. */
   | { state: "ended"; reason: string; unknown?: true };
 
@@ -92,6 +109,8 @@ export class NativePermissionAskError extends Error {}
 
 /** What the agent hears when a rule denies its call. */
 export const RULE_DENIED_REASON = "The operator's Scout permission rules deny this call.";
+export const OPERATOR_DENIED_REASON = "The operator denied this from Scout.";
+export const NO_CARD_REASON = "Scout could not open a request for the operator, so nobody could decide this call.";
 
 function denied(verdict: PermissionSupervisorVerdict): NativePermissionOpened {
   return { decision: "deny", reason: RULE_DENIED_REASON, grant: verdict.grant };
@@ -106,10 +125,24 @@ function deferred<T>(): Deferred<T> {
   return box;
 }
 
+/** A decision Scout made itself for a held request: a policy verdict, or a failure to ask the operator. */
+type OwnDecision = {
+  verdict?: PermissionSupervisorVerdict;
+  telemetry?: SupervisorTelemetry;
+  reason?: string;
+};
+type SupervisorTelemetry = { classifier?: JevPermissionClassification; classifierFallback?: string };
+type Judged =
+  | { allow: PermissionSupervisorVerdict; telemetry?: SupervisorTelemetry }
+  | { held?: PermissionSupervisorVerdict; delayMs?: number; autoApplyVerdict?: PermissionSupervisorVerdict; classifier?: JevPermissionClassification };
+
 type Live = {
   id: string;
   requestKey: string | null;
-  pid: number;
+  /** Set when the session has no dialog. */
+  held?: { ask: NativePermissionAsk; own?: OwnDecision };
+  /** Null when a session with no dialog has no registry record. */
+  pid: number | null;
   procStart: string | null;
   sessionId: string;
   file: string;
@@ -119,10 +152,30 @@ type Live = {
   projectAlways: NativeAllowRuleUpdate[];
   /** User-wide persistent allow rules (`userSettings`); sent back only on explicit `"user"`. */
   userAlways: NativeAllowRuleUpdate[];
+  /** Announces the card; set once it is raised. */
+  notify?: () => void;
   delivered: Deferred<void>;
   ended: Deferred<string>;
   lease: ReturnType<typeof setTimeout> | null;
 };
+
+function sessionIdentity(record: ClaudeSessionRecord): Pick<Live, "pid" | "procStart" | "file" | "sawWaiting"> {
+  return { pid: record.pid, procStart: record.procStart, file: basename(record.recordPath), sawWaiting: record.status === "waiting" };
+}
+
+function newLive(input: { id: string; requestKey: string | null; sessionId: string; record: ClaudeSessionRecord | null }): Live {
+  return {
+    id: input.id, requestKey: input.requestKey, sessionId: input.sessionId,
+    ...(input.record ? sessionIdentity(input.record) : { pid: null, procStart: null, file: "", sawWaiting: false }),
+    decision: deferred(), projectAlways: [], userAlways: [], delivered: deferred(), ended: deferred(), lease: null,
+  };
+}
+
+/** The operator is asked although the policy had an answer: the policy's provenance stays, its approval does not. */
+function holdFor(verdict: PermissionSupervisorVerdict | undefined, heldBy: NonNullable<PermissionSupervisorVerdict["heldBy"]>, reason: string): PermissionSupervisorVerdict {
+  const { level: _level, ...kept } = verdict ?? { risk: "unknown" as const, grant: "default" };
+  return { ...kept, act: "notify", heldBy, reason };
+}
 
 type DecidedOutcome = Extract<NativePermissionOutcome, { state: "decided" }>;
 type BufferedDecision = { outcome: DecidedOutcome; expiresAt: number; requestKey: string | null };
@@ -177,8 +230,12 @@ export type NativePermissionDeps = {
   onSupervisorDecision?: (
     ask: NativePermissionAsk,
     verdict: PermissionSupervisorVerdict,
-    telemetry?: { classifier?: JevPermissionClassification; classifierFallback?: string },
+    telemetry?: SupervisorTelemetry,
   ) => void;
+  /** Called once when a session with no dialog is told no, whoever decided it. */
+  onRefused?: (refusal: PermissionRefusal) => void;
+  /** Ids for requests registered before they are reviewed. */
+  createId?: () => string;
   /** Optional fast-path allow-cache TTL (seconds) returned when no escalation and no policy applies. */
   allowCacheSeconds?: (ask: NativePermissionAsk) => number | undefined;
   notify?: (input: { requestId: string; prompt: ManagedPermissionPrompt; actorId: string; view: AgentNotificationView }) => void;
@@ -251,7 +308,9 @@ export class NativePermissionRequests {
   }
 
   private formatDecision(live: Live, decision: PermissionDecision): DecidedOutcome {
-    if (decision === "deny") return { state: "decided", decision: "deny" };
+    if (decision === "deny") {
+      return { state: "decided", decision: "deny", ...(live.held ? { reason: live.held.own?.reason ?? OPERATOR_DENIED_REASON } : {}) };
+    }
     if (decision === "project" && live.projectAlways.length) {
       return { state: "decided", decision: "allow", updatedPermissions: live.projectAlways };
     }
@@ -303,6 +362,8 @@ export class NativePermissionRequests {
       if (inFlight) return inFlight;
     }
 
+    if (ask.dialog === "none") return this.openHeld(ask, requestKey);
+
     const execute = async (): Promise<NativePermissionOpened> => {
       if (ask.harness === "antigravity") {
         // Interactive questions and plan/artifact feedback prompts are never
@@ -348,121 +409,18 @@ export class NativePermissionRequests {
         return { skipped: "defer" };
       }
 
-      let delayedAutoApplyMs: number | undefined;
-      let autoApplyVerdict: PermissionSupervisorVerdict | undefined;
-      let classifier: JevPermissionClassification | undefined;
-      if (claudeVerdict?.act === "continue") {
-        type AutoContinueReview = {
-          mode: "allow_now" | "delay" | "hold";
-          delayMs?: number;
-          classifier?: JevPermissionClassification;
-          classifierFallback?: string;
-        };
-        const review: AutoContinueReview = this.deps.reviewAutoContinue
-          ? await this.deps.reviewAutoContinue(ask, claudeVerdict).catch((error) => {
-            console.warn(`[openscout-runtime] permission auto-continue review failed; proceeding normally: ${error instanceof Error ? error.message : String(error)}`);
-            return { mode: "allow_now" as const, classifierFallback: "review_error" };
-          })
-          : { mode: "allow_now" as const };
-        if (review.mode === "allow_now") {
-          const telemetry = review.classifier || review.classifierFallback
-            ? {
-              ...(review.classifier ? { classifier: review.classifier } : {}),
-              ...(review.classifierFallback ? { classifierFallback: review.classifierFallback } : {}),
-            }
-            : undefined;
-          this.deps.onSupervisorDecision?.(ask, claudeVerdict, telemetry);
-          return { decision: "allow", reason: claudeVerdict.reason, grant: claudeVerdict.grant };
-        }
-        classifier = review.classifier;
-        if (review.mode === "delay" && review.delayMs && Number.isFinite(review.delayMs) && Math.round(review.delayMs) > 0) {
-          delayedAutoApplyMs = review.delayMs;
-          autoApplyVerdict = claudeVerdict;
-        }
+      const judged: Judged = claudeVerdict?.act === "continue" ? await this.reviewContinue(ask, claudeVerdict) : {};
+      if ("allow" in judged) {
+        this.deps.onSupervisorDecision?.(ask, judged.allow, judged.telemetry);
+        return { decision: "allow", reason: judged.allow.reason, grant: judged.allow.grant };
       }
-
-      const allAlways = nativeAllowRuleUpdates(ask.suggestions);
-      const projectAlways = allAlways.filter((entry) => entry.destination === "localSettings" || entry.destination === "projectSettings");
-      const userAlways = allAlways.filter((entry) => entry.destination === "userSettings");
-      const live: Live = {
-        id: "", requestKey, pid: record.pid, procStart: record.procStart, sessionId: ask.sessionId,
-        file: basename(record.recordPath), sawWaiting: record.status === "waiting",
-        decision: deferred(), projectAlways, userAlways, delivered: deferred(), ended: deferred(), lease: null,
-      };
-      // Separate scopes explicitly: "project" writes only project/local settings,
-      // while "user" is a distinct explicit decision for ~/.claude/settings.json.
-      const decisions: PermissionDecision[] = [
-        "once",
-        ...(projectAlways.length ? ["project" as const] : []),
-        ...(userAlways.length ? ["user" as const] : []),
-        "deny",
-      ];
-      const decisionLabels: Partial<Record<PermissionDecision, string>> = {
-        ...(projectAlways.length ? { project: "Save project rule" } : {}),
-        ...(userAlways.length ? { user: "Save to user settings" } : {}),
-      };
-      const prompt: ManagedPermissionPrompt = {
-        sessionId: ask.sessionId,
-        projectRoot: ask.cwd,
-        text: describeNativePermission(ask),
-        version: createHash("sha256").update(JSON.stringify([ask.sessionId, record.pid, ask.toolName, ask.toolInput ?? null, requestKey ?? randomUUID()])).digest("hex"),
-        decisions,
-        ...(Object.keys(decisionLabels).length ? { decisionLabels } : {}),
-        isCurrent: async () => !live.ended.settled,
-        answer: async (decision) => {
-          if (live.ended.settled) throw new Error("The session no longer waits on this request.");
-          this.pauseLease(live);
-          live.decision.resolve(decision);
-          let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
-          let taken: boolean;
-          try {
-            taken = await Promise.race([
-              live.delivered.promise.then(() => true),
-              live.ended.promise.then(() => false),
-              new Promise<boolean>((resolve) => {
-                deliveryTimer = setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? NATIVE_PERMISSION_DELIVERY_TIMEOUT_MS);
-              }),
-            ]);
-          } finally {
-            // A delivered answer must not hold the delivery timer for its full delay.
-            if (deliveryTimer) clearTimeout(deliveryTimer);
-          }
-          if (!taken) {
-            // Once delivery timed out and we told the caller it failed, end the
-            // live waiter so a late poll can never execute an already-failed decision.
-            if (!live.ended.settled && !live.delivered.settled) {
-              this.clearBuffered(live.id, live.requestKey);
-              live.ended.resolve("Decision delivery timed out before the hook polled.");
-              this.forget(live);
-            }
-            throw new Error("The session's hook did not take the decision. Answer it in the session.");
-          }
-        },
-      };
-      const context = await nativePermissionContext(ask, record);
-      const actorId = `native:${ask.harness}:${ask.sessionId}`;
-      const notify = () => this.deps.notify?.({ requestId: live.id, prompt, actorId, view: nativePermissionView(ask, context?.text) });
-      live.id = await this.deps.permissions.raise({
-        prompt, actorId, ...(claudeVerdict ? { verdict: claudeVerdict } : {}),
-        ...(delayedAutoApplyMs ? {
-          autoApplyDelayMs: delayedAutoApplyMs,
-          onAutoApplyRevoked: notify,
-          autoApplyVerdict,
-          canAutoApply: () => this.deps.recheckAutoAllow
-            ? this.deps.recheckAutoAllow(ask)
-            : (this.deps.supervisor ? this.deps.supervisor(ask).act === "continue" : true),
-        } : {}),
-        ...(classifier ? { classifier } : {}),
-        native: { context, harness: ask.harness, pid: record.pid, tool: ask.toolName, display: nativePermissionDisplay(ask),
-          ...(projectAlways.length ? { alwaysRules: nativeAllowRuleLabels(projectAlways), rulePreview: nativeRulePreview(projectAlways) } : {}),
-          ...(userAlways.length ? { userSettingsRules: nativeAllowRuleLabels(userAlways), userRulePreview: nativeRulePreview(userAlways) } : {}),
-          ...(record.jobId ? { jobId: record.jobId } : {}) },
-      });
+      const live = newLive({ id: "", requestKey, sessionId: ask.sessionId, record });
+      await this.raiseCard(ask, live, record, judged, claudeVerdict);
       this.live.set(live.id, live);
       if (requestKey) this.liveByKey.set(requestKey, live);
       this.renew(live);
       this.watchRegistry();
-      if (!delayedAutoApplyMs) notify();
+      if (!judged.delayMs) live.notify?.();
       return { requestId: live.id };
     };
 
@@ -474,6 +432,219 @@ export class NativePermissionRequests {
     });
     this.openingByKey.set(requestKey, pendingOpen);
     return pendingOpen;
+  }
+
+  /** What the reviewer makes of a call the policy would let through. */
+  private async reviewContinue(ask: NativePermissionAsk, verdict: PermissionSupervisorVerdict): Promise<Judged> {
+    let review: Awaited<ReturnType<NonNullable<NativePermissionDeps["reviewAutoContinue"]>>>;
+    try {
+      review = this.deps.reviewAutoContinue ? await this.deps.reviewAutoContinue(ask, verdict) : { mode: "allow_now" };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (ask.dialog === "none") {
+        console.warn(`[openscout-runtime] permission auto-continue review failed; holding the call for the operator: ${detail}`);
+        return { held: holdFor(verdict, "reviewer", "The reviewer failed, so automatic approval is paused for your review.") };
+      }
+      console.warn(`[openscout-runtime] permission auto-continue review failed; proceeding normally: ${detail}`);
+      review = { mode: "allow_now", classifierFallback: "review_error" };
+    }
+    if (review.mode === "allow_now") {
+      const telemetry = review.classifier || review.classifierFallback
+        ? {
+          ...(review.classifier ? { classifier: review.classifier } : {}),
+          ...(review.classifierFallback ? { classifierFallback: review.classifierFallback } : {}),
+        }
+        : undefined;
+      return { allow: verdict, ...(telemetry ? { telemetry } : {}) };
+    }
+    const classifier = review.classifier ? { classifier: review.classifier } : {};
+    if (review.mode === "hold") {
+      // Keep the policy provenance, but report the decision that reached the operator.
+      // Never copy model-generated text into the audit reason or notification.
+      return { held: holdFor(verdict, "reviewer", "The classifier paused automatic approval for your review."), ...classifier };
+    }
+    return review.delayMs && Number.isFinite(review.delayMs) && Math.round(review.delayMs) > 0
+      ? { delayMs: review.delayMs, autoApplyVerdict: verdict, ...classifier }
+      : classifier;
+  }
+
+  /**
+   * A request from a session with no dialog. The hook gets its id at once and
+   * holds it, so a slow reviewer or a busy runtime cannot make it give up; the
+   * review runs behind it and settles the same request.
+   */
+  private openHeld(ask: NativePermissionAsk, requestKey: string | null): NativePermissionOpened {
+    const id = this.deps.createId?.() ?? `permission-${randomUUID()}`;
+    const live = newLive({ id, requestKey, sessionId: ask.sessionId, record: null });
+    live.held = { ask };
+    this.live.set(id, live);
+    if (requestKey) this.liveByKey.set(requestKey, live);
+    this.renew(live);
+    void this.reviewHeld(ask, live).catch((error) => {
+      console.warn(`[openscout-runtime] could not open permission request ${id}: ${error instanceof Error ? error.message : String(error)}`);
+      this.decideHeld(live, "deny", { reason: NO_CARD_REASON });
+    });
+    return { requestId: id };
+  }
+
+  private async reviewHeld(ask: NativePermissionAsk, live: Live): Promise<void> {
+    const verdict = this.verdictFor(ask);
+    if (verdict?.act === "deny") return this.decideHeld(live, "deny", { verdict, reason: RULE_DENIED_REASON });
+    let judged: Judged = {};
+    if (ask.truncated) {
+      judged = { held: holdFor(verdict, "size", "The call is too long for Scout to review in full. Check it in the session before you allow it.") };
+    } else if (this.deps.permissions.isSessionFlapTripped?.(ask.sessionId)) {
+      judged = { held: holdFor(verdict, "breaker", "Several requests from this session closed without an answer, so automatic approval is paused.") };
+    } else if (verdict?.act === "continue") {
+      judged = await this.reviewContinue(ask, verdict);
+    }
+    if ("allow" in judged) {
+      return this.decideHeld(live, "once", { verdict: judged.allow, ...(judged.telemetry ? { telemetry: judged.telemetry } : {}) });
+    }
+    // The hook's poll shows the session is there. Its registry record only adds a way to see it end.
+    const records = await (this.deps.readRecords ?? (() => readClaudeSessionRecords({ directory: this.directory })))().catch(() => []);
+    const record = records.filter((entry) => entry.sessionId === ask.sessionId)
+      .sort((a, b) => (b.statusUpdatedAt ?? 0) - (a.statusUpdatedAt ?? 0))[0] ?? null;
+    if (live.ended.settled) return;
+    if (record) Object.assign(live, sessionIdentity(record));
+    await this.raiseCard(ask, live, record, judged, verdict);
+    if (live.ended.settled) {
+      // The hook went away while the card was being written.
+      await this.deps.permissions.withdraw(live.id, await live.ended.promise);
+      return;
+    }
+    this.watchRegistry();
+    if (!judged.delayMs) live.notify?.();
+  }
+
+  private decideHeld(live: Live, decision: PermissionDecision, own: OwnDecision): void {
+    if (!live.held || live.ended.settled || live.decision.settled) return;
+    live.held.own = own;
+    live.decision.resolve(decision);
+  }
+
+  /** Reports a held request's outcome once, when the hook takes it. */
+  private reportHeld(live: Live, outcome: DecidedOutcome): void {
+    if (!live.held) return;
+    const { ask, own } = live.held;
+    if (own?.verdict) this.deps.onSupervisorDecision?.(ask, own.verdict, own.telemetry);
+    if (outcome.decision !== "deny") return;
+    const display = nativePermissionDisplay(ask);
+    this.deps.onRefused?.({
+      harness: ask.harness, sessionId: ask.sessionId, cwd: ask.cwd, tool: ask.toolName,
+      command: display.command ?? display.target ?? null,
+      refusedBy: !own ? "operator" : own.verdict ? "rule" : "scout",
+      reason: outcome.reason ?? OPERATOR_DENIED_REASON,
+      ...(own?.verdict ? { detail: own.verdict.reason } : {}),
+      requestId: live.id, at: this.now(),
+    });
+  }
+
+  /** Puts a call in front of the operator. Sets `live.id` and what announces the card. */
+  private async raiseCard(
+    ask: NativePermissionAsk,
+    live: Live,
+    record: ClaudeSessionRecord | null,
+    judged: Exclude<Judged, { allow: unknown }>,
+    policyVerdict: PermissionSupervisorVerdict | undefined,
+  ): Promise<void> {
+    const allAlways = nativeAllowRuleUpdates(ask.suggestions);
+    const projectAlways = allAlways.filter((entry) => entry.destination === "localSettings" || entry.destination === "projectSettings");
+    const userAlways = allAlways.filter((entry) => entry.destination === "userSettings");
+    live.projectAlways = projectAlways;
+    live.userAlways = userAlways;
+    // Separate scopes explicitly: "project" writes only project/local settings,
+    // while "user" is a distinct explicit decision for ~/.claude/settings.json.
+    const decisions: PermissionDecision[] = [
+      "once",
+      ...(projectAlways.length ? ["project" as const] : []),
+      ...(userAlways.length ? ["user" as const] : []),
+      "deny",
+    ];
+    const decisionLabels: Partial<Record<PermissionDecision, string>> = {
+      ...(projectAlways.length ? { project: "Save project rule" } : {}),
+      ...(userAlways.length ? { user: "Save to user settings" } : {}),
+    };
+    const prompt: ManagedPermissionPrompt = {
+      sessionId: ask.sessionId,
+      projectRoot: ask.cwd,
+      text: describeNativePermission(ask),
+      version: createHash("sha256").update(JSON.stringify([ask.sessionId, live.pid, ask.toolName, ask.toolInput ?? null,
+        live.held ? live.id : live.requestKey ?? randomUUID()])).digest("hex"),
+      decisions,
+      ...(Object.keys(decisionLabels).length ? { decisionLabels } : {}),
+      isCurrent: async () => !live.ended.settled,
+      answer: (decision) => this.deliver(live, decision),
+    };
+    const context = await nativePermissionContext(ask, { cwd: record?.cwd ?? null }).catch((error) => {
+      // The transcript only adds the session's own words. Without a dialog, losing them must not lose the card.
+      if (!live.held) throw error;
+      return null;
+    });
+    const actorId = `native:${ask.harness}:${ask.sessionId}`;
+    const view = nativePermissionView(ask, context?.text);
+    const verdict = judged.held ?? policyVerdict;
+    // With no dialog, the card is the only place that can say why the session stopped.
+    const why = judged.held?.reason ?? (live.held ? permissionHold(verdict).reason : null);
+    if (why) {
+      if (view.view === "turn.approve.command" || view.view === "turn.approve.tool") {
+        view.why = [why, view.why].filter(Boolean).join(" ");
+      } else if (view.view === "turn.approve.edit") {
+        view.summary = [why, view.summary].filter(Boolean).join(" ");
+      }
+    }
+    prompt.view = view;
+    const notify = () => this.deps.notify?.({ requestId: live.id, prompt, actorId, view });
+    live.notify = notify;
+    const id = await this.deps.permissions.raise({
+      ...(live.held ? { id: live.id, duringCooldown: true } : {}),
+      prompt, actorId, ...(verdict ? { verdict } : {}),
+      ...(judged.delayMs ? {
+        autoApplyDelayMs: judged.delayMs,
+        onAutoApplyRevoked: notify,
+        autoApplyVerdict: judged.autoApplyVerdict,
+        canAutoApply: () => this.deps.recheckAutoAllow
+          ? this.deps.recheckAutoAllow(ask)
+          : (this.deps.supervisor ? this.deps.supervisor(ask).act === "continue" : true),
+      } : {}),
+      ...(judged.classifier ? { classifier: judged.classifier } : {}),
+      native: { context, harness: ask.harness, ...(live.pid !== null ? { pid: live.pid } : {}), tool: ask.toolName, display: nativePermissionDisplay(ask),
+        ...(projectAlways.length ? { alwaysRules: nativeAllowRuleLabels(projectAlways), rulePreview: nativeRulePreview(projectAlways) } : {}),
+        ...(userAlways.length ? { userSettingsRules: nativeAllowRuleLabels(userAlways), userRulePreview: nativeRulePreview(userAlways) } : {}),
+        ...(record?.jobId ? { jobId: record.jobId } : {}) },
+    });
+    live.id = id;
+  }
+
+  /** Hands the operator's decision to the hook. Throws when the hook does not take it. */
+  private async deliver(live: Live, decision: PermissionDecision): Promise<void> {
+    if (live.ended.settled) throw new Error("The session no longer waits on this request.");
+    this.pauseLease(live);
+    live.decision.resolve(decision);
+    let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
+    let taken: boolean;
+    try {
+      taken = await Promise.race([
+        live.delivered.promise.then(() => true),
+        live.ended.promise.then(() => false),
+        new Promise<boolean>((resolve) => {
+          deliveryTimer = setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? NATIVE_PERMISSION_DELIVERY_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      // A delivered answer must not hold the delivery timer for its full delay.
+      if (deliveryTimer) clearTimeout(deliveryTimer);
+    }
+    if (taken) return;
+    // Once delivery timed out and we told the caller it failed, end the
+    // live waiter so a late poll can never execute an already-failed decision.
+    if (!live.ended.settled && !live.delivered.settled) {
+      this.clearBuffered(live.id, live.requestKey);
+      live.ended.resolve("Decision delivery timed out before the hook polled.");
+      this.forget(live);
+    }
+    // With no dialog there is nothing to answer in the session; a hook that is still there opens the request again.
+    throw new Error(`The session's hook did not take the decision. ${live.held ? "If the session still waits, Scout asks again." : "Answer it in the session."}`);
   }
 
   /**
@@ -506,9 +677,11 @@ export class NativePermissionRequests {
     if (live.ended.settled) return { state: "ended", reason: await live.ended.promise };
     if (live.decision.settled) {
       const outcome = this.formatDecision(live, await live.decision.promise);
+      const first = !live.delivered.settled;
       this.rememberDelivered(live, outcome);
       live.delivered.resolve();
       this.forget(live);
+      if (first) this.reportHeld(live, outcome);
       return outcome;
     }
     this.renew(live);
@@ -516,7 +689,7 @@ export class NativePermissionRequests {
   }
 
   /** Open requests and their sessions, for diagnostics and tests. */
-  pending(): Array<{ requestId: string; sessionId: string; pid: number }> {
+  pending(): Array<{ requestId: string; sessionId: string; pid: number | null }> {
     return [...this.live.values()].map((live) => ({ requestId: live.id, sessionId: live.sessionId, pid: live.pid }));
   }
 
@@ -540,7 +713,7 @@ export class NativePermissionRequests {
         await this.end(live, "The session ended.");
       } else if (record.status === "waiting") {
         live.sawWaiting = true;
-      } else if (live.sawWaiting) {
+      } else if (live.sawWaiting && !live.held) {
         await this.end(live, "Answered in the session.");
       }
     }

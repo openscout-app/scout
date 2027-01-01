@@ -7,6 +7,8 @@
  * so a card that never rendered cannot hide one that did. The registry is in
  * memory: after a restart the cards report again and settle the same way.
  */
+import type { LedgerRow } from "./ledger-row.ts";
+
 export type LedgerPlace = "newest" | "solo" | "superseded";
 export type LedgerCardRef = {
   flightId: string;
@@ -14,12 +16,22 @@ export type LedgerCardRef = {
   at: number;
 };
 
+export type LedgerNoteEntry = {
+  key: string;
+  chat: string | null;
+  requesterId: string | null;
+  at: number;
+  row: LedgerRow;
+};
+
 type Entry = LedgerCardRef & { seenAt: number; flights: ReadonlySet<string> };
 
 /** A newer card that has not reported for this long no longer hides older ones. */
 export const LEDGER_CARD_LEASE_MS = 10 * 60_000;
+const NOTE_TTL_MS = 30 * 60_000;
 const MAX_CHATS = 200;
 const MAX_CARDS = 60;
+const MAX_NOTES = 240;
 
 const keyOf = (card: LedgerCardRef) => `${card.at}:${card.flightId}`;
 const isNewer = (a: LedgerCardRef, b: LedgerCardRef) => a.at > b.at || (a.at === b.at && a.flightId > b.flightId);
@@ -27,6 +39,39 @@ const isNewer = (a: LedgerCardRef, b: LedgerCardRef) => a.at > b.at || (a.at ===
 export class LedgerCards {
   private readonly chats = new Map<string, Map<string, Entry>>();
   private readonly chatOf = new Map<string, string>();
+  private readonly notes = new Map<string, LedgerNoteEntry>();
+
+  /** Records a flightless delivery (FYI, steer, cancel, notification) so consecutive cards in one chat stack cleanly. */
+  recordNote(entry: LedgerNoteEntry): void {
+    this.notes.delete(entry.key);
+    this.notes.set(entry.key, entry);
+    for (const [key, item] of this.notes) {
+      if (this.notes.size <= MAX_NOTES && entry.at - item.at <= NOTE_TTL_MS) break;
+      this.notes.delete(key);
+    }
+  }
+
+  note(key: string, now = Date.now()): LedgerNoteEntry | null {
+    const entry = this.notes.get(key) ?? null;
+    if (!entry) return null;
+    if (now - entry.at > NOTE_TTL_MS) {
+      this.notes.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  notesForChat(chat: string, now = Date.now()): LedgerNoteEntry[] {
+    const out: LedgerNoteEntry[] = [];
+    for (const [key, entry] of this.notes) {
+      if (now - entry.at > NOTE_TTL_MS) {
+        this.notes.delete(key);
+        continue;
+      }
+      if (entry.chat === chat) out.push(entry);
+    }
+    return out.sort((a, b) => b.at - a.at || (b.key > a.key ? 1 : -1));
+  }
 
   /** Reports a card and says where it stands in its chat. */
   place(chat: string, card: LedgerCardRef, now = Date.now()): LedgerPlace {

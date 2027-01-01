@@ -65,6 +65,12 @@ async function connectTestServer(
       // inside Claude Code, Cursor, Antigravity or Herdr gives the same result.
       ...HOST_HARNESS_SIGNALS_CLEARED,
       OPENSCOUT_BROKER_URL: "http://broker.test",
+      // An inherited socket outranks the URL, so a Scout session running this
+      // suite would write to its live runtime. A managed session also refuses
+      // any other local URL.
+      OPENSCOUT_BROKER_SOCKET_PATH: "",
+      OPENSCOUT_MANAGED_AGENT: "",
+      OPENSCOUT_CLIENT_INSTANCE: "",
       CODEX_THREAD_ID: "019ddb1b-test-thread",
       OPENSCOUT_MCP_PROFILE: "full",
       OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1",
@@ -1098,14 +1104,18 @@ describe("createScoutMcpServer", () => {
     expect(instructions).toContain("`on`");
     expect(instructions).toContain("ssh");
     expect(instructions).toContain("`promptFile`");
+    expect(instructions).toContain("`work_start`");
+    expect(instructions).toContain("`scout work --swarm`");
     expect(instructions).toContain("scout wait <flightId> --timeout 1800");
     expect(instructions).toContain("`session_radar`");
     expect(instructions).toContain("`scout/SKILL.md`");
+    expect(instructions).toContain("`scout-swarm/SKILL.md`");
     expect(instructions).toContain("`scout-computer/SKILL.md`");
     const { tools } = await client.listTools();
     const ask = tools.find((tool) => tool.name === "ask");
     expect(ask?.description).toContain("another mesh machine");
     expect(Object.keys(ask?.inputSchema.properties ?? {})).toContain("on");
+    expect(tools.some((tool) => tool.name === "work_start")).toBe(true);
   });
 
   test("host_list returns each machine with its projects and the ask that starts work there", async () => {
@@ -1115,6 +1125,7 @@ describe("createScoutMcpServer", () => {
         receivedMachine = machine;
         return {
           howTo: "Start work on another machine with `scout ask --on`.",
+          localBuild: { version: "0.11.2", buildSha: null },
           machines: [
             {
               host: "arts-mini", nodeId: "arts-mini-openscout", nodeName: "arts-mini", local: true,
@@ -1125,6 +1136,7 @@ describe("createScoutMcpServer", () => {
             },
             {
               host: "archie", nodeId: "archie-openscout", nodeName: "archie", local: false,
+              build: { version: "0.10.0", buildSha: null }, drift: "behind",
               reach: "answering",
               activity: { agents: 1, working: 0, liveSessions: 0, runningWork: 0 },
               projects: { total: 1, truncated: false, items: [{ root: "/home/guest/renders/arsenal-x", name: "arsenal-x", agents: 1, liveSessions: 0 }] },
@@ -1141,8 +1153,13 @@ describe("createScoutMcpServer", () => {
     const text = (result.content as Array<{ text: string }>)[0]!.text;
     expect(text).toContain("arts-mini (this machine): 1 working · 2 live sessions · projects: /Users/you/dev/openscout");
     expect(text).toContain("archie: quiet · projects: /home/guest/renders/arsenal-x");
+    expect(text).toContain(" · Scout 0.10.0 is behind this machine's 0.11.2; run `scout update` there");
     expect(text).toContain("hutch: no answer (no answer in 3s) · next: `scout mesh doctor`");
     expect(result.structuredContent).toMatchObject({ machines: [{ host: "arts-mini" }, { host: "archie" }, { host: "hutch", reach: "no_answer" }] });
+    expect(result.structuredContent).toMatchObject({
+      localBuild: { version: "0.11.2" },
+      machines: [{}, { build: { version: "0.10.0" }, drift: "behind" }, {}],
+    });
   });
 
   test("both discovery tools use the MCP broker rather than the process default", async () => {
@@ -3700,6 +3717,65 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("show, post and notify MCP act from the caller's directory when the server started elsewhere", async () => {
+  const originalFetch = globalThis.fetch;
+  const project = mkdtempSync(join(tmpdir(), "mcp-caller-directory-"));
+  tempPaths.add(project);
+  mkdirSync(join(project, "brief"));
+  writeFileSync(join(project, "brief", "README.md"), "# Project brief\n\nReady to review.\n");
+  const requests: Array<{ path: string; body: any }> = [];
+  const senders: string[] = [];
+  try {
+    globalThis.fetch = (async (input, init) => {
+      requests.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
+      return Response.json({ show: { id: "show-test" }, post: { id: "post-test" } }, { status: 201 });
+    }) as typeof fetch;
+    const { client } = await connectTestServer({
+      resolveBrokerUrl: () => "http://127.0.0.1:43997",
+      resolveSenderId: async (_senderId, currentDirectory) => { senders.push(currentDirectory); return "agent-test"; },
+    });
+    const tools = (await client.listTools()).tools;
+    for (const name of ["show", "post", "notify"]) {
+      expect(tools.find(t => t.name === name)?.inputSchema.properties).toHaveProperty("currentDirectory");
+    }
+    const call = async (name: string, args: Record<string, unknown>) =>
+      expect((await client.callTool({ name, arguments: args })).isError).not.toBe(true);
+    await call("show", { path: "brief", currentDirectory: project });
+    await call("post", { text: "Shipped", file: "shot.png", currentDirectory: project });
+    await call("notify", { title: "Done", currentDirectory: project });
+    await call("show", { path: "shot.png", currentDirectory: "nested" });
+    await call("show", { path: "shot.png", currentDirectory: "  " });
+
+    expect(senders).toEqual([project, project, project, "/tmp/openscout-test/nested", "/tmp/openscout-test"]);
+    const [brief, post, , nested, blank] = requests;
+    expect(brief!.body).toMatchObject({ path: join(project, "brief", "README.md"), title: "Project brief", caller: { currentDirectory: project } });
+    expect(post!.body).toMatchObject({ file: "shot.png", caller: { currentDirectory: project } });
+    expect(nested!.body.caller.currentDirectory).toBe("/tmp/openscout-test/nested");
+    expect(blank!.body.caller.currentDirectory).toBe("/tmp/openscout-test");
+    // The runtime's schemas are strict: the directory travels only inside caller.
+    for (const request of requests) expect(request.body).not.toHaveProperty("currentDirectory");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("a remote principal cannot choose the directory show and post publish from", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: any[] = [];
+  try {
+    globalThis.fetch = (async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({ post: { id: "post-test" } }, { status: 201 });
+    }) as typeof fetch;
+    const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:43997", resolveSenderId: async () => "agent-remote" }, {}, true);
+    const tools = (await client.listTools()).tools;
+    for (const name of ["show", "post", "notify"]) {
+      expect(tools.find(t => t.name === name)?.inputSchema.properties).not.toHaveProperty("currentDirectory");
+    }
+    expect((await client.callTool({ name: "show", arguments: { path: "notes.md", currentDirectory: "/private" } })).isError).toBe(true);
+    await client.callTool({ name: "post", arguments: { text: "Hi", file: "notes.md", currentDirectory: "/private" } });
+    expect(requests.map(body => body.caller.currentDirectory)).toEqual(["/tmp/openscout-test"]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("show MCP shares with the team through the Scout app, and a refusal never hides the work", async () => {
   const originalFetch = globalThis.fetch;
   const shares: unknown[] = [];
@@ -3749,7 +3825,7 @@ test("show MCP keeps removal and restoration distinct from publishing", async ()
     const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:1" });
     const tool = (await client.listTools()).tools.find(t => t.name === "show");
     expect(tool?.inputSchema.properties).toMatchObject({ remove: expect.anything(), restore: expect.anything(), dryRun: expect.anything() });
-    for (const args of [{ remove: id, dryRun: true }, { remove: id }, { restore: id, dryRun: true }, { restore: id }]) {
+    for (const args of [{ remove: id, dryRun: true }, { remove: id, currentDirectory: dir }, { restore: id, dryRun: true }, { restore: id }]) {
       const result = await client.callTool({ name: "show", arguments: args });
       expect(result.structuredContent).toMatchObject({ id, removed: !!args.remove, dryRun: !!args.dryRun });
     }
@@ -4385,6 +4461,63 @@ describe("MCP crew role resolution and whoami summary", () => {
       runtimeProfile: "opus",
       projectPath: "demo-repo",
       body: "Review module boundaries",
+    });
+  });
+
+  test("ask accepts canonical <nodeId>/<harness>/<sessionId> refs, on + projectPath session qualifiers, fyi=true, and session=fork", async () => {
+    const captured: ScoutAskCommand[] = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      scoutAskHandler: async (cmd) => {
+        captured.push(cmd);
+        return {
+          ok: true,
+          state: cmd.task?.fyi ? "completed" : "queued",
+          ids: {
+            targetAgentId: "flat-claude-5d3b8e14",
+            sessionId: "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+            conversationId: "dm.remote",
+            messageId: "msg-1",
+            ...(cmd.task?.fyi ? {} : { flightId: "flt-remote-2", invocationId: "inv-remote-2" }),
+          },
+        };
+      },
+    });
+
+    // 1. Canonical ref from search/radar + fyi=true + remote projectPath qualifier
+    const fyiRes = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "peer-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+        projectPath: "~/dev/site",
+        fyi: true,
+        body: "Sharing the updated inline Radar view.",
+      },
+    });
+    expect(fyiRes.isError).not.toBe(true);
+    expect(captured[0]).toMatchObject({
+      to: "peer-box-openscout/claude/5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      sessionProjectPath: "~/dev/site",
+      task: { fyi: true },
+    });
+
+    // 2. targetSessionId + on + projectPath + session="fork"
+    const forkRes = await client.callTool({
+      name: "ask",
+      arguments: {
+        on: "peer-box",
+        projectPath: "/Users/dev/site",
+        targetSessionId: "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+        session: "fork",
+        body: "Review how this component fits the site palette.",
+      },
+    });
+    expect(forkRes.isError).not.toBe(true);
+    expect(captured[1]).toMatchObject({
+      to: "session:5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38",
+      host: "peer-box",
+      sessionProjectPath: "/Users/dev/site",
+      session: "fork",
     });
   });
 

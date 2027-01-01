@@ -1,15 +1,15 @@
 import { StreamResyncRequired } from "../bounded-event-iterable.js";
 import { writeSseFrame } from "../broker-control-stream-service.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
-import { encodeSseFrame, waitForDrain } from "../sse-wire.js";
+import { encodeSseFrame, onTailHeartbeat, waitForDrain } from "../sse-wire.js";
 import { tailEventMatchesSessionRef } from "./recent-filter.js";
 import { attachTailReplay } from "./service.js";
+import type { TailSessionProjection } from "./session-projection.js";
 import type { TailEvent } from "./types.js";
 import { tailReplaySelection } from "./wire-contract.js";
 
 const DEFAULT_TAIL_SSE_LIMIT = 200;
 const MAX_TAIL_SSE_LIMIT = 500;
-const TAIL_SSE_KEEPALIVE_MS = 15_000;
 const TAIL_SSE_DRAIN_TIMEOUT_MS = 30_000;
 const SHARED_TAIL_FRAMES = 16;
 
@@ -66,6 +66,10 @@ export function serveTailSseStream(input: {
   response: RuntimeHttpResponseLike;
   url: URL;
   drainTimeoutMs?: number;
+  sessions?: TailSessionProjection;
+  /** Opt-in local session inventory. Never advances the transcript cursor. */
+  discovery?: () => string | null;
+  heartbeat?: typeof onTailHeartbeat;
 }): void {
   const { request, response, url, drainTimeoutMs = TAIL_SSE_DRAIN_TIMEOUT_MS } = input;
   const sources = parseCsvList(url, "sources", "source");
@@ -77,16 +81,16 @@ export function serveTailSseStream(input: {
 
   const controller = new AbortController();
   let closed = false;
-  let keepalive: ReturnType<typeof setInterval> | null = null;
+  let release: (() => void) | undefined;
+  let keepalive: (() => void) | undefined;
 
   const cleanup = () => {
     if (closed) return;
     closed = true;
-    if (keepalive) {
-      clearInterval(keepalive);
-      keepalive = null;
-    }
+    keepalive?.();
+    keepalive = undefined;
     controller.abort();
+    release?.();
   };
 
   request.on("close", cleanup);
@@ -99,19 +103,27 @@ export function serveTailSseStream(input: {
     "x-accel-buffering": "no",
   });
 
-  const capture = attachTailReplay({
-    limit,
-    sources,
-    kinds,
-    sessionId,
-    signal: controller.signal,
-  });
+  if (closed) return;
+  let capture: ReturnType<typeof attachTailReplay>;
+  try {
+    release = input.sessions?.acquire();
+    capture = attachTailReplay({ limit, sources, kinds, sessionId, signal: controller.signal });
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+  // A retained tail cursor only covers the gap if this session writer
+  // stayed subscribed. Keep ordinary tail epochs independent of the view.
+  const image = input.sessions
+    ? { ...capture.image, epoch: `${capture.image.epoch}.sessions.${input.sessions.streamGeneration}` }
+    : capture.image;
 
   const sourceFilter = sources?.length ? new Set(sources) : null;
   const kindFilter = kinds?.length ? new Set(kinds) : null;
-  const { startIndex, status } = tailReplaySelection(capture.image, {
+  const { startIndex, status } = tailReplaySelection(image, {
     since,
     sinceEpoch,
+    requireEpoch: !!input.sessions && !!since,
     tailProtocol: 1,
   });
 
@@ -132,26 +144,32 @@ export function serveTailSseStream(input: {
     });
   };
 
-  keepalive = setInterval(() => {
+  keepalive = (input.heartbeat ?? onTailHeartbeat)(() => {
     if (closed || response.destroyed || response.writableEnded) {
       cleanup();
       return;
     }
     if (blocked) return;
     try {
-      response.write(": keepalive\n\n");
+      if (!input.discovery) response.write(": keepalive\n\n");
+      else if (response.write(encodeSseFrame("tail.discovery", { revision: input.discovery() })) === false) {
+        // An idle consumer that cannot accept an observation must reconnect
+        // from its last event id. Never queue inventory frames behind it.
+        cleanup();
+        response.destroy?.();
+      }
     } catch {
       cleanup();
     }
-  }, TAIL_SSE_KEEPALIVE_MS);
-  keepalive.unref?.();
+  });
 
   void (async () => {
     let lastDeliveredId: string | undefined;
     try {
       // Await only a blocked write: the replay otherwise goes out in this turn.
       let sent = send(encodeSseFrame("ready", {
-        epoch: capture.image.epoch,
+        epoch: image.epoch,
+        ...(input.discovery ? { discovery: input.discovery() } : {}),
         cursorStatus: status.cursorStatus,
         ...(sessionId ? { sessionId } : {}),
         ...(sources ? { sources } : {}),
@@ -181,7 +199,7 @@ export function serveTailSseStream(input: {
     } catch (error) {
       if (error instanceof StreamResyncRequired && !closed) {
         writeSseFrame(response, "resync", {
-          epoch: capture.image.epoch,
+          epoch: image.epoch,
           lastDeliveredId: lastDeliveredId ?? null,
         });
       }

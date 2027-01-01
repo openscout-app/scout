@@ -1,4 +1,4 @@
-import { agentDirectory, registryValues } from "./registry.js";
+import { agentDirectory, isAgentDormant, registryValues } from "./registry.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import type {
@@ -11,6 +11,7 @@ import type {
 } from "@openscout/protocol";
 
 import { isA2AHttpEndpoint } from "./a2a-http-endpoint.js";
+import { isCloudAgentEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { isBrokerRunnableLocalAgentTransport } from "./local-agent-transports.js";
 import { routingRegistryVersion, type RuntimeRegistrySnapshot } from "./registry.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
@@ -152,6 +153,7 @@ export function classifyEndpoint(
         || endpoint.transport === "mcp_poll"
         || endpoint.transport === "claude_channel"
         || isA2AHttpEndpoint(endpoint)
+        || isCloudAgentEndpoint(endpoint)
         || isExternalSessionEndpoint(endpoint)
         || (endpoint.transport === "http" && endpoint.metadata?.t3Session === true)
         || isBrokerRunnableLocalAgentTransport(endpoint.transport)
@@ -344,10 +346,20 @@ export function endpointsForSession(snapshot: RuntimeRegistrySnapshot, sessionId
 }
 
 export function endpointSessionAliasValues(endpoint: AgentEndpoint): string[] {
+  const externalSessionId = metadataStringValue(endpoint.metadata, "externalSessionId");
+  const transport = endpoint.transport as string | undefined;
+  const cloudPrefixedAlias = externalSessionId
+    ? transport === "codex_cloud"
+      ? `codex-cloud:${externalSessionId}`
+      : transport === "managed_agents"
+        ? `managed-agents:${externalSessionId}`
+        : undefined
+    : undefined;
   const values = [
     runtimeSessionHandleForEndpoint(endpoint),
     endpoint.id,
     endpoint.sessionId,
+    cloudPrefixedAlias,
     ...ENDPOINT_SESSION_ALIAS_METADATA_KEYS.map((key) => metadataStringValue(endpoint.metadata, key)),
   ];
   const aliases = values
@@ -502,7 +514,8 @@ export function evaluateBrokerAvailability(input: {
   }
   if (input.launchRoute?.projectRoot.trim() && input.launchRoute.harness) {
     return {
-      ...result, state: "can_start", reason: "verified_launcher",
+      ...result, state: "can_start",
+      reason: isAgentDormant(agent) ? "dormant_agent_wakeable" : "verified_launcher",
       supportedActions: ["start"], selectedRoute: { kind: "launch", ...input.launchRoute },
     };
   }

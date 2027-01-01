@@ -1,4 +1,5 @@
 /** What the broker daemon injects into the HTTP router and its route modules. */
+import type { WatchService } from "./watch-service.js";
 import type {
   ActorIdentity,
   AgentEndpoint,
@@ -19,6 +20,7 @@ import type {
   TurnCredentialClaims,
   WorkloadGrantJwks,
 } from "@openscout/protocol";
+import type { SteerRecovery } from "./broker-steer-recovery.js";
 import type { SteerOptions, SteerReceipt } from "./broker-steer.js";
 import type { SessionControlAuthorityTier, SuperuserProofVerifier } from "./session-control-authority.js";
 import type { SessionControlIntent, SessionControlOperationRecord } from "./session-control-ledger.js";
@@ -63,6 +65,7 @@ import type { createMeshPing } from "./mesh-ping.js";
 import type { createMeshPeerRead } from "./mesh-peer-read.js";
 import type { MeshDiagnostics } from "./mesh-diagnostics.js";
 import type { SessionNameService } from "./session-names.js";
+import type { CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
 import type { BrokerPermissionService } from "./broker-permission-service.js";
 import type { PermissionDesktopReport } from "./permission-alerts.js";
 import type { BrokerDecisionCardService } from "./broker-decision-cards.js";
@@ -98,6 +101,7 @@ import type { ManualReviewOccurrenceService } from "./manual-review-occurrences.
 import type { ManualReviewDispatchService } from "./manual-review-dispatch.js";
 import type { ManualReviewBoardTickets } from "./manual-review-board-ticket.js";
 import type { ManualReviewBoardService } from "./manual-review-board.js";
+import type { BrokerWorkHandoffService } from "./broker-work-handoff.js";
 import type { BrokerWorkLifecycleService } from "./broker-work-lifecycles.js";
 import type { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import type { BrokerWorkOrchestrator } from "./broker-work-orchestrator.js";
@@ -197,6 +201,7 @@ export const CHANNEL_INVITE_COMMAND_KINDS = new Set<string>([
 export type BrokerHttpRouterDeps = {
   /** Work lifecycles: stations, moves and reviews. */
   workLifecycles?: BrokerWorkLifecycleService;
+  workHandoffs?: BrokerWorkHandoffService;
   /** Design sweeps: pinned runs, calibration gates, evidence, and atomic outbox handoffs. */
   workSweeps?: BrokerWorkSweepService;
   /** Unified multi-agent work orchestrator (`/v1/work/start`, `/v1/work/runs*`, `/v1/work/:id/{cancel,pause,resume,workers*}`). */
@@ -236,6 +241,8 @@ export type BrokerHttpRouterDeps = {
   telemetry?: TelemetryHttpDeps;
   readObservedSessionCache?: ObservedSessionReadDeps["readCache"];
   readObservedSessionWorkspaceFootprint?: SessionBriefReadDeps["readWorkspaceFootprint"];
+  /** Default active roll-call window for observed-session radar (in seconds). */
+  defaultRadarMaxAgeSeconds?: () => number;
   /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
   searchSessionKnowledge?: (input: SessionKnowledgeSearchInput) => SessionKnowledgeSearchResult;
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
@@ -253,6 +260,7 @@ export type BrokerHttpRouterDeps = {
   meshId: string;
   operatorActorId: string;
   operatorHub?: OperatorHubStore;
+  sessionShares?: import("./session-hub/session-shares.js").SessionShares;
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
@@ -293,11 +301,12 @@ export type BrokerHttpRouterDeps = {
         ok: false;
         steered: false;
         flightId: string;
-        code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt" | "external_cloud_approval_required";
         method: string | null;
         transport: string | null;
         reason?: string;
         detail: string;
+        recovery?: SteerRecovery;
       }
   >;
   interruptSession?: (
@@ -347,7 +356,7 @@ export type BrokerHttpRouterDeps = {
         steered: false;
         sessionId: string;
         nodeId?: string;
-        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt" | "external_cloud_approval_required";
         method: string | null;
         transport: string | null;
         reason?: string;
@@ -416,6 +425,7 @@ export type BrokerHttpRouterDeps = {
   /** Fleet replication: serve this node's shared Spine changes, report peer links and the mirror. */
   meshPeerLinks?: MeshPeerLinkHttpDeps;
   permissionService?: BrokerPermissionService;
+  cloudSteerApprovals?: CloudSteerApprovalStore;
   reportPermissionDesktop?: (report: PermissionDesktopReport) => void;
   /** Where the permission rules and their record live; defaults to the operator's own files. */
   permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };
@@ -461,6 +471,7 @@ export type BrokerHttpRouterDeps = {
   /** Proxy `GET /v1/tail/recent?nodeId=<remoteNodeId>` to a trusted remote peer's `/v1/mesh/tail/recent`. */
   harnessLogin?: ReturnType<typeof import("./broker-harness-login.js").createHarnessLoginManager>;
   proxyHarnessLogin?: (nodeId: string, path: string, body?: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
+  fileStream?: ReturnType<typeof import("./broker-file-stream.js").createFileStreamHandler>;
   proxyRemoteTailRecent?: (remoteNodeId: string, url: URL) => Promise<{ status: number; body: unknown }>;
   nudgeHarnessTopologyScan: () => unknown | Promise<unknown>;
   deliveryHttpService: BrokerDeliveryHttpService;
@@ -490,10 +501,11 @@ export type BrokerHttpRouterDeps = {
     nativeSessionId: string;
     harness?: string;
     projectPath?: string;
+    forkIfLive?: boolean;
     /** Verified at ingress; never read from the request body. */
     peerKeyId?: string;
   }) => Promise<
-    | { ok: true; endpoint: AgentEndpoint; actor?: ActorIdentity }
+    | { ok: true; endpoint: AgentEndpoint; actor?: ActorIdentity; forkedSession?: { sourceSessionId: string; sessionId: string } }
     | { ok: false; reason: string; detail: string; remediation?: string }
   >;
   /**
@@ -600,8 +612,13 @@ export type BrokerHttpRouterDeps = {
   terminalSessions?: () => TerminalSessionRegistryStore | null;
   /** The unended flight holding a role pass lock, for the slot read. */
   runningRolePass?: (assignmentId: string) => { flightId: string } | null;
-  /** Page open: return the running pass, or start one when the slot is behind. */
-  ensureRolePass?: (assignmentId: string) => Promise<{ flightId: string | null; started: boolean; behind: boolean }>;
+  /** Attaches watchers and reports what each last did. When absent, assigning one returns 503. */
+  watchers?: Pick<WatchService, "attach" | "statuses">;
+  /**
+   * Page open: return the running pass, or start one when the slot is behind.
+   * A watcher starts only with `run`: always, or only when something changed.
+   */
+  ensureRolePass?: (assignmentId: string, run?: "always" | "if_changed") => Promise<{ flightId: string | null; started: boolean; behind: boolean }>;
   /**
    * Mesh trust cone (docs/proposals/mesh-trust-cone.md): enrollment handshake
    * endpoints and the signed node card. When absent, the trust routes 404 and

@@ -117,8 +117,8 @@ macOS it also runs at utility priority. One check runs at a time for each user,
 in its own queue. Use the `check` script instead of calling `tsc` directly.
 TypeScript 5 stays for package builds and for scripts that use the compiler API.
 
-Tests are typechecked too, through `tsconfig.test.json`, in every package except
-`runtime` and `pairing`. Those two still have old type errors in their tests.
+These packages also typecheck tests through `tsconfig.test.json`:
+`agent-sessions`, `client`, `mesh-extension`, `protocol` and `session-trace`.
 
 ### Keep entry points small
 
@@ -136,6 +136,8 @@ written in core files. New ones belong in a harness adapter.
 On macOS and Linux, wrap heavy foreground builds in the same per-user queue.
 Use `--land` for a final local gate. It takes the next free slot ahead of ordinary
 builds. After ten minutes ordinary waiters get the same priority, oldest first.
+On macOS the next job also waits, for up to 60 seconds, while the kernel reports
+critical memory pressure, without blocking `--land` priority.
 
 ```bash
 python3 scripts/build-queue.py -- bun run check
@@ -196,7 +198,7 @@ the full unit suite remains the merge gate. Keep `test:unit` and
   messages.
 - One target is a DM; group coordination requires an explicit channel;
   broadcast is opt-in.
-- Use `send` for tells and updates. Use `ask` for work that requires a reply,
+- Use `ask --fyi` for tells and updates. Use `ask` for work that requires a reply,
   investigation, judgment, or ownership.
 - Mesh means reachability and coordination, not exactly-once delivery, global
   consensus, or transcript replication.

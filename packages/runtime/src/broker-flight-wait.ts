@@ -100,7 +100,13 @@ export type WaitForBrokerFlightOptions<
    * Defaults to false so task waits follow the invocation's current flight.
    */
   exactFlight?: boolean;
-  waitUntil?: "acknowledged" | "completed";
+  waitUntil?: "acknowledged" | "waiting" | "completed";
+  /**
+   * When true, return immediately if the flight transitions to `state === "waiting"`
+   * (e.g. blocked on a permission prompt, auth/login gate, or operator question)
+   * so the caller can facilitate resolution instead of timing out.
+   */
+  returnOnWaiting?: boolean;
   /**
    * Prefer `/v1/invocations/:id/stream` SSE when an invocation ID is known,
    * falling back automatically to polling on 404/405/non-SSE or stream EOF.
@@ -477,6 +483,9 @@ export async function waitForBrokerFlight<
     }
 
     if (options.waitUntil === "acknowledged" && isAcknowledgedFlightState(flight.state)) {
+      return flight;
+    }
+    if ((options.returnOnWaiting || options.waitUntil === "waiting") && flight.state === "waiting") {
       return flight;
     }
     if (flight.state === "completed") {

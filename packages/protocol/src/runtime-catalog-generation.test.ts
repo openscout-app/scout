@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { describe, expect, onTestFinished, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -35,6 +35,7 @@ describe("runtime catalog generation", () => {
 
   test("check reports NO MATCH when a generated file drifts", async () => {
     const tmp = await mkdtemp(join(tmpdir(), "runtime-catalog-check-"));
+    onTestFinished(() => rm(tmp, { recursive: true, force: true }));
     await stageOutputs(tmp);
     const clean = await checkCatalogOutputs(tmp);
     expect(clean.every((result) => result.match)).toBe(true);

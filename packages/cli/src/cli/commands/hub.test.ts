@@ -154,8 +154,8 @@ describe("scout hub & hook CLI commands", () => {
 
       const { context, stdout, stderr } = captureContext({ cwd, env });
       await runHubCommand(context, ["runner", "--once", "--json"]);
-      expect(JSON.parse(stdout.join(""))).toEqual({ hubUrl, spaceId, hostLabel, socketPath, once: true });
-      expect(hellos).toContainEqual(expect.objectContaining({ hostId: "host_1", ownerId: "owner_1", hostLabel, spaceId }));
+      expect(JSON.parse(stdout.join(""))).toEqual({ hubUrl, spaceId, hostLabel, socketPath, once: true, commands: [] });
+      expect(hellos).toContainEqual(expect.objectContaining({ hostId: "host_1", ownerId: "owner_1", hostLabel, spaceId, commands: [] }));
       expect(events.map((event) => event.kind)).toEqual(["turn.done", "session.status"]);
       expect(existsSync(socketPath)).toBe(false);
       expect(spoolRetainedUntilAck).toBe(true);

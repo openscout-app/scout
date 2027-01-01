@@ -258,6 +258,7 @@ describe("tail transcript sources", () => {
       makeContext("claude", transcript),
     );
     expect(notice?.kind).toBe("user");
+    expect(notice?.summary).toBe('Background command "Start the studio" completed (exit code 0)');
     expect(notice?.prompt?.harnessOnly).toBe(true);
     expect(notice?.prompt?.parts).toEqual([{
       kind: "notice",
@@ -276,6 +277,7 @@ describe("tail transcript sources", () => {
       }),
       makeContext("claude", transcript),
     );
+    expect(words?.summary).toBe("Make it full width.");
     expect(words?.prompt?.words).toBe("Make it full width.");
     expect(words?.prompt?.parts.map((part) => part.kind)).toEqual(["context", "words"]);
 
@@ -575,6 +577,13 @@ describe("tail transcript sources", () => {
       "context compacted · Earlier work was preserved.",
       "turn cancelled",
     ]);
+    const input = '<notification category="task" type="task.completed">long private output</notification>';
+    const parse = (extra = {}) => KimiSource.parseLine(
+      JSON.stringify({ type: "turn.prompt", time: 5, input, ...extra }), makeContext("kimi", transcript),
+    );
+    expect(parse({ trigger: "notify", origin: { kind: "task", status: "completed" } }))
+      .toMatchObject({ kind: "system", summary: "background task completed" });
+    expect(parse()).toMatchObject({ kind: "user", summary: input });
   });
 
   test("ends Kimi turns from turn.ended and ignores the prompt.completed that follows", () => {
@@ -694,6 +703,28 @@ describe("tail transcript sources", () => {
     const asked = parse("# Files mentioned by the user:\n\n## a.png: /tmp/a.png\n\n## My request for Codex:\nTighten the header.");
     expect(asked?.kind).toBe("user");
     expect(asked?.prompt?.words).toBe("Tighten the header.");
+  });
+
+  test("projects voice before clipping Codex summaries and retains the raw record", () => {
+    const ctx = makeContext("codex", {
+      source: "codex", transcriptPath: "rollout.jsonl", sessionId: "voice", cwd: null,
+      project: "sample", harness: "unattributed", mtimeMs: 1, size: 1,
+    });
+    ctx.state = {};
+    const parse = (type: string, payload: object) => CodexSource.parseLine(JSON.stringify({ type, payload }), ctx);
+    expect(parse("realtime_item", { type: "frame", id: "a", channels: { voice_transcript: { role: "assistant", text: "Ready" } } }))
+      .toMatchObject({ kind: "assistant", summary: "Ready" });
+    const input = "<realtime_delegation><input>Start</input></realtime_delegation>";
+    expect(parse("response_item", { type: "message", role: "user", content: input })).toMatchObject({ kind: "user", summary: "Start" });
+    expect(parse("response_item", { type: "message", role: "assistant", content: "[STATUS] saving" }))
+      .toMatchObject({ kind: "system", summary: "saving" });
+    parse("realtime_item", { type: "bem_item_promoted", turn_id: "t", item_id: "m", presentation: { type: "inline_markdown" } });
+    const text = "[COMPLETE]\n::codex-realtime-inline{}\n**Saved**";
+    const item = { type: "AgentMessage", id: "m", content: [{ text }] };
+    expect(parse("event_msg", { type: "item_completed", item, turn_id: "t" }))
+      .toMatchObject({ kind: "assistant", summary: "**Saved**", raw: { payload: { item } } });
+    const mirror = parse("response_item", { type: "message", role: "assistant", id: "m", content: text });
+    expect(isTailNoiseEvent(mirror!)).toBe(true);
   });
 
   test("shows why a Codex task failed", () => {
@@ -841,7 +872,21 @@ describe("tail transcript sources", () => {
     expect(event?.summary).toBe("res: alpha beta (2 lines)");
   });
 
-  test("discovers and parses Grok event logs without process discovery", () => {
+  test("Grok discovery lets a queued probe run before reaching the last directory", async () => {
+    const root = process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!;
+    const deep = join(root, "d/".repeat(96), "session");
+    mkdirSync(deep, { recursive: true });
+    const path = join(deep, "events.jsonl");
+    const probe = new Promise<void>((resolve) => setImmediate(() => {
+      writeFileSync(path, "{}\n");
+      resolve();
+    }));
+    const transcripts = await GrokSource.discoverTranscripts([]);
+    await probe;
+    expect(transcripts.map((item) => item.transcriptPath)).toEqual([path]);
+  });
+
+  test("discovers and parses Grok event logs without process discovery", async () => {
     const projectDir = join(
       process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
       encodeURIComponent("/Users/you/dev/openscout"),
@@ -880,7 +925,7 @@ describe("tail transcript sources", () => {
       "utf8",
     );
 
-    const transcripts = GrokSource.discoverTranscripts([]);
+    const transcripts = await GrokSource.discoverTranscripts([]);
     expect(transcripts).toHaveLength(1);
     expect(transcripts[0]?.source).toBe("grok");
     expect(transcripts[0]?.cwd).toBe("/Users/you/dev/openscout");
@@ -913,7 +958,7 @@ describe("tail transcript sources", () => {
     expect(phaseEvent?.summary).toBe("phase · tool_execution");
   });
 
-  test("emits a reply-only Grok turn's prompt and reply from updates.jsonl", () => {
+  test("emits a reply-only Grok turn's prompt and reply from updates.jsonl", async () => {
     const sessionId = "019edd6b-reply-only";
     const sessionDir = join(
       process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
@@ -952,7 +997,7 @@ describe("tail transcript sources", () => {
     ].map((line) => JSON.stringify(line));
     writeFileSync(join(sessionDir, "events.jsonl"), lines.join("\n") + "\n", "utf8");
 
-    const transcript = GrokSource.discoverTranscripts([]).find((entry) => entry.sessionId === sessionId);
+    const transcript = (await GrokSource.discoverTranscripts([])).find((entry) => entry.sessionId === sessionId);
     expect(transcript).toBeDefined();
     const ctx = makeContext("grok", transcript!);
     const events = lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })));
@@ -981,6 +1026,22 @@ describe("tail transcript sources", () => {
       chunk(`Replaced ${"x".repeat(2_000)}`),
     ].join("\n") + "\n");
     expect(replyNow()).toStartWith("Replaced");
+
+    const notice = [
+      "<system-reminder>",
+      'Background task "call-example" completed (exit code: 0).',
+      "Description: " + "work".repeat(70),
+      'Use fetch_output("call-example") to see the full output.',
+      "</system-reminder>",
+    ].join("\n");
+    const promptNow = (text: string) => {
+      writeFileSync(updatesPath, update({ sessionUpdate: "user_message_chunk", content: { type: "text", text }, _meta: { promptIndex: 0 } }) + "\n");
+      return lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })))
+        .find((event) => event.kind === "user");
+    };
+    expect(promptNow(notice)).toMatchObject({ summary: "Background task completed (exit code 0)", prompt: { harnessOnly: true } });
+    expect(promptNow("Explain this:\n" + notice)?.prompt).toBeUndefined();
+    expect(promptNow(notice.replace("call-example", "call-other"))?.prompt).toBeUndefined();
   });
 
   test("ends Grok turns with a turn-complete event for each outcome", () => {
@@ -1016,7 +1077,7 @@ describe("tail transcript sources", () => {
     expect(events[1]!.ts).toBe(Date.parse("2026-04-27T15:00:02.000Z"));
   });
 
-  test("enriches Grok shell tool events with commands from updates.jsonl", () => {
+  test("enriches Grok shell tool events with commands from updates.jsonl", async () => {
     const projectDir = join(
       process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
       encodeURIComponent("/Users/you/dev/openscout"),
@@ -1072,7 +1133,7 @@ describe("tail transcript sources", () => {
       "utf8",
     );
 
-    const transcripts = GrokSource.discoverTranscripts([]);
+    const transcripts = await GrokSource.discoverTranscripts([]);
     const transcript = transcripts.find((entry) => entry.sessionId === "019edd6b-shell-enrich");
     expect(transcript).toBeDefined();
 
@@ -1101,7 +1162,7 @@ describe("tail transcript sources", () => {
     expect(completed?.summary).toBe(`Shell · ${shellCommand} · success`);
   });
 
-  test("enriches Grok StrReplace tool events with old/new edit previews", () => {
+  test("enriches Grok StrReplace tool events with old/new edit previews", async () => {
     const projectDir = join(
       process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
       encodeURIComponent("/Users/you/dev/openscout"),
@@ -1161,7 +1222,7 @@ describe("tail transcript sources", () => {
       "utf8",
     );
 
-    const transcripts = GrokSource.discoverTranscripts([]);
+    const transcripts = await GrokSource.discoverTranscripts([]);
     const transcript = transcripts.find((entry) => entry.sessionId === "019edd6b-strreplace-enrich");
     expect(transcript).toBeDefined();
 
@@ -1373,6 +1434,16 @@ describe("tail transcript sources", () => {
     expect(userEvent?.source).toBe("pi");
     expect(userEvent?.kind).toBe("user");
     expect(userEvent?.summary).toBe("pi update");
+    const framed = [
+      "<lattices_instructions>Use the <lattices_state> below.</lattices_instructions>",
+      "<lattices_state>" + "context".repeat(100) + "</lattices_state>",
+      "User request:", "pi update",
+    ].join("\n");
+    const fromWindow = PiSource.parseLine(JSON.stringify({
+      type: "message", message: { role: "user", content: framed },
+    }), makeContext("pi", transcripts[0]!));
+    expect(fromWindow?.summary).toBe("pi update");
+    expect(fromWindow?.prompt?.words).toBe("pi update");
 
     const toolLine = JSON.stringify({
       type: "message",
@@ -2045,4 +2116,70 @@ test("a growing Claude transcript is discovered from what it gained", async () =
   } finally {
     reads.mockRestore();
   }
+});
+
+test("CodexSource projects assistant metadata and automation heartbeats before clipping", () => {
+  const transcript: DiscoveredTranscript = {
+    source: "codex",
+    sessionId: "codex-hb-1",
+    transcriptPath: "/tmp/codex-hb-1.jsonl",
+    cwd: "/tmp/project",
+    project: "project",
+    harness: "scout-managed",
+    mtimeMs: Date.now(),
+    size: 512,
+  };
+  const ctx = makeContext("codex", transcript);
+  const citation = "<oai-mem-citation>\n<citation_entries>\n" + "private".repeat(50) + "\n</citation_entries>\n</oai-mem-citation>";
+  for (const record of [
+    { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done.\n" + citation }] } },
+    { type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage", text: "Done.\n" + citation } } },
+  ]) {
+    const event = CodexSource.parseLine(JSON.stringify(record), ctx);
+    expect(event?.summary).toBe("Done.");
+    expect(event?.raw).toEqual(record);
+  }
+  const longMessage =
+    "Checked all twelve mesh workers and confirmed zero dropped deliveries, zero orphaned cardless sessions, and healthy SQLite write-ahead log checkpoints across the entire rolling window today.";
+  const rawXml = `<heartbeat><automation_id>repo-health-hourly</automation_id><decision>DONT_NOTIFY</decision><message>${longMessage} &amp; clean.</message></heartbeat>`;
+  expect(rawXml.length).toBeGreaterThan(220);
+
+  const responseEvent = CodexSource.parseLine(
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-10-15T12:00:00Z",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: rawXml }],
+      },
+    }),
+    ctx,
+  );
+  expect(responseEvent?.kind).toBe("assistant");
+  expect(responseEvent?.summary).toStartWith("Checked all twelve mesh workers");
+  expect(responseEvent?.summary).not.toContain("<heartbeat>");
+  expect(responseEvent?.summary.length).toBeLessThanOrEqual(200);
+  expect(responseEvent?.heartbeat).toEqual({
+    automationId: "repo-health-hourly",
+    quiet: true,
+  });
+
+  // User turns carrying <heartbeat> examples stay verbatim and never set assistant heartbeat metadata.
+  const userExampleXml = "<heartbeat><automation_id>example</automation_id><decision>DONT_NOTIFY</decision><message>Example prompt</message></heartbeat>";
+  const userEvent = CodexSource.parseLine(
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-10-15T12:01:00Z",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: userExampleXml }],
+      },
+    }),
+    ctx,
+  );
+  expect(userEvent?.kind).toBe("user");
+  expect(userEvent?.summary).toContain("<heartbeat>");
+  expect(userEvent?.heartbeat).toBeUndefined();
 });

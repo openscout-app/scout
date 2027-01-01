@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import { BrokerDeliveryAcceptanceService, validateTaskDelivery } from "./broker-delivery-acceptance-service.js";
 import { createBrokerHttpRouter } from "./broker-http-router.js";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -131,6 +131,30 @@ test("unfinished tasks reject continue; unauthorized follow-ups and cancellation
   await expect(ask({ requesterId: "stranger" })).rejects.toThrow("not authorized");
   await expect(ask({ requesterId: "worker", task: { version: 1, ref: "parent", cancel: true } })).rejects.toThrow("not authorized");
 });
+test.each(["live", "restart", "cancel"])("unconfirmed tmux dispatch accepts only the original late answer (%s)", async mode => {
+  const { h, ask, answer, successors } = await taskFixture();
+  const initial = h.runtime.flightForInvocation("parent")!;
+  await h.lifecycle.recordFlight({ ...initial, state: "waiting", metadata: { ...initial.metadata,
+    dispatchOutcome: { status: "submission_unknown", reason: "dispatch_stalled", method: "tmux", checkedAt: 10 },
+  } });
+  if (mode === "restart") await h.reopen();
+  await h.lifecycle.reconcileStaleWorkingFlights();
+  expect(h.journal.getCurrentFlightForInvocation("parent")?.state).toBe("waiting");
+  if (mode === "cancel") {
+    await ask({ task: { version: 1, ref: "parent", cancel: true } });
+    await expect(answer()).rejects.toThrow("task was cancelled");
+    return;
+  }
+  await answer();
+  await answer();
+  expect(h.journal.getCurrentFlightForInvocation("parent")).toMatchObject({
+    id: initial.id, state: "completed", output: "result",
+    metadata: { completedByBrokerReply: true, dispatchOutcome: { status: "submitted", reason: "broker_reply" } },
+  });
+  expect(successors).toHaveLength(0);
+  expect(Object.values(h.runtime.peek().messages).filter(m => m.replyToMessageId === "ask-parent")).toHaveLength(1);
+});
+
 test("cancel explicitly closes work, reports interruption, and wins against a later final", async () => {
   const f = await taskFixture(); const receipt = await f.ask({ task: { version: 1, ref: "parent", cancel: true } });
   expect(receipt).toMatchObject({ message: { metadata: { workerInterrupted: true } }, flight: { state: "cancelled" } });
@@ -225,6 +249,59 @@ test("old remote task homes fail locally with a capability diagnostic before for
   const { ask, answer } = await taskFixture("running", { taskHomeNodeId: "old-peer" });
   await expect(ask()).rejects.toThrow("ask-reply/1");
   await expect(answer()).rejects.toThrow("ask-reply/1");
+});
+
+describe("a reply to a task whose home is another node", () => {
+  /** This node ran the work; "home" recorded the reply and returns its message. */
+  async function remote(kind: "final" | "blocked" | "progress", extra: Record<string, unknown> = {}, fail = false) {
+    const forwarded: unknown[] = [];
+    const message = { ...reply(0, "final", "home-reply"), createdAt: 999_999, metadata: {
+      completionReply: { invocationId: "parent", flightId: "home-flight", revision: 0, kind, ...extra } } };
+    const f = await taskFixture("running", { taskHomeNodeId: "home" }, undefined, {}, h => ({
+      snapshot: () => ({ ...h.runtime.snapshot(), nodes: { home: { id: "home", capabilities: ["ask-reply/1"] } } }) as any,
+      forward: async (...args: unknown[]) => {
+        forwarded.push(args);
+        if (fail) throw new Error("home unreachable");
+        return { ok: true, message };
+      },
+    }));
+    return { ...f, forwarded, current: () => f.h.journal.getCurrentFlightForInvocation("parent")! };
+  }
+
+  test("a final reply closes the local flight too, so nothing keeps its worker open", async () => {
+    const f = await remote("final");
+    expect(await f.answer()).toMatchObject({ ok: true });
+    expect(f.forwarded).toHaveLength(1);
+    expect(f.current()).toMatchObject({ state: "completed", output: "result", completedAt: 100,
+      metadata: { completedByBrokerReply: true, replyMessageId: "home-reply" } });
+    // The home owns the conversation: no second copy of the reply here.
+    expect(Object.values(f.h.runtime.peek().messages).filter(m => m.replyToMessageId === "ask-parent")).toHaveLength(0);
+  });
+
+  test("a failed reply fails it, a blocked one leaves it waiting, progress leaves it running", async () => {
+    const failed = await remote("final", { outcome: "failed" });
+    await failed.answer({ failed: true });
+    expect(failed.current().state).toBe("failed");
+    const blocked = await remote("blocked", { waitingOn: { kind: "question", summary: "Which one?" } });
+    await blocked.answer();
+    expect(blocked.current()).toMatchObject({ state: "waiting", metadata: { waitingOn: { kind: "question" } } });
+    const progress = await remote("progress");
+    await progress.answer({ progress: true });
+    expect(progress.current().state).toBe("running");
+  });
+
+  test("a reply the home never took leaves the local flight running", async () => {
+    const f = await remote("final", {}, true);
+    await expect(f.answer()).rejects.toThrow("home unreachable");
+    expect(f.current().state).toBe("running");
+  });
+
+  test("a late reply corrects a flight the supervisor gave up on", async () => {
+    const f = await remote("final");
+    await f.h.lifecycle.recordFlight({ ...f.current(), state: "failed", completedAt: 50, metadata: { outcome: "dead", deathCause: "no_progress" } });
+    await f.answer();
+    expect(f.current()).toMatchObject({ state: "completed", metadata: { correctedFrom: "dead" } });
+  });
 });
 
 test("cancel by a superseded placeholder's flight id closes only that placeholder", async () => {
@@ -936,6 +1013,16 @@ test("an answer to a flight waiting on a question or review wakes the worker; a 
   expect(() => followupAudience(invocation, flight("running"))).toThrow("cannot add context to the active turn");
 });
 
+test("a sign-in the harness prompts for holds a live turn; one the agent reported takes an answer", () => {
+  const invocation = { id: "inv-1", targetAgentId: "agent.reviewer", metadata: {} } as never;
+  const flight = (waitingOn: Record<string, unknown>, metadata: Record<string, unknown> = {}) => ({ id: "flt-1", invocationId: "inv-1", state: "waiting",
+    metadata: { waitingOn: { kind: "auth", summary: "Bash: npm login", since: 1, ...waitingOn }, ...metadata } }) as never;
+  expect(followupAudience(invocation, flight({ replyMessageId: "msg-q" }))).toEqual({ notify: ["agent.reviewer"], reason: "thread_reply" });
+  const held = flight({ requestRef: "permission-1" }, { permissionRequestId: "permission-1", permissionSummary: "Bash: npm login", permissionAuth: true });
+  expect(() => followupAudience(invocation, held)).toThrow("The turn is held on permission request permission-1 (Bash: npm login), which only the operator can answer.");
+  expect(() => followupAudience(invocation, held)).toThrow("Queue a separate task");
+});
+
 test("an interim adapter turn end leaves the explicit task open for a later task reply", async () => {
   const { h, answer } = await taskFixture("running", { completion: { mode: "explicit" } });
   await h.lifecycle.recordFlight({
@@ -1007,9 +1094,21 @@ test("continueReady sends a grounded prompt instead of bare Continue unless the 
   expect(custom.successors[0].body).toContain("Successor task:\nShip the migration next.");
 });
 
+test("a refused steer tells the asker how to go on and records no follow-up", async () => {
+  const detail = "Not sent: a Claude stream-json session takes no input during a turn. To run it next as its own task: `scout ask --to worker \"<message>\"`.";
+  const { h, tasks } = await taskFixture("running", {}, undefined, {}, () => ({
+    steer: async () => ({ ok: false, steered: false, reason: "steer_unsupported", detail }),
+  }));
+  await expect(tasks.ask({ requestId: "req-refused", senderId: "operator", body: "Use the beta tag", task: { version: 1, ref: "parent", steer: true } }))
+    .rejects.toThrow(detail);
+  expect(h.runtime.peek().messages[taskMessageId("operator", "req-refused")]).toBeUndefined();
+  expect(h.runtime.flightForInvocation("parent")?.state).toBe("running");
+});
+
 test("ask with ref + steer routes to the mid-turn steer handler without loosening non-steer followupAudience", async () => {
   const { h } = await taskFixture("running");
-  const steered: Array<{ flightId: string; prompt: string }> = [];
+  const steered: Array<{ flightId: string; prompt: string; requester: unknown }> = [];
+  const attribution = { actorId: "operator", rootActorId: "operator", source: "unverified" };
   const tasks = new BrokerTaskService({
     nodeId: "node",
     operatorActorId: "operator",
@@ -1021,8 +1120,8 @@ test("ask with ref + steer routes to the mid-turn steer handler without loosenin
     postMessage: (message) => h.messages.postConversationMessage(message),
     recordFlight: (flight, eligible) => h.lifecycle.recordFlight(flight, eligible),
     accept: async () => { throw new Error("unexpected accept"); },
-    steer: async (_invocation, flight, prompt) => {
-      steered.push({ flightId: flight.id, prompt });
+    steer: async (_invocation, flight, prompt, requester) => {
+      steered.push({ flightId: flight.id, prompt, requester });
       return {
         ok: true,
         steered: true,
@@ -1046,10 +1145,12 @@ test("ask with ref + steer routes to the mid-turn steer handler without loosenin
     senderId: "operator",
     body: "Prioritize the regression test",
     task: { version: 1, ref: "parent", steer: true },
+    invocationMetadata: { attribution },
   });
   expect(receipt.accepted).toBe(true);
-  expect(steered).toEqual([{ flightId: "flight-parent", prompt: "Prioritize the regression test" }]);
+  expect(steered).toEqual([{ flightId: "flight-parent", prompt: "Prioritize the regression test", requester: attribution }]);
   const msg = h.runtime.peek().messages[taskMessageId("operator", "req-steer-1")];
+  expect(msg?.metadata?.taskFollowup).toMatchObject({ steer: true, flightId: "flight-parent" });
   expect(msg?.metadata?.workerSteered).toBe(true);
   expect(msg?.metadata?.steerMethod).toBe("protocol:codex_turn_steer");
 });

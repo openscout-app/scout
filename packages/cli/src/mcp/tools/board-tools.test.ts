@@ -1,3 +1,4 @@
+import { CHECKPOINT_SCHEMA } from "@openscout/protocol";
 import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -5,7 +6,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { BoardCard, BoardListResponse, BoardRead, BoardReadQuery, WorkClaimConflict, WorkClaimRequest, WorkSwarmPlanResponse, WorkTaskCheckpoint } from "@openscout/protocol";
 import { readBoardForTool, registerBoardTools, type BoardToolDeps } from "./board-tools.ts";
 import { codexProfile, describeLocalMcpProfile } from "../local-tool-profile.ts";
-import { registerScoutMcpApps, SCOUT_BOARD_APP_URI } from "../mcp-apps.ts";
+import { registerScoutMcpApps, SCOUT_BOARD_APP_URI, SCOUT_FLIGHT_TAIL_APP_URI } from "../mcp-apps.ts";
 import { createScoutMcpServer } from "../scout-mcp.ts";
 
 const card: BoardCard = {
@@ -140,6 +141,11 @@ test("board_plan posts a single graph and task_checkpoint publishes the caller's
     workId: "work-1", requestId: "review-1", leaseGeneration: 3, status: "review", summary: checkpoint.summary,
     expectedHeadCommit: null, headCommit: checkpoint.headCommit, branch: "topic", contextPaths: checkpoint.contextPaths,
     artifacts: checkpoint.artifacts, reopenFeedbackTargets: true,
+    verification: {
+      schema: CHECKPOINT_SCHEMA, createdAt: 100, assets: [], source: null, note: null, missing: ["base_unknown"],
+      subject: { vcs: "git", objectFormat: "sha1", head: checkpoint.headCommit, base: null, remotes: [], branch: "topic", dirty: false },
+      checks: [{ command: "bun test", cwd: ".", exitCode: 0, revision: checkpoint.headCommit, evidence: "observed", durationMs: 10 }],
+    },
   };
   const receipt = { workId: "work-1", state: "review", checkpoint, claimReleased: true, newlyReadyWorkIds: [], reopenedFeedbackWorkIds: [] };
   const sent: unknown[] = [];
@@ -148,8 +154,13 @@ test("board_plan posts a single graph and task_checkpoint publishes the caller's
     return Response.json(path === "/v1/work/plan" ? planned : receipt);
   }, async client => {
     const result = await client.callTool({ name: "board_plan", arguments: plan });
-    expect(result.structuredContent).toMatchObject(planned);
+    // A runtime that cannot list its hosts still gets the plan its receipt.
+    const [build, check] = planned.tasks;
+    expect(result.structuredContent).toMatchObject({ ...planned, localHost: null, tasks: [
+      { ...build, harness: "codex", model: null, summary: null, host: null }, { ...check, harness: null, model: null, summary: null, host: null },
+    ] });
     expect((result.content as Array<{ text: string }>)[0]!.text).toContain("build (work-1)");
+    expect((await client.callTool({ name: "task_checkpoint", arguments: { ...publish, verification: {} } })).isError).toBe(true);
     const published = await client.callTool({ name: "task_checkpoint", arguments: publish });
     expect(published.isError).not.toBe(true);
     expect(published.structuredContent).toMatchObject(receipt);
@@ -158,6 +169,47 @@ test("board_plan posts a single graph and task_checkpoint publishes the caller's
       { path: "/v1/work/plan", body: { ...plan, ...caller } },
       { path: "/v1/work/checkpoint", body: { ...publish, ...caller } },
     ]);
+  });
+});
+
+test("board_plan says who does each task, its scope and its host, and opens the plan's card", async () => {
+  const request = {
+    title: "Ship", summary: "Import old boards.",
+    tasks: [
+      { key: "design", title: "Design", summary: "Write the spec.", lane: "Workstation.local", harness: "claude", model: "claude-opus-5-6" },
+      { key: "build", title: "Build", lane: "build-host", needs: ["design"] },
+      { key: "docs", title: "Docs", lane: "writing" },
+    ],
+  };
+  const answer: WorkSwarmPlanResponse = {
+    title: "Ship", rootWorkId: "root", parentWorkId: null, deputizeLead: false, readyWorkIds: ["work-1"], backEdges: [],
+    tasks: request.tasks.map((task, i) => ({
+      key: task.key, title: task.title, workId: `work-${i + 1}`, lane: task.lane, stage: null, readiness: "ready", needs: [], unmetNeeds: [], feedsBackTo: [], contextPaths: [],
+    })),
+  };
+  const nodes = [{ id: "workstation-mesh", meshId: "mesh", name: "Workstation" }, { id: "build-host-mesh", meshId: "mesh", name: "Build host" }];
+  const asked: unknown[] = [];
+  const planWorkSwarm = async (body: unknown) => { asked.push(body); return answer; };
+  await withTools({ planWorkSwarm, readHosts: async () => ({ localId: "workstation-mesh", nodes }) }, async client => {
+    const tool = (await client.listTools()).tools.find(entry => entry.name === "board_plan")!;
+    expect((tool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+    const { structuredContent } = await client.callTool({ name: "board_plan", arguments: request });
+    expect(structuredContent).toMatchObject({
+      rootWorkId: "root", summary: "Import old boards.", localHost: "workstation",
+      tasks: [
+        { key: "design", workId: "work-1", lane: "Workstation.local", harness: "claude", model: "claude-opus-5-6", summary: "Write the spec.", host: "workstation" },
+        { key: "build", harness: null, model: null, summary: null, host: "build-host" },
+        { key: "docs", lane: "writing", host: null },
+      ],
+    });
+    expect(asked).toEqual([{ ...request, actorId: "agent.builder" }]);
+  });
+  // The plan is saved by then, so a failed lookup costs only the host names. Codex has no card for it.
+  await withTools({ planWorkSwarm, codex: true, readHosts: async () => { throw new Error("offline"); } }, async client => {
+    expect((await client.listTools()).tools.find(entry => entry.name === "board_plan")!._meta).toBeUndefined();
+    const { structuredContent, isError } = await client.callTool({ name: "board_plan", arguments: request });
+    expect(isError).toBeFalsy();
+    expect(structuredContent).toMatchObject({ localHost: null, tasks: [{ host: null }, { host: null }, { host: null }] });
   });
 });
 
@@ -339,12 +391,25 @@ test("Codex keeps lean handoffs while the directory exposes only the local revie
     });
     await withClient(server, async client => {
       const names = (await client.listTools()).tools.map(t => t.name).sort();
+      const instructions = client.getInstructions() ?? "";
+      if (directory) {
+        expect(instructions).not.toContain("scout work --swarm");
+        expect(instructions).not.toContain("scout-swarm/SKILL.md");
+      } else {
+        expect(instructions).toContain("scout work --swarm");
+        expect(instructions).toContain("scout-swarm/SKILL.md");
+        expect(instructions).not.toContain("work_start");
+      }
+      const checks = (await client.listTools()).tools.find(t => t.name === "checkpoint_review")!;
+      expect(checks.inputSchema.properties).toHaveProperty("workId");
+      expect(checks.inputSchema.properties).not.toHaveProperty("showId");
       const daily = describeLocalMcpProfile("codex", {}).tools;
-      const optional = ["query", "ask", "reply", "wait", "execute"];
+      const optional = ["query", "ask", "reply", "wait", "execute", "task_handoff", "scout_handoff_snapshot", "scout_handoff_act"];
       for (const name of optional) expect(names.includes(name)).toBe(!directory);
       expect(names).toEqual(directory ? daily.filter(name => !optional.includes(name)) : daily);
       expect((await client.listResources()).resources.map(r => r.uri).sort()).toEqual([
-        "ui://scout/board.html", "ui://scout/radar.html", "ui://scout/show-preview.html",
+        "ui://scout/board.html", ...(directory ? [] : ["ui://scout/handoff.html"]),
+        "ui://scout/radar.html", "ui://scout/show-preview.html", "ui://scout/verification.html",
       ]);
       const preview = await client.callTool({ name: "show", arguments: { title: "Review", content: "Draft plan" } });
       expect(preview.structuredContent).toMatchObject({ initialPreview: { content: "Draft plan" } });

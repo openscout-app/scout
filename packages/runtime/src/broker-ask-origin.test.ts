@@ -25,12 +25,20 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
   // A shared transport on the requester must not become the asking session.
   await broker.postJson(source.baseUrl, "/v1/endpoints", { id: "shared-transport", agentId: "operator", nodeId: source.nodeId,
     harness: "bridge", transport: "http", sessionId: "shared-mcp-transport", state: "idle", metadata: {} });
+  let captured: Record<string, unknown> | undefined;
+  const originalFetch = globalThis.fetch;
   async function ask(env: NodeJS.ProcessEnv, body: string, extra: Record<string, unknown> = {}) {
-    const server = createScoutMcpServer({ env, defaultCurrentDirectory: source.controlHome,
+    const server = createScoutMcpServer({ env: { ...env, OPENSCOUT_BROKER_URL: source.baseUrl }, defaultCurrentDirectory: source.controlHome,
       // Production MCP never resolves to the unsigned operator; it names the session's agent.
       dependencies: { resolveSenderId: async () => "origin-test-caller", loadMeshOverview: async () => { throw new Error("not needed"); } } });
     const client = new Client({ name: "origin-test", version: "1" }, { capabilities: {} });
     const [ct, st] = InMemoryTransport.createLinkedPair();
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin !== new URL(source.baseUrl).origin) throw new Error("Unexpected runtime in origin fixture");
+      if (url.pathname === "/v1/deliver" && typeof init?.body === "string") captured = JSON.parse(init.body);
+      return originalFetch(input, init);
+    }) as typeof fetch;
     try {
       await Promise.all([server.connect(st), client.connect(ct)]);
       const receipt = await client.callTool({ name: "ask", arguments: { targetSessionId: mailbox.sessionId, body, replyMode: "none", ...extra } });
@@ -39,20 +47,15 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
       expect(data.ok).toBe(true);
       const state = await broker.readSnapshot<RuntimeSnapshot>(source.baseUrl);
       return state.invocations[data.ids.invocationId]!;
-    } finally { await client.close(); await server.close(); }
+    } finally {
+      globalThis.fetch = originalFetch;
+      await client.close();
+      await server.close();
+    }
   }
-  let captured: Record<string, unknown> | undefined;
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input, init) => {
-    if (String(input).endsWith("/v1/deliver") && typeof init?.body === "string") captured = JSON.parse(init.body);
-    return originalFetch(input, init);
-  }) as typeof fetch;
-  let claimed: RuntimeSnapshot["invocations"][string];
-  try {
-    claimed = await ask({ CODEX_THREAD_ID: "origin-native-thread" }, "claimed caller", {
-      requestId: "origin-http-trace-retry", traceparent: `00-${"a".repeat(32)}-${"b".repeat(16)}-01`,
-    });
-  } finally { globalThis.fetch = originalFetch; }
+  const claimed = await ask({ CODEX_THREAD_ID: "origin-native-thread" }, "claimed caller", {
+    requestId: "origin-http-trace-retry", traceparent: `00-${"a".repeat(32)}-${"b".repeat(16)}-01`,
+  });
   expect(captured).toBeDefined();
   const { traceparent: _correlation, ...command } = captured!;
   const acceptedSnapshot = await broker.readSnapshot<RuntimeSnapshot>(source.baseUrl);

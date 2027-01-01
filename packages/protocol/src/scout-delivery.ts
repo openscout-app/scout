@@ -116,11 +116,12 @@ export interface ScoutSessionInputReceipt {
   sessionId: ScoutId;
   harness: "claude" | "codex" | "antigravity";
   /** "lattices" is the old name of "scout-computer", kept so older receipts still parse. */
-  via: "codex-daemon" | "herdr" | "orca" | "tmux" | "rex" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "lattices" | "scout-app";
+  via: "codex-daemon" | "codex-queue" | "antigravity-app" | "herdr" | "orca" | "tmux" | "rex" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "lattices" | "scout-app";
   location: string;
 }
 
 export interface ScoutDeliverRequest {
+  runContract?: import("./run-contract.js").AskRunContractInput;
   task?: import("./tasks.js").ScoutTaskAsk;
   image?: import("./attachments.js").AttachmentUpload;
   /** Pictures for `task.decision`, indexed by each option's `picture.image`. */

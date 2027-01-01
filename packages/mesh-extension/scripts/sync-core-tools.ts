@@ -17,6 +17,11 @@ function strict(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(strict);
   if (value && typeof value === "object") {
     const result = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, strict(item)])) as Record<string, unknown>;
+    // Match the portable catalog's nullable union form across Zod versions.
+    if (Array.isArray(result.type) && !Object.hasOwn(result, "anyOf")) {
+      result.anyOf = result.type.map(type => ({ type }));
+      delete result.type;
+    }
     if (result.type === "object" && !Object.hasOwn(result, "additionalProperties")) result.additionalProperties = false;
     return result;
   }
@@ -47,7 +52,7 @@ try {
     const drift = entry.description !== description || JSON.stringify(canonical(next)) !== JSON.stringify(canonical(entry.inputSchema));
     if (drift) { entry.description = description; entry.inputSchema = next; changed.push(entry.name); }
   }
-  writeFileSync(path, `${JSON.stringify(catalog, null, 2)}\n`);
+  if (changed.length) writeFileSync(path, `${JSON.stringify(catalog, null, 2)}\n`);
   console.log(changed.length ? `updated: ${changed.join(", ")}` : "catalog already current");
 } finally {
   await client.close();

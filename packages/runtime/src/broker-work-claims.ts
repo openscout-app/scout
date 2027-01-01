@@ -9,6 +9,7 @@
  */
 import {
   WORK_CLAIM_METADATA_KEY,
+  WORK_HANDOFF_METADATA_KEY,
   WORK_SWARM_ATTEMPTS_METADATA_KEY,
   WORK_SWARM_CHECKPOINTS_METADATA_KEY,
   WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY,
@@ -20,6 +21,8 @@ import {
   isWorkItemTerminalState,
   workClaimOf,
   workClaimStatus,
+  workHandoffLapse,
+  workHandoffOf,
   workTaskAttemptsOf,
   workTaskCheckpointsOf,
   type CollaborationEvent,
@@ -148,6 +151,10 @@ export function applyWorkClaim(
 ): { record: WorkItemRecord; claim: WorkClaim; renewed: boolean } {
   if (isWorkItemTerminalState(record.state)) {
     throw workClaimConflict("work_claim_closed", record, `Claim refused: ${record.id} is ${record.state}.`, "Reopen it first, or claim open work.", now);
+  }
+  if (record.runContract && record.runContract.writer.ownerId !== input.actorId) {
+    throw workClaimConflict("work_claim_owner_mismatch", record, "Only the contracted writer may claim this item.",
+      `Publish the checkpoint as ${record.runContract.writer.ownerId}.`, now);
   }
   if (input.expectedOwnerId !== undefined && (record.ownerId ?? null) !== (input.expectedOwnerId ?? null)) {
     throw workClaimConflict(
@@ -367,7 +374,18 @@ export function dropClaimWhenTerminal<T extends CollaborationRecord>(record: T):
   return { ...record, metadata };
 }
 
-const swarmMetadataKeys = [
+/** Keep a lapsed offer closed even if a later write restores the prior owner or reopens the task. */
+export function invalidateLapsedOffer<T extends CollaborationRecord>(record: T): T {
+  if (record.kind !== "work_item") return record;
+  const handoff = workHandoffOf(record);
+  if (!handoff || handoff.offer.invalidated || !workHandoffLapse(record, handoff.offer)) return record;
+  const next = { ...handoff, offer: { ...handoff.offer, invalidated: true as const } };
+  return { ...record, metadata: { ...record.metadata, [WORK_HANDOFF_METADATA_KEY]: next } };
+}
+
+/** Runtime-owned state a client write can neither set nor erase. */
+const runtimeKeptMetadataKeys = [
+  WORK_HANDOFF_METADATA_KEY,
   WORK_SWARM_ROOT_METADATA_KEY, WORK_SWARM_NODE_METADATA_KEY,
   WORK_SWARM_ATTEMPTS_METADATA_KEY, WORK_SWARM_CHECKPOINTS_METADATA_KEY,
   WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY,
@@ -410,13 +428,13 @@ export function reconcileWorkClaimOnWrite(
   const incomingGeneration = incoming.metadata?.[WORK_CLAIM_GENERATION_METADATA_KEY];
   if (
     !claim
-    && swarmMetadataKeys.every(key => incoming.metadata?.[key] === existing?.metadata?.[key])
+    && runtimeKeptMetadataKeys.every(key => incoming.metadata?.[key] === existing?.metadata?.[key])
     && !(incoming.metadata && WORK_CLAIM_METADATA_KEY in incoming.metadata)
     && (generation === 0 ? incomingGeneration === undefined : incomingGeneration === generation)
-  ) return incoming;
+  ) return invalidateLapsedOffer(incoming);
   const metadata = { ...(incoming.metadata ?? {}) };
-  // A stale client must not erase dependencies, lease history or published heads.
-  for (const key of swarmMetadataKeys) {
+  // A stale client must not erase an offer, dependencies, lease history or published heads.
+  for (const key of runtimeKeptMetadataKeys) {
     const value = existing?.metadata?.[key];
     if (value === undefined) delete metadata[key];
     else metadata[key] = value;
@@ -425,5 +443,5 @@ export function reconcileWorkClaimOnWrite(
   else delete metadata[WORK_CLAIM_GENERATION_METADATA_KEY];
   if (claim) metadata[WORK_CLAIM_METADATA_KEY] = claim;
   else delete metadata[WORK_CLAIM_METADATA_KEY];
-  return dropClaimWhenTerminal({ ...incoming, metadata });
+  return invalidateLapsedOffer(dropClaimWhenTerminal({ ...incoming, metadata }));
 }

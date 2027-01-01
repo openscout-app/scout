@@ -48,11 +48,12 @@ describe("Scout Desktop identity", () => {
       "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk",
     );
     expect(helpers.computer).toBe("/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app");
+    expect(helpers.computerAgent).toBe("/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app");
     expect(helpers.computerExecutable).toBe(
       "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/MacOS/ScoutComputer",
     );
     expect(helpers.computerAgentExecutable).toBe(
-      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent",
+      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/MacOS/ScoutComputerAgent",
     );
     expect(SCOUT_COMPUTER_LAUNCHD_LABEL).toBe("app.openscout.scout.computer");
   });
@@ -157,6 +158,7 @@ describe("classifyScoutProcessCommand", () => {
     ["/Users/First Last/dist/Scout Desk.app/Contents/MacOS/scout-desk", "desk"],
     [`${app}/Contents/Library/LoginItems/ScoutCompanion.app/Contents/MacOS/scout-desk`, "desk"],
     [`${app}/Contents/Library/LoginItems/ScoutComputer.app/Contents/MacOS/ScoutComputer`, "computer"],
+    [`${app}/Contents/Library/LoginItems/ScoutComputer.app/Contents/MacOS/ScoutComputerAgent agent --launchd`, "computer-agent"],
     [`${app}/Contents/Library/LoginItems/ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent agent --launchd`, "computer-agent"],
     [`${app}/Contents/Library/LoginItems/ScoutMenu.app/Contents/MacOS/ScoutMenu`, "retired-menu"],
     ["/Applications/ScoutMenu.app/Contents/MacOS/ScoutMenu", "retired-menu"],

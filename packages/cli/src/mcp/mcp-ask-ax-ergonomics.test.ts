@@ -1,3 +1,4 @@
+import { testRunContract } from "../test-run-contract.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,6 +88,52 @@ async function connectMcp(
     },
   };
 }
+
+test("MCP ask and work_start reject invalid contracts before dispatch and forward valid contracts", async () => {
+  const sent: unknown[] = [];
+  const { client, close } = await connectMcp({
+    scoutAskHandler: async command => {
+      sent.push(command);
+      return { ok: true, state: "queued", ids: { flightId: "flt", workId: "work" }, delivery: "none" };
+    },
+    startWorkPlan: async (_url, spec) => {
+      sent.push(spec);
+      return { workers: [], topology: { kind: "swarm" }, workId: "root", mode: "panel" } as never;
+    },
+  });
+  try {
+    for (const name of ["ask", "work_start"]) {
+      const contract = testRunContract();
+      const payload = name === "ask" ? { to: "id:agent-1", body: "Check" } : { brief: "Check" };
+      const invoke = (runContract: unknown) => client.callTool({ name, arguments: { ...payload, runContract } });
+      const count = sent.length;
+      expect((await invoke({ ...contract, doneWhen: [] })).isError).toBe(true);
+      expect(sent).toHaveLength(count);
+      expect((await invoke(contract)).isError).toBeFalsy();
+      expect(sent.at(-1)).toMatchObject({ runContract: contract });
+    }
+  } finally { await close(); }
+});
+
+test("MCP work_start takes a watcher setup by name or with changes, and shows it in the preview", async () => {
+  const sent: Array<{ watch?: unknown }> = [];
+  const { client, close } = await connectMcp({
+    startWorkPlan: async (_url, spec) => {
+      sent.push(spec);
+      return {
+        workers: [], topology: { kind: "swarm" }, workId: "root", mode: "panel", dryRun: true,
+        watch: { setup: "design", every: "4h", runtime: "claude/opus", session: "fresh", executionMode: "work", paths: [], anchors: ["STORY.md"], assignmentId: null },
+      } as never;
+    },
+  });
+  try {
+    await client.callTool({ name: "work_start", arguments: { brief: "Ship", watch: "watcher", dryRun: true } });
+    const watch = { setup: "design", every: "4h", anchors: ["STORY.md"] };
+    const result = await client.callTool({ name: "work_start", arguments: { brief: "Ship", watch, dryRun: true } });
+    expect(sent.map((spec) => spec.watch)).toEqual(["watcher", watch]);
+    expect(JSON.stringify(result.content)).toContain("design · every 4h · claude/opus");
+  } finally { await close(); }
+});
 
 describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => {
   test("MCP ask and reply accept absolute promptFile paths outside repo (e.g. scratch/tmp) with 200-line briefs", async () => {
@@ -1131,5 +1178,58 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       await close();
     }
     expect(fallbackLaunches).toBe(0);
+  });
+
+  test("MCP wait enables returnOnWaiting and surfaces waitingOn details with pending status", async () => {
+    const dir = makeTempDir();
+    let observedReturnOnWaiting: boolean | undefined;
+    const waitingOn = {
+      kind: "auth" as const,
+      summary: "Bash: gh auth login",
+      requestRef: "permission-auth-9",
+      actionUrl: "https://github.com/login/device",
+      since: 12345,
+    };
+    const { client, close } = await connectMcp(
+      {
+        waitForFlight: async (_baseUrl, flightId, options) => {
+          observedReturnOnWaiting = options?.returnOnWaiting;
+          return {
+            id: flightId,
+            invocationId: "inv-wait-mcp",
+            requesterId: "operator.main",
+            targetAgentId: "claude.main",
+            state: "waiting",
+            summary: "Waiting on sign-in: Bash: gh auth login",
+            waitingOn,
+            metadata: { waitingOn, permissionRequestId: "permission-auth-9", permissionVersion: "v-3", permissionSummary: waitingOn.summary,
+              permissionDecisions: ["once", "deny"], permissionAuth: true, permissionActionUrl: waitingOn.actionUrl },
+          };
+        },
+        getFlight: async () => null,
+      },
+      { defaultCurrentDirectory: dir },
+    );
+    try {
+      const waitRes = await client.callTool({
+        name: "wait",
+        arguments: { flightId: "flt-wait-mcp", timeoutSeconds: 5 },
+      });
+      expect(waitRes.isError).toBeFalsy();
+      expect(observedReturnOnWaiting).toBe(true);
+      const sc = waitRes.structuredContent as Record<string, unknown>;
+      expect(sc.waitStatus).toBe("pending");
+      expect(sc.terminal).toBe(false);
+      expect((sc.flight as Record<string, unknown>).waitingOn).toEqual(waitingOn);
+      expect(sc.pendingPermission).toEqual({ requestId: "permission-auth-9", version: "v-3", summary: "Bash: gh auth login",
+        decisions: ["once", "deny"], auth: true, actionUrl: "https://github.com/login/device" });
+      const text = (waitRes.content as Array<{ text?: string }>)[0]?.text ?? "";
+      expect(text).toContain("is waiting on auth. Sign-in needed.");
+      expect(text).toContain("scout permissions decide permission-auth-9 --version v-3 --decision <once|deny>");
+      expect(text).toContain("`decision_read` with id permission-auth-9");
+      expect(text).toContain("https://github.com/login/device");
+    } finally {
+      await close();
+    }
   });
 });

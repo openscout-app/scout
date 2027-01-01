@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ANTIGRAVITY_APP_SOCKET_SCHEMA,
   AgentApiDeliverer,
   DeliveredStateStore,
   MAX_EXCERPT_CHARS,
@@ -11,7 +13,9 @@ import {
   flushPendingDeliveries,
   matchEventNotifications,
   processControlEvent,
+  resolveAgentApiCommand,
   sanitizeExecError,
+  serveAntigravityAppSocket,
 } from "./bridge.mjs";
 
 const AGY_CONV = "4037239e-e55f-40ee-9907-186ccc921940";
@@ -730,6 +734,131 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
       expect(r1[0]).toMatchObject({ status: "delivered", routedToFallback: true, deliveredTo: ROOT_A });
       expect(r2[0]).toMatchObject({ status: "in_flight" });
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("serveAntigravityAppSocket (delivery-only sidecar bridge)", () => {
+  test("binds 0600 Unix socket, steers via --as-user by default, falls back to agentapi new-conversation, and refuses state interrogation", async () => {
+    const dir = mkdtempSync(join("/tmp", "agy-bridge-"));
+    const calls: string[][] = [];
+    const deliverer = new AgentApiDeliverer({
+      bin: "/mock/agentapi",
+      retryDelaysMs: [],
+      exec: async (_bin: string, args: string[]) => {
+        if (args[0] === "send-message" && args.includes("--as-user") && args.some((a) => a.startsWith("--title"))) {
+          const err = new Error("--title cannot be used with --as-user") as Error & { code?: number };
+          err.code = 1;
+          throw err;
+        }
+        calls.push(args);
+        if (args[0] === "new-conversation") {
+          return { stdout: `Created conversation ${AGY_CONV}\n`, stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const sendReq = (socketPath: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      new Promise((resolve, reject) => {
+        const client = createConnection(socketPath);
+        let buf = "";
+        client.setEncoding("utf8");
+        client.on("connect", () => {
+          client.write(`${JSON.stringify(payload)}\n`);
+        });
+        client.on("data", (chunk: string) => {
+          buf += chunk;
+          const nl = buf.indexOf("\n");
+          if (nl >= 0) {
+            client.destroy();
+            resolve(JSON.parse(buf.slice(0, nl)));
+          }
+        });
+        client.on("error", reject);
+      });
+
+    const server = await serveAntigravityAppSocket({
+      deliverer,
+      socketDir: dir,
+      pid: 4321,
+      ppid: 1234,
+      env: {},
+    });
+
+    try {
+      expect(statSync(server.path).mode & 0o777).toBe(0o600);
+
+      const ping = await sendReq(server.path, {
+        schema: ANTIGRAVITY_APP_SOCKET_SCHEMA,
+        op: "ping",
+      });
+      expect(ping).toMatchObject({ ok: true, pid: 4321, ppid: 1234, hasAgentApi: true });
+
+      const delivered = await sendReq(server.path, {
+        schema: ANTIGRAVITY_APP_SOCKET_SCHEMA,
+        op: "deliver",
+        sessionId: AGY_CONV,
+        body: "Steer immediately",
+      });
+      expect(delivered).toEqual({ ok: true, sessionId: AGY_CONV });
+      expect(calls[0]).toEqual([
+        "send-message",
+        "--as-user",
+        AGY_CONV,
+        "Steer immediately",
+      ]);
+
+      const deliveredAsNotification = await sendReq(server.path, {
+        schema: ANTIGRAVITY_APP_SOCKET_SCHEMA,
+        op: "deliver",
+        sessionId: AGY_CONV,
+        title: "Scout Notice",
+        asUser: false,
+        body: "Background FYI",
+      });
+      expect(deliveredAsNotification).toEqual({ ok: true, sessionId: AGY_CONV });
+      expect(calls[1]).toEqual([
+        "send-message",
+        "--title=Scout Notice",
+        AGY_CONV,
+        "Background FYI",
+      ]);
+
+      const created = await sendReq(server.path, {
+        schema: ANTIGRAVITY_APP_SOCKET_SCHEMA,
+        op: "create",
+        title: "Pairing Review",
+        model: "pro",
+        prompt: "Review diff",
+      });
+      expect(created).toEqual({ ok: true, sessionId: AGY_CONV });
+      expect(calls[2]).toEqual([
+        "new-conversation",
+        "--model=pro",
+        "--title=Pairing Review",
+        "Review diff",
+      ]);
+
+      expect(
+        resolveAgentApiCommand({
+          ANTIGRAVITY_AGENTAPI_EXE: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+        }),
+      ).toEqual({
+        bin: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+        prefixArgs: ["agentapi"],
+      });
+
+      const refused = await sendReq(server.path, {
+        schema: ANTIGRAVITY_APP_SOCKET_SCHEMA,
+        op: "lookup",
+        sessionId: AGY_CONV,
+      });
+      expect(refused).toMatchObject({ ok: false, code: "unsupported_op" });
+    } finally {
+      await server.close();
+      expect(existsSync(server.path)).toBe(false);
       rmSync(dir, { recursive: true, force: true });
     }
   });

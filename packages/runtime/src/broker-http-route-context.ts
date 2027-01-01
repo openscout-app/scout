@@ -24,6 +24,7 @@ import {
 } from "./broker-attribution.js";
 import { BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { ExecuteRegistry } from "./execute-operations.js";
+import { createHandoffExecuteOperations } from "./execute-handoff-operations.js";
 import { createProfileExecuteOperations } from "./execute-profile-operations.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { json } from "./broker-http-helpers.js";
@@ -51,6 +52,7 @@ export function createBrokerRouteServices(deps: BrokerHttpRouterDeps) {
     getHarnessTopologySnapshot,
     getTailDiscovery,
     readTailSessionUsage,
+    fileStream,
     proxyRemoteTailRecent,
     nudgeHarnessTopologyScan,
     deliveryHttpService,
@@ -101,7 +103,10 @@ export function createBrokerRouteServices(deps: BrokerHttpRouterDeps) {
   } = deps;
 
   const requestReceipts = deps.requestReceipts ?? new BrokerRequestReceipts();
-  const executeRegistry = deps.executeRegistry ?? new ExecuteRegistry(createProfileExecuteOperations());
+  const executeRegistry = deps.executeRegistry ?? new ExecuteRegistry([
+    ...createProfileExecuteOperations(),
+    ...(deps.workHandoffs ? createHandoffExecuteOperations(deps.workHandoffs) : []),
+  ]);
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
@@ -118,7 +123,11 @@ export function createBrokerRouteServices(deps: BrokerHttpRouterDeps) {
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,
     nameSessions: sessionNameService ? (inventory) => sessionNameService.applyToObservedInventory(inventory) : undefined,
     readWorkspaceFootprint: deps.readObservedSessionWorkspaceFootprint,
+    defaultMaxAgeSeconds: deps.defaultRadarMaxAgeSeconds,
     attributionStore,
+    pendingPermissionsForSession: deps.permissionService
+      ? (sessionId) => deps.permissionService!.listPending().filter((perm) => perm.sessionId === sessionId)
+      : undefined,
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
@@ -190,6 +199,7 @@ export function createBrokerRouteServices(deps: BrokerHttpRouterDeps) {
     getHarnessTopologySnapshot,
     getTailDiscovery,
     readTailSessionUsage,
+    fileStream,
     proxyRemoteTailRecent,
     nudgeHarnessTopologyScan,
     deliveryHttpService,

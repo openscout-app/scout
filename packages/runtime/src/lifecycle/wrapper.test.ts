@@ -137,6 +137,7 @@ test("Phase 2: PostToolUse fast-path claims synchronous steer/stop only when sig
   await chmod(script, 0o755);
 
   const claimCalls: string[] = [];
+  let hooksStarted = 0, telemetrySent = 0;
   let claimPayload: Record<string, unknown> = {
     hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Steer to iPad fix" },
   };
@@ -151,11 +152,12 @@ test("Phase 2: PostToolUse fast-path claims synchronous steer/stop only when sig
         return;
       }
       res.statusCode = 204;
-      res.end();
+      res.end(() => { telemetrySent++; });
     });
   });
 
   const runPoint = (point: string, input: string) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+    hooksStarted++;
     const child = spawn(script, ["claude", point], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
     let out = "", err = "";
     child.stdout.on("data", (c) => { out += c; });
@@ -195,7 +197,14 @@ test("Phase 2: PostToolUse fast-path claims synchronous steer/stop only when sig
     expect(await runPoint("Stop", '{"session_id":"sess-42"}')).toEqual({ code: 0, out: "", err: "" });
     expect(claimCalls).toHaveLength(2);
   } finally {
+    // Each hook exits before its background POST. Closing early makes the
+    // last sender recreate the spool in the directory we just removed.
+    const until = Date.now() + 2_000;
+    while (telemetrySent < hooksStarted && Date.now() < until) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
     server.close();
     await rm(dir, { recursive: true, force: true });
   }
+  expect(telemetrySent).toBe(hooksStarted);
 });

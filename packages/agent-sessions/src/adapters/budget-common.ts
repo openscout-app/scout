@@ -164,7 +164,10 @@ function buildUsageObservation(
     billingMode: mode === "subscription" || mode === "api" || mode === "unknown" ? mode : undefined,
   });
   const subscription = estimate.billingMode === "subscription";
-  const turnId = stringValue(raw.turnId) ?? stringValue(providerMeta?.usageTurnId) ?? stringValue(acp?.usageTurnId);
+  // observeUsage is a lifetime view even if a previous turn id survives.
+  const turnId = reported
+    ? stringValue(reported.turnId) ?? stringValue(providerMeta?.usageTurnId) ?? stringValue(acp?.usageTurnId)
+    : undefined;
   return {
     source: turnId ? "provider_reported" : "provider_session_snapshot",
     turnId,

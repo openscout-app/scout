@@ -16,6 +16,8 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
   // download commands only restart the web server, never the broker. Signing
   // in only talks to the download host.
   if (command === "web" || command === "auth") return false;
+  // Reporting or choosing the web server must not restart the runtime it describes.
+  if (command === "server" && (args[0] === "status" || args[0] === "use")) return false;
   // Preview and manage existing cards against the selected runtime, never restart it to add support.
   if (command === "show" && args.some(arg => arg === "--remove" || arg === "--restore" || arg === "--dry-run")) return false;
   // A one-shot prompt runs a harness CLI directly; it only reads quota gauges.

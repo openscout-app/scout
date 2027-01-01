@@ -1,13 +1,16 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
-  CHAT_SUMMARY_KINDS, CHAT_SUMMARY_MAX_LIMIT, COORDINATION_AUTHORITY, COORDINATION_REACH, COORDINATION_SOURCES, WORK_LENSES,
+  AGENT_ROSTER_MAX_LIMIT, CHAT_SUMMARY_KINDS, CHAT_SUMMARY_MAX_LIMIT, COORDINATION_AUTHORITY, COORDINATION_REACH, COORDINATION_SOURCES, WORK_LENSES,
   type ChatSummaryKind, type CoordinationBase, type CoordinationHead, type CoordinationMapNode, type CoordinationPage, type WorkCounts,
 } from "@openscout/protocol";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { workMigrationPhase } from "../sqlite-store.js";
 import { writeSsePayload } from "../sse-wire.js";
 import { transportPrincipal } from "../transport-principal.js";
+import { AgentRosterCursorError, AgentRosterTooLarge, readAgentRoster } from "./agent-roster.js";
 import { ChatSummaries, ChatSummaryTooLarge } from "./chat-summary.js";
+import { HeadFeed } from "./head-feed.js";
+import { installAuxiliaryHeads, readAuxiliaryHead, type AuxiliaryHead } from "./auxiliary-head.js";
 import { LiveSet } from "./live-set.js";
 import {
   chatSurface, digest, inboxSurface, rowBase, versioned, workSurface,
@@ -75,6 +78,16 @@ function summaryQuery(params: URLSearchParams) {
   return { kind: kind as ChatSummaryKind | undefined, limit: Number(limit), readers: ids };
 }
 
+/** `agents`: `limit`, and `after`, the `next` of the page before. */
+function rosterQuery(params: URLSearchParams) {
+  const { after, limit = String(AGENT_ROSTER_MAX_LIMIT), ...rest } = Object.fromEntries(params);
+  if (Object.keys(rest).length || [...params.keys()].length !== new Set(params.keys()).size
+      || !/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > AGENT_ROSTER_MAX_LIMIT || (after?.length ?? 0) > 4_096) {
+    throw new ReadError(400, "invalid_filter");
+  }
+  return { limit: Number(limit), cursor: after };
+}
+
 function reply(res: RuntimeHttpResponseLike, status: number, body: unknown) {
   replyText(res, status, JSON.stringify(body));
 }
@@ -125,31 +138,51 @@ export class CoordinationReads {
   /** Open work, live flights and open questions, brought to each head from what changed. */
   private readonly live: LiveSet;
   private readonly summaries: ChatSummaries;
+  private readonly heads: HeadFeed;
+  private readonly auxiliary: HeadFeed<AuxiliaryHead>;
   private readonly beats = new Set<Beat>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private pulsing = false;
 
   constructor(private readonly input: Inputs, private readonly now = Date.now) {
     installJournal(input);
+    installAuxiliaryHeads(input);
+    // Match the previous 15 s reconciliation for silent writes. The server
+    // samples only two counters and, after work cutover, the primary head.
+    this.auxiliary = new HeadFeed<AuxiliaryHead>(
+      changed => input.subscribe?.(changed, "auxiliary") ?? (() => {}),
+      () => readAuxiliaryHead(input, this.epoch), now, 15_000,
+    );
     this.live = new LiveSet(input);
     this.summaries = new ChatSummaries(input.reader);
+    this.heads = new HeadFeed(input.subscribe, (prior) => {
+      const seen = this.observe();
+      if (prior && prior.auxSeq === seen.auxSeq && prior.mirrorSeq === seen.mirrorSeq
+          && prior.volatileSeq === seen.volatileSeq) return prior;
+      return this.head(seen);
+    }, now);
   }
 
-  private head(): CoordinationHead {
-    const { reader, mirror, db } = this.input;
-    const { schemaVersion: _, ...spine } = reader.head();
+  private observe() {
+    const { mirror, db } = this.input;
     const auxSeq = db.query<{ n: number }>("SELECT COALESCE(MAX(aux_seq),0) AS n FROM coord_change").get()!.n;
     const peers = [...this.input.peers()].sort();
     const volatile = digest([this.input.approvals().map(a => [a.approvalId, a.expiresAt]),
-      peers.map(node => mirror.readCursor(node)?.synced)]);
+      peers.map(node => [node, mirror.readCursor(node)?.synced])]);
     if (volatile !== this.volatileDigest || this.now() >= this.expires) {
       this.volatileDigest = volatile;
       this.expires = Infinity;
       this.volatileSeq++;
     }
+    return { peers, mirrorSeq: mirror.mirrorHead(), auxSeq, volatileSeq: this.volatileSeq };
+  }
+
+  private head({ peers, ...seen } = this.observe()): CoordinationHead {
+    const { reader } = this.input;
+    const { schemaVersion: _, ...spine } = reader.head();
     const viewEpoch = digest([this.epoch, reader.visibilityEpoch(), this.input.operator, peers,
       reader.readInternal(workMigrationPhase) === "spine_authoritative"]);
-    return { ...spine, mirrorSeq: mirror.mirrorHead(), auxSeq, viewEpoch, volatileSeq: this.volatileSeq };
+    return { ...spine, ...seen, viewEpoch };
   }
 
   private evict(surface: Surface) {
@@ -357,6 +390,17 @@ export class CoordinationReads {
       if (path === "chats" && url.searchParams.get("view") === "summary") {
         return reply(res, 200, this.summaries.page({ now: this.now(), ...summaryQuery(url.searchParams) }));
       }
+      if (path === "agents") {
+        return reply(res, 200, readAgentRoster(this.input.reader, { now: this.now(), ...rosterQuery(url.searchParams) }));
+      }
+      // Local, whole-head observations are complete replacements. Filtered
+      // subscribers use the resumable changes stream and its scoped cursors.
+      const live = url.searchParams.get("live");
+      if (path === "head" && (live === "1" || live === "auxiliary")) {
+        if (url.searchParams.size !== 1) throw new ReadError(400, "invalid_filter");
+        if (restricted()) throw new ReadError(403, "access_revoked");
+        return (live === "auxiliary" ? this.auxiliary : this.heads).open(res, restricted);
+      }
       const params = query(path, url.searchParams);
       const scopeFilters = Object.fromEntries(Object.entries(params).filter(([k]) => scopes.includes(k)));
       const scope = digest([principal, scopeFilters]);
@@ -377,7 +421,8 @@ export class CoordinationReads {
       if (path === "head") reply(res, 200, { head, resume: this.seal("resume", point) });
       else replyText(res, 200, this.page(path, params, digest(principal), point));
     } catch (error) {
-      if (error instanceof ChatSummaryTooLarge) return reply(res, 413, { error: "narrow_filters" });
+      if (error instanceof AgentRosterCursorError) return reply(res, 400, { error: "invalid_cursor" });
+      if (error instanceof ChatSummaryTooLarge || error instanceof AgentRosterTooLarge) return reply(res, 413, { error: "narrow_filters" });
       if (error instanceof ReadError) return reply(res, error.status, { error: error.message, detail: "Reload from coordination head." });
       return reply(res, 503, { error: "coordination_unavailable" });
     }

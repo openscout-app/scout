@@ -227,4 +227,41 @@ describe("an ask that moves to another flight", () => {
     const result = await waitForScoutInvocation(BROKER, "inv-ask", { timeoutSeconds: 5 });
     expect(result.flight).toMatchObject({ id: "flt-a", output: "The reply." });
   });
+
+  test("returns when a flight waits, with the request that unblocks it", async () => {
+    const authWaitingOn = {
+      kind: "auth" as const,
+      summary: "Sign-in required: gh auth login",
+      requestRef: "permission-auth-1",
+      actionUrl: "https://github.com/login/device",
+      since: 12345,
+    };
+    serve({
+      records: [flight("flt-auth", "running")],
+      current: "flt-auth",
+      updates: [{
+        flight: flight("flt-auth", "waiting", {
+          summary: authWaitingOn.summary,
+          waitingOn: authWaitingOn,
+          metadata: {
+            waitingOn: authWaitingOn, permissionRequestId: "permission-auth-1", permissionVersion: "v-7", permissionSummary: authWaitingOn.summary,
+            permissionDecisions: ["once", "deny"], permissionAuth: true, permissionActionUrl: authWaitingOn.actionUrl,
+          },
+        }),
+      }],
+    });
+    const waitResult = await runWait("flt-auth", "--timeout", "5");
+    expect(waitResult).toMatchObject({
+      timedOut: false,
+      flight: { id: "flt-auth", state: "waiting", waitingOn: authWaitingOn },
+      pendingPermission: { requestId: "permission-auth-1", version: "v-7", decisions: ["once", "deny"], auth: true, actionUrl: authWaitingOn.actionUrl },
+    });
+    expect(waitResult.nextAction).toContain("scout permissions decide permission-auth-1 --version v-7 --decision <once|deny>");
+    expect(waitResult.nextAction).toContain("Then run `scout wait inv-ask");
+    expect(waitResult.nextAction).toContain("https://github.com/login/device");
+
+    const rendered = renderWaitCommandResult(waitResult);
+    expect(rendered).toContain("Waiting on: auth (permission-auth-1) — Sign-in required: gh auth login");
+    expect(rendered).toContain("Action URL: https://github.com/login/device");
+  });
 });

@@ -110,7 +110,10 @@ export function summarizeAgentDirectory(
     if (
       agentId === SCOUT_BROKER_OPERATOR_ID
       || BUILT_IN_AGENT_DEFINITION_IDS.has(definitionId)
-      || agent.metadata?.retiredFromFleet === true || agent.metadata?.staleLocalRegistration === true
+      || agent.metadata?.retiredFromFleet === true
+      || agent.metadata?.staleLocalRegistration === true
+      || typeof agent.metadata?.inactiveAt === "number"
+      || typeof agent.metadata?.archivedAt === "number"
     ) hidden.add(agentId);
   }
   const listed = (agentId: string | undefined): agentId is string => Boolean(agentId)

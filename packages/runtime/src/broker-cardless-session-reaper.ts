@@ -1,4 +1,4 @@
-import type { AgentEndpoint, FlightRecord } from "@openscout/protocol";
+import { flightFinishedAt, type AgentEndpoint, type FlightRecord } from "@openscout/protocol";
 
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
 import { isCardlessSessionEndpoint } from "./broker-cardless-session.js";
@@ -16,6 +16,17 @@ export function activeFlightForAgent(flight: FlightRecord, agentId: string): boo
   return matchesReaperAgentId(flight.targetAgentId, agentId) && !isTerminalFlightState(flight.state);
 }
 
+/**
+ * The agent asked something and the answer is still due: an ask to the operator
+ * or to another agent, or an open question record.
+ */
+export function agentAwaitsAnswer(snapshot: RuntimeRegistrySnapshot, agentId: string): boolean {
+  return Object.values(snapshot.flights).some((flight) =>
+    matchesReaperAgentId(flight.requesterId, agentId) && !isTerminalFlightState(flight.state))
+    || Object.values(snapshot.collaborationRecords).some((record) =>
+      record.kind === "question" && record.state === "open" && matchesReaperAgentId(record.createdById, agentId));
+}
+
 export function endpointActivity(endpoint: AgentEndpoint): number {
   return Math.max(0, ...["startedAt", "lastStartedAt", "lastResumedAt", "lastCompletedAt", "lastFailedAt"].map((key) => {
     const value = Number(endpoint.metadata?.[key]);
@@ -28,7 +39,8 @@ export function lastAgentFlightActivity(snapshot: RuntimeRegistrySnapshot, agent
   let latest = 0;
   for (const flight of Object.values(snapshot.flights)) {
     if (matchesReaperAgentId(flight.targetAgentId, agentId)) {
-      latest = Math.max(latest, flight.completedAt ?? flight.startedAt ?? 0);
+      // The time the supervisor gave up on a dead flight is not agent activity.
+      latest = Math.max(latest, flightFinishedAt(flight) ?? flight.startedAt ?? 0);
     }
   }
   return latest;

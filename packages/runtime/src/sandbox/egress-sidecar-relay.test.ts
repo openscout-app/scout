@@ -486,7 +486,11 @@ describe("startEgressSidecarRelay", () => {
       });
 
       sock.on("end", () => {
-        if (mode === "upstream_fin_first") {
+        if (mode === null && modeHeader === "") {
+          // The readiness probe connects and sends no data. With allowHalfOpen,
+          // the fixture must finish its side too or server.close() waits forever.
+          sock.end();
+        } else if (mode === "upstream_fin_first") {
           receivedAfterUpstreamFin.push(rest);
         } else if (mode === "client_fin_first") {
           sock.end(`ECHO:${rest}`);

@@ -29,6 +29,7 @@ import { deliverInPlace, probeInPlace, readTmuxComposerDraft } from "./in-place/
 import { CODEX_APP_BUNDLE_ID, interruptComputerAgentComposer } from "./in-place/computer-agent-composer.js";
 import { CLAUDE_APP_BUNDLE_ID } from "./in-place/claude-desktop.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
+import type { ManagedLocalSessionHarness } from "./harness-adapter/runtime-descriptors.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
   buildClaudeAgentSessionOptions,
@@ -46,6 +47,13 @@ import {
   sendTmuxPrompt,
   type LocalAgentRecord,
 } from "./local-agents.js";
+import {
+  interruptManagedAgentsSession,
+  steerManagedAgentsSession,
+} from "./hub/managed-agents.js";
+import { steerCodexCloudSession } from "./hub/codex-cloud.js";
+import { CLOUD_STEER_APPROVAL_REQUIRED_CODE } from "./cloud-steer-approvals.js";
+export { makeCodexCloudSessionEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { interruptPiRpcAgent, steerPiRpcAgent } from "./pi-rpc.js";
 import { execSystemFile } from "./system-probes/exec.js";
 
@@ -58,6 +66,9 @@ export type TurnActuationMethod =
   | "protocol:acp_turn_steer"
   | "protocol:pi_rpc_abort"
   | "protocol:pi_rpc_steer"
+  | "protocol:managed_agents_interrupt"
+  | "protocol:managed_agents_steer"
+  | "protocol:codex_cloud_steer"
   | "tmux:ctrl_c"
   | "tmux:send_keys"
   | "process:sigint"
@@ -178,7 +189,7 @@ export class ActiveTurnTracker {
 
 export type InPlaceSurfaceTarget = {
   sessionId: string;
-  harness: "claude" | "codex";
+  harness: ManagedLocalSessionHarness;
 };
 
 export type InPlaceActuationOutcome = {
@@ -202,6 +213,11 @@ export type BrokerTurnActuatorDeps = {
   steerAcp?: typeof steerAcpAgentSession;
   interruptPiRpc?: typeof interruptPiRpcAgent;
   steerPiRpc?: typeof steerPiRpcAgent;
+  interruptManagedAgents?: typeof interruptManagedAgentsSession;
+  steerManagedAgents?: typeof steerManagedAgentsSession;
+  steerCodexCloud?: typeof steerCodexCloudSession;
+  /** Why this prompt may not reach the cloud session, or null. Asking uses up a matching approval. */
+  externalCloudSteerRefusal?: (endpoint: AgentEndpoint, sessionId: string, prompt: string) => string | null;
   sendTmuxCtrlC?: (sessionTarget: string) => Promise<boolean>;
   sendTmuxSteer?: (sessionTarget: string, prompt: string) => Promise<void>;
   readTmuxComposerDraft?: (sessionTarget: string) => Promise<string | null | undefined>;
@@ -269,6 +285,31 @@ export function makeObservedSessionEndpoint(input: {
   };
 }
 
+export function makeManagedAgentsSessionEndpoint(input: {
+  sessionId: string;
+  nodeId: string;
+  origin?: "scout" | "external";
+}): AgentEndpoint {
+  return {
+    id: `managed-agents:${input.sessionId}`,
+    agentId: `managed-agents:${input.sessionId}`,
+    nodeId: input.nodeId,
+    harness: "managed-agents" as AgentEndpoint["harness"],
+    transport: "managed_agents" as AgentEndpoint["transport"],
+    state: "active",
+    sessionId: input.sessionId,
+    metadata: {
+      observedExternal: input.origin !== "scout",
+      cloud: true,
+      managedAgents: true,
+      cloudProvider: "managed-agents",
+      origin: input.origin ?? "external",
+      externalSessionId: input.sessionId,
+      nativeSessionId: input.sessionId,
+    },
+  };
+}
+
 const ACP_ADAPTER_BY_TRANSPORT: Record<string, AcpAdapterType> = {
   antigravity_acp: "antigravity-acp",
   grok_acp: "grok-acp",
@@ -291,6 +332,7 @@ const INTERRUPTIBLE_TRANSPORTS = new Set([
   "opencode_acp",
   "devin_acp",
   "openclaw_acp",
+  "managed_agents",
   "in_place",
 ]);
 
@@ -709,6 +751,48 @@ export async function interruptEndpointTurn(
         lastError = errorText(error);
       }
     }
+  } else if ((transport as string) === "managed_agents" || (endpoint.harness as string) === "managed-agents") {
+    const sessionId = endpoint.sessionId?.trim()
+      || endpointMetadataString(endpoint, "externalSessionId")
+      || endpointMetadataString(endpoint, "nativeSessionId");
+    if (!sessionId) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "managed_agents",
+        reason: "invalid_session",
+        detail: "Managed Agents endpoint is missing a sessionId.",
+      };
+    }
+    const res = await (deps.interruptManagedAgents ?? interruptManagedAgentsSession)(sessionId);
+    if (res.ok) {
+      return {
+        ok: true,
+        acted: true,
+        method: "protocol:managed_agents_interrupt",
+        ...surfaceReceipt("protocol"),
+        transport: "managed_agents",
+        detail: res.detail,
+      };
+    }
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "managed_agents",
+      reason: res.code,
+      detail: res.detail,
+    };
+  } else if ((transport as string) === "codex_cloud" || (endpoint.harness as string) === "codex-cloud") {
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "codex_cloud",
+      reason: "unsupported_transport",
+      detail: "Codex Cloud does not expose a mid-turn interrupt API yet; cancel the Scout flight to abort the local CLI wait.",
+    };
   } else if (transport === "pi_rpc") {
     for (const sessionId of piSessionIdsForEndpoint(endpoint, record)) {
       try {
@@ -906,7 +990,7 @@ export async function steerEndpointTurn(
         method: null,
         transport,
         reason: "steer_unsupported",
-        detail: "Claude stream-json does not support mid-turn steering; interrupt the turn or queue a follow-up instead.",
+        detail: "Not sent: a Claude stream-json session takes no input during a turn.",
       };
     }
   }
@@ -937,6 +1021,98 @@ export async function steerEndpointTurn(
       transport,
       reason: lastFailure?.reason ?? "no_active_turn",
       detail: lastFailure?.detail ?? `No active ACP turn could be steered for ${endpoint.id}.`,
+    };
+  }
+
+  if ((transport as string) === "managed_agents" || (endpoint.harness as string) === "managed-agents") {
+    const sessionId = endpoint.sessionId?.trim()
+      || endpointMetadataString(endpoint, "externalSessionId")
+      || endpointMetadataString(endpoint, "nativeSessionId");
+    if (!sessionId) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "managed_agents",
+        reason: "invalid_session",
+        detail: "Managed Agents endpoint is missing a sessionId.",
+      };
+    }
+    const refusal = deps.externalCloudSteerRefusal?.(endpoint, sessionId, text);
+    if (refusal) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "managed_agents",
+        reason: CLOUD_STEER_APPROVAL_REQUIRED_CODE,
+        detail: refusal,
+      };
+    }
+    const res = await (deps.steerManagedAgents ?? steerManagedAgentsSession)(sessionId, text);
+    if (res.ok) {
+      return {
+        ok: true,
+        acted: true,
+        method: "protocol:managed_agents_steer",
+        ...surfaceReceipt("protocol"),
+        transport: "managed_agents",
+        detail: res.detail,
+      };
+    }
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "managed_agents",
+      reason: res.code,
+      detail: res.detail,
+    };
+  }
+
+  if ((transport as string) === "codex_cloud" || (endpoint.harness as string) === "codex-cloud") {
+    const sessionId = endpoint.sessionId?.trim()
+      || endpointMetadataString(endpoint, "externalSessionId")
+      || endpointMetadataString(endpoint, "nativeSessionId");
+    if (!sessionId) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "codex_cloud",
+        reason: "invalid_session",
+        detail: "Codex Cloud endpoint is missing a sessionId.",
+      };
+    }
+    const refusal = deps.externalCloudSteerRefusal?.(endpoint, sessionId, text);
+    if (refusal) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "codex_cloud",
+        reason: CLOUD_STEER_APPROVAL_REQUIRED_CODE,
+        detail: refusal,
+      };
+    }
+    const res = await (deps.steerCodexCloud ?? steerCodexCloudSession)(sessionId, text);
+    if (res.ok) {
+      return {
+        ok: true,
+        acted: true,
+        method: "protocol:codex_cloud_steer",
+        ...surfaceReceipt("protocol"),
+        transport: "codex_cloud",
+        detail: "Sent follow-up turn to Codex Cloud session.",
+      };
+    }
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "codex_cloud",
+      reason: res.code,
+      detail: res.error,
     };
   }
 
@@ -1016,7 +1192,7 @@ export async function steerEndpointTurn(
     method: null,
     transport,
     reason: "steer_unsupported",
-    detail: `Transport ${transport ?? "unknown"} does not support mid-turn steering.`,
+    detail: `Not sent: transport ${transport ?? "unknown"} takes no input during a turn.`,
   };
 }
 

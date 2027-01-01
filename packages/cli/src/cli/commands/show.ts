@@ -1,3 +1,4 @@
+import { showProofHeaders } from "../../lib/core/broker/show-proof.ts";
 import { resolve } from "node:path";
 import { SHOW_AUDIENCES, SHOW_ID_PATTERN, type ShowAudience } from "@openscout/protocol";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
@@ -5,6 +6,7 @@ import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveCallerSessionEnv } from "../../lib/session-env.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { setShowVisibility } from "../../lib/core/broker/show-visibility.ts";
 import { resolveShowInputs } from "../../lib/core/show-brief.ts";
@@ -141,11 +143,7 @@ export async function runShowCommand(context: ScoutCommandContext, args: string[
   }
 
   const agentId = await resolveScoutSenderId(null, context.cwd, context.env);
-  const sessionId =
-    context.env.OPENSCOUT_SESSION_ID ||
-    context.env.CODEX_THREAD_ID ||
-    context.env.CLAUDE_CODE_SESSION_ID ||
-    context.env.ANTIGRAVITY_CONVERSATION_ID;
+  const { sessionId, harness } = resolveCallerSessionEnv(context.env);
   const baseUrl = resolveScoutBrokerUrl();
   const resolvedPaths = resolved.paths.map((p) => resolve(context.cwd, p));
   const body = {
@@ -159,24 +157,20 @@ export async function runShowCommand(context: ScoutCommandContext, args: string[
       currentDirectory: context.cwd,
       metadata: {
         sessionId,
-        harness: context.env.CODEX_THREAD_ID
-          ? "codex"
-          : context.env.CLAUDE_CODE_SESSION_ID
-            ? "claude"
-            : context.env.ANTIGRAVITY_CONVERSATION_ID
-              ? "antigravity"
-              : undefined,
+        harness,
       },
     },
   };
   // Same transport as every other broker write: the local socket first, so a
   // mesh-advertised https broker URL never needs its certificate trusted here.
   let result: ShowResult;
+  const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined;
   try {
     result = await requestScoutBrokerJson<ShowResult>(baseUrl, "/v1/shows", {
       method: "POST",
       body,
-      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined,
+      socketPath,
+      headers: showProofHeaders(context.env, socketPath),
     });
   } catch (error) {
     if (error instanceof ScoutBrokerHttpError) throw new ScoutCliError(showErrorMessage(error));

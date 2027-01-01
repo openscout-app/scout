@@ -1,5 +1,8 @@
 # Core-only bootstrap: runtime catalog slice
 
+> **Superseded:** See [Core readiness](core-readiness.md) for current behavior.
+> This page records the earlier runtime-catalog slice.
+
 `scout runtimes` selects its handler before the legacy ask, app-readiness and
 service-maintenance graph. Both the Bun entry and the Node headless entry use
 this path. It needs public CLI/runtime/protocol source or the corresponding
