@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
-import { unwatchFile, watch as fsWatch, watchFile, type FSWatcher } from "node:fs";
+import { unwatchFile, watchFile } from "node:fs";
+import { TranscriptWatches } from "./transcript-files.js";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -288,7 +289,6 @@ type Watcher = {
   internalObserved: boolean;
   lastInternalEvent: TailEvent | null;
   pumpInFlight: Promise<void> | null;
-  fsWatcher: FSWatcher | null;
   openLogListener?: () => void;
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
   /** Set for a store-backed session: the file to watch in place of the transcript path. */
@@ -328,7 +328,7 @@ let lastDiscovery: DiscoverySnapshot | null = null;
 let readOnlyAllDiscoveryInFlight: Promise<DiscoverySnapshot> | null = null;
 let lastReadOnlyAllDiscovery: DiscoverySnapshot | null = null;
 const READ_ONLY_ALL_DISCOVERY_CACHE_TTL_MS = 5_000;
-let activeFsWatcherCount = 0;
+const fileWatches = new TranscriptWatches<Watcher>(TAIL_MAX_FS_WATCHERS, scheduleFsTriggeredPump);
 
 function watchOpenLog(watcher: Watcher, needed: boolean): void {
   if (needed === Boolean(watcher.openLogListener)) return;
@@ -354,16 +354,7 @@ function detachWatcherFsWatch(watcher: Watcher): void {
     clearTimeout(watcher.fsDebounceTimer);
     watcher.fsDebounceTimer = null;
   }
-  if (watcher.fsWatcher) {
-    const handle = watcher.fsWatcher;
-    watcher.fsWatcher = null;
-    activeFsWatcherCount = Math.max(0, activeFsWatcherCount - 1);
-    try {
-      handle.close();
-    } catch {
-      /* closing an already-closed watcher is safe to ignore */
-    }
-  }
+  fileWatches.remove(watcher);
 }
 
 function scheduleFsTriggeredPump(watcher: Watcher): void {
@@ -377,25 +368,7 @@ function scheduleFsTriggeredPump(watcher: Watcher): void {
 }
 
 function attachWatcherFsWatch(watcher: Watcher): void {
-  if (!TAIL_FS_WATCH_ENABLED || watcher.fsWatcher) return;
-  if (activeFsWatcherCount >= TAIL_MAX_FS_WATCHERS) return;
-  try {
-    const handle = fsWatch(watcher.storeWatchPath ?? watcher.transcriptPath, { persistent: false }, (eventType) => {
-      if (eventType === "rename") {
-        // Atomic replace or rotation: close the old inode handle so the next
-        // pump or discovery pass can re-attach cleanly to the new file.
-        detachWatcherFsWatch(watcher);
-      }
-      scheduleFsTriggeredPump(watcher);
-    });
-    handle.on("error", () => {
-      detachWatcherFsWatch(watcher);
-    });
-    watcher.fsWatcher = handle;
-    activeFsWatcherCount += 1;
-  } catch {
-    // Missing file, non-file source, or EMFILE: fall back to the poll timer.
-  }
+  if (TAIL_FS_WATCH_ENABLED) fileWatches.add(watcher);
 }
 
 function reconcileFsWatchers(): void {
@@ -408,14 +381,10 @@ function reconcileFsWatchers(): void {
     right.lastObservedChangeAt - left.lastObservedChangeAt
     || right.lastKnownMtimeMs - left.lastKnownMtimeMs
   ));
-  const keep = new Set(ranked.slice(0, TAIL_MAX_FS_WATCHERS));
-  for (const watcher of watchers.values()) {
-    if (!keep.has(watcher)) detachWatcherFsWatch(watcher);
-  }
-  let slots = publicSubscriberCount() ? OPEN_LOG_LIMIT : 0;
+  fileWatches.reconcile(ranked);
+  let slots = publicSubscriberCount() ? Math.min(OPEN_LOG_LIMIT, TAIL_MAX_FS_WATCHERS) : 0;
   const hotSince = Date.now() - INTERNAL_HOT_WATCHER_WINDOW_MS;
-  for (const watcher of keep) {
-    attachWatcherFsWatch(watcher);
+  for (const watcher of ranked) {
     const needed = slots > 0 && watcher.source.name === "codex" && watcher.lastObservedChangeAt >= hotSince;
     watchOpenLog(watcher, needed);
     if (needed) slots--;
@@ -1608,7 +1577,6 @@ async function refreshDiscoveryPass(
           internalObserved: false,
           lastInternalEvent: null,
           pumpInFlight: null,
-          fsWatcher: null,
           fsDebounceTimer: null,
         };
         const reconcileInternal = remainingInternalReconciliations > 0;
@@ -2034,7 +2002,7 @@ export function tailMemoryStats() {
   for (const bucket of perSessionBuffer.values()) sessionEvents += bucket.length;
   return {
     watchers: watchers.size,
-    fsWatchers: activeFsWatcherCount,
+    fsWatchers: fileWatches.size,
     openLogWatchers,
     knownTranscripts: knownTranscripts.size,
     emittedIds,
@@ -2141,7 +2109,6 @@ async function installWatcherForTest(input: {
     internalObserved: false,
     lastInternalEvent: null,
     pumpInFlight: null,
-    fsWatcher: null,
     fsDebounceTimer: null,
   };
   await seedTail(watcher, { reconcileInternal: input.reconcileInternal === true });
@@ -2232,7 +2199,7 @@ export const __testing = {
     knownTranscripts.clear();
     persistedObservedSessions.clear();
   },
-  fsWatcherCount: () => activeFsWatcherCount,
+  fsWatcherCount: () => fileWatches.size,
   reconcileFsWatchers,
   watcherCount: () => watchers.size,
   watcherInternalObserved: (sessionKey: string) => watchers.get(sessionKey)?.internalObserved,

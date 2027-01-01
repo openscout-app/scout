@@ -17,6 +17,7 @@ import {
   tailEventMatchesSessionRef,
 } from "./service.js";
 import { serveTailSseStream } from "./sse-stream.js";
+import { TranscriptWatches } from "./transcript-files.js";
 import type { TailEvent } from "./types.js";
 
 const tempDirs: string[] = [];
@@ -25,6 +26,19 @@ function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+async function installCodexLog(cwd: string, i: number) {
+  const transcriptPath = join(cwd, i + ".jsonl");
+  writeFileSync(transcriptPath, "");
+  const session = { source: "codex", cwd, pid: 100 + i, harness: "unattributed" } as const;
+  const key = await __testing.installWatcher({
+    source: CodexSource,
+    process: { ...session, ppid: 1, command: "codex", etime: "00:04", parentChain: [] },
+    transcript: { ...session, sessionId: "log-" + i, transcriptPath, mtimeMs: Date.now(), size: 0, project: "test", parentPid: 1 },
+    attachFsWatch: true,
+  });
+  return { key, transcriptPath };
 }
 
 afterEach(() => {
@@ -103,22 +117,80 @@ describe("live watch streaming in runtime", () => {
     expect(__testing.fsWatcherCount()).toBe(0);
   });
 
+  test("shared watches route equal names only within their directory and release unused handles", async () => {
+    const makeLogs = () => {
+      const dir = makeTempDir("scout-watch-scope-");
+      return ["first.jsonl", "second.jsonl"].map(name => {
+        const transcriptPath = join(dir, name);
+        writeFileSync(transcriptPath, "");
+        return { source: { name: "claude" }, transcriptPath };
+      });
+    };
+    const a = makeLogs();
+    const b = makeLogs();
+    const changed = new Set<string>();
+    const pool = new TranscriptWatches(2, row => changed.add(row.transcriptPath));
+    try {
+      pool.reconcile([a[0]!, b[0]!, a[1]!, b[1]!]);
+      // A newly discovered sibling joins the same handle even at capacity.
+      pool.remove(b[1]!);
+      pool.add(b[1]!);
+      expect(pool.size).toBe(2);
+      await Bun.sleep(100);
+      appendFileSync(a[0]!.transcriptPath, "a");
+      appendFileSync(b[1]!.transcriptPath, "b");
+      const deadline = Date.now() + 3_000;
+      while (changed.size < 2 && Date.now() < deadline) await Bun.sleep(25);
+      expect([...changed].sort()).toEqual([a[0]!.transcriptPath, b[1]!.transcriptPath].sort());
+      pool.reconcile([a[0]!]);
+      expect(pool.size).toBe(1);
+    } finally {
+      pool.reconcile([]);
+    }
+    expect(pool.size).toBe(0);
+  });
+
+  test("one busy transcript directory delivers every named change beyond the handle budget", async () => {
+    const cwd = makeTempDir("scout-transcript-directory-");
+    const logs = [];
+    const received: TailEvent[] = [];
+    const stop = __testing.addPublicSubscriberWithoutLoop(event => received.push(event));
+    try {
+      for (let i = 0; i < 96; i++) {
+        const log = await installCodexLog(cwd, i);
+        __testing.setWatcherCadence(log.key, { lastObservedChangeAt: 0 });
+        logs.push(log);
+      }
+      __testing.reconcileFsWatchers();
+      // No periodic pump or open-writer sampler can help this test.
+      expect(tailMemoryStats().openLogWatchers).toBe(0);
+      await Bun.sleep(100);
+      const quiet = __testing.watcherLastPumpAt(logs[0]!.key);
+      const line = (i: number) => JSON.stringify({
+        type: "response_item", timestamp: new Date().toISOString(),
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: "burst-" + i }] },
+      }) + "\n";
+      writeFileSync(join(cwd, "unrelated.jsonl"), line(0));
+      for (let i = 1; i < logs.length; i++) appendFileSync(logs[i]!.transcriptPath, line(i));
+      const until = Date.now() + 3_000;
+      while (received.length < logs.length - 1 && Date.now() < until) await Bun.sleep(25);
+      expect(received.map(e => e.sessionId).sort()).toEqual(logs.slice(1).map((_, i) => "log-" + (i + 1)).sort());
+      expect(__testing.watcherLastPumpAt(logs[0]!.key)).toBe(quiet);
+      expect(__testing.fsWatcherCount()).toBe(1);
+    } finally {
+      stop();
+      __testing.reconcileFsWatchers();
+    }
+    expect(__testing.fsWatcherCount()).toBe(0);
+  });
+
   test("open-log metadata checks stay bounded and only run with a viewer and recent activity", async () => {
     const cwd = makeTempDir("scout-open-demand-");
     const keys = [];
     const stopInternal = __testing.addInternalSubscriberWithoutLoop(() => {});
     let stopPublic: (() => void) | undefined;
     try {
-      for (let i = 0; i < 6; i++) {
-        const transcriptPath = join(cwd, i + ".jsonl");
-        writeFileSync(transcriptPath, "");
-        const session = { source: "codex", cwd, pid: 100 + i, harness: "unattributed" } as const;
-        keys.push(await __testing.installWatcher({
-          source: CodexSource,
-          process: { ...session, ppid: 1, command: "codex", etime: "00:04", parentChain: [] },
-          transcript: { ...session, sessionId: "bounded-" + i, transcriptPath, mtimeMs: Date.now(), size: 0, project: "test", parentPid: 1 },
-        }));
-      }
+      for (let i = 0; i < 6; i++) keys.push((await installCodexLog(cwd, i)).key);
       __testing.reconcileFsWatchers();
       expect(tailMemoryStats().openLogWatchers).toBe(0);
       stopPublic = __testing.addPublicSubscriberWithoutLoop(() => {});
