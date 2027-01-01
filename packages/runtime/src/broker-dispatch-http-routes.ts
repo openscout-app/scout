@@ -141,13 +141,18 @@ export async function handleInvocationReadRoute(ctx: BrokerRouteContext): Promis
       response,
       hello: { nodeId, meshId },
     });
-    const head = url.searchParams.get("schedules") === "1" && deps.workOrchestrator?.scheduleHead;
     const allowed = () => !ctx.localCallerRefused() && !ctx.access.restricted()
       && (ctx.access.principal?.kind === "local_process" || ctx.access.principal?.kind === "local_operator");
-    if (head && allowed() && !response.writableEnded && !response.destroyed) {
+    const transport = request.transportContext;
+    const localRoster = !(transport?.transport === "remote" || transport?.guest || transport?.scoped);
+    for (const [query, event, head] of [
+      ["schedules", "schedule.revision", deps.workOrchestrator?.scheduleHead],
+      ["rosterLabels", "roster.labels", localRoster && deps.agentRosterService?.labelHead],
+    ] as const) {
+      if (!head || url.searchParams.get(query) !== "1" || !allowed() || response.writableEnded || response.destroyed) continue;
       const send = (revision: string) => {
         if (!allowed()) { stop(); response.end(); return; }
-        if (!writeSseFrame(response, "schedule.revision", { revision, heartbeatMs: head.heartbeatMs })) stop();
+        if (!writeSseFrame(response, event, { revision, heartbeatMs: head.heartbeatMs })) stop();
       };
       const stop = head.watch(send);
       request.on("close", stop);

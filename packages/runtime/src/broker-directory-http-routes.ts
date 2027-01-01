@@ -83,7 +83,9 @@ export async function handleAliasRoute(ctx: BrokerRouteContext): Promise<boolean
       badRequest(response, error);
     };
     if (method === "GET" && url.pathname === "/v1/roster") {
-      json(response, 200, agentRosterService.list());
+      const list = agentRosterService.list();
+      const head = url.searchParams.get("revision") === "1" && agentRosterService.labelHead;
+      json(response, 200, head ? { ...list, revision: head.stamp(), heartbeatMs: head.heartbeatMs } : list);
       return true;
     }
     if (method === "POST" && url.pathname === "/v1/roster/projects/code") {

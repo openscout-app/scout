@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { CommittedRevision } from "./committed-revision.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
 export { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./schema-sql.js";
@@ -179,44 +180,6 @@ function toWorkEvidence(row: WorkEvidenceRow): WorkEvidenceRecord {
   };
 }
 
-/** A schedule reflects both the committed plan and its live flights. This
- * instance belongs to the runtime writing the plans. Missing observations
- * never certify an unchanged read. Rotate the epoch on restart. */
-export class WorkScheduleHead {
-  private readonly epoch = randomUUID();
-  private generation = 0;
-  private readonly readers = new Set<(revision: string) => void>();
-  private queued = false;
-
-  constructor(readonly heartbeatMs: number) {}
-
-  stamp() { return this.epoch + "." + this.generation; }
-
-  changed() {
-    this.generation++;
-    if (this.queued || !this.readers.size) return;
-    this.queued = true;
-    queueMicrotask(() => {
-      this.queued = false;
-      this.publish();
-    });
-  }
-
-  /** Reuse the runtime control stream beat. No timer or database read. */
-  publish() {
-    if (!this.readers.size) return;
-    const revision = this.stamp();
-    for (const send of this.readers) {
-      try { send(revision); } catch { this.readers.delete(send); }
-    }
-  }
-
-  watch(send: (revision: string) => void) {
-    this.readers.add(send);
-    return () => { this.readers.delete(send); };
-  }
-}
-
 // A run id is normally "run-" plus a UUID. 128 encoded query parameters
 // use about 6 KiB, leaving room for the path and headers in an 8 KiB request.
 export const SCHEDULE_PAGE_SIZE = 128;
@@ -234,7 +197,7 @@ export class WorkRunStore {
   constructor(
     private readonly database: ControlPlaneSqliteTransactionalDatabase,
     private readonly now: () => number = Date.now,
-    readonly scheduleHead?: WorkScheduleHead,
+    readonly scheduleHead?: CommittedRevision,
   ) {}
 
   private changed = () => { this.scheduleHead?.changed(); };

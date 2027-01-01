@@ -410,7 +410,8 @@ import {
   createGitBakeoffWorktreePreparer,
 } from "./broker-work-orchestrator.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
-import { WorkRunStore, WorkScheduleHead } from "./work-evidence.js";
+import { WorkRunStore } from "./work-evidence.js";
+import { CommittedRevision } from "./committed-revision.js";
 import { loadCrewState, resolveCrewRoleForAsk } from "./crew.js";
 import { loadHarnessCatalogSnapshot } from "./harness-catalog.js";
 import { BrokerDerivedRecordService } from "./broker-derived-records.js";
@@ -2338,8 +2339,9 @@ function startPresenceSampling(): void {
   setInterval(samplePresenceSafely, presenceSampleIntervalMs).unref();
 }
 
-const workScheduleHead = sseKeepAliveIntervalMs > 0 ? new WorkScheduleHead(sseKeepAliveIntervalMs) : undefined;
+const workScheduleHead = sseKeepAliveIntervalMs > 0 ? new CommittedRevision(sseKeepAliveIntervalMs) : undefined;
 if (workScheduleHead) {
+  agentRosterService?.trackLabels(sseKeepAliveIntervalMs);
   spineBridge.kernel.writer.subscribeFlightChanges(invocationId => {
     // The writer fires only after COMMIT. An evicted invocation may still
     // belong to a plan. Invalidate conservatively without a history read.
@@ -2351,6 +2353,7 @@ if (sseKeepAliveIntervalMs > 0) {
   setInterval(() => {
     controlStreams.streamKeepAlive();
     workScheduleHead?.publish();
+    agentRosterService?.labelHead?.publish();
   }, sseKeepAliveIntervalMs).unref();
 }
 

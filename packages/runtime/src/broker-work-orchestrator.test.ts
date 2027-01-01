@@ -33,7 +33,8 @@ import { meshRouteTierFor } from "./mesh-route-matrix.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
 import { assertAction } from "./sql-gate.js";
 import { readWorkRunUsage } from "./work-run-usage.js";
-import { WorkRunStore, WorkScheduleHead } from "./work-evidence.js";
+import { WorkRunStore } from "./work-evidence.js";
+import { CommittedRevision } from "./committed-revision.js";
 
 function createTestDb() {
   const db = new Database(":memory:");
@@ -653,7 +654,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
 
   test("mode sweep delegates cleanly to BrokerWorkSweepService and returns unified WorkStartResponse", async () => {
     const db = createTestDb();
-    const head = new WorkScheduleHead(5000);
+    const head = new CommittedRevision(5000);
     const initial = head.stamp();
     const runs = new WorkRunStore(db, Date.now, head);
     const workSweeps = new BrokerWorkSweepService(new DesignSweepCoordinator({ database: db, runs }));
@@ -1837,7 +1838,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
   test("unkeyed relay recovers a missed callback via GET /v1/work/runs/:workId and reconcileActiveRuns", async () => {
     const setupUnkeyedRelay = async () => {
       const db = createTestDb();
-      const runs = new WorkRunStore(db, Date.now, new WorkScheduleHead(5000));
+      const runs = new WorkRunStore(db, Date.now, new CommittedRevision(5000));
       const liveFlights = new Map<string, FlightRecord>();
       const deliveries: ScoutDeliverRequest[] = [];
 
