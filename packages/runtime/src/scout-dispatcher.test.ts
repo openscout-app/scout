@@ -1325,6 +1325,21 @@ describe("resolveBrokerRouteTarget", () => {
     }
   });
 
+  test("routes a target agent id that names a session without a card to that session", () => {
+    const sessionId = "session-replied-to";
+    const snapshot = makeSnapshot(
+      [],
+      [makeEndpoint({ id: "endpoint-chopin", agentId: sessionId, harness: "codex", sessionId, metadata: { cardless: true } })],
+      {},
+      { [sessionId]: makeSessionActor({ id: sessionId, handle: "project-chopin" }) },
+    );
+    const resolve = (targetAgentId: string) => resolveBrokerRouteTarget(snapshot, { targetAgentId }, { helpers });
+
+    const result = resolve(sessionId);
+    expect(result.kind === "resolved_session" ? result.session.actorId : result.kind).toBe(sessionId);
+    expect(resolve("session-nobody-knows").kind).toBe("unknown");
+  });
+
   test("keeps stale direct agent ids on the explicitly requested agent", () => {
     const snapshot = makeSnapshot([
       makeAgent({
