@@ -24,6 +24,7 @@ import {
   type ScoutLocalAgentStatus,
   type UpdateLocalAgentCardInput,
 } from "./local-agents.js";
+import { assertLocalPlacement } from "./permission-policy.js";
 import { buildScoutAgentCard } from "./scout-agent-cards.js";
 
 export type ScoutAgentStatus = ScoutLocalAgentStatus;
@@ -62,6 +63,8 @@ export type UpScoutAgentInput = {
   reasoningEffort?: string;
   permissionProfile?: ScoutPermissionProfile | string;
   branch?: string;
+  /** `false` registers the agent and leaves its worker to start with the first work. */
+  ensureOnline?: boolean;
 };
 
 export type UpdateScoutAgentCardInput = UpdateLocalAgentCardInput & {
@@ -196,6 +199,8 @@ export function createScoutAgentService<TBroker extends ScoutAgentServiceBrokerC
     },
 
     async upScoutAgent(input: UpScoutAgentInput): Promise<ScoutAgentStatus> {
+      // Refuse here even when the worker starts later: this host could never run it.
+      assertLocalPlacement(input.permissionProfile);
       const status = await localAgents.startLocalAgent(input);
       // Synchronously register the endpoint with the broker so the agent is
       // immediately routable without waiting on the broker's background sync.
