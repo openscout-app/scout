@@ -1,6 +1,6 @@
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { waitForDrain } from "../sse-wire.js";
-import type { SpineReaderPool } from "./reader.js";
+import { pageByteTarget, type SpineReaderPool } from "./reader.js";
 import { openSpineChangeStream, parseStreamCursor } from "./stream.js";
 import {
   resolveSpineCollection,
@@ -48,6 +48,13 @@ function jsonTextResponse(status: number, text: string, head: SpineHead): Respon
       ...spineResponseHeaders(head),
     },
   });
+}
+
+function pageResponse(text: string, page: { head: SpineHead; bytes: number }, maxBytes?: number): Response {
+  const response = jsonTextResponse(200, text, page.head);
+  const excess = page.bytes - pageByteTarget(maxBytes);
+  if (excess > 0) response.headers.set("Scout-Page-Over-Target-Bytes", String(excess));
+  return response;
 }
 
 function parseOptionalInt(raw: string | null, name: string): number | undefined {
@@ -153,7 +160,7 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
         const page = deps.reader.changesWire({ after, limit, maxBytes, storeEpoch, storeId,
           collections: allowV2 ? undefined : SPINE_V1_COLLECTIONS,
         });
-        return jsonTextResponse(200, changesPageJson(page), page.head);
+        return pageResponse(changesPageJson(page), page, maxBytes);
       }
 
       // 5. GET /v1/changes/stream
@@ -260,13 +267,13 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
             }
 
             const page = deps.reader.list(collection, filter, { before, limit, maxBytes });
-            return jsonResponse(200, {
+            return pageResponse(JSON.stringify({
               collection: page.collection,
               items: page.items,
               nextCursor: page.nextCursor,
               hasMore: page.hasMore,
               head: page.head,
-            }, page.head);
+            }), page, maxBytes);
           }
         }
       }

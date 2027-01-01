@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
-import { openSpineKernel, type SpineKernel } from "./index.js";
+import { openSpineKernel, SPINE_DEFAULT_PAGE_BYTES, type SpineKernel } from "./index.js";
 
 const tempDirs: string[] = [];
 
@@ -77,6 +77,53 @@ async function readSseEvents(
 }
 
 describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () => {
+  test("a large flight travels alone and both lists and change pages keep advancing", async () => {
+    const kernel = makeKernel();
+    try {
+      const outputs = ["new", "海".repeat(46_000), "x".repeat(300_000), "old"];
+      for (const [i, output] of outputs.entries()) {
+        const id = "flight_" + i;
+        kernel.writer.commit({
+          op: "flight.put", idem: id,
+          record: { id, invocationId: "inv_" + i, requesterId: "r", targetActorId: "t",
+            state: "completed", updatedAt: 100 - i, output },
+        });
+      }
+      let before: string | null = null;
+      let after = 0;
+      for (const [i, output] of outputs.entries()) {
+        const url = new URL("http://spine.local/v1/flight");
+        if (before) url.searchParams.set("before", before);
+        const response = await kernel.httpHandler(new Request(url));
+        expect(response.status).toBe(200);
+        const body = await response.text();
+        const page = JSON.parse(body);
+        expect(page.items.map((item: { id: string }) => item.id)).toEqual(["flight_" + i]);
+        expect(page.items[0].output === output).toBe(true);
+        const over = Buffer.byteLength(body) - SPINE_DEFAULT_PAGE_BYTES;
+        expect(response.headers.get("Scout-Page-Over-Target-Bytes")).toBe(over > 0 ? String(over) : null);
+        before = page.nextCursor;
+        expect(page.hasMore).toBe(i < outputs.length - 1);
+        expect(Boolean(before)).toBe(page.hasMore);
+
+        // A single change, even a reference, can exceed a caller's preferred batch size.
+        const changes = await kernel.httpHandler(new Request("http://spine.local/v1/changes?maxBytes=1&after=" + after));
+        expect(changes.status).toBe(200);
+        const text = await changes.text();
+        expect(changes.headers.get("Scout-Page-Over-Target-Bytes")).toBe(String(Buffer.byteLength(text) - 1));
+        const changePage = JSON.parse(text);
+        expect(changePage.changes).toHaveLength(1);
+        expect(changePage.changes[0].id).toBe("flight_" + i);
+        expect(changePage.hasMore).toBe(page.hasMore);
+        expect(changePage.lastSeq).toBeGreaterThan(after);
+        after = changePage.lastSeq;
+      }
+      expect(after).toBe(kernel.reader.head().seq);
+    } finally {
+      kernel.close();
+    }
+  });
+
   test("serves all 6 wire shapes with Scout-Seq and Scout-Store headers on every response", async () => {
     const kernel = makeKernel();
     try {

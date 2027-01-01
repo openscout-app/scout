@@ -260,7 +260,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         const page = kernel.reader.list("message", { conversationId: "conv_cap" }, {
           before: cursor,
           limit: 500,
-          maxBytes: 10 * 1024 * 1024, // Attempt to exceed hard cap — must clamp to 256 KiB.
+          maxBytes: 10 * 1024 * 1024, // Multi-record batches still target at most 256 KiB.
         });
         expect(page.bytes).toBeLessThanOrEqual(SPINE_MAX_PAGE_BYTES);
         for (const item of page.items) seenIds.add(item.id as string);
@@ -583,7 +583,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
     }
   });
 
-  test("enforces immutable message conversation, refreshes latest preview, blob CHECK/rollback cleanup, and strict 256 KiB cap", () => {
+  test("enforces immutable message conversation, refreshes latest preview, blob CHECK/rollback cleanup, and single-record pages", () => {
     const { kernel } = createTempKernel();
     try {
       kernel.writer.commitBatch([
@@ -776,53 +776,20 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(refRec.bytes).toBeGreaterThanOrEqual(70_000);
       expect(refRec.sha256).toBeUndefined();
 
-      // Oversized single record (> 256 KiB) in list() NEVER bypasses wire cap — throws 422 record_too_large.
-      kernel.writer.commit({
-        op: "node.put",
-        idem: "n_huge_280k",
-        record: { id: "node_huge", meshId: "m", name: "Huge", advertiseScope: "local", hugeMeta: "\"\n".repeat(140_000) },
-      });
-      try {
-        kernel.reader.list("node", {}, { limit: 10, maxBytes: SPINE_MAX_PAGE_BYTES });
-        expect.unreachable("single >256 KiB record must not breach wire cap");
-      } catch (err) {
-        expect((err as SpineError).status).toBe(422);
-        expect((err as SpineError).code).toBe("record_too_large");
+      // Keep the byte count accurate at the single-record boundary, including
+      // the envelope and escaping. A smaller target must not strand this item.
+      const record = { id: "sh_escaped", actorId: "a1", title: "T", kind: "diff", pad: '\"\n'.repeat(500) };
+      kernel.writer.commit({ op: "show.put", idem: "sh_boundary", record });
+      const page = kernel.reader.list("show");
+      const { bytes, ...wire } = page;
+      expect(bytes).toBe(Buffer.byteLength(JSON.stringify(wire)));
+      for (const maxBytes of [bytes, bytes - 1]) {
+        const single = kernel.reader.list("show", {}, { maxBytes });
+        expect(single.items).toEqual([record]);
+        expect(single.nextCursor).toBeNull();
+        expect(single.hasMore).toBe(false);
+        expect(single.bytes).toBe(bytes);
       }
-
-      // Exact 262,144 vs 262,145 byte boundary with hasMore=false (5-byte "false" vs 4-byte "true"):
-      // Craft a single show record whose full serialized list envelope equals 262,144 bytes vs 262,145 bytes.
-      const baseHead = kernel.reader.head();
-      const emptyShowEnvelope = Buffer.byteLength(
-        JSON.stringify({ collection: "show", items: [], nextCursor: null, hasMore: false, head: baseHead }),
-        "utf8",
-      );
-      const sampleShow = { id: "sh_exact_256k", actorId: "a1", title: "T", kind: "diff", pad: "" };
-      const sampleShowBytes = Buffer.byteLength(JSON.stringify(sampleShow), "utf8");
-      // Account for head.seq advancing by 1 (same digit count or +1): measure exact fit.
-      const padLen = SPINE_MAX_PAGE_BYTES - emptyShowEnvelope - sampleShowBytes;
-      kernel.writer.commit({
-        op: "show.put",
-        idem: "sh_exact_fit",
-        record: { ...sampleShow, pad: "p".repeat(Math.max(0, padLen - 2)) },
-      });
-      const exactPage = kernel.reader.list("show", {}, { limit: 10, maxBytes: SPINE_MAX_PAGE_BYTES });
-      const exactWire = Buffer.byteLength(JSON.stringify({
-        collection: exactPage.collection,
-        items: exactPage.items,
-        nextCursor: exactPage.nextCursor,
-        hasMore: exactPage.hasMore,
-        head: exactPage.head,
-      }), "utf8");
-      expect(exactWire).toBeLessThanOrEqual(SPINE_MAX_PAGE_BYTES);
-
-      // Adding a 2-byte larger pad pushes the exact wire envelope over 262,144 -> must throw 422 (never emit 262,145!).
-      kernel.writer.commit({
-        op: "show.put",
-        idem: "sh_exact_over",
-        record: { ...sampleShow, pad: "p".repeat(padLen + 10) },
-      });
-      expect(() => kernel.reader.list("show", {}, { limit: 10, maxBytes: SPINE_MAX_PAGE_BYTES })).toThrow(SpineError);
 
       // Strict unsupported filter combinations rejected with 400 unindexed_filter (never silently ignored).
       for (const [coll, filter] of [

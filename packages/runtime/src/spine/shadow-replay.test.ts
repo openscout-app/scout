@@ -15,6 +15,7 @@ import {
   migrateLegacyJournalOnce,
   openSpineKernel,
   runSpineReplay,
+  SPINE_DEFAULT_PAGE_BYTES,
   SPINE_INLINE_BODY_LIMIT_BYTES,
   SpineError,
   SpineShadowBatch,
@@ -1921,7 +1922,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     expect(dbOnlyCard.verification.divergences.some((d) => d.id === "no_verified_records")).toBe(true);
   });
 
-  test("reconciles >128 KiB legacy conversations via one-shot migration and diffs >128 KiB members without hitting wire cap", async () => {
+  test("reconciles >128 KiB legacy conversations via one-shot migration and diffs >128 KiB members across byte targets", async () => {
     const bigTitle = "T".repeat(270 * 1024);
     const bigConvEntry: BrokerJournalEntry = {
       kind: "conversation.upsert",
@@ -1970,12 +1971,12 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     rawPrimaryDb.exec("DELETE FROM member; DELETE FROM request_receipt WHERE operation = 'shadow.watermark';");
     rawPrimaryDb.close?.();
 
-    // Confirm the 270 KB conversation genuinely exceeds the public 128 KiB wire list cap.
+    // Confirm the 270 KB conversation genuinely exceeds the default page target.
     const probeKernel = openSpineKernel({ dbPath: primaryDbPath, nodeId: "node_alpha" });
     try {
-      expect(() => probeKernel.reader.list("conversation")).toThrow(/record_too_large|exceeds/i);
+      expect(probeKernel.reader.list("conversation").bytes).toBeGreaterThan(SPINE_DEFAULT_PAGE_BYTES);
       expect(probeKernel.reader.list("member", { conversationId: "c_big" }).items).toEqual([]);
-      // seedLegacyWatermark backfills missing members on >128 KiB conversations without hitting the wire cap.
+      // seedLegacyWatermark backfills missing members on >128 KiB conversations regardless of the batch target.
       const mirror = probeKernel.createShadowMirror();
       mirror.seedLegacyWatermark("journal:gen-big-1", 1);
       expect(probeKernel.reader.getShadowWatermark("journal:gen-big-1")).toBe(1);
@@ -1997,7 +1998,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
           metadata: { pad: "M".repeat(150 * 1024) },
         },
       });
-      expect(() => probeKernel.reader.list("member", { conversationId: "c_big" })).toThrow(/record_too_large|exceeds/i);
+      expect(probeKernel.reader.list("member", { conversationId: "c_big" }).bytes).toBeGreaterThan(SPINE_DEFAULT_PAGE_BYTES);
       const liveMirror = probeKernel.createShadowMirror();
       expect(liveMirror.mirrorEntries([{
         kind: "conversation.upsert",
