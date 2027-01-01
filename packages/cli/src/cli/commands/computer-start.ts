@@ -159,6 +159,7 @@ export async function runComputerStartCommand(
   args: string[],
   client: Pick<ScoutComputerClient, "status" | "start">,
   overrides: Partial<ComputerStartDependencies> = {},
+  restart?: { previousAgent?: number },
 ): Promise<void> {
   const parsed = parseStartArgs(args);
   if (!parsed) {
@@ -167,7 +168,7 @@ export async function runComputerStartCommand(
   }
   const { wait, timeoutMs } = parsed;
   const { remoteHost, ...localOverrides } = overrides;
-  const hasLocalOverrides = Object.keys(localOverrides).length > 0;
+  const hasLocalOverrides = Object.keys(localOverrides).some(key => !["platform", "now", "sleep"].includes(key));
   const deps: ComputerStartDependencies = {
     platform: process.platform,
     isDirectory: defaultIsDirectory,
@@ -184,7 +185,27 @@ export async function runComputerStartCommand(
     throw new ScoutCliError("Scout Computer requires macOS. For web browsing on this host, use `scout browser open <url> --direct --mode managed`.");
   }
 
-  const initial = await client.status().catch(() => null);
+  // The launcher exits before its agent. Even --no-wait must issue a start
+  // instead of accepting the outgoing agent's cached "already running" reply.
+  const restartDeadline = deps.now() + timeoutMs;
+  const remaining = () => {
+    if (!restart) return timeoutMs;
+    const ms = restartDeadline - deps.now();
+    if (ms <= 0) throw new ScoutCliError("The previous Computer agent did not disconnect in time. Check scout computer status.");
+    return ms;
+  };
+  const status = async () => {
+    if (!restart) return client.status().catch(() => null);
+    while (true) {
+      remaining();
+      const current = await client.status({ forceRefresh: true }).catch(() => null);
+      const budget = remaining();
+      if (current && (!current.agentConnected
+        || (restart.previousAgent && current.build?.pid && current.build.pid !== restart.previousAgent))) return current;
+      await deps.sleep(Math.min(POLL_INTERVAL_MS, budget));
+    }
+  };
+  const initial = await status();
   if (initial?.available && initial.agentConnected) {
     const payload = {
       ok: true,
@@ -199,11 +220,20 @@ export async function runComputerStartCommand(
 
   // Prefer the runtime's policy-enforced `/v1/host-agent/computer/start` (or remote RPC) route when available.
   if (typeof client.start === "function" && (!hasLocalOverrides || remoteHost)) {
-    const runtimeStart = await client.start({
+    const start = client.start.bind(client);
+    const requestStart = () => start({
       wait,
-      timeoutMs,
+      timeoutMs: remaining(),
       agent: context.env.OPENSCOUT_AGENT?.trim() || undefined,
     }).catch(() => null);
+    let runtimeStart = await requestStart();
+    // A failed status probe can look like a disconnect. A runtime that still
+    // sees an agent must confirm a new PID before we can report success.
+    while (restart && runtimeStart?.ok && (runtimeStart.data as { alreadyRunning?: boolean })?.alreadyRunning) {
+      if ((await status())?.agentConnected) break;
+      await deps.sleep(Math.min(POLL_INTERVAL_MS, remaining()));
+      runtimeStart = await requestStart();
+    }
     if (runtimeStart) {
       const code = (runtimeStart.data as { code?: unknown } | undefined)?.code;
       if (runtimeStart.ok) {
@@ -240,6 +270,7 @@ export async function runComputerStartCommand(
     throw new ScoutCliError(`${resolved.error}\nFor web browsing without Scout Computer, pass --direct (--screen live) to \`scout browser\`.`);
   }
 
+  if (restart) remaining();
   try {
     await deps.launchBundle(resolved.bundlePath);
   } catch (error) {
@@ -259,11 +290,11 @@ export async function runComputerStartCommand(
     return;
   }
 
-  const deadline = deps.now() + timeoutMs;
+  const deadline = restart ? restartDeadline : deps.now() + timeoutMs;
   let lastStatus = initial;
   while (deps.now() < deadline) {
-    await deps.sleep(POLL_INTERVAL_MS);
-    lastStatus = await client.status().catch(() => null);
+    await deps.sleep(Math.min(POLL_INTERVAL_MS, remaining()));
+    lastStatus = await status();
     if (lastStatus?.available && lastStatus.agentConnected) {
       const payload = {
         ok: true,
@@ -393,7 +424,7 @@ export async function runComputerRestartCommand(
     do {
       const pid = (await launchdJob(run, target))?.pid;
       if (pid && pid !== previous.pid) {
-        const status = await client.status().catch(() => null);
+        const status = await client.status({ forceRefresh: true }).catch(() => null);
         const build = status?.build;
         if (status?.available && status.agentConnected && build?.pid === pid && build.version && !build.mismatch) {
           context.output.writeValue({ ok: true, previousPid: previous.pid, pid, version: build.version },
@@ -405,6 +436,9 @@ export async function runComputerRestartCommand(
     } while (now() < deadline);
     throw new ScoutCliError(`Could not verify a new connected PID and version for ${target}. Check scout computer status and launchctl print ${target}.`);
   }
+  // The app launcher owns the browser bridge. Its agent is a separate process
+  // and can still answer status for a short time after the launcher exits.
+  const previousAgent = (await client.status({ forceRefresh: true }).catch(() => null))?.build?.pid;
   const stopped = await stopScoutComputer({
     ...(listPids ? { listPids } : {}),
     ...(signal ? { signal } : {}),
@@ -416,5 +450,5 @@ export async function runComputerRestartCommand(
       ? `Stopped Scout Computer (pid ${stopped.join(", ")}).`
       : "Scout Computer was not running.");
   }
-  await runComputerStartCommand(context, args, client, startOverrides);
+  await runComputerStartCommand(context, args, client, startOverrides, stopped.length ? { previousAgent } : undefined);
 }
