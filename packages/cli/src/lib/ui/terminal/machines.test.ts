@@ -42,6 +42,15 @@ function report(overrides: Partial<MachinesReport> = {}): MachinesReport {
 }
 
 describe("renderMachines", () => {
+  test("a saved roster does not claim a fresh scan or a missing discovery source", () => {
+    const output = renderMachines(report({
+      machines: [machine()], observedAt: null, stale: true, refreshing: true,
+    }));
+    expect(output).toContain("Showing saved hosts");
+    expect(output).not.toContain("Scanned ");
+    expect(output).not.toContain("not installed");
+  });
+
   test("says why the roster is empty rather than just showing nothing", () => {
     const output = renderMachines(report({
       machines: [],

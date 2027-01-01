@@ -182,6 +182,52 @@ describe("direct networking boundary", () => {
     expect(report.machines.some((m) => m.isSelf)).toBe(true);
   });
 
+  test("display reads share a durable roster during discovery and a forced scan follows it once", async () => {
+    const store = createMemoryMachineStore();
+    const saved = {
+      id: "saved", name: "saved", pinned: true, identityKeys: [], lastSeenAt: Date.now(),
+    } as unknown as MachineRecord;
+    store.upsertMachine(saved);
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const attempts: boolean[] = [];
+    let now = 1_000;
+    const service = new BrokerMachineService({
+      store, nodes: () => ({}), localNodeId: "self", now: () => now,
+      directDiscoveryEnabled: () => false,
+      collect: async (options) => {
+        expect(options?.includeDirectDiscovery).toBe(false);
+        attempts.push(options?.refresh ?? false);
+        started.resolve();
+        await gate.promise;
+        return [];
+      },
+    });
+
+    const first = await Promise.all([service.list(), service.list()]);
+    expect(first[0]).toMatchObject({ machines: [saved], refreshing: true, stale: true, observedAt: null });
+    expect(first[1]).toEqual(first[0]);
+    await started.promise;
+    service.annotate(saved.id, { displayName: "renamed" });
+    expect((await service.list()).machines[0]?.displayName).toBe("renamed");
+    const waiting = service.list({ wait: true });
+    const forced = [service.scan({ refresh: true }), service.list({ refresh: true })];
+    expect(attempts).toHaveLength(1);
+    gate.resolve();
+    expect((await waiting).observedAt).toBe(now);
+    await Promise.all(forced);
+    // Neither the passive nor the explicit pass may enable direct discovery.
+    expect(attempts).toEqual([false, false]);
+    expect((await service.list()).machines[0]?.displayName).toBe("renamed");
+    now += 30_000;
+    expect(await service.list()).toMatchObject({ refreshing: true, stale: true, observedAt: 1_000 });
+    expect((await service.list({ wait: true })).observedAt).toBe(now);
+    expect(attempts).toHaveLength(3);
+    service.forget(saved.id);
+    expect((await service.list()).machines).toEqual([]);
+    await service.list({ wait: true });
+  });
+
   test("BrokerMeshDiscoveryService skips candidate probing when direct discovery is off while refreshing liveness only on authoritative syncs", async () => {
     let discoverCalls = 0;
     let clock = 1_000_000;
