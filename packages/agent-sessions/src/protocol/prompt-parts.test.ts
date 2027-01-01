@@ -15,6 +15,24 @@ describe("public prompt contract", () => {
     expect(clientHeadline(classified)).toBe("Fix the sidebar sort");
   });
 
+  test("explicit voice envelopes keep every spoken user line, including a final untimed one", () => {
+    const text = [
+      "<voice_instructions>Use <talker_agent_context> below.</voice_instructions>",
+      "<talker_agent_context>",
+      '[2026-12-18T10:11:12-04:00] user: "Check the logs."',
+      '[2026-12-18T10:11:13-04:00] talker: "Looking."',
+      'user: "Only today."',
+      "</talker_agent_context>",
+    ].join("\n");
+    const voice = classifyHarnessPrompt("antigravity", text);
+    expect(voice?.words).toBe("Check the logs.\n\nOnly today.");
+    expect(JSON.stringify(voice)).not.toContain("Looking.");
+    expect(classifyHarnessPrompt("pi", text)).toBeNull();
+    expect(classifyHarnessPrompt("antigravity", "Explain " + text)).toBeNull();
+    expect(classifyHarnessPrompt("antigravity", text.slice(0, -1))).toBeNull();
+    expect(classifyHarnessPrompt("opencode", "<system-reminder>Example</system-reminder>")).toBeNull();
+  });
+
   test("unknown harnesses cannot dispatch inherited object properties", () => {
     for (const harness of [null, undefined, "", "unknown", "constructor", "__proto__"]) {
       expect(classifyHarnessPrompt(harness, "words")).toBeNull();

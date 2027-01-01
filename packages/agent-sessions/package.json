@@ -69,6 +69,13 @@
       "import": "./dist/adapters/claude-code/index.js",
       "default": "./dist/adapters/claude-code/index.js"
     },
+    "./assistant-text": {
+      "browser": "./src/adapters/assistant-text.ts",
+      "bun": "./src/adapters/assistant-text.ts",
+      "types": "./dist/adapters/assistant-text.d.ts",
+      "import": "./dist/adapters/assistant-text.js",
+      "default": "./dist/adapters/assistant-text.js"
+    },
     "./adapters/codex/host-metadata": {
       "browser": "./src/adapters/codex/host-metadata.ts",
       "bun": "./src/adapters/codex/host-metadata.ts",

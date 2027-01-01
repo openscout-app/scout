@@ -577,6 +577,13 @@ describe("tail transcript sources", () => {
       "context compacted · Earlier work was preserved.",
       "turn cancelled",
     ]);
+    const input = '<notification category="task" type="task.completed">long private output</notification>';
+    const parse = (extra = {}) => KimiSource.parseLine(
+      JSON.stringify({ type: "turn.prompt", time: 5, input, ...extra }), makeContext("kimi", transcript),
+    );
+    expect(parse({ trigger: "notify", origin: { kind: "task", status: "completed" } }))
+      .toMatchObject({ kind: "system", summary: "background task completed" });
+    expect(parse()).toMatchObject({ kind: "user", summary: input });
   });
 
   test("ends Kimi turns from turn.ended and ignores the prompt.completed that follows", () => {
@@ -1411,6 +1418,16 @@ describe("tail transcript sources", () => {
     expect(userEvent?.source).toBe("pi");
     expect(userEvent?.kind).toBe("user");
     expect(userEvent?.summary).toBe("pi update");
+    const framed = [
+      "<lattices_instructions>Use the <lattices_state> below.</lattices_instructions>",
+      "<lattices_state>" + "context".repeat(100) + "</lattices_state>",
+      "User request:", "pi update",
+    ].join("\n");
+    const fromWindow = PiSource.parseLine(JSON.stringify({
+      type: "message", message: { role: "user", content: framed },
+    }), makeContext("pi", transcripts[0]!));
+    expect(fromWindow?.summary).toBe("pi update");
+    expect(fromWindow?.prompt?.words).toBe("pi update");
 
     const toolLine = JSON.stringify({
       type: "message",
