@@ -378,7 +378,10 @@ resolve it in Rex before sending work.
 
 For a trusted local reader, `GET /v1/tail/stream?projection=sessions` holds
 a shared session window while delivering the ordinary resumable tail. Open
-the stream first. After a gap, buffer arrivals while a background worker
+the stream first. Reconnect with both `since` and the stream's `sinceEpoch`.
+When the last reader leaves, the session epoch expires even if the raw
+tail still retains the cursor. Only `cursorStatus: "found"` confirms an
+unbroken replay. After a gap, buffer arrivals while a background worker
 reads `/v1/tail/recent?projection=sessions&transcripts=1&wait=1&limit=1200`.
 Use `mergeSessionWindow` to reconcile overlapping disk and live lines. A
 foreground read omits `wait` and receives the current page and its state

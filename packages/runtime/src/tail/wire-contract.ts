@@ -36,13 +36,14 @@ export function tailReplaySelection(
         sources?: string[];
         tailProtocol?: 1;
         sinceEpoch?: string;
+        requireEpoch?: boolean;
       }
     | undefined,
 ): { startIndex: number; status: TailSubscriptionStatus } {
   const binding =
-    input?.sinceEpoch === undefined
+    input?.sinceEpoch === undefined && !input?.requireEpoch
       ? "not_supplied"
-      : input.sinceEpoch === image.epoch
+      : input?.sinceEpoch === image.epoch
         ? "matched"
         : "mismatch";
   const matches: number[] = [];

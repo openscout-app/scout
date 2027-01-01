@@ -4,6 +4,7 @@ import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portabl
 import { encodeSseFrame, waitForDrain } from "../sse-wire.js";
 import { tailEventMatchesSessionRef } from "./recent-filter.js";
 import { attachTailReplay } from "./service.js";
+import type { TailSessionProjection } from "./session-projection.js";
 import type { TailEvent } from "./types.js";
 import { tailReplaySelection } from "./wire-contract.js";
 
@@ -66,7 +67,7 @@ export function serveTailSseStream(input: {
   response: RuntimeHttpResponseLike;
   url: URL;
   drainTimeoutMs?: number;
-  release?: () => void;
+  sessions?: TailSessionProjection;
 }): void {
   const { request, response, url, drainTimeoutMs = TAIL_SSE_DRAIN_TIMEOUT_MS } = input;
   const sources = parseCsvList(url, "sources", "source");
@@ -78,6 +79,7 @@ export function serveTailSseStream(input: {
 
   const controller = new AbortController();
   let closed = false;
+  let release: (() => void) | undefined;
   let keepalive: ReturnType<typeof setInterval> | null = null;
 
   const cleanup = () => {
@@ -88,7 +90,7 @@ export function serveTailSseStream(input: {
       keepalive = null;
     }
     controller.abort();
-    input.release?.();
+    release?.();
   };
 
   request.on("close", cleanup);
@@ -101,19 +103,27 @@ export function serveTailSseStream(input: {
     "x-accel-buffering": "no",
   });
 
-  const capture = attachTailReplay({
-    limit,
-    sources,
-    kinds,
-    sessionId,
-    signal: controller.signal,
-  });
+  if (closed) return;
+  let capture: ReturnType<typeof attachTailReplay>;
+  try {
+    release = input.sessions?.acquire();
+    capture = attachTailReplay({ limit, sources, kinds, sessionId, signal: controller.signal });
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+  // A retained tail cursor only covers the gap if this session writer
+  // stayed subscribed. Keep ordinary tail epochs independent of the view.
+  const image = input.sessions
+    ? { ...capture.image, epoch: `${capture.image.epoch}.sessions.${input.sessions.streamGeneration}` }
+    : capture.image;
 
   const sourceFilter = sources?.length ? new Set(sources) : null;
   const kindFilter = kinds?.length ? new Set(kinds) : null;
-  const { startIndex, status } = tailReplaySelection(capture.image, {
+  const { startIndex, status } = tailReplaySelection(image, {
     since,
     sinceEpoch,
+    requireEpoch: !!input.sessions && !!since,
     tailProtocol: 1,
   });
 
@@ -153,7 +163,7 @@ export function serveTailSseStream(input: {
     try {
       // Await only a blocked write: the replay otherwise goes out in this turn.
       let sent = send(encodeSseFrame("ready", {
-        epoch: capture.image.epoch,
+        epoch: image.epoch,
         cursorStatus: status.cursorStatus,
         ...(sessionId ? { sessionId } : {}),
         ...(sources ? { sources } : {}),
@@ -183,7 +193,7 @@ export function serveTailSseStream(input: {
     } catch (error) {
       if (error instanceof StreamResyncRequired && !closed) {
         writeSseFrame(response, "resync", {
-          epoch: capture.image.epoch,
+          epoch: image.epoch,
           lastDeliveredId: lastDeliveredId ?? null,
         });
       }

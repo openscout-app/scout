@@ -2332,10 +2332,17 @@ async function memoizedTranscriptReplay(
   variant: string,
   load: (kept: KeptReplay | null) => Promise<TailEvent[] | TranscriptReplay | null>,
   dependency?: TranscriptReplayDependencyFingerprint,
+  skipActiveGrace = false,
 ): Promise<TailEvent[]> {
   const cacheKey = `${transcriptPath}\u0000${variant}`;
-  const inFlight = transcriptReplayInFlight.get(cacheKey);
-  if (inFlight) return [...await inFlight];
+  let inFlight = transcriptReplayInFlight.get(cacheKey);
+  while (inFlight) {
+    if (!skipActiveGrace) return [...await inFlight];
+    // The other reader may have used the old copy or started before
+    // observation resumed. Recheck the fingerprint after it finishes.
+    await inFlight;
+    inFlight = transcriptReplayInFlight.get(cacheKey);
+  }
   // Claim the read before stat yields. Otherwise two requests can both miss
   // the memo and start loading the same transcript.
   const promise = read();
@@ -2368,7 +2375,7 @@ async function memoizedTranscriptReplay(
       return cached.events;
     }
     const now = Date.now();
-    if (cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
+    if (!skipActiveGrace && cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
       cached.staleSinceMs ??= now;
       if (now - cached.staleSinceMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
         return cached.events;
@@ -2396,6 +2403,7 @@ function replayContextKey(transcript: DiscoveredTranscript, process: DiscoveredP
 async function readWatcherTranscriptEvents(
   watcher: Watcher,
   options?: {
+    skipActiveGrace?: boolean;
     perTranscriptLineLimit?: number;
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
@@ -2427,6 +2435,7 @@ async function readWatcherTranscriptEvents(
         return parsedEventsToArray(raw);
       },
       store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs },
+      options?.skipActiveGrace,
     );
   }
 
@@ -2454,6 +2463,8 @@ async function readWatcherTranscriptEvents(
       kindQuota: options?.kindQuota,
       compact: (event) => compactEvent(event),
     }, kept),
+    undefined,
+    options?.skipActiveGrace,
   );
 }
 
@@ -2485,6 +2496,8 @@ export async function readRecentTranscriptEvents(
     perTranscriptLineLimit?: number;
     kinds?: TailEventKind[];
     perTranscriptKindLimit?: number;
+    /** A one-shot seed cannot wait for the next poll to notice new lines. */
+    skipActiveGrace?: boolean;
     /** The session summary selects a fair slice before global recency can discard quiet logs. */
     selectWindow?: (oldestFirst: TailEvent[], limit: number) => TailEvent[];
     accepts?: (event: TailEvent) => boolean;
@@ -2528,7 +2541,9 @@ export async function readRecentTranscriptEvents(
     seenSessionKeys.add(sessionRegistryKey(watcher.transcript));
     reads.push({
       transcript: watcher.transcript,
-      read: () => readWatcherTranscriptEvents(watcher, { perTranscriptLineLimit: lineLimit, kinds, kindQuota }),
+      read: () => readWatcherTranscriptEvents(watcher, {
+        perTranscriptLineLimit: lineLimit, kinds, kindQuota, skipActiveGrace: options?.skipActiveGrace,
+      }),
       // Antigravity numbers native steps independently of the reader offset.
       groupLines: !watcher.source.parseFile && watcher.source.name !== AntigravitySource.name,
     });
@@ -2557,6 +2572,7 @@ export async function readRecentTranscriptEvents(
           kinds,
           kindQuota,
           initialReadBytes: RECENT_TRANSCRIPT_READ_BYTES,
+          skipActiveGrace: options?.skipActiveGrace,
           accepts: options?.accepts,
         }),
       });
@@ -2681,6 +2697,7 @@ async function parseTranscriptSessionEvents(
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
     initialReadBytes?: number;
+    skipActiveGrace?: boolean;
     accepts?: (event: TailEvent) => boolean;
   },
 ): Promise<TailEvent[]> {
@@ -2728,7 +2745,7 @@ async function parseTranscriptSessionEvents(
       kindQuota: options?.kindQuota,
       compact: (event) => compactEvent(event),
     }, kept);
-  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
+  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined, options?.skipActiveGrace);
 
   return parsed
     .filter((event) => (!options?.kinds?.size || options.kinds.has(event.kind)) && (!options?.accepts || options.accepts(event)))

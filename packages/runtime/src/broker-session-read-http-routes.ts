@@ -327,13 +327,10 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
       serveTailPage(request, response, brokerRepoTailService.sessions, parseTailLimit(url));
       return true;
     }
-    const release = sessionProjection ? brokerRepoTailService.sessions.acquire() : undefined;
-    try {
-      serveTailSseStream({ request, response, url, release });
-    } catch (error) {
-      release?.();
-      throw error;
-    }
+    serveTailSseStream({
+      request, response, url,
+      sessions: sessionProjection ? brokerRepoTailService.sessions : undefined,
+    });
     return true;
   }
 

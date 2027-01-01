@@ -22,6 +22,9 @@ export class TailSessionProjection {
 
   constructor(private source: Source) {}
 
+  // Raw replay can retain an old line even after transcript observation stopped.
+  get streamGeneration() { return this.generation; }
+
   acquire() {
     if (++this.readers === 1) {
       const generation = ++this.generation;

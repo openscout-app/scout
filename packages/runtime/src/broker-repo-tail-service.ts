@@ -66,6 +66,7 @@ export type BrokerRepoTailServiceOptions<TBrokerSnapshot> = {
       perTranscriptLineLimit?: number;
       kinds?: TailEventKind[];
       perTranscriptKindLimit?: number;
+      skipActiveGrace?: boolean;
       selectWindow?: (oldestFirst: TailEvent[], limit: number) => TailEvent[];
       since?: number;
     },
@@ -212,7 +213,9 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
       // would lose every quiet transcript until its next write.
       const discovery = await this.options.getTailDiscovery({ joinRefresh: true });
       const disk = await this.options.readRecentTranscriptEvents(SESSION_EVENT_LIMIT, {
-        discovery, selectWindow: (events, limit) => sessionWindow(events.filter(isSessionSignal), limit),
+        // No subsequent poll will repair a memo served during write grace.
+        discovery, skipActiveGrace: true,
+        selectWindow: (events, limit) => sessionWindow(events.filter(isSessionSignal), limit),
       });
       const live = await this.options.readRecentLiveEvents(SESSION_EVENT_LIMIT);
       // The live copy has a resumable stream id. Lines present only on

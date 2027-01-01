@@ -87,6 +87,7 @@ function createHarness(input: {
   let liveKinds: TailEventKind[] | undefined;
   let transcriptRequest: {
     limit: number;
+    skipActiveGrace?: boolean;
     perTranscriptLineLimit?: number;
     kinds?: TailEventKind[];
     since?: number;
@@ -125,6 +126,7 @@ function createHarness(input: {
     readRecentTranscriptEvents: async (limit, options) => {
       transcriptRequest = {
         limit,
+        ...(options?.skipActiveGrace ? { skipActiveGrace: true } : {}),
         perTranscriptLineLimit: options?.perTranscriptLineLimit,
         ...(options?.kinds ? { kinds: options.kinds } : {}),
         ...(options?.since !== undefined ? { since: options.since } : {}),
@@ -576,6 +578,7 @@ test("cold session readers join discovery before publishing a ready window", asy
       expect(page.events.map(e => e.id)).toEqual(["quiet"]);
     }
     expect(h.transcriptCallCount).toBe(1);
+    expect(h.transcriptRequest?.skipActiveGrace).toBe(true);
     expect(scans).toBe(1);
   } finally {
     release();
