@@ -1,6 +1,5 @@
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
-import { observeOpenWrites } from "./darwin-file-events.js";
 import { TranscriptWatches } from "./transcript-files.js";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
@@ -349,9 +348,13 @@ function watchOpenLog(watcher: Watcher, needed: boolean): void {
   let stop: (() => void) | undefined;
   const release = () => stop?.();
   watcher.openLogListener = release;
-  void observeOpenWrites(watcher.transcriptPath, () => {
-    if (watcher.openLogListener === release) scheduleFsTriggeredPump(watcher);
-  }).then(detach => {
+  // Import the platform adapter only for a selected live file. The
+  // public client and harness entry points also load this service.
+  void import("./darwin-file-events.js").then(async ({ observeOpenWrites }) => {
+    if (watcher.openLogListener !== release) return;
+    const detach = await observeOpenWrites(watcher.transcriptPath, () => {
+      if (watcher.openLogListener === release) scheduleFsTriggeredPump(watcher);
+    });
     if (watcher.openLogListener === release) stop = detach;
     else detach();
   }).catch(() => {
