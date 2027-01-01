@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import type { InvocationRequest } from "@openscout/protocol";
 
-import { buildLocalAgentDirectInvocationPrompt } from "./local-agents.js";
+import { buildLocalAgentDirectInvocationPrompt, buildLocalAgentNudge } from "./local-agents.js";
 import { transcriptInvocationPrompt, withScoutTaskMarker, terminalInvocationPrompt } from "./local-agents/prompts.js";
 import { stripScoutBrokerEnvelope } from "./session-hub/session-shares.js";
 import { deliveredTasks, humanTypedWords, readHumanTurns } from "./watch-turns.js";
@@ -44,6 +44,12 @@ test("terminal delivery preserves who spoke and strips only the trailing Scout t
       expect(humanTypedWords(typed, deliveredTasks([]))).toBeNull();
       expect(stripScoutBrokerEnvelope(typed)).toBe(peer.task);
     }
+    // Registered tmux agents and attached terminals can require a manual
+    // reply without having a transcript reader to add a task marker.
+    const manual = format(buildLocalAgentNudge("dev", operator, "flt-1"));
+    expect(manual).toContain("--ref msg-1");
+    expect(humanTypedWords(manual, delivered)).toBe(operator.task);
+    expect(stripScoutBrokerEnvelope(manual)).toBe(operator.task);
     const direct = format(transcriptInvocationPrompt(operator, "dev"));
     expect(direct).toContain("Via Scout");
     expect(humanTypedWords(direct, delivered)).toBe(operator.task);
@@ -125,5 +131,19 @@ test("reads only what was appended, once, from Claude and Codex transcripts", as
     const second = await read(first.position, 0);
     expect(second.turns.map((turn) => turn.text)).toEqual(["Then ship it"]);
     expect((await read(second.position, 0)).turns).toEqual([]);
+
+    // A preview cuts the footer and task marker off these messages.
+    const long = "# Review\n" + "another paragraph ".repeat(500);
+    const brief = ask({ task: long, messageId: "msg-long" });
+    const context = ask({ task: "Use these notes", context: { notes: long } });
+    const peer = withScoutTaskMarker(transcriptInvocationPrompt(brief, "dev"), brief.id);
+    const human = transcriptInvocationPrompt({ ...brief, requesterId: "operator" }, "dev");
+    const prompts = [peer, transcriptInvocationPrompt(context, "dev", true), human];
+    appendFileSync(path, prompts.map((prompt, i) => lines[harness](prompt, i + 5) + "\n").join(""));
+    if (harness === "codex") appendFileSync(path, JSON.stringify({
+      type: "event_msg", timestamp: at(9), payload: { type: "user_message", message: peer.replace(/\s+/g, " ") },
+    }) + "\n");
+    const tail = await read(second.position, 0);
+    expect(tail.turns.map(turn => turn.text)).toEqual([long.slice(0, 8191) + "…"]);
   }
 });

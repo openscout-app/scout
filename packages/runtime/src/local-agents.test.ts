@@ -828,6 +828,7 @@ describe("local agent prompts", () => {
         expect(endpointInvocationPrompt(endpoint, "codex", {
           ...operatorTurn, execution: { session },
         })).toBe(operatorTurn.task + "\n\n(Via Scout. Your final answer is the reply.)");
+        expect(endpointInvocationPrompt(endpoint, "codex", { ...operatorTurn, task: "/compact" })).toBe("/compact");
       }
     }
   });

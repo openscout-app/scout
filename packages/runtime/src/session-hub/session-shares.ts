@@ -184,8 +184,7 @@ function turnProjector(token: string, baseMeta: ShareProvenance = {}) {
       }
       if ((kind !== "turn.user" && kind !== "turn.assistant") || typeof payload.text !== "string") continue;
       if (kind === "turn.user") turnId = randomUUID();
-      const rawText = kind === "turn.user" ? stripScoutBrokerEnvelope(payload.text) : payload.text;
-      const text = sanitize(rawText.replaceAll(token, "[redacted]"));
+      const text = sanitize(payload.text.replaceAll(token, "[redacted]"));
       projected.push({ eventId, kind, at, turnId, payload: { text, ...metaFields() } });
     }
     return projected;
@@ -237,6 +236,7 @@ export class SessionShares {
     if (!file.isFile()) throw new Error("Expected a regular transcript");
     const options: TranscriptTailOptions = {
       sessionId, harness: source.source, maxReadBytes: 256 * 1024,
+      projectUserText: stripScoutBrokerEnvelope,
       pinned: { dev: file.dev, ino: file.ino, startOffset: includeEarlier ? 0 : file.size },
     };
     const repoCandidate = source.project?.trim() || (source.cwd ? basename(source.cwd) : undefined);

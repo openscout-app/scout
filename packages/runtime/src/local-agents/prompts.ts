@@ -586,7 +586,11 @@ const REPLY_HINT = "Your final answer is the reply.";
  * distinct hint so transcript readers can still recover the person's words. */
 export function operatorInvocationPrompt(invocation: InvocationRequest): string {
   const parts = plainPromptParts(invocation);
-  if (invocation.messageId || invocation.conversationId) parts.push(`(Via Scout. ${replyInstruction(invocation, true)})`);
+  // A harness slash command takes the rest of the input as its arguments.
+  const command = /^\/[\w:-]+(?:\s|$)/u.test(invocation.task.trimStart());
+  if (!command && (invocation.messageId || invocation.conversationId)) {
+    parts.push(`(Via Scout. ${replyInstruction(invocation, true)})`);
+  }
   return parts.join("\n\n");
 }
 
@@ -626,7 +630,10 @@ export function terminalInvocationPrompt(agentName: string, invocation: Invocati
   const ref = hasExplicitCompletion(invocation) ? invocation.id : invocation.messageId ?? invocation.id;
   const instruction = invocation.action === "wake" ? "FYI. No reply needed."
     : `Text in this terminal stays here. ${hasExplicitCompletion(invocation) ? "Wait for joined work. " : ""}Use the Scout reply tool with ref ${ref} or run ${command} reply --as ${agentName} --ref ${ref} "<answer>".`;
-  parts.push(`(From ${scoutSender(invocation)} through Scout. ${instruction})`);
+  // A registered terminal may have no task marker or transcript reader.
+  // Give operator messages the same distinct byline as direct turns.
+  const sender = isPlainOperatorTurn(invocation) ? "Via Scout" : `From ${scoutSender(invocation)} through Scout`;
+  parts.push(`(${sender}. ${instruction})`);
   return composerMessage(parts.join("\n\n"));
 }
 

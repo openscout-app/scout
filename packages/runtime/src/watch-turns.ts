@@ -17,7 +17,7 @@ import { TranscriptTailer } from "./session-hub/transcript-tailer.js";
 
 const READ_BYTES_MAX = 4 * 1024 * 1024;
 const CODEX_SPLIT_PAIR_WINDOW_MS = 2_000;
-const TASK_MARKER = /(?:\n\s*| )Scout task (\S+)\s*$/;
+const TASK_MARKER = /(?:\n| )Scout task (\S+)\s*$/;
 /** The lines Scout puts around a delivered ask. See local-agents/prompts.ts. */
 const DELIVERED_MARKERS = [
   /^⌖ .+ → .+ · /,
@@ -114,6 +114,7 @@ export async function readHumanTurns(input: {
     harness: input.harness,
     pinned: { dev: file.dev, ino: file.ino, startOffset: start },
     maxReadBytes: READ_BYTES_MAX,
+    projectUserText: text => humanTypedWords(text, input.delivered),
   });
   // A line longer than the read limit is skipped, so the reader always moves on.
   const complete = read.completeOffset ?? read.nextOffset;
@@ -135,8 +136,7 @@ export async function readHumanTurns(input: {
     }
     const at = event.at ?? 0;
     if (!known && input.since !== null && at <= input.since) continue;
-    const text = typeof event.payload?.text === "string" ? event.payload.text : "";
-    const words = humanTypedWords(text, input.delivered);
+    const words = typeof event.payload?.text === "string" ? event.payload.text : "";
     if (!words) continue;
     const mark = digest(words);
     if (

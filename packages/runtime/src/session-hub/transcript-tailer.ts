@@ -17,6 +17,8 @@ export interface TranscriptTailOptions {
   projectRoot?: string;
   now?: () => number;
   maxReadBytes?: number;
+  /** Inspect the redacted user turn while its trailing attribution is still intact. */
+  projectUserText?: (text: string) => string | null;
   /** A single-session grant must not follow rotation or rewind on truncation. */
   pinned?: { dev: number; ino: number; startOffset: number };
 }
@@ -54,8 +56,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function truncateText(text: string, maxChars: number): string {
-  const safe = redactHookText(text);
+function truncateText(text: string, maxChars: number, project?: TranscriptTailOptions["projectUserText"]): string {
+  const redacted = redactHookText(text);
+  const safe = project ? project(redacted) ?? "" : redacted;
   return safe.length > maxChars ? `${safe.slice(0, maxChars - 1)}…` : safe;
 }
 
@@ -252,7 +255,7 @@ function parseClaudeLine(
         kind: "turn.user",
         turnId,
         payload: {
-          text: truncateText(text, MAX_TEXT_CHARS),
+          text: truncateText(text, MAX_TEXT_CHARS, options.projectUserText),
           ...(gitBranch ? { gitBranch } : {}),
         },
         at,
@@ -358,7 +361,7 @@ function parseCodexLine(
             eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
             kind: "turn.user",
             turnId,
-            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
+            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS, options.projectUserText) },
             at,
           });
         }
@@ -431,7 +434,7 @@ function parseCodexLine(
           eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
           kind: "turn.user",
           turnId,
-          payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
+          payload: { text: truncateText(operatorText, MAX_TEXT_CHARS, options.projectUserText) },
           at,
         });
       }

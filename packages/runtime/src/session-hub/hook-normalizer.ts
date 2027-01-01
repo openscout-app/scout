@@ -19,7 +19,7 @@ export interface NormalizeHookOptions {
 // A terminal can turn the two newlines into a space. Match only a trailing
 // byline, never across a closing parenthesis in quoted text.
 export const SCOUT_DELIVERY_FOOTER = /(?:\r?\n\r?\n| )\((?:From (?:unverified sender )?\S+ through Scout\.(?: (?:Scout connects agents\.|Your final answer is the reply\.|You may edit the workspace|Only edit files|FYI\.|Text in this terminal|Explicit completion required\.)[^()\n]*)?|For your information, from (?:unverified sender )?\S+ through Scout\. No reply needed\.)\)(?:\s+Scout task \S+)?\s*$/;
-export const SCOUT_OPERATOR_FOOTER = /(?:\r?\n\r?\n| )\(Via Scout\. (?:Your final answer is the reply\.|FYI\. No reply needed\.)\)(?:\s+Scout task \S+)?\s*$/;
+export const SCOUT_OPERATOR_FOOTER = /(?:\r?\n\r?\n| )\(Via Scout\. (?:Your final answer is the reply\.|FYI\. No reply needed\.|Text in this terminal stays here\.[^()\n]*)\)(?:\s+Scout task \S+)?\s*$/;
 
 const MAX_INLINE_TEXT_CHARS = 8_192;
 const MAX_SUMMARY_CHARS = 2_048;
