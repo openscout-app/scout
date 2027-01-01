@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
 import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
@@ -585,17 +586,16 @@ function assistantTextAndHeartbeat(
   content: unknown,
   fallbackText?: unknown,
 ): { summary: string; heartbeat?: { automationId: string; quiet: boolean } } {
-  const raw = messageText(content) || (typeof fallbackText === "string" ? fallbackText : "");
-  const parsed = raw ? parseCodexHeartbeat(raw) : null;
+  const raw = messageText(content) || (typeof fallbackText === "string" ? fallbackText : stringifyValue(fallbackText));
+  const { text } = projectCodexAssistantText(raw);
+  const parsed = parseCodexHeartbeat(text);
   if (parsed) {
     return {
       summary: clip(parsed.text),
       heartbeat: { automationId: parsed.automationId, quiet: parsed.quiet },
     };
   }
-  return {
-    summary: clip(raw) || (fallbackText !== undefined ? stringifyValue(fallbackText) : ""),
-  };
+  return { summary: clip(text) };
 }
 
 function reasoningText(payload: Record<string, unknown>): string {
@@ -789,7 +789,7 @@ function voiceSummary(
     if (context.promoted.has(id)) return { kind: "system", summary: "agent_message" };
     context.promoted.add(id);
   }
-  return { kind: projected.kind === "activity" ? "system" : "assistant", summary: clip(projected.text) };
+  return { kind: projected.kind === "activity" ? "system" : "assistant", summary: clip(projectCodexAssistantText(projected.text).text) };
 }
 
 function parseCodexLine(line: string, ctx: TailContext): TailEvent | null {
