@@ -9,8 +9,8 @@ import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
 import { hasExplicitCompletion, parseAgentThreading, type AgentThreading } from "@openscout/protocol";
 import { hasManagedPermissionContext, isNativePermissionPendingForSession } from "./managed-permission.js";
 import { hasUnboundedTmuxPermissionDialog, parseTmuxPermission } from "./tmux-permission.js";
-import { claudePermissionFloor, type ContinuationLevel } from "./continuation/policy.js";
-import { loadContinuationPolicy, resolveContinuationGrant, type ContinuationPolicyFile } from "./continuation/grants.js";
+import { claudePermissionFloor, continuationLevelRank, type ContinuationLevel } from "./continuation/policy.js";
+import { continuationPermissionScopes, loadContinuationPolicy, projectScopesInside, resolveContinuationGrant, type ContinuationPolicyFile } from "./continuation/grants.js";
 import { parsePermissionRule } from "./continuation/rules.js";
 import { SUPPORTED_LOCAL_AGENT_HARNESSES } from "./local-agent-harnesses.js";
 import { claudeCredentialShellDirectives } from "@openscout/agent-sessions/claude-credential";
@@ -840,18 +840,13 @@ function hasStricterOperatorRulesForFloor(
   floor: "acceptEdits" | "auto",
   projectRoot: string,
 ): boolean {
-  const projectGrant = grantSource.startsWith("project:")
-    ? policy.grants.find((entry) => entry.scope === "project" && `project:${entry.path}` === grantSource)
-    : undefined;
-  return rulesBlockFloor(policy.permissions, floor, projectRoot)
-    || (projectGrant?.scope === "project" && rulesBlockFloor(projectGrant.permissions, floor, projectRoot));
-}
-
-function continuationLevelRank(level: ContinuationLevel): number {
-  if (level === "silent") return 3;
-  if (level === "unattended") return 2;
-  if (level === "workspace") return 1;
-  return 0;
+  if (rulesBlockFloor(policy.permissions, floor, projectRoot)) return true;
+  // Every project scope that covers the launch counts, its repository's included.
+  // A rule there may name the main checkout's path for what is a worktree's own file.
+  return continuationPermissionScopes(policy, grantSource, "default", projectRoot)
+    .filter((scope) => scope.scope !== "policy")
+    .some((scope) => [projectRoot, ...(scope.locate?.(projectRoot, projectRoot).paths ?? [])]
+      .some((root) => rulesBlockFloor(scope.rules, floor, root)));
 }
 
 /**
@@ -866,25 +861,22 @@ function hasStricterChildGrantForFloor(
 ): boolean {
   const root = resolve(projectPath);
   const parentRank = continuationLevelRank(grantLevel);
-  for (const entry of policy.grants) {
-    if (entry.scope !== "project") continue;
-    const childPath = resolve(entry.path);
-    const rel = relative(root, childPath);
-    if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
-    if (continuationLevelRank(entry.level) < parentRank) return true;
-    if (rulesBlockFloor(entry.permissions, floor, root)) return true;
-  }
-  return false;
+  return projectScopesInside(policy, root).some((entry) =>
+    (entry.level !== undefined && continuationLevelRank(entry.level) < parentRank)
+    || rulesBlockFloor(entry.permissions, floor, root));
 }
 
 /**
  * The Claude floor for a resolved grant. Turbo (`defaultMode: "auto"`) lifts a
  * `workspace` grant to Claude's own `auto` mode; it never lifts `ask`, and
  * `silent` stays `bypassPermissions`, which the caller never injects.
+ * A linked worktree under its repository's grant gets `acceptEdits` at most:
+ * that mode stops at the working folder, while `auto` can pass a write to the
+ * main checkout without Scout seeing it.
  */
-function claudeLaunchFloor(policy: ContinuationPolicyFile, level: ContinuationLevel) {
-  if (policy.defaultMode === "auto" && level === "workspace") return "auto" as const;
-  return claudePermissionFloor(level);
+function claudeLaunchFloor(policy: ContinuationPolicyFile, level: ContinuationLevel, inherited: boolean) {
+  const floor = policy.defaultMode === "auto" && level === "workspace" ? "auto" as const : claudePermissionFloor(level);
+  return floor === "auto" && inherited ? "acceptEdits" as const : floor;
 }
 
 /**
@@ -906,7 +898,7 @@ export function claudePermissionModeArgsForProject(
     cwd: projectPath,
     foregroundCwd: projectPath,
   });
-  const floor = claudeLaunchFloor(policy, grant.level);
+  const floor = claudeLaunchFloor(policy, grant.level, grant.worktree !== undefined);
   if (
     (floor === "acceptEdits" || floor === "auto")
     && !hasStricterOperatorRulesForFloor(policy, grant.source, floor, projectPath)

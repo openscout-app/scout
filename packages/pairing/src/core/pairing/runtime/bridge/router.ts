@@ -1764,16 +1764,11 @@ const mobileRouter = t.router({
       });
       const stats = permissionStats({ since });
       const policy = loadContinuationPolicy();
-      const topRules = (policy.permissions?.allow?.length ?? 0)
-        + (policy.permissions?.ask?.length ?? 0)
-        + (policy.permissions?.deny?.length ?? 0);
-      const grantRules = policy.grants.reduce((sum, g) => {
-        if (g.scope !== "project" || !g.permissions) return sum;
-        return sum
-          + (g.permissions.allow?.length ?? 0)
-          + (g.permissions.ask?.length ?? 0)
-          + (g.permissions.deny?.length ?? 0);
-      }, 0);
+      const ruleCount = [
+        policy.permissions,
+        ...policy.grants.map((grant) => grant.scope === "project" ? grant.permissions : undefined),
+        ...Object.values(policy.projectRules ?? {}),
+      ].reduce((sum, lists) => sum + (lists?.allow?.length ?? 0) + (lists?.ask?.length ?? 0) + (lists?.deny?.length ?? 0), 0);
       return {
         records: records.map((r) => ({
           at: r.at,
@@ -1803,7 +1798,7 @@ const mobileRouter = t.router({
           allowModel: policy.allowModel === true,
           defaultMode: policy.defaultMode ?? "default",
           grantCount: policy.grants.length,
-          ruleCount: topRules + grantRules + Object.values(policy.projectAllows ?? {}).reduce((sum, rules) => sum + rules.length, 0),
+          ruleCount,
         },
       };
     }),

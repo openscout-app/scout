@@ -36,13 +36,13 @@ export function resolveHookAllowCacheDirectory(): string {
 
 /**
  * True only when the operator has no active continuation grants, custom rules,
- * project allow lists, or automatic mode. Older hook clients used this to decide
+ * project rules, or automatic mode. Older hook clients used this to decide
  * whether to cache a read-only deferral to the harness.
  */
 export function isFastPathEligiblePolicy(policy: ContinuationPolicyFile): boolean {
   if (policy.grants.length > 0) return false;
   if (policy.defaultMode === "auto") return false;
-  if (policy.projectAllows && Object.keys(policy.projectAllows).length > 0) return false;
+  if (policy.projectRules && Object.keys(policy.projectRules).length > 0) return false;
   if (policy.permissions) {
     const { allow, ask, deny } = policy.permissions;
     if ((allow && allow.length > 0) || (ask && ask.length > 0) || (deny && deny.length > 0)) return false;
