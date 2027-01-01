@@ -6372,6 +6372,8 @@ const brokerService = createBrokerCoreService({
   readStorageStatus: () => {
     const spine = readSpineStatusForHealth();
     return {
+      // Spine is the canonical journal: this says whether its commits land.
+      journal: spineBridge.kernel.writer.writeStatus(),
       spine,
       legacyMigration: {
         status: spine.migration.status,
