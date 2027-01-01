@@ -111,6 +111,7 @@ imported as first-party Scout messages.
 | `@openscout/runtime/broker-process-manager` | Service config, status, install/start/stop/restart helpers. |
 | `@openscout/runtime/broker-trpc-router` | tRPC router surface for broker-adjacent hosts. |
 | `@openscout/runtime/registry` | Runtime registry snapshot helpers. |
+| `@openscout/runtime/tail/window` | Bounded session summaries, identity, ordering and retention. |
 | `@openscout/runtime/local-agents` | Local agent config, launch, wake, and session helpers. |
 | `@openscout/runtime/harness-catalog` | Known harness catalog and readiness reporting. |
 | `@openscout/runtime/system-probes` | Cached local system probes and scoutd-backed probe client. |
@@ -372,3 +373,25 @@ progress, completion and blocked reasons. An empty report list means the
 program has supplied no status. Reads are on demand. A launch receipt
 confirms the observed harness process. If its window shows a startup dialog,
 resolve it in Rex before sending work.
+
+### Following local session changes
+
+For a trusted local reader, `GET /v1/tail/stream?projection=sessions` holds
+a shared session window while delivering the ordinary resumable tail. Open
+the stream first. Reconnect with both `since` and the stream's `sinceEpoch`.
+When the last reader leaves, the session epoch expires even if the raw
+tail still retains the cursor. Only `cursorStatus: "found"` confirms an
+unbroken replay. After a gap, buffer arrivals while a background worker
+reads `/v1/tail/recent?projection=sessions&transcripts=1&wait=1&limit=1200`.
+Use `mergeSessionWindow` to reconcile overlapping disk and live lines. A
+foreground read omits `wait` and receives the current page and its state
+(`refreshing`, `ready` or `unavailable`) without starting transcript work.
+The last reader releases the window. This local page accepts no search,
+session, peer or source filters. Use the ordinary filtered reads for those.
+
+For a short display list, add `&format=page&limit=120` to the stream URL.
+The server sends at most 200 display rows, oldest first, without provider
+records. Begin with a `tail.page` reset. On each append, drop the specified
+prefix and append the new events. A reset replaces the full page. A pulse
+confirms the current revision. Reconnect for a fresh reset on a missing
+revision, invalid edit or silent source. A revision belongs to one stream.

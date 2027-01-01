@@ -1049,6 +1049,22 @@ describe("tail transcript replay memo", () => {
     expect(loads).toBe(2);
   });
 
+  test("a session seed rechecks a changed file even when it joins a reader inside grace", async () => {
+    const path = await transcriptFile();
+    let loads = 0;
+    const load = async () => [event({ id: `load-${++loads}` })];
+    const read = (skipActiveGrace = false) =>
+      __testing.memoizedTranscriptReplay(path, "recent:lines:200", load, undefined, skipActiveGrace);
+
+    await read();
+    await appendFile(path, "during disconnect\n", "utf8");
+    const [ordinary, seed] = await Promise.all([read(), read(true)]);
+    expect(ordinary[0]?.id).toBe("load-1");
+    expect(seed[0]?.id).toBe("load-2");
+    expect((await read(true))[0]?.id).toBe("load-2");
+    expect(loads).toBe(2);
+  });
+
   test("bounds stale replay time while a transcript is written continuously", async () => {
     const path = await transcriptFile();
     let loads = 0;

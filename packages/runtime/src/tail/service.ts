@@ -1708,9 +1708,10 @@ async function refreshDiscoveryPass(
 function runDiscovery(
   scope: TailDiscoveryScope,
   options: { pruneMissing: boolean } = { pruneMissing: scope !== "hot" },
+  discoverySources: readonly TranscriptSource[] = sources,
 ): Promise<DiscoverySnapshot> {
   if (discoveryInFlight) return discoveryInFlight;
-  discoveryInFlight = refreshDiscovery(scope, options)
+  discoveryInFlight = refreshDiscovery(scope, options, discoverySources)
     .finally(() => {
       discoveryInFlight = null;
     });
@@ -1923,18 +1924,16 @@ export async function scanReadOnlyTailDiscovery(
 export async function getTailDiscovery(
   options: boolean | TailDiscoveryOptions = false,
 ): Promise<DiscoverySnapshot> {
-  const { force, scope } = normalizeTailDiscoveryOptions(options);
+  const { force, scope, joinRefresh } = normalizeTailDiscoveryOptions(options);
   if (scope === "all") {
     return scanReadOnlyTailDiscovery("all", { force });
   }
   const discoveryScope: TailDiscoveryScope = scope ?? (force ? "deep" : "shallow");
-  if (force) {
-    scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
-    return lastDiscovery ?? emptyDiscoverySnapshot();
-  }
-  if (lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS) {
+  if (joinRefresh && discoveryInFlight) return discoveryInFlight;
+  if (!force && lastDiscovery && Date.now() - lastDiscovery.generatedAt <= DISCOVERY_CACHE_MAX_AGE_MS) {
     return lastDiscovery;
   }
+  if (joinRefresh) return runDiscovery(discoveryScope);
   scheduleDiscovery(discoveryScope, { pruneMissing: discoveryScope !== "hot" });
   return lastDiscovery ?? emptyDiscoverySnapshot();
 }
@@ -2159,6 +2158,8 @@ export const __testing = {
     lastReadOnlyAllDiscovery = null;
     installDiscovery(null);
   },
+  runDiscovery: (testSources: readonly TranscriptSource[]) =>
+    runDiscovery("shallow", { pruneMissing: false }, testSources),
   refreshDiscovery: (
     testSources: readonly TranscriptSource[],
     scope: TailDiscoveryScope = "hot",
@@ -2331,10 +2332,17 @@ async function memoizedTranscriptReplay(
   variant: string,
   load: (kept: KeptReplay | null) => Promise<TailEvent[] | TranscriptReplay | null>,
   dependency?: TranscriptReplayDependencyFingerprint,
+  skipActiveGrace = false,
 ): Promise<TailEvent[]> {
   const cacheKey = `${transcriptPath}\u0000${variant}`;
-  const inFlight = transcriptReplayInFlight.get(cacheKey);
-  if (inFlight) return [...await inFlight];
+  let inFlight = transcriptReplayInFlight.get(cacheKey);
+  while (inFlight) {
+    if (!skipActiveGrace) return [...await inFlight];
+    // The other reader may have used the old copy or started before
+    // observation resumed. Recheck the fingerprint after it finishes.
+    await inFlight;
+    inFlight = transcriptReplayInFlight.get(cacheKey);
+  }
   // Claim the read before stat yields. Otherwise two requests can both miss
   // the memo and start loading the same transcript.
   const promise = read();
@@ -2367,7 +2375,7 @@ async function memoizedTranscriptReplay(
       return cached.events;
     }
     const now = Date.now();
-    if (cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
+    if (!skipActiveGrace && cached && now - effectiveMtimeMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
       cached.staleSinceMs ??= now;
       if (now - cached.staleSinceMs < TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS) {
         return cached.events;
@@ -2395,6 +2403,7 @@ function replayContextKey(transcript: DiscoveredTranscript, process: DiscoveredP
 async function readWatcherTranscriptEvents(
   watcher: Watcher,
   options?: {
+    skipActiveGrace?: boolean;
     perTranscriptLineLimit?: number;
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
@@ -2426,6 +2435,7 @@ async function readWatcherTranscriptEvents(
         return parsedEventsToArray(raw);
       },
       store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs },
+      options?.skipActiveGrace,
     );
   }
 
@@ -2453,6 +2463,8 @@ async function readWatcherTranscriptEvents(
       kindQuota: options?.kindQuota,
       compact: (event) => compactEvent(event),
     }, kept),
+    undefined,
+    options?.skipActiveGrace,
   );
 }
 
@@ -2484,6 +2496,10 @@ export async function readRecentTranscriptEvents(
     perTranscriptLineLimit?: number;
     kinds?: TailEventKind[];
     perTranscriptKindLimit?: number;
+    /** A one-shot seed cannot wait for the next poll to notice new lines. */
+    skipActiveGrace?: boolean;
+    /** The session summary selects a fair slice before global recency can discard quiet logs. */
+    selectWindow?: (oldestFirst: TailEvent[], limit: number) => TailEvent[];
     accepts?: (event: TailEvent) => boolean;
     since?: number;
   },
@@ -2525,7 +2541,9 @@ export async function readRecentTranscriptEvents(
     seenSessionKeys.add(sessionRegistryKey(watcher.transcript));
     reads.push({
       transcript: watcher.transcript,
-      read: () => readWatcherTranscriptEvents(watcher, { perTranscriptLineLimit: lineLimit, kinds, kindQuota }),
+      read: () => readWatcherTranscriptEvents(watcher, {
+        perTranscriptLineLimit: lineLimit, kinds, kindQuota, skipActiveGrace: options?.skipActiveGrace,
+      }),
       // Antigravity numbers native steps independently of the reader offset.
       groupLines: !watcher.source.parseFile && watcher.source.name !== AntigravitySource.name,
     });
@@ -2554,6 +2572,7 @@ export async function readRecentTranscriptEvents(
           kinds,
           kindQuota,
           initialReadBytes: RECENT_TRANSCRIPT_READ_BYTES,
+          skipActiveGrace: options?.skipActiveGrace,
           accepts: options?.accepts,
         }),
       });
@@ -2580,14 +2599,12 @@ export async function readRecentTranscriptEvents(
     i += batch.length;
   }
 
-  return events
-    .filter((event) => (
-      (!kinds || kinds.has(event.kind))
-      && (options?.since === undefined || event.ts >= options.since)
-      && (!options?.accepts || options.accepts(event))
-    ))
-    .sort((left, right) => compareTailTimes(right, left))
-    .slice(0, limit);
+  const eligible = events.filter(event =>
+    (!kinds || kinds.has(event.kind))
+    && (options?.since === undefined || event.ts >= options.since)
+    && (!options?.accepts || options.accepts(event)));
+  if (options?.selectWindow) return options.selectWindow(eligible.sort(compareTailTimes), limit).reverse();
+  return eligible.sort((left, right) => compareTailTimes(right, left)).slice(0, limit);
 }
 
 function normalizeTailSessionRef(value: string | null | undefined): string | null {
@@ -2680,6 +2697,7 @@ async function parseTranscriptSessionEvents(
     kinds?: Set<TailEventKind> | null;
     kindQuota?: number;
     initialReadBytes?: number;
+    skipActiveGrace?: boolean;
     accepts?: (event: TailEvent) => boolean;
   },
 ): Promise<TailEvent[]> {
@@ -2727,7 +2745,7 @@ async function parseTranscriptSessionEvents(
       kindQuota: options?.kindQuota,
       compact: (event) => compactEvent(event),
     }, kept);
-  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
+  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined, options?.skipActiveGrace);
 
   return parsed
     .filter((event) => (!options?.kinds?.size || options.kinds.has(event.kind)) && (!options?.accepts || options.accepts(event)))

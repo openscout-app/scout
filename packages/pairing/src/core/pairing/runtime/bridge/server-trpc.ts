@@ -781,11 +781,8 @@ export function startBridgeServerTRPC(options: {
       }
     });
 
-    // Mobile Tail is NOT pushed the live firehose here. The phone polls a recent
-    // slice (mobile.tail) only while the Tail view is open — bandwidth/battery
-    // friendly and resilient to broker restarts, where this singleton push would
-    // silently go stale. See readScoutBrokerTailRecent / TailSurface.
-
+    // Mobile Tail subscribes on demand through mobile.tailChanges. Opening
+    // an idle bridge connection starts no tail work.
     state.brokerWatchAbort?.abort();
     const brokerWatchAbort = new AbortController();
     state.brokerWatchAbort = brokerWatchAbort;
