@@ -2,6 +2,8 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
 import { codexTaskCompleteError, unwrapAntigravityToolArgs } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
@@ -266,11 +268,8 @@ function parseMaybeJsonObject(value: unknown): unknown {
 }
 
 function stripCodexHostDirectives(rawText: string): string {
-  const withoutCitations = rawText.replace(
-    /(^|\n)[ \t]*<oai-mem-citation>\s*[\s\S]*?<\/oai-mem-citation>[ \t]*(?=\n|$)/gu,
-    "\n",
-  );
-  return withoutCitations
+  // The brief also omits unknown host directives from its single-line preview.
+  return projectCodexAssistantText(rawText).text
     .split(/\r?\n/u)
     .filter((line) => !/^::[a-z][a-z0-9-]*\{.*\}$/u.test(line.trim()))
     .join("\n")
@@ -787,7 +786,7 @@ function extractHeadGoalAndTouches(
         const msg = record.message;
         if (!goal && msg.role === "user") {
           const text = extractContentText(msg.content, new Set(["text", "input_text"]));
-          if (text) goal = text;
+          if (text) goal = classifyHarnessPrompt(harness, text)?.words ?? text;
         } else if (includeTouches && msg.role === "assistant" && Array.isArray(msg.content)) {
           for (const part of msg.content) {
             if (!isRecord(part) || part.type !== "toolCall") continue;
@@ -818,7 +817,7 @@ function extractHeadGoalAndTouches(
       if (!goal && record.type === "USER_INPUT" && record.source === "USER_EXPLICIT" && typeof record.content === "string") {
         const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|<ADDITIONAL_METADATA>|$)/u.exec(record.content);
         const text = (request?.[1] ?? record.content.split("<ADDITIONAL_METADATA>", 1)[0] ?? "").trim();
-        if (text) goal = text;
+        if (text) goal = classifyHarnessPrompt(harness, text)?.words ?? text;
       } else if (includeTouches && record.type === "PLANNER_RESPONSE" && stepIndex !== null) {
         const calls = Array.isArray(record.tool_calls) ? record.tool_calls : [];
         for (const [offset, call] of calls.entries()) {

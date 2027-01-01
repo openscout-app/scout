@@ -1,6 +1,6 @@
 {
   "name": "@openscout/agent-sessions",
-  "version": "0.12.3",
+  "version": "0.12.4",
   "description": "Browser-safe session boundary for OpenScout agent sessions",
   "license": "Apache-2.0",
   "type": "module",
@@ -69,6 +69,20 @@
       "import": "./dist/adapters/claude-code/index.js",
       "default": "./dist/adapters/claude-code/index.js"
     },
+    "./assistant-text": {
+      "browser": "./src/adapters/assistant-text.ts",
+      "bun": "./src/adapters/assistant-text.ts",
+      "types": "./dist/adapters/assistant-text.d.ts",
+      "import": "./dist/adapters/assistant-text.js",
+      "default": "./dist/adapters/assistant-text.js"
+    },
+    "./adapters/codex/host-metadata": {
+      "browser": "./src/adapters/codex/host-metadata.ts",
+      "bun": "./src/adapters/codex/host-metadata.ts",
+      "types": "./dist/adapters/codex/host-metadata.d.ts",
+      "import": "./dist/adapters/codex/host-metadata.js",
+      "default": "./dist/adapters/codex/host-metadata.js"
+    },
     "./adapters/codex/prompt-markup": {
       "bun": "./src/adapters/codex/prompt-markup.ts",
       "types": "./dist/adapters/codex/prompt-markup.d.ts",
@@ -76,6 +90,7 @@
       "default": "./dist/adapters/codex/prompt-markup.js"
     },
     "./prompt-classifiers": {
+      "browser": "./src/adapters/prompt-classifiers.ts",
       "bun": "./src/adapters/prompt-classifiers.ts",
       "types": "./dist/adapters/prompt-classifiers.d.ts",
       "import": "./dist/adapters/prompt-classifiers.js",

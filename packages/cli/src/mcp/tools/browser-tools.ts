@@ -48,11 +48,23 @@ export function registerBrowserTools(
   const setup: ScoutProfileSetupRunner = async options => injectedSetup
     ? injectedSetup(options)
     : (await setupModule()).defaultScoutProfileSetup(providedRouter ? { dryRun: true } : options);
-  const execute = async (request: BrowserActionRequest) => (await setupModule()).executeBrowser(router, request, setup);
+  // Keep the transport's driver identity and action outside tool input. Pick
+  // only the five routing fields shared by all profile-aware browser tools.
+  const execute = async (
+    request: Omit<BrowserActionRequest, "driverId" | keyof typeof routingAuthSchema>,
+    route: Pick<BrowserActionRequest, keyof typeof routingAuthSchema>,
+  ) => {
+    const { adapter, mode, profile, profileScope, allowPersonalProfile } = route;
+    const { executeBrowser } = await setupModule();
+    return formatReceipt(await executeBrowser(router, {
+      ...request, driverId: defaultDriverId, adapter, mode, profile, profileScope, allowPersonalProfile,
+    }, setup));
+  };
+  const idempotentAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: true };
   server.registerTool(
     "scua_browser_status",
     {
-      description: "Check Scout's real non-headless browser adapters (normal Chrome's Scout profile, Chrome/Safari companion, managed Chrome over CDP, Safari, external engines) and active lease. A Scout profile without the Scout Browser Companion extension reports what is missing. Managed Chrome works directly over CDP even when Scout Computer is offline (pass direct=true or screen='live' on scua_browser_open). Prefer Scout browser tools over headless browsing.",
+      description: "Check browser adapters, the active lease and Scout Browser Companion. A disconnected Chrome profile can reconnect with its saved role. Prefer Scout browser tools over headless browsing.",
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
@@ -70,24 +82,17 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_profiles",
     {
-      description: "List Chrome profiles available to Scout: normal Chrome profiles split into Scout-scoped profiles (Mode 1 default, e.g. 'Scout') and personal profiles (Mode 2, requires explicit permission), plus any isolated managed CDP profiles.",
+      description: "List Scout, personal (explicit permission required) and managed Chrome profiles.",
       inputSchema: {},
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      annotations: idempotentAnnotations,
     },
-    async () => {
-      const receipt = await execute({
-        action: "profiles",
-        driverId: defaultDriverId,
-        adapter: "scout-native",
-      });
-      return formatReceipt(receipt);
-    },
+    () => execute({ action: "profiles" }, { adapter: "scout-native" }),
   );
 
   server.registerTool(
     "scua_browser_open",
     {
-      description: "Open a URL in a real non-headless browser through Scout. Normal Google Chrome has two modes and is never relaunched with a separate user data folder: (1) the Scout profile (default; mode='regular', profile 'Scout', a peer of the operator's own profiles), driven by the Scout Browser Companion extension installed in that profile only, and (2) the operator's own profile on purpose (mode='regular' + profile + allowPersonalProfile=true or a personal-profile lease), only where the operator set the extension up as a personal profile. Scout prepares Companion when missing and reports remaining approvals. Managed Chrome on an optional separate Chromium-family browser uses the agent screen by default, and runs directly when Scout Computer is offline (supervision.delivery says which). screen='agent' requires the agent screen; direct=true or screen='live' chooses direct CDP. Later actions follow the choice. An action the operator refused, has not answered or paused is not run.",
+      description: "Open a URL in a real browser. Normal Chrome (mode='regular') defaults to the dedicated Scout profile with Companion. Never use a separate user data folder. Personal profiles require their own Companion setup, profile name and allowPersonalProfile=true or a personal-profile lease. Scout reports any missing approvals. Managed Chrome defaults to Virtual Agent Space (direct=true or screen='live' for direct CDP). An action the operator refused, has not answered or paused is not run.",
       inputSchema: {
         url: z.string().url(),
         direct: z.boolean().optional(),
@@ -116,22 +121,15 @@ export function registerBrowserTools(
           at: Date.now(),
         });
       }
-      const receipt = await execute({
+      return execute({
         action: "open",
-        driverId: defaultDriverId,
         url: args.url,
         screen: args.screen ?? (args.direct ? "live" : undefined),
         pip: args.pip,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        adapter: args.adapter,
-        mode: args.mode,
         newTab: args.newTab,
         background: args.background,
         policy: args.allowOrigins?.length ? { allowOrigins: args.allowOrigins } : undefined,
-      });
-      return formatReceipt(receipt);
+      }, args);
     },
   );
 
@@ -142,20 +140,9 @@ export function registerBrowserTools(
       inputSchema: {
         ...routingAuthSchema,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      annotations: idempotentAnnotations,
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "tabs",
-        driverId: defaultDriverId,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-      });
-      return formatReceipt(receipt);
-    },
+    (args) => execute({ action: "tabs" }, args),
   );
 
   server.registerTool(
@@ -168,23 +155,14 @@ export function registerBrowserTools(
         url: z.string().optional(),
         secretCutoffOrigins: z.array(z.string()).optional(),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      annotations: idempotentAnnotations,
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "snapshot",
-        driverId: defaultDriverId,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-        url: args.url,
-        policy: args.secretCutoffOrigins?.length ? { secretCutoffOrigins: args.secretCutoffOrigins } : undefined,
-      });
-      return formatReceipt(receipt);
-    },
+    (args) => execute({
+      action: "snapshot",
+      tabId: args.tabId,
+      url: args.url,
+      policy: args.secretCutoffOrigins?.length ? { secretCutoffOrigins: args.secretCutoffOrigins } : undefined,
+    }, args),
   );
 
   server.registerTool(
@@ -198,21 +176,12 @@ export function registerBrowserTools(
         tabId: tabIdSchema,
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "click",
-        driverId: defaultDriverId,
-        selector: args.selector,
-        label: args.label,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-      });
-      return formatReceipt(receipt);
-    },
+    (args) => execute({
+      action: "click",
+      selector: args.selector,
+      label: args.label,
+      tabId: args.tabId,
+    }, args),
   );
 
   server.registerTool(
@@ -227,22 +196,13 @@ export function registerBrowserTools(
         tabId: tabIdSchema,
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "fill",
-        driverId: defaultDriverId,
-        selector: args.selector,
-        label: args.label,
-        text: args.text,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-      });
-      return formatReceipt(receipt);
-    },
+    (args) => execute({
+      action: "fill",
+      selector: args.selector,
+      label: args.label,
+      text: args.text,
+      tabId: args.tabId,
+    }, args),
   );
 
   server.registerTool(
@@ -259,28 +219,19 @@ export function registerBrowserTools(
         tabId: tabIdSchema,
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "resize",
-        driverId: defaultDriverId,
-        viewport: args.width && args.height
-          ? {
-              width: args.width,
-              height: args.height,
-              mobile: args.mobile,
-              deviceScaleFactor: args.deviceScaleFactor,
-            }
-          : undefined,
-        reset: args.reset,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-      });
-      return formatReceipt(receipt);
-    },
+    (args) => execute({
+      action: "resize",
+      viewport: args.width && args.height
+        ? {
+            width: args.width,
+            height: args.height,
+            mobile: args.mobile,
+            deviceScaleFactor: args.deviceScaleFactor,
+          }
+        : undefined,
+      reset: args.reset,
+      tabId: args.tabId,
+    }, args),
   );
 
   server.registerTool(
@@ -295,22 +246,13 @@ export function registerBrowserTools(
         secretCutoffOrigins: z.array(z.string()).optional(),
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "screenshot",
-        driverId: defaultDriverId,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-        url: args.url,
-        outputPath: args.outputPath,
-        policy: args.secretCutoffOrigins?.length ? { secretCutoffOrigins: args.secretCutoffOrigins } : undefined,
-      });
-      return formatReceipt(receipt);
-    },
+    (args) => execute({
+      action: "screenshot",
+      tabId: args.tabId,
+      url: args.url,
+      outputPath: args.outputPath,
+      policy: args.secretCutoffOrigins?.length ? { secretCutoffOrigins: args.secretCutoffOrigins } : undefined,
+    }, args),
   );
 
   server.registerTool(
@@ -323,19 +265,10 @@ export function registerBrowserTools(
         tabId: tabIdSchema,
       },
     },
-    async (args) => {
-      const receipt = await execute({
-        action: "close",
-        driverId: defaultDriverId,
-        scope: args.scope,
-        adapter: args.adapter,
-        mode: args.mode,
-        profile: args.profile,
-        profileScope: args.profileScope,
-        allowPersonalProfile: args.allowPersonalProfile,
-        tabId: args.tabId,
-      });
-      return formatReceipt(receipt);
-    },
+    (args) => execute({
+      action: "close",
+      scope: args.scope,
+      tabId: args.tabId,
+    }, args),
   );
 }

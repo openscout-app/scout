@@ -48,8 +48,14 @@ export function defaultScoutMcpDependencies(
       const opener = process.platform === "darwin" ? "/usr/bin/open"
         : process.platform === "linux" && (env.DISPLAY || env.WAYLAND_DISPLAY) ? "xdg-open" : null;
       if (!opener) return false;
-      const { execSystemFile } = await runtimeTools();
-      const result = await execSystemFile(opener, [url], { timeoutMs: 5_000 });
+      // The card handler already rebuilt this URL on the configured local origin.
+      // execSystemFile maps single-argument openers to scoutd's file-only reveal.open.
+      const { execProbeFile } = await runtimeTools();
+      const timeoutMs = 5_000;
+      const args = process.platform === "darwin" ? ["-u", url] : [url];
+      const result = await execProbeFile({
+        probeId: "scout_work_open", startedAt: Date.now(), timeoutMs, signal: AbortSignal.timeout(timeoutMs),
+      }, opener, args);
       return result.exitCode === 0;
     },
     replyTask: async (input) => (await messages()).replyToScoutTask(input),

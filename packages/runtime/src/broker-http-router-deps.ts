@@ -65,6 +65,7 @@ import type { createMeshPing } from "./mesh-ping.js";
 import type { createMeshPeerRead } from "./mesh-peer-read.js";
 import type { MeshDiagnostics } from "./mesh-diagnostics.js";
 import type { SessionNameService } from "./session-names.js";
+import type { CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
 import type { BrokerPermissionService } from "./broker-permission-service.js";
 import type { PermissionDesktopReport } from "./permission-alerts.js";
 import type { BrokerDecisionCardService } from "./broker-decision-cards.js";
@@ -300,7 +301,7 @@ export type BrokerHttpRouterDeps = {
         ok: false;
         steered: false;
         flightId: string;
-        code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt" | "external_cloud_approval_required";
         method: string | null;
         transport: string | null;
         reason?: string;
@@ -355,7 +356,7 @@ export type BrokerHttpRouterDeps = {
         steered: false;
         sessionId: string;
         nodeId?: string;
-        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt" | "external_cloud_approval_required";
         method: string | null;
         transport: string | null;
         reason?: string;
@@ -424,6 +425,7 @@ export type BrokerHttpRouterDeps = {
   /** Fleet replication: serve this node's shared Spine changes, report peer links and the mirror. */
   meshPeerLinks?: MeshPeerLinkHttpDeps;
   permissionService?: BrokerPermissionService;
+  cloudSteerApprovals?: CloudSteerApprovalStore;
   reportPermissionDesktop?: (report: PermissionDesktopReport) => void;
   /** Where the permission rules and their record live; defaults to the operator's own files. */
   permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };

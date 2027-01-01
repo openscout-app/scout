@@ -235,6 +235,11 @@ export function projectHostRouteTarget(input: BrokerRouteTargetInput): string | 
   return undefined;
 }
 
+/** The cloud provider's environment a project-path ask names, when it names one. */
+export function projectEnvironmentRouteTarget(input: BrokerRouteTargetInput): string | undefined {
+  return input.target?.kind === "project_path" ? input.target.environment?.trim() || undefined : undefined;
+}
+
 /** Resolver refusal codes for a session address scoped to a host this broker cannot answer for. */
 const SESSION_HOST_REFUSALS: ReadonlySet<string> = new Set([
   "session_host_unknown",

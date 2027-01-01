@@ -4578,6 +4578,9 @@ export async function startLocalAgent(input: StartLocalAgentInput): Promise<Scou
     });
   }
 
+  // Going online reactivates a dormant agent. Registering it for new work does too.
+  if (!shouldEnsureOnline) await clearRelayAgentOverrideInactive(targetAgentId);
+
   const finalOverrides = await readRelayAgentOverrides();
   const finalOverride = finalOverrides[targetAgentId];
   if (!finalOverride) {

@@ -125,6 +125,13 @@ peer, guest, scoped, or missing transport context. They are not forwarded.
   message/event journal. Connect first, then list and deduplicate by show ID.
   Reconnect and list after disconnect: SSE is live invalidation, not replay.
   Slow streams disconnect; at most 32 streams are admitted.
+  Add `visibility=1` for `show.visibility` after a committed hide or restore,
+  once per matching file in the publication. The event contains `id`,
+  `projectRoot`, `worktree`, `agentId`, `sessionId`, `sourcePath` and
+  `removed`. The same project and creation-time filters apply. This option
+  also sends `show.coverage` on connection and every 15 seconds with the
+  number of creation and visibility events on this connection. Relist on a
+  count mismatch or reconnect. A preview or unchanged write emits nothing.
 
 ## Record
 

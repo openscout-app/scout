@@ -12,6 +12,7 @@ import {
   type ScoutDispatchUnavailableTarget,
 } from "@openscout/protocol";
 
+import { stripExternalCloudSteerMetadata } from "./cloud-steer-approvals.js";
 import { resolveHandoffTarget } from "./broker-handoff-target.js";
 import type { BrokerJournalEntry } from "./broker-mutations.js";
 import {
@@ -125,6 +126,9 @@ export class BrokerInvocationDispatchService {
     workItem?: DeliveryWorkItemResolution["pendingCreation"],
     receiptMessage?: MessageRecord,
   ): Promise<{ flight: FlightRecord; dispatchJob: BrokerInvocationDispatchJob }> => {
+    // Commands reach here without a wire schema. The caller keeps this object,
+    // so change it in place.
+    if (invocation.metadata) invocation.metadata = stripExternalCloudSteerMetadata(invocation.metadata);
     const { flight, dispatchJob, entries } = await this.deps.recordInvocation(invocation, {
       createDispatchJob: (nextFlight) => createInvocationDispatchJob(
         invocation,

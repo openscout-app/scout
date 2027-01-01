@@ -162,6 +162,24 @@ describe("TranscriptTailer", () => {
     expect(afterTruncate.events).toHaveLength(0);
   });
 
+  test("shared Codex replies exclude host metadata before clipping but keep operator examples", async () => {
+    const dir = makeTempDir("codex-citations-");
+    const transcript = join(dir, "rollout.jsonl");
+    const citation = "<oai-mem-citation>\n<citation_entries>\n" + "private".repeat(1500) + "\n</citation_entries>\n</oai-mem-citation>";
+    const records = [
+      { type: "event_msg", payload: { type: "user_message", message: "What is <oai-mem-citation>?" } },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done.\n" + citation }] } },
+      { type: "event_msg", payload: { type: "agent_message", message: "Another answer.\n" + citation } },
+      { type: "event_msg", payload: { type: "agent_message", message: citation } },
+      { type: "event_msg", payload: { type: "task_complete" } },
+    ];
+    writeFileSync(transcript, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    const { events } = await new TranscriptTailer().tail(transcript, { sessionId: "shared", harness: "codex", projectRoot: dir });
+    expect(events.map(event => [event.kind, event.payload.text])).toEqual([
+      ["turn.user", "What is <oai-mem-citation>?"], ["turn.assistant", "Done."], ["turn.assistant", "Another answer."], ["turn.done", undefined],
+    ]);
+  });
+
   test("deduplicates Codex response_item/event_msg user pairs and skips harness-only environment_context", async () => {
     const dir = makeTempDir("codex-dedupe-");
     const transcript = join(dir, "codex-users.jsonl");
@@ -243,8 +261,39 @@ describe("TranscriptTailer", () => {
       "turn.done",
       "turn.done",
     ]);
+    expect(result.events[0]?.payload.text).toBe("Inspect README.md and summarize.");
     expect(result.events[1]?.payload.text).toContain("Bullet two");
     expect(result.events[2]?.payload.reason).toBe("end_turn");
     expect(result.events[3]?.payload.reason).toBe("stop_hook_summary");
+  });
+
+  test("an unpinned Claude tail drops host wrappers and keeps the operator's words", async () => {
+    const dir = makeTempDir("scout-tailer-claude-markup-");
+    const transcript = join(dir, "session.jsonl");
+    const lines = [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-reminder",
+        timestamp: "2026-12-01T12:20:00.000Z",
+        message: { role: "user", content: "<system-reminder>private</system-reminder>\nInspect README.md and summarize." },
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "u-only",
+        timestamp: "2026-12-01T12:20:01.000Z",
+        message: { role: "user", content: "<system-reminder>private</system-reminder>" },
+      }),
+    ];
+    writeFileSync(transcript, `${lines.join("\n")}\n`, "utf8");
+
+    const result = await new TranscriptTailer().tail(transcript, {
+      sessionId: "sess_claude_markup",
+      harness: "claude",
+      projectRoot: dir,
+    });
+
+    expect(result.events.map((event) => event.payload.text)).toEqual(["Inspect README.md and summarize."]);
+    expect(JSON.stringify(result.events)).not.toContain("system-reminder");
+    expect(JSON.stringify(result.events)).not.toContain("private");
   });
 });

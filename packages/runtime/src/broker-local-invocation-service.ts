@@ -46,6 +46,7 @@ import {
   type A2AHttpInvocationResult,
 } from "./a2a-http-endpoint.js";
 import { invokeCloudAgentEndpoint } from "./cloud-agent-invocation.js";
+import type { CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
 import { isCloudAgentEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { latestEndpointForAgent } from "./broker-endpoint-selection.js";
 import {
@@ -223,6 +224,9 @@ export type SandboxedInvocationResult = {
 };
 
 export type BrokerLocalInvocationServiceOptions = {
+  invokeCloudAgentEndpoint?: typeof invokeCloudAgentEndpoint;
+  /** Operator approvals an agent needs to steer a cloud session started outside Scout. */
+  cloudSteerApprovals?: CloudSteerApprovalStore;
   pendingTaskFollowups?: (invocationId: string) => Promise<MessageRecord[]>;
   nodeId: string;
   runtime: LocalInvocationRuntime;
@@ -1501,7 +1505,9 @@ export class BrokerLocalInvocationService {
       return (this.options.invokeA2AHttpEndpoint ?? invokeA2AHttpEndpoint)(endpoint, invocation);
     }
     if (isCloudAgentEndpoint(endpoint)) {
-      return invokeCloudAgentEndpoint(endpoint, invocation, hooks);
+      return (this.options.invokeCloudAgentEndpoint ?? invokeCloudAgentEndpoint)(endpoint, invocation, hooks, {
+        steerApprovals: this.options.cloudSteerApprovals,
+      });
     }
     return this.options.invokeLocalAgentEndpoint(endpoint, invocation, hooks);
   }

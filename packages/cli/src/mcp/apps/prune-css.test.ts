@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { cardThemeCss } from "./card-css";
 import { classUsage, pruneCss, requiredClasses } from "./prune-css";
+
+test("card colors follow the retained styles and client script in both themes", () => {
+  const script = 'element.className = "kept"; element.style.color = "var(--c-warn)"';
+  const rules = pruneCss(".kept{color:var(--c-muted)}.unused{color:var(--c-bad)}", script);
+  const theme = cardThemeCss(rules + script);
+  expect(theme.match(/--c-muted:var\(--color-text-secondary,/g)).toHaveLength(2);
+  expect(theme.match(/--c-warn:var\(--color-text-warning,/g)).toHaveLength(2);
+  expect(theme).not.toContain("--c-bad:");
+});
 
 describe("requiredClasses", () => {
   test("collects every class outside functional pseudo classes and attribute selectors", () => {

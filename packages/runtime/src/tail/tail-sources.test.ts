@@ -258,6 +258,7 @@ describe("tail transcript sources", () => {
       makeContext("claude", transcript),
     );
     expect(notice?.kind).toBe("user");
+    expect(notice?.summary).toBe('Background command "Start the studio" completed (exit code 0)');
     expect(notice?.prompt?.harnessOnly).toBe(true);
     expect(notice?.prompt?.parts).toEqual([{
       kind: "notice",
@@ -276,6 +277,7 @@ describe("tail transcript sources", () => {
       }),
       makeContext("claude", transcript),
     );
+    expect(words?.summary).toBe("Make it full width.");
     expect(words?.prompt?.words).toBe("Make it full width.");
     expect(words?.prompt?.parts.map((part) => part.kind)).toEqual(["context", "words"]);
 
@@ -575,6 +577,13 @@ describe("tail transcript sources", () => {
       "context compacted · Earlier work was preserved.",
       "turn cancelled",
     ]);
+    const input = '<notification category="task" type="task.completed">long private output</notification>';
+    const parse = (extra = {}) => KimiSource.parseLine(
+      JSON.stringify({ type: "turn.prompt", time: 5, input, ...extra }), makeContext("kimi", transcript),
+    );
+    expect(parse({ trigger: "notify", origin: { kind: "task", status: "completed" } }))
+      .toMatchObject({ kind: "system", summary: "background task completed" });
+    expect(parse()).toMatchObject({ kind: "user", summary: input });
   });
 
   test("ends Kimi turns from turn.ended and ignores the prompt.completed that follows", () => {
@@ -1017,6 +1026,22 @@ describe("tail transcript sources", () => {
       chunk(`Replaced ${"x".repeat(2_000)}`),
     ].join("\n") + "\n");
     expect(replyNow()).toStartWith("Replaced");
+
+    const notice = [
+      "<system-reminder>",
+      'Background task "call-example" completed (exit code: 0).',
+      "Description: " + "work".repeat(70),
+      'Use fetch_output("call-example") to see the full output.',
+      "</system-reminder>",
+    ].join("\n");
+    const promptNow = (text: string) => {
+      writeFileSync(updatesPath, update({ sessionUpdate: "user_message_chunk", content: { type: "text", text }, _meta: { promptIndex: 0 } }) + "\n");
+      return lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })))
+        .find((event) => event.kind === "user");
+    };
+    expect(promptNow(notice)).toMatchObject({ summary: "Background task completed (exit code 0)", prompt: { harnessOnly: true } });
+    expect(promptNow("Explain this:\n" + notice)?.prompt).toBeUndefined();
+    expect(promptNow(notice.replace("call-example", "call-other"))?.prompt).toBeUndefined();
   });
 
   test("ends Grok turns with a turn-complete event for each outcome", () => {
@@ -1409,6 +1434,16 @@ describe("tail transcript sources", () => {
     expect(userEvent?.source).toBe("pi");
     expect(userEvent?.kind).toBe("user");
     expect(userEvent?.summary).toBe("pi update");
+    const framed = [
+      "<lattices_instructions>Use the <lattices_state> below.</lattices_instructions>",
+      "<lattices_state>" + "context".repeat(100) + "</lattices_state>",
+      "User request:", "pi update",
+    ].join("\n");
+    const fromWindow = PiSource.parseLine(JSON.stringify({
+      type: "message", message: { role: "user", content: framed },
+    }), makeContext("pi", transcripts[0]!));
+    expect(fromWindow?.summary).toBe("pi update");
+    expect(fromWindow?.prompt?.words).toBe("pi update");
 
     const toolLine = JSON.stringify({
       type: "message",
@@ -2083,7 +2118,7 @@ test("a growing Claude transcript is discovered from what it gained", async () =
   }
 });
 
-test("CodexSource unwraps automation <heartbeat> XML before 200-character clipping so long heartbeats never leak raw tags", () => {
+test("CodexSource projects assistant metadata and automation heartbeats before clipping", () => {
   const transcript: DiscoveredTranscript = {
     source: "codex",
     sessionId: "codex-hb-1",
@@ -2095,6 +2130,15 @@ test("CodexSource unwraps automation <heartbeat> XML before 200-character clippi
     size: 512,
   };
   const ctx = makeContext("codex", transcript);
+  const citation = "<oai-mem-citation>\n<citation_entries>\n" + "private".repeat(50) + "\n</citation_entries>\n</oai-mem-citation>";
+  for (const record of [
+    { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done.\n" + citation }] } },
+    { type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage", text: "Done.\n" + citation } } },
+  ]) {
+    const event = CodexSource.parseLine(JSON.stringify(record), ctx);
+    expect(event?.summary).toBe("Done.");
+    expect(event?.raw).toEqual(record);
+  }
   const longMessage =
     "Checked all twelve mesh workers and confirmed zero dropped deliveries, zero orphaned cardless sessions, and healthy SQLite write-ahead log checkpoints across the entire rolling window today.";
   const rawXml = `<heartbeat><automation_id>repo-health-hourly</automation_id><decision>DONT_NOTIFY</decision><message>${longMessage} &amp; clean.</message></heartbeat>`;

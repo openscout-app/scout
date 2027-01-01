@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { skillBrief } from "./skills.js";
+import { stripClientApprovalMetadata } from "./cloud-steer-approvals.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
 
 /** Set on a delivery rerun after its agent thread's fork failed: plan no thread, and say why. */
@@ -58,6 +59,7 @@ import {
   callerContextForDelivery,
   executionWithRouteParams,
   normalizeScoutLabels,
+  projectEnvironmentRouteTarget,
   projectHostRouteTarget,
   projectPathRouteTarget,
   remediationForDispatch,
@@ -204,6 +206,8 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
     projectPath: string;
     /** Mesh machine named by `--on`; the session starts there or nowhere. */
     host?: string;
+    /** The cloud provider's environment, when `host` is the cloud. */
+    environment?: string;
     /** Runtime profile id (`opus`, `fable`, `kimi`, `grok`, ...) when routed by profile. */
     profile?: string;
     execution?: InvocationRequest["execution"];
@@ -1255,6 +1259,7 @@ export class BrokerDeliveryAcceptanceService {
 
     const projectPath = projectPathRouteTarget(payload);
     const projectHost = projectHostRouteTarget(payload);
+    const projectEnvironment = projectEnvironmentRouteTarget(payload);
     const validRuntimeProfileRoute = payload.target?.kind !== "runtime_profile"
       || Boolean(executionForBrokerRuntimeProfile({
         profileId: payload.target.profile,
@@ -1364,6 +1369,7 @@ export class BrokerDeliveryAcceptanceService {
             // Explicitly name this node to prevent the project resolver from
             // falling back to a mesh peer if the local directory disappears.
             ...(reviewGuard || deferFreshCardlessCompletion || payload.runContract || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
+            ...(projectEnvironment ? { environment: projectEnvironment } : {}),
             ...(payload.target?.kind === "runtime_profile" ? { profile: payload.target.profile } : {}),
             execution,
             projectAgent: payload.projectAgent,
@@ -1713,7 +1719,7 @@ export class BrokerDeliveryAcceptanceService {
     const {
       brokerAuthorizedProjectRoot: _strippedAuthorizedRoot,
       ...safePayloadInvocationMetadata
-    } = (payload.invocationMetadata ?? {}) as Record<string, unknown>;
+    } = stripClientApprovalMetadata((payload.invocationMetadata ?? {}) as Record<string, unknown>);
     const invocationMetadata = {
       ...(typeof payload.messageMetadata?.source === "string" && safePayloadInvocationMetadata.source === undefined
         ? { source: payload.messageMetadata.source }

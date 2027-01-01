@@ -179,6 +179,7 @@ const SHOW_DISK_READ_CONCURRENCY = 32;
 export class BrokerShowStore {
   private busy = false;
   private listeners = new Set<(record: ScoutShow) => void>();
+  private visibilityListeners = new Set<(record: ScoutShow, removed: boolean) => void>();
   private cached: ScoutShow[] | null = null;
   private cachedById: Map<string, ScoutShow> | null = null;
   private cachedStamp: ShowDirStamp | null = null;
@@ -187,6 +188,10 @@ export class BrokerShowStore {
   constructor(readonly directory: string, readonly nodeId: string, readonly limits: { fileBytes: number; storeBytes: number; records: number } = SHOW_LIMITS) {}
   subscribe(listener: (record: ScoutShow) => void): () => void {
     this.listeners.add(listener); return () => { this.listeners.delete(listener); };
+  }
+  subscribeVisibility(listener: (record: ScoutShow, removed: boolean) => void): () => void {
+    this.visibilityListeners.add(listener);
+    return () => { this.visibilityListeners.delete(listener); };
   }
   private async readDirStamp(): Promise<ShowDirStamp | null> {
     try {
@@ -300,7 +305,8 @@ export class BrokerShowStore {
       // Never write a damaged packet key that would make the next list unreadable.
       if (!SHOW_ID_PATTERN.test(key)) throw new ShowError("show_visibility_unavailable", 503);
       const records = await this.records();
-      const count = records.filter(r => publicationKey(r) === key).length;
+      const affected = records.filter(r => publicationKey(r) === key);
+      const count = affected.length;
       if (!count) throw new ShowError("show_not_found", 404);
       const keys = await this.removedKeys();
       const changed = keys.has(key) !== removed;
@@ -317,6 +323,13 @@ export class BrokerShowStore {
         } catch {
           await rm(temp, { force: true }).catch(() => {});
           throw new ShowError("show_visibility_unavailable", 503);
+        }
+        // Emit only after the list can observe the rename. Each file in
+        // a packet can match a different project, path or session filter.
+        for (const record of affected) {
+          for (const listener of this.visibilityListeners) {
+            try { listener(record, removed); } catch { /* isolate subscribers */ }
+          }
         }
       }
       return { id, removed, count, changed, dryRun };
@@ -447,6 +460,8 @@ export class BrokerShowStore {
           currentDirectory: input.currentDirectory,
           agentId: input.agentId,
           sessionId: input.sessionId,
+          flightId: input.flightId,
+          invocationId: input.invocationId,
           harness: input.harness,
           title: input.title,
           caption: index === 0 ? input.caption : undefined,
@@ -515,6 +530,8 @@ export class BrokerShowStore {
           currentDirectory: input.currentDirectory,
           agentId: input.agentId,
           sessionId: input.sessionId,
+          flightId: input.flightId,
+          invocationId: input.invocationId,
           harness: input.harness,
           title: input.title,
           audience: input.audience,

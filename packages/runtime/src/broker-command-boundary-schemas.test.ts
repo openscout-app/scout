@@ -116,3 +116,13 @@ test("explicit completion wire intent fences old brokers and cannot mix with ses
   expect(brokerDeliverRequestSchema.safeParse({ ...payload, completion: undefined, relation: { parentFlightId: "f", kind: "joined" } }).success).toBe(true);
   expect(brokerInvocationRequestSchema.safeParse({ ...baseInvocation, metadata: { completion: { mode: "explicit" } } }).success).toBe(false);
 });
+
+test("a client's approval claims are dropped at both request boundaries", () => {
+  const claims = { externalCloudSteerApproved: true, a2aOperatorApproved: true, a2aApprovalId: "approval-1" };
+  const invocation = brokerInvocationRequestSchema.parse({ ...baseInvocation, metadata: { ...claims, source: "cli" } });
+  expect(invocation.metadata).toEqual({ source: "cli" });
+  const delivery = brokerDeliverRequestSchema.parse({ body: "go", intent: "consult",
+    invocationMetadata: { ...claims, source: "cli" }, messageMetadata: { ...claims } });
+  expect(delivery.invocationMetadata).toEqual({ source: "cli" });
+  expect(delivery.messageMetadata).toEqual({});
+});

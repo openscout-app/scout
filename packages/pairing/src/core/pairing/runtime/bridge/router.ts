@@ -1,3 +1,4 @@
+import { followMobileTail } from "./mobile-tail-feed.ts";
 import { mobileReadWorker } from "../../../../db/mobile-read.ts";
 import { resolveLegacyWebEntry } from "@openscout/runtime/client";
 // tRPC v11 router for the Bridge server.
@@ -95,6 +96,7 @@ import {
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
 import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID, scoutStateFreeDiskBytes } from "../../../mobile/ask-session.ts";
+import { getMobileCloudStatus, startMobileCloudSession } from "../../../mobile/cloud-session.ts";
 import { readTranscriptPage, readTranscriptReplay } from "../../../mobile/transcript-page.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
@@ -619,8 +621,34 @@ function compactTranscriptStepLine(line: string): string | null {
   }
 }
 
+// A prompt delivered while Claude is working appears once as a queued
+// command attachment. Queue operations and rendered reminders are bookkeeping.
+// Project only the delivered human text into the existing user-line schema.
+function transcriptPrompt(line: string): string {
+  if (!line.includes('"queued_command"') || !line.includes('"attachment"')) return line;
+  try {
+    const entry = JSON.parse(line);
+    const command = entry?.attachment;
+    if (entry?.type !== "attachment" || entry.isMeta || entry.isSidechain || entry.isCompactSummary
+      || command?.type !== "queued_command" || command.commandMode !== "prompt"
+      || command.origin?.kind !== "human" || typeof command.prompt !== "string" || !command.prompt.trim()) return line;
+    return JSON.stringify({
+      type: "user",
+      timestamp: entry.timestamp ?? command.timestamp,
+      message: { role: "user", content: command.prompt },
+    });
+  } catch {
+    return line;
+  }
+}
+
+function transcriptMessage(line: string): string | null {
+  const prompt = transcriptPrompt(line);
+  return isTranscriptMessageLine(prompt) ? prompt : null;
+}
+
 function indexedTranscriptStep(line: string, index: number): string | null {
-  const compact = compactTranscriptStepLine(line);
+  const compact = compactTranscriptStepLine(transcriptPrompt(line));
   return compact ? `{"_line":${index},${compact.slice(1)}` : null;
 }
 
@@ -1541,6 +1569,7 @@ const mobileRouter = t.router({
         model: z.string().optional(),
         reasoningEffort: z.string().optional(),
         forceNew: z.boolean().optional(),
+        clientMessageId: z.string().nullable().optional(),
         seed: z
           .object({
             instructions: z.string().nullable().optional(),
@@ -1569,6 +1598,24 @@ const mobileRouter = t.router({
         ctx.deviceId,
       );
     }),
+
+  /** Where this host can start a cloud session, and the models each place runs. */
+  cloudStatus: protectedMobileProcedure
+    .query(() => getMobileCloudStatus()),
+
+  /** Strict, so a file sent to a cloud session is refused rather than dropped. */
+  startCloudSession: protectedMobileProcedure
+    .input(z.strictObject({
+      harness: z.string().min(1),
+      prompt: z.string(),
+      model: z.string().nullable().optional(),
+      environmentId: z.string().nullable().optional(),
+      idempotencyKey: z.string(),
+    }))
+    .mutation(({ input, ctx }) => startMobileCloudSession(input, {
+      currentDirectory: resolveMobileCurrentDirectory(),
+      deviceId: ctx.deviceId,
+    })),
 
   sendMessage: procedure
     .input(
@@ -1632,12 +1679,15 @@ const mobileRouter = t.router({
       return getScoutMobileTerminals();
     }),
 
-  // Mobile Tail is a polled snapshot, not a live firehose: the phone fetches a
-  // recent slice every few seconds while the Tail view is open. The query hits
-  // the broker fresh each call (re-resolving the URL), so it survives broker
-  // restarts where the singleton tail-fanout push would silently go stale, and
-  // it never streams the full firehose across cellular when nobody's watching.
-  //
+  // Only visible paired native readers ask for Tail changes. The existing
+  // snapshot query remains available to earlier clients and for reply mode.
+  tailChanges: protectedMobileProcedure
+    .input(z.object({ limit: z.number().int().min(1).max(200) }))
+    .subscription(async function* ({ ctx, input, signal }) {
+      if (ctx.peerScope === "browser") throw new TRPCError({ code: "FORBIDDEN" });
+      yield* followMobileTail(input.limit, signal);
+    }),
+
   // The Agents feed on Home asks for `mode: "assistant-replies"`: each harness
   // session's latest reply, Scout-started or not, the same slice the web feed
   // reads from /api/tail/recent.
@@ -2371,7 +2421,7 @@ const historyRouter = t.router({
           before: input.before,
           limit: input.limit ?? (input.steps ? 120 : 500),
           project: input.steps ? indexedTranscriptStep
-            : input.messages ? (line) => isTranscriptMessageLine(line) ? line : null : undefined,
+            : input.messages ? transcriptMessage : undefined,
           checkOlderMatches: !input.steps && input.messages,
         });
         if (!input.steps && input.before === undefined && input.limit === undefined && !input.messages) {

@@ -21,6 +21,7 @@ import {
   type ScoutRouteTarget,
 } from "@openscout/protocol";
 
+import { stripClientApprovalMetadata } from "./cloud-steer-approvals.js";
 import type { BrokerRouteTargetInput } from "./scout-dispatcher.js";
 
 const INVOCATION_ACTIONS = [
@@ -50,6 +51,18 @@ const optionalNonEmptyString = nonEmptyString.optional();
 const trimmedNonEmptyString = nonEmptyString.transform((value) => value.trim());
 
 const metadataMapSchema = z.record(z.string(), z.unknown());
+
+/** A client cannot approve its own request, so its approval claims stop here. */
+function withoutClientApprovals<T extends object>(payload: T, fields: readonly string[]): T {
+  const next = { ...payload } as Record<string, unknown>;
+  for (const field of fields) {
+    const metadata = next[field];
+    if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+      next[field] = stripClientApprovalMetadata(metadata as Record<string, unknown>);
+    }
+  }
+  return next as T;
+}
 
 const epochMs = z.number().int().nonnegative().max(8_640_000_000_000_000);
 
@@ -136,6 +149,7 @@ const scoutRouteTargetSchema: z.ZodType<ScoutRouteTarget> = z.discriminatedUnion
     kind: z.literal("project_path"),
     projectPath: nonEmptyString,
     host: nonEmptyString.optional(),
+    environment: nonEmptyString.optional(),
     ...routeTargetValueSchema,
   }).passthrough(),
   z.object({
@@ -317,7 +331,7 @@ export const brokerDeliverRequestSchema: z.ZodType<ScoutDeliverRequest> = z.obje
 ).refine(
   payload => payload.intent === "task_ask" || ((payload.intent === "explicit_consult") === Boolean(payload.completion || payload.relation)),
   "completion contracts require explicit_consult wire intent",
-).refine(payload => (payload.intent === "task_ask") === Boolean(payload.task), "task asks require task_ask wire intent").transform(payload => ({ ...payload, intent: payload.intent === "session_input" || payload.intent === "explicit_consult" || payload.intent === "task_ask" ? "consult" as const : payload.intent }));
+).refine(payload => (payload.intent === "task_ask") === Boolean(payload.task), "task asks require task_ask wire intent").transform(payload => ({ ...withoutClientApprovals(payload, ["invocationMetadata", "messageMetadata"]), intent: payload.intent === "session_input" || payload.intent === "explicit_consult" || payload.intent === "task_ask" ? "consult" as const : payload.intent }));
 
 export function brokerInvocationRequestSchemaFor(
   runtimeCatalog?: ScoutOwnedRuntimeCatalog,
@@ -353,7 +367,8 @@ export function brokerInvocationRequestSchemaFor(
   && payload.metadata?.completionRelation === undefined
   && payload.metadata?.completionLocalNodeId === undefined
   && payload.metadata?.brokerAuthorizedProjectRoot === undefined,
-  "completion contracts must enter through ask /v1/deliver");
+  "completion contracts must enter through ask /v1/deliver")
+    .transform(payload => withoutClientApprovals(payload, ["metadata"]));
 }
 
 /** Boundary schema validated against the bundled catalog; request paths that

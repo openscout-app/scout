@@ -25,7 +25,7 @@ const BROWSER_HELP = `scout browser — Scout Computer's real non-headless brows
 Usage:
   scout browser status [--json]
   scout browser profiles [--json]
-  scout browser setup [--dry-run] [--profile <dir>] [--json]
+  scout browser setup [--dry-run] [--repair] [--profile <dir>] [--json]
   scout browser open <url> [--direct | --screen <agent|live>] [--no-pip] [--profile <name>] [--profile-scope <scout-scoped|personal|managed>] [--allow-personal-profile] [--adapter <id>] [--mode <companion|managed|regular|remote>] [--new-tab] [--background] [--allow-origin <origin>] [--json]
   scout browser tabs [--profile <name>] [--adapter <id>] [--json]
   scout browser snapshot [--profile <name>] [--tab <id>] [--adapter <id>] [--url <url>] [--json]
@@ -53,6 +53,7 @@ Normal Chrome (two modes):
 Setup (once):
   \`scout browser setup --dry-run\` checks Chrome, the Scout profile, the companion bridge and the extension, and changes nothing.
   \`scout browser setup\` finds or creates Scout, prepares Companion and waits up to two minutes for pairing.
+  Use --repair after removing the profile or extension to prepare it again despite a previous connection.
   Confirm the intended profile and allowed origins. Enable Companion only in that profile.
   On macOS, SCOUT_BROWSER_COMPANION_STORE_ID opts into a per-user Web Store install offer.
   Until then, open still works in the Scout profile; snapshot, click and the rest say what is missing.
@@ -100,6 +101,7 @@ function parseFlags(args: string[]): {
   scope?: "tab" | "browser";
   allowOrigins: string[];
   dryRun: boolean;
+  repair: boolean;
   help: boolean;
 } {
   const positional: string[] = [];
@@ -124,6 +126,7 @@ function parseFlags(args: string[]): {
   let newTab: boolean | undefined;
   let scope: "tab" | "browser" | undefined;
   let dryRun = false;
+  let repair = false;
   let help = false;
 
   const takeValue = (index: number, flag: string): [string, number] => {
@@ -139,6 +142,7 @@ function parseFlags(args: string[]): {
     const arg = args[i] ?? "";
     if (arg === "--help" || arg === "-h") { help = true; continue; }
     if (arg === "--json") continue;
+    if (arg === "--repair") { repair = true; continue; }
     if (arg === "--dry-run") { dryRun = true; continue; }
     if (arg === "--mobile") { mobile = true; continue; }
     if (arg === "--reset") { reset = true; continue; }
@@ -242,7 +246,7 @@ function parseFlags(args: string[]): {
     }
     screen = "live";
   }
-  return { positional, adapter, mode, screen, pip, profile, profileScope, allowPersonalProfile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, dryRun, help };
+  return { positional, adapter, mode, screen, pip, profile, profileScope, allowPersonalProfile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, dryRun, repair, help };
 }
 
 function renderReadiness(report: Readiness): string {
@@ -265,7 +269,10 @@ function renderStatusReport(report: ScoutProfileSetupReport, summary: Readiness)
 }
 
 function renderSetupReport(report: ScoutProfileSetupReport, summary: Readiness): string {
-  const state = report.ok ? "is ready to drive" : "is not set up yet";
+  const state = report.ok ? "is ready to drive"
+    : report.steps.some(step => step.status === "disconnected") ? "is disconnected"
+    : report.steps.some(step => step.status === "not_set_up") ? "needs a profile choice"
+    : "is unavailable";
   return `${report.dryRun ? "Dry run: " : ""}Chrome profile '${report.profileDirectory}' ${state}\n${renderReadiness(summary)}`;
 }
 
@@ -287,6 +294,7 @@ export async function runBrowserCommand(
   }
 
   const parsed = parseFlags(args.slice(1));
+  if (parsed.repair && subcommand !== "setup") throw new ScoutCliError("--repair requires browser setup");
   if (parsed.help) {
     context.output.writeText(BROWSER_HELP);
     return;
@@ -306,6 +314,7 @@ export async function runBrowserCommand(
   if (subcommand === "setup") {
     const report = await setupScoutProfile({
       dryRun: parsed.dryRun, profile: parsed.profile,
+      ...(parsed.repair ? { repair: true } : {}),
       ...(!parsed.dryRun && context.output.mode !== "json" ? { guide: (message: string) => context.output.writeText(message) } : {}),
     });
     const summary = readiness(await router.health(), report);
