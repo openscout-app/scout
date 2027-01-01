@@ -17,27 +17,22 @@ export function scoutMark(): string {
 }
 
 /** Harness ids as agents spell them, folded to the mark Scout ships. */
-const HARNESS_ALIASES: Record<string, string> = {
+const CANONICAL = new Set(["claude", "codex", "cursor", "grok", "pi", "antigravity", "gemini", "kimi", "devin", "opencode", "amp", "github"]);
+const ALIAS: Record<string, string> = {
   "claude-code": "claude", claudecode: "claude", anthropic: "claude", "claude-desktop": "claude",
   "codex-cli": "codex", "codex-app-server": "codex", "codex-exec": "codex", openai: "codex",
   "cursor-agent": "cursor", xai: "grok", "x-ai": "grok", "grok-build": "grok", "grok-cli": "grok",
   agy: "antigravity", moonshot: "kimi", "kimi-code": "kimi", oc: "opencode",
 };
-const HARNESS_NAMES: Record<string, string> = {
-  claude: "Claude Code", codex: "Codex", cursor: "Cursor", grok: "Grok", pi: "Pi", antigravity: "Antigravity",
-  gemini: "Gemini", kimi: "Kimi", devin: "Devin", opencode: "OpenCode", amp: "Amp", github: "GitHub",
-};
+const NAMES: Record<string, string> = { claude: "Claude Code", opencode: "OpenCode", github: "GitHub" };
 
 /** The canonical harness key for a raw id, or null when Scout has no mark for it. */
 export function harnessKey(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  // Runtime strings arrive as `harness/model`. Underscores and hyphens are the same id.
-  const key = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0]?.replace(/-acp$/, "") ?? "";
-  if (!key) return null;
-  if (Object.hasOwn(HARNESS_NAMES, key)) return key;
-  return Object.hasOwn(HARNESS_ALIASES, key) ? HARNESS_ALIASES[key]! : null;
+  const k = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0]?.replace(/-acp$/, "") ?? "";
+  return CANONICAL.has(k) ? k : Object.hasOwn(ALIAS, k) ? ALIAS[k]! : null;
 }
 
 export function harnessName(key: string): string {
-  return Object.hasOwn(HARNESS_NAMES, key) ? HARNESS_NAMES[key]! : key;
+  return Object.hasOwn(NAMES, key) ? NAMES[key]! : CANONICAL.has(key) ? key[0]!.toUpperCase() + key.slice(1) : key;
 }
