@@ -220,6 +220,8 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     const env = await withClaudeCredential({
       ...scoutUserSpawnEnvironment(process.env),
       ...this.config.env,
+      // No terminal is behind this session, so its permission hook must decide rather than hand the call back.
+      OPENSCOUT_PERMISSION_DIALOG: "none",
     });
     // The session may have been closed while the credential was read.
     if (this.hasEnded()) return false;

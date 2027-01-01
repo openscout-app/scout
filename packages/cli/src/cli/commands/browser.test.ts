@@ -5,7 +5,7 @@ import { createScoutCommandContext, type ScoutCommandContext } from "../context.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { prepareStore } from "../../lib/browser-setup.ts";
+import { executeBrowser, prepareStore } from "../../lib/browser-setup.ts";
 import { companionFolder, runBrowserCommand } from "./browser.ts";
 
 function makeContext(outputMode: "plain" | "json" = "plain"): { context: ScoutCommandContext; lines: string[] } {
@@ -66,7 +66,7 @@ describe("scout browser CLI", () => {
       await runBrowserCommand(dry.context, ["setup", "--dry-run"], router, run);
       expect(process.exitCode ?? 0).toBe(previousExitCode ?? 0);
       const text = dry.lines.join("\n");
-      expect(text).toContain("Dry run: Chrome profile 'Scout' is not set up yet");
+      expect(text).toContain("Dry run: Chrome profile 'Scout' is unavailable");
       expect(text).toContain("Companion bridge");
       expect(text).toContain("Next: load the extension in the Scout profile");
 
@@ -75,9 +75,80 @@ describe("scout browser CLI", () => {
       expect(process.exitCode).toBe(1);
       expect(JSON.parse(real.lines[0]!)).toMatchObject({ ok: false, dryRun: false });
       expect(seen).toEqual([{ dryRun: true, profile: undefined }, { dryRun: false, profile: "Scout-work" }]);
+      await runBrowserCommand(dry.context, ["setup", "--repair", "--dry-run"], router, run);
+      expect(seen.at(-1)).toMatchObject({ dryRun: true, repair: true });
+      await expect(runBrowserCommand(dry.context, ["open", "--repair"], router, run)).rejects.toThrow("--repair");
     } finally {
       process.exitCode = previousExitCode ?? 0;
     }
+  });
+
+  test("setup separates a connection outage from an approval request", async () => {
+    const { context, lines } = makeContext("plain");
+    const router = new BrowserRouter([stubAdapter("scout-desktop", true, "managed")]);
+    await runBrowserCommand(context, ["setup", "--dry-run"], router, async () => ({
+      ok: false, dryRun: true, profileDirectory: "Scout", lastScoutHelloAt: 123,
+      steps: [{ id: "extension", status: "disconnected", detail: "Waiting for Chrome." }],
+      next: "Open the existing Scout profile.",
+    }));
+    const text = lines.join("\n");
+    expect(text).toContain("Chrome profile 'Scout' is disconnected");
+    expect(text).toContain("Next: Open the existing Scout profile.");
+    expect(text).not.toContain("Needs approval");
+  });
+
+  test("only a permitted foreground open can wake a profile, and the request runs once", async () => {
+    const adapter = stubAdapter("scout-companion", true, "regular");
+    const steps: string[] = [];
+    const execute = adapter.execute.bind(adapter);
+    adapter.execute = async (request) => {
+      steps.push(request.action);
+      return execute(request);
+    };
+    const router = new BrowserRouter([adapter]);
+    const open = { action: "open", url: "https://example.com", mode: "regular", driverId: "test",
+      adapter: "scout-companion" } as const;
+    const run = (request: BrowserActionRequest) => executeBrowser(router, request, async options => {
+      steps.push(options.resume ?? "skip");
+      return { ok: true, dryRun: options.dryRun, profileDirectory: "Scout", steps: [] };
+    });
+    await run(open);
+    await run({ ...open, background: true });
+    await run({ ...open, profileScope: "personal", profile: "Personal", allowPersonalProfile: true });
+    await run({ ...open, action: "tabs", url: undefined });
+    expect(steps).toEqual(["wake", "open", "wait", "open", "skip", "open", "skip", "tabs"]);
+    steps.length = 0;
+    const denied = await run({ ...open, policy: { allowOrigins: ["https://allowed.example"] } });
+    expect(denied.ok).toBe(false);
+    expect(steps).toEqual(["skip"]);
+    const invalid = await run({ ...open, tabId: " " });
+    expect(invalid.ok).toBe(false);
+    expect(steps).not.toContain("wake");
+  });
+
+  test("a previously paired open cannot fall through to native Chrome when the worker drops", async () => {
+    const native = stubAdapter("scout-native", true, "regular");
+    const companion = stubAdapter("scout-companion", false, "regular");
+    const calls: string[] = [];
+    for (const adapter of [native, companion]) {
+      const execute = adapter.execute.bind(adapter);
+      adapter.execute = async request => {
+        calls.push(adapter.id + "/" + request.mode);
+        return { ...await execute(request), ok: false, controlAvailable: false, data: { code: "companion_not_connected" } };
+      };
+    }
+    const router = new BrowserRouter([native, companion]);
+    for (const background of [false, true]) {
+      for (const connectedAtSetup of [false, true]) {
+        const receipt = await executeBrowser(router,
+          { action: "open", url: "https://example.com", driverId: "test", background,
+            mode: process.platform === "darwin" && !background ? undefined : "regular" },
+          async () => ({ ok: connectedAtSetup, dryRun: false, profileDirectory: "Profile 7", lastScoutHelloAt: 123, steps: [] }));
+        expect(receipt.ok).toBe(false);
+        expect(receipt.adapter).toBe("scout-companion");
+      }
+    }
+    expect(calls).toEqual(Array(4).fill("scout-companion/regular"));
   });
 
   test("prints adapter health for status", async () => {

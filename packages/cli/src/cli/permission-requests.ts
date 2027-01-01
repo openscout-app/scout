@@ -14,6 +14,8 @@ export type PendingPermission = {
   id: string; version: string; sessionId: string; harness?: string; invocationId: string | null; flightId: string | null;
   decisions: string[]; actionKind: string; title: string; detail: string | null; summary: string; text: string;
   auth: boolean; actionUrl: string | null; createdAt: number;
+  /** What stopped an automatic answer, and why. A runtime older than this field leaves them out. */
+  heldBy?: string; reason?: string | null;
 };
 export type PendingOptions = { sessionId?: string };
 export type DecideOptions = { requestId: string; decision: CliPermissionDecision; version?: string };
@@ -64,6 +66,7 @@ export function renderPendingPermissions(permissions: readonly PendingPermission
     `${item.id}  ${item.title}${item.harness ? ` (${item.harness})` : ""}`,
     `  ${(item.actionKind === "command" && item.detail ? item.detail : item.text).split("\n").join("\n  ")}`,
     `  session ${item.sessionId}${item.flightId ? ` · flight ${item.flightId}` : ""} · since ${new Date(item.createdAt).toISOString().replace("T", " ").slice(0, 16)}`,
+    ...(item.heldBy ? [`  held by ${item.heldBy}${item.reason ? `: ${item.reason}` : ""}`] : []),
     `  version ${item.version} · offers ${item.decisions.join(", ") || "nothing this command can send"}`,
     `  Next: ${permissionNextStep({ requestId: item.id, version: item.version, decisions: item.decisions, auth: item.auth, actionUrl: item.actionUrl })}`,
   ].join("\n")).join("\n\n");

@@ -261,8 +261,39 @@ describe("TranscriptTailer", () => {
       "turn.done",
       "turn.done",
     ]);
+    expect(result.events[0]?.payload.text).toBe("Inspect README.md and summarize.");
     expect(result.events[1]?.payload.text).toContain("Bullet two");
     expect(result.events[2]?.payload.reason).toBe("end_turn");
     expect(result.events[3]?.payload.reason).toBe("stop_hook_summary");
+  });
+
+  test("an unpinned Claude tail drops host wrappers and keeps the operator's words", async () => {
+    const dir = makeTempDir("scout-tailer-claude-markup-");
+    const transcript = join(dir, "session.jsonl");
+    const lines = [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-reminder",
+        timestamp: "2026-12-01T12:20:00.000Z",
+        message: { role: "user", content: "<system-reminder>private</system-reminder>\nInspect README.md and summarize." },
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "u-only",
+        timestamp: "2026-12-01T12:20:01.000Z",
+        message: { role: "user", content: "<system-reminder>private</system-reminder>" },
+      }),
+    ];
+    writeFileSync(transcript, `${lines.join("\n")}\n`, "utf8");
+
+    const result = await new TranscriptTailer().tail(transcript, {
+      sessionId: "sess_claude_markup",
+      harness: "claude",
+      projectRoot: dir,
+    });
+
+    expect(result.events.map((event) => event.payload.text)).toEqual(["Inspect README.md and summarize."]);
+    expect(JSON.stringify(result.events)).not.toContain("system-reminder");
+    expect(JSON.stringify(result.events)).not.toContain("private");
   });
 });

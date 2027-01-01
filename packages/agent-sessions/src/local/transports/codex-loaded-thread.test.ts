@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 
 import {
   inspectLoadedCodexThread,
+  sampleLoadedCodexThread,
   interruptLoadedCodexThread,
   steerLoadedCodexThread,
 } from "./codex-loaded-thread.js";
@@ -14,7 +15,7 @@ type RpcHandler = (
   params: Record<string, unknown>,
 ) => { result?: unknown; error?: { code?: number; message: string }; drop?: boolean } | void;
 
-async function withMockCodexDaemon(handler: RpcHandler, run: (socketPath: string, methods: string[]) => Promise<void>) {
+async function withMockCodexDaemon(handler: RpcHandler, run: (socketPath: string, methods: string[]) => Promise<void>, userAgent = "Codex/0.180.0") {
   const dir = mkdtempSync(join(tmpdir(), "codex-loaded-"));
   const socketPath = join(dir, "control.sock");
   const methods: string[] = [];
@@ -31,7 +32,7 @@ async function withMockCodexDaemon(handler: RpcHandler, run: (socketPath: string
         if (!msg.method) return;
         methods.push(msg.method);
         if (msg.method === "initialize") {
-          ws.send(JSON.stringify({ id: msg.id, result: { ok: true } }));
+          ws.send(JSON.stringify({ id: msg.id, result: { ok: true, userAgent } }));
           return;
         }
         if (msg.method === "initialized" || !msg.id) return;
@@ -56,6 +57,37 @@ async function withMockCodexDaemon(handler: RpcHandler, run: (socketPath: string
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("a loaded thread sample is pinned, ephemeral and never retried as a real turn", async () => {
+  const input = { threadId: "thread", expectedTurnId: "finished", model: "sample-model", prompt: "Suggest" };
+  let state = "idle";
+  let outcome = "ok";
+  const calls: Record<string, unknown>[] = [];
+  await withMockCodexDaemon((method, params) => {
+    if (method === "thread/read") return { result: { thread: { id: "thread", modelProvider: "openai", status: { type: state } } } };
+    calls.push(params);
+    if (outcome === "drop") return { drop: true };
+    if (outcome === "unsupported") return { error: { code: -32601, message: "Unknown method" } };
+    return { result: { sourceTurnId: outcome === "stale" ? "other" : "finished", text: null, inputTokens: 100, cachedInputTokens: 70 } };
+  }, async (path, methods) => {
+    const sample = () => sampleLoadedCodexThread(input, path);
+    expect(await sample()).toEqual({ status: "sampled", text: null, inputTokens: 100, cachedInputTokens: 70 });
+    expect(calls[0]).toEqual({ ...input, effort: "low", disableMcp: true, interruptOnCancel: true });
+    for (outcome of ["stale", "drop", "unsupported"]) {
+      expect((await sample()).status).toBe(outcome === "unsupported" ? "unavailable" : "skipped");
+    }
+    state = "active";
+    expect((await sample()).status).toBe("skipped");
+    state = "notLoaded";
+    expect((await sample()).status).toBe("unavailable");
+    expect(calls).toHaveLength(4);
+    expect([...new Set(methods)]).toEqual(["initialize", "initialized", "thread/read", "thread/sample"]);
+  });
+  await withMockCodexDaemon(() => undefined, async (path, methods) => {
+    expect((await sampleLoadedCodexThread(input, path)).status).toBe("unavailable");
+    expect(methods).not.toContain("thread/sample");
+  }, "Codex/0.172.0");
+});
 
 describe("codex-loaded-thread strict steer and interrupt", () => {
   test("steerLoadedCodexThread steers active turn and never promotes to turn/start when turn ends", async () => {
