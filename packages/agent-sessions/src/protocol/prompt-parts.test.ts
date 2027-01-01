@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
+import { classifyHarnessPrompt, projectHarnessPromptText } from "@openscout/agent-sessions/prompt-classifiers";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import { classifiedPrompt, compactClassifiedPrompt, promptHeadline, type ClassifiedPrompt } from "@openscout/agent-sessions";
@@ -12,6 +12,9 @@ describe("public prompt contract", () => {
     expect(classifyHarnessPrompt(" Claude-Code ", input)).toEqual(classified);
     expect(classifyHarnessPrompt("codex", "Fix the sidebar sort")).toEqual(classifyCodexPrompt("Fix the sidebar sort"));
     expect(promptHeadline(classified)).toBe("Fix the sidebar sort");
+    expect(projectHarnessPromptText("claude", input)).toBe("Fix the sidebar sort");
+    expect(projectHarnessPromptText("claude", input, { meta: true })).toBe("");
+    expect(projectHarnessPromptText("unknown", input)).toBe(input);
     expect(clientHeadline(classified)).toBe("Fix the sidebar sort");
   });
 

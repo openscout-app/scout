@@ -90,6 +90,7 @@
       "default": "./dist/adapters/codex/prompt-markup.js"
     },
     "./prompt-classifiers": {
+      "browser": "./src/adapters/prompt-classifiers.ts",
       "bun": "./src/adapters/prompt-classifiers.ts",
       "types": "./dist/adapters/prompt-classifiers.d.ts",
       "import": "./dist/adapters/prompt-classifiers.js",

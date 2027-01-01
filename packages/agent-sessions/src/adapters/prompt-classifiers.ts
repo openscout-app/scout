@@ -6,7 +6,7 @@
 // null and the caller keeps the raw text.
 // ---------------------------------------------------------------------------
 
-import type { ClassifiedPrompt } from "../protocol/prompt-parts.js";
+import { promptRequestText, type ClassifiedPrompt } from "../protocol/prompt-parts.js";
 import { classifyAntigravityPrompt } from "./antigravity/prompt-markup.js";
 import { classifyOpenCodePrompt } from "./opencode/prompt-markup.js";
 import { classifyPiPrompt } from "./pi/prompt-markup.js";
@@ -23,6 +23,8 @@ type Classifier = (text: string, options: PromptClassifyOptions) => ClassifiedPr
 const CLASSIFIERS: Record<string, Classifier> = {
   antigravity: classifyAntigravityPrompt,
   opencode: classifyOpenCodePrompt,
+  "opencode-v2": classifyOpenCodePrompt,
+  "opencode-acp": classifyOpenCodePrompt,
   pi: classifyPiPrompt,
   claude: classifyClaudeCodePrompt,
   "claude-code": classifyClaudeCodePrompt,
@@ -35,4 +37,11 @@ export function classifyHarnessPrompt(harness: string | null | undefined, text: 
   const key = harness?.trim().toLowerCase();
   const classify = key && Object.hasOwn(CLASSIFIERS, key) ? CLASSIFIERS[key] : undefined;
   return classify ? classify(text, options) : null;
+}
+
+/** For transcript previews that only have space for the request. An empty
+ * result means the harness wrote the whole turn. Project before clipping. */
+export function projectHarnessPromptText(harness: string | null | undefined, text: string, options?: PromptClassifyOptions): string {
+  const prompt = classifyHarnessPrompt(harness, text, options);
+  return prompt ? promptRequestText(prompt) : text;
 }
