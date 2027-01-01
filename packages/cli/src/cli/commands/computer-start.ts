@@ -191,7 +191,7 @@ export async function runComputerStartCommand(
   const remaining = () => {
     if (!restart) return timeoutMs;
     const ms = restartDeadline - deps.now();
-    if (ms <= 0) throw new ScoutCliError("The previous Computer agent did not disconnect in time. Check scout computer status.");
+    if (ms <= 0) throw new ScoutCliError("Could not verify a replacement Computer agent in time. Check scout computer status.");
     return ms;
   };
   const status = async () => {
@@ -227,9 +227,10 @@ export async function runComputerStartCommand(
       agent: context.env.OPENSCOUT_AGENT?.trim() || undefined,
     }).catch(() => null);
     let runtimeStart = await requestStart();
-    // A failed status probe can look like a disconnect. A runtime that still
-    // sees an agent must confirm a new PID before we can report success.
-    while (restart && runtimeStart?.ok && (runtimeStart.data as { alreadyRunning?: boolean })?.alreadyRunning) {
+    // Even a "started" reply can come from a launch already in progress.
+    // Verify a replacement for every waited restart and for any claim that
+    // an agent was already running. Only request another start if disconnected.
+    while (restart && runtimeStart?.ok && (wait || (runtimeStart.data as { alreadyRunning?: boolean })?.alreadyRunning)) {
       if ((await status())?.agentConnected) break;
       await deps.sleep(Math.min(POLL_INTERVAL_MS, remaining()));
       runtimeStart = await requestStart();

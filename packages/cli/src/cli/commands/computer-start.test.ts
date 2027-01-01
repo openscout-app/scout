@@ -262,17 +262,21 @@ describe("scout computer restart", () => {
     expect(starts).toBe(1);
   });
 
-  test("a failed probe followed by the outgoing agent cannot count as a successful restart", async () => {
+  test.each([true, false])("a failed probe cannot hide the outgoing agent when alreadyRunning is %s", async alreadyRunning => {
     const { context, lines } = makeContext("json");
     let launcher = true;
     let reads = 0;
     let starts = 0;
     const client = {
       status: async (options?: { forceRefresh?: boolean }) => {
+        if (starts > 1 && options?.forceRefresh) return { available: true, agentConnected: true, build: { pid: 82 } };
         const old = !options?.forceRefresh || launcher || ++reads === 2;
         return { available: old, agentConnected: old, build: old ? { pid: 81 } : undefined };
       },
-      start: async () => ({ ok: true, action: "start", at: 1, data: { alreadyRunning: ++starts === 1, started: starts > 1 } }),
+      start: async () => {
+        const reused = ++starts === 1 && alreadyRunning;
+        return { ok: true, action: "start", at: 1, data: { alreadyRunning: reused, started: !reused } };
+      },
     } as Pick<ScoutComputerClient, "status" | "start">;
     const { platform, now, sleep } = makeDeps();
     await runComputerRestartCommand(context, ["--timeout", "2", "--json"], client, {
@@ -295,7 +299,7 @@ describe("scout computer restart", () => {
       listPids: async () => launcher ? [80] : [],
       signal: () => { launcher = false; },
       launchctl: async () => { throw new Error("Could not find service"); },
-    })).rejects.toThrow("did not disconnect");
+    })).rejects.toThrow("verify a replacement");
   });
 
   test("starts Scout Computer again once the old process has exited", async () => {
