@@ -53,6 +53,8 @@ export type CompanionAdapterOptions = {
 export type CompanionBridgeState = {
   /** Bridge reachable at all. */
   running: boolean;
+  /** Milliseconds since epoch, for recovery guidance only. Never evidence of a live role. */
+  lastScoutHelloAt?: number;
   /** Every connection key the bridge reports. */
   connections: string[];
   /** Roles with a connected, set-up extension. */
@@ -76,13 +78,15 @@ export const NAMED_SCOUT_PROFILE_MESSAGE =
 const NOT_RUNNING = "Scout Browser Companion bridge is not responding.";
 
 export function readCompanionBridgeState(payload: unknown): CompanionBridgeState {
-  const raw = (payload as { browsers?: unknown } | null)?.browsers;
+  const { browsers: raw, lastScoutHelloAt } = (payload ?? {}) as { browsers?: unknown; lastScoutHelloAt?: unknown };
   const browsers = Array.isArray(raw) ? raw.filter((b): b is string => typeof b === "string") : [];
   const roles = (Object.keys(BRIDGE_KEYS) as CompanionProfileRole[])
     .filter((role) => BRIDGE_KEYS[role].some((key) => browsers.includes(key)));
   return {
     running: true,
     connections: browsers,
+    ...(typeof lastScoutHelloAt === "number" && lastScoutHelloAt > 0 && Number.isFinite(lastScoutHelloAt)
+      ? { lastScoutHelloAt } : {}),
     roles,
     unassigned: browsers.filter((b) => UNASSIGNED_KEYS.has(b)),
   };

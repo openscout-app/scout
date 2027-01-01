@@ -1494,8 +1494,9 @@ class PiHistoryParser {
       return true;
     }
     if (role === "user") {
-      const rawText = extractUserContentText(message.content, ["text"]);
-      const text = rawText?.trim() ?? "";
+      const rawText = extractUserContentText(message.content, ["text"]) ?? "";
+      const prompt = classifyHarnessPrompt("pi", rawText);
+      const text = extractOperatorText(prompt, rawText);
       if (text) {
         const isMidTurn = this.currentTurn !== null;
         const turn = isMidTurn ? this.currentTurn! : this.startTurn(capturedAt);
@@ -1510,6 +1511,7 @@ class PiHistoryParser {
           at: capturedAt,
           placement: isMidTurn ? "mid_turn" : "opens_turn",
           text,
+          ...(prompt ? { prompt } : {}),
         });
         this.emitEvent(capturedAt, {
           event: "user:message",
