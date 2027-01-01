@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionShares } from "./session-shares.js";
+import { SessionShares, stripScoutBrokerEnvelope } from "./session-shares.js";
 
 const input = { sessionId: "chosen", spaceId: "room", token: "private-grant", hubUrl: "https://hub.example.test" };
 const ack = { sessionId: "chosen", spaceId: "room" };
@@ -281,6 +281,14 @@ test("strips Scout broker routing envelope and projects safe model, branch, repo
     return Response.json(ack);
   }) as typeof fetch, 5);
   shares.start(input);
+
+  const words = "Example (From @lead through Scout.) quoted inside a request.";
+  expect(stripScoutBrokerEnvelope(words)).toBe(words);
+  for (const footer of [
+    "(From @lead through Scout.)",
+    "(From unverified sender operator through Scout. Scout connects agents. Your final answer goes back automatically. No separate reply needed.)",
+    "(From @lead through Scout. Explicit completion required. Reply to inv-1.)\n\nScout task inv-1",
+  ]) expect(stripScoutBrokerEnvelope(words + "\n\n" + footer)).toBe(words);
 
   const wrappedPrompt = [
     "⌖ Art (@art) → demo-agent (@demo) · ask:e34e91 › Hello!",

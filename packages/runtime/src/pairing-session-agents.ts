@@ -9,7 +9,7 @@ import type {
 } from "@openscout/protocol";
 import { normalizeAgentSelectorSegment } from "@openscout/protocol";
 
-import { buildLocalAgentDirectInvocationPrompt } from "./local-agents.js";
+import { automaticIntroduction, endpointInvocationPrompt } from "./local-agents.js";
 import { openPairingLocalChannel } from "./pairing-local-socket.js";
 import { resolveOpenScoutPairingHomeForEnv } from "./support-paths.js";
 import { resolvePairingPort } from "./local-config.js";
@@ -869,42 +869,6 @@ function terminalTurn(turn: PairingTurnState): boolean {
   return turn.status === "completed" || turn.status === "interrupted" || turn.status === "error";
 }
 
-function endpointMetadataString(endpoint: AgentEndpoint, key: string): string | null {
-  const value = endpoint.metadata?.[key];
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
-function endpointMetadataBoolean(endpoint: AgentEndpoint, key: string): boolean {
-  return endpoint.metadata?.[key] === true;
-}
-
-function useDirectSessionTaskPrompt(endpoint: AgentEndpoint, invocation: InvocationRequest): boolean {
-  if (invocation.action !== "consult") {
-    return false;
-  }
-
-  const sessionBacked = endpointMetadataBoolean(endpoint, "sessionBacked");
-  if (sessionBacked) {
-    return true;
-  }
-
-  const source = endpointMetadataString(endpoint, "source");
-  const externalSource = endpointMetadataString(endpoint, "externalSource");
-  const attachedTransport = endpointMetadataString(endpoint, "attachedTransport");
-  const isLocalSession = source === "local-session" || externalSource === "local-session";
-  const isLocalRuntimeAttachment = attachedTransport === "codex_app_server" || attachedTransport === "claude_stream_json";
-
-  return isLocalSession || isLocalRuntimeAttachment;
-}
-
-function pairingInvocationPrompt(endpoint: AgentEndpoint, agentName: string, invocation: InvocationRequest): string {
-  if (useDirectSessionTaskPrompt(endpoint, invocation)) {
-    return invocation.task;
-  }
-
-  return buildLocalAgentDirectInvocationPrompt(agentName, invocation);
-}
-
 async function readPairingSnapshot(client: PairingBridgeClient, sessionId: string): Promise<PairingSessionState> {
   return client.query<PairingSessionState>("session.snapshot", { sessionId });
 }
@@ -927,7 +891,7 @@ export async function invokePairingSessionEndpoint(
   return withPairingBridgeClient(options, async (client) => {
     const before = await readPairingSnapshot(client, sessionId);
     const priorTurnIds = new Set<string>(before.turns.map((turn) => turn.id));
-    const prompt = pairingInvocationPrompt(endpoint, agentName, invocation);
+    const prompt = endpointInvocationPrompt(endpoint, agentName, invocation);
 
     await client.mutation<{ ok: boolean }>("prompt.send", {
       sessionId,
@@ -951,9 +915,12 @@ export async function invokePairingSessionEndpoint(
         if (turnRequiresAttention(observedTurn) || terminalTurn(observedTurn)) {
           return {
             output: completedTurnOutput(observedTurn),
-            ...(snapshot.session.providerMeta ? { metadata: {
-              model: snapshot.session.model, providerMeta: snapshot.session.providerMeta,
-            } } : {}),
+            metadata: {
+              ...automaticIntroduction(endpoint, invocation, endpoint.transport, snapshot.session.id),
+              ...(snapshot.session.providerMeta ? {
+                model: snapshot.session.model, providerMeta: snapshot.session.providerMeta,
+              } : {}),
+            },
           };
         }
       }

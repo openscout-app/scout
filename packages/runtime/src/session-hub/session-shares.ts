@@ -8,7 +8,7 @@ import { CLAUDE_TRANSCRIPT_FORMAT, CODEX_TRANSCRIPT_FORMAT } from "../harness-ad
 import type { DiscoveredTranscript } from "../tail/types.js";
 import { readBoundedJson } from "./bounded-json.js";
 import { sessionHubEventsHttpUrl } from "./config.js";
-import { redactHookText } from "./hook-normalizer.js";
+import { redactHookText, SCOUT_DELIVERY_FOOTER } from "./hook-normalizer.js";
 import { TranscriptTailer, type TranscriptTailOptions } from "./transcript-tailer.js";
 
 type Source = Pick<DiscoveredTranscript, "sessionId" | "source" | "transcriptPath"> &
@@ -63,6 +63,7 @@ const BROKER_DIRECT_DISPATCH_TAIL =
 
 /** Strip internal Scout broker routing envelopes from user prompts before projecting to shared viewers. */
 export function stripScoutBrokerEnvelope(raw: string): string {
+  if (SCOUT_DELIVERY_FOOTER.test(raw)) return raw.replace(SCOUT_DELIVERY_FOOTER, "");
   if (!raw.includes("<!-- SCOUT BROKER REPLY MODE -->") && !raw.includes("<summary>Scout routing context</summary>")) {
     return raw;
   }

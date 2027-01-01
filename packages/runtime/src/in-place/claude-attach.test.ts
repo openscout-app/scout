@@ -60,7 +60,7 @@ test("background prompts retain operator attribution and the explicit reply cont
     attribution: { actorId: "peer", rootActorId: "peer", source: "unverified" },
   } })).toContain("unverified sender operator");
   expect(buildBackgroundInvocationPrompt({ ...request, metadata: { completion: { mode: "explicit" } } }))
-    .toContain("reply with ref inv-1");
+    .toContain("`reply` with ref inv-1");
   expect(buildBackgroundInvocationPrompt({ ...request, requesterId: "peer", action: "wake" })).toContain("No reply needed");
 });
 

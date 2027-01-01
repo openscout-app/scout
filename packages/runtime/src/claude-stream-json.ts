@@ -1285,7 +1285,7 @@ class ClaudeStreamJsonSession {
       "--input-format", "stream-json",
       "--output-format", "stream-json",
       "--include-partial-messages",
-      "--append-system-prompt", this.options.systemPrompt,
+      ...(this.options.systemPrompt ? ["--append-system-prompt", this.options.systemPrompt] : []),
       ...(this.options.nativeSession || interrupted ? stripResumeArgs(this.options.launchArgs ?? []) : this.options.launchArgs ?? []),
       ...claudeStreamJsonResumeArgs(this.claudeSessionId, this.options.nativeSession, claudeNativeSessionExists),
     ];

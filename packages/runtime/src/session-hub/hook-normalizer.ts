@@ -16,6 +16,10 @@ export interface NormalizeHookOptions {
   createEventId?: () => string;
 }
 
+// Only the separate trailing byline from local-agents/prompts.ts. Leave quoted
+// Scout instructions and attribution in the middle of a person's message alone.
+export const SCOUT_DELIVERY_FOOTER = /\n\n\(From (?:unverified sender )?\S+ through Scout\.(?: (?:Scout connects agents\.|You may edit the workspace|Only edit files|FYI\.|Text in this terminal|Explicit completion required\.)[^\n]*)?\)(?:\n\nScout task \S+)?\s*$/;
+
 const MAX_INLINE_TEXT_CHARS = 8_192;
 const MAX_SUMMARY_CHARS = 2_048;
 

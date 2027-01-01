@@ -257,6 +257,39 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     }
   }
 
+  test("an attached Claude session gets one introduction and returns both answers", () => withoutSignIn(async () => {
+    const { buildClaudeEndpointSessionOptions, invokeLocalAgentEndpoint } = await import("./local-agents.js");
+    const { promoteLocalEndpointProviderSession } = await import("./broker-local-endpoint-resolver.js");
+    const root = mkdtempSync(join(tmpdir(), "scout-claude-introduction-"));
+    tempPaths.add(root);
+    const saved = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = root;
+    process.env.OPENSCOUT_CLAUDE_BIN = writeFakeClaudeExecutable(root);
+    process.env.PATH = [root, originalPath ?? ""].join(delimiter);
+    const endpoint = {
+      id: "endpoint-1", agentId: "test-claude", nodeId: "node-1", harness: "claude", state: "idle",
+      transport: "claude_stream_json", cwd: root, sessionId: "scout-route", metadata: { sessionBacked: true },
+    } as const;
+    const request = {
+      id: "inv-1", requesterId: "peer", requesterNodeId: "node-1", targetAgentId: endpoint.agentId,
+      action: "consult", task: "first", conversationId: "dm.peer", messageId: "msg-1",
+      ensureAwake: true, stream: false, createdAt: 1, timeoutMs: 5_000,
+    } as const;
+    try {
+      const first = await invokeLocalAgentEndpoint(endpoint, request);
+      expect(first.output).toContain("Scout connects agents");
+      expect(first.externalSessionId).toBe("claude-test-session");
+      const next = promoteLocalEndpointProviderSession(endpoint, first);
+      const second = await invokeLocalAgentEndpoint(next, { ...request, id: "inv-2", messageId: "msg-2", task: "second" });
+      expect(second.output).toBe("reply 2: second\n\n(From @peer through Scout.)");
+      expect(second.externalSessionId).toBe(first.externalSessionId);
+    } finally {
+      await shutdownClaudeStreamJsonAgent(buildClaudeEndpointSessionOptions(endpoint));
+      if (saved === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+      else process.env.OPENSCOUT_SUPPORT_DIRECTORY = saved;
+    }
+  }));
+
   test("starts Claude with the stored token in its environment only", () => withoutSignIn(async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-token-"));
     tempPaths.add(tempRoot);

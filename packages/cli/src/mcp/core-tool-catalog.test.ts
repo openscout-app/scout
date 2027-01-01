@@ -346,7 +346,8 @@ test("harness allowlists and attached-session prompts use the default local tool
     }, "scoutbot");
     const names = [...prompt.matchAll(/`([a-z_]+)`|\bUse ([a-z]+_[a-z_]+) with/g)].map(match => match[1] ?? match[2]!);
     expect(names).toContain("attachment_read");
-    expect(names).toContain("reply");
+    if (metadata.completion) expect(names).toEqual(expect.arrayContaining(["current_reply_context", "reply"]));
+    else expect(names).not.toContain("reply");
     for (const name of names) expect({ name, registered: registered.has(name) }).toEqual({ name, registered: true });
   }
 }));

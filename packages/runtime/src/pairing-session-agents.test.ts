@@ -241,6 +241,27 @@ describe("pairing session agents", () => {
     expect(sentPrompts[0]).toBe("Summarize the runtime status.");
   });
 
+  test("paired conversations introduce Scout once and keep explicit reply instructions", async () => {
+    const session = makeSession();
+    const endpoint = buildManagedPairingEndpointBinding({ agentId: "worker", nodeId: "node-main", session });
+    const turns = [1, 2, 3].map(i => makeTextTurn({ id: "turn-" + i, text: "Reply " + i }));
+    const { client, sentPrompts } = createFakeClient(turns.flatMap((_, index) => [
+      snapshotFor(session, turns.slice(0, index)), snapshotFor(session, turns.slice(0, index + 1)),
+    ]));
+    const options = { port: 1, createClient: async () => client };
+    const request = { ...makeInvocation("Review"), requesterId: "lead", conversationId: "dm", messageId: "msg-1" };
+    const first = await invokePairingSessionEndpoint(endpoint, request, options);
+    const resumed = { ...endpoint, metadata: { ...endpoint.metadata, ...first.metadata } };
+    const second = await invokePairingSessionEndpoint(resumed, { ...request, id: "inv-2", messageId: "msg-2", task: "Again" }, options);
+    await invokePairingSessionEndpoint(resumed, {
+      ...request, id: "inv-3", messageId: "msg-3", metadata: { completion: { mode: "explicit" } },
+    }, options);
+    expect([first.output, second.output]).toEqual(["Reply 1", "Reply 2"]);
+    expect(sentPrompts[0]).toContain("Scout connects agents");
+    expect(sentPrompts[1]).toBe("Again\n\n(From @lead through Scout.)");
+    expect(sentPrompts[2]).toContain("ref inv-3");
+  });
+
   test("invokes attached local-session endpoints with the raw task text", async () => {
     const session = makeSession();
     const endpoint = buildManagedPairingEndpointBinding({

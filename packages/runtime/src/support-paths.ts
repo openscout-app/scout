@@ -1,6 +1,7 @@
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
 
 import { deriveOpenScoutInstanceLayout, isProdOpenScoutInstance, resolveOpenScoutInstanceName } from "./instance.js";
 import { resolveOpenScoutToolDir, scoutHomeReadPath } from "./scout-home.js";
@@ -343,4 +344,27 @@ export function resolveOperatorAttributionKeyFile(
   if (explicit) return { file: explicit, explicit: true };
   const fallback = defaultOperatorAttributionKeyFile(supportDirectory);
   return existsSync(fallback) ? { file: fallback, explicit: false } : undefined;
+}
+
+/** Setup and runtime orientation share the same local guide, including in a bundled CLI. */
+const SETUP_MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
+const SCOUT_SKILL_REPO_ROOT = resolve(SETUP_MODULE_DIRECTORY, "..", "..", "..");
+
+export function resolveScoutSkillSourcePath(skillId: string = "scout"): string | null {
+  const home = process.env.HOME?.trim() || homedir();
+  const candidates = [
+    // Bundled inside published @openscout/scout (packages/cli/dist/../skills/<id>/SKILL.md)
+    resolve(SETUP_MODULE_DIRECTORY, "..", "skills", skillId, "SKILL.md"),
+    // Canonical monorepo checkout (.agents/skills/<id>/SKILL.md)
+    join(SCOUT_SKILL_REPO_ROOT, ".agents", "skills", skillId, "SKILL.md"),
+    // Built monorepo CLI package (packages/cli/skills/<id>/SKILL.md)
+    join(SCOUT_SKILL_REPO_ROOT, "packages", "cli", "skills", skillId, "SKILL.md"),
+    // Legacy docs path fallback
+    join(SCOUT_SKILL_REPO_ROOT, "docs", "skills", skillId, "SKILL.md"),
+    join(home, ".agents", "skills", skillId, "SKILL.md"),
+  ];
+  for (const path of candidates) {
+    if (existsSync(path)) return path;
+  }
+  return null;
 }

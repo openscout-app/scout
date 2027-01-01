@@ -12,7 +12,7 @@ import {
   type PersonTurnHarness,
 } from "./harness-adapter/transcript-descriptors.js";
 import { isPlainOperatorTurn } from "./local-agents/prompts.js";
-import { redactHookText } from "./session-hub/hook-normalizer.js";
+import { redactHookText, SCOUT_DELIVERY_FOOTER } from "./session-hub/hook-normalizer.js";
 import { TranscriptTailer } from "./session-hub/transcript-tailer.js";
 
 const READ_BYTES_MAX = 4 * 1024 * 1024;
@@ -21,8 +21,9 @@ const TASK_MARKER = /\n\s*Scout task (\S+)\s*$/;
 /** The lines Scout puts around a delivered ask. See local-agents/prompts.ts. */
 const DELIVERED_MARKERS = [
   /^⌖ .+ → .+ · /,
-  /^Scout from (?:unverified sender )?\S+ \([^)\n]+\)\. /,
-  /\((?:From \S+ through Scout\.|For your information, from \S+ through Scout\. No reply needed\.)\)\s*$/,
+  /^Scout from (?:unverified sender )?\S+ \([^)\n]+\)\.(?: |\n)/,
+  /\((?:From (?:unverified sender )?\S+ through Scout\.|For your information, from (?:unverified sender )?\S+ through Scout\. No reply needed\.)\)\s*$/,
+  SCOUT_DELIVERY_FOOTER,
   /^delivery: \S.* · session: \S/m,
 ];
 const MATCH_CHARS = 1_000;

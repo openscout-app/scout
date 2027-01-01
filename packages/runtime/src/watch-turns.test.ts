@@ -30,6 +30,8 @@ test("an unmarked ask is matched by its text; the same words typed elsewhere in 
   expect(humanTypedWords("Tighten  the row\nspacing", delivered)).toBeNull();
   expect(humanTypedWords("Tighten the row spacing on phones too", delivered)).toBe("Tighten the row spacing on phones too");
   expect(humanTypedWords("Tighten the row spacing. (From lead through Scout.)", deliveredTasks([]))).toBeNull();
+  expect(humanTypedWords("A request.\n\n(From unverified sender operator through Scout.)", deliveredTasks([]))).toBeNull();
+  expect(humanTypedWords(buildLocalAgentDirectInvocationPrompt("dev", ask(), true), deliveredTasks([]))).toBeNull();
   expect(humanTypedWords("FYI build passed. (For your information, from lead through Scout. No reply needed.)", deliveredTasks([]))).toBeNull();
   expect(humanTypedWords("The spec changed. See the note (From design through Scout.) and show every row.", deliveredTasks([])))
     .toBe("The spec changed. See the note (From design through Scout.) and show every row.");
