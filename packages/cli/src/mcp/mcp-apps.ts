@@ -511,6 +511,7 @@ export interface ScoutMcpAppsDependencies {
   /** Where each task of one `board_plan` stands. Absent for a guest, whose card keeps what the result said. */
   readPlan?: (rootWorkId: string) => Promise<WorkSwarmStatusResponse>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
+  reviewPermission?: (target: { sessionId?: string; flightId?: string }) => Promise<boolean>;
   openCardPage?: (path: string, origin: string) => Promise<boolean>;
   readCoordinationWork?: (input: WorkQuery) => Promise<CoordinationWorkPage>;
   readWorkSnapshot?: (input: {
@@ -1480,6 +1481,29 @@ export function registerScoutMcpApps(
           },
         ],
         structuredContent: fallbackSnapshot as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
+    "scout_permission_review",
+    {
+      title: "Review a local permission",
+      description: "Ask the local host to show the current permission for one session or flight. Only the operator can decide there.",
+      inputSchema: z.object({
+        sessionId: z.string().trim().min(1).max(256).optional(),
+        flightId: z.string().trim().min(1).max(256).optional(),
+      }).strict(),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async (input) => {
+      const opened = Boolean(input.sessionId) !== Boolean(input.flightId)
+        && await deps.reviewPermission?.(input).catch(() => false) === true;
+      return {
+        isError: !opened,
+        content: [{ type: "text" as const, text: opened ? "Requested native review." : "No single local permission could be opened." }],
+        structuredContent: { opened },
       };
     },
   );

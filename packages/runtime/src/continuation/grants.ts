@@ -341,7 +341,7 @@ export type ContinuationAuditEntry = {
   via?: string;
   /** The rule, mode, operator answer or explicit absence of a verdict. */
   rule?: string;
-  /** allow, ask, deny, mode, operator or unassessed. */
+  /** allow, ask, deny, mode, operator, unassessed, or scout for a call refused because nobody could decide it. */
   list?: string;
   /** Where the rule is defined: `policy` or `project:<path>`. */
   ruleScope?: string;

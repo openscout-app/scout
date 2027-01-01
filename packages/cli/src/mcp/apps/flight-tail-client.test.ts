@@ -88,6 +88,17 @@ test("the shipped card draws bundled harness marks, including a cancelled Grok r
   expect(html).not.toContain("<b>C</b>");
 });
 
+test("a permission wait asks for review without navigating or sending a decision", async () => {
+  const card = await workCard([listed(row("a", { mark: "waiting", permission: true }))]);
+  await card.result(receipt);
+  expect(await card.click("row:a")).toContain("Review permission");
+  await card.click("review:flt-a");
+  expect(card.calls.filter(call => call.name === "scout_permission_review").map(call => call.arguments))
+    .toEqual([{ flightId: "flt-a" }]);
+  expect(card.links).toEqual([]);
+  expect(card.said).toEqual([]);
+});
+
 test("the card says which card it is, then draws the rows the server sends", async () => {
   const card = await workCard([withSummary([row("a"), row("b", { mark: "waiting", status: "Waiting on you", onYou: true })], 0, "Waiting on you — 1 working")]);
   const html = await card.result(receipt);
