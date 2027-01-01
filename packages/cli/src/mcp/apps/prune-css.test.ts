@@ -47,6 +47,17 @@ html, body { color: var(--ink); }
     expect(out).not.toContain("cp-shell");
   });
 
+  test("keeps both themes for referenced colors and drops unused card colors", () => {
+    const light = ":root{--c-ink:var(--color-text,black);--c-ok:var(--color-success,green);}";
+    const dark = ':root[data-theme="dark"]{--c-ink:var(--color-text,white);--c-ok:var(--color-success,lime);}';
+    const css = light + dark + "body{color:var( --c-ink)}.done{color:var(--c-ok)}";
+    const out = pruneCss(css, "");
+    expect(out).toContain("--c-ink:var(--color-text,black)");
+    expect(out).toContain("--c-ink:var(--color-text,white)");
+    expect(out).not.toContain("--c-ok");
+    expect(pruneCss(css, 'prefix = "--c-"')).toContain(light + dark);
+  });
+
   test("keeps only the matching selectors of a list", () => {
     const out = pruneCss(".a, .cp-shell, .b { color: red; }", 'class="a b"');
     expect(out).toBe(".a, .b { color: red; }");
