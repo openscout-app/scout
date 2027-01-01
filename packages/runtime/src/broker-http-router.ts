@@ -203,7 +203,7 @@ export function createBrokerHttpRouter(
       return;
     }
   }
-  if (await handleShowRoute(request, response, url, { snapshot: () => ({ agents: {}, endpoints: {} }), ...deps.shows, personActorIds })) return;
+  if (await handleShowRoute(request, response, url, { snapshot: () => ({ agents: {}, endpoints: {} }), ...deps.shows, verifyTurnCredential: deps.verifyTurnCredential, personActorIds })) return;
   if (await handlePostRoute(request, response, url, { snapshot: () => ({ agents: {}, endpoints: {} }), ...deps.posts, personActorIds })) return;
   if (await handleRoutineRoute(request, response, url, deps.routines ?? {})) return;
   if (await handleTrackerRoute(request, response, url, deps.trackers ?? {})) return;

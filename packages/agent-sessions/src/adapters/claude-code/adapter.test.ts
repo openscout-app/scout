@@ -198,7 +198,7 @@ for await (const line of rl) {
     tempPaths.add(tempRoot);
     const seen = join(tempRoot, "seen-token");
     writeFakeClaudeExecutable(tempRoot, `#!/bin/sh
-printf %s "$CLAUDE_CODE_OAUTH_TOKEN" > "${seen}.tmp" && mv "${seen}.tmp" "${seen}"
+printf %s "$CLAUDE_CODE_OAUTH_TOKEN $OPENSCOUT_PERMISSION_DIALOG" > "${seen}.tmp" && mv "${seen}.tmp" "${seen}"
 cat > /dev/null
 `);
     const secret = join(tempRoot, "secret");
@@ -221,7 +221,8 @@ cat > /dev/null
     });
     await adapter.start();
     while (!existsSync(seen)) await Bun.sleep(5);
-    expect(readFileSync(seen, "utf8")).toBe("fake-adapter-token");
+    // The second word tells its permission hook that no terminal is behind the session.
+    expect(readFileSync(seen, "utf8")).toBe("fake-adapter-token none");
     await adapter.shutdown();
   });
 

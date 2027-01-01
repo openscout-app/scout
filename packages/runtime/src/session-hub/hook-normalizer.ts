@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute, resolve } from "node:path";
 
+import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
+import { promptRequestText } from "@openscout/agent-sessions/client";
+import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
 import { redactSecrets as redactRegisteredSecrets } from "@openscout/agent-sessions/secret-redaction";
 import type {
   HubEventInput,
@@ -301,7 +304,8 @@ export function normalizeClaudeHookPayload(
     }
 
     case "UserPromptSubmit": {
-      const prompt = firstString(payload.prompt, payload.user_prompt, payload.text, payload.message);
+      const submitted = firstString(payload.prompt, payload.user_prompt, payload.text, payload.message);
+      const prompt = submitted && promptRequestText(classifyClaudeCodePrompt(submitted));
       events.push(
         event(
           "turn.user",
@@ -662,11 +666,12 @@ export function normalizeCodexHookPayload(
         payload.lastAssistantMessage,
         payload.assistant_message,
       );
-      if (lastAssistant) {
+      const text = lastAssistant && projectCodexAssistantText(lastAssistant).text;
+      if (text) {
         events.push(
           event(
             "turn.assistant",
-            { text: truncateText(lastAssistant, MAX_INLINE_TEXT_CHARS) },
+            { text: truncateText(text, MAX_INLINE_TEXT_CHARS) },
             at,
             turnId,
           ),

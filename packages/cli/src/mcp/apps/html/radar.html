@@ -4,12 +4,12 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Scout Radar</title>
-<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.475 0.0138 285.9) 62%,oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light;
---sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
+<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.475 0.0138 285.9) 62%,oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.79 0.0129 286.1) 55%,oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
+:root{--sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
 --fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
-:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.79 0.0129 286.1) 55%,oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
@@ -195,7 +195,14 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">function radarDeliveryLabel(delivery) {
+<script type="module">async function reviewPermission(card, target) {
+	try {
+		const result = await card.call({ name: "scout_permission_review", arguments: target });
+		if (!result.isError && result.structuredContent?.opened === true) return "Confirmation requested. Check the action in the system prompt.";
+	} catch {}
+	return "Couldn’t confirm a single local request. Refresh or open Scout to check.";
+}
+function radarDeliveryLabel(delivery) {
 	if (!delivery) return null;
 	if (!delivery.via) return delivery.state === "conflict" ? "check identity" : "unavailable";
 	const via = delivery.via === "claude-channel" ? "MCP channel" : "Claude attach";
@@ -1131,10 +1138,24 @@ async function peek(ref, host, force) {
 	}
 	card.render();
 }
+var reviewing = false;
+var reviewNote = null;
+async function review(brief) {
+	const sessionId = brief.identity?.nativeSessionId;
+	if (!sessionId || reviewing) return;
+	reviewing = true;
+	reviewNote = null;
+	card.render();
+	reviewNote = { brief, text: await reviewPermission(card, { sessionId }) };
+	reviewing = false;
+	card.render();
+}
 function act(key) {
 	const sep = key.indexOf(":"), verb = sep < 0 ? key : key.slice(0, sep), arg = sep < 0 ? "" : key.slice(sep + 1);
 	card.linkFallback = null;
-	if (verb === "mode")
+	if (verb === "review" && view?.kind === "session" && !view.host)
+		review(view.brief);
+	else if (verb === "mode")
 		snap(arg === "fleet" || arg === "hosts" || arg === "local" ? arg : mode);
 	else if (verb === "row" || verb === "host") {
 		openKey = openKey === arg ? null : arg;
@@ -1229,9 +1250,11 @@ function hydrate(res, asked) {
 function drawBrief(d) {
 	const refresh = d.reload && card.can("tools") ? ctrl(d.reload, d.loading ? "Refreshing session" : "Refresh session", "r-icon", SPIN, ` title="Refresh" aria-busy="${Boolean(d.loading)}"`) : d.askPeek && card.can("message") ? ctrl(d.askPeek, "Peek in chat", "sb-act", "Peek in chat") : "";
 	const open = card.web && d.path ? ctrl(`open:${d.path}`, "Open session", "sb-act sb-go", `Open session ${ARROW}`) : "";
-	const body = briefBody({ ...d, open: detail, build: buildTag(), actions: refresh + open });
+	const canReview = view?.kind === "session" && !view.host && d.brief?.activity?.state === "waiting_for_approval" && d.brief.identity?.nativeSessionId && card.can("tools");
+	const prompt = canReview ? ctrl("review", "Review permission", "sb-act sb-go", reviewing ? "Opening…" : "Review permission") : "";
+	const body = briefBody({ ...d, open: detail, build: buildTag(), actions: prompt + refresh + open });
 	detailShown = body.open;
-	return body.html;
+	return body.html + (canReview && reviewNote && reviewNote.brief === d.brief ? `<p role="status">${esc(reviewNote.text)}</p>` : "");
 }
 function drawRow(s, v) {
 	const key = keyOf(s), isOpen = openKey === key, wait = isWait(s), mark = markOf(s.activity?.state, wait);

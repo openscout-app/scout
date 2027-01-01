@@ -94,7 +94,7 @@ test("cold discovery finds a recent Codex rollout and resolves its raw link with
   try {
     writeJsonl([
       { type: "session_meta", payload: { id: "cold", cwd: root } },
-      { timestamp: "2026-06-15T12:00:00Z", type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Done" }] } },
+      { timestamp: "2026-06-15T12:00:00Z", type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Done\n<oai-mem-citation>\n<citation_entries>prior</citation_entries>\n</oai-mem-citation>" }] } },
     ], "cold/rollout-cold.jsonl");
     writeJsonl([{ id: "cold", thread_name: "Not part of the rollout" }], "session_index.jsonl");
     const d = { nodeId: "node-1", now: () => NOW };
@@ -104,7 +104,10 @@ test("cold discovery finds a recent Codex rollout and resolves its raw link with
     expect(session.title).toBeNull();
     const reply = session.turns[0]!.replies[0]!;
     const raw = await createSessionRawSliceRead(d)(rawUrl(reply.rawRef));
-    expect(SessionRawSliceSchema.parse(raw.body).records.map(record => JSON.parse(record).type)).toEqual(["response_item"]);
+    expect(reply.text).toBe("Done");
+    const records = SessionRawSliceSchema.parse(raw.body).records;
+    expect(records.map(record => JSON.parse(record).type)).toEqual(["response_item"]);
+    expect(records[0]).toContain("<oai-mem-citation>");
     expect(tail.tailLoopState()).toEqual(before);
   } finally {
     if (old === undefined) delete process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;

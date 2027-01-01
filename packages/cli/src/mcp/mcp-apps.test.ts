@@ -813,6 +813,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         "scout_flight_tail",
         "scout_work_snapshot",
         "scout_work_open",
+        "scout_permission_review",
         "scout_artifact_preview",
         "scout_flight_cancel",
         "scout_radar_snapshot",
@@ -1366,6 +1367,43 @@ test("the plan card reads its own plan through the app-only tail, on every profi
     expect(paths).toEqual(["GET /v1/work/plan?workId=swarm-1"]);
   } finally {
     broker.stop(true);
+  }
+});
+
+test("permission review can only forward a single current reference to the local confirmation surface", async () => {
+  const requests: unknown[] = [];
+  const current = { id: "p", version: "v1", flightId: "f", auth: false };
+  let permissions = [current];
+  const host = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/v1/permissions/pending" && url.search === "?sessionId=s") return Response.json({ permissions });
+    requests.push([url.pathname, await request.json()]);
+    return Response.json({ opened: true });
+  } });
+  const scope = { notify: async () => {}, lifetime: new AbortController().signal, flights: new Set<string>() };
+  let shared = false;
+  const server = createScoutMcpServer({ defaultCurrentDirectory: tmpdir(), env: { OPENSCOUT_WEB_PUBLIC_ORIGIN: host.url.origin },
+    sessionScope: () => shared ? scope : undefined,
+    dependencies: { resolveBrokerUrl: () => host.url.origin } });
+  const client = new Client({ name: "test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(a), client.connect(b)]);
+    const review = (args: Record<string, string>) => client.callTool({ name: "scout_permission_review", arguments: args });
+    expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
+    shared = true;
+    expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
+    expect((await review({ sessionId: "s", decision: "once" })).isError).toBe(true);
+    expect((await review({ sessionId: "s", flightId: "f" })).isError).toBe(true);
+    for (permissions of [[], [current, current], [{ ...current, auth: true }]]) {
+      expect((await review({ sessionId: "s" })).isError).toBe(true);
+    }
+    const prompt = ["/api/operator-attention/permissions/review", { requestId: "p", version: "v1" }];
+    expect(requests).toEqual([prompt, prompt]);
+  } finally {
+    await client.close();
+    await server.close();
+    host.stop(true);
   }
 });
 

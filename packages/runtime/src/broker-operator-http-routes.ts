@@ -48,7 +48,7 @@ import {
   DeputyLedgerError,
   type DeputyLedgerKind,
 } from "./deputy-ledger.js";
-import { NativePermissionAskError, type NativePermissionAsk } from "./native-permission.js";
+import { NATIVE_PERMISSION_BODY_LIMIT_BYTES, NativePermissionAskError, type NativePermissionAsk } from "./native-permission.js";
 import { HarnessHooksError } from "./harness-hooks.js";
 import {
   brokerAttributionFor,
@@ -956,7 +956,7 @@ export async function handlePermissionRoute(ctx: BrokerRouteContext): Promise<bo
         const waitMs = typeof body.waitMs === "number" && Number.isFinite(body.waitMs) ? body.waitMs : 0;
         json(response, 200, await native.wait(body.requestId, waitMs));
       } else {
-        const body = await readRequestBody<NativePermissionAsk>(request, { maxBytes: 64 * 1024 });
+        const body = await readRequestBody<NativePermissionAsk>(request, { maxBytes: NATIVE_PERMISSION_BODY_LIMIT_BYTES });
         json(response, 200, await native.open(body));
       }
     } catch (error) {

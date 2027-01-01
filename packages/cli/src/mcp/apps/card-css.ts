@@ -10,7 +10,7 @@ import theme from "./scout-theme.json";
 
 type Mode = "dark" | "light";
 
-function tokens(mode: Mode): string {
+function tokens(mode: Mode, usage: string): string {
   const t = theme.modes[mode];
   const dark = mode === "dark";
   const mix = (color: string, pct: number, over = "transparent") => `color-mix(in srgb,${color} ${pct}%,${over})`;
@@ -26,17 +26,24 @@ function tokens(mode: Mode): string {
     "--c-warn": `var(--color-text-warning,${t.warn})`,
     "--c-bad": `var(--color-text-danger,${t.error})`,
   };
-  return Object.entries(values).map(([name, value]) => `${name}:${value};`).join("");
+  return Object.entries(values)
+    .filter(([name]) => usage.includes(name))
+    .map(([name, value]) => `${name}:${value};`).join("");
+}
+
+// Emit the same palette in both modes, limited to colors used by the
+// surviving rules or the card script. Keep host style overrides intact.
+export function cardThemeCss(usage: string): string {
+  return `:root{${tokens("light", usage)}color-scheme:light}
+:root[data-theme="dark"]{${tokens("dark", usage)}color-scheme:dark}`;
 }
 
 export function cardCss(): string {
   return `
-:root{${tokens("light")}color-scheme:light;
---sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
+:root{--sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
 --fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
-:root[data-theme="dark"]{${tokens("dark")}color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}

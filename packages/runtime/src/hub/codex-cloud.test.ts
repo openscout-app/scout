@@ -94,7 +94,7 @@ describe("Codex Cloud connector", () => {
               environment_id: "asenvcfg_demo",
               environment_label: "scout-platform",
               branch: "main",
-              summary: "Added /healthz endpoint.",
+              summary: "Added /healthz endpoint.\n<oai-mem-citation>\n<citation_entries>prior</citation_entries>\n</oai-mem-citation>",
               files_changed: 1,
               lines_added: 8,
               lines_removed: 0,
@@ -162,6 +162,7 @@ describe("Codex Cloud connector", () => {
       }))
       .filter(Boolean);
     expect(parsed.map((event) => event!.kind)).toEqual(["prompt", "assistant", "tool_result"]);
+    expect(parsed[1]?.summary).toBe("Added /healthz endpoint.");
   });
 
   test("starts a Codex Cloud task via codex cloud exec and immediately mirrors initial prompt", async () => {

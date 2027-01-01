@@ -34,6 +34,12 @@ Card results carry `_meta["openscout/build"]` (`live` or `dev`, and the version)
 to the browser on the same host. Public links stay with the embedding client.
 If a card cannot confirm the request, use **Copy link** or select the displayed address.
 
+**Review permission** keeps Session Peek or Work open. On a supported local host,
+`scout_permission_review` looks up one pending request for the session or flight
+and asks the host to present it. The host checks the request ID and version again.
+Only the native prompt can submit a decision. Cancel leaves the request pending.
+If several requests match or the host cannot show a prompt, open Scout to review them.
+
 ## Living verification
 
 Open **Checks** with `checkpoint_review({ workId })` on the local server.
@@ -161,7 +167,7 @@ Agents and hosts without cards use the same steps through [`execute`](./mcp-api-
 Interactive refresh, peek, preview, reply, and operator controls run through app-only tools (`_meta.ui.visibility = ["app"]`), listed in `SCOUT_MCP_APP_BACKING_TOOLS` (`@openscout/protocol`) and registered in the default profile. Models never see these tools in their tool list, and UI updates consume zero LLM tokens. They keep these wire names because built app bundles call them:
 
 - `scout_flight_tail`, `scout_flight_cancel`, `scout_artifact_preview`
-- `scout_work_snapshot`, `scout_work_open`
+- `scout_work_snapshot`, `scout_work_open`, `scout_permission_review`
 - `scout_radar_snapshot`, `scout_session_peek`
 - `scout_rooms_snapshot`, `scout_rooms_reply`
 - `scout_viewport_snapshot`, `scout_viewport_control`
@@ -169,7 +175,7 @@ Interactive refresh, peek, preview, reply, and operator controls run through app
 - `scout_board_snapshot`
 - `scout_handoff_snapshot`, `scout_handoff_act`
 
-The cards call `scout_flight_tail`, `scout_flight_cancel`, `scout_work_open`, `scout_radar_snapshot`, `scout_session_peek`, `scout_rooms_snapshot`, `scout_board_snapshot`, `scout_handoff_snapshot` and `scout_handoff_act`. The other app-only tools stay for clients that use them.
+The cards call `scout_flight_tail`, `scout_flight_cancel`, `scout_work_open`, `scout_permission_review`, `scout_radar_snapshot`, `scout_session_peek`, `scout_rooms_snapshot`, `scout_board_snapshot`, `scout_handoff_snapshot` and `scout_handoff_act`. The other app-only tools stay for clients that use them.
 
 ## Profiles: UI hosts vs. CLI hosts
 

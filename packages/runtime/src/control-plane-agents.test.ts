@@ -131,6 +131,21 @@ describe("createScoutAgentService", () => {
     ]);
   });
 
+  test("upScoutAgent refuses a sandbox-only agent before registering it", async () => {
+    const startLocalAgent = mock(async () => makeStatus());
+    const service = createScoutAgentService({
+      loadScoutBrokerContext: mock(async () => null),
+      openScoutPeerSession: mock(async () => { throw new Error("unexpected peer session"); }),
+      registerScoutLocalAgentBinding: mock(async () => null),
+      localAgents: { startLocalAgent },
+    });
+
+    await expect(service.upScoutAgent({
+      projectPath: "/tmp/alpha", permissionProfile: "external_sandbox", ensureOnline: false,
+    })).rejects.toThrow();
+    expect(startLocalAgent).not.toHaveBeenCalled();
+  });
+
   test("createScoutAgentCard registers a card without owning the live session", async () => {
     const binding = makeBinding();
     const status = makeStatus(binding);

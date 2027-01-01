@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
+import { projectHarnessAssistantText } from "@openscout/agent-sessions/assistant-text";
 import { redactPreviewRecord, redactSessionText } from "./session-text-redaction.js";
 import {
   NORMALIZED_SESSION_LIMITS,
@@ -253,12 +254,13 @@ function draftsFromEvent(event: TailEvent, span: Span): Draft[] {
   }
 
   if (event.kind === "assistant") {
-    const text = str(raw.text)
+    const original = str(raw.text)
       ?? (loopEvent && isRecord(loopEvent.part) ? str(loopEvent.part.text) : null)
       ?? (payload ? str(payload.message) ?? (textOfContent(payload.content, TEXT_TYPES) || null) : null)
       ?? str(raw.message)
       ?? str(raw.content)
       ?? event.summary;
+    const { text } = projectHarnessAssistantText(event.source, original);
     if (text?.trim()) drafts.push({ type: "reply", id: event.id, at, text, span });
     return drafts;
   }

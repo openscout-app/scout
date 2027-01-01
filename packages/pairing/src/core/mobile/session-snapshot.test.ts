@@ -140,6 +140,23 @@ describe("getScoutMobileSessionSnapshot", () => {
     expect(snapshot.currentTurnId).toBe(null);
   });
 
+  test("shows what a start held for host memory waits for, without a current turn", async () => {
+    installBrokerSnapshot(
+      brokerSnapshotWithFlight({
+        id: "flight-held",
+        state: "queued",
+        summary: "Waiting to start a local worker: host memory pressure.",
+        metadata: { dispatchOutcome: { status: "not_submitted", reason: "host_launch_admission", checkedAt: 1 } },
+      }),
+    );
+
+    const snapshot = await getScoutMobileSessionSnapshot("dm.operator.scoutbot");
+
+    expect(snapshot.turns.map((turn) => turn.id)).toEqual(["msg-user", "flight:flight-held"]);
+    expect(snapshot.turns.at(-1)?.blocks[0]?.block.text).toBe("Waiting to start a local worker: host memory pressure.");
+    expect(snapshot.currentTurnId).toBe(null);
+  });
+
   test("renders running flights as assistant working turns", async () => {
     installBrokerSnapshot(
       brokerSnapshotWithFlight({

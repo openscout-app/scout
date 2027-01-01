@@ -52,7 +52,15 @@ export async function handleHostAgentRoute(ctx: BrokerRouteContext): Promise<boo
     }
     const headers = { "cache-control": "no-store" };
     if (!deps.hostInventory) { jsonWithHeaders(response, 503, { error: "host_inventory_unavailable" }, headers); return true; }
-    try { jsonWithHeaders(response, 200, await deps.hostInventory(), headers); }
+    try {
+      const refresh = url.searchParams.get("refresh") === "1";
+      const wait = url.searchParams.get("wait") === "1";
+      const project = !refresh && !wait && url.searchParams.get("projection") === "1";
+      const result = project && deps.hostInventory.projection
+        ? deps.hostInventory.projection()
+        : await deps.hostInventory({ refresh, wait });
+      jsonWithHeaders(response, 200, result, headers);
+    }
     catch { jsonWithHeaders(response, 503, { error: "host_inventory_unavailable" }, headers); }
     return true;
   }
