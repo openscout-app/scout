@@ -1026,6 +1026,22 @@ describe("tail transcript sources", () => {
       chunk(`Replaced ${"x".repeat(2_000)}`),
     ].join("\n") + "\n");
     expect(replyNow()).toStartWith("Replaced");
+
+    const notice = [
+      "<system-reminder>",
+      'Background task "call-example" completed (exit code: 0).',
+      "Description: " + "work".repeat(70),
+      'Use fetch_output("call-example") to see the full output.',
+      "</system-reminder>",
+    ].join("\n");
+    const promptNow = (text: string) => {
+      writeFileSync(updatesPath, update({ sessionUpdate: "user_message_chunk", content: { type: "text", text }, _meta: { promptIndex: 0 } }) + "\n");
+      return lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })))
+        .find((event) => event.kind === "user");
+    };
+    expect(promptNow(notice)).toMatchObject({ summary: "Background task completed (exit code 0)", prompt: { harnessOnly: true } });
+    expect(promptNow("Explain this:\n" + notice)?.prompt).toBeUndefined();
+    expect(promptNow(notice.replace("call-example", "call-other"))?.prompt).toBeUndefined();
   });
 
   test("ends Grok turns with a turn-complete event for each outcome", () => {

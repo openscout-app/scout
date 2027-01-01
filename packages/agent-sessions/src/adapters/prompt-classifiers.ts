@@ -8,6 +8,7 @@
 
 import { promptRequestText, type ClassifiedPrompt } from "../protocol/prompt-parts.js";
 import { classifyAntigravityPrompt } from "./antigravity/prompt-markup.js";
+import { classifyGrokPrompt } from "./grok-acp/prompt-markup.js";
 import { classifyOpenCodePrompt } from "./opencode/prompt-markup.js";
 import { classifyPiPrompt } from "./pi/prompt-markup.js";
 import { classifyClaudeCodePrompt } from "./claude-code/prompt-markup.js";
@@ -22,6 +23,8 @@ type Classifier = (text: string, options: PromptClassifyOptions) => ClassifiedPr
 
 const CLASSIFIERS: Record<string, Classifier> = {
   antigravity: classifyAntigravityPrompt,
+  grok: classifyGrokPrompt,
+  "grok-acp": classifyGrokPrompt,
   opencode: classifyOpenCodePrompt,
   "opencode-v2": classifyOpenCodePrompt,
   "opencode-acp": classifyOpenCodePrompt,
