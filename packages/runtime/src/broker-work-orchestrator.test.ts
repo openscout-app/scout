@@ -34,7 +34,7 @@ import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
 import { assertAction } from "./sql-gate.js";
 import { readWorkRunUsage } from "./work-run-usage.js";
 import { WorkRunStore } from "./work-evidence.js";
-import { CommittedRevision } from "./committed-revision.js";
+import { CommittedRevision } from "./broker-control-stream-service.js";
 
 function createTestDb() {
   const db = new Database(":memory:");

@@ -411,7 +411,6 @@ import {
 } from "./broker-work-orchestrator.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
 import { WorkRunStore } from "./work-evidence.js";
-import { CommittedRevision } from "./committed-revision.js";
 import { loadCrewState, resolveCrewRoleForAsk } from "./crew.js";
 import { loadHarnessCatalogSnapshot } from "./harness-catalog.js";
 import { BrokerDerivedRecordService } from "./broker-derived-records.js";
@@ -504,7 +503,7 @@ import {
 } from "./provisional-agent-names.js";
 import { locateHarnessSession } from "./session-locator.js";
 import { findHarnessEntry } from "./harness-catalog.js";
-import { BrokerControlStreamService } from "./broker-control-stream-service.js";
+import { BrokerControlStreamService, CommittedRevision } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
 import { createHostInventoryReader } from "./host-inventory/reader.js";
@@ -2341,7 +2340,7 @@ function startPresenceSampling(): void {
 
 const workScheduleHead = sseKeepAliveIntervalMs > 0 ? new CommittedRevision(sseKeepAliveIntervalMs) : undefined;
 if (workScheduleHead) {
-  agentRosterService?.trackLabels(sseKeepAliveIntervalMs);
+  agentRosterService?.trackLabels(new CommittedRevision(sseKeepAliveIntervalMs));
   spineBridge.kernel.writer.subscribeFlightChanges(invocationId => {
     // The writer fires only after COMMIT. An evicted invocation may still
     // belong to a plan. Invalidate conservatively without a history read.

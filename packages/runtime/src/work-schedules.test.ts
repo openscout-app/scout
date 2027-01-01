@@ -10,7 +10,7 @@ import { readScheduleFlights } from "./spine-broker-store.js";
 import { openSpineKernel } from "./spine/index.js";
 import type { SpineCommand } from "./spine/types.js";
 import { WorkRunStore } from "./work-evidence.js";
-import { CommittedRevision } from "./committed-revision.js";
+import { CommittedRevision } from "./broker-control-stream-service.js";
 
 test("schedule changes become observable after commit and rollback stays quiet", async () => {
   const db = new Database(":memory:");

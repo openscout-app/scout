@@ -26,7 +26,7 @@ import {
   type RosterProjectRecord,
 } from "@openscout/protocol";
 
-import { CommittedRevision } from "./committed-revision.js";
+import type { CommittedRevision } from "./broker-control-stream-service.js";
 import type { AgentRosterStore, RosterAgentRow, RosterProjectRow } from "./agent-roster-store.js";
 import { isAgentOnActiveField } from "./registry.js";
 import {
@@ -675,8 +675,8 @@ export class AgentRosterService {
 
   /** Only the runtime that owns all roster writes may attest this view.
    * The startup reconcile fills it. Standalone stores still read SQLite. */
-  trackLabels(heartbeatMs: number): void {
-    this.revisions ??= new CommittedRevision(heartbeatMs);
+  trackLabels(head: CommittedRevision): void {
+    this.revisions ??= head;
   }
 
   get labelHead() { return this.revisions; }

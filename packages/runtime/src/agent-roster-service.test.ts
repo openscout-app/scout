@@ -12,6 +12,7 @@ import {
   withRosterTags,
   type AgentRosterRegistryView,
 } from "./agent-roster-service.js";
+import { CommittedRevision } from "./broker-control-stream-service.js";
 import { assertAction } from "./sql-gate.js";
 import { AgentRosterStore } from "./agent-roster-store.js";
 import { BrokerDeliveryRouter } from "./broker-delivery-routing.js";
@@ -97,7 +98,7 @@ function numbers(service: AgentRosterService): Record<string, string> {
 describe("Committed roster labels", () => {
   test("commits advance the view without rereading roster tables or publishing bookkeeping", async () => {
     const { add, database, clock, registry, service } = setup();
-    service.trackLabels(5000);
+    service.trackLabels(new CommittedRevision(5000));
     const head = service.labelHead!;
     const notices: string[] = [];
     const stop = head.watch(revision => notices.push(revision));

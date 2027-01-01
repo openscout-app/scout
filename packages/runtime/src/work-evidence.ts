@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { CommittedRevision } from "./committed-revision.js";
+import type { CommittedRevision } from "./broker-control-stream-service.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
 export { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./schema-sql.js";
