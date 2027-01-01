@@ -9015,7 +9015,7 @@ const routeRequest = createBrokerHttpRouter({
     subscribe: (changed, scope) => {
       const spine = scope === "auxiliary" ? undefined : spineBridge.kernel.writer.subscribeHead(changed);
       const local = runtime.subscribe(event => {
-        if (event.kind === "collaboration.upserted") changed();
+        if (event.kind === "collaboration.upserted" || event.kind === "collaboration.event.appended") changed();
       });
       const access = meshAccessStore?.onGenerationChange(changed);
       if (scope === "auxiliary") dispatchObservers.add(changed);
