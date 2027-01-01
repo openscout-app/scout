@@ -28,12 +28,12 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-async function installCodexLog(cwd: string, i: number) {
+async function installCodexLog(cwd: string, i: number, deferred?: () => void) {
   const transcriptPath = join(cwd, i + ".jsonl");
-  writeFileSync(transcriptPath, "");
+  if (!deferred) writeFileSync(transcriptPath, "");
   const session = { source: "codex", cwd, pid: 100 + i, harness: "unattributed" } as const;
   const key = await __testing.installWatcher({
-    source: CodexSource,
+    source: deferred ? { ...CodexSource, readStoreState() { deferred(); return undefined; } } : CodexSource,
     process: { ...session, ppid: 1, command: "codex", etime: "00:04", parentChain: [] },
     transcript: { ...session, sessionId: "log-" + i, transcriptPath, mtimeMs: Date.now(), size: 0, project: "test", parentPid: 1 },
     attachFsWatch: true,
@@ -192,23 +192,25 @@ describe("live watch streaming in runtime", () => {
     const received: TailEvent[] = [];
     const stop = __testing.addPublicSubscriberWithoutLoop(event => received.push(event));
     try {
+      // Defer the first file's creation. A setup write can be delivered late
+      // by the OS. Count even attempted reads of this registered path.
+      let quietReads = 0;
       for (let i = 0; i < 96; i++) {
-        const log = await installCodexLog(cwd, i);
+        const log = await installCodexLog(cwd, i, i === 0 ? () => quietReads++ : undefined);
         __testing.setWatcherCadence(log.key, { lastObservedChangeAt: 0 });
         logs.push(log);
       }
       __testing.reconcileFsWatchers();
       // No periodic pump or open-writer sampler can help this test.
       expect(tailMemoryStats().openLogWatchers).toBe(0);
-      // Let the OS arm the directory watch, then drain setup notifications
-      // before taking the untouched row's baseline.
+      // Arm the directory watch and observe a first write before the burst.
       await Bun.sleep(100);
       const sentinel = logs[1]!;
       appendFileSync(sentinel.transcriptPath, "\n");
       const armed = Date.now() + 3_000;
       while (!__testing.watcherOffset(sentinel.key) && Date.now() < armed) await Bun.sleep(25);
       expect(__testing.watcherOffset(sentinel.key)).toBe(1);
-      const quiet = __testing.watcherLastPumpAt(logs[0]!.key);
+      expect(quietReads).toBe(1); // initial seed only
       const line = (i: number) => JSON.stringify({
         type: "response_item", timestamp: new Date().toISOString(),
         payload: { type: "message", role: "user", content: [{ type: "input_text", text: "burst-" + i }] },
@@ -218,8 +220,14 @@ describe("live watch streaming in runtime", () => {
       const until = Date.now() + 3_000;
       while (received.length < logs.length - 1 && Date.now() < until) await Bun.sleep(25);
       expect(received.map(e => e.sessionId).sort()).toEqual(logs.slice(1).map((_, i) => "log-" + (i + 1)).sort());
-      expect(__testing.watcherLastPumpAt(logs[0]!.key)).toBe(quiet);
+      expect(quietReads).toBe(1);
       expect(__testing.fsWatcherCount()).toBe(1);
+      // Prove the quiet row was subscribed and the counter really sees it.
+      writeFileSync(logs[0]!.transcriptPath, line(0));
+      const created = Date.now() + 3_000;
+      while (received.length < logs.length && Date.now() < created) await Bun.sleep(25);
+      expect(received.at(-1)?.sessionId).toBe("log-0");
+      expect(quietReads).toBeGreaterThan(1);
     } finally {
       stop();
       __testing.reconcileFsWatchers();
