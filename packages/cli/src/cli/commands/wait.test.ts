@@ -65,6 +65,11 @@ describe("renderWaitCommandResult", () => {
     };
 
     expect(renderWaitCommandResult(completed)).toBe("Looks good.");
+    const refused = { tool: "Write", reason: "Access denied.", refusedBy: "operator", at: 1, count: 1 };
+    expect(renderWaitCommandResult({
+      ...completed,
+      flight: { ...completed.flight!, metadata: { permissionRefusals: [refused] } },
+    })).toBe("Looks good.\n\nRefused call: Write. Access denied.");
     for (const patch of [{ timedOut: true }, { error: "no answer" }, { output: "   " }]) {
       expect(renderWaitCommandResult({ ...completed, ...patch })).toContain("Flight: flt-1");
     }

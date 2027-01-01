@@ -1,6 +1,6 @@
 import { open, realpath } from "node:fs/promises";
 import { z } from "zod";
-import { buildShowUrl, SHOW_AUDIENCES, SHOW_LIMITS, validateCheckpoint } from "@openscout/protocol";
+import { type TurnCredentialClaims, buildShowUrl, SHOW_AUDIENCES, SHOW_LIMITS, validateCheckpoint } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { BrokerHttpRequestError, json, readRequestBody, senderUnverified } from "./broker-http-helpers.js";
@@ -36,6 +36,7 @@ export function showByteRange(value: string | undefined, size: number): [number,
 }
 
 export type ShowHttpDeps = {
+  verifyTurnCredential?: (credential: unknown) => TurnCredentialClaims;
   store?: BrokerShowStore;
   snapshot: () => Pick<RuntimeSnapshot, "agents" | "endpoints">;
   webOrigin?: () => string | undefined;
@@ -98,6 +99,21 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
       let session: ReturnType<typeof resolveCallerSession>;
       try { session = resolveCallerSession(deps.snapshot(), caller, "show"); }
       catch (error) { if (error instanceof CallerMismatchError) { json(response, 409, { error: error.message, detail: error.detail }); return true; } throw error; }
+      // This proof only links a publication. It cannot grant access, choose
+      // the author, or promote a turn to an operator. The ordinary Show checks
+      // above apply unchanged. Old clients and expired contexts stay unbound.
+      const proof = request.headers["x-openscout-show-proof"];
+      let binding: { flightId: string; invocationId: string } | undefined;
+      if (transport.transport === "unix-socket" && typeof proof === "string" && deps.verifyTurnCredential) {
+        try {
+          const claims = deps.verifyTurnCredential(proof);
+          if (claims.agentId === caller.actorId) {
+            binding = { flightId: claims.flightId, invocationId: claims.invocationId };
+          }
+        } catch {
+          // A stale context is not evidence. Never echo the credential.
+        }
+      }
       if (checkpoint !== undefined) {
         const validated = validateCheckpoint(checkpoint);
         if (!validated.ok) throw new ShowError("invalid_checkpoint_manifest", 400);
@@ -107,6 +123,7 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
           paths: assetPaths,
           currentDirectory: caller.currentDirectory,
           agentId: caller.actorId,
+          ...binding,
           sessionId: session.sessionId,
           harness: session.harness,
           title,
@@ -128,6 +145,7 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
             paths: targetPaths,
             currentDirectory: caller.currentDirectory,
             agentId: caller.actorId,
+            ...binding,
             sessionId: session.sessionId,
             harness: session.harness,
             title,
@@ -147,6 +165,7 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
             path: targetPaths[0]!,
             currentDirectory: caller.currentDirectory,
             agentId: caller.actorId,
+            ...binding,
             sessionId: session.sessionId,
             harness: session.harness,
             title,

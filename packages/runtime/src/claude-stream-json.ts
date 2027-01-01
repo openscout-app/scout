@@ -1307,6 +1307,8 @@ class ClaudeStreamJsonSession {
       ...(this.options.crewRole ? { crewRole: this.options.crewRole } : {}),
       baseEnv: process.env,
     }));
+    // No terminal is behind this session, so its permission hook must decide rather than hand the call back.
+    env.OPENSCOUT_PERMISSION_DIALOG = "none";
     // A shutdown while the credential was read must not leave a process behind.
     if (this.startGeneration !== generation) {
       throw new Error(`Claude stream-json session for ${this.options.agentName} was shut down.`);

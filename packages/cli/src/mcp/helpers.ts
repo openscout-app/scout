@@ -27,7 +27,7 @@ import type { ScoutInvocationLifecycleRecord } from "../lib/core/broker/flights.
 import type { ScoutLabelBrief, ScoutLabelFeed } from "../lib/core/broker/labels.ts";
 import type { ScoutTrackedWorkItem } from "../lib/core/broker/board.ts";
 import type { ScoutAskReceipt } from "../lib/core/broker/ask-types.ts";
-import { waitingNextStep } from "../lib/waiting-guidance.ts";
+import { refusalDetailLines, waitingNextStep } from "../lib/waiting-guidance.ts";
 
 export function defaultMcpSenderId(env: NodeJS.ProcessEnv): string | undefined {
   const replyContext = parseScoutReplyContextFromEnv(env);
@@ -769,8 +769,9 @@ export function renderInvocationLookupSummary(result: {
   if (!result.found || !result.flight) {
     return `Flight ${result.flightId} was not found. [origin=caller_input; Scout broker is healthy]`;
   }
+  const refusals = refusalDetailLines(result.flight).map((line) => `\n${line}`).join("");
   if (result.flight.state === "completed" && result.output) {
-    return result.output;
+    return refusals ? `${result.output}\n${refusals}` : result.output;
   }
   const replacementId = supersedingFlightId(result.flight);
   if (replacementId && !flightSettlesAsk(result.flight)) {
@@ -778,9 +779,9 @@ export function renderInvocationLookupSummary(result: {
     return `Flight ${result.flightId} is ${result.flight.state}. ${replacementId} replaced it for the same ask.${waitText} Do not send the ask again.`;
   }
   if ((result.flight.state === "failed" || result.flight.state === "cancelled") && result.error) {
-    return formatTargetHarnessError(result.error);
+    return `${formatTargetHarnessError(result.error)}${refusals}`;
   }
-  const followText = renderFollowLinkText(result);
+  const followText = `${renderFollowLinkText(result)}${refusals}`;
   if (result.flight.state === "waiting") {
     const waitingOn = result.flight.waitingOn ?? flightWaitingOn(result.flight);
     const permission = flightPermissionRequest(result.flight);

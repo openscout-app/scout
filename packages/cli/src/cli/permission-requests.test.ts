@@ -47,6 +47,9 @@ describe("scout permissions pending", () => {
       auth: true, actionUrl: "https://example.com/login" }]);
     expect(text).toContain("  Trust this folder?\n  Yes / No");
     expect(text).toContain("sign in at https://example.com/login");
+    expect(text).not.toContain("held by");
+    expect(renderPendingPermissions([{ ...pending, heldBy: "breaker", reason: "Automatic approval is paused." }]))
+      .toContain("  held by breaker: Automatic approval is paused.");
     expect(renderPendingPermissions([])).toBe("No permission request is open on this machine.");
   });
 

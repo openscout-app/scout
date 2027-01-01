@@ -6,6 +6,7 @@ import {
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 
 import { ScoutCliError } from "../../shared/errors.ts";
+import { showProofHeaders } from "./show-proof.ts";
 import { resolveScoutBrokerUrl } from "./url.ts";
 
 export type BrokerJsonRequest = <T>(path: string, init?: RequestInit) => Promise<T>;
@@ -145,7 +146,9 @@ export async function requestBrokerJson<T>(
     const result = await requestScoutBrokerJson<T>(baseUrl, path, {
       method,
       ...(body !== undefined ? { body } : {}),
-      ...(headers ? { headers } : {}),
+      ...(method === "POST" && path === "/v1/shows"
+        ? { headers: { ...headers, ...showProofHeaders(env, socketPath) } }
+        : headers ? { headers } : {}),
       socketPath,
       ...(init?.signal ? { signal: init.signal } : {}),
       ...(init?.redirect ? { redirect: init.redirect } : {}),
