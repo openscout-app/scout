@@ -111,9 +111,10 @@ function previewFingerprint(preview: Omit<PlayPreview, "previewSha256" | "schema
 
 function warningsFor(document: PlayDocument, brief: FrozenBrief): string[] {
   const words = new Set(brief.text.toLowerCase().split(/[^a-z0-9_-]+/u));
-  return document.participants
-    .filter((participant) => words.has(participant.label.toLowerCase()))
-    .map((participant) => `The brief contains the word "${participant.label}", which is also a participant label. Every participant will read it.`);
+  const giveaways = [...document.participants.map((participant) => participant.label), "participant", "participants"];
+  return giveaways
+    .filter((word) => words.has(word.toLowerCase()))
+    .map((word) => `The brief says "${word}". Everyone asked reads it, so it may tell them that others were asked.`);
 }
 
 export async function preparePlay(

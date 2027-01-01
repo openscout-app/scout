@@ -1,10 +1,10 @@
 /**
  * Turns each participant reference into one exact target, without starting or
- * sending anything. Every check that depends on a harness stays in this file.
- * Callers read `available`, `reason`, `continuity` and `separateSession`;
+ * sending anything. Harness differences stay in this folder.
+ * Callers read `available`, `reason`, `turn`, `continuity` and `separateSession`;
  * `attribution` is for display only.
  */
-import type { AgentEndpoint } from "@openscout/protocol";
+import type { AgentEndpoint, SessionInputTurnState } from "@openscout/protocol";
 import { resolveBillingMode } from "@openscout/agent-sessions/protocol/cost";
 
 import type { PlayContinuity, PlayExpectation, PlayParticipant } from "./document.ts";
@@ -16,8 +16,10 @@ export interface PlayParticipantPreview {
   readonly reference: string;
   /** Whether Scout can send to this participant now. */
   readonly available: boolean;
-  /** Why not, or what is limited. */
+  /** Why not. When available, a limit to know about. */
   readonly reason?: string;
+  /** What a continued session is doing now. Null for a session that does not exist yet. */
+  readonly turn: SessionInputTurnState | null;
   readonly continuity: { readonly requested: PlayContinuity; readonly effective: PlayContinuity | null };
   /** A distinct session. File access and prior knowledge may overlap. */
   readonly separateSession: boolean;
@@ -44,7 +46,20 @@ export interface ResolvedPlayParticipant {
 
 /** States an exact session cannot be continued from. */
 const CLOSED_STATES: ReadonlySet<string> = new Set(["superseded", "unreachable"]);
-const BUSY_STATES: ReadonlySet<string> = new Set(["active", "working", "waiting", "waking", "attaching"]);
+
+function turnOf(state: string): SessionInputTurnState {
+  if (state === "idle") return "idle";
+  if (state === "waiting") return "blocked";
+  if (["active", "working", "waking", "attaching"].includes(state)) return "busy";
+  return ["offline", "stopped", "failed"].includes(state) ? "stopped" : "unknown";
+}
+
+const TURN_LIMITS: Partial<Record<SessionInputTurnState, string>> = {
+  busy: "Busy now. Scout delivers the brief when the session can take it.",
+  blocked: "Waiting for an answer or approval. Scout delivers the brief when the session can take it.",
+  stopped: "Not running now. Scout resumes this session, or refuses; it never starts another.",
+  unknown: "Scout does not know if this session is running. It continues this session, or refuses; it never starts another.",
+};
 
 function metadataText(endpoint: AgentEndpoint, key: string): string | null {
   const value = endpoint.metadata?.[key];
@@ -94,6 +109,7 @@ async function resolveContinued(
       ...base,
       available: false,
       reason,
+      turn: endpoint ? turnOf(endpoint.state) : null,
       continuity: { requested: "continue", effective: null },
       separateSession: false,
       attribution: endpoint ? attribution(endpoint) : { harness: null, model: null, via: null, host: null, session: null, billing: "unknown" },
@@ -129,15 +145,15 @@ async function resolveContinued(
   }
   if (CLOSED_STATES.has(endpoint.state)) return unavailable(`This session is ${endpoint.state}.`, endpoint);
 
-  const reason = BUSY_STATES.has(endpoint.state) ? `Busy now (${endpoint.state}). Scout delivers the brief when the session can take it.`
-    : endpoint.state === "idle" ? undefined
-    : `Not running now (${endpoint.state}). Scout resumes this session, or refuses; it never starts another.`;
+  const turn = turnOf(endpoint.state);
+  const reason = TURN_LIMITS[turn];
   return {
     target: { kind: "session", to: `session:${endpoint.harness}:${sessionId}`, sessionId },
     preview: {
       ...base,
       available: true,
       ...(reason ? { reason } : {}),
+      turn,
       continuity: { requested: "continue", effective: "continue" },
       separateSession: true,
       attribution: attribution(endpoint),
@@ -153,14 +169,18 @@ async function resolveFresh(
   const launch = await runtime.launch(participant.profile);
   const problem = !launch ? `Scout has no launch profile "${participant.profile}". It will not use another in its place.`
     : !node ? "Scout could not read this host's runtime."
-    : mismatch(participant.expect, launch);
+    : mismatch(participant.expect, launch) ?? (launch.readiness?.installed === false ? launch.readiness.detail : null);
+  const limit = launch && !launch.model ? "The profile names no model, so the account default applies."
+    : launch?.readiness?.ready === false ? launch.readiness.detail : null;
+  const reason = problem ?? limit;
   return {
     target: problem ? null : { kind: "profile", profile: participant.profile, model: launch!.model },
     preview: {
       label: participant.label,
       reference: `profile:${participant.profile}`,
       available: !problem,
-      ...(problem ? { reason: problem } : launch?.model ? {} : { reason: "The profile names no model, so the account default applies." }),
+      ...(reason ? { reason } : {}),
+      turn: null,
       continuity: { requested: "fresh", effective: problem ? null : "fresh" },
       separateSession: !problem,
       attribution: {

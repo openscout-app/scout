@@ -50,6 +50,10 @@ Keep responsibilities separate:
 
 ## Execution Shapes (5 Modes)
 
+To ask two or more sessions one saved question and compare the answers
+yourself, use a [play](plays.md). It is not a swarm: no worker sees a panel
+label, and nothing merges the results.
+
 Choose `ask` for one focused task with a single owner. Choose `work_start`
 (`scout work --swarm`) when multiple agents should execute under one coordinated
 run:

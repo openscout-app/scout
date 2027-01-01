@@ -30,6 +30,8 @@ import {
 export interface PlayLaunch {
   readonly harness: string | null;
   readonly model: string | null;
+  /** From installed files and settings only. Nothing is started to find out. */
+  readonly readiness?: { readonly installed: boolean; readonly ready: boolean; readonly detail: string };
 }
 
 export interface PlayFlight {
@@ -94,10 +96,12 @@ export function createPlayRuntime(baseUrl: string, onRetry: () => void = () => {
       return (response.endpoints ?? []).filter((endpoint) => endpoint.agentId === agentId);
     },
     async launch(profile) {
-      const { resolveBrokerRuntimeProfile, resolveLaunchRuntime } = await import("@openscout/runtime/harnesses");
+      const { loadHarnessCatalogSnapshot, resolveBrokerRuntimeProfile, resolveLaunchRuntime } = await import("@openscout/runtime/harnesses");
       if (!resolveBrokerRuntimeProfile(profile)) return null;
-      const snapshot = await readScoutRuntimeCatalog(baseUrl);
-      return resolveLaunchRuntime({ profile }, snapshot?.catalog);
+      const [snapshot, installed] = await Promise.all([readScoutRuntimeCatalog(baseUrl), loadHarnessCatalogSnapshot({ localOnly: true })]);
+      const launch = resolveLaunchRuntime({ profile }, snapshot?.catalog);
+      const report = installed.entries.find((entry) => entry.harness === launch.harness)?.readinessReport;
+      return { ...launch, ...(report ? { readiness: { installed: report.installed, ready: report.ready, detail: report.detail } } : {}) };
     },
     async ask(command) {
       const outcome = await askRuntimeWithRetry({

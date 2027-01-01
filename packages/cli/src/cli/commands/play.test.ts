@@ -8,7 +8,7 @@ import { parseScoutComposerRouteTarget, type AgentEndpoint, type WorkItemRecord,
 import type { ScoutAskCommand, ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import type { PlayPreview, PlayReceipt, PlayRunResult, PlayStatus } from "../../lib/core/play/run.ts";
-import type { PlayFlight, PlayRuntime } from "../../lib/core/play/runtime.ts";
+import type { PlayFlight, PlayLaunch, PlayRuntime } from "../../lib/core/play/runtime.ts";
 import { createScoutCommandContext } from "../context.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import { parsePlayCommandArgs, runPlayCommand } from "./play.ts";
@@ -60,7 +60,7 @@ class StubRuntime implements PlayRuntime {
   failUpdates = false;
   endpoint: Partial<AgentEndpoint> | null = {};
   extraEndpoints: AgentEndpoint[] = [];
-  launches: Record<string, { harness: string | null; model: string | null }> = { opus: { harness: "claude", model: "model-b" } };
+  launches: Record<string, PlayLaunch> = { opus: { harness: "claude", model: "model-b" } };
 
   async node() { return { id: "node-1", name: "this-host" }; }
   async endpoints(agentId: string): Promise<AgentEndpoint[]> {
@@ -159,12 +159,12 @@ describe("scout play preview", () => {
     expect(value.runnable).toBe(true);
     expect(value.participants).toEqual([
       {
-        label: "standing", reference: "agent:session-standing", available: true, separateSession: true,
+        label: "standing", reference: "agent:session-standing", available: true, separateSession: true, turn: "idle",
         continuity: { requested: "continue", effective: "continue" },
         attribution: { harness: "claude", model: "model-a", via: "claude_stream_json", host: "this-host", session: NATIVE, billing: "subscription" },
       },
       {
-        label: "newcomer", reference: "profile:opus", available: true, separateSession: true,
+        label: "newcomer", reference: "profile:opus", available: true, separateSession: true, turn: null,
         continuity: { requested: "fresh", effective: "fresh" },
         attribution: { harness: "claude", model: "model-b", via: "new session", host: "this-host", session: null, billing: "unknown" },
       },
@@ -216,13 +216,17 @@ describe("scout play preview", () => {
     runtime.endpoint = { state: "active" };
     const busy = await preview();
     expect(busy.previewSha256).toBe(idle.previewSha256);
-    expect(busy.participants[0]).toMatchObject({ available: true, reason: expect.stringContaining("Busy now") });
+    expect(busy.participants[0]).toMatchObject({ available: true, turn: "busy", reason: expect.stringContaining("Busy now") });
+    runtime.endpoint = { state: "offline" };
+    expect((await preview()).participants[0]).toMatchObject({ available: true, turn: "stopped", reason: expect.stringContaining("never starts another") });
   });
 
-  test("warns when the brief names a participant", async () => {
+  test("warns when the brief gives away that others were asked", async () => {
     expect((await preview()).warnings).toEqual([]);
     const value = await preview(["plays/review.md", "--set", "question=Do you agree with Newcomer?"]);
     expect(value.warnings).toEqual([expect.stringContaining('"newcomer"')]);
+    write("plays/review.md", PLAY.replace("About 400 words.", "One answer per participant."));
+    expect((await preview()).warnings).toEqual([expect.stringContaining('"participant"')]);
   });
 });
 
@@ -252,6 +256,10 @@ describe("scout play refuses instead of substituting", () => {
     await unavailable("newcomer", "expects model model-b, but this is model-c");
     runtime.launches.opus = { harness: "claude", model: null };
     await unavailable("newcomer", "cannot confirm");
+  });
+  test("a harness that is not installed", async () => {
+    runtime.launches.opus = { harness: "claude", model: "model-b", readiness: { installed: false, ready: false, detail: "It is not installed yet." } };
+    await unavailable("newcomer", "not installed yet");
   });
   test("a different session behind the same agent", async () => {
     runtime.endpoint = { metadata: { externalSessionId: "another", model: "model-a" } };

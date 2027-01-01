@@ -26,7 +26,7 @@ export const PLAY_COMMAND_HELP = [
   "  scout play wait <workId> [--timeout <sec>] [--json]",
   "",
   "Run a saved collaboration: one Markdown file that names who takes part and the",
-  "brief they all receive. Each participant answers alone, and you compare.",
+  "brief they all receive. Each answers in a separate session, and you compare.",
   "",
   "Options:",
   "  --set <input>=<value>   Fill an input. A file name becomes its full path (repeatable)",
@@ -49,7 +49,6 @@ export const PLAY_COMMAND_HELP = [
 ].join("\n");
 
 const DEFAULT_WAIT_SECONDS = 1_800;
-const WAIT_POLL_MS = 2_000;
 
 export type PlayCommandOptions =
   | {
@@ -163,7 +162,7 @@ export function renderPlayPreview(preview: PlayPreview, command: string): string
       ? `  input    ${input.name} = ${input.file.path} (${input.file.bytes} bytes, sha256 ${input.file.sha256.slice(0, 12)}…)`
       : `  input    ${input.name} = ${input.value.replace(/\s+/gu, " ").slice(0, 100)}${input.origin === "default" ? " (default)" : ""}`);
   }
-  lines.push(`  project  ${preview.project}`, "", "Participants (all required, each answers alone)");
+  lines.push(`  project  ${preview.project}`, "", "Participants (all required, separate sessions)");
   for (const participant of preview.participants) {
     const { attribution, continuity } = participant;
     const reach = continuity.requested === "continue"
@@ -207,8 +206,6 @@ export function renderPlayStatus(status: PlayStatus): string {
 
 export interface PlayCommandDeps {
   runtime?: PlayRuntime;
-  sleep?: (ms: number) => Promise<void>;
-  now?: () => number;
 }
 
 export async function runPlayCommand(context: ScoutCommandContext, args: string[], deps: PlayCommandDeps = {}): Promise<void> {
@@ -231,8 +228,8 @@ async function execute(context: ScoutCommandContext, options: PlayCommandOptions
     const read = () => readPlayStatus(options.workId, runtime, { actorId: senderId, onWarning: (message) => context.stderr(message) });
     let status = await read();
     if (options.action === "wait" && status.outcome === "running") {
-      const waiting = status.participants.filter(p => p.state === "running" && p.flightId);
-      await Promise.all(waiting.map(p => runtime.wait(p.flightId!, p.invocationId, options.timeoutSeconds)));
+      const waiting = status.participants.filter((participant) => participant.state === "running" && participant.flightId);
+      await Promise.all(waiting.map((participant) => runtime.wait(participant.flightId!, participant.invocationId, options.timeoutSeconds)));
       status = await read();
     }
     context.output.writeValue(status, renderPlayStatus);
