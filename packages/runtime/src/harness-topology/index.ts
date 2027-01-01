@@ -5,6 +5,7 @@ export {
   scanObservedHarnessTopologies,
   snapshotRecentHarnessTopologyEvents,
   subscribeHarnessTopology,
+  topologyProjection,
 } from "./service.js";
 
 export type {

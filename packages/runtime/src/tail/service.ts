@@ -29,6 +29,7 @@ import {
   type TailSessionUsage,
   type TailSessionUsageReply,
 } from "./session-usage.js";
+import { reportTranscriptChange } from "./transcript-changes.js";
 import { CodexSource, literalShellWrites } from "./codex-source.js";
 import { CursorSource } from "./cursor-source.js";
 import { DevinSource } from "./devin-source.js";
@@ -1022,6 +1023,7 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
     watcher.lastKnownSize = stats.size;
     watcher.lastKnownMtimeMs = stats.mtimeMs;
     if (changed) {
+      reportTranscriptChange(watcher.transcriptPath);
       watcher.lastObservedChangeAt = observedAt;
       watcher.staleObservations = 0;
       watcher.lifecycleNotification = "none";

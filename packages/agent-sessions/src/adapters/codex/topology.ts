@@ -29,6 +29,10 @@ export type CodexObservedTopologyOptions = {
   sessionName?: string;
   maxRolloutFiles?: number;
   now?: () => Date;
+  /** Local inputs selected by this scan, including empty logs. */
+  onTranscript?: (path: string) => void;
+  /** Reuse only until a directory event or change to a non-selected file. */
+  rolloutWindow?: CodexRolloutWindow;
 };
 
 const TOPOLOGY_SCHEMA_VERSION = "openscout.observed-harness-topology.v1" as const;
@@ -587,6 +591,34 @@ function cloneRolloutInfo(info: RolloutInfo): RolloutInfo {
   };
 }
 
+/** Retain only the selected inputs while the caller owns continuous
+ * discovery. A write to one of the newest files cannot promote an older
+ * file. Re-enumerate on a changed identity or timestamp regression. */
+export class CodexRolloutWindow {
+  private page?: { root: string; max: number; files: CodexRolloutFile[] };
+
+  *read(root: string, max: number): Generator<void, CodexRolloutFile[]> {
+    if (this.page?.root === root && this.page.max === max) {
+      const files: CodexRolloutFile[] = [];
+      for (const prior of this.page.files) {
+        try {
+          const stat = statSync(prior.path);
+          if (!stat.isFile() || stat.ino !== prior.ino || stat.mtimeMs < prior.mtimeMs) break;
+          files.push({ path: prior.path, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino });
+        } catch { break; }
+        yield;
+      }
+      if (files.length === this.page.files.length) {
+        this.page.files = files.sort((left, right) => right.mtimeMs - left.mtimeMs);
+        return this.page.files;
+      }
+    }
+    const files = yield* collectRecentCodexRollouts(root, max);
+    this.page = { root, max, files };
+    return files;
+  }
+}
+
 function* collectRecentCodexRollouts(root: string, maxFiles: number): Generator<void, CodexRolloutFile[]> {
   if (!existsSync(root) || !statIsDirectory(root)) return [];
   const results: CodexRolloutFile[] = [];
@@ -963,7 +995,9 @@ function* topologySteps(
   const baseTracker = new CodexObservedTopologyTracker(options);
   const baseTopology = baseTracker.toTopology();
 
-  const rollouts = yield* collectRecentCodexRollouts(sessionsRoot, maxRolloutFiles);
+  const rollouts = yield* (options.rolloutWindow
+    ? options.rolloutWindow.read(sessionsRoot, maxRolloutFiles)
+    : collectRecentCodexRollouts(sessionsRoot, maxRolloutFiles));
   const groups: ObservedHarnessGroup[] = [...(baseTopology?.groups ?? [])];
   const agents = new Map<string, ObservedHarnessAgent>(
     (baseTopology?.agents ?? []).map((agent) => [agent.id, agent]),
@@ -981,6 +1015,7 @@ function* topologySteps(
   const parsedRollouts = new Map<string, RolloutInfo>();
 
   for (const file of rollouts) {
+    options.onTranscript?.(file.path);
     const info = yield* readCodexRolloutSummary(file);
     yield; // Also checkpoint cache hits and empty files.
     if (!info) continue;

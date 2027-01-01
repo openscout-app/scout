@@ -133,4 +133,140 @@ describe("HarnessTopologyObserver", () => {
       unsubscribe();
     }
   });
+
+  test("a revision identifies a committed projection and is stable through identical scans", async () => {
+    const root = makeTempRoot();
+    const home = join(root, "home");
+    writeClaudeTeam(home);
+    const observer = new HarnessTopologyObserver({ homeDir: home, sources: ["claude"] });
+    const frames: (string | null)[] = [];
+    const ready = Promise.withResolvers<void>();
+    const stop = observer.watchProjection(value => {
+      frames.push(value);
+      if (value) ready.resolve();
+    });
+    try {
+      await ready.promise;
+      const first = observer.committed()!;
+      expect(first.revision).toBe(frames[0]!);
+      expect(first.snapshot.totals.groups).toBeGreaterThan(0);
+      await observer.scan();
+      expect(frames).toEqual([first.revision]);
+      writeClaudeTeam(home, 2);
+      await observer.scan();
+      expect(frames).toHaveLength(2);
+      expect(observer.committed()!.revision).toBe(frames[1]!);
+      expect(observer.committed()!.revision).not.toBe(first.revision);
+      stop();
+      writeClaudeTeam(home, 3);
+      await observer.scan();
+      expect(frames).toHaveLength(2);
+      const reconnect = Promise.withResolvers<string>();
+      const release = observer.watchProjection(value => { if (value) reconnect.resolve(value); });
+      try { expect(await reconnect.promise).not.toBe(frames[1]!); } finally { release(); }
+    } finally { stop(); }
+  });
+});
+
+test("a reader joining a preexisting scan must see the confirmed page, including a newly created root", async () => {
+  const home = makeTempRoot();
+  const observer = new HarnessTopologyObserver({ homeDir: home, sources: ["codex"] });
+  const cold = observer.getSnapshot();
+  const ready = Promise.withResolvers<string>();
+  const notifications: string[] = [];
+  const release = observer.watchProjection(r => {
+    if (!r) return;
+    notifications.push(r);
+    ready.resolve(r);
+  });
+  try {
+    expect((await cold).totals.sources).toBe(0);
+    expect(observer.committed()).toBeNull();
+    expect(notifications).toEqual([]);
+    writeCodexConfig(home, join(home, "project"));
+    expect(await ready.promise).toBe(observer.committed()!.revision);
+    expect(observer.committed()!.snapshot.totals.sources).toBe(1);
+    expect(notifications).toHaveLength(1);
+  } finally { release(); }
+});
+
+test("an uncovered empty page can discover a newly installed harness on demand", async () => {
+  const home = makeTempRoot();
+  const observer = new HarnessTopologyObserver({ homeDir: home, sources: ["claude"] });
+  const state = observer as unknown as { lastScanCompletedAt: number; scanInFlight: Promise<unknown> | null };
+  const first = await observer.getSnapshot();
+  expect(first.totals.sources).toBe(0);
+  writeClaudeTeam(home);
+  state.lastScanCompletedAt = 0;
+  expect(await observer.getSnapshot()).toBe(first);
+  expect(state.scanInFlight).not.toBeNull();
+  await state.scanInFlight;
+  expect(observer.committed()!.snapshot.totals.sources).toBe(1);
+});
+
+test("two observers share discovery and retire it with the last reader", async () => {
+  const home = makeTempRoot();
+  const observer = new HarnessTopologyObserver({ homeDir: home, sources: ["codex"] });
+  const ready = Promise.withResolvers<string>();
+  const release = observer.watchProjection(r => { if (r) ready.resolve(r); });
+  const release2 = observer.subscribe(() => {});
+  const state = observer as unknown as {
+    files?: { healthy(): boolean }; timer: unknown; scanInFlight: Promise<unknown> | null;
+  };
+  try {
+    const revision = await ready.promise;
+    await state.scanInFlight;
+    const initial = state.files;
+    const page = observer.committed()!.snapshot;
+    for (let i = 0; i < 40; i++) {
+      expect(await observer.getSnapshot()).toBe(page);
+      expect(observer.committed()?.revision).toBe(revision);
+    }
+    expect(state.scanInFlight).toBeNull();
+    if (initial?.healthy()) {
+      expect(state.timer).toBeNull();
+    } else {
+      expect(state.timer).not.toBeNull();
+    }
+    release();
+    expect(state.files).toBe(initial);
+    release2();
+    expect(state.timer).toBeNull();
+    expect(state.files).toBeUndefined();
+    expect(initial?.healthy() ?? false).toBe(false);
+  } finally { release(); release2(); }
+});
+
+test("a transcript hint during a scan schedules a single follow-up and teardown cancels it", async () => {
+  const { reportTranscriptChange } = await import("./tail/transcript-changes.js");
+  const home = makeTempRoot();
+  const observer = new HarnessTopologyObserver({ homeDir: home, sources: ["codex"] });
+  const ready = Promise.withResolvers<string>();
+  const release = observer.watchProjection(r => { if (r) ready.resolve(r); });
+  const state = observer as unknown as {
+    files?: { healthy(): boolean }; timer: unknown; scanInFlight: Promise<unknown> | null; dirty: boolean;
+  };
+  try {
+    await ready.promise;
+    await state.scanInFlight;
+    if (!state.files?.healthy()) {
+      expect(state.timer).not.toBeNull();
+      return;
+    }
+    reportTranscriptChange(join(home, "other", "session.jsonl"));
+    expect(state.timer).toBeNull();
+    const path = join(home, ".codex", "sessions", "resumed.jsonl");
+    const current = observer.scan();
+    for (let i = 0; i < 4; i++) reportTranscriptChange(path);
+    expect(state.dirty).toBe(true);
+    expect(state.timer).toBeNull();
+    await current;
+    const timer = state.timer;
+    expect(timer).not.toBeNull();
+    reportTranscriptChange(path);
+    expect(state.timer).toBe(timer);
+    release();
+    reportTranscriptChange(path);
+    expect(state.timer).toBeNull();
+  } finally { release(); }
 });

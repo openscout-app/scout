@@ -15,6 +15,8 @@ export type ClaudeWorkflowTopologyOptions = {
   cwd?: string;
   claudeSessionId?: string | null;
   now?: () => Date;
+  /** Local inputs selected by this scan, including empty logs. */
+  onTranscript?: (path: string) => void;
   maxWorkflowRuns?: number;
   includeUnmatchedWorkflows?: boolean;
 };
@@ -841,7 +843,15 @@ export function readClaudeWorkflowTopology(
   const sessionId = options.claudeSessionId?.trim();
   const runs = discoverWorkflowDirs(homeDir, maxRuns)
     .filter((workflowDir) => !sessionId || workflowDir.parentSessionId === sessionId)
-    .map((workflowDir) => readWorkflowRun(homeDir, workflowDir))
+    .map((workflowDir) => {
+      const run = readWorkflowRun(homeDir, workflowDir);
+      if (options.onTranscript) {
+        options.onTranscript(run.parentSessionPath);
+        options.onTranscript(join(run.workflowDir, "journal.jsonl"));
+        for (const agent of run.agents) options.onTranscript(agent.transcriptPath);
+      }
+      return run;
+    })
     .filter((run) => workflowMatchesOptions(run, options));
 
   return buildTopologyForRuns(runs, (options.now ?? (() => new Date()))().toISOString());

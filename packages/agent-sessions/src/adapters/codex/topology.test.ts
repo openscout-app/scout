@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { CodexObservedTopologyTracker, readCodexSubagentTopology, readCodexSubagentTopologyAsync } from "./topology.ts";
+import { CodexRolloutWindow, CodexObservedTopologyTracker, readCodexSubagentTopology, readCodexSubagentTopologyAsync } from "./topology.ts";
 
 const tempPaths = new Set<string>();
 
@@ -391,4 +391,34 @@ model = "gpt-5.4-mini"
     expect(third?.agents.find((a) => a.externalSessionId === childThreadId)?.status).toBe("completed");
     expect(third?.agents.find((a) => a.externalSessionId === parentThreadId)?.status).toBe("completed");
   });
+});
+
+test("reuse the selected transcript window on writes and rediscover on replacement or an older timestamp", async () => {
+  const homeDir = makeTempDir("openscout-codex-window-");
+  const sessionsRoot = join(homeDir, ".codex", "sessions");
+  mkdirSync(sessionsRoot, { recursive: true });
+  const file = (n: string) => join(sessionsRoot, n + ".jsonl");
+  const write = (n: string, time: number) => {
+    writeFileSync(file(n), "");
+    utimesSync(file(n), time, time);
+  };
+  write("old", 10);
+  write("left", 20);
+  write("right", 30);
+  const rolloutWindow = new CodexRolloutWindow();
+  async function page() {
+    const selected: string[] = [];
+    await readCodexSubagentTopologyAsync({
+      homeDir, sessionsRoot, rolloutWindow, maxRolloutFiles: 2,
+      onTranscript: path => { selected.push(path); },
+    });
+    return selected;
+  }
+  expect(await page()).toEqual([file("right"), file("left")]);
+  write("left", 40);
+  expect(await page()).toEqual([file("left"), file("right")]);
+  write("right", 5);
+  expect(await page()).toEqual([file("left"), file("old")]);
+  rmSync(file("old"));
+  expect(await page()).toEqual([file("left"), file("right")]);
 });

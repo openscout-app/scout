@@ -464,6 +464,7 @@ export type BrokerHttpRouterDeps = {
   a2aService: BrokerA2AService;
   a2aApprovalStore?: BrokerA2AApprovalStore;
   brokerRepoTailService: BrokerRepoTailService<RuntimeRegistrySnapshot>;
+  swarmSources?: import("./broker-control-stream-service.js").SwarmSources;
   getHarnessTopologySnapshot: (force: boolean) => unknown | Promise<unknown>;
   getTailDiscovery: (options?: boolean | TailDiscoveryOptions) => DiscoverySnapshot | Promise<DiscoverySnapshot>;
   /** Absent in hosts that do not tail transcripts; the route then answers 404. */

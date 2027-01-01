@@ -26,6 +26,8 @@ export type ClaudeSubagentTopologyOptions = {
   cwd?: string;
   claudeSessionId?: string | null;
   now?: () => Date;
+  /** Local inputs selected by this scan, including empty logs. */
+  onTranscript?: (path: string) => void;
   maxParentSessions?: number;
   includeUnmatchedSubagents?: boolean;
 };
@@ -1000,6 +1002,7 @@ function* topologySteps(options: ClaudeSubagentTopologyOptions): Generator<void,
       if (!match?.[1]) continue;
       const agentId = match[1];
       const transcriptPath = join(parent.subagentsDir, file);
+      options.onTranscript?.(transcriptPath);
       const metaPathCandidate = join(parent.subagentsDir, `agent-${agentId}.meta.json`);
       const metaResult = readSubagentMetaCached(metaPathCandidate);
       if (metaResult.meta?.toolUseId) {
@@ -1013,6 +1016,7 @@ function* topologySteps(options: ClaudeSubagentTopologyOptions): Generator<void,
       });
     }
     yield;
+    options.onTranscript?.(parent.parentSessionPath);
     const parentSummary = yield* readParentSummary(parent.parentSessionPath, neededToolUseIds);
     const records: SubagentRecord[] = [];
     for (const entry of entries) {

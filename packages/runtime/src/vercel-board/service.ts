@@ -219,6 +219,8 @@ export class BrokerVercelBoardService {
     this.now = options.now ?? Date.now;
   }
 
+  hasLiveConnections() { return this.live.size > 0; }
+
   /** Start every connection this host made. A bad connection does not stop the others. */
   async start(): Promise<void> {
     for (const config of await this.file.list().catch(error => { this.options.warn?.("[vercel-board] connection file unreadable", error); return []; })) {

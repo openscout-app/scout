@@ -52,6 +52,90 @@ export class CommittedRevision {
   }
 }
 
+/** A swarm page can skip external samples only while the runtime owns
+ * every input. Configured boards have independently changing grants,
+ * leases and remote state. Never certify those with a topology marker. */
+export class SwarmSources {
+  private readonly readers = new Set<(revision: string | null) => void>();
+  private lifetime?: AbortController;
+  private revision: string | null = null;
+  private release?: () => void;
+
+  constructor(
+    readonly heartbeatMs: number,
+    private readonly topology: Pick<import("./harness-topology/service.js").HarnessTopologyObserver, "committed" | "watchProjection">,
+    private readonly absent: () => Promise<boolean>,
+    private readonly files: (signal: AbortSignal) => AsyncIterable<void>,
+    private readonly active: () => boolean,
+  ) {}
+
+  async read() {
+    if (this.active() || !await this.absent() || this.active()) return null;
+    const page = this.topology.committed();
+    // The caller may have a local fallback when the runtime has no sources.
+    return page && page.snapshot.totals.sources > 0
+      ? { ...page.snapshot, revision: page.revision, heartbeatMs: this.heartbeatMs }
+      : null;
+  }
+
+  private invalidate() {
+    this.lifetime?.abort();
+    this.lifetime = undefined;
+    this.release?.();
+    this.release = undefined;
+    this.revision = null;
+  }
+
+  publish() {
+    if (!this.readers.size) return;
+    if (this.active()) this.invalidate();
+    for (const send of this.readers) this.notify(send);
+  }
+
+  private notify(send: (revision: string | null) => void) {
+    try { send(this.revision); } catch {
+      this.readers.delete(send);
+      if (!this.readers.size) this.invalidate();
+    }
+  }
+
+  private async start(signal: AbortSignal) {
+    try {
+      // The file observer installs its watches before yielding. A rename,
+      // new configuration or lost observer ends the proof immediately.
+      let initial = true;
+      for await (const _ of this.files(signal)) {
+        if (signal.aborted) return;
+        if (!initial || !await this.absent() || this.active()) break;
+        if (signal.aborted) return;
+        initial = false;
+        const stop = this.topology.watchProjection(revision => {
+          if (signal.aborted) return;
+          this.revision = revision;
+          this.publish();
+        });
+        if (signal.aborted) { stop(); return; }
+        this.release = stop;
+      }
+    } catch { /* Resume ordinary reads when native observation is unavailable. */ }
+    if (signal.aborted) return;
+    this.invalidate();
+    this.publish();
+  }
+
+  watch(send: (revision: string | null) => void) {
+    this.readers.add(send);
+    if (this.readers.size === 1) {
+      this.lifetime = new AbortController();
+      void this.start(this.lifetime.signal);
+    }
+    if (this.revision) this.notify(send);
+    return () => {
+      if (this.readers.delete(send) && !this.readers.size) this.invalidate();
+    };
+  }
+}
+
 export const DEFAULT_INBOX_STATUSES = new Set<DeliveryStatus>([
   "pending",
   "accepted",

@@ -2,6 +2,7 @@
 import { performance } from "node:perf_hooks";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
 import { readSessionCausalGraph } from "./broker-session-graph-read.js";
+import { writeSseFrame } from "./sse-wire.js";
 import { serveTailPage } from "./tail/page-stream.js";
 import { serveTailSseStream } from "./tail/sse-stream.js";
 import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
@@ -151,6 +152,41 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
   } = ctx.services;
 
   if (method === "GET" && url.pathname === "/v1/topology/snapshot") {
+    const observed = ctx.services.deps.swarmSources;
+    const stream = url.searchParams.get("watch") === "swarms";
+    if (stream || url.searchParams.get("projection") === "swarms") {
+      const allowed = () => {
+        const transport = request.transportContext;
+        return !(transport?.transport === "remote" || transport?.guest || transport?.scoped)
+          && !ctx.localCallerRefused() && !ctx.access.restricted()
+          && (ctx.access.principal?.kind === "local_process" || ctx.access.principal?.kind === "local_operator");
+      };
+      if (!allowed()) { json(response, 403, { error: "forbidden" }); return true; }
+      if (stream) {
+        if (!observed) { json(response, 503, { error: "unavailable" }); return true; }
+        response.writeHead(200, {
+          "content-type": "text/event-stream", "cache-control": "private, no-store, no-transform",
+        });
+        let closed = false;
+        let unsubscribe: (() => void) | undefined;
+        const stop = () => { closed = true; unsubscribe?.(); };
+        request.on("close", stop);
+        response.on("close", stop);
+        response.on("error", stop);
+        unsubscribe = observed.watch(revision => {
+          if (closed || response.writableEnded || response.destroyed) { stop(); return; }
+          if (!allowed()) { stop(); response.end(); return; }
+          if (!writeSseFrame(response, "swarm.sources", { revision, heartbeatMs: observed.heartbeatMs })) stop();
+        });
+        if (closed) unsubscribe();
+        return true;
+      }
+      const snapshot = await getHarnessTopologySnapshot(false);
+      const stamped = await observed?.read();
+      if (!allowed()) { json(response, 403, { error: "forbidden" }); return true; }
+      json(response, 200, stamped ?? snapshot);
+      return true;
+    }
     json(response, 200, await getHarnessTopologySnapshot(url.searchParams.get("force") === "1"));
     return true;
   }

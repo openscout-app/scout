@@ -18,6 +18,8 @@ export type AntigravitySubagentTopologyOptions = {
   maxConversations?: number;
   maxReadBytes?: number;
   now?: () => Date;
+  /** Local inputs selected by this scan, including empty logs. */
+  onTranscript?: (path: string) => void;
 };
 
 type ParsedSubagentSpawn = {
@@ -333,6 +335,7 @@ export function readAntigravitySubagentTopology(
 
   const records: ConversationTopologyRecord[] = [];
   for (const candidate of candidates.slice(0, maxConversations)) {
+    options.onTranscript?.(candidate.transcriptPath);
     const record = parseConversationTranscript(
       candidate.conversationId,
       candidate.transcriptPath,

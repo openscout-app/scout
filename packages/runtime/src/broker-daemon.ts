@@ -230,7 +230,7 @@ import { AvailabilityTracker } from "./availability-log.js";
 import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
 import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -449,6 +449,7 @@ import { recordScoutFlight } from "./lifecycle/scout-flights.js";
 import { broadcastApnsAlertToActiveMobileDevices } from "./mobile-push.js";
 import { describeTaskCallbackRun, runTaskCallback } from "./task-callback.js";
 import {
+  topologyProjection,
   getHarnessTopologySnapshot,
   nudgeHarnessTopologyScan,
 } from "./harness-topology/index.js";
@@ -503,7 +504,8 @@ import {
 } from "./provisional-agent-names.js";
 import { locateHarnessSession } from "./session-locator.js";
 import { findHarnessEntry } from "./harness-catalog.js";
-import { BrokerControlStreamService, CommittedRevision } from "./broker-control-stream-service.js";
+import { savedFileChanges } from "./tail/saved-file-changes.js";
+import { BrokerControlStreamService, CommittedRevision, SwarmSources } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
 import { createHostInventoryReader } from "./host-inventory/reader.js";
@@ -2338,6 +2340,7 @@ function startPresenceSampling(): void {
   setInterval(samplePresenceSafely, presenceSampleIntervalMs).unref();
 }
 
+let swarmSources: SwarmSources | undefined;
 const workScheduleHead = sseKeepAliveIntervalMs > 0 ? new CommittedRevision(sseKeepAliveIntervalMs) : undefined;
 if (workScheduleHead) {
   agentRosterService?.trackLabels(new CommittedRevision(sseKeepAliveIntervalMs));
@@ -2353,6 +2356,7 @@ if (sseKeepAliveIntervalMs > 0) {
     controlStreams.streamKeepAlive();
     workScheduleHead?.publish();
     agentRosterService?.labelHead?.publish();
+    swarmSources?.publish();
   }, sseKeepAliveIntervalMs).unref();
 }
 
@@ -3900,6 +3904,20 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   },
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
 }) : undefined;
+
+
+// Coverage is possible only before the first board is configured. Keep
+// checking authority and claims at their owner for all other workspaces.
+swarmSources = vercelBoardService && sseKeepAliveIntervalMs > 0 ? new SwarmSources(
+  sseKeepAliveIntervalMs,
+  topologyProjection(),
+  async () => {
+    try { await lstat(join(controlHome, "vercel-board", "connections.json")); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+  },
+  signal => savedFileChanges(controlHome, "vercel-board/connections.json", signal),
+  () => vercelBoardService.hasLiveConnections(),
+) : undefined;
 
 const boardStoreProvider = routeAliasDatabase ? new BoardStoreProviderService({
   nodeId,
@@ -9308,6 +9326,7 @@ const routeRequest = createBrokerHttpRouter({
   rendezvousService,
   externalSessionService,
   vercelBoardService,
+  swarmSources,
   boardStoreProvider,
   shareCustodyService,
   lineageService,
