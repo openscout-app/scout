@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
+import { projectHarnessAssistantText } from "@openscout/agent-sessions/assistant-text";
 import { redactPreviewRecord, redactSessionText } from "./session-text-redaction.js";
 import {
   NORMALIZED_SESSION_LIMITS,
@@ -36,7 +36,6 @@ import {
   type SessionBriefReadDeps,
 } from "./broker-session-brief-read.js";
 import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
-import { CODEX_TRANSCRIPT_FORMAT } from "./harness-adapter/transcript-descriptors.js";
 import { tailSourceFor } from "./tail/service.js";
 import {
   parsedEventsToArray,
@@ -261,7 +260,7 @@ function draftsFromEvent(event: TailEvent, span: Span): Draft[] {
       ?? str(raw.message)
       ?? str(raw.content)
       ?? event.summary;
-    const text = event.source === CODEX_TRANSCRIPT_FORMAT.eventSource ? projectCodexAssistantText(original).text : original;
+    const { text } = projectHarnessAssistantText(event.source, original);
     if (text?.trim()) drafts.push({ type: "reply", id: event.id, at, text, span });
     return drafts;
   }

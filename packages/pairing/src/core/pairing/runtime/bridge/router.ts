@@ -96,6 +96,7 @@ import {
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
 import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID, scoutStateFreeDiskBytes } from "../../../mobile/ask-session.ts";
+import { getMobileCloudStatus, startMobileCloudSession } from "../../../mobile/cloud-session.ts";
 import { readTranscriptPage, readTranscriptReplay } from "../../../mobile/transcript-page.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
@@ -1597,6 +1598,24 @@ const mobileRouter = t.router({
         ctx.deviceId,
       );
     }),
+
+  /** Where this host can start a cloud session, and the models each place runs. */
+  cloudStatus: protectedMobileProcedure
+    .query(() => getMobileCloudStatus()),
+
+  /** Strict, so a file sent to a cloud session is refused rather than dropped. */
+  startCloudSession: protectedMobileProcedure
+    .input(z.strictObject({
+      harness: z.string().min(1),
+      prompt: z.string(),
+      model: z.string().nullable().optional(),
+      environmentId: z.string().nullable().optional(),
+      idempotencyKey: z.string(),
+    }))
+    .mutation(({ input, ctx }) => startMobileCloudSession(input, {
+      currentDirectory: resolveMobileCurrentDirectory(),
+      deviceId: ctx.deviceId,
+    })),
 
   sendMessage: procedure
     .input(

@@ -124,6 +124,11 @@ export function compactClassifiedPrompt(prompt: ClassifiedPrompt, maxText = 1200
   return { ...prompt, parts };
 }
 
+/** The original request, with pasted material in place and no host context. */
+export function promptRequestText(prompt: ClassifiedPrompt): string {
+  return prompt.parts.flatMap(part => part.kind === "words" || part.kind === "paste" ? [part.text] : []).join("\n\n");
+}
+
 /** One readable line for a turn: the operator's words when there are any,
  *  else what the harness did (a notice's summary, the command run, its first
  *  line of output, or the labels of what was injected). */
