@@ -18,16 +18,16 @@ export function scoutMark(): string {
 
 /** Harness ids as agents spell them, folded to the mark Scout ships. */
 const HARNESS_ALIASES: Record<string, string> = {
-  claude: "claude", "claude-code": "claude", claudecode: "claude", anthropic: "claude",
-  codex: "codex", "codex-cli": "codex", openai: "codex",
-  cursor: "cursor", "cursor-agent": "cursor",
-  grok: "grok", xai: "grok",
+  claude: "claude", "claude-code": "claude", claudecode: "claude", anthropic: "claude", "claude-desktop": "claude",
+  codex: "codex", "codex-cli": "codex", "codex-app-server": "codex", "codex-exec": "codex", openai: "codex",
+  cursor: "cursor", "cursor-agent": "cursor", "cursor-acp": "cursor",
+  grok: "grok", xai: "grok", "x-ai": "grok", "grok-acp": "grok", "grok-build": "grok", "grok-cli": "grok",
   pi: "pi",
-  antigravity: "antigravity", agy: "antigravity",
+  antigravity: "antigravity", agy: "antigravity", "antigravity-acp": "antigravity",
   gemini: "gemini",
-  kimi: "kimi", moonshot: "kimi",
-  devin: "devin",
-  opencode: "opencode",
+  kimi: "kimi", moonshot: "kimi", "kimi-acp": "kimi", "kimi-code": "kimi",
+  devin: "devin", "devin-acp": "devin",
+  opencode: "opencode", oc: "opencode", "opencode-acp": "opencode",
   amp: "amp",
   github: "github",
 };
@@ -39,7 +39,9 @@ const HARNESS_NAMES: Record<string, string> = {
 /** The canonical harness key for a raw id, or null when Scout has no mark for it. */
 export function harnessKey(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  return HARNESS_ALIASES[raw.trim().toLowerCase()] ?? null;
+  // Runtime strings arrive as `harness/model`. Underscores and hyphens are the same id.
+  const key = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0] ?? "";
+  return key ? HARNESS_ALIASES[key] ?? null : null;
 }
 
 export function harnessName(key: string): string {

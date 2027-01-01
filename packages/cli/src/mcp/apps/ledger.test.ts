@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { countWords, timeOf } from "./ledger-row.ts";
 import { cleanTitle, compactActor, compactTarget, inferTargetHarness, isUsageEvent, latestStep, ledgerTitle, shortSessionRef, summarySentence, toLedgerRow, type LedgerTask } from "./ledger.ts";
+import { coin } from "./coin.ts";
+import { HARNESS_MARKS } from "./harness-marks.ts";
 import { ledgerHtml } from "./ledger-view.ts";
+import { harnessKey } from "./ui-kit.ts";
 
 const NOW = 1_800_000_000_000;
 const ago = (minutes: number) => NOW - minutes * 60_000;
@@ -151,6 +154,34 @@ describe("markup", () => {
     expect(html).toContain("builder is working — 1 done");
     expect(html).toMatch(/data-key="scout"[^>]*role="link"[^>]*aria-label="Open Scout"[^>]*>Scout <svg/u);
     expect(draw([toLedgerRow(task()), toLedgerRow(task({ key: "inv-2" }))], { web: false })).not.toContain('data-key="scout"');
+  });
+
+  test("draws the bundled mark for known harness spellings, including a cancelled Grok row", () => {
+    for (const raw of ["grok-acp", "grok_acp", "claude", "claude-code", "codex", "cursor-acp", "kimi-code", "opencode", "pi", "antigravity", "gemini", "amp"]) {
+      const key = harnessKey(raw);
+      const html = coin({ harness: raw, mark: raw === "grok_acp" ? "cancelled" : "working" });
+      expect(html).toContain(HARNESS_MARKS[key!]!.svg);
+      expect(html).not.toContain("<b>");
+    }
+    expect(coin({ harness: "grok-acp", mark: "cancelled" })).toContain('class="l-stop"');
+    expect(coin({ harness: "devin-acp", mark: "working" })).toContain("<b>D</b>");
+    expect(coin({ harness: "flue", mark: "working" })).toContain("<b>F</b>");
+    expect(coin({ harness: "zeta", mark: "working" })).toContain("<b>Z</b>");
+    const working = toLedgerRow(task({ key: "g", title: "Draft the migration notes", name: null, harness: "grok-acp", steps: [{ kind: "tool", summary: "Reading the schema", ts: ago(1) }] }));
+    const cancelled = toLedgerRow(task({ key: "c", title: "Drop the extra pass", name: null, harness: "grok-acp", phase: "cancelled", completedAt: ago(4) }));
+    const html = draw([
+      working,
+      toLedgerRow(task({ key: "k", title: "Review the sign-in flow", name: null, harness: "claude" })),
+      toLedgerRow(task({ key: "u", title: "Watch the queue", name: null, harness: "zeta" })),
+      toLedgerRow(task({ key: "x", title: "Tighten the query plan", name: null, harness: "codex" })),
+      cancelled,
+    ], { more: 1 });
+    expect(html).toContain("4 working — 1 more");
+    expect(html).toContain('aria-label="Draft the migration notes, Grok, Reading the schema, in progress"');
+    expect(html).toContain('aria-label="Drop the extra pass, Grok, Cancelled, cancelled"');
+    expect(html).toContain("4m ago");
+    expect(html).not.toContain("<b>G</b>");
+    expect(html).toContain("<b>Z</b>");
   });
 
   test("renders clickable overflow controls, distinct block/cancel badges, and strips scout- from fallback initials", () => {
