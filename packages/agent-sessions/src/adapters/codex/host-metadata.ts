@@ -24,6 +24,8 @@ const CODEX_HOST_DIRECTIVE_NAMES = new Set([
 ]);
 
 const CITATION_OPEN = "<oai-mem-citation>";
+const CLIPPED_OPEN = CITATION_OPEN.slice(1);
+const CITATION_ENTRIES = "<citation_entries>";
 const CITATION_CLOSE = "</oai-mem-citation>";
 
 /** Project the original assistant text before flattening, clipping or sharing it.
@@ -49,7 +51,9 @@ function project(rawText: string, streaming: boolean): { text: string; hostMetad
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     const trimmed = line.trim();
-    const marker = /^(```+|~~~+)/u.exec(trimmed)?.[0];
+    // A list marker can introduce a fenced block. Backticks in a backtick
+    // fence's info string disqualify it (for example, an inline code span).
+    const marker = /^(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*(`{3,}(?!`)(?=[^`]*$)|~{3,})/u.exec(trimmed)?.[1];
     if (fence || marker) {
       if (!fence) fence = marker!;
       else if (marker?.startsWith(fence) && marker === trimmed) fence = "";
@@ -59,8 +63,9 @@ function project(rawText: string, streaming: boolean): { text: string; hostMetad
     }
 
     // For a clipped opener, require the citation section too.
-    if (trimmed.startsWith(CITATION_OPEN)
-      || (trimmed === CITATION_OPEN.slice(1) && lines[i + 1]?.trimStart().startsWith("<citation_entries>"))) {
+    const next = trimmed === CLIPPED_OPEN ? lines[i + 1]?.trimStart() : undefined;
+    if (streaming && next !== undefined && i === lines.length - 2 && CITATION_ENTRIES.startsWith(next)) break;
+    if (trimmed.startsWith(CITATION_OPEN) || next?.startsWith(CITATION_ENTRIES)) {
       start = visible.length;
     }
     if (start >= 0) {
@@ -79,7 +84,8 @@ function project(rawText: string, streaming: boolean): { text: string; hostMetad
     }
     // Append-only deltas cannot retract the prefix of a split opening tag.
     if (streaming && i === lines.length - 1
-      && (CITATION_OPEN.startsWith(trimmed) || isPotentialCodexHostDirectiveStart(line))) break;
+      && (CITATION_OPEN.startsWith(trimmed) || CLIPPED_OPEN.startsWith(trimmed)
+        || isPotentialCodexHostDirectiveStart(line))) break;
     visible.push(line);
   }
 
@@ -127,6 +133,7 @@ function parseCodexCitationSection(raw: string, tag: "citation_entries" | "rollo
 
 function isPotentialCodexHostDirectiveStart(line: string): boolean {
   const trimmed = line.trim();
+  if (trimmed === ":") return true;
   if (!trimmed.startsWith("::")) {
     return false;
   }
