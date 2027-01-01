@@ -7,5 +7,6 @@ export { REPORTER_SOURCE, REPORTER_VERSION } from "./reporter-source.js";
 export * from "./managed-agents.js";
 export * from "./codex-cloud.js";
 export * from "./cloud-start-idempotency.js";
+export * from "./cloud-environments.js";
 export * from "./mailbox.js";
 export * from "./mcp-event.js";
