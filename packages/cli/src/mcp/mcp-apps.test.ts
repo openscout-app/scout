@@ -1380,7 +1380,10 @@ test("permission review can only forward a single current reference to the local
     requests.push([url.pathname, await request.json()]);
     return Response.json({ opened: true });
   } });
+  const scope = { notify: async () => {}, lifetime: new AbortController().signal, flights: new Set<string>() };
+  let shared = false;
   const server = createScoutMcpServer({ defaultCurrentDirectory: tmpdir(), env: { OPENSCOUT_WEB_PUBLIC_ORIGIN: host.url.origin },
+    sessionScope: () => shared ? scope : undefined,
     dependencies: { resolveBrokerUrl: () => host.url.origin } });
   const client = new Client({ name: "test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -1388,12 +1391,15 @@ test("permission review can only forward a single current reference to the local
     await Promise.all([server.connect(a), client.connect(b)]);
     const review = (args: Record<string, string>) => client.callTool({ name: "scout_permission_review", arguments: args });
     expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
+    shared = true;
+    expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
     expect((await review({ sessionId: "s", decision: "once" })).isError).toBe(true);
     expect((await review({ sessionId: "s", flightId: "f" })).isError).toBe(true);
     for (permissions of [[], [current, current], [{ ...current, auth: true }]]) {
       expect((await review({ sessionId: "s" })).isError).toBe(true);
     }
-    expect(requests).toEqual([["/api/operator-attention/permissions/review", { requestId: "p", version: "v1" }]]);
+    const prompt = ["/api/operator-attention/permissions/review", { requestId: "p", version: "v1" }];
+    expect(requests).toEqual([prompt, prompt]);
   } finally {
     await client.close();
     await server.close();

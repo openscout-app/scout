@@ -191,7 +191,9 @@ export function registerScoutMcpAppSurfaces(
     },
     frameDomains: extraFrameDomains,
     reviewPermission: async ({ sessionId, flightId }) => {
-      if (ctx.remotePrincipal || ctx.call().scope || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
+      // A local stdio bridge has a session scope. Like openCardPage it can
+      // request presentation, while decisions stay outside the MCP server.
+      if (ctx.remotePrincipal || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
       const web = new URL(resolveScoutWebOrigin(ctx.call().env));
       if (!isLoopbackProofOrigin(web) || web.href !== web.origin + "/") return false;
       type Pending = { id: string; version: string; flightId: string | null; auth: boolean };
