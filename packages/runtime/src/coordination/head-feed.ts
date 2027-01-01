@@ -11,9 +11,9 @@ const RECONCILE_MS = 15_000;
 type Send = (data?: string) => void;
 
 /** One lease on committed changes for every reader of the local head. */
-export class HeadFeed {
+export class HeadFeed<Head = CoordinationHead> {
   private readonly readers = new Set<Send>();
-  private last?: CoordinationHead;
+  private last?: Head;
   private recheckAt = 0;
   private detach?: () => void;
   private sample?: ReturnType<typeof setInterval>;
@@ -21,8 +21,9 @@ export class HeadFeed {
 
   constructor(
     private readonly subscribe: ((changed: () => void) => () => void) | undefined,
-    private readonly observe: (reuse?: CoordinationHead) => CoordinationHead,
+    private readonly observe: (reuse?: Head) => Head,
     private readonly now: () => number,
+    private readonly sampleMs = SAMPLE_MS,
   ) {}
 
   private readonly wake = () => {
@@ -70,7 +71,7 @@ export class HeadFeed {
     if (this.readers.size === 1) {
       try {
         this.detach = this.subscribe?.(this.wake);
-        this.sample = setInterval(() => this.publish(), SAMPLE_MS);
+        this.sample = setInterval(() => this.publish(), this.sampleMs);
       } catch { send(); return; }
     }
     this.publish(true);
