@@ -1,6 +1,6 @@
 {
   "name": "@openscout/agent-sessions",
-  "version": "0.12.3",
+  "version": "0.12.4",
   "description": "Browser-safe session boundary for OpenScout agent sessions",
   "license": "Apache-2.0",
   "type": "module",
@@ -68,6 +68,13 @@
       "types": "./dist/adapters/claude-code/index.d.ts",
       "import": "./dist/adapters/claude-code/index.js",
       "default": "./dist/adapters/claude-code/index.js"
+    },
+    "./adapters/codex/host-metadata": {
+      "browser": "./src/adapters/codex/host-metadata.ts",
+      "bun": "./src/adapters/codex/host-metadata.ts",
+      "types": "./dist/adapters/codex/host-metadata.d.ts",
+      "import": "./dist/adapters/codex/host-metadata.js",
+      "default": "./dist/adapters/codex/host-metadata.js"
     },
     "./adapters/codex/prompt-markup": {
       "bun": "./src/adapters/codex/prompt-markup.ts",

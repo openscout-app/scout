@@ -554,16 +554,31 @@ test("MCP children inherit refresh-start env, not late ambient additions; server
 
 test("stop is not subtree absence: direct probe exits while its pipe-owning descendant lives", async () => {
   const dir = root(),
-    parentFile = join(dir, "parent"),
-    descendantFile = join(dir, "descendant"),
+    statusFile = join(dir, "status.json"),
     release = join(dir, "release"),
     shell = join(dir, "sh");
-  const descendant = `import{writeFileSync,existsSync,fstatSync}from'node:fs';const out=fstatSync(1);writeFileSync(${JSON.stringify(descendantFile)},JSON.stringify({pid:process.pid,stdoutIsPipe:out.isFIFO()||out.isSocket()}));const end=Date.now()+10000;setInterval(()=>{if(existsSync(${JSON.stringify(release)})||Date.now()>end)process.exit(0)},5);`;
+  // Keep the direct probe alive while the descendant holds its output pipe.
+  // Pass the shell's PID to the child so a single rename publishes both PIDs
+  // and the pipe state together. Existence alone is our readiness signal.
+  writeFileSync(shell, '#!/bin/sh\n"$0.child" "$$" &\nwait "$!"\n', { mode: 0o755 });
   writeFileSync(
-    shell,
-    `#!${process.execPath}\nimport{spawn}from'node:child_process';import{writeFileSync}from'node:fs';spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'inherit'});writeFileSync(${JSON.stringify(parentFile)},String(process.pid));setInterval(()=>{},1000);`,
+    shell + ".child",
+    `#!${process.execPath}
+    import { existsSync, fstatSync, renameSync, writeFileSync } from "node:fs";
+    const file = ${JSON.stringify(statusFile)};
+    const out = fstatSync(1);
+    writeFileSync(file + ".tmp", JSON.stringify({
+      parent: Number(process.argv[2]), ppid: process.ppid, pid: process.pid,
+      stdoutIsPipe: out.isFIFO() || out.isSocket(),
+    }));
+    renameSync(file + ".tmp", file);
+    const end = Date.now() + 10000;
+    setInterval(() => {
+      if (existsSync(${JSON.stringify(release)}) || Date.now() > end) process.exit(0);
+    }, 5);
+    `,
+    { mode: 0o755 },
   );
-  chmodSync(shell, 0o755);
   process.env.PATH = dir;
   let work: Promise<HarnessCatalogSnapshot> | undefined,
     workSettled = false;
@@ -598,12 +613,16 @@ test("stop is not subtree absence: direct probe exits while its pipe-owning desc
     }
   };
   try {
-    await until(() => existsSync(parentFile) && existsSync(descendantFile));
-    parent = Number(readFileSync(parentFile, "utf8"));
-    child = JSON.parse(readFileSync(descendantFile, "utf8")).pid;
-    expect(JSON.parse(readFileSync(descendantFile, "utf8")).stdoutIsPipe).toBe(
-      true,
-    );
+    await until(() => existsSync(statusFile));
+    const status = JSON.parse(readFileSync(statusFile, "utf8"));
+    parent = status.parent;
+    child = status.pid;
+    expect(parent).toBeGreaterThan(1);
+    expect(child).toBeGreaterThan(1);
+    expect(child).not.toBe(parent);
+    expect(status.ppid).toBe(parent);
+    expect(alive(parent)).toBe(true);
+    expect(status.stdoutIsPipe).toBe(true);
     f.service.stop();
     expect(await observed).toMatchObject({ name: "AbortError" });
     await until(() => !alive(parent));
@@ -622,11 +641,7 @@ test("stop is not subtree absence: direct probe exits while its pipe-owning desc
   } finally {
     writeFileSync(release, "1");
     f.service.stop();
-    if (!parent && existsSync(parentFile))
-      parent = Number(readFileSync(parentFile, "utf8"));
-    if (!child && existsSync(descendantFile))
-      child = JSON.parse(readFileSync(descendantFile, "utf8")).pid;
-    if (parent && alive(parent)) process.kill(parent, "SIGKILL");
+    if (parent > 1 && alive(parent)) process.kill(parent, "SIGKILL");
     await work?.catch(() => undefined);
     if (child) await until(() => !alive(child));
   }

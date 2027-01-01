@@ -197,6 +197,21 @@ describe("BrokerOperatorAttentionService", () => {
     expect(harness.alerts).toEqual([]);
   });
 
+  test("a refused call is one durable line for the operator and a quiet push", async () => {
+    const harness = createHarness();
+    const text = "Worker was refused WebSearch (bun test). Scout's runtime could not be reached.";
+    await harness.service.recordPermissionRefused({ text, agentId: "worker", sessionId: "headless-1", refusedBy: "scout", flightId: "flt-1" });
+    expect(harness.messages).toEqual([
+      expect.objectContaining({
+        conversationId: "channel.system", class: "system", body: text, audience: { notify: ["operator"], reason: "mention" }, policy: "durable",
+        metadata: expect.objectContaining({ operatorAttention: "permission_refused", agentId: "worker", sessionId: "headless-1", flightId: "flt-1" }),
+      }),
+    ]);
+    expect(harness.alerts).toEqual([expect.objectContaining({ title: "Agent update", body: "Open Scout for details.", urgency: "silent", sound: null })]);
+    // What was refused travels sealed, never in the alert text.
+    expect(JSON.stringify({ ...harness.alerts[0], notification: undefined })).not.toContain("WebSearch");
+  });
+
   test("a key on hold is one line in the system channel for the operator, with no push", async () => {
     const harness = createHarness();
     const text = "Peer has two keys; one works and is in use, the other (osc1:0000-0000) is on hold. Check it?";

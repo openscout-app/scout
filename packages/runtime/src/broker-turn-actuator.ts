@@ -52,6 +52,7 @@ import {
   steerManagedAgentsSession,
 } from "./hub/managed-agents.js";
 import { steerCodexCloudSession } from "./hub/codex-cloud.js";
+import { CLOUD_STEER_APPROVAL_REQUIRED_CODE } from "./cloud-steer-approvals.js";
 export { makeCodexCloudSessionEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { interruptPiRpcAgent, steerPiRpcAgent } from "./pi-rpc.js";
 import { execSystemFile } from "./system-probes/exec.js";
@@ -214,6 +215,9 @@ export type BrokerTurnActuatorDeps = {
   steerPiRpc?: typeof steerPiRpcAgent;
   interruptManagedAgents?: typeof interruptManagedAgentsSession;
   steerManagedAgents?: typeof steerManagedAgentsSession;
+  steerCodexCloud?: typeof steerCodexCloudSession;
+  /** Why this prompt may not reach the cloud session, or null. Asking uses up a matching approval. */
+  externalCloudSteerRefusal?: (endpoint: AgentEndpoint, sessionId: string, prompt: string) => string | null;
   sendTmuxCtrlC?: (sessionTarget: string) => Promise<boolean>;
   sendTmuxSteer?: (sessionTarget: string, prompt: string) => Promise<void>;
   readTmuxComposerDraft?: (sessionTarget: string) => Promise<string | null | undefined>;
@@ -1034,6 +1038,17 @@ export async function steerEndpointTurn(
         detail: "Managed Agents endpoint is missing a sessionId.",
       };
     }
+    const refusal = deps.externalCloudSteerRefusal?.(endpoint, sessionId, text);
+    if (refusal) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "managed_agents",
+        reason: CLOUD_STEER_APPROVAL_REQUIRED_CODE,
+        detail: refusal,
+      };
+    }
     const res = await (deps.steerManagedAgents ?? steerManagedAgentsSession)(sessionId, text);
     if (res.ok) {
       return {
@@ -1069,7 +1084,18 @@ export async function steerEndpointTurn(
         detail: "Codex Cloud endpoint is missing a sessionId.",
       };
     }
-    const res = await steerCodexCloudSession(sessionId, text);
+    const refusal = deps.externalCloudSteerRefusal?.(endpoint, sessionId, text);
+    if (refusal) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "codex_cloud",
+        reason: CLOUD_STEER_APPROVAL_REQUIRED_CODE,
+        detail: refusal,
+      };
+    }
+    const res = await (deps.steerCodexCloud ?? steerCodexCloudSession)(sessionId, text);
     if (res.ok) {
       return {
         ok: true,

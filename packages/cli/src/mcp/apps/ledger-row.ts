@@ -7,6 +7,7 @@ export type LedgerRow = {
   /** Stays the same while the row's flight changes, as a run hands on from worker to worker. */
   key: string;
   flightId: string | null;
+  permission?: boolean;
   /** Distinguishes flightless messages (FYIs, steers, notifications) from tracked tasks. */
   kind?: "task" | "note";
   title: string;

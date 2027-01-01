@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { ScoutFlightRecord } from "./core/broker/transport.ts";
-import { permissionDecideCommand, waitingDetailLines, waitingNextStep } from "./waiting-guidance.ts";
+import { permissionDecideCommand, refusalDetailLines, waitingDetailLines, waitingNextStep } from "./waiting-guidance.ts";
 
 const flight = (metadata: Record<string, unknown>, state = "waiting"): ScoutFlightRecord =>
   ({ id: "flt-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "worker", state, metadata });
@@ -42,6 +42,14 @@ describe("waiting guidance", () => {
     expect(waitingNextStep(old)).toContain("scout permissions decide permission-1 --decision <once|project|deny>");
     expect(waitingNextStep(flight({}))).toBe("The flight is waiting. Unblock it.");
     expect(waitingDetailLines({ ...permission(), state: "running" })).toEqual([]);
+  });
+
+  test("a call the agent was refused is named on the flight, whatever its state", () => {
+    const refusal = { tool: "WebSearch", reason: "The operator denied this from Scout.", refusedBy: "operator", at: 1, count: 1 };
+    expect(refusalDetailLines(flight({ permissionRefusals: [refusal, { ...refusal, tool: "Write", count: 3 }] }, "completed"))).toEqual([
+      "Refused call: WebSearch. The operator denied this from Scout.", "Refused call: Write (3 times). The operator denied this from Scout.",
+    ]);
+    expect(refusalDetailLines(flight({}, "completed"))).toEqual([]);
   });
 
   test("the command is safe to paste and offers only what it can send", () => {

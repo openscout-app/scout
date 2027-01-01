@@ -1,4 +1,7 @@
 import { compareRecentEvents, tailEventMatches, tailLineKey, type TailRecentFilter } from "./tail/recent-filter.js";
+import { TailSessionProjection } from "./tail/session-projection.js";
+import { SESSION_EVENT_LIMIT, isSessionSignal, sessionWindow } from "./tail/session-summary.js";
+import { latestTailSessionEventId } from "./tail/service.js";
 import { latestTailSessionModel } from "./tail/session-model.js";
 import { performance } from "node:perf_hooks";
 
@@ -10,8 +13,10 @@ import type {
 import type { ServerTimingMetric } from "./broker-http-helpers.js";
 import {
   filterTailEventsForDisplay,
+  subscribeTail,
   readTailEventsForSession,
   type DiscoverySnapshot,
+  type TailDiscoveryOptions,
   type TailEvent,
   type TailEventKind,
 } from "./tail/index.js";
@@ -48,7 +53,7 @@ export type BrokerRepoTailServiceOptions<TBrokerSnapshot> = {
   getRepoWatchSnapshot: (options?: RepoWatchSnapshotOptions) => Promise<RepoWatchSnapshot>;
   repoWatchHintsFromBrokerSnapshot: (snapshot: TBrokerSnapshot) => RepoWatchPathHint[];
   repoWatchHintsFromTailDiscovery: (discovery: DiscoverySnapshot | null | undefined) => RepoWatchPathHint[];
-  getTailDiscovery: (force?: boolean) => Promise<DiscoverySnapshot>;
+  getTailDiscovery: (options?: boolean | TailDiscoveryOptions) => Promise<DiscoverySnapshot>;
   readRecentLiveEvents: (
     limit: number,
     options?: { kinds?: TailEventKind[]; sources?: string[] },
@@ -61,6 +66,8 @@ export type BrokerRepoTailServiceOptions<TBrokerSnapshot> = {
       perTranscriptLineLimit?: number;
       kinds?: TailEventKind[];
       perTranscriptKindLimit?: number;
+      skipActiveGrace?: boolean;
+      selectWindow?: (oldestFirst: TailEvent[], limit: number) => TailEvent[];
       since?: number;
     },
   ) => Promise<TailEvent[]>;
@@ -199,6 +206,24 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
     expiresAtMs: number;
   } | null = null;
   private tailRecentInFlight: { key: string; promise: Promise<TimedTailRecentPayload> } | null = null;
+  readonly sessions = new TailSessionProjection({
+    subscribe: listener => subscribeTail(listener),
+    seed: async () => {
+      // On a cold runtime subscribeTail starts discovery. A placeholder
+      // would lose every quiet transcript until its next write.
+      const discovery = await this.options.getTailDiscovery({ joinRefresh: true });
+      const disk = await this.options.readRecentTranscriptEvents(SESSION_EVENT_LIMIT, {
+        // No subsequent poll will repair a memo served during write grace.
+        discovery, skipActiveGrace: true,
+        selectWindow: (events, limit) => sessionWindow(events.filter(isSessionSignal), limit),
+      });
+      const live = await this.options.readRecentLiveEvents(SESSION_EVENT_LIMIT);
+      // The live copy has a resumable stream id. Lines present only on
+      // disk cannot be used as a cursor on a live connection.
+      return [...live, ...disk];
+    },
+  });
+
   constructor(private readonly options: BrokerRepoTailServiceOptions<TBrokerSnapshot>) {}
 
   async readRepoWatchSnapshot(
@@ -304,8 +329,10 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
 
   async readTailRecentPayloadWithTiming(url: URL): Promise<TimedTailRecentPayload> {
     const cacheTtlMs = this.options.tailRecentServeCacheTtlMs ?? 0;
+    const sessionId = url.searchParams.get("sessionId")?.trim();
+    const sessionKey = sessionId ? [sessionId, latestTailSessionEventId(sessionId)] : null;
     const cacheKey = `${JSON.stringify(parseTailRecentFilters(url))}:${parseTailLimit(url)}:${url.searchParams.get("transcripts") === "true"
-      || url.searchParams.get("transcripts") === "1"}:${isAssistantRepliesMode(url) ? TAIL_RECENT_ASSISTANT_REPLIES_MODE : "all"}:${parsePositiveIntParam(url, "windowMs", MAX_TAIL_RECENT_WINDOW_MS) ?? "all"}:${JSON.stringify(url.searchParams.get("sessionId")?.trim() || null)}`;
+      || url.searchParams.get("transcripts") === "1"}:${isAssistantRepliesMode(url) ? TAIL_RECENT_ASSISTANT_REPLIES_MODE : "all"}:${parsePositiveIntParam(url, "windowMs", MAX_TAIL_RECENT_WINDOW_MS) ?? "all"}:${JSON.stringify(sessionKey)}`;
     const now = this.now();
     if (cacheTtlMs > 0 && this.tailRecentCache?.key === cacheKey && this.tailRecentCache.expiresAtMs > now) {
       const cached = this.tailRecentCache;

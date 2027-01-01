@@ -217,6 +217,7 @@ export function toLedgerRow(task: LedgerTask): LedgerRow {
   return {
     key: task.key,
     flightId: task.flightId,
+    ...(task.wait?.kind === "permission" ? { permission: true } : {}),
     title: task.title,
     name: task.name === task.title ? null : task.name,
     actor: actor === task.title ? null : actor,

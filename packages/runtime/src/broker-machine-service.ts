@@ -19,6 +19,7 @@ import {
   resolveMachineReference,
   type MachineReconcileResult,
 } from "./machine-inventory.js";
+import { InventoryProjection } from "./host-inventory/projection.js";
 import { lanScanProbe, type LanScanSnapshot } from "./system-probes/lan-scan.js";
 import { tailscaleStatusProbe } from "./system-probes/tailscale-status.js";
 
@@ -42,6 +43,10 @@ export type MachineSourceStatus = {
 export type MachineInventoryReport = {
   machines: MachineRecord[];
   generatedAt: number;
+  /** A roster read from disk has no known time for the last complete pass. */
+  observedAt: number | null;
+  stale?: boolean;
+  refreshing?: boolean;
   /** Which observers actually contributed — an empty fleet has a reason. */
   sources: MachineSourceStatus;
 };
@@ -57,6 +62,8 @@ export type BrokerMachineServiceOptions = {
    * every 15s.
    */
   cacheTtlMs?: number;
+  now?: () => number;
+  collect?: typeof collectMachineEvidence;
   /**
    * Whether active direct discovery (Tailscale + LAN scans) is permitted.
    * When false, machine roster reads stay passive and never trigger probes.
@@ -74,10 +81,15 @@ export class MachineInventoryUnavailableError extends Error {
 }
 
 export class BrokerMachineService {
-  private cached: MachineInventoryReport | null = null;
-  private inFlight: Promise<MachineInventoryReport> | null = null;
+  private readonly projection: InventoryProjection<MachineInventoryReport>;
+  private readonly now: () => number;
 
-  constructor(private readonly options: BrokerMachineServiceOptions) {}
+  constructor(private readonly options: BrokerMachineServiceOptions) {
+    this.now = options.now ?? Date.now;
+    this.projection = new InventoryProjection(
+      (refresh) => this.collect(refresh), options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS, this.now,
+    );
+  }
 
   get available(): boolean {
     return this.options.store !== null;
@@ -131,15 +143,15 @@ export class BrokerMachineService {
    * Run a pass and persist it. `refresh` forces the probes to re-run rather
    * than serving whatever they last cached.
    */
-  async scan(options: { refresh?: boolean } = {}): Promise<MachineInventoryReport> {
+  private async collect(refresh: boolean): Promise<MachineInventoryReport> {
     const store = this.requireStore();
     const directDiscovery = this.directDiscoveryActive();
 
-    const evidence = await collectMachineEvidence({
+    const evidence = await (this.options.collect ?? collectMachineEvidence)({
       nodes: this.options.nodes(),
       localNodeId: this.options.localNodeId,
       localHostName: this.options.localHostName ?? null,
-      refresh: directDiscovery && options.refresh === true,
+      refresh: directDiscovery && refresh,
       includeDirectDiscovery: directDiscovery,
     });
 
@@ -150,31 +162,30 @@ export class BrokerMachineService {
     // Read back rather than trusting the in-memory result: the store's upsert
     // is the authority on first-seen and last-seen, which it clamps.
     const machines = store.listMachines();
-    const report: MachineInventoryReport = {
-      machines,
-      generatedAt: Date.now(),
+    const observedAt = this.now();
+    return {
+      machines, generatedAt: observedAt, observedAt,
       sources: this.sourceStatus(directDiscovery ? lanScanProbe.read().value : null, directDiscovery),
     };
-    this.cached = report;
-    return report;
   }
 
-  /**
-   * The roster. Serves the cached report inside its TTL and collapses
-   * concurrent callers onto one pass.
-   */
-  async list(options: { refresh?: boolean } = {}): Promise<MachineInventoryReport> {
-    const ttl = this.options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
-    if (!options.refresh && this.cached && Date.now() - this.cached.generatedAt < ttl) {
-      return this.cached;
-    }
-    if (!options.refresh && this.inFlight) return this.inFlight;
+  scan(options: { refresh?: boolean } = {}): Promise<MachineInventoryReport> {
+    this.requireStore();
+    return options.refresh ? this.projection.refresh() : this.projection.settled();
+  }
 
-    const pass = this.scan(options).finally(() => {
-      if (this.inFlight === pass) this.inFlight = null;
-    });
-    if (!options.refresh) this.inFlight = pass;
-    return pass;
+  /** A display read serves the durable roster while one pass updates it. */
+  async list(options: { refresh?: boolean; wait?: boolean } = {}): Promise<MachineInventoryReport> {
+    const store = this.requireStore();
+    if (options.refresh || options.wait) return this.scan(options);
+    const { value, stale, refreshing } = this.projection.observe(() => ({
+      machines: store.listMachines(),
+      generatedAt: this.now(),
+      observedAt: null,
+      sources: this.sourceStatus(null, false),
+    }));
+    if (!value) throw new MachineInventoryUnavailableError();
+    return stale || refreshing ? { ...value, stale, refreshing } : value;
   }
 
   /** Everything on record, without running a pass. */
@@ -199,7 +210,7 @@ export class BrokerMachineService {
   ): MachineRecord | undefined {
     const updated = this.requireStore().updateMachineAnnotations(id, input);
     // The cached report now holds a stale label.
-    if (updated) this.cached = null;
+    if (updated) this.projection.invalidate();
     return updated;
   }
 
@@ -209,7 +220,7 @@ export class BrokerMachineService {
    */
   forget(id: string): boolean {
     const removed = this.requireStore().deleteMachine(id);
-    if (removed) this.cached = null;
+    if (removed) this.projection.invalidate();
     return removed;
   }
 }

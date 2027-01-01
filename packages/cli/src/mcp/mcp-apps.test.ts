@@ -1,5 +1,7 @@
 import { planOf } from "./apps/plan.ts";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { getScoutdProbeClient, ScoutdExecResponseError, setExecSystemSpawnForTests } from "@openscout/runtime/system-probes";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -478,6 +480,55 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
+  test.skipIf(process.platform !== "darwin" && process.platform !== "linux")("Radar hands the Sessions URL to the browser even when the file service is running", async () => {
+    const origin = "http://127.0.0.1:24410";
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: tmpdir(),
+      env: { ...offlineBroker, OPENSCOUT_WEB_PUBLIC_ORIGIN: origin, DISPLAY: ":1" },
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([server.connect(b), client.connect(a)]);
+    const card = await openCardPage("radar.html", {
+      name: "Codex", manualTimers: true, callTool: input => client.callTool(input),
+    });
+    // Keep the default MCP opener. Only replace the process and daemon boundaries.
+    const daemon = spyOn(getScoutdProbeClient(), "requestExecVerb")
+      .mockRejectedValue(new ScoutdExecResponseError("targetPath must be absolute", { code: "invalid_request" }));
+    const launches: string[][] = [];
+    let exitCode = 0;
+    setExecSystemSpawnForTests((file, args = []) => {
+      launches.push([file, ...args]);
+      const child = Object.assign(new EventEmitter(), { exitCode, kill: () => true, unref() {} });
+      queueMicrotask(() => child.emit("close", exitCode, null));
+      return child;
+    });
+    try {
+      await card.result({ _meta: { "openscout/web": origin }, structuredContent: { sessions: [], total: 0 } });
+      expect(launches).toHaveLength(0);
+      await card.row("open:/sessions");
+      const url = origin + "/sessions";
+      const argv = process.platform === "darwin" ? ["/usr/bin/open", "-u", url] : ["xdg-open", url];
+      expect(launches).toEqual([argv]);
+      expect(card.text()).not.toContain("Copy link");
+
+      exitCode = 1;
+      await card.row("open:/sessions");
+      expect(launches).toEqual([argv, argv]);
+      expect(card.text()).toContain("Copy link");
+      await card.press("copy-link");
+      expect(card.clipboard).toEqual([url]);
+      expect(card.links).toEqual([]);
+      expect(daemon).not.toHaveBeenCalled();
+    } finally {
+      setExecSystemSpawnForTests(null);
+      daemon.mockRestore();
+      card.close();
+      await client.close();
+      await server.close();
+    }
+  });
+
   test("the page opener refuses a guest even when its destination matches this host", async () => {
     const opened: string[] = [];
     const server = createScoutMcpServer({
@@ -764,6 +815,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         "scout_flight_tail",
         "scout_work_snapshot",
         "scout_work_open",
+        "scout_permission_review",
         "scout_artifact_preview",
         "scout_flight_cancel",
         "scout_radar_snapshot",
@@ -1317,6 +1369,43 @@ test("the plan card reads its own plan through the app-only tail, on every profi
     expect(paths).toEqual(["GET /v1/work/plan?workId=swarm-1"]);
   } finally {
     broker.stop(true);
+  }
+});
+
+test("permission review can only forward a single current reference to the local confirmation surface", async () => {
+  const requests: unknown[] = [];
+  const current = { id: "p", version: "v1", flightId: "f", auth: false };
+  let permissions = [current];
+  const host = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/v1/permissions/pending" && url.search === "?sessionId=s") return Response.json({ permissions });
+    requests.push([url.pathname, await request.json()]);
+    return Response.json({ opened: true });
+  } });
+  const scope = { notify: async () => {}, lifetime: new AbortController().signal, flights: new Set<string>() };
+  let shared = false;
+  const server = createScoutMcpServer({ defaultCurrentDirectory: tmpdir(), env: { OPENSCOUT_WEB_PUBLIC_ORIGIN: host.url.origin },
+    sessionScope: () => shared ? scope : undefined,
+    dependencies: { resolveBrokerUrl: () => host.url.origin } });
+  const client = new Client({ name: "test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(a), client.connect(b)]);
+    const review = (args: Record<string, string>) => client.callTool({ name: "scout_permission_review", arguments: args });
+    expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
+    shared = true;
+    expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
+    expect((await review({ sessionId: "s", decision: "once" })).isError).toBe(true);
+    expect((await review({ sessionId: "s", flightId: "f" })).isError).toBe(true);
+    for (permissions of [[], [current, current], [{ ...current, auth: true }]]) {
+      expect((await review({ sessionId: "s" })).isError).toBe(true);
+    }
+    const prompt = ["/api/operator-attention/permissions/review", { requestId: "p", version: "v1" }];
+    expect(requests).toEqual([prompt, prompt]);
+  } finally {
+    await client.close();
+    await server.close();
+    host.stop(true);
   }
 });
 

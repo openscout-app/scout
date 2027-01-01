@@ -7,9 +7,11 @@
  *   - OpenAI Codex Cloud (`codex_cloud`, CLI 0.180+ `exec --cloud` / `resume --cloud`)
  */
 
-import type { AgentEndpoint, InvocationRequest } from "@openscout/protocol";
+import type { AgentEndpoint, InvocationRequest, ScoutAttribution } from "@openscout/protocol";
 
 import { brokerAttributionFromMetadata } from "./broker-attribution.js";
+import { CLOUD_STEER_APPROVAL_REQUIRED_CODE, type CloudSteerApprovalStore } from "./cloud-steer-approvals.js";
+import { DeliveryBlockedError } from "./delivery-blocked.js";
 import type { CloudAgentProvider } from "./harness-adapter/runtime-descriptors.js";
 
 import {
@@ -50,6 +52,8 @@ export type CloudAgentInvocationDeps = {
   readManagedAgentsSessionMeta?: typeof readManagedAgentsSessionMeta;
   findCodexCloudMirrorFiles?: typeof findCodexCloudMirrorFiles;
   readCodexCloudSessionMeta?: typeof readCodexCloudSessionMeta;
+  /** The runtime's operator approvals. Without them, only the operator steers an external session. */
+  steerApprovals?: Pick<CloudSteerApprovalStore, "consume">;
 };
 
 function metadataString(record: Record<string, unknown> | undefined, key: string): string | null {
@@ -89,11 +93,6 @@ function resolveCloudOrigin(
   return endpoint.metadata?.observedExternal === true ? "external" : "scout";
 }
 
-function isVerifiedOperatorRequester(invocation: InvocationRequest): boolean {
-  const attribution = brokerAttributionFromMetadata(invocation.metadata);
-  return attribution?.source === "local-admin";
-}
-
 function cloudProviderForEndpoint(endpoint: AgentEndpoint): CloudAgentProvider {
   const transport = endpoint.transport as string;
   const harness = endpoint.harness as string;
@@ -102,6 +101,31 @@ function cloudProviderForEndpoint(endpoint: AgentEndpoint): CloudAgentProvider {
     return "codex-cloud";
   }
   return "managed-agents";
+}
+
+/**
+ * Why this turn may not reach a cloud session, or null when it may. Every path
+ * that sends a prompt to an existing cloud session asks here first. A session
+ * started outside Scout (a CI job, a personal ChatGPT or iOS session) takes a
+ * turn from the local operator, or one the operator approved; asking uses the
+ * approval up.
+ */
+export function externalCloudSteerRefusal(input: {
+  endpoint: AgentEndpoint;
+  sessionId: string;
+  prompt: string;
+  requesterId: string | undefined;
+  /** Runtime-stamped attribution, never a caller's claim. */
+  attribution: ScoutAttribution | undefined;
+}, deps: CloudAgentInvocationDeps = {}): string | null {
+  const { endpoint, sessionId, prompt, requesterId, attribution } = input;
+  const provider = cloudProviderForEndpoint(endpoint);
+  if (resolveCloudOrigin(provider, endpoint, sessionId, deps) !== "external") return null;
+  if (attribution?.source === "local-admin") return null;
+  if (requesterId && deps.steerApprovals?.consume({ requesterId, sessionId, prompt })) return null;
+  return `Refused: cloud session ${sessionId} (${provider}) was started outside Scout. `
+    + "Operator approval is required before an agent steers an external cloud session "
+    + `(${CLOUD_STEER_APPROVAL_REQUIRED_CODE}).`;
 }
 
 export async function invokeCloudAgentEndpoint(
@@ -118,17 +142,22 @@ export async function invokeCloudAgentEndpoint(
   const provider = cloudProviderForEndpoint(endpoint);
   const existingSessionId = resolveExistingCloudSessionId(endpoint);
   const origin = resolveCloudOrigin(provider, endpoint, existingSessionId, deps);
-  // Only broker-stamped metadata (never raw caller invocation.context) can approve
-  // steering an externally-initiated cloud session.
-  const allowExternal = invocation.metadata?.externalCloudSteerApproved === true;
-
-  // Guardrail: autonomous agents cannot steer externally-initiated cloud sessions
-  // (e.g. CI jobs or personal ChatGPT/iOS sessions) without operator approval.
-  if (existingSessionId && origin === "external" && !isVerifiedOperatorRequester(invocation) && !allowExternal) {
-    throw new Error(
-      `Refused: cloud session ${existingSessionId} (${provider}) was started outside Scout. `
-      + "Operator approval is required before an agent steers an external cloud session.",
-    );
+  const refusal = existingSessionId
+    ? externalCloudSteerRefusal({
+        endpoint,
+        sessionId: existingSessionId,
+        prompt,
+        requesterId: invocation.requesterId,
+        attribution: brokerAttributionFromMetadata(invocation.metadata),
+      }, deps)
+    : null;
+  if (refusal) {
+    // Nothing was sent and the session is fine, so it stays routable for the approved retry.
+    throw new DeliveryBlockedError({
+      stage: CLOUD_STEER_APPROVAL_REQUIRED_CODE,
+      summary: "This session was started outside Scout. The operator must approve this message first.",
+      message: refusal,
+    });
   }
 
   const controller = new AbortController();

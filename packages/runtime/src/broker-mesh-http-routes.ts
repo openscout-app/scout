@@ -520,10 +520,11 @@ export async function handleMachineAndMeshNodeRoute(ctx: BrokerRouteContext): Pr
 
     try {
       if (method === "GET" && url.pathname === "/v1/machines") {
-        // `?refresh=1` is the scan; the bare GET serves the cached roster so a
-        // polling page never drives the probes.
+        // A display reader can join the pass it saw in progress without
+        // forcing another discovery scan.
         const refresh = parseBooleanQueryParam(url.searchParams.get("refresh")) === true;
-        json(response, 200, await machines.list({ refresh }));
+        const wait = parseBooleanQueryParam(url.searchParams.get("wait")) === true;
+        json(response, 200, await machines.list({ refresh, wait }));
         return true;
       }
 

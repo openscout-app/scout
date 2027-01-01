@@ -251,6 +251,31 @@ export function flightWaitingOn(flight: Pick<FlightRecord, "metadata"> | null | 
   return { ...parsed, since: value.since, ...(replyMessageId ? { replyMessageId } : {}) };
 }
 
+/** A tool call that was refused while a flight ran, so whoever sent the work can see it. */
+export interface FlightPermissionRefusal {
+  tool: string;
+  /** Plain words. Never names the rule that matched: the refused agent can read this. */
+  reason: string;
+  refusedBy: "operator" | "rule" | "scout";
+  /** When it last happened. */
+  at: number;
+  /** How many calls of this tool were refused for this reason. */
+  count: number;
+}
+
+/** Reads `metadata.permissionRefusals`, the refusals the runtime recorded on a flight. */
+export function flightPermissionRefusals(flight: { metadata?: MetadataMap } | null | undefined): FlightPermissionRefusal[] {
+  const value = flight?.metadata?.permissionRefusals;
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry): FlightPermissionRefusal[] => {
+    const v = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+    if (typeof v.tool !== "string" || !v.tool || typeof v.reason !== "string" || typeof v.at !== "number") return [];
+    if (v.refusedBy !== "operator" && v.refusedBy !== "rule" && v.refusedBy !== "scout") return [];
+    return [{ tool: v.tool, reason: v.reason, refusedBy: v.refusedBy, at: v.at,
+      count: typeof v.count === "number" && v.count > 0 ? v.count : 1 }];
+  });
+}
+
 /** The live permission request a waiting flight is held on, as the runtime recorded it. */
 export interface FlightPermissionRequest {
   requestId: ScoutId;

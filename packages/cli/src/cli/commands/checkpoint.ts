@@ -1,3 +1,4 @@
+import { showProofHeaders } from "../../lib/core/broker/show-proof.ts";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
@@ -543,11 +544,13 @@ async function publishCheckpointToShow(
     },
   };
 
+  const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined;
   try {
     return await requestScoutBrokerJson<CheckpointShowPublishResult>(baseUrl, "/v1/shows", {
       method: "POST",
       body,
-      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl) ?? undefined,
+      socketPath,
+      headers: showProofHeaders(context.env, socketPath),
     });
   } catch (error) {
     if (error instanceof ScoutBrokerHttpError) {

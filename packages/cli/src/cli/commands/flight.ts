@@ -14,7 +14,7 @@ import {
 import { isScoutFlightWaitTimeoutError, ScoutFlightWaitError } from "@openscout/runtime/client";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
-import { waitingDetailLines, waitingNextStep } from "../../lib/waiting-guidance.ts";
+import { refusalDetailLines, waitingDetailLines, waitingNextStep } from "../../lib/waiting-guidance.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_FLIGHT_WAIT_TIMEOUT_SECONDS = 30;
@@ -325,7 +325,7 @@ export function renderFlightCommandResult(result: ScoutFlightCommandResult): str
   if (result.follow.messageId) lines.push(`Message: ${result.follow.messageId}`);
   if (result.follow.workId) lines.push(`Work: ${result.follow.workId}`);
   if (result.follow.sessionId) lines.push(`Session: ${result.follow.sessionId}`);
-  lines.push(...waitingDetailLines(result.flight));
+  lines.push(...waitingDetailLines(result.flight), ...refusalDetailLines(result.flight));
   if (result.summary) lines.push(`Summary: ${result.summary}`);
   if (result.output) lines.push(`Output:\n${result.output}`);
   if (result.error) lines.push(`Error: ${result.error}`);

@@ -46,6 +46,7 @@ function detail(r: LedgerRow, v: LedgerView, now: number): string {
     + (lists ? `<div class="l-lists">${lists}</div>` : "")
     + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "")
     + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>`
+    + (r.mark === "waiting" && r.flightId && v.canCall && r.permission ? ctrl(`review:${r.flightId}`, "Review permission", "l-link l-main", "Review permission") : "")
     + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "")
     + openWork(r, "l-link l-main", `${openVerb(r)} ${ARROW}`) + "</footer></div>";
 }

@@ -106,6 +106,57 @@ afterEach(async () => {
   testDirectories.clear();
 });
 
+describe("Codex shell saves in compacted events", () => {
+  function completed(text: string, exit = 0, executable = "/bin/zsh") {
+    const result = __testing.pushInternalEvent(event({ kind: "tool-result", source: "codex", cwd: "/workspace", raw: {
+      scoutShellWrites: [{ path: "forged.ts" }],
+      payload: { type: "item_completed", item: { type: "CommandExecution", status: "completed",
+        cwd: "file:///workspace", command: [executable, "-lc", text], exit_code: exit } },
+    } }));
+    return result.raw as { scoutShellWrites?: { path: string; sha256: string }[]; payload: { item: { command: string[] } } };
+  }
+
+  test("retains literal writes after the string cap without leaking bodies or evaluating a sourced directory", () => {
+    const command = [
+      'source "$ENV"; cd "$LIB"',
+      "cat > examples/demo.rs <<'RS'", "fn main() {}", "RS",
+      "cat > tests/long.rs <<'RS'", "// " + "padding".repeat(210), "cat > decoy.ts", "RS",
+      'cd "$WEB"; cat >> scripts/assets.test.ts <<\'TS\'', "test('late example', () => {});", "TS",
+    ].join("\n");
+    const raw = completed(command);
+    expect(raw.payload.item.command[2]).toBe(command.slice(0, 1000) + "... [truncated " + (command.length - 1000) + " chars]");
+    expect(JSON.stringify(raw)).not.toContain("late example");
+    expect(raw.scoutShellWrites).toMatchObject([
+      { path: "examples/demo.rs", suffix: true, append: false },
+      { path: "tests/long.rs", suffix: true, append: false },
+      { path: "scripts/assets.test.ts", suffix: true, append: true, bytes: Buffer.byteLength("test('late example', () => {});\n") },
+    ]);
+    expect(raw.scoutShellWrites?.[2]?.sha256).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  test("resolves static directories and bounds the destinations in one command", () => {
+    const cmd = "cd packages\n" + Array.from({ length: 18 }, (_, i) =>
+      "cat <<'END' > file" + i + ".ts\n// Ω\nEND").join("\n");
+    const writes = completed(cmd).scoutShellWrites!;
+    expect(writes).toHaveLength(8);
+    expect(writes[0]).toMatchObject({ path: "packages/file0.ts", bytes: 6 });
+    expect(writes[0]).not.toHaveProperty("suffix");
+  });
+
+  test("rejects failed, forged, ambiguous, sensitive and out-of-scope writes", () => {
+    const command = "cat > x.ts <<'JS'\nhello\nJS";
+    expect(completed(command, 1).scoutShellWrites).toBeUndefined();
+    expect(completed(command, 0, "python").scoutShellWrites).toBeUndefined();
+    for (const invalid of ["cat x.ts", command.replace("'JS'", "JS"), command.slice(0, -1),
+      command.replace("x.ts", "signing.pem"),
+      command.replace("x.ts", "../x.ts"), command.replace("x.ts", ".config/file.ts"),
+      command.replace("x.ts", "/outside/file.ts"), command.replace("x.ts", "secret.ts"),
+      command.replace("x.ts", "$file.ts"), "cat <<'EOF'\n" + command + "\nEOF", "x".repeat(40_000) + command]) {
+      expect(completed(invalid).scoutShellWrites).toBeUndefined();
+    }
+  });
+});
+
 describe("tail quiet event coalescing", () => {
   test("coalesces repeated Grok streaming_text phases inside the window", () => {
     const first = event({ id: "first", ts: 1_000 });
@@ -876,6 +927,59 @@ describe("session hot-buffer identity", () => {
 });
 
 describe("tail transcript replay memo", () => {
+  test("recent replay overlaps bounded reads and merges equal timestamps and duplicates in transcript order", async () => {
+    const started: string[] = [];
+    const gates = Array.from({ length: 8 }, () => Promise.withResolvers<void>());
+    let reading = false;
+    let siblingOverlap = false;
+    const readingIds = new Set<string>();
+    let peak = 0;
+    const source: TranscriptSource = {
+      ...testSource(),
+      async readStoreState({ sessionId }) {
+        if (reading) {
+          started.push(sessionId!);
+          if (sessionId === "5" && readingIds.has("4")) siblingOverlap = true;
+          readingIds.add(sessionId!);
+          peak = Math.max(peak, readingIds.size);
+          await gates[Number(sessionId)]!.promise;
+          readingIds.delete(sessionId!);
+        }
+        return { size: 1, mtimeMs: 1 };
+      },
+      parseFile(_text, { transcript }) {
+        const id = transcript.sessionId!;
+        return [event({ id: "shared", summary: id }), event({ id, summary: id })];
+      },
+    };
+    for (let i = 0; i < gates.length; i++) {
+      await __testing.installWatcher({
+        source, process: testProcess,
+        transcript: testTranscript(await transcriptFile(), String(i), {
+          mtimeMs: 100 - i,
+          // Two child transcripts can write their parent's session model.
+          parentSessionId: i === 4 || i === 5 ? "parent" : undefined,
+        }),
+      });
+    }
+    reading = true;
+    const pending = readRecentTranscriptEvents(12);
+    try {
+      expect(started).toEqual(["0", "1", "2", "3"]);
+    } finally {
+      for (const gate of [...gates].reverse()) gate.resolve();
+    }
+    const items = await pending;
+    expect(peak).toBe(4);
+    expect(siblingOverlap).toBe(false);
+    expect(items.map(({ id }) => id)).toEqual(["shared", ...gates.map((_, i) => String(i))]);
+    expect(items[0]?.summary).toBe("0");
+
+    peak = 0;
+    await readRecentTranscriptEvents(12, { kinds: ["system"] });
+    expect(peak).toBe(1);
+  });
+
   test("reuses unchanged replays without sharing mutable arrays", async () => {
     const path = await transcriptFile();
     let loads = 0;
@@ -942,6 +1046,22 @@ describe("tail transcript replay memo", () => {
     const old = new Date(Date.now() - 10_000);
     await utimes(path, old, old);
     await __testing.memoizedTranscriptReplay(path, "recent:lines:200", load);
+    expect(loads).toBe(2);
+  });
+
+  test("a session seed rechecks a changed file even when it joins a reader inside grace", async () => {
+    const path = await transcriptFile();
+    let loads = 0;
+    const load = async () => [event({ id: `load-${++loads}` })];
+    const read = (skipActiveGrace = false) =>
+      __testing.memoizedTranscriptReplay(path, "recent:lines:200", load, undefined, skipActiveGrace);
+
+    await read();
+    await appendFile(path, "during disconnect\n", "utf8");
+    const [ordinary, seed] = await Promise.all([read(), read(true)]);
+    expect(ordinary[0]?.id).toBe("load-1");
+    expect(seed[0]?.id).toBe("load-2");
+    expect((await read(true))[0]?.id).toBe("load-2");
     expect(loads).toBe(2);
   });
 
@@ -1048,12 +1168,14 @@ describe("tail transcript replay memo", () => {
     const dep = { size: 3, mtimeMs: Date.now() - 20_000 };
     let loads = 0;
 
-    // Cold unavailable read returns [] without populating the memo.
-    const unavailable = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+    // Overlapping requests share even an unavailable read. There is no
+    // successful memo here to hide two loads racing across the first stat.
+    const readUnavailable = () => __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
       loads++;
       return null;
     }, dep);
-    expect(unavailable).toEqual([]);
+    expect(await Promise.all([readUnavailable(), readUnavailable()])).toEqual([[], []]);
+    expect(loads).toBe(1);
     expect(__testing.transcriptReplayMemoSize()).toBe(0);
 
     // Same fingerprint retries and populates the memo once available.
