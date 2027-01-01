@@ -154,7 +154,7 @@ describe("hook-normalizer", () => {
           "turn-id": "turn_42",
           cwd: "/workspace/service",
           "input-messages": ["Render a summary PDF"],
-          "last-assistant-message": "Rendered reports/summary.pdf.",
+          "last-assistant-message": "Rendered reports/summary.pdf.\n<oai-mem-citation>\n<citation_entries>prior</citation_entries>\n</oai-mem-citation>",
         },
       },
       { createEventId },

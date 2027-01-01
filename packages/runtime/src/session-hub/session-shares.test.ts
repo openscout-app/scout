@@ -181,10 +181,12 @@ test("Codex links only shared turns across reads, forwards safe completion and s
   expect(first).toHaveLength(2);
   expect(first[0].turnId).toBeUndefined();
   expect(first[1].turnId).toBeTruthy();
-  appendFileSync(path, record("agent_message", "reply") + record("task_complete", "", { error: "private error" }) +
+  const citation = "<oai-mem-citation>\n<citation_entries>private</citation_entries>\n</oai-mem-citation>";
+  appendFileSync(path, record("agent_message", "reply\n" + citation) + record("task_complete", "", { error: "private error" }) +
     record("agent_message", "unlinked") + record("user_message", "next"));
   await until(() => frames.length === 3);
   const [reply, done, unlinked, next] = events(frames[2]);
+  expect(reply.payload.text).toBe("reply");
   expect(reply.turnId).toBe(first[1].turnId);
   expect(done).toMatchObject({ kind: "turn.done", turnId: reply.turnId });
   expect(done.payload).toEqual({});
