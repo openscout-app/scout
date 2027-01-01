@@ -95,6 +95,8 @@ function createHarness(input: {
   let transcriptCallCount = 0;
   let nowValue = input.now ?? 100_000;
   const service = new BrokerRepoTailService<BrokerSnapshot>({
+    // Fixture history must never start host discovery or race the next reader.
+    subscribeTail: () => () => {},
     readBrokerSnapshot: async () => ({ id: "snapshot-1" }),
     async getRepoWatchSnapshot(options = {}) {
       repoWatchCalls.push(options);
@@ -548,6 +550,39 @@ test("HTTP named-session tail also applies the remaining filters", async () => {
   const h = createHarness({ sessionEvents: [tailEvent({ id: "one", ts: 1 }), tailEvent({ id: "two", ts: 2, source: "claude" })] });
   const payload = await h.service.readTailRecentPayload(new URL("http://test/v1/tail/recent?sessionId=session-1&sources=claude"));
   expect(payload.events.map(e => e.id)).toEqual(["two"]);
+});
+
+test("reply readers join one cold seed and project the same sessions as the widest history read", async () => {
+  const transcriptGate = Promise.withResolvers<void>();
+  const h = createHarness({
+    transcriptEvents: [
+      tailEvent({ id: "quiet", ts: 1, sessionId: "quiet", summary: "full ".repeat(200) }),
+      tailEvent({ id: "old", ts: 2 }),
+      tailEvent({ id: "internal", ts: 5, raw: { payload: { role: "developer" } } }),
+    ],
+    liveEvents: [tailEvent({ id: "live", ts: 3 }), tailEvent({ id: "hint", ts: 4, summary: "[assistant]" })],
+    transcriptGate: transcriptGate.promise,
+  });
+  const view = h.service.replies;
+  expect((await view.read(200, false)).state).toBe("unavailable");
+  const release = view.acquire();
+  try {
+    const first = view.read(200, true);
+    const second = view.read(60, true);
+    expect((await view.read(200, false)).state).toBe("refreshing");
+    transcriptGate.resolve();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.events).toEqual(b.events);
+    expect(a.events.map(event => event.id)).toEqual(["quiet", "live"]);
+    expect(a.events[0]!.summary).toHaveLength(1_000);
+    expect(h.transcriptCallCount).toBe(1);
+    expect(h.transcriptRequest).toMatchObject({ skipActiveGrace: true, kinds: ["assistant"], perTranscriptLineLimit: 200 });
+    const previous = await h.service.readTailRecentPayload(new URL("http://test/v1/tail/recent?mode=assistant-replies&limit=200&transcripts=1"));
+    expect(a.events.map(event => event.id)).toEqual(previous.events.map(event => event.id));
+  } finally {
+    release();
+    transcriptGate.resolve();
+  }
 });
 
 test("cold session readers join discovery before publishing a ready window", async () => {

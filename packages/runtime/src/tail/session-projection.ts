@@ -1,6 +1,13 @@
 import { isSessionSignal, mergeSessionWindow, SESSION_EVENT_LIMIT, sessionSummary } from "./session-summary.js";
 import type { TailEvent } from "./types.js";
 
+type Window = {
+  accepts: (event: TailEvent) => boolean;
+  summarize: (event: TailEvent) => TailEvent;
+  merge: (rows: TailEvent[], incoming: TailEvent[]) => TailEvent[];
+};
+const activity: Window = { accepts: isSessionSignal, summarize: sessionSummary, merge: mergeSessionWindow };
+
 type Source = {
   subscribe: (listener: (event: TailEvent) => void) => () => void;
   seed: () => Promise<TailEvent[]>;
@@ -20,7 +27,7 @@ export class TailSessionProjection {
   private incoming: TailEvent[] = [];
   private timer?: ReturnType<typeof setTimeout>;
 
-  constructor(private source: Source) {}
+  constructor(private source: Source, private window: Window = activity) {}
 
   // Raw replay can retain an old line even after transcript observation stopped.
   get streamGeneration() { return this.generation; }
@@ -29,8 +36,8 @@ export class TailSessionProjection {
     if (++this.readers === 1) {
       const generation = ++this.generation;
       this.release = this.source.subscribe(event => {
-        if (this.generation !== generation || !isSessionSignal(event)) return;
-        this.incoming.push(sessionSummary(event));
+        if (this.generation !== generation || !this.window.accepts(event)) return;
+        this.incoming.push(this.window.summarize(event));
         if (this.incoming.length >= SESSION_EVENT_LIMIT) this.flush();
         else this.timer ??= setTimeout(() => this.flush(), 250);
       });
@@ -72,7 +79,7 @@ export class TailSessionProjection {
     this.timer = undefined;
     if (!this.incoming.length) return;
     const previous = this.rows;
-    this.rows = mergeSessionWindow(previous, this.incoming);
+    this.rows = this.window.merge(previous, this.incoming);
     this.incoming = [];
     if (previous !== this.rows && this.state === "ready") this.publish();
   }
@@ -87,7 +94,7 @@ export class TailSessionProjection {
       const seed = await this.source.seed();
       if (generation !== this.generation) return;
       this.flush();
-      this.rows = mergeSessionWindow(this.rows, seed.filter(isSessionSignal).map(sessionSummary));
+      this.rows = this.window.merge(this.rows, seed.filter(this.window.accepts).map(this.window.summarize));
       this.state = "ready";
       this.publish();
     }).catch(() => {

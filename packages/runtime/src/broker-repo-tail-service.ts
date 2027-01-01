@@ -2,7 +2,7 @@ import { compareRecentEvents, tailEventMatches, tailLineKey, type TailRecentFilt
 import { TailSessionProjection } from "./tail/session-projection.js";
 import { SESSION_EVENT_LIMIT, isSessionSignal, sessionWindow } from "./tail/session-summary.js";
 import { latestTailSessionEventId } from "./tail/service.js";
-import { latestTailSessionModel } from "./tail/session-model.js";
+import { latestAssistantReplies, REPLY_LIMIT, replyWindow } from "./tail/session-replies.js";
 import { performance } from "node:perf_hooks";
 
 import type {
@@ -72,6 +72,7 @@ export type BrokerRepoTailServiceOptions<TBrokerSnapshot> = {
     },
   ) => Promise<TailEvent[]>;
   readTailEventsForSession?: typeof readTailEventsForSession;
+  subscribeTail?: typeof subscribeTail;
   repoWatchServeCacheTtlMs: number;
   repoWatchRehydrateAfterMs: number;
   /**
@@ -113,85 +114,13 @@ export function parsePositiveIntParam(url: URL, key: string, cap: number): numbe
 
 const MAX_TAIL_RECENT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
+// Preserve the existing transcript search depth, including for narrow
+// pages. Per-session selection happens after reading the candidate rows.
+const RECENT_TRANSCRIPT_FLOOR = 800;
 const TAIL_RECENT_ASSISTANT_REPLIES_MODE = "assistant-replies";
 
 function isAssistantRepliesMode(url: URL): boolean {
   return url.searchParams.get("mode") === TAIL_RECENT_ASSISTANT_REPLIES_MODE;
-}
-
-function tailEventMessageRole(event: TailEvent): string | null {
-  if (!event.raw || typeof event.raw !== "object" || Array.isArray(event.raw)) return null;
-  const payload = (event.raw as Record<string, unknown>).payload;
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
-  const role = (payload as Record<string, unknown>).role;
-  return typeof role === "string" ? role.trim().toLowerCase() : null;
-}
-
-function isApprovalReviewerDecision(summary: string): boolean {
-  const trimmed = summary.trim();
-  if (!trimmed.startsWith("{")) return false;
-  if (
-    trimmed.startsWith('{"risk_level":')
-    && trimmed.includes('"user_authorization":')
-    && trimmed.includes('"outcome":')
-    && trimmed.includes('"rationale":')
-  ) {
-    return true;
-  }
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    return typeof parsed.risk_level === "string"
-      && typeof parsed.user_authorization === "string"
-      && typeof parsed.outcome === "string"
-      && typeof parsed.rationale === "string";
-  } catch {
-    return false;
-  }
-}
-
-/** Keep only user-facing harness output for the Projects control-plane inbox. */
-function isAssistantReply(event: TailEvent): boolean {
-  if (event.kind !== "assistant") return false;
-  const summary = event.summary.trim();
-  if (!summary || /^\[(?:assistant|message)\]$/iu.test(summary)) return false;
-  const role = tailEventMessageRole(event);
-  if (role && role !== "assistant") return false;
-  return !isApprovalReviewerDecision(summary);
-}
-
-function assistantReplySessionKey(event: TailEvent): string {
-  const source = event.source.trim().toLowerCase();
-  const sessionId = event.sessionId.trim();
-  return source && sessionId ? `${source}\u0000${sessionId}` : `event\u0000${event.id}`;
-}
-
-/**
- * One transcript line, independent of its id. Line-numbered ids differ between
- * the live watcher (its own running line counter) and the replay (index within
- * the read window), so the same line arrives from both under two ids.
- */
-/** Collapse streaming fragments/history to the latest reply per harness session. */
-function latestAssistantReplies(events: Iterable<TailEvent>): TailEvent[] {
-  const latestBySession = new Map<string, TailEvent>();
-  for (const event of events) {
-    if (!isAssistantReply(event)) continue;
-    const key = assistantReplySessionKey(event);
-    const current = latestBySession.get(key);
-    if (
-      !current
-      || event.ts > current.ts
-      || (event.ts === current.ts && event.id.localeCompare(current.id) > 0)
-    ) {
-      latestBySession.set(key, event);
-    }
-  }
-  // A reply line seldom names its model (Codex records it per turn), so take
-  // the latest one seen for the session.
-  return [...latestBySession.values()].map((event) => {
-    if (event.model) return event;
-    const model = latestTailSessionModel(event.source, event.sessionId);
-    return model ? { ...event, model } : event;
-  });
 }
 
 function booleanQuery(url: URL, key: string): boolean {
@@ -207,7 +136,7 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
   } | null = null;
   private tailRecentInFlight: { key: string; promise: Promise<TimedTailRecentPayload> } | null = null;
   readonly sessions = new TailSessionProjection({
-    subscribe: listener => subscribeTail(listener),
+    subscribe: listener => (this.options.subscribeTail ?? subscribeTail)(listener),
     seed: async () => {
       // On a cold runtime subscribeTail starts discovery. A placeholder
       // would lose every quiet transcript until its next write.
@@ -223,6 +152,21 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
       return [...live, ...disk];
     },
   });
+
+  readonly replies = new TailSessionProjection({
+    subscribe: listener => (this.options.subscribeTail ?? subscribeTail)(listener),
+    seed: async () => {
+      const discovery = await this.options.getTailDiscovery({ joinRefresh: true });
+      // Use the existing replay scope of the widest replies page once, after
+      // subscription. Smaller displays select their own suffix locally.
+      const disk = await this.options.readRecentTranscriptEvents(RECENT_TRANSCRIPT_FLOOR, {
+        discovery, skipActiveGrace: true, kinds: ["assistant"],
+        perTranscriptKindLimit: 1, perTranscriptLineLimit: REPLY_LIMIT,
+      });
+      const live = await this.options.readRecentLiveEvents(REPLY_LIMIT, { kinds: ["assistant"] });
+      return [...live, ...disk];
+    },
+  }, replyWindow);
 
   constructor(private readonly options: BrokerRepoTailServiceOptions<TBrokerSnapshot>) {}
 
@@ -413,7 +357,7 @@ export class BrokerRepoTailService<TBrokerSnapshot> {
       const discovery = await measure("tail-discover", () => this.options.getTailDiscovery(false));
       transcriptEvents = filterTailEventsForDisplay(
         await measure("tail-transcripts", () => this.options.readRecentTranscriptEvents(
-          Math.max(limit, 800),
+          Math.max(limit, RECENT_TRANSCRIPT_FLOOR),
           {
             discovery,
             sources: filters.sources,

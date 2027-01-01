@@ -157,15 +157,29 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
   }
 
   const sessionProjection = url.searchParams.get("projection") === "sessions";
+  const replyProjection = url.searchParams.get("projection") === "replies";
   const transport = request.transportContext;
   const localReader = transport && ["loopback", "unix-socket"].includes(transport.transport)
     && !transport.peer && !transport.guest && !transport.scoped && request.headers["x-openscout-forwarded-node-id"] === undefined
     && (!transport.principal || ["local_process", "local_operator"].includes(transport.principal.kind));
-  if (sessionProjection && (url.pathname === "/v1/tail/recent" || url.pathname === "/v1/tail/stream")) {
+  if ((sessionProjection || replyProjection) && (url.pathname === "/v1/tail/recent" || url.pathname === "/v1/tail/stream")) {
     if (!localReader) {
       json(response, 403, { error: "local_session_projection_only" });
       return true;
     }
+  }
+
+  // Reply pages have one direct, read-only stream. Reject ambiguous scopes
+  // before falling through to the ordinary history or forwarding routes.
+  if (replyProjection && (url.pathname === "/v1/tail/recent" || url.pathname === "/v1/tail/stream")) {
+    const allowed = new Set(["projection", "limit", "format"]);
+    if (method !== "GET" || url.pathname !== "/v1/tail/stream" || url.searchParams.get("format") !== "page"
+      || [...url.searchParams.keys()].some(key => !allowed.has(key) || url.searchParams.getAll(key).length !== 1)) {
+      json(response, 400, { error: "invalid_reply_projection" });
+      return true;
+    }
+    serveTailPage(request, response, brokerRepoTailService.replies, parseTailLimit(url), "replies");
+    return true;
   }
 
   // Only the unfiltered local inventory can use this token. The owner
