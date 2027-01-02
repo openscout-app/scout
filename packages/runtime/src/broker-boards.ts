@@ -97,8 +97,10 @@ export class BrokerBoardService {
     const flights = flightsByWork(null, registry);
     const filterCounts = { blocked: 0, ready: 0, claimed: 0 };
     const matches = new Map<string, BoardFilter[]>();
+    const resolvedRecords = new Map<string, WorkItemRecord>();
     const placed = this.options.work.board({ ...query, lifecycleId }, (record, station) => {
-      if (registry.collaborationRecords[record.id]?.kind !== "work_item") return false;
+      if (record.kind !== "work_item") return false;
+      resolvedRecords.set(record.id, record);
       const filters: BoardFilter[] = [];
       if (!isWorkItemTerminalState(record.state)) {
         // Legacy failed asks stored in `waiting` belong to history/retry logs,
@@ -134,7 +136,7 @@ export class BrokerBoardService {
       matches.set(record.id, filters);
       return !query.filter || filters.includes(query.filter);
     });
-    const read = joinBoard(placed, registry, this.options.latestEvents, now, flights);
+    const read = joinBoard(placed, registry, this.options.latestEvents, now, flights, resolvedRecords);
     for (const card of read.cards) card.filters = matches.get(card.workId);
     return { ...read, filterCounts, ...(query.filter && { filter: query.filter }) };
   };
@@ -151,11 +153,12 @@ export function joinBoard(
   latestEvents: (recordIds: ReadonlySet<string>) => Map<string, CollaborationEvent>,
   now: number = Date.now(),
   workFlightsById?: Map<string, FlightRecord[]>,
+  resolvedRecords?: ReadonlyMap<string, WorkItemRecord>,
 ): BoardRead {
   const { lifecycle, hash } = placed.lifecycle;
   const records = new Map<string, WorkItemRecord>();
   for (const item of placed.items) {
-    const record = registry.collaborationRecords[item.workId];
+    const record = registry.collaborationRecords[item.workId] ?? resolvedRecords?.get(item.workId);
     if (record?.kind === "work_item") records.set(item.workId, record);
   }
   const ids = new Set(records.keys());

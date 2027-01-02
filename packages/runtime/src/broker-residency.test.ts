@@ -9,7 +9,10 @@ import {
   type CollaborationRecord,
   type FlightRecord,
   type InvocationRequest,
+  type WorkItemRecord,
 } from "@openscout/protocol";
+import { BrokerBoardService } from "./broker-boards.js";
+import { BrokerWorkLifecycleService, WorkLifecycleRegistry } from "./broker-work-lifecycles.js";
 import {
   BROKER_HOT_RECENCY_HOURS,
   BROKER_HOT_RECENCY_MS,
@@ -453,6 +456,92 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
     expect(runtime.collaborationRecord("work-done-hot")?.title).toBe("Work work-done-hot");
     expect(tighter.stats().recencyWindows).toEqual({ hotHours: 1, warmHours: 24 });
     expect(residency.stats().recencyWindows).toEqual({ hotHours: 24, warmHours: 72 });
+  } finally {
+    aux.close();
+    kernel.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BrokerBoardService reads non-resident closed cards within 7d window and excludes older ones", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-board-cold-closed-"));
+  const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node" });
+  const aux = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+  try {
+    const store = new SpineBrokerStore({ kernel, aux });
+    const now = Date.UTC(2027, 0, 15, 12, 0, 0);
+    const hour = 60 * 60 * 1000;
+    const closed48hAt = now - 48 * hour; // cold (>24h hot window), inside 7d board closedSince
+    const closed10dAt = now - 10 * 24 * hour; // cold and outside 7d board closedSince
+    const openAt = now - 2 * hour;
+
+    const workItem = (id: string, state: "open" | "done", updatedAt: number): WorkItemRecord => ({
+      id,
+      kind: "work_item",
+      title: `Card ${id}`,
+      createdById: "operator",
+      requestedById: "operator",
+      createdAt: updatedAt,
+      updatedAt,
+      acceptanceState: state === "done" ? "accepted" : "none",
+      state,
+    });
+
+    await store.commitEntries([
+      { kind: "collaboration.record", record: workItem("work-open", "open", openAt) },
+      { kind: "collaboration.record", record: workItem("work-closed-48h", "done", closed48hAt) },
+      { kind: "collaboration.record", record: workItem("work-closed-10d", "done", closed10dAt) },
+    ]);
+
+    const runtime = createInMemoryControlRuntime(store.hydrateWorkingSnapshot({ now }));
+    // Neither cold closed card is resident in RAM after 24h-biased hydration.
+    expect(runtime.peek().collaborationRecords["work-open"]).toBeDefined();
+    expect(runtime.peek().collaborationRecords["work-closed-48h"]).toBeUndefined();
+    expect(runtime.peek().collaborationRecords["work-closed-10d"]).toBeUndefined();
+
+    const registry = new WorkLifecycleRegistry();
+    const work = new BrokerWorkLifecycleService({
+      registry,
+      durableStore: store,
+      runtime,
+      listEvents: options => store.listCollaborationEvents(options),
+      childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(r => r.parentId === recordId),
+      listWorkItems: () => Object.values(runtime.peek().collaborationRecords)
+        .filter((r): r is WorkItemRecord => r.kind === "work_item"),
+      listClosedWorkItemsSince: (sinceMs, limit) => {
+        const out: WorkItemRecord[] = [];
+        for (const state of ["done", "cancelled"] as const) {
+          for (const record of store.listCollaborationRecords({
+            kind: "work_item",
+            state,
+            updatedAfter: sinceMs,
+            limit,
+          })) {
+            if (record.kind === "work_item") out.push(record);
+          }
+        }
+        return out;
+      },
+      durableWorkItem: workId => store.getCollaborationRecord(workId),
+      createId: prefix => `${prefix}-test`,
+      operatorActorId: "operator",
+      now: () => now,
+    });
+
+    const boards = new BrokerBoardService({
+      work,
+      defaultLifecycleId: registry.defaultId,
+      registry: () => runtime.peek(),
+      latestEvents: () => new Map(),
+      now: () => now,
+    });
+
+    const board = boards.read("default");
+    const ids = board.cards.map(card => card.workId);
+    expect(ids).toContain("work-open");
+    expect(ids).toContain("work-closed-48h");
+    expect(ids).not.toContain("work-closed-10d");
+    expect(board.cards.find(card => card.workId === "work-closed-48h")?.title).toBe("Card work-closed-48h");
   } finally {
     aux.close();
     kernel.close();
