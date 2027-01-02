@@ -30,6 +30,7 @@ export type ScoutViewLayout = (typeof SCOUT_VIEW_LAYOUTS)[number];
 
 export const SCOUT_VIEW_BLOCK_TYPES = [
   "attention-strip",
+  "asks-list",
   "board-list",
   "session-list",
   "decision-card",
@@ -104,6 +105,7 @@ const PRESET_DEFAULT_BLOCKS: Record<ScoutViewPreset, readonly ScoutViewBlockRequ
   overview: [
     { type: "attention-strip" },
     { type: "decision-card" },
+    { type: "asks-list", limit: 5 },
     { type: "board-list", limit: 5 },
     { type: "session-list", limit: 5 },
   ],
@@ -124,6 +126,7 @@ const PRESET_TITLES: Record<ScoutViewPreset, string> = {
 
 const DEFAULT_BLOCK_TITLES: Record<ScoutViewBlockType, string> = {
   "attention-strip": "Attention",
+  "asks-list": "Asks",
   "board-list": "Board",
   "session-list": "Radar",
   "decision-card": "Decisions",

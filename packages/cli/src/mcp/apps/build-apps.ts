@@ -15,6 +15,7 @@ import { cardCss, cardThemeCss } from "./card-css.ts";
 import { controlPlaneCss } from "./control-plane-css.ts";
 import { handoffCss } from "./handoff-css.ts";
 import { coinCss, ledgerCss } from "./ledger-css.ts";
+import { permissionCardCss } from "./permission-card-css.ts";
 import { planCss } from "./plan-css.ts";
 import { pruneCss } from "./prune-css.ts";
 import { verificationCss } from "./verification-css.ts";
@@ -103,14 +104,16 @@ for (const [fileName, title, entry] of pages) {
     : fileName === "radar.html"
       ? cardCss() + ledgerCss() + briefCss()
       : fileName === "artifacts.html"
-        ? cardCss() + coinCss() + controlPlaneCss()
-        : fileName === "handoff.html"
-          ? cardCss() + coinCss() + handoffCss() + verificationCss()
-          : fileName === "verification.html"
-            ? cardCss() + verificationCss()
-            : fileName === "view.html"
-              ? cardCss() + ledgerCss() + viewCss()
-              : undefined;
+        ? cardCss() + coinCss() + controlPlaneCss() + permissionCardCss()
+        : fileName === "decision.html"
+          ? cardCss() + permissionCardCss()
+          : fileName === "handoff.html"
+            ? cardCss() + coinCss() + handoffCss() + verificationCss()
+            : fileName === "verification.html"
+              ? cardCss() + verificationCss()
+              : fileName === "view.html"
+                ? cardCss() + ledgerCss() + viewCss() + permissionCardCss()
+                : undefined;
   const isolated = ["work.html", "verification.html", "handoff.html"].includes(fileName);
   const html = wrapCard(title, await bundleScript(entry), isolated, customCss);
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");

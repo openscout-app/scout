@@ -1242,13 +1242,14 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
       if (fileName !== "verification.html" && fileName !== "handoff.html" && fileName !== "view.html") original += bytes;
-      const limit = (fileName === "verification.html" ? 40 : fileName === "handoff.html" ? 64 : fileName === "view.html" ? 60
-        : ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 : 48) * 1024;
+      const limit = (fileName === "verification.html" ? 40 : fileName === "handoff.html" ? 64 : fileName === "view.html" ? 84
+        : fileName === "artifacts.html" ? 102
+        : ["flight-tail.html", "radar.html"].includes(fileName) ? 76 : 48) * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(original).toBeLessThan(400 * 1024);
+    expect(original).toBeLessThan(470 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
@@ -1381,7 +1382,9 @@ test("permission review can only forward a single current reference to the local
   let permissions = [current];
   const host = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname === "/v1/permissions/pending" && url.search === "?sessionId=s") return Response.json({ permissions });
+    if (url.pathname === "/v1/permissions/pending") {
+      return Response.json({ permissions: url.search === "?sessionId=s" || url.search === "?id=p" ? permissions : [] });
+    }
     requests.push([url.pathname, await request.json()]);
     return Response.json({ opened: true });
   } });
@@ -1396,15 +1399,19 @@ test("permission review can only forward a single current reference to the local
     await Promise.all([server.connect(a), client.connect(b)]);
     const review = (args: Record<string, string>) => client.callTool({ name: "scout_permission_review", arguments: args });
     expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
+    expect((await review({ requestId: "p" })).structuredContent).toEqual({ opened: true });
     shared = true;
     expect((await review({ sessionId: "s" })).structuredContent).toEqual({ opened: true });
     expect((await review({ sessionId: "s", decision: "once" })).isError).toBe(true);
     expect((await review({ sessionId: "s", flightId: "f" })).isError).toBe(true);
+    expect((await review({ sessionId: "s", requestId: "p" })).isError).toBe(true);
+    expect((await review({ requestId: "other" })).isError).toBe(true);
     for (permissions of [[], [current, current], [{ ...current, auth: true }]]) {
       expect((await review({ sessionId: "s" })).isError).toBe(true);
+      expect((await review({ requestId: "p" })).isError).toBe(true);
     }
     const prompt = ["/api/operator-attention/permissions/review", { requestId: "p", version: "v1" }];
-    expect(requests).toEqual([prompt, prompt]);
+    expect(requests).toEqual([prompt, prompt, prompt]);
   } finally {
     await client.close();
     await server.close();

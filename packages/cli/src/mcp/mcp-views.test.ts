@@ -166,4 +166,59 @@ describe("unified Scout MCP views, prompts, and resource gating", () => {
       },
     );
   });
+
+  test("view normalizes fleet radar sessions and includes live asks lifecycle in overview", async () => {
+    await withServer(
+      {
+        defaultCurrentDirectory: "/tmp",
+        env: { ...offlineEnv, OPENSCOUT_MCP_PROFILE: "default" },
+        dependencies: {
+          readSessionFleetRadar: (async () => ({
+            mode: "fleet",
+            waitingOnOperator: [
+              {
+                identity: { nodeId: "mini", harness: "claude", nativeSessionId: "sess-1" },
+                title: "Fix settling",
+                approval: "Permission · Bash",
+                activity: { state: "waiting_for_approval", lastActivityAt: 10 },
+              },
+            ],
+            workingNow: [
+              {
+                identity: { nodeId: "mac", harness: "codex", nativeSessionId: "sess-2" },
+                title: "Review PR",
+                activity: { state: "working", lastActivityAt: 20 },
+              },
+            ],
+            recentlyFinished: [],
+          })) as never,
+          listFlights: (async () => ({
+            flights: [
+              {
+                id: "flt-live-1",
+                state: "running",
+                summary: "Audit MCP views",
+                targetAgentId: "opus.local",
+                startedAt: 100,
+                metadata: { harness: "claude", title: "Audit MCP views" },
+              },
+            ],
+          })) as never,
+        },
+      },
+      async (client) => {
+        const fleet = await client.callTool({ name: "view", arguments: { preset: "radar", host: "all" } });
+        expect(fleet.isError).not.toBe(true);
+        const fleetBlocks = (fleet.structuredContent as { blocks: Array<{ type: string; data: { sessions?: unknown[] } }> }).blocks;
+        expect(fleetBlocks[0]?.data.sessions).toHaveLength(2);
+        expect((fleet.content as Array<{ text?: string }>)[0]?.text ?? "").toContain("Fix settling");
+
+        const overview = await client.callTool({ name: "view", arguments: { preset: "overview" } });
+        expect(overview.isError).not.toBe(true);
+        const asks = (overview.structuredContent as { blocks: Array<{ type: string; data: { flights?: Array<{ id: string; phase: string }> } }> }).blocks
+          .find((b) => b.type === "asks-list");
+        expect(asks?.data.flights?.[0]).toMatchObject({ id: "flt-live-1", phase: "running" });
+      },
+    );
+  });
 });

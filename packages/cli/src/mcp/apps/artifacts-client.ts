@@ -37,6 +37,14 @@ import { agentLabel, firstText, plainText, surfaceOf, unmarked, type Surface } f
 import { ARROW, coin, type CoinMark } from "./coin.ts";
 import { harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
 import { messagesPath } from "./channel-read.ts";
+import {
+  createPermissionCardController,
+  decisionListSummary,
+  permissionInboxPath,
+  renderStandardDecisionCard,
+  type DecisionCardRecord,
+} from "./permission-card.ts";
+import { reviewPermission } from "./permission-review.ts";
 import { openCardLink, workLink } from "./work-link.ts";
 
 /** Most rows a pane lists before it says how many more there are. */
@@ -62,6 +70,8 @@ type Item = {
   kind?: "msg" | "ask" | "quiet" | "step";
   /** Names the open row beside the list, when its title would repeat the body. */
   heading?: string;
+  /** When true, the body renders its own framed card without an extra aside border/heading. */
+  bare?: boolean;
   /** HTML shown while the row is open. */
   body?: () => string;
 };
@@ -98,6 +108,7 @@ class Panel extends Card {
     root.toggleAttribute("data-pane", surface !== "inline");
     scrolled.set(drawn, body()?.scrollTop ?? 0);
     super.render();
+    permCtrl?.syncEmbeds(document);
     drawn = store.state.activeTab;
     body()?.scrollTo(0, scrolled.get(drawn) ?? 0);
     if (focused) document.querySelector<HTMLElement>(`[data-go="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
@@ -109,6 +120,11 @@ const store = new ControlPlaneStore({
   canTools: () => card.can("tools"),
   callTool: (params) => card.call(params),
   onChange: () => card.render(),
+});
+const permCtrl = createPermissionCardController(card, {
+  render: () => card.render(),
+  onDecided: () => void store.load("decisions"),
+  onOpen: (url) => openCardLink(card, url),
 });
 
 const cap = () => (surface === "inline" ? ROW_CAP : PANE_CAP);
@@ -128,7 +144,7 @@ function item(row: Item): string {
   if (!row.go) return `<div class="${kind}">${inner}</div>`;
   const expands = row.open === undefined ? "" : ` aria-expanded="${row.open}"`;
   return `<button type="button" class="${kind}" data-go="${esc(row.go)}"${expands}>${inner}</button>`
-    + (row.open && row.body && surface !== "wide" ? `<div class="cp-under">${row.body()}</div>` : "");
+    + (row.open && row.body && surface !== "wide" ? `<div class="${row.bare ? "cp-under-bare" : "cp-under"}">${row.body()}</div>` : "");
 }
 
 /** Titled groups that share one row cap, then how many rows it left out. */
@@ -146,6 +162,7 @@ function groups(list: Array<[string, Item[]]>, room = cap(), beyond = 0): string
 /** The list, with the open row's detail beside it where there is room. */
 function split(list: string, open: Item | undefined): string {
   if (surface !== "wide" || !open?.body) return list;
+  if (open.bare) return `<div class="cp-split"><div>${list}</div><aside class="cp-aside-bare">${open.body()}</aside></div>`;
   return `<div class="cp-split"><div>${list}</div><aside><h2>${esc(open.heading ?? open.title)}</h2>${open.body()}</aside></div>`;
 }
 
@@ -188,15 +205,42 @@ function tile(go: string, count: number | null | undefined, label: string, urgen
 function ask(f: ControlPlaneFlight): Item {
   const agent = agentLabel(f.targetAgentId);
   const active = !f.terminal;
+  const open = store.state.overview.selectedFlightId === f.id;
+  const url = linkTo(f);
   const coinMark: CoinMark = f.phase === "waiting" ? "waiting" : f.phase === "failed" ? "failed" : active ? "working" : "done";
+  const tail = store.state.overview.tail;
+  const events = open && tail.flightId === f.id && Array.isArray(tail.data?.events) ? tail.data.events : [];
   return {
-    go: linkTo(f),
+    go: `flight:${f.id}`,
+    open,
     tone: f.phase === "waiting" ? "need" : f.phase === "failed" ? "bad" : active ? "work" : "done",
     coinHarness: f.harness ?? null,
     coinMark,
     title: firstText(f.title, f.prompt) ?? "Ask",
     meta: [agent, f.phase !== "completed" ? f.phase : harness(f.harness), f.host && !agent?.endsWith(f.host) && f.host],
     age: age(f.completedAt ?? f.startedAt),
+    body: () => {
+      const summary = plainText(f.summary ?? f.prompt);
+      const stepItems = events.slice(-5).map((ev): Item => ({
+        kind: "step",
+        tone: "off",
+        title: plainText(ev.label ?? ev.detail ?? ev.text ?? ev.kind) ?? "Event",
+        age: age(ev.timestamp),
+      }));
+      return (summary ? `<p>${esc(summary)}</p>` : "")
+        + facts([
+          ["Agent", agent],
+          ["State", plainText(f.phase) ?? (active ? "running" : "done")],
+          ["Harness", harness(f.harness)],
+          ["Host", plainText(f.host)],
+        ])
+        + (open && tail.loading && !events.length ? skeleton(2) : stepItems.length ? groups([["Recent activity", stepItems]], 5) : "")
+        + buttons(
+          f.phase === "waiting" && card.can("tools") && button(`reviewFlight:${f.id}`, "Review permission", true),
+          Boolean(f.canCancel) && active && card.can("tools") && button(`cancel:${f.id}`, "Cancel"),
+          url ? button(url, "Open work") : null,
+        );
+    },
   };
 }
 
@@ -213,12 +257,14 @@ function overview(d: OverviewPayload): string {
     age: age(s.createdAt),
   }));
   const inline = surface === "inline";
-  return `<div class="cp-tiles">${tile("tab:radar", a?.needsYou, "Needs you", true)}${tile("tab:radar", a?.working, "Working")}${
+  const selectedAsk = asks.find((i) => i.open);
+  const listHtml = `<div class="cp-tiles">${tile("tab:radar", a?.needsYou, "Needs you", true)}${tile("tab:radar", a?.working, "Working")}${
     tile("tab:decisions", a?.decisions, "Decisions", true)}${
     tile(`board:${b && !b.ready && b.blocked ? "blocked" : "ready"}`, b?.ready, "Ready", false, b?.blocked ? `${b.blocked.toLocaleString()} blocked` : "")}</div>`
     + (asks.length + shows.length
       ? `<div class="cp-cols"><div>${groups([["Asks", asks]], inline ? 3 : 10)}</div><div>${groups([["Previews", shows]], inline ? 2 : 10)}</div></div>`
       : empty("Nothing new.", "No recent asks or previews."));
+  return split(listHtml, selectedAsk);
 }
 
 // ── Board ─────────────────────────────────────────────────────────────
@@ -371,29 +417,28 @@ function hosts(d: RadarSnapshotPayload): string {
 // ── Decisions ─────────────────────────────────────────────────────────
 
 function decisionItem(v: DecisionItem, open: boolean): Item {
-  const c = v.card;
-  const asked = c?.question ?? v.plain?.question ?? c?.action?.summary ?? "A decision is waiting.";
-  // The first paragraph is the question; the rest is context for whoever opens it.
-  const [first = "", ...rest] = asked.trim().split(/\n\s*\n/);
   const settled = !isOpenDecision(v);
-  const options = c?.kind === "permission" && c.answers
-    ? c.answers.map((o) => ({ label: o.label ?? o.kind, result: "" }))
-    : c?.options?.length ? c.options : (v.plain?.options ?? []).map((label) => ({ label, result: "" }));
-  const context = [...rest, v.plain?.because ?? c?.reason].map(plainText).filter(Boolean);
-  const answer = plainText(v.answer?.text ?? v.answer?.answer);
+  const summary = decisionListSummary(v);
+  const openUrl = card.page(permissionInboxPath(v));
   return {
     go: settled ? undefined : `decide:${v.id}`,
     open: settled ? undefined : open,
+    bare: true,
     kind: settled ? "quiet" : "ask",
     tone: settled ? "idle" : "need",
-    title: plainText(first) ?? "A decision is waiting.",
+    title: summary.title,
     meta: settled
-      ? [answer ?? v.state, v.answer?.by === "default" && "default"]
-      : [agentLabel(v.askedBy), !open && options.length ? plural(options.length, "option") : null],
+      ? [summary.where, summary.answer ?? v.state, v.answer?.by === "default" && "default"]
+      : [summary.where ?? agentLabel(v.askedBy), summary.reason, !open && summary.optionCount ? plural(summary.optionCount, "option") : null],
     age: age(v.answer?.at ?? v.createdAt),
-    body: () => context.map((text) => `<p>${esc(text)}</p>`).join("")
-      + (options.length ? `<ol class="c-opts">${options.map((o) => `<li><b>${esc(plainText(o.label))}</b>${o.result ? `<span>${esc(plainText(o.result))}</span>` : ""}</li>`).join("")}</ol>` : "")
-      + buttons(card.can("message") && button(`discuss:${v.id}`, "Discuss")),
+    body: () => renderStandardDecisionCard(v, {
+      expanded: permCtrl.expandedIds.has(v.id),
+      status: permCtrl.statusById.get(v.id) ?? null,
+      canMessage: card.can("message"),
+      canTools: card.can("tools"),
+      openUrl: card.linkable(openUrl) ? openUrl : null,
+      embedOrigin: card.web,
+    }),
   };
 }
 
@@ -555,6 +600,23 @@ const verbs: Record<string, (arg: string) => unknown> = {
   peek: (arg) => store.peekSession(arg.slice(0, arg.lastIndexOf("|")), arg.slice(arg.lastIndexOf("|") + 1) || null),
   again: () => store.load("peek"),
   decide: (id) => store.selectDecision(id),
+  flight: (id) => store.selectFlight(id),
+  reviewFlight: async (id) => {
+    said = "Opening Scout confirmation…";
+    card.render();
+    said = await reviewPermission(card, { flightId: id });
+    card.render();
+  },
+  cancel: async (id) => {
+    said = "Cancelling…";
+    card.render();
+    try {
+      const res = await card.call({ name: "scout_flight_cancel", arguments: { flightId: id } });
+      said = res.isError ? "Could not cancel." : "Cancel requested.";
+    } catch { said = "Could not cancel."; }
+    card.render();
+    void store.load("overview", { silent: true });
+  },
   view: (view) => {
     openMessage = null;
     return store.setRoomsView(view as RoomsView);
@@ -577,12 +639,15 @@ function go(target: string): void {
 }
 
 function closeDetail(): void {
-  const { board: b, decisions: d } = store.state;
-  openMessage = b.selectedWorkId = d.selectedId = null;
+  const { overview: o, board: b, decisions: d } = store.state;
+  openMessage = o.selectedFlightId = b.selectedWorkId = d.selectedId = null;
   store.clearPeek();
 }
 
 document.addEventListener("click", (event) => {
+  const decisionsData = store.state.decisions.data;
+  const decisionRecords: DecisionCardRecord[] = decisionsData?.decisions ?? (decisionsData?.decision ? [decisionsData.decision] : []);
+  if (permCtrl.handleClick(event.target as HTMLElement | null, decisionRecords)) return;
   const target = (event.target as HTMLElement | null)?.closest<HTMLElement>("button[data-go]");
   if (target) go(target.dataset.go!);
 });
@@ -601,9 +666,40 @@ document.addEventListener("keydown", (event) => {
 addEventListener("resize", () => {
   if (measure(card) !== surface) card.render();
 });
-// A pane left open catches up when the reader comes back to it.
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let pollCount = 0;
+
+function schedulePoll(): void {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  if (document.hidden || !card.can("tools")) return;
+  const delay = store.hasActiveWork() ? 4_000 : 15_000;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    if (document.hidden || !card.can("tools")) return;
+    const active = store.state.activeTab;
+    pollCount += 1;
+    await store.load(active, { silent: true });
+    if (active === "overview" && store.state.overview.selectedFlightId) {
+      await store.load("tail", { silent: true });
+    } else if (active !== "overview" && pollCount % 2 === 0) {
+      await store.load("overview", { silent: true });
+    }
+    schedulePoll();
+  }, delay);
+}
+
+// A pane left open catches up when the reader comes back to it, and polls live while visible.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) void store.ensureTabLoaded(store.state.activeTab, false);
+  if (document.hidden) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  } else {
+    void store.load(store.state.activeTab, { silent: true }).finally(schedulePoll);
+  }
 });
 
-card.start({ result: (result: CallToolResult) => store.hydrateInitialResult(result) });
+card.start({
+  result: (result: CallToolResult) => {
+    store.hydrateInitialResult(result);
+    schedulePoll();
+  },
+});

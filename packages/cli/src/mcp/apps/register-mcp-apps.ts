@@ -191,7 +191,7 @@ export function registerScoutMcpAppSurfaces(
       return readWorkPage(ctx.brokerRequest, input);
     },
     frameDomains: extraFrameDomains,
-    reviewPermission: async ({ sessionId, flightId }) => {
+    reviewPermission: async ({ sessionId, flightId, requestId }) => {
       // A local stdio bridge has a session scope. Like openCardPage it can
       // request presentation, while decisions stay outside the MCP server.
       if (ctx.remotePrincipal || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
@@ -201,10 +201,15 @@ export function registerScoutMcpAppSurfaces(
       const flight = flightId ? await ctx.deps.getFlight(ctx.deps.resolveBrokerUrl(), flightId) : null;
       const pinned = flightPermissionRequest(flight);
       if (flightId && (!pinned?.version || pinned.auth)) return false;
-      const query = pinned ? "?id=" + encodeURIComponent(pinned.requestId) : "?sessionId=" + encodeURIComponent(sessionId!);
+      const query = pinned
+        ? "?id=" + encodeURIComponent(pinned.requestId)
+        : requestId
+          ? "?id=" + encodeURIComponent(requestId)
+          : "?sessionId=" + encodeURIComponent(sessionId!);
       const { permissions } = await ctx.brokerRequest<{ permissions: Pending[] }>("/v1/permissions/pending" + query);
       const current = permissions[0];
       if (permissions.length !== 1 || !current?.id || !current.version || current.auth) return false;
+      if (requestId && current.id !== requestId) return false;
       if (pinned && (current.id !== pinned.requestId || current.version !== pinned.version || current.flightId !== flightId)) return false;
       const response = await fetch(new URL("/api/operator-attention/permissions/review", web), {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(12_000),
@@ -621,6 +626,23 @@ export function registerScoutMcpAppSurfaces(
     listRecentFlights: async (limit) => {
       const brokerUrl = ctx.deps.resolveBrokerUrl();
       const broker = await loadScoutBrokerContext(brokerUrl).catch(() => null);
+      if (!broker && ctx.deps.listFlights) {
+        const listed = await ctx.deps.listFlights(brokerUrl, { limit }).catch(() => null);
+        if (listed?.flights?.length) {
+          return listed.flights.slice(0, limit).map((flight) => ({
+            id: flight.id,
+            invocationId: flight.invocationId,
+            targetAgentId: flight.targetAgentId,
+            state: flight.state,
+            summary: flight.summary,
+            output: flight.output,
+            error: flight.error,
+            startedAt: flight.startedAt,
+            completedAt: flight.completedAt,
+            metadata: flight.metadata,
+          }));
+        }
+      }
       const flightsMap = broker?.snapshot?.flights ?? {};
       const agentsMap = (broker?.snapshot?.agents ?? {}) as unknown as Record<string, Record<string, unknown>>;
       const endpointsList = Object.values((broker?.snapshot?.endpoints ?? {}) as unknown as Record<string, Record<string, unknown>>);

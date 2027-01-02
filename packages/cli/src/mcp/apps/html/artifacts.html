@@ -47,9 +47,6 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-tab{font:inherit;font-size:12px;border:0;background:transparent;color:var(--c-muted);padding:3px 9px;border-radius:5px;cursor:pointer;white-space:nowrap}
 .c-tab[aria-pressed="true"]{background:var(--c-bg);color:var(--c-ink);font-weight:500;box-shadow:0 0 0 1px var(--c-line2)}
 .c-tab b{font-weight:500;font-size:11px;color:var(--c-muted);margin-left:4px}
-.c-opts{margin:8px 0 0;padding-left:20px;color:var(--c-muted);font-size:12px}
-.c-opts li{margin:3px 0;overflow-wrap:anywhere}
-.c-opts b{color:var(--c-ink);font-weight:500}
 .c-empty{font-size:12px;color:var(--c-muted);padding:8px 2px 2px;overflow-wrap:anywhere}
 .c-empty b{font-size:13px;color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
 .c-cmd{font:12px var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
@@ -145,9 +142,6 @@ html:not([data-view=wide]) .cp-row[aria-expanded=true] .cp-t{display:block;white
 .cp p.cp-gap{margin:8px 0 0;white-space:pre-line}
 .cp .c-kv{margin:4px 0 0;line-height:18px}
 .cp .c-kv dd{white-space:pre-line}
-.cp .c-opts{margin:6px 0 0;padding-left:18px;line-height:18px}
-.cp .c-opts li{margin:0 0 6px}
-.cp .c-opts li span{display:block}
 .cp-acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .cp .c-ft{flex:none}
 .cp .c-more{margin:0;padding:6px 0 0}
@@ -172,10 +166,72 @@ html:not([data-view=wide]) .cp-row[aria-expanded=true] .cp-t{display:block;white
 [data-view=wide] .cp-split{display:grid;grid-template-columns:minmax(0,1fr) minmax(360px,420px);gap:32px;align-items:start}
 [data-view=wide] .cp-row[aria-expanded=true]{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover)}
 .cp aside{position:sticky;top:12px;max-height:calc(100vh - 130px);overflow-y:auto;margin-top:12px;padding:14px 16px 16px;border:1px solid var(--c-line2);border-radius:var(--br)}
+.cp aside.cp-aside-bare{padding:0;border:0;background:none}
+.cp-under-bare{padding:4px 0 8px}
 .cp aside h2{margin:0 0 8px;font-size:14px;line-height:20px;font-weight:600;overflow-wrap:anywhere}
 @media (max-width:460px){.cp-nav{order:1;width:100%;margin:0 -7px -1px}.cp-row{align-items:start;padding:5px 0}.cp-main{flex-direction:column;gap:0}.cp-m{margin-left:0;max-width:none}.cp-row .l-coin{margin-top:1px}.cp-row .c-dot{margin-top:6px}}
 @media (prefers-reduced-motion:no-preference){.cp-icon[aria-busy=true] svg{animation:cp-turn .9s linear infinite}@keyframes cp-turn{to{transform:rotate(1turn)}}}
-@media (pointer:coarse){.cp-row{padding:8px 0}.cp-icon{width:36px;height:36px}}</style>
+@media (pointer:coarse){.cp-row{padding:8px 0}.cp-icon{width:36px;height:36px}}
+.sp-wrap{position:relative;min-width:0}
+.sp-wrap[data-live="1"]>.sp-card{display:none}
+.sp-embed{display:none;width:100%;border:0;border-radius:7px;background:transparent}
+.sp-wrap[data-live="1"]>.sp-embed{display:block}
+.sp-card{display:flex;flex-direction:column;min-width:0;border:1px solid color-mix(in srgb,var(--c-warn) 46%,var(--c-line));border-radius:7px;background:var(--c-bg);overflow:hidden;font-size:12.5px}
+.sp-card[data-settled="1"]{border-color:var(--c-line)}
+.sp-card[data-kind="decision"]{border-color:var(--c-line2)}
+.sp-head{display:flex;align-items:center;gap:6px;min-width:0;padding:6px 10px;border-bottom:1px solid color-mix(in srgb,var(--c-warn) 28%,var(--c-line));background:color-mix(in srgb,var(--c-warn) 9%,var(--c-bg))}
+.sp-card[data-settled="1"] .sp-head,.sp-card[data-kind="decision"] .sp-head{border-bottom-color:var(--c-line);background:color-mix(in srgb,var(--c-ink) 3%,var(--c-bg))}
+.sp-dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--c-warn)}
+.sp-card[data-settled="1"] .sp-dot{background:var(--c-ok)}
+.sp-card[data-kind="decision"] .sp-dot{background:var(--c-ink);opacity:.65}
+.sp-label{flex:none;color:var(--c-warn);font:600 11px/1.2 var(--mono);white-space:nowrap}
+.sp-card[data-settled="1"] .sp-label,.sp-card[data-kind="decision"] .sp-label{color:var(--c-muted)}
+.sp-reason{flex:1 1 auto;min-width:0;overflow:hidden;color:var(--c-ink);font:500 12px/1.3 var(--sans);text-overflow:ellipsis;white-space:nowrap}
+.sp-where{flex:0 1 auto;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--c-muted);font-size:11px}
+.sp-body{display:flex;flex-direction:column;gap:6px;padding:7px 10px;min-width:0}
+.sp-ctx{font-size:11.5px;line-height:1.45;color:var(--c-muted);overflow-wrap:anywhere}
+.sp-cmd{display:grid;min-width:0;margin:0;overflow:hidden;border:1px solid var(--c-line);border-radius:5px;background:color-mix(in srgb,var(--c-ink) 3%,transparent)}
+.sp-cmd-hd{display:flex;align-items:center;gap:6px;height:22px;padding:0 4px 0 8px;border-bottom:1px solid var(--c-line);font:11px/1 var(--mono);color:var(--c-muted)}
+.sp-cmd-cwd{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp-cmd-copy,.sp-cmd-more{flex:none;padding:1px 6px;border:0;border-radius:4px;background:none;color:var(--c-muted);font:11px/18px var(--sans);cursor:pointer}
+.sp-cmd-copy:hover,.sp-cmd-more:hover{color:var(--c-ink);background:var(--c-hover)}
+.sp-cmd-more{justify-self:start;margin:0 0 4px 4px}
+.sp-cmd-body{margin:0;padding:6px 8px;max-height:190px;overflow:auto;font:11.5px/1.5 var(--mono);color:color-mix(in srgb,var(--c-ink) 86%,var(--c-muted));white-space:pre-wrap;overflow-wrap:anywhere;scrollbar-width:thin}
+.sp-cmd-body code{font:inherit}
+.sp-line{display:block;min-height:1.5em}
+.sp-cmd[data-shell="1"] .sp-line:first-child::before{content:"$ ";color:var(--c-muted);user-select:none}
+.sp-line[data-doc="1"]{margin-inline:-8px;padding-inline:16px 8px;background:color-mix(in srgb,var(--c-ink) 4%,transparent);color:var(--c-muted)}
+.sp-t[data-k="prog"]{color:var(--c-ink);font-weight:600}
+.sp-t[data-k="flag"]{color:color-mix(in srgb,var(--c-warn) 78%,var(--c-muted))}
+.sp-t[data-k="str"]{color:color-mix(in srgb,#3b82f6 80%,var(--c-ink))}
+.sp-t[data-k="var"]{color:color-mix(in srgb,var(--c-ok) 80%,var(--c-ink))}
+.sp-t[data-k="op"]{color:var(--c-muted)}
+.sp-fields{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 8px;margin:0;padding:6px 8px;font:11.5px/1.45 var(--mono)}
+.sp-fields dt{color:var(--c-muted)}
+.sp-fields dd{margin:0;color:var(--c-ink);overflow-wrap:anywhere}
+.sp-scope,.sp-ans span{font-size:11px;color:var(--c-muted)}
+.sp-ans{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--c-ink)}
+.sp-bar{display:flex;flex-direction:column;gap:5px;padding:6px 10px;border-top:1px solid var(--c-line);background:color-mix(in srgb,var(--c-ink) 2.5%,transparent)}
+.sp-acts{display:flex;flex-wrap:wrap;align-items:center;gap:5px 6px}
+.sp-acts[data-stack="1"]{display:grid;grid-template-columns:minmax(0,1fr);gap:4px}
+.sp-btn,.sp-deny{display:inline-flex;align-items:center;gap:6px;min-height:26px;padding:3px 9px;border-radius:5px;font:500 12px/1.25 var(--sans);text-align:left;cursor:pointer;max-width:100%}
+.sp-acts[data-stack="1"] :is(.sp-btn,.sp-deny){width:100%;padding:4px 8px}
+.sp-btn{border:1px solid var(--c-line2);background:transparent;color:var(--c-ink)}
+.sp-btn:hover:not(:disabled){background:var(--c-hover)}
+.sp-btn[data-pri="1"]{border-color:color-mix(in srgb,var(--c-warn) 55%,var(--c-line));background:color-mix(in srgb,var(--c-warn) 11%,transparent);color:var(--c-warn)}
+.sp-btn[data-pri="1"]:hover:not(:disabled){background:color-mix(in srgb,var(--c-warn) 18%,transparent)}
+.sp-card[data-kind="decision"] .sp-btn[data-pri="1"]{border-color:transparent;background:var(--c-ink);color:var(--c-bg)}
+.sp-deny{border:1px solid transparent;background:transparent;color:var(--c-muted)}
+.sp-acts[data-stack="1"] .sp-deny{border-color:var(--c-line)}
+.sp-deny:hover:not(:disabled){color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 8%,transparent)}
+.sp-opt-txt{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
+.sp-opt-sub{font-size:11px;font-weight:400;color:var(--c-muted);overflow-wrap:anywhere}
+.sp-kbd{flex:none;display:inline-grid;place-items:center;min-width:16px;height:16px;padding:0 4px;border:1px solid var(--c-line2);border-radius:3px;font:500 10px/1 var(--mono);color:var(--c-muted)}
+.sp-btn[data-pri="1"] .sp-kbd{border-color:color-mix(in srgb,currentColor 32%,transparent);color:currentColor}
+.sp-meta-row{display:flex;align-items:center;gap:10px;min-height:18px;font-size:11px;color:var(--c-muted)}
+.sp-status{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp-link{flex:none;padding:0;border:0;background:none;color:var(--c-muted);font:11px/1.2 var(--sans);cursor:pointer;white-space:nowrap}
+.sp-link:hover{color:var(--c-ink);text-decoration:underline}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -779,7 +835,7 @@ function sessionRef(session, nodeId) {
 class ControlPlaneStore {
 	transport;
 	state;
-	seq = { overview: 0, board: 0, radar: 0, peek: 0, decisions: 0, rooms: 0 };
+	seq = { overview: 0, board: 0, radar: 0, peek: 0, decisions: 0, rooms: 0, tail: 0 };
 	seen = new Map;
 	now;
 	constructor(transport) {
@@ -787,7 +843,7 @@ class ControlPlaneStore {
 		this.now = transport.now ?? (() => Date.now());
 		this.state = {
 			activeTab: "overview",
-			overview: emptySlice(),
+			overview: { ...emptySlice(), selectedFlightId: null, tail: { ...emptySlice(), flightId: null } },
 			board: { ...emptySlice(), filter: "ready", boardId: null, selectedWorkId: null },
 			radar: { ...emptySlice(), mode: "local", selectedRef: null, peek: { ...emptySlice(), ref: null, host: null } },
 			decisions: { ...emptySlice(), selectedId: null },
@@ -885,19 +941,46 @@ class ControlPlaneStore {
 		this.state.decisions.selectedId = this.state.decisions.selectedId === id ? null : id;
 		this.transport.onChange();
 	}
+	async selectFlight(flightId) {
+		const next = this.state.overview.selectedFlightId === flightId ? null : flightId;
+		this.state.overview.selectedFlightId = next;
+		this.state.overview.tail = { ...emptySlice(), flightId: next };
+		if (!next) {
+			this.seq.tail += 1;
+			this.transport.onChange();
+			return;
+		}
+		this.recall("tail");
+		if (!this.transport.canTools())
+			this.transport.onChange();
+		await this.load("tail");
+	}
+	hasActiveWork() {
+		const ov = this.state.overview.data;
+		if ((ov?.attention?.working ?? 0) > 0 || (ov?.attention?.needsYou ?? 0) > 0 || (ov?.attention?.decisions ?? 0) > 0) return true;
+		if (ov?.flights?.some((f) => !f.terminal)) return true;
+		const decs = this.state.decisions.data;
+		if (decs && (decs.decisions ?? (decs.decision ? [decs.decision] : [])).some(isOpenDecision)) return true;
+		const rad = this.state.radar.data;
+		if (rad && radarSessions(rad).some((s) => s.activity?.state === "working" || s.activity?.state === "waiting_for_approval" || Boolean(s.approval))) return true;
+		return false;
+	}
 	async setRoomsView(view) {
 		this.state.rooms.view = view;
 		this.recall("rooms");
 		await this.load("rooms");
 	}
-	async load(name) {
+	async load(name, options) {
 		if (!this.transport.canTools()) return;
+		const silent = options?.silent === true;
 		const token = ++this.seq[name];
 		const slice = this.slice(name);
-		const failed = `Could not read ${name === "peek" ? "this session" : name}.`;
+		const failed = `Could not read ${name === "peek" ? "this session" : name === "tail" ? "this ask" : name}.`;
 		let error = null;
-		slice.loading = true;
-		this.transport.onChange();
+		if (!silent) {
+			slice.loading = true;
+			this.transport.onChange();
+		}
 		try {
 			const result = await this.transport.callTool(this.request(name));
 			if (token !== this.seq[name]) return;
@@ -915,13 +998,17 @@ class ControlPlaneStore {
 		this.transport.onChange();
 	}
 	slice(name) {
-		return name === "peek" ? this.state.radar.peek : this.state[name];
+		if (name === "peek") return this.state.radar.peek;
+		if (name === "tail") return this.state.overview.tail;
+		return this.state[name];
 	}
 	request(name) {
-		const { board, radar, rooms } = this.state;
+		const { overview, board, radar, rooms } = this.state;
 		switch (name) {
 			case "overview":
 				return { name: "artifact_view", arguments: {} };
+			case "tail":
+				return { name: "scout_flight_tail", arguments: { flightId: overview.tail.flightId, limit: 8 } };
 			case "board":
 				return {
 					name: "scout_board_snapshot",
@@ -1041,6 +1128,13 @@ function messagesPath(senderId) {
 	const id = typeof senderId === "string" ? senderId.trim() : "";
 	return id && id !== "." && id !== ".." ? `/messages/agent/${encodeURIComponent(id)}` : "/messages";
 }
+async function reviewPermission(card, target) {
+	try {
+		const result = await card.call({ name: "scout_permission_review", arguments: target });
+		if (!result.isError && result.structuredContent?.opened === true) return "Confirmation requested. Check the action in the system prompt.";
+	} catch {}
+	return "Couldn’t confirm a single local request. Refresh or open Scout to check.";
+}
 function workLink(data) {
 	for (const value of [data.workUrl, data.followUrl]) {
 		if (!value) continue;
@@ -1098,6 +1192,308 @@ async function openCardLink(card, value) {
 	card.linkFallback = result === "opened" ? null : url.href;
 	card.render();
 }
+var FOLD = 5;
+var SHELL_RE = /^(?:bash|shell|run_command|terminal|sh|zsh)$/i;
+var NATIVE_RE = /^native:([a-z0-9_-]+):[0-9a-f-]{8,}$/i;
+var EMBED_PREFIX = "scout:permission-embed:";
+var str = (v) => typeof v === "string" && v.trim() ? v.trim() : null;
+var isOpenDecisionRecord = (v) => v.state === "open" || v.state === "needs_material";
+var isPermissionRecord = (v) => v.card?.kind === "permission";
+function cleanAskedBy(raw) {
+	const s = str(raw);
+	if (!s) return null;
+	return NATIVE_RE.exec(s)?.[1] ?? s.replace(/\.[^.]+$/, "").replace(/^agent\./, "");
+}
+function formatDecisionWhere(v) {
+	const w = v.card?.where;
+	if (typeof w === "string" && w.trim())
+		return { label: w.trim(), project: null };
+	if (w && typeof w === "object") {
+		const project = str(w.project);
+		const parts = [str(w.session), str(w.harness), !str(w.session) ? project : null, str(w.host)].filter((p) => Boolean(p)).filter((p, i, a) => a.indexOf(p) === i);
+		return { label: parts.join(" · ") || cleanAskedBy(v.askedBy), project };
+	}
+	return { label: cleanAskedBy(v.askedBy), project: null };
+}
+function normalizeDecisionOptions(v) {
+	const c = v.card;
+	if (c?.kind === "permission" && Array.isArray(c.answers) && c.answers.length) {
+		const raw = c.answers.slice(0, 6);
+		const stacked = raw.length >= 4 || raw.some((a) => (str(a.label)?.length ?? 0) > 22 || Boolean(a.grants?.length));
+		return raw.map((a, i) => {
+			const rk = str(a.kind);
+			const kind = rk === "deny" ? "deny" : rk === "allow_always" ? "allow_always" : rk === "allow_once" ? "allow_once" : "choice";
+			const label = str(a.label) ?? (kind === "allow_once" ? "Allow once" : kind === "allow_always" ? "Allow always" : kind === "deny" ? "Deny" : `Option ${i + 1}`);
+			const sub = Array.isArray(a.grants) && a.grants.length ? `Grants ${a.grants.slice(0, 2).join(", ")}` : null;
+			const kbd = stacked ? String(i + 1) : kind === "allow_once" ? "Y" : kind === "allow_always" ? "A" : kind === "deny" ? "N" : String(i + 1);
+			return { key: rk ?? String(i + 1), label, sub, kind, primary: kind === "allow_once" || i === 0 && kind !== "deny", kbd };
+		});
+	}
+	if (Array.isArray(c?.options) && c.options.length) {
+		return c.options.slice(0, 6).map((o, i) => ({
+			key: str(o.key) ?? String(i + 1),
+			label: str(o.label) ?? str(o.key) ?? `Option ${i + 1}`,
+			sub: str(o.result),
+			kind: "choice",
+			primary: i === 0,
+			kbd: str(o.key) ?? String(i + 1)
+		}));
+	}
+	return (v.plain?.options ?? []).filter((o) => typeof o === "string" && o.trim()).slice(0, 6).map((label, i) => ({
+		key: String(i + 1),
+		label: label.trim(),
+		sub: null,
+		kind: "choice",
+		primary: i === 0,
+		kbd: String(i + 1)
+	}));
+}
+function decisionListSummary(v) {
+	const c = v.card;
+	const { label: where } = formatDecisionWhere(v);
+	const reason = str(v.plain?.because) ?? str(c?.reason);
+	const answer = str(v.answer?.text) ?? str(v.answer?.answer);
+	const optionCount = normalizeDecisionOptions(v).length;
+	if (c?.kind === "permission") {
+		const tool = str(c.action?.tool);
+		const cmd = str(c.action?.command);
+		const target = str(c.action?.target);
+		const first = cmd ? cmd.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#")) ?? cmd.trim() : null;
+		const clip = first && first.length > 72 ? `${first.slice(0, 71)}…` : first;
+		const detail = clip ?? target ?? reason ?? str(c.action?.summary) ?? str(c.question) ?? "Permission request";
+		const title = tool && !detail.toLowerCase().startsWith(tool.toLowerCase()) ? `${tool} · ${detail}` : detail;
+		return { title, where, reason: clip || target ? reason : null, answer, optionCount };
+	}
+	const asked = str(c?.question) ?? str(v.plain?.question) ?? str(c?.action?.summary) ?? "Decision waiting";
+	return { title: asked.split(/\n\s*\n/)[0]?.trim() || asked, where, reason, answer, optionCount };
+}
+function tokenizeShell(line, progFirst) {
+	let seen = !progFirst;
+	return line.split(/(\s+)/).map((p) => {
+		if (!p || /^\s+$/.test(p)) return esc(p);
+		if (/^(?:&&|\|\||\||;|>|>>|<|<<-?'?[\w-]+'?|2>&1)$/.test(p)) {
+			seen = false;
+			return `<span class="sp-t" data-k="op">${esc(p)}</span>`;
+		}
+		if (/^['"].*['"]$/.test(p))
+			return `<span class="sp-t" data-k="str">${esc(p)}</span>`;
+		if (/^\$[A-Za-z_]\w*$|^[A-Za-z_]\w*=/.test(p))
+			return `<span class="sp-t" data-k="var">${esc(p)}</span>`;
+		if (/^--?[\w-]+/.test(p))
+			return `<span class="sp-t" data-k="flag">${esc(p)}</span>`;
+		if (!seen) {
+			seen = true;
+			return `<span class="sp-t" data-k="prog">${esc(p)}</span>`;
+		}
+		return esc(p);
+	}).join("");
+}
+function renderCommand(id, action, project, expanded) {
+	const tool = str(action.tool);
+	const cmd = str(action.command);
+	const target = str(action.target);
+	const fields = Array.isArray(action.fields) ? action.fields.filter((f) => str(f.key) && str(f.value)) : [];
+	const text = cmd ?? target;
+	if (!text && !fields.length) return "";
+	const shell = Boolean(cmd && (tool ? SHELL_RE.test(tool) : /(?:&&|\|\||\||<<|\b(?:python3?|bun|npm|git|sed|cat|rm|mv|cp|curl)\b)/.test(cmd)));
+	const rawLines = text ? text.split(/\r?\n/) : [];
+	const hasMore = rawLines.length > FOLD;
+	const shown = hasMore && !expanded ? rawLines.slice(0, FOLD) : rawLines;
+	let docEnd = null;
+	const body = shown.map((line, i) => {
+		if (docEnd !== null) {
+			if (line.trim() === docEnd)
+				docEnd = null;
+			return `<span class="sp-line" data-doc="1">${esc(line)}</span>`;
+		}
+		const hd = /<<-?\s*['"]?([A-Za-z_][\w-]*)['"]?/.exec(line);
+		if (hd)
+			docEnd = hd[1];
+		return `<span class="sp-line">${shell ? tokenizeShell(line, i === 0) : esc(line)}</span>`;
+	}).join("");
+	return `<figure class="sp-cmd" data-shell="${shell ? "1" : "0"}"><figcaption class="sp-cmd-hd"><span class="sp-cmd-cwd">${esc(project ?? tool ?? (shell ? "shell" : "action"))}</span>` + (text ? `<button type="button" class="sp-cmd-copy" data-sp-copy="${esc(id)}" aria-label="Copy command">Copy</button>` : "") + `</figcaption>` + (text ? `<pre class="sp-cmd-body" tabindex="0"><code>${body}</code></pre>` : "") + (hasMore ? `<button type="button" class="sp-cmd-more" data-sp-more="${esc(id)}" aria-expanded="${expanded}">${expanded ? "Show less" : `Show all (${rawLines.length} lines)`}</button>` : "") + (fields.length ? `<dl class="sp-fields">${fields.slice(0, 6).map((f) => `<dt>${esc(f.key)}</dt><dd>${esc(f.value)}</dd>`).join("")}</dl>` : "") + `</figure>`;
+}
+function isLoopbackWebOrigin(origin) {
+	if (!origin) return false;
+	try {
+		const u = new URL(origin);
+		return (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]");
+	} catch {
+		return false;
+	}
+}
+var permissionInboxPath = (v) => `/inbox?request=${encodeURIComponent(isPermissionRecord(v) && !v.id.startsWith("permission:") ? `permission:${v.id}` : v.id)}`;
+function renderStandardDecisionCard(v, opts = {}) {
+	const c = v.card;
+	const settled = !isOpenDecisionRecord(v);
+	const perm = isPermissionRecord(v);
+	const { label: where, project } = formatDecisionWhere(v);
+	const tool = str(c?.action?.tool);
+	const reason = str(v.plain?.because) ?? str(c?.reason);
+	const question = str(c?.question) ?? str(v.plain?.question) ?? str(c?.action?.summary) ?? "Decision waiting";
+	const scope = str(c?.scope);
+	const choices = normalizeDecisionOptions(v);
+	const stack = choices.length >= 4 || choices.some((o) => o.label.length > 22 || Boolean(o.sub));
+	const answerSaid = str(v.answer?.text) ?? str(v.answer?.answer);
+	const headText = perm ? reason ?? str(c?.action?.summary) ?? question : question;
+	const timeText = settled ? v.state ?? "settled" : age(v.createdAt);
+	let body = "";
+	if (perm && c?.action) {
+		body += renderCommand(v.id, c.action, project, Boolean(opts.expanded));
+		if (scope && !settled)
+			body += `<div class="sp-scope">${esc(scope)}</div>`;
+	} else if (reason) {
+		body += `<div class="sp-ctx">${esc(reason)}</div>`;
+	}
+	if (settled) {
+		const meta = [v.answer?.by === "default" ? "default" : null, typeof v.answer?.at === "number" ? `${age(v.answer.at)} ago` : null].filter(Boolean).join(" · ");
+		body += `<div class="sp-ans"><b>${esc(answerSaid ?? v.state ?? "Settled")}</b>${meta ? `<span>${esc(meta)}</span>` : ""}</div>`;
+	}
+	let bar = "";
+	if (!settled) {
+		const buttons = choices.map((o) => {
+			const kbd = o.kbd ? `<kbd class="sp-kbd">${esc(o.kbd)}</kbd>` : "";
+			const txt = o.sub ? `<span class="sp-opt-txt"><span>${esc(o.label)}</span><span class="sp-opt-sub">${esc(o.sub)}</span></span>` : `<span>${esc(o.label)}</span>`;
+			const attr = perm ? `data-sp-review="${esc(v.id)}"` : `data-sp-pick="${esc(v.id)}"`;
+			return `<button type="button" class="${o.kind === "deny" ? "sp-deny" : "sp-btn"}"${o.primary ? ` data-pri="1"` : ""} ${attr} data-sp-choice="${esc(o.label)}">${stack ? `${kbd}${txt}` : `${txt}${kbd}`}</button>`;
+		}).join("");
+		const links = [
+			opts.canMessage ? `<button type="button" class="sp-link" data-sp-discuss="${esc(v.id)}">Discuss</button>` : "",
+			opts.openUrl ? `<button type="button" class="sp-link" data-sp-open="${esc(opts.openUrl)}">Open in Scout</button>` : ""
+		].filter(Boolean).join("");
+		bar = `<div class="sp-bar">${buttons ? `<div class="sp-acts"${stack ? ` data-stack="1"` : ""} role="group" aria-label="${perm ? "Permission choices" : "Decision choices"}">${buttons}</div>` : ""}${opts.status || links ? `<div class="sp-meta-row"><span class="sp-status" role="status">${esc(opts.status ?? "")}</span>${links}</div>` : ""}</div>`;
+	} else if (opts.openUrl) {
+		bar = `<div class="sp-bar"><div class="sp-meta-row"><span class="sp-status"></span><button type="button" class="sp-link" data-sp-open="${esc(opts.openUrl)}">Open in Scout</button></div></div>`;
+	}
+	const cardHtml = `<section class="sp-card" data-kind="${perm ? "permission" : "decision"}" data-settled="${settled ? "1" : "0"}" data-sp-id="${esc(v.id)}">` + `<header class="sp-head"><span class="sp-dot" aria-hidden="true"></span><span class="sp-label">${esc(perm ? `Permission${tool ? ` · ${tool}` : ""}` : "Decision")}</span>` + `<span class="sp-reason" title="${esc(headText)}">${esc(headText)}</span>` + (where ? `<span class="sp-where" title="${esc(where)}">${esc(where)}</span>` : "") + (timeText ? `<span class="sp-where">${esc(timeText)}</span>` : "") + `</header>${body ? `<div class="sp-body">${body}</div>` : ""}${bar}</section>`;
+	const canEmbed = !settled && perm && isLoopbackWebOrigin(opts.embedOrigin);
+	return `<div class="sp-wrap"${canEmbed ? ` data-sp-embed-id="${esc(v.id)}" data-sp-embed-origin="${esc(opts.embedOrigin)}"` : ""}>${cardHtml}</div>`;
+}
+function createPermissionCardController(card, callbacks) {
+	const expandedIds = new Set;
+	const statusById = new Map;
+	let listening = false;
+	function ensureListener() {
+		if (listening || typeof window === "undefined") return;
+		listening = true;
+		window.addEventListener("message", (ev) => {
+			const d = ev.data;
+			if (!d || typeof d.type !== "string" || !d.type.startsWith(EMBED_PREFIX) || typeof d.id !== "string" || !d.id) return;
+			for (const wrap of document.querySelectorAll(`.sp-wrap[data-sp-embed-id="${CSS.escape(d.id)}"]`)) {
+				if (wrap.dataset.spEmbedOrigin !== ev.origin) continue;
+				const frame = wrap.querySelector("iframe.sp-embed");
+				if (!frame) continue;
+				if (d.type === `${EMBED_PREFIX}ready` || d.type === `${EMBED_PREFIX}resize`) {
+					const h = typeof d.height === "number" && Number.isFinite(d.height) ? Math.max(88, Math.min(560, Math.ceil(d.height))) : 180;
+					frame.style.height = `${h}px`;
+					wrap.dataset.live = "1";
+				} else if (d.type === `${EMBED_PREFIX}decided`) {
+					statusById.set(d.id, "Decision sent.");
+					callbacks.onDecided?.(d.id);
+				}
+			}
+		});
+	}
+	return {
+		expandedIds,
+		statusById,
+		syncEmbeds(root) {
+			if (typeof document === "undefined") return;
+			const wraps = root.querySelectorAll(".sp-wrap[data-sp-embed-id]");
+			if (!wraps.length) return;
+			ensureListener();
+			const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+			for (const wrap of wraps) {
+				const id = wrap.dataset.spEmbedId;
+				const origin = wrap.dataset.spEmbedOrigin;
+				if (!id || !isLoopbackWebOrigin(origin) || wrap.querySelector("iframe.sp-embed")) continue;
+				const frame = document.createElement("iframe");
+				frame.className = "sp-embed";
+				frame.title = "Scout permission approval";
+				frame.src = `${origin}/embed/permission?id=${encodeURIComponent(id)}&theme=${theme}`;
+				wrap.appendChild(frame);
+			}
+		},
+		handleClick(target, records) {
+			if (!target) return false;
+			const btn = target.closest("button[data-sp-copy],button[data-sp-more],button[data-sp-review],button[data-sp-pick],button[data-sp-discuss],button[data-sp-open]");
+			if (!btn) return false;
+			if (btn.dataset.spCopy) {
+				const rec = records.find((r) => r.id === btn.dataset.spCopy);
+				const raw = str(rec?.card?.action?.command) ?? str(rec?.card?.action?.target) ?? "";
+				if (raw)
+					card.copy(raw).then((ok) => {
+						btn.textContent = ok ? "Copied" : "Copy";
+						if (ok)
+							window.setTimeout(() => {
+								btn.textContent = "Copy";
+							}, 1400);
+					});
+				return true;
+			}
+			if (btn.dataset.spMore) {
+				const id = btn.dataset.spMore;
+				if (expandedIds.has(id))
+					expandedIds.delete(id);
+				else
+					expandedIds.add(id);
+				callbacks.render();
+				return true;
+			}
+			if (btn.dataset.spReview) {
+				const id = btn.dataset.spReview;
+				if (card.can("tools")) {
+					statusById.set(id, "Opening Scout confirmation…");
+					callbacks.render();
+					reviewPermission(card, { requestId: id }).then((msg) => {
+						statusById.set(id, msg);
+						callbacks.render();
+					});
+				} else {
+					const rec = records.find((r) => r.id === id);
+					const url = rec ? card.page(permissionInboxPath(rec)) : null;
+					if (url) {
+						if (callbacks.onOpen)
+							callbacks.onOpen(url);
+						else
+							openCardLink(card, url);
+					}
+				}
+				return true;
+			}
+			if (btn.dataset.spPick) {
+				const id = btn.dataset.spPick;
+				const choice = btn.dataset.spChoice ?? "";
+				if (card.can("message") && choice) {
+					statusById.set(id, `Sending "${choice}"…`);
+					callbacks.render();
+					card.say(`For Scout decision ${id}, choose: ${choice}`).then((ok) => {
+						statusById.set(id, ok ? `Sent "${choice}" to chat.` : "Chat did not accept the message.");
+						callbacks.render();
+					});
+				}
+				return true;
+			}
+			if (btn.dataset.spDiscuss) {
+				const id = btn.dataset.spDiscuss;
+				if (card.can("message"))
+					card.say(`Help me decide on Scout decision ${id}.`).then((ok) => {
+						statusById.set(id, ok ? "Sent to chat." : "Chat did not accept the message.");
+						callbacks.render();
+					});
+				return true;
+			}
+			if (btn.dataset.spOpen) {
+				if (callbacks.onOpen)
+					callbacks.onOpen(btn.dataset.spOpen);
+				else
+					openCardLink(card, btn.dataset.spOpen);
+				return true;
+			}
+			return false;
+		}
+	};
+}
 var PANE_CAP = 15;
 var surface = "inline";
 var cardHeight = 0;
@@ -1126,6 +1522,7 @@ class Panel extends Card {
 		root.toggleAttribute("data-pane", surface !== "inline");
 		scrolled.set(drawn, body()?.scrollTop ?? 0);
 		super.render();
+		permCtrl?.syncEmbeds(document);
 		drawn = store.state.activeTab;
 		body()?.scrollTo(0, scrolled.get(drawn) ?? 0);
 		if (focused)
@@ -1138,6 +1535,11 @@ var store = new ControlPlaneStore({
 	callTool: (params) => card.call(params),
 	onChange: () => card.render()
 });
+var permCtrl = createPermissionCardController(card, {
+	render: () => card.render(),
+	onDecided: () => void store.load("decisions"),
+	onOpen: (url) => openCardLink(card, url)
+});
 var cap = () => surface === "inline" ? ROW_CAP : PANE_CAP;
 function item(row) {
 	const meta = (row.meta ?? []).filter(Boolean).map((part, i) => row.lead && !i ? `<b>${esc(part)}</b>` : esc(part));
@@ -1149,7 +1551,7 @@ function item(row) {
 	if (!row.go)
 		return `<div class="${kind}">${inner}</div>`;
 	const expands = row.open === undefined ? "" : ` aria-expanded="${row.open}"`;
-	return `<button type="button" class="${kind}" data-go="${esc(row.go)}"${expands}>${inner}</button>` + (row.open && row.body && surface !== "wide" ? `<div class="cp-under">${row.body()}</div>` : "");
+	return `<button type="button" class="${kind}" data-go="${esc(row.go)}"${expands}>${inner}</button>` + (row.open && row.body && surface !== "wide" ? `<div class="${row.bare ? "cp-under-bare" : "cp-under"}">${row.body()}</div>` : "");
 }
 function groups(list, room = cap(), beyond = 0) {
 	let html = "";
@@ -1164,6 +1566,8 @@ function groups(list, room = cap(), beyond = 0) {
 }
 function split(list, open) {
 	if (surface !== "wide" || !open?.body) return list;
+	if (open.bare)
+		return `<div class="cp-split"><div>${list}</div><aside class="cp-aside-bare">${open.body()}</aside></div>`;
 	return `<div class="cp-split"><div>${list}</div><aside><h2>${esc(open.heading ?? open.title)}</h2>${open.body()}</aside></div>`;
 }
 function segments(verb, on, options) {
@@ -1195,15 +1599,35 @@ function tile(go, count, label, urgent = false, aside = "") {
 function ask(f) {
 	const agent = agentLabel(f.targetAgentId);
 	const active = !f.terminal;
+	const open = store.state.overview.selectedFlightId === f.id;
+	const url = linkTo(f);
 	const coinMark = f.phase === "waiting" ? "waiting" : f.phase === "failed" ? "failed" : active ? "working" : "done";
+	const tail = store.state.overview.tail;
+	const events = open && tail.flightId === f.id && Array.isArray(tail.data?.events) ? tail.data.events : [];
 	return {
-		go: linkTo(f),
+		go: `flight:${f.id}`,
+		open,
 		tone: f.phase === "waiting" ? "need" : f.phase === "failed" ? "bad" : active ? "work" : "done",
 		coinHarness: f.harness ?? null,
 		coinMark,
 		title: firstText(f.title, f.prompt) ?? "Ask",
 		meta: [agent, f.phase !== "completed" ? f.phase : harness(f.harness), f.host && !agent?.endsWith(f.host) && f.host],
-		age: age(f.completedAt ?? f.startedAt)
+		age: age(f.completedAt ?? f.startedAt),
+		body: () => {
+			const summary = plainText(f.summary ?? f.prompt);
+			const stepItems = events.slice(-5).map((ev) => ({
+				kind: "step",
+				tone: "off",
+				title: plainText(ev.label ?? ev.detail ?? ev.text ?? ev.kind) ?? "Event",
+				age: age(ev.timestamp)
+			}));
+			return (summary ? `<p>${esc(summary)}</p>` : "") + facts([
+				["Agent", agent],
+				["State", plainText(f.phase) ?? (active ? "running" : "done")],
+				["Harness", harness(f.harness)],
+				["Host", plainText(f.host)]
+			]) + (open && tail.loading && !events.length ? skeleton(2) : stepItems.length ? groups([["Recent activity", stepItems]], 5) : "") + buttons(f.phase === "waiting" && card.can("tools") && button(`reviewFlight:${f.id}`, "Review permission", true), Boolean(f.canCancel) && active && card.can("tools") && button(`cancel:${f.id}`, "Cancel"), url ? button(url, "Open work") : null);
+		}
 	};
 }
 function overview(d) {
@@ -1219,7 +1643,9 @@ function overview(d) {
 		age: age(s.createdAt)
 	}));
 	const inline = surface === "inline";
-	return `<div class="cp-tiles">${tile("tab:radar", a?.needsYou, "Needs you", true)}${tile("tab:radar", a?.working, "Working")}${tile("tab:decisions", a?.decisions, "Decisions", true)}${tile(`board:${b && !b.ready && b.blocked ? "blocked" : "ready"}`, b?.ready, "Ready", false, b?.blocked ? `${b.blocked.toLocaleString()} blocked` : "")}</div>` + (asks.length + shows.length ? `<div class="cp-cols"><div>${groups([["Asks", asks]], inline ? 3 : 10)}</div><div>${groups([["Previews", shows]], inline ? 2 : 10)}</div></div>` : empty("Nothing new.", "No recent asks or previews."));
+	const selectedAsk = asks.find((i) => i.open);
+	const listHtml = `<div class="cp-tiles">${tile("tab:radar", a?.needsYou, "Needs you", true)}${tile("tab:radar", a?.working, "Working")}${tile("tab:decisions", a?.decisions, "Decisions", true)}${tile(`board:${b && !b.ready && b.blocked ? "blocked" : "ready"}`, b?.ready, "Ready", false, b?.blocked ? `${b.blocked.toLocaleString()} blocked` : "")}</div>` + (asks.length + shows.length ? `<div class="cp-cols"><div>${groups([["Asks", asks]], inline ? 3 : 10)}</div><div>${groups([["Previews", shows]], inline ? 2 : 10)}</div></div>` : empty("Nothing new.", "No recent asks or previews."));
+	return split(listHtml, selectedAsk);
 }
 function boardItem(c, d) {
 	const { filter, selectedWorkId } = store.state.board;
@@ -1341,22 +1767,26 @@ function hosts(d) {
 	return items.length ? groups([["", items]]) : empty("No machines yet.", "This machine has not joined a mesh.");
 }
 function decisionItem(v, open) {
-	const c = v.card;
-	const asked = c?.question ?? v.plain?.question ?? c?.action?.summary ?? "A decision is waiting.";
-	const [first = "", ...rest] = asked.trim().split(/\n\s*\n/);
 	const settled = !isOpenDecision(v);
-	const options = c?.kind === "permission" && c.answers ? c.answers.map((o) => ({ label: o.label ?? o.kind, result: "" })) : c?.options?.length ? c.options : (v.plain?.options ?? []).map((label) => ({ label, result: "" }));
-	const context = [...rest, v.plain?.because ?? c?.reason].map(plainText).filter(Boolean);
-	const answer = plainText(v.answer?.text ?? v.answer?.answer);
+	const summary = decisionListSummary(v);
+	const openUrl = card.page(permissionInboxPath(v));
 	return {
 		go: settled ? undefined : `decide:${v.id}`,
 		open: settled ? undefined : open,
+		bare: true,
 		kind: settled ? "quiet" : "ask",
 		tone: settled ? "idle" : "need",
-		title: plainText(first) ?? "A decision is waiting.",
-		meta: settled ? [answer ?? v.state, v.answer?.by === "default" && "default"] : [agentLabel(v.askedBy), !open && options.length ? plural(options.length, "option") : null],
+		title: summary.title,
+		meta: settled ? [summary.where, summary.answer ?? v.state, v.answer?.by === "default" && "default"] : [summary.where ?? agentLabel(v.askedBy), summary.reason, !open && summary.optionCount ? plural(summary.optionCount, "option") : null],
 		age: age(v.answer?.at ?? v.createdAt),
-		body: () => context.map((text) => `<p>${esc(text)}</p>`).join("") + (options.length ? `<ol class="c-opts">${options.map((o) => `<li><b>${esc(plainText(o.label))}</b>${o.result ? `<span>${esc(plainText(o.result))}</span>` : ""}</li>`).join("")}</ol>` : "") + buttons(card.can("message") && button(`discuss:${v.id}`, "Discuss"))
+		body: () => renderStandardDecisionCard(v, {
+			expanded: permCtrl.expandedIds.has(v.id),
+			status: permCtrl.statusById.get(v.id) ?? null,
+			canMessage: card.can("message"),
+			canTools: card.can("tools"),
+			openUrl: card.linkable(openUrl) ? openUrl : null,
+			embedOrigin: card.web
+		})
 	};
 }
 function decisions(d) {
@@ -1494,6 +1924,25 @@ var verbs = {
 	peek: (arg) => store.peekSession(arg.slice(0, arg.lastIndexOf("|")), arg.slice(arg.lastIndexOf("|") + 1) || null),
 	again: () => store.load("peek"),
 	decide: (id) => store.selectDecision(id),
+	flight: (id) => store.selectFlight(id),
+	reviewFlight: async (id) => {
+		said = "Opening Scout confirmation…";
+		card.render();
+		said = await reviewPermission(card, { flightId: id });
+		card.render();
+	},
+	cancel: async (id) => {
+		said = "Cancelling…";
+		card.render();
+		try {
+			const res = await card.call({ name: "scout_flight_cancel", arguments: { flightId: id } });
+			said = res.isError ? "Could not cancel." : "Cancel requested.";
+		} catch {
+			said = "Could not cancel.";
+		}
+		card.render();
+		store.load("overview", { silent: true });
+	},
 	view: (view) => {
 		openMessage = null;
 		return store.setRoomsView(view);
@@ -1514,11 +1963,14 @@ function go(target) {
 	verbs[target.slice(0, at)]?.(target.slice(at + 1));
 }
 function closeDetail() {
-	const { board: b, decisions: d } = store.state;
-	openMessage = b.selectedWorkId = d.selectedId = null;
+	const { overview: o, board: b, decisions: d } = store.state;
+	openMessage = o.selectedFlightId = b.selectedWorkId = d.selectedId = null;
 	store.clearPeek();
 }
 document.addEventListener("click", (event) => {
+	const decisionsData = store.state.decisions.data;
+	const decisionRecords = decisionsData?.decisions ?? (decisionsData?.decision ? [decisionsData.decision] : []);
+	if (permCtrl.handleClick(event.target, decisionRecords)) return;
 	const target = event.target?.closest("button[data-go]");
 	if (target)
 		go(target.dataset.go);
@@ -1544,10 +1996,44 @@ addEventListener("resize", () => {
 	if (measure(card) !== surface)
 		card.render();
 });
+var pollTimer = null;
+var pollCount = 0;
+function schedulePoll() {
+	if (pollTimer) {
+		clearTimeout(pollTimer);
+		pollTimer = null;
+	}
+	if (document.hidden || !card.can("tools")) return;
+	const delay = store.hasActiveWork() ? 4000 : 15000;
+	pollTimer = setTimeout(async () => {
+		pollTimer = null;
+		if (document.hidden || !card.can("tools")) return;
+		const active = store.state.activeTab;
+		pollCount += 1;
+		await store.load(active, { silent: true });
+		if (active === "overview" && store.state.overview.selectedFlightId) {
+			await store.load("tail", { silent: true });
+		} else if (active !== "overview" && pollCount % 2 === 0) {
+			await store.load("overview", { silent: true });
+		}
+		schedulePoll();
+	}, delay);
+}
 document.addEventListener("visibilitychange", () => {
-	if (!document.hidden)
-		store.ensureTabLoaded(store.state.activeTab, false);
+	if (document.hidden) {
+		if (pollTimer) {
+			clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+	} else {
+		store.load(store.state.activeTab, { silent: true }).finally(schedulePoll);
+	}
 });
-card.start({ result: (result) => store.hydrateInitialResult(result) });</script>
+card.start({
+	result: (result) => {
+		store.hydrateInitialResult(result);
+		schedulePoll();
+	}
+});</script>
 </body>
 </html>
