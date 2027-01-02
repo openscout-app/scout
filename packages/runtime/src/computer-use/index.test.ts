@@ -178,7 +178,8 @@ describe("scout computer without a lease", () => {
     // An active lease with no targets and no consent state: the kind that once ran without the runtime.
     expect(await refusedFor([{ leaseId: LEASE, status: "driving", mode: "attention", pointerControl: true, held: false }])).toEqual(["scoped_lease_required"]);
     expect(await refusedFor([{ leaseId: LEASE, status: "driving", held: false, targets: ["com.apple.Safari"], consent: "active" }])).toEqual(["scoped_lease_required"]);
-    expect(await refusedFor([{ leaseId: LEASE, status: "released", held: false }])).toEqual(["scoped_lease_required"]);
+    // One that is over is refused as over, not as a lease to begin.
+    expect(await refusedFor([{ leaseId: LEASE, status: "released", held: false }])).toEqual(["lease_ended"]);
     expect(await refusedFor(null)).toEqual(["lease_unverified"]); // the runtime did not say
   });
 

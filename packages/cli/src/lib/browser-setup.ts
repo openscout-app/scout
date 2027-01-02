@@ -239,7 +239,9 @@ export async function executeBrowser(router: Router, request: BrowserActionReque
   const adapter = request.adapter ?? lease?.adapter;
   const mode = request.mode ?? lease?.mode;
   const regular = (!adapter || ["scout-companion", "scout-native"].includes(adapter))
-    && mode !== "managed" && mode !== "remote" && request.profileScope !== "managed";
+    && mode !== "managed" && mode !== "remote" && request.profileScope !== "managed"
+    // The agent screen never uses normal Chrome, so there is nothing there to prepare.
+    && request.screen !== "agent";
   const personal = request.profileScope === "personal" || (!!request.profile && !/^scout(-|$)/i.test(request.profile))
     || (!request.profile && !request.profileScope && lease?.profileScope === "personal");
   const url = request.url && validateBrowserUrl(request.url);
@@ -272,7 +274,8 @@ export async function executeBrowser(router: Router, request: BrowserActionReque
   const setupProblem = data?.code === "companion_not_connected" || data?.code === "chrome_access_denied";
   if (!profiles && !setupProblem) {
     summary.needsApproval = [];
-    summary.next = result.error;
+    const stopped = typeof data?.code === "string" && data.code.startsWith("agent_screen_");
+    summary.next = stopped && typeof data?.next === "string" ? data.next : result.error;
     if (data?.code === "personal_profile_permission_required") {
       summary.next = "Confirm the personal profile and permitted origins before authorizing Companion there.";
       summary.needsApproval.push(summary.next);
