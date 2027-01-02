@@ -1,6 +1,7 @@
+import { replyReceiptText } from "../../lib/reply-receipt.ts";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH, parseReplyPointArg, replyPointsOf, validateTaskReply, type FlightWaitingOnKind, type ReplyPointInput, type ReplyWaitingOn } from "@openscout/protocol";
+import { FLIGHT_WAITING_ON_SUMMARY_MAX_LENGTH, parseReplyPointArg, validateTaskReply, type FlightWaitingOnKind, type ReplyPointInput, type ReplyWaitingOn } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { unknownScoutFlagMessage } from "../registry.ts";
@@ -70,8 +71,5 @@ export async function runReplyCommand(context: ScoutCommandContext, args: string
     body: options.body, progress: options.progress, failed: options.failed, ...(options.waitingOn ? { waitingOn: options.waitingOn } : {}),
     ...(options.points ? { points: options.points } : {}),
     ...(options.image ? { image: await readTaskImage(resolve(cwd, options.image)) } : {}) });
-  const points = replyPointsOf((receipt as { message?: { metadata?: Record<string, unknown> } } | null)?.message?.metadata)?.points ?? [];
-  const recorded = options.to ? "Conversation reply recorded." : options.progress ? "Task progress recorded; task remains open."
-    : options.waitingOn ? `Blocked on ${options.waitingOn.kind}; task remains open and waiting.` : "Final task reply recorded.";
-  context.output.writeValue({ requestId, receipt }, () => [recorded, ...points.map(point => `${point.id}  ${point.stance}: ${point.text}`)].join("\n"));
+  context.output.writeValue({ requestId, receipt }, () => replyReceiptText(receipt, options));
 }

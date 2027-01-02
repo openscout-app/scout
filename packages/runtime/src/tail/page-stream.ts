@@ -1,5 +1,5 @@
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
-import { encodeSseFrame, waitForDrain } from "../sse-wire.js";
+import { encodeSseFrame, onTailHeartbeat, waitForDrain } from "../sse-wire.js";
 import { isTailNoiseEvent } from "./display.js";
 import type { TailSessionProjection } from "./session-projection.js";
 import type { TailEvent } from "./types.js";
@@ -45,12 +45,12 @@ export function serveTailPage(
   let closed = false, blocked = false, dirty = false;
   let revision = 0;
   let previous: TailEvent[] | undefined;
-  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let heartbeat: (() => void) | undefined;
   let release: (() => void) | undefined;
   const close = () => {
     if (closed) return;
     closed = true;
-    clearInterval(heartbeat);
+    heartbeat?.();
     release?.();
     if (!response.destroyed && !response.writableEnded) response.end();
   };
@@ -89,9 +89,8 @@ export function serveTailPage(
   request.on("close", close);
   response.on("close", close);
   release = view.watch(update);
-  heartbeat = setInterval(() => {
+  heartbeat = onTailHeartbeat(() => {
     if (!blocked && previous) send({ op: "pulse", drop: 0, events: [] });
-  }, 15_000);
-  heartbeat.unref?.();
+  });
   update();
 }

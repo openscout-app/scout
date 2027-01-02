@@ -1,18 +1,8 @@
-import { closeSync, constants, mkdirSync, openSync, renameSync, statSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
-
-import { isProdOpenScoutInstance, resolveOpenScoutInstanceName } from "./instance.js";
-import {
-  isTestRunnerProcess,
-  resolveOpenScoutStateDirectory,
-  resolveOpenScoutSupportPaths,
-} from "./support-paths.js";
+import { appendSharedLog, logText, resolveSharedLogPath } from "./shared-log.js";
 
 export const AVAILABILITY_LOG_ENV = "OPENSCOUT_AVAILABILITY_LOG_PATH";
 export const AVAILABILITY_LOG_FILENAME = "availability-transitions.jsonl";
 export const AVAILABILITY_LOG_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB
-
-const MAX_DETAIL_CHARS = 512;
 
 export type AvailabilitySource = "scoutd" | "broker" | "menu" | "web" | (string & {});
 
@@ -79,43 +69,10 @@ export type AvailabilityTransitionMeta = {
   ts?: number;
 };
 
-function hasIsolatedAvailabilitySupportDir(env: Record<string, string | undefined>): boolean {
-  if (
-    env.OPENSCOUT_SUPPORT_DIRECTORY?.trim()
-    || env.OPENSCOUT_STATE_DIR?.trim()
-    || env.OPENSCOUT_HOME?.trim()
-    || env.SCOUT_HOME?.trim()
-  ) {
-    return true;
-  }
-  return !isProdOpenScoutInstance(resolveOpenScoutInstanceName(env));
-}
-
-function sanitizeDetail(raw: string | undefined): string {
-  if (!raw) {
-    return "";
-  }
-  const collapsed = raw.replace(/[\r\n\t]+/g, " ").trim();
-  if (collapsed.length <= MAX_DETAIL_CHARS) {
-    return collapsed;
-  }
-  return `${collapsed.slice(0, MAX_DETAIL_CHARS)}...`;
-}
-
 export function resolveAvailabilityLogPath(
   env: Record<string, string | undefined> = process.env,
 ): string | null {
-  const override = env[AVAILABILITY_LOG_ENV]?.trim();
-  if (override) {
-    return override;
-  }
-  if (isTestRunnerProcess() && !hasIsolatedAvailabilitySupportDir(env)) {
-    return null;
-  }
-  const logsDirectory = env === process.env
-    ? resolveOpenScoutSupportPaths().logsDirectory
-    : join(resolveOpenScoutStateDirectory(env), "logs");
-  return join(logsDirectory, AVAILABILITY_LOG_FILENAME);
+  return resolveSharedLogPath(AVAILABILITY_LOG_FILENAME, env[AVAILABILITY_LOG_ENV], env);
 }
 
 /**
@@ -140,7 +97,7 @@ export function recordAvailabilityTransition(
     pid: typeof input.pid === "number" && Number.isInteger(input.pid) && input.pid > 0
       ? input.pid
       : null,
-    detail: sanitizeDetail(input.detail),
+    detail: logText(input.detail),
   };
 
   const logPath = input.logPath ?? resolveAvailabilityLogPath(input.env);
@@ -152,31 +109,7 @@ export function recordAvailabilityTransition(
     ? Math.floor(input.maxBytes)
     : AVAILABILITY_LOG_MAX_BYTES;
 
-  try {
-    const parent = dirname(logPath);
-    if (parent) {
-      mkdirSync(parent, { recursive: true });
-    }
-    try {
-      const stat = statSync(logPath);
-      if (stat.isFile() && stat.size > maxBytes) {
-        renameSync(logPath, `${logPath}.1`);
-      }
-    } catch {
-      // File may not exist yet or another writer may have just rotated it.
-    }
-
-    const line = `${JSON.stringify(record)}\n`;
-    const fd = openSync(logPath, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o644);
-    try {
-      writeSync(fd, line, undefined, "utf8");
-    } finally {
-      closeSync(fd);
-    }
-    return record;
-  } catch {
-    return null;
-  }
+  return appendSharedLog(logPath, record, maxBytes) ? record : null;
 }
 
 /**

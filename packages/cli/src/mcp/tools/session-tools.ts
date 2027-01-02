@@ -441,7 +441,7 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
     {
       title: "Peek Live Session Brief",
       description:
-        "Read a bounded, redacted brief for one observed session without interrupting it (state, git footprint, goal, recent actions, blockers). Use it on a radar or search hit to answer \"what happened in that session?\"; continue the session via ask with targetSessionId. Pass `ref` or exact (`nodeId`, `harness`, `nativeSessionId`).",
+        "Read a one-time, bounded, redacted brief without interrupting the session (state, git footprint, goal, recent actions, blockers). Each call creates a new result. Use on demand. For ongoing tasks, wait in the background instead of polling Peek. Use a radar or search hit to answer \"what happened in that session?\"; continue the session via ask with targetSessionId. Pass `ref` or exact (`nodeId`, `harness`, `nativeSessionId`).",
       inputSchema: z.object({
         on: z.string().trim().min(1).max(256).optional().describe("Mesh host name/node id (canonical refs auto-route)."),
         ref: z.string().trim().min(1).max(1024).optional().describe("Observed session id, linked agent id, or <nodeId>/<harness>/<nativeSessionId>."),

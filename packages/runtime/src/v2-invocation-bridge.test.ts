@@ -1,6 +1,6 @@
 import { DispatchStalledError } from "./dispatch-stalled.js";
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAcpAdapter } from "@openscout/agent-sessions";
@@ -57,9 +57,11 @@ describe("Seam 2: v2-invocation-bridge (zero-LLM real-stdio subprocess mocks)", 
       const observed: string[] = [];
       const ep1 = makeEndpoint({ cwd: dir, transport: "claude_stream_json" });
 
+      const peer = { requesterId: "lead", conversationId: "dm", messageId: "msg-1" };
+      const history = (id: string) => JSON.parse(readFileSync(join(dir, "mock-state", id + ".json"), "utf8")).history;
       const r1 = await invokeLocalEndpointViaV2(
         ep1,
-        makeInvocation({ task: "REMEMBER:SEAM2_TOKEN" }),
+        makeInvocation({ ...peer, task: "REMEMBER:SEAM2_TOKEN" }),
         {
           onSessionObserved(meta) {
             if (typeof meta.externalSessionId === "string") observed.push(meta.externalSessionId);
@@ -79,16 +81,26 @@ describe("Seam 2: v2-invocation-bridge (zero-LLM real-stdio subprocess mocks)", 
       const ep2 = makeEndpoint({
         cwd: dir,
         transport: "claude_stream_json",
-        metadata: { externalSessionId: r1.externalSessionId },
+        metadata: { ...r1.metadata, externalSessionId: r1.externalSessionId },
       });
       const r2 = await invokeLocalEndpointViaV2(
         ep2,
-        makeInvocation({ task: "RECALL" }),
+        makeInvocation({ ...peer, messageId: "msg-2", task: "RECALL" }),
         {},
         { runtime },
       );
       expect(r2.output).toBe("RECALLED:SEAM2_TOKEN");
       expect(r2.externalSessionId).toBe(r1.externalSessionId);
+      const [initial, follow] = history(r1.externalSessionId!);
+      expect(initial).toContain("Scout connects agents");
+      expect(follow).toContain("Your final answer is the reply.");
+      expect(follow).not.toContain("Scout connects agents");
+      const fresh = await invokeLocalEndpointViaV2(ep2, makeInvocation({
+        ...peer, messageId: "msg-3", task: "RECALL", execution: { session: "new" },
+      }), {}, { runtime });
+      expect(fresh.output).toBe("RECALLED:NONE");
+      expect(fresh.externalSessionId).not.toBe(r1.externalSessionId);
+      expect(history(fresh.externalSessionId!)[0]).toContain("Scout connects agents");
     } finally {
       await runtime.shutdown();
       if (prevBin === undefined) delete process.env.OPENSCOUT_CLAUDE_BIN;

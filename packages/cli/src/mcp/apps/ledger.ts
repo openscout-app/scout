@@ -185,6 +185,7 @@ export function statusOf(task: LedgerTask): { status: string; lead: string | nul
   if (mark === "failed") return say(firstSentence(task.error) ?? "Failed");
   if (mark === "cancelled") return say("Cancelled");
   const count = task.questions.length;
+  if (count && task.questions.every(q => q.permission)) return say("Waiting for approval");
   if (task.operator || (count && mark === "waiting")) return say("Waiting on you");
   if (count) return say(`${count} question${count === 1 ? "" : "s"} waiting`);
   if (mark === "waiting") {

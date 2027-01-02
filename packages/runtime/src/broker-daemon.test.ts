@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { namedChannelNaturalKey } from "@openscout/protocol";
 
+import { assessCoreSetupCompletion, buildCoreServiceReport, type CoreReportHealthPayload } from "./core-report";
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
 
 const broker = createBrokerDaemonTestHarness();
@@ -68,6 +69,21 @@ describe("broker daemon core routes", () => {
     // Spine serves the primary store directly, with no replay worker.
     expect(health.projection).toMatchObject({ state: "ready", detail: null, healthy: true, replaying: false, lagBytes: 0 });
     expect(health.counts?.collaborationRecords).toBe(0);
+  });
+
+  test("health supplies every check that core setup needs to complete", async () => {
+    const harness = await broker.startBroker();
+    const endpoint = { instance: "prod", brokerUrl: harness.baseUrl };
+    const payload = await broker.getJson<CoreReportHealthPayload>(harness.baseUrl, "/health");
+    const report = buildCoreServiceReport({
+      target: { ...endpoint, expectedNodeId: harness.nodeId },
+      health: { target: endpoint, state: "observed", checkedAt: Date.now(), status: 200, payload },
+    });
+    expect(report.service.identity).toBe("matched");
+    expect(report.service.checks.map(({ name, state }) => `${name}: ${state}`)).toEqual([
+      "health: working", "startup: working", "projection: working", "journal: working", "storage: working",
+    ]);
+    expect(assessCoreSetupCompletion({ report }).outcome).toBe("complete");
   });
 
   test("upserts endpoints through the canonical broker route", async () => {

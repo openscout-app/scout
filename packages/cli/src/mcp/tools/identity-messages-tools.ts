@@ -1,3 +1,4 @@
+import { replyReceiptText } from "../../lib/reply-receipt.ts";
 import {
   TAIL_EVENT_KIND_VALUES,
   attachmentsInputSchema,
@@ -568,9 +569,11 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
         }
         context = { ...context, completion: { ...identity.data, revision: completion.revision } };
       }
+      // The CLI reads the credential directly from the turn file. Never echo it into a transcript.
+      const { turn: _turn, ...routing } = context ?? {};
       const structuredContent = {
         active: Boolean(context),
-        context,
+        context: context ? routing : null,
       };
       return {
         content: createTextContent(structuredContent),
@@ -606,6 +609,15 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
   }, async ({ requestId, ref, to, progress, failed, waitingOn, points, body: rawBody, promptFile, senderId, currentDirectory, image, attachments, sessionId, deliveryId, replyToken }) => {
     const body = (await resolveMcpPromptBody({ body: rawBody, promptFile }, "reply")).trim();
     validateTaskReply({ ref, to, progress, failed, waitingOn, points });
+    const response = (result: unknown) => {
+      if (!result || typeof result !== "object" || !("ok" in result) || result.ok !== true) {
+        return { content: createTextContent(result) };
+      }
+      return {
+        content: createPlainTextContent(replyReceiptText(result, { to, progress, failed, waitingOn })),
+        structuredContent: result as Record<string, unknown>,
+      };
+    };
     if (sessionId || deliveryId || replyToken) {
       if (waitingOn) throw new Error("waitingOn is not available on external mailbox replies");
       if (!ref || !sessionId || !deliveryId)
@@ -626,7 +638,7 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
           ...(image ? { image: await readTaskImage(resolve(ctx.call().currentDirectory(), image)) } : {}),
           ...(attachments ? { attachments: attachments.map((a, index) => ({ ...a, id: `attachment-${index}` })) } : {}) }),
       });
-      return { content: createTextContent(result) };
+      return response(result);
     }
     const directory = resolveToolCurrentDirectory(currentDirectory, ctx.call().defaultCurrentDirectory);
     const actor = await resolveMcpSenderId(ctx.deps, senderId, directory, ctx.call().env);
@@ -634,6 +646,6 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
       ref, to, progress, failed, body, ...(waitingOn ? { waitingOn } : {}), ...(points ? { points } : {}),
       ...(image ? { image: await readTaskImage(resolve(directory, image)) } : {}),
       ...(attachments ? { attachments: attachments.map((attachment, index) => ({ ...attachment, id: `attachment-${index}` })) } : {}) });
-    return { content: createTextContent(result) };
+    return response(result);
   });
 }

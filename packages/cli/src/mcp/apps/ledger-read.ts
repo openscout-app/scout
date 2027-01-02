@@ -1,5 +1,5 @@
 /** Builds the rows of the Work card: one chat's active and recent tasks. */
-import { supersedingFlightId, type InvocationRequest, type OperatorCardView, type WorkRunSummary } from "@openscout/protocol";
+import { flightPermissionRequest, supersedingFlightId, type InvocationRequest, type OperatorCardView, type WorkRunSummary } from "@openscout/protocol";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import { metadataStringValue } from "../target-text.ts";
 import { extractFlightRuntimeMetadata } from "./flight-metadata.ts";
@@ -152,19 +152,22 @@ function hostOf(ask: Ask): string | null {
   return node ? node.replace(/-openscout$/, "") : null;
 }
 
+const questionText = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, 280);
+
 function questionOf(view: OperatorCardView): LedgerQuestion {
   const card = view.card;
   const options = card?.kind === "decision" ? card.options.map((option) => option.label)
     : card?.kind === "permission" ? card.answers.map((answer) => answer.label) : view.plain.options;
   return {
     id: view.id,
-    text: (card?.question || view.plain.question).replace(/\s+/g, " ").trim().slice(0, 280),
+    ...(view.origin === "permission" || card?.kind === "permission" ? { permission: true } : {}),
+    text: questionText(card?.question || view.plain.question),
     options: options.filter(Boolean).slice(0, 4).map((option) => option.slice(0, 80)),
     since: view.createdAt,
   };
 }
 
-/** Each open question goes to one row: the task it is, or the asker's latest task sent before it. */
+/** A permission needs an exact task. Other questions can follow the asker's latest task. */
 export function assignQuestions(
   views: readonly OperatorCardView[],
   asks: readonly { id: string; sentAt: number; active: boolean; targetAgentId: string }[],
@@ -172,11 +175,13 @@ export function assignQuestions(
   const out = new Map<string, LedgerQuestion[]>();
   for (const view of views) {
     if (view.state !== "open" && view.state !== "needs_material") continue;
+    const question = questionOf(view);
+    // Never guess a permission's owner from an agent name or a timestamp.
     const owner = asks.find((ask) => ask.active && ask.id === view.taskId)
-      ?? asks.filter((ask) => ask.active && ask.targetAgentId === view.askedBy && ask.sentAt <= view.createdAt)
-        .sort((a, b) => b.sentAt - a.sentAt)[0];
+      ?? (question.permission ? undefined : asks.filter((ask) => ask.active && ask.targetAgentId === view.askedBy && ask.sentAt <= view.createdAt)
+        .sort((a, b) => b.sentAt - a.sentAt)[0]);
     if (!owner) continue;
-    out.set(owner.id, [...(out.get(owner.id) ?? []), questionOf(view)]);
+    out.set(owner.id, [...(out.get(owner.id) ?? []), question]);
   }
   return out;
 }
@@ -377,6 +382,18 @@ export async function readWorkLedger(
   const questions = assignQuestions(views, shown.map((ask) => ({
     id: ask.id, sentAt: ask.sentAt, active: !isDone(ask.phase), targetAgentId: ask.flight.targetAgentId,
   })));
+  // The request can reach the flight before the operator's card is available.
+  for (const ask of shown) {
+    const pending = flightPermissionRequest(ask.flight);
+    if (!pending) continue;
+    const assigned = questions.get(ask.id) ?? [];
+    if (assigned.some(q => q.id === pending.requestId)) continue;
+    questions.set(ask.id, [{
+      id: pending.requestId, permission: true,
+      text: questionText(pending.summary || ask.meta.waitingOnLabel || "Approval needed"),
+      options: [], since: ask.meta.waitingOnSince,
+    }, ...assigned]);
+  }
   const streamRows = new Map<Stream, LedgerRow>(
     await Promise.all(keptStreams.map(async (stream) => [stream, await rowOf(source, stream, questions)] as const)),
   );

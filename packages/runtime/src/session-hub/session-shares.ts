@@ -8,7 +8,7 @@ import { CLAUDE_TRANSCRIPT_FORMAT, CODEX_TRANSCRIPT_FORMAT } from "../harness-ad
 import type { DiscoveredTranscript } from "../tail/types.js";
 import { readBoundedJson } from "./bounded-json.js";
 import { sessionHubEventsHttpUrl } from "./config.js";
-import { redactHookText } from "./hook-normalizer.js";
+import { redactHookText, SCOUT_DELIVERY_FOOTER, SCOUT_OPERATOR_FOOTER, withoutScoutFooter } from "./hook-normalizer.js";
 import { TranscriptTailer, type TranscriptTailOptions } from "./transcript-tailer.js";
 
 type Source = Pick<DiscoveredTranscript, "sessionId" | "source" | "transcriptPath"> &
@@ -63,6 +63,10 @@ const BROKER_DIRECT_DISPATCH_TAIL =
 
 /** Strip internal Scout broker routing envelopes from user prompts before projecting to shared viewers. */
 export function stripScoutBrokerEnvelope(raw: string): string {
+  for (const footer of [SCOUT_DELIVERY_FOOTER, SCOUT_OPERATOR_FOOTER]) {
+    const match = footer.exec(raw);
+    if (match) return withoutScoutFooter(raw, match);
+  }
   if (!raw.includes("<!-- SCOUT BROKER REPLY MODE -->") && !raw.includes("<summary>Scout routing context</summary>")) {
     return raw;
   }
@@ -180,8 +184,7 @@ function turnProjector(token: string, baseMeta: ShareProvenance = {}) {
       }
       if ((kind !== "turn.user" && kind !== "turn.assistant") || typeof payload.text !== "string") continue;
       if (kind === "turn.user") turnId = randomUUID();
-      const rawText = kind === "turn.user" ? stripScoutBrokerEnvelope(payload.text) : payload.text;
-      const text = sanitize(rawText.replaceAll(token, "[redacted]"));
+      const text = sanitize(payload.text.replaceAll(token, "[redacted]"));
       projected.push({ eventId, kind, at, turnId, payload: { text, ...metaFields() } });
     }
     return projected;
@@ -233,6 +236,7 @@ export class SessionShares {
     if (!file.isFile()) throw new Error("Expected a regular transcript");
     const options: TranscriptTailOptions = {
       sessionId, harness: source.source, maxReadBytes: 256 * 1024,
+      projectUserText: stripScoutBrokerEnvelope,
       pinned: { dev: file.dev, ino: file.ino, startOffset: includeEarlier ? 0 : file.size },
     };
     const repoCandidate = source.project?.trim() || (source.cwd ? basename(source.cwd) : undefined);

@@ -50,6 +50,8 @@ import {
   loadScoutBrokerContext,
   readScoutBrokerConversation,
   readScoutChatSummaries,
+  readScoutThread,
+  SCOUT_THREAD_MAX_MESSAGES,
   loadScoutBrokerFocusedContext,
   readScoutBrokerHome,
   readScoutBrokerRuntimeCatalog,
@@ -73,6 +75,7 @@ import { postScoutbotOperatorMessage } from "../../scoutbot/runner.ts";
 import type { AgentAttentionEntry } from "../attention/agent-attention.ts";
 import { createAgentAttentionIndexReader } from "../attention/build-agent-attention-index.ts";
 import { mobileCoordinationKind } from "./coordination.ts";
+import { readLatestPerKey } from "../../coalesce.ts";
 
 export async function getScoutMobileRuntimeCapabilities(
   projectRoot?: string,
@@ -1280,8 +1283,45 @@ export async function getScoutMobileSessionSnapshot(
   currentDirectory?: string,
 ): Promise<ScoutMobileSessionSnapshot> {
   void currentDirectory;
-  const broker = await requireMobileRelayContext();
-  return buildMobileSessionSnapshot(broker.snapshot, conversationId, options);
+  const read = (chatId: string) => readMobileSessionThread(chatId, options);
+  return readLatestSession(JSON.stringify([conversationId, options.beforeTurnId, options.limit]), async () => {
+    const thread = await read(conversationId);
+    if (thread.conversations[conversationId]) return buildMobileSessionSnapshot(thread, conversationId, options);
+    // An agent's id. The day's cached records say which chat it opens, if any.
+    const { snapshot } = await requireMobileRelayContext();
+    const chat = resolveMobileConversation(snapshot, conversationId);
+    return chat
+      ? buildMobileSessionSnapshot(await read(chat.id), chat.id, options)
+      : buildMobileSessionSnapshot(snapshot, conversationId, options);
+  });
+}
+
+const readLatestSession = readLatestPerKey<ScoutMobileSessionSnapshot>();
+
+/** The records `buildMobileSessionSnapshot` shows for one chat, as they are now. */
+async function readMobileSessionThread(
+  chatId: string,
+  options: { beforeTurnId?: string | null; limit?: number | null },
+): Promise<ScoutBrokerSnapshot> {
+  const { beforeTurnId, limit } = options;
+  try {
+    return await readScoutThread(chatId, {
+      // One more than the page, to tell whether there is an older one.
+      messages: beforeTurnId
+        ? SCOUT_THREAD_MAX_MESSAGES
+        : Math.max(1, Math.floor(limit ?? DEFAULT_MOBILE_RECENT_TURN_LIMIT)) + 1,
+      fills: (thread) => (!beforeTurnId || Boolean(thread.messages[beforeTurnId]))
+        && pageMessagesForConversation(thread, chatId, options).hasOlder,
+      actors: (thread) => {
+        const chat = thread.conversations[chatId];
+        const agentId = chat?.kind === "direct" && chat.participantIds.find((participantId) => participantId !== "operator");
+        return agentId ? [agentId] : [];
+      },
+      work: true,
+    });
+  } catch (error) {
+    throw new Error("Relay is not reachable.", { cause: error });
+  }
 }
 
 export function buildMobileSessionSnapshot(
@@ -2190,19 +2230,41 @@ async function readMobileConversationsFromSnapshot(
   return rows.slice(0, limit);
 }
 
+const readLatestCommsMessages = readLatestPerKey<ScoutMobileCommsMessage[]>();
+
 export async function getScoutMobileConversationMessages(
   conversationId: string,
   limit = 200,
 ): Promise<ScoutMobileCommsMessage[]> {
-  const snapshot = await requireMobileCommsSnapshot();
-  const selfIds = operatorActorIds();
+  return readLatestCommsMessages(JSON.stringify([conversationId, limit]), () =>
+    readMobileConversationMessages(conversationId, limit));
+}
 
-  const messages = Object.values(snapshot.messages ?? {})
-    .filter((m) => m.conversationId === conversationId && !isCoordination(snapshot, m))
-    .sort((a, b) => requireTimestampMs(a.createdAt) - requireTimestampMs(b.createdAt));
-  const trimmed = limit > 0 && messages.length > limit
-    ? messages.slice(messages.length - limit)
-    : messages;
+async function readMobileConversationMessages(
+  conversationId: string,
+  limit: number,
+): Promise<ScoutMobileCommsMessage[]> {
+  const selfIds = operatorActorIds();
+  /** The newest `limit`, or all of them. */
+  const page = (thread: ScoutBrokerSnapshot) => {
+    const messages = Object.values(thread.messages)
+      .filter((m) => m.conversationId === conversationId && !isCoordination(thread, m))
+      .sort((a, b) => requireTimestampMs(a.createdAt) - requireTimestampMs(b.createdAt));
+    return limit > 0 && messages.length > limit
+      ? messages.slice(messages.length - limit)
+      : messages;
+  };
+  let snapshot: ScoutBrokerSnapshot;
+  try {
+    snapshot = await readScoutThread(conversationId, {
+      messages: limit > 0 ? Math.ceil(limit) : SCOUT_THREAD_MAX_MESSAGES,
+      fills: (thread) => limit > 0 && page(thread).length >= limit,
+      actors: (thread) => [...new Set(page(thread).map((m) => m.actorId))].filter((id) => !selfIds.has(id)),
+    });
+  } catch (error) {
+    throw new Error(COMMS_UNAVAILABLE, { cause: error });
+  }
+  const trimmed = page(snapshot);
 
   return trimmed.map((m) => ({
     id: m.id,
