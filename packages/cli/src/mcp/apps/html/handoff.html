@@ -451,35 +451,31 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 	}
 }
 function esc(text) {
-	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+	return String(text ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 }
 function scoutMark() {
 	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
-var HARNESS_ALIASES = {
-	claude: "claude",
+var ALIAS = {
 	"claude-code": "claude",
 	claudecode: "claude",
 	anthropic: "claude",
-	codex: "codex",
+	"claude-desktop": "claude",
 	"codex-cli": "codex",
+	"codex-app-server": "codex",
+	"codex-exec": "codex",
 	openai: "codex",
-	cursor: "cursor",
 	"cursor-agent": "cursor",
-	grok: "grok",
 	xai: "grok",
-	pi: "pi",
-	antigravity: "antigravity",
+	"x-ai": "grok",
+	"grok-build": "grok",
+	"grok-cli": "grok",
 	agy: "antigravity",
-	gemini: "gemini",
-	kimi: "kimi",
 	moonshot: "kimi",
-	devin: "devin",
-	opencode: "opencode",
-	amp: "amp",
-	github: "github"
+	"kimi-code": "kimi",
+	oc: "opencode"
 };
-var HARNESS_NAMES = {
+var CANONICAL = {
 	claude: "Claude Code",
 	codex: "Codex",
 	cursor: "Cursor",
@@ -495,10 +491,11 @@ var HARNESS_NAMES = {
 };
 function harnessKey(raw) {
 	if (!raw) return null;
-	return HARNESS_ALIASES[raw.trim().toLowerCase()] ?? null;
+	const k = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0]?.replace(/-acp$/, "") ?? "";
+	return Object.hasOwn(CANONICAL, k) ? k : Object.hasOwn(ALIAS, k) ? ALIAS[k] : null;
 }
 function harnessName(key) {
-	return HARNESS_NAMES[key] ?? key;
+	return Object.hasOwn(CANONICAL, key) ? CANONICAL[key] : key;
 }
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
