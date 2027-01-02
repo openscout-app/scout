@@ -69,6 +69,7 @@ export function serveTailSseStream(input: {
   sessions?: TailSessionProjection;
   /** Opt-in local session inventory. Never advances the transcript cursor. */
   discovery?: () => string | null;
+  observeDiscovery?: (receive: () => void) => () => void;
   heartbeat?: typeof onTailHeartbeat;
 }): void {
   const { request, response, url, drainTimeoutMs = TAIL_SSE_DRAIN_TIMEOUT_MS } = input;
@@ -83,12 +84,15 @@ export function serveTailSseStream(input: {
   let closed = false;
   let release: (() => void) | undefined;
   let keepalive: (() => void) | undefined;
+  let unwatch: (() => void) | undefined;
 
   const cleanup = () => {
     if (closed) return;
     closed = true;
     keepalive?.();
     keepalive = undefined;
+    unwatch?.();
+    unwatch = undefined;
     controller.abort();
     release?.();
   };
@@ -128,6 +132,7 @@ export function serveTailSseStream(input: {
   });
 
   let blocked = false;
+  let pending = false;
   /** False, or a promise of it, once the client is gone or has stopped reading. */
   const send = (frame: Uint8Array): boolean | Promise<boolean> => {
     if (closed || response.destroyed || response.writableEnded) return false;
@@ -140,16 +145,21 @@ export function serveTailSseStream(input: {
     return waitForDrain(response, drainTimeoutMs).then((outcome) => {
       blocked = false;
       if (outcome === "timeout") response.destroy?.();
+      if (outcome === "drained" && pending) observe();
       return outcome === "drained" && !closed;
     });
   };
 
-  keepalive = (input.heartbeat ?? onTailHeartbeat)(() => {
+  function observe() {
     if (closed || response.destroyed || response.writableEnded) {
       cleanup();
       return;
     }
-    if (blocked) return;
+    if (blocked) {
+      pending = Boolean(input.discovery);
+      return;
+    }
+    pending = false;
     try {
       if (!input.discovery) response.write(": keepalive\n\n");
       else if (response.write(encodeSseFrame("tail.discovery", { revision: input.discovery() })) === false) {
@@ -161,12 +171,14 @@ export function serveTailSseStream(input: {
     } catch {
       cleanup();
     }
-  });
+  }
+  keepalive = (input.heartbeat ?? onTailHeartbeat)(observe);
 
   void (async () => {
     let lastDeliveredId: string | undefined;
     try {
       // Await only a blocked write: the replay otherwise goes out in this turn.
+      if (input.discovery) unwatch = input.observeDiscovery?.(observe);
       let sent = send(encodeSseFrame("ready", {
         epoch: image.epoch,
         ...(input.discovery ? { discovery: input.discovery() } : {}),
