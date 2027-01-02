@@ -1,5 +1,6 @@
 import {
   DEFAULT_SUPERVISOR_DEADLINES,
+  failedRunCauseFromDeathCause,
   flightCompletion,
   flightLastEvidenceAt,
   flightLiveness,
@@ -431,7 +432,13 @@ export class BrokerFlightLifecycleService {
           completedAt: flightToRecord.completedAt && flightToRecord.completedAt !== previous.completedAt
             ? flightToRecord.completedAt
             : now,
-          metadata: { ...flightToRecord.metadata, ...deadFlightCorrectionMetadata(now) },
+          metadata: {
+            ...flightToRecord.metadata,
+            ...deadFlightCorrectionMetadata(now),
+            // The supervisor's cause was part of the guess. Only a cause the
+            // reported failure brings itself may stay on the record.
+            failureCause: flightToRecord.state === "failed" ? flightToRecord.metadata?.failureCause : undefined,
+          },
         };
       }
       flightToRecord = keepFlightRefusals(previous, holdBlockedFlight(previous, flightToRecord));
@@ -819,6 +826,7 @@ export class BrokerFlightLifecycleService {
         ...(flight.metadata ?? {}),
         outcome: "dead",
         deathCause: failure.cause,
+        failureCause: flight.metadata?.failureCause ?? failedRunCauseFromDeathCause(failure.cause),
         declaredDeadAt: now,
         liveness: "stalled",
         ...(failure.movedOnToFlightId ? { movedOnToFlightId: failure.movedOnToFlightId } : {}),

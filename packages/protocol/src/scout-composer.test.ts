@@ -104,6 +104,23 @@ describe("Scout composer route operator", () => {
     });
   });
 
+  test("a bare native v4 or v7 UUID is a session, and explicit agent selectors stay agents", () => {
+    for (const uuid of ["5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38", "019A3C5E-7B21-7D40-8F16-2C9E5A7B4D63"]) {
+      const session = { kind: "session_id" as const, sessionId: uuid, value: `session:${uuid}` };
+      expect(parseScoutComposerRouteTarget(uuid)).toEqual(session);
+      expect(parseScoutComposerRouteTarget(` ${uuid}, `)).toEqual(session);
+      expect(parseScoutComposerRoute(`>> ${uuid} continue here`)).toMatchObject({ route: { target: session }, body: "continue here" });
+
+      expect(parseScoutComposerRouteTarget(`@${uuid}`)).toMatchObject({ kind: "agent_label", label: uuid });
+      expect(parseScoutComposerRouteTarget(`agent:${uuid}`)).toMatchObject({ kind: "agent_label", label: uuid });
+      expect(parseScoutComposerRouteTarget(`id:${uuid}`)).toMatchObject({ kind: "agent_id", agentId: uuid });
+    }
+    // Not a v4/v7 id, or only part of a longer name.
+    for (const label of ["5d3b8e14-7c2a-1f69-9b51-0e6a4c7d2f38", "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38.main", "5d3b8e14"]) {
+      expect(parseScoutComposerRouteTarget(label)?.kind).toBe("agent_label");
+    }
+  });
+
   test("parses target handle shorthand routes", () => {
     const result = parseScoutComposerRoute("please >> ⌖mw-talkie continue here");
 

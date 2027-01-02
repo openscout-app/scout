@@ -6,7 +6,7 @@ isolateOpenScoutUserDataForTests();
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 
-import type { ActorIdentity, AgentDefinition, AgentEndpoint } from "@openscout/protocol";
+import { parseScoutComposerRouteTarget, type ActorIdentity, type AgentDefinition, type AgentEndpoint } from "@openscout/protocol";
 
 import {
   buildAgentLabelCandidates,
@@ -744,6 +744,71 @@ describe("resolveBrokerRouteTarget", () => {
       kind: "unknown",
       label: "profile:composer-review",
       detail: 'unknown runtime profile "composer-review"',
+    });
+  });
+
+  describe("structured target labels", () => {
+    const native = "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38";
+    const handle = "sess.0123456789abcdef0123";
+    const worker = makeAgent({ id: "worker.main", definitionId: "worker" });
+    const other = makeAgent({ id: "other.main", definitionId: "other" });
+    const snapshot = {
+      ...makeSnapshot([worker, other], [
+        makeEndpoint({ id: "ep.worker", agentId: worker.id, harness: "claude", nodeId: "build-host",
+          projectRoot: "/tmp/worker", sessionId: handle, metadata: { nativeSessionId: native, externalSessionId: native } }),
+        makeEndpoint({ id: "ep.other", agentId: other.id, harness: "codex", nodeId: "build-host",
+          projectRoot: "/tmp/other", sessionId: "other-session" }),
+      ]),
+      nodes: { "build-host": { id: "build-host", name: "build-host", hostName: "build-host" } },
+    } as unknown as RuntimeSnapshot;
+    const route = (input: Parameters<typeof resolveBrokerRouteTarget>[1]) =>
+      resolveBrokerRouteTarget(snapshot, input, { preferLocalNodeId: "build-host", helpers });
+
+    test.each([
+      `session:${native}`,
+      `session:claude:${native}`,
+      native,
+      `build-host/claude/${native}`,
+      `${handle}@build-host`,
+      "id:worker.main",
+      "project:/tmp/worker",
+    ])("%s resolves as its typed target does", (targetLabel) => {
+      const resolution = route({ targetLabel });
+      expect(resolution).toEqual({ kind: "resolved", agent: worker });
+      expect(resolution).toEqual(route({ target: parseScoutComposerRouteTarget(targetLabel) }));
+    });
+
+    test.each([
+      // A harness or host mismatch is refused, never swapped for a near match.
+      [`session:codex:${native}`, `session:codex:${native}`],
+      [`elsewhere/claude/${native}`, `session:claude:${native}@elsewhere`],
+      ["id:worker", "id:worker"],
+      ["project:/tmp/missing", "/tmp/missing"],
+      // Alias state lives in the alias service, so the pure resolver only names it.
+      ["alias:worker", "alias:worker"],
+    ])("%s that matches nothing is unknown under its own name", (targetLabel, label) => {
+      expect(route({ targetLabel })).toMatchObject({ kind: "unknown", label });
+    });
+
+    test("a structured route is never read as an agent name", () => {
+      const lookalikes = makeSnapshot(["id-worker", "alias-worker", "session-worker"].map(name => makeAgent({ id: `${name}.main`, definitionId: name })));
+      for (const targetLabel of ["id:worker", "alias:worker", "session:worker"]) {
+        expect(resolveBrokerRouteTarget(lookalikes, { targetLabel }, { helpers }).kind).toBe("unknown");
+      }
+    });
+
+    test("an agent id or typed target still outranks the label", () => {
+      const targetLabel = `session:${native}`;
+      expect(route({ targetAgentId: other.id, targetLabel })).toEqual({ kind: "resolved", agent: other });
+      expect(route({ target: { kind: "agent_id", agentId: other.id }, targetLabel })).toEqual({ kind: "resolved", agent: other });
+      expect(route({ targetAgentId: "gone.main", targetLabel })).toEqual({ kind: "resolved", agent: worker });
+    });
+
+    test("agent labels keep their selector grammar", () => {
+      for (const targetLabel of ["worker", "@worker", "@worker.harness:claude", "@worker#claude"]) {
+        expect(route({ targetLabel })).toEqual(resolveAgentLabel(snapshot, targetLabel, { helpers }));
+        expect(route({ targetLabel })).toEqual({ kind: "resolved", agent: worker });
+      }
     });
   });
 

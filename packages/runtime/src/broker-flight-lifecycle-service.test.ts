@@ -725,6 +725,7 @@ describe("broker flight lifecycle helpers", () => {
         metadata: expect.objectContaining({
           outcome: "dead",
           deathCause: "session_gone",
+          failureCause: "endpoint_lost",
           declaredDeadAt: 130_000,
           reconciledReason: "target agent agent-1 has no registered endpoint after 120s",
           reconciledAt: 130_000,
@@ -949,7 +950,7 @@ test.each(movedOnCases)("a later finish only proves abandonment absent evidence 
     expect(h.warnings).toEqual([]);
     return;
   }
-  expect(h.committedFlights[0]).toMatchObject({ state: "failed", metadata: { outcome: "dead", deathCause: "session_moved_on", movedOnToFlightId: "newer" } });
+  expect(h.committedFlights[0]).toMatchObject({ state: "failed", metadata: { outcome: "dead", deathCause: "session_moved_on", failureCause: "superseded", movedOnToFlightId: "newer" } });
 });
 
 
@@ -1033,6 +1034,35 @@ describe("flight supervisor", () => {
     expect(h.promoted.map((entry) => entry.flight.state)).toEqual(["completed"]);
   });
 
+  test("a correction drops the supervisor's failure cause and keeps only a reported one", async () => {
+    const dead = testFlight({
+      state: "failed", startedAt: 100, completedAt: 5_000, error: "Didn't finish: gone",
+      metadata: { outcome: "dead", deathCause: "session_gone", failureCause: "endpoint_lost", declaredDeadAt: 5_000 },
+    });
+    const correct = async (report: Partial<FlightRecord>) => {
+      const h = createHarness({ snapshot: testSnapshot({ flights: { [dead.id]: dead } }), now: 6_000 });
+      await h.service.recordFlight({ ...dead, ...report });
+      const corrected = h.snapshot.flights[dead.id]!;
+      expect(corrected.metadata).toMatchObject({ correctedFrom: "dead" });
+      return corrected.metadata?.failureCause;
+    };
+    // This writer rebuilt its record from the dead one, so it carries the guess.
+    expect(await correct({ state: "completed", output: "Done", error: undefined })).toBeUndefined();
+    expect(await correct({ error: "Boom", metadata: {} })).toBeUndefined();
+    expect(await correct({ error: "Boom", metadata: { failureCause: "harness_error" } })).toBe("harness_error");
+    expect(await correct({ error: "Exited", metadata: { failureCause: "endpoint_lost" } })).toBe("endpoint_lost");
+  });
+
+  test("a cause recorded before the flight died is kept", async () => {
+    const running = testFlight({ state: "running", startedAt: 1_000, metadata: { failureCause: "disk_full" } });
+    const h = createHarness({
+      snapshot: testSnapshot({ agents: { "agent-1": testAgent({ metadata: { retiredFromFleet: true } }) }, flights: { [running.id]: running } }),
+      localNodeId: "node-1", now: 2_000,
+    });
+    await h.service.superviseFlights();
+    expect(h.snapshot.flights[running.id].metadata).toMatchObject({ outcome: "dead", deathCause: "agent_retired", failureCause: "disk_full" });
+  });
+
   test("finished outcomes never change", async () => {
     const failed = testFlight({ state: "failed", completedAt: 5_000, error: "harness error" });
     const h = createHarness({ snapshot: testSnapshot({ flights: { [failed.id]: failed } }), now: 6_000 });
@@ -1091,7 +1121,7 @@ describe("flight supervisor", () => {
       localNodeId: "node-1", now: 1_000 + 61 * 60_000, deadAfterMs: 60 * 60_000,
     });
     await h.service.superviseFlights();
-    expect(h.snapshot.flights[running.id].metadata).toMatchObject({ outcome: "dead", deathCause: "no_progress" });
+    expect(h.snapshot.flights[running.id].metadata).toMatchObject({ outcome: "dead", deathCause: "no_progress", failureCause: "harness_error" });
   });
 
   test("a turn the harness reports ended, with no reply for the idle window, ends its flight", async () => {
