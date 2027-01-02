@@ -1,10 +1,39 @@
+import type { DeadFlightCause } from "./flight-outcome.js";
 import type { FlightRecord } from "./invocations.js";
 
 export const FAILED_RUN_CAUSES = ["superseded", "endpoint_lost", "harness_start", "disk_full", "harness_error", "unknown"] as const;
 export type FailedRunCause = typeof FAILED_RUN_CAUSES[number];
 
+/**
+ * What a dead flight's `deathCause` means for its work card. Every cause is
+ * listed, so a new one cannot reach a card as "unknown" by accident.
+ */
+const FAILED_RUN_CAUSE_BY_DEATH_CAUSE: Record<DeadFlightCause, FailedRunCause | undefined> = {
+  session_moved_on: "superseded",
+  session_gone: "endpoint_lost",
+  agent_retired: "endpoint_lost",
+  handoff_unconfirmed: "endpoint_lost",
+  owner_unreachable: "endpoint_lost",
+  // The session is still there, so nothing was lost: it ended its turn with
+  // an empty reply, or went silent past `deadAfter`. Inspect before a retry.
+  no_progress: "harness_error",
+  // The old reconcile pass did not record why it closed the run.
+  legacy_reconciled: undefined,
+};
+
+export function failedRunCauseFromDeathCause(deathCause: unknown): FailedRunCause | undefined {
+  return typeof deathCause === "string" && Object.hasOwn(FAILED_RUN_CAUSE_BY_DEATH_CAUSE, deathCause)
+    ? FAILED_RUN_CAUSE_BY_DEATH_CAUSE[deathCause as DeadFlightCause]
+    : undefined;
+}
+
+/**
+ * The cause the run reported, else the one its supervisor's `deathCause`
+ * implies. Dead flights recorded before `declareDead` wrote `failureCause`
+ * carry only the latter.
+ */
 export function failedRunCause(flight: Pick<FlightRecord, "metadata">): FailedRunCause {
-  const cause = flight.metadata?.failureCause;
+  const cause = flight.metadata?.failureCause ?? failedRunCauseFromDeathCause(flight.metadata?.deathCause);
   return FAILED_RUN_CAUSES.includes(cause as FailedRunCause) ? cause as FailedRunCause : "unknown";
 }
 

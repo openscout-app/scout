@@ -993,6 +993,28 @@ function unknownOnHost(
   return { kind: "unknown", label };
 }
 
+/**
+ * The structured route a label spells out: `session:…`, `<handle>@<host>`,
+ * `<node>/<harness>/<session>`, a native session UUID, `alias:…`, `target:…`,
+ * `id:…` or `project:…`. Agent labels return undefined because
+ * `resolveAgentLabel` reads a richer selector grammar than the parser does.
+ * So do `ref:`, which has its own lookup, and channels and broadcast, which
+ * name no single target.
+ */
+function structuredLabelTarget(label: string | null | undefined): ScoutRouteTarget | undefined {
+  const parsed = label ? parseScoutComposerRouteTarget(label) : null;
+  switch (parsed?.kind) {
+    case "session_id":
+    case "route_alias":
+    case "target_handle":
+    case "agent_id":
+    case "project_path":
+      return parsed;
+    default:
+      return undefined;
+  }
+}
+
 export function resolveBrokerRouteTarget(
   snapshot: RuntimeSnapshot,
   input: BrokerRouteTargetInput,
@@ -1040,13 +1062,11 @@ export function resolveBrokerRouteTarget(
       helpers: options.helpers,
     });
   }
-  if (!routeTarget && input.targetLabel) {
-    const parsedTargetLabel = parseScoutComposerRouteTarget(input.targetLabel);
-    if (parsedTargetLabel?.kind === "target_handle") {
-      return resolveTargetHandle(snapshot, parsedTargetLabel.handle, {
-        helpers: options.helpers,
-      });
-    }
+  const labelTarget = routeTarget ? undefined : structuredLabelTarget(input.targetLabel);
+  if (labelTarget?.kind === "target_handle") {
+    return resolveTargetHandle(snapshot, labelTarget.handle, {
+      helpers: options.helpers,
+    });
   }
 
   if (directRouteAgentId) {
@@ -1109,6 +1129,21 @@ export function resolveBrokerRouteTarget(
     if (!agent && !routeTarget && endpointsForAgent(snapshot, directId).length > 0) {
       return resolveSessionTarget(snapshot, directId, { helpers: options.helpers, preferLocalNodeId });
     }
+  }
+
+  // A label that spells a structured route resolves exactly as that target
+  // would. Read as an agent label, `id:arc` would look for an agent "id-arc".
+  if (labelTarget) {
+    const resolution = resolveBrokerRouteTarget(snapshot, {
+      ...input,
+      target: labelTarget,
+      targetAgentId: undefined,
+      targetLabel: undefined,
+    }, options);
+    // An agent id that names no agent leaves nothing else to look up.
+    return resolution.kind === "unparseable"
+      ? { kind: "unknown", label: input.targetLabel!.trim() }
+      : resolution;
   }
 
   const bindingRef = routeTarget?.kind === "binding_ref"

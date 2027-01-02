@@ -319,6 +319,12 @@ export function parseScoutComposerRouteTarget(value: string): ScoutRouteTarget |
     return observedRef;
   }
 
+  // A bare native v4/v7 id names a session. `@<uuid>` stays an agent label.
+  const nativeId = nativeSessionUuid(token);
+  if (nativeId) {
+    return parseSessionRouteTarget(nativeId);
+  }
+
   return parseAgentLabelTarget(token);
 }
 
