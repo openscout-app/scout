@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,6 +27,17 @@ function writeClaudeTeam(home: string, memberCount = 1): void {
   mkdirSync(teamDir, { recursive: true });
   mkdirSync(taskDir, { recursive: true });
 
+  writeFileSync(join(teamDir, "config.json"), teamConfig(memberCount), "utf8");
+
+  writeFileSync(join(taskDir, "task.json"), JSON.stringify({
+    id: "review-task",
+    title: "Review the patch",
+    status: "pending",
+    assigneeId: "reviewer-1",
+  }), "utf8");
+}
+
+function teamConfig(memberCount: number): string {
   const members = Array.from({ length: memberCount }, (_, index) => ({
     name: `Reviewer ${index + 1}`,
     agentId: `reviewer-${index + 1}`,
@@ -35,18 +46,7 @@ function writeClaudeTeam(home: string, memberCount = 1): void {
     status: "running",
   }));
 
-  writeFileSync(join(teamDir, "config.json"), JSON.stringify({
-    name: "review-team",
-    cwd: "/tmp/project",
-    members,
-  }), "utf8");
-
-  writeFileSync(join(taskDir, "task.json"), JSON.stringify({
-    id: "review-task",
-    title: "Review the patch",
-    status: "pending",
-    assigneeId: "reviewer-1",
-  }), "utf8");
+  return JSON.stringify({ name: "review-team", cwd: "/tmp/project", members });
 }
 
 function writeCodexConfig(home: string, cwd: string): void {
@@ -202,6 +202,55 @@ test("an uncovered empty page can discover a newly installed harness on demand",
   expect(state.scanInFlight).not.toBeNull();
   await state.scanInFlight;
   expect(observer.committed()!.snapshot.totals.sources).toBe(1);
+});
+
+test("team edits and removal advance the projection without scanning other harnesses", async () => {
+  const root = makeTempRoot();
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  writeClaudeTeam(home);
+  writeCodexConfig(home, cwd);
+  const observer = new HarnessTopologyObserver({ homeDir: home, cwd, sources: ["claude", "codex"] });
+  const state = observer as unknown as {
+    files?: { healthy(): boolean }; scanInFlight: Promise<unknown> | null; lastScanCompletedAt: number;
+  };
+  const ready = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  const removed = Promise.withResolvers<void>();
+  const release = observer.watchProjection(revision => {
+    if (!revision) return;
+    const team = observer.committed()!.snapshot.observations.find(row => row.source === "claude-code-agent-teams");
+    if (!team) removed.resolve();
+    else if (team.summary.agents === 2) joined.resolve();
+    else ready.resolve();
+  });
+  try {
+    await ready.promise;
+    await state.scanInFlight;
+    if (!state.files?.healthy()) return;
+    const initial = observer.committed()!;
+    const scanned = state.lastScanCompletedAt;
+    const codex = initial.snapshot.observations.find(row => row.source === "codex-subagents");
+    expect(codex).toBeDefined();
+    // Edit immediately after the snapshot and leave the writer open.
+    // No task edit or close event can accidentally deliver this change.
+    const fd = openSync(join(home, ".claude", "teams", "review-team", "config.json"), "w");
+    try {
+      writeFileSync(fd, teamConfig(2));
+      await joined.promise;
+    } finally { closeSync(fd); }
+    const changed = observer.committed()!;
+    expect(changed.revision).not.toBe(initial.revision);
+    expect(changed.snapshot.observations.find(row => row.source === "codex-subagents")).toBe(codex);
+    expect(state.lastScanCompletedAt).toBe(scanned);
+    rmSync(join(home, ".claude", "teams", "review-team"), { recursive: true, force: true });
+    await removed.promise;
+    const last = observer.committed()!;
+    expect(last.revision).not.toBe(changed.revision);
+    expect(last.snapshot.observations).toHaveLength(1);
+    expect(last.snapshot.observations[0]).toBe(codex);
+    expect(state.lastScanCompletedAt).toBe(scanned);
+  } finally { release(); }
 });
 
 test("two observers share discovery and retire it with the last reader", async () => {

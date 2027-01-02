@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { readAntigravitySubagentTopology } from "@openscout/agent-sessions/adapters/antigravity/subagent-topology";
-import { readClaudeAgentTeamTopology } from "@openscout/agent-sessions/adapters/claude-code/team-topology";
+import { CLAUDE_TOPOLOGY_SOURCE, readClaudeAgentTeamTopology } from "@openscout/agent-sessions/adapters/claude-code/team-topology";
 import { readClaudeSubagentTopology, readClaudeSubagentTopologyAsync } from "@openscout/agent-sessions/adapters/claude-code/subagent-topology";
 import { readClaudeWorkflowTopology } from "@openscout/agent-sessions/adapters/claude-code/workflow-topology";
 import { CodexRolloutWindow, readCodexSubagentTopology, readCodexSubagentTopologyAsync } from "@openscout/agent-sessions/adapters/codex/topology";
@@ -95,6 +95,15 @@ function normalizeSources(sources: HarnessTopologySource[] | undefined): Harness
   return [...new Set(sources)];
 }
 
+function readTeams(options: HarnessTopologyObserverOptions) {
+  return readClaudeAgentTeamTopology({
+    homeDir: options.homeDir ?? homedir(),
+    cwd: options.cwd,
+    includeUnmatchedTeams: options.includeUnmatchedClaudeTeams ?? true,
+    now: options.now,
+  });
+}
+
 export function scanObservedHarnessTopologies(
   options: HarnessTopologyObserverOptions = {},
 ): ObservedHarnessTopology[] {
@@ -104,12 +113,7 @@ export function scanObservedHarnessTopologies(
   const topologies: ObservedHarnessTopology[] = [];
 
   if (sources.includes("claude")) {
-    const topology = readClaudeAgentTeamTopology({
-      homeDir,
-      cwd: options.cwd,
-      includeUnmatchedTeams: options.includeUnmatchedClaudeTeams ?? true,
-      now,
-    });
+    const topology = readTeams(options);
     if (topology) topologies.push(topology);
 
     const workflowTopology = readClaudeWorkflowTopology({
@@ -155,9 +159,10 @@ export function scanObservedHarnessTopologies(
 function topologyWatchRoots(options: HarnessTopologyObserverOptions) {
   const sources = normalizeSources(options.sources);
   const home = options.homeDir ?? homedir();
-  const roots: Array<{ base: string; path: string }> = [];
+  const roots: Array<{ base: string; path: string; teams?: boolean }> = [];
   if (sources.includes("claude")) {
-    for (const name of ["teams", "tasks", "projects"]) roots.push({ base: home, path: join(home, ".claude", name) });
+    for (const name of ["teams", "tasks"]) roots.push({ base: home, path: join(home, ".claude", name), teams: true });
+    roots.push({ base: home, path: join(home, ".claude", "projects") });
   }
   if (sources.includes("codex")) {
     for (const name of ["sessions", "agents"]) roots.push({ base: home, path: join(home, ".codex", name) });
@@ -188,12 +193,7 @@ async function scanObservedHarnessTopologiesAsync(
   const topologies: ObservedHarnessTopology[] = [];
 
   if (sources.includes("claude")) {
-    const topology = readClaudeAgentTeamTopology({
-      homeDir,
-      cwd: options.cwd,
-      includeUnmatchedTeams: options.includeUnmatchedClaudeTeams ?? true,
-      now,
-    });
+    const topology = readTeams(options);
     if (topology) topologies.push(topology);
 
     await yieldToEventLoop();
@@ -254,6 +254,7 @@ export class HarnessTopologyObserver {
   private activity = 0;
   private dueAt = Infinity;
   private dirty = false;
+  private teamsDirty = false;
   private scanInFlight: Promise<HarnessTopologySnapshot> | null = null;
   private eventCounter = 0;
   private lastSnapshot: HarnessTopologySnapshot | null = null;
@@ -271,8 +272,17 @@ export class HarnessTopologyObserver {
       if (this.observed() && this.activity === scope) {
         this.files?.stop();
         this.rolloutWindow = undefined;
-        this.files = observeTopology(topologyWatchRoots(this.options), selectedWrite => {
-          if (!selectedWrite) this.rolloutWindow = undefined;
+        this.files = observeTopology(topologyWatchRoots(this.options), kind => {
+          if (kind === "teams") {
+            if (!this.teamsDirty) {
+              this.teamsDirty = true;
+              // Drain a batch of directory notifications before reading the
+              // matching team and task files together.
+              setImmediate(() => this.refreshTeams());
+            }
+            return;
+          }
+          if (kind !== "selected") this.rolloutWindow = undefined;
           this.scheduleFsScan();
         });
       }
@@ -285,6 +295,24 @@ export class HarnessTopologyObserver {
     // A scan started before (re)attachment predates the new watches.
     // Its page may be used by the requester but cannot certify the stream.
     return this.applyScannedTopologies(next, scope === this.activity);
+  }
+
+  /** Team and task writes do not require opening historical transcripts.
+   * A write during a scan must win over the older team result it captured. */
+  private refreshTeams() {
+    if (!this.teamsDirty || this.scanInFlight || !this.observed()) return;
+    this.teamsDirty = false;
+    if (!this.revision) {
+      this.scheduleFsScan();
+      return;
+    }
+    try {
+      const team = readTeams(this.options);
+      this.applyScannedTopologies(team ? [team] : [], true, CLAUDE_TOPOLOGY_SOURCE);
+    } catch {
+      this.publish(null);
+      this.scheduleFsScan();
+    }
   }
 
   /** Runs a scan unconditionally (coalescing concurrent callers). Prefer getSnapshot(). */
@@ -303,6 +331,7 @@ export class HarnessTopologyObserver {
       })
       .finally(() => {
         this.scanInFlight = null;
+        this.refreshTeams();
         this.arm();
       });
     return this.scanInFlight;
@@ -378,7 +407,7 @@ export class HarnessTopologyObserver {
     return this.eventBuffer.slice(-limit);
   }
 
-  private applyScannedTopologies(topologies: ObservedHarnessTopology[], current: boolean): HarnessTopologySnapshot {
+  private applyScannedTopologies(topologies: ObservedHarnessTopology[], current: boolean, only?: string): HarnessTopologySnapshot {
     const nowMs = (this.options.now ?? (() => new Date()))().getTime();
     const seen = new Set<string>();
 
@@ -405,7 +434,7 @@ export class HarnessTopologyObserver {
     }
 
     for (const key of [...this.observations.keys()]) {
-      if (seen.has(key)) continue;
+      if (seen.has(key) || (only && key !== only)) continue;
       this.observations.delete(key);
       this.pushEvent({
         id: this.nextEventId("removed", key),
@@ -415,8 +444,9 @@ export class HarnessTopologyObserver {
       });
     }
 
+    if (current) this.files?.watchTeams(this.observations.get(CLAUDE_TOPOLOGY_SOURCE)?.topology);
     this.lastSnapshot = this.buildSnapshot(nowMs);
-    this.lastScanCompletedAt = Date.now();
+    if (!only) this.lastScanCompletedAt = Date.now();
     // Incremented by changed and removed events, never by observedAt.
     this.publish(current ? this.revisionEpoch + "." + this.eventCounter : null);
     return this.lastSnapshot;
@@ -525,6 +555,7 @@ export class HarnessTopologyObserver {
     this.rolloutWindow = undefined;
     this.cancelWake();
     this.dirty = false;
+    this.teamsDirty = false;
   }
 }
 

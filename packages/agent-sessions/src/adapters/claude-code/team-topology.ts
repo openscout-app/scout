@@ -31,7 +31,7 @@ type ParsedTask = ObservedHarnessTask & {
 };
 
 const TOPOLOGY_SCHEMA_VERSION = "openscout.observed-harness-topology.v1" as const;
-const CLAUDE_TOPOLOGY_SOURCE = "claude-code-agent-teams";
+export const CLAUDE_TOPOLOGY_SOURCE = "claude-code-agent-teams";
 
 const SESSION_ID_KEYS = new Set([
   "sessionid",
