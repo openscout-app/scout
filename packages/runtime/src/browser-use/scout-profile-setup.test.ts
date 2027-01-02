@@ -67,6 +67,9 @@ describe("Scout profile setup", () => {
       }) };
       const result = await setupScoutChromeProfile({ native, companion: companionWith({ browsers: ["chrome-scout"] }) });
       expect(result.ok).toBe(true);
+      const unknown = await setupScoutChromeProfile({ native, companion: companionWith({ browsers: [] }), dryRun: true });
+      expect(unknown.steps.at(-1)?.status).toBe("disconnected");
+      expect(unknown.next).toContain("existing Scout profile");
       expect(f.opened).toHaveLength(0);
     } finally { f.cleanup(); }
   });
@@ -111,6 +114,98 @@ describe("Scout profile setup", () => {
       expect(f.opened.map(o => o.profileDirectory)).toEqual(["Profile 7", "Profile 7", "Profile 7"]);
       expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
       expect(readFileSync(join(f.chromeDir, "Local State"), "utf8")).toBe(state);
+    } finally { f.cleanup(); }
+  });
+
+  test("a past Scout hello never grants control, recreates a missing profile or asks to reapprove", async () => {
+    const f = fixture();
+    try {
+      const companion = companionWith({ browsers: ["chrome-personal"], lastScoutHelloAt: 123 });
+      const report = await setupScoutChromeProfile({
+        native: f.native, companion, background: true,
+        prepareExtension: async () => { throw new Error("must not restage"); },
+      });
+      expect(report).toMatchObject({ ok: false, lastScoutHelloAt: 123 });
+      expect(report.steps.at(-1)).toMatchObject({ id: "extension", status: "disconnected" });
+      expect(report.steps.some(step => step.id === "files")).toBe(false);
+      expect(report.next).toContain("existing Scout profile");
+      expect(f.opened).toEqual([]);
+      expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
+      const refused = await companion.execute({ action: "tabs", driverId: "test", mode: "regular" });
+      expect(refused.data).toMatchObject({ code: "companion_not_connected" });
+      const reset = await setupScoutChromeProfile({ native: f.native, dryRun: true,
+        companion: companionWith({ browsers: ["chrome"], lastScoutHelloAt: 123 }) });
+      expect(reset.steps.at(-1)?.status).toBe("not_set_up");
+    } finally { f.cleanup(); }
+  });
+
+  test("stale inventory cannot wake a deleted directory and only explicit repair restores setup", async () => {
+    const f = fixture();
+    try {
+      writeFileSync(join(f.chromeDir, "Local State"), JSON.stringify({ profile: { info_cache: { "Profile 7": { name: "Scout" } } } }));
+      const staging: boolean[] = [];
+      const options = {
+        native: f.native, companion: companionWith({ browsers: [], lastScoutHelloAt: 123 }),
+        prepareExtension: async (dry: boolean) => { staging.push(dry); return { folder: f.extensionDir }; },
+      };
+      const offline = await setupScoutChromeProfile({ ...options, background: true, repair: true });
+      expect(offline.steps.find(s => s.id === "profile")?.status).toBe("would_create");
+      expect(offline.next).toContain("--repair");
+      await expect(f.native.openScoutProfileWindow("Profile 7", "resume")).rejects.toThrow("missing");
+      await expect(f.native.openScoutProfileWindow("Profile 7")).rejects.toThrow("missing");
+      expect(staging).toEqual([]);
+      await setupScoutChromeProfile({ ...options, repair: true, dryRun: true });
+      expect(staging).toEqual([true]);
+      expect(f.opened).toEqual([]);
+      expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
+      const repair = await setupScoutChromeProfile({ ...options, repair: true });
+      expect(repair.steps.find(s => s.id === "profile")?.status).toBe("created");
+      expect(repair.ok).toBe(false);
+      expect(staging).toEqual([true, false]);
+      expect(f.opened).toMatchObject([{ url: "chrome://extensions/", profileDirectory: "Scout" }]);
+      expect(existsSync(join(f.chromeDir, "Profile 7"))).toBe(false);
+      const existing = await setupScoutChromeProfile({ ...options, repair: true });
+      expect(existing.steps.find(s => s.id === "profile")?.status).toBe("ok");
+      expect(staging).toEqual([true, false, false]);
+    } finally { f.cleanup(); }
+  });
+
+  test("losing the bridge while waiting retains history without granting a connection", async () => {
+    const f = fixture();
+    try {
+      const companion = companionWith({ browsers: [], lastScoutHelloAt: 123 });
+      const first = companion.bridgeState;
+      companion.bridgeState = async () => {
+        companion.bridgeState = companionWith(null).bridgeState;
+        return first();
+      };
+      const report = await setupScoutChromeProfile({ native: f.native, background: true, resume: "wake", companion });
+      expect(report).toMatchObject({ ok: false, lastScoutHelloAt: 123 });
+      expect(report.steps.find(s => s.id === "bridge")?.status).toBe("missing");
+      expect(f.opened).toEqual([]);
+    } finally { f.cleanup(); }
+  });
+
+  test("a delayed hello cancels recovery, and a closed verified profile wakes without opening setup", async () => {
+    const f = fixture();
+    try {
+      const companion = companionWith({ browsers: [], lastScoutHelloAt: 123 });
+      const offline = companion.bridgeState;
+      const online = companionWith({ browsers: ["chrome-scout"], lastScoutHelloAt: 456 }).bridgeState;
+      let reads = 0;
+      companion.bridgeState = () => ++reads === 1 ? offline() : online();
+      const options = { native: f.native, background: true, companion, resume: "wake" as const };
+      expect((await setupScoutChromeProfile(options)).ok).toBe(true);
+      expect(f.opened).toEqual([]);
+      writeFileSync(join(f.chromeDir, "Local State"), JSON.stringify({ profile: { info_cache: { "Profile 7": { name: "Scout" } } } }));
+      mkdirSync(join(f.chromeDir, "Profile 7"));
+      companion.bridgeState = () => f.opened.length ? online() : offline();
+      expect((await setupScoutChromeProfile({ ...options, dryRun: true })).ok).toBe(false);
+      expect(f.opened).toEqual([]);
+      const report = await setupScoutChromeProfile(options);
+      expect(report).toMatchObject({ ok: true, openedWindow: true, lastScoutHelloAt: 456 });
+      expect(f.opened).toEqual([{ url: "about:blank", profileScope: "scout-scoped", profileDirectory: "Profile 7" }]);
+      expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
     } finally { f.cleanup(); }
   });
 

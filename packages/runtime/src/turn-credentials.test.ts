@@ -12,7 +12,7 @@ import {
   type PrincipalAgent,
 } from "@openscout/protocol";
 
-import { buildScoutReplyContext } from "./local-agents.js";
+import { buildAttachedSessionInvocationPrompt, buildLocalAgentDirectInvocationPrompt, buildScoutReplyContext } from "./local-agents.js";
 import { signNodePayload, type NodeIdentity } from "./node-identity-wire.js";
 import {
   darwinSleepClocks,
@@ -104,6 +104,9 @@ describe("turn credentials", () => {
     const key = identity();
     expect(buildScoutReplyContext("helper", invocation)?.turn).toBeUndefined();
     installTurnCredentialIssuer(createTurnCredentialIssuer({ identity: key, nodeId: () => "node-a", flightForInvocation: () => running, now: () => NOW }));
+    for (const prompt of [buildAttachedSessionInvocationPrompt(invocation), buildLocalAgentDirectInvocationPrompt("helper", invocation)]) {
+      expect(prompt).not.toMatch(/"credential"|ScoutReplyContext/);
+    }
     const turn = buildScoutReplyContext("helper", invocation)?.turn;
     expect(turn).toMatchObject({ flightId: "flt-1", expiresAt: NOW + 60 * 60_000 });
     expect(verifyTurnCredential(turn!.credential, { publicKey: key.publicKey, nodeId: "node-a", flight: () => running, now: NOW }).flightId).toBe("flt-1");

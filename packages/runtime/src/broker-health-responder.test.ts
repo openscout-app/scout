@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,5 +110,25 @@ describe("BrokerHealthResponder", () => {
     responder.report("storage", null);
     await Bun.sleep(20);
     expect((await read(responder.socketPath)).flags).toEqual([]);
+  });
+
+  test("a main thread that froze goes to the slow-event log when it resumes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "openscout-stall-")); roots.add(root);
+    const logPath = join(root, "slow-events.jsonl");
+    const previous = process.env.OPENSCOUT_SLOW_LOG_PATH;
+    process.env.OPENSCOUT_SLOW_LOG_PATH = logPath;
+    try {
+      const responder = await started({ busyAfterMs: 300 });
+      responder.markReady({ nodeId: "node-1" });
+      await Bun.sleep(300);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+      await Bun.sleep(700);
+    } finally {
+      if (previous === undefined) delete process.env.OPENSCOUT_SLOW_LOG_PATH;
+      else process.env.OPENSCOUT_SLOW_LOG_PATH = previous;
+    }
+    const events = readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(events).toEqual([expect.objectContaining({ source: "runtime", kind: "stall", name: "main_thread", pid: process.pid })]);
+    expect(events[0].ms).toBeGreaterThanOrEqual(900);
   });
 });

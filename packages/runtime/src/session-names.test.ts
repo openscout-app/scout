@@ -11,6 +11,7 @@ import {
   type WorkItemRecord,
 } from "@openscout/protocol";
 
+import { InMemoryControlRuntime } from "./broker.js";
 import { buildObservedSessionInventory } from "./broker-observed-sessions-read.js";
 import { readMeshNodeState } from "./mesh-node-state.js";
 import { configureControlPlaneDatabase, migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
@@ -85,6 +86,49 @@ function harness(options: {
   });
   return { service, registry };
 }
+
+test("live session names follow the registry, the operator store and history rotation", async () => {
+  const registry = new InMemoryControlRuntime();
+  const service = new SessionNameService({
+    store: new SessionNameStore(openDatabase()), nodeId: NODE, operatorActorId: "operator",
+    registry: () => registry.peek(), transcripts: () => [],
+  });
+  const entry = endpoint("ep", "a", "claude", "native");
+  const label = () => service.resolver()("claude", "native", "Untitled").name;
+  let prior = service.revision();
+  expect(prior).toBeDefined();
+  expect(harness().service.revision()).toBeUndefined();
+  const changed = () => {
+    const value = service.revision();
+    expect(value).not.toBe(prior);
+    prior = value;
+  };
+  await registry.upsertEndpoint(entry);
+  changed();
+  registry.refreshEndpointSilently({ ...entry, lastSeenAt: 42 });
+  expect(service.revision()).toBe(prior);
+  expect(label()).toBe("Untitled");
+  await registry.upsertCollaboration({ ...work("w", "a", "Triage", "working", 2), nextMoveOwnerId: "a" });
+  changed();
+  expect(label()).toBe("Triage");
+  service.set({ harness: "claude", nativeSessionId: "native", name: "Local title" });
+  changed();
+  expect(label()).toBe("Local title");
+  service.set({ harness: "claude", nativeSessionId: "native", name: null });
+  changed();
+  expect(label()).toBe("Triage");
+  registry.refreshEndpointSilently({ ...entry, sessionId: "other" });
+  changed();
+  expect(label()).toBe("Untitled");
+  registry.refreshEndpointSilently({ ...entry, sessionId: "other", metadata: { nativeSessionId: "native" } });
+  changed();
+  expect(label()).toBe("Triage");
+  registry.applyHistoryRotation({ messageIds: [], invocationIds: [], flightIds: [], collaborationIds: ["w"] });
+  changed();
+  expect(label()).toBe("Untitled");
+  registry.deleteEndpoint("ep");
+  changed();
+});
 
 describe("resolveSessionName", () => {
   test("uses the operator name, then the work title, then the harness title", () => {

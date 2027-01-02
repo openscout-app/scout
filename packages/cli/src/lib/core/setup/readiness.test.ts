@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, expect, test } from "bun:test";
-import { assessScoutSetupCompletion, loadScoutCoreReport } from "./readiness.ts";
+import { assessScoutSetupCompletion, loadScoutCoreReport, resolveScoutCoreReportTarget } from "./readiness.ts";
 import { healthyCoreReport } from "../../../cli/test-fixtures/core-report.ts";
+import { loadOrCreateStableNodeQualifier, nodeIdentityPath } from "@openscout/runtime/mesh";
 import type { HarnessCatalogSnapshot } from "@openscout/runtime/harnesses";
 import type { CoreReportHealthPayload } from "@openscout/runtime/setup";
 
@@ -18,6 +19,11 @@ function payload(): CoreReportHealthPayload {
   if (health.state !== "observed") throw Error("invalid fixture");
   return structuredClone(health.payload);
 }
+/** A home of its own: without a configured node, the target reads the identity persisted there. */
+function emptyHome() {
+  const root = mkdtempSync(join(tmpdir(), "core-health-home-")); roots.push(root);
+  return root;
+}
 function endpoint(body: unknown, status = 200) {
   let reads = 0;
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch(request) {
@@ -26,7 +32,7 @@ function endpoint(body: unknown, status = 200) {
     return Response.json(body, { status });
   } });
   servers.push(server);
-  return { env: { OPENSCOUT_BROKER_URL: server.url.href, OPENSCOUT_INSTANCE: "core-proof", OPENSCOUT_NODE_ID: "node-test" }, reads: () => reads };
+  return { env: { HOME: emptyHome(), OPENSCOUT_BROKER_URL: server.url.href, OPENSCOUT_INSTANCE: "core-proof", OPENSCOUT_NODE_ID: "node-test" }, reads: () => reads };
 }
 const broker = { health: { ok: true } };
 test("core completion uses the public assessor, with no app or coding agent required", async () => {
@@ -48,6 +54,35 @@ test("an unverified or wrong identity cannot complete core setup", async () => {
     expect(assessScoutSetupCompletion({ coreReport: report, broker }).outcome).toBe("running");
     expect(report.service.identity).toBe(expected ? "mismatch" : "unverified");
   }
+});
+test("a first setup expects the node this machine's runtime persisted, with nothing configured", async () => {
+  const home = emptyHome();
+  const local = { HOME: home, OPENSCOUT_INSTANCE: "prod" };
+  loadOrCreateStableNodeQualifier("studio.local", undefined, { env: local });
+  const assess = async (nodeId: string, env: NodeJS.ProcessEnv = {}) => {
+    const e = endpoint({ ...payload(), nodeId });
+    const coreReport = await loadScoutCoreReport({ env: { ...local, OPENSCOUT_BROKER_URL: e.env.OPENSCOUT_BROKER_URL, ...env } });
+    return { expected: coreReport.target.expectedNodeId, identity: coreReport.service.identity,
+      outcome: assessScoutSetupCompletion({ coreReport, broker }).outcome };
+  };
+  expect(await assess("studio-local-openscout")).toEqual({ expected: "studio-local-openscout", identity: "matched", outcome: "ready" });
+  expect(await assess("studio-local-lab", { OPENSCOUT_MESH_ID: "lab" })).toMatchObject({ identity: "matched", outcome: "ready" });
+  // Another runtime on the selected port is not this machine's.
+  expect(await assess("other-host-openscout")).toMatchObject({ identity: "mismatch", outcome: "running" });
+  // A configured node stays the only expectation, even when the persisted one would match.
+  expect(await assess("studio-local-openscout", { OPENSCOUT_NODE_ID: "pinned" })).toEqual({ expected: "pinned", identity: "mismatch", outcome: "running" });
+  // The local identity says nothing about a runtime on another machine.
+  expect(resolveScoutCoreReportTarget({ ...local, OPENSCOUT_BROKER_URL: "https://studio.example.test:43110" })).not.toHaveProperty("expectedNodeId");
+});
+test("an unreadable persisted identity leaves the node unverified instead of failing the read", async () => {
+  const broken = { HOME: emptyHome(), OPENSCOUT_INSTANCE: "prod" };
+  const file = nodeIdentityPath(undefined, { env: broken });
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "{");
+  const e = endpoint({ ...payload(), nodeId: "studio-local-openscout" });
+  const coreReport = await loadScoutCoreReport({ env: { ...broken, OPENSCOUT_BROKER_URL: e.env.OPENSCOUT_BROKER_URL } });
+  expect(coreReport.service.identity).toBe("unverified");
+  expect(assessScoutSetupCompletion({ coreReport, broker }).outcome).toBe("running");
 });
 test("real startup, journal and storage failures remain visible, not repaired by optional app fields", async () => {
   for (const body of [
@@ -82,7 +117,7 @@ test("invalid and unavailable health never mean healthy or stopped", async () =>
   for (const report of [invalid, missing]) expect(assessScoutSetupCompletion({ coreReport: report, broker }).outcome).toBe("running");
 });
 test("foreground handoff is acquisition guidance, never a core-ready claim; required failures survive it", async () => {
-  const coreReport = await loadScoutCoreReport({ env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:1" } });
+  const coreReport = await loadScoutCoreReport({ env: { HOME: emptyHome(), OPENSCOUT_BROKER_URL: "http://127.0.0.1:1" } });
   const input = { coreReport, broker: { health: { ok: false }, reachable: false, serviceAdapter: "headless-foreground" }, brokerHandoff: { command: "openscout-runtime broker" } };
   expect(assessScoutSetupCompletion(input)).toMatchObject({ outcome: "handoff", nextStep: "openscout-runtime broker", coreCompletion: { outcome: "pending" } });
   expect(assessScoutSetupCompletion({ ...input, failures: ["required setup failed"] }).outcome).toBe("failed");
@@ -109,7 +144,7 @@ test("deadline and cancellation retain unknown core state instead of proving sto
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch() {
     await Bun.sleep(100); return Response.json(payload());
   } }); servers.push(server);
-  const env = { OPENSCOUT_BROKER_URL: server.url.href };
+  const env = { HOME: emptyHome(), OPENSCOUT_BROKER_URL: server.url.href };
   const timed = await loadScoutCoreReport({ env, signal: AbortSignal.timeout(10) });
   expect(timed.service.health.state).toBe("timed_out");
   const controller = new AbortController(); controller.abort();

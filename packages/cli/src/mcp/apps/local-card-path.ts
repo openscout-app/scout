@@ -31,6 +31,11 @@ function followPath(page: string): string | null {
   return clean.size > 1 && page === path ? path : null;
 }
 
+/** Review only. A decision still goes through the Inbox's own confirmation. */
+export function permissionInboxPath(id: string): string {
+  return `/inbox?request=${encodeURIComponent("permission:" + id)}`;
+}
+
 export function localCardPath({ workId, page }: { workId?: string; page?: string }): string | null {
   if (workId !== undefined) {
     return page === undefined && /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,199}$/.test(workId)
@@ -38,6 +43,11 @@ export function localCardPath({ workId, page }: { workId?: string; page?: string
   }
   if (!page) return null;
   if (indexes.has(page)) return page;
+  if (page.startsWith("/inbox?")) {
+    const request = new URLSearchParams(page.slice("/inbox?".length)).get("request");
+    const id = request?.startsWith("permission:") ? request.slice("permission:".length) : "";
+    return validId.test(id) && page === permissionInboxPath(id) ? page : null;
+  }
   if (page.startsWith("/follow?")) return followPath(page);
   const parts = page.split("/");
   if (parts[0] !== "") return null;

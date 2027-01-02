@@ -1776,6 +1776,85 @@ export async function readScoutBrokerConversation(
   }
 }
 
+/** The most rows the runtime serves in one `/v1/messages` read. */
+export const SCOUT_THREAD_MAX_MESSAGES = 500;
+
+/**
+ * One chat as the runtime has it now: its record, its newest messages from the
+ * last day, and the actors the caller names. Every read is by index, so the
+ * cost follows the page and not this host's history. Nothing is cached here: a
+ * phone reads again because something changed. A chat the runtime does not
+ * have is absent from `conversations`. A failed read throws, and is never
+ * retried as a full one.
+ */
+export async function readScoutThread(
+  conversationId: string,
+  options: {
+    /** How many messages normally fill the page. */
+    messages: number;
+    /** Whether these messages fill the page. Some are never shown, and some pages start further back. */
+    fills: (thread: ScoutBrokerSnapshot) => boolean;
+    actors: (thread: ScoutBrokerSnapshot) => string[];
+    /** Also read those actors' endpoints and open runs. */
+    work?: boolean;
+  },
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutBrokerSnapshot> {
+  const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
+  const since = Date.now() - DEFAULT_SCOUT_BROKER_SNAPSHOT_WINDOW_MS;
+  const thread = createRuntimeRegistrySnapshot();
+  let limit = Math.min(options.messages, SCOUT_THREAD_MAX_MESSAGES);
+  /** Resolves to whether there may be older messages than these. */
+  const readNewest = async (): Promise<boolean> => {
+    const query = new URLSearchParams({ conversationId, since: String(since), limit: String(limit) });
+    const rows = await brokerReadJson<MessageRecord[]>(baseUrl, `/v1/messages?${query}`, { signal });
+    if (!Array.isArray(rows)) throw new Error("Invalid message page");
+    thread.messages = Object.fromEntries(rows.map((row) => [row.id, row]));
+    return rows.length >= limit;
+  };
+  let [conversation, more] = await Promise.all([
+    readPairingSpineRecord<Record<string, unknown>>(baseUrl, "conversation", conversationId, { signal }),
+    readNewest(),
+  ]);
+  if (conversation) thread.conversations[conversationId] = conversation as unknown as ConversationDefinition;
+  if (more && limit < SCOUT_THREAD_MAX_MESSAGES && !options.fills(thread)) {
+    limit = SCOUT_THREAD_MAX_MESSAGES;
+    more = await readNewest();
+  }
+  if (more && !options.fills(thread)) {
+    // Older than one read serves. The day's cached records have those, and
+    // the rows just read stay newer than any copy there.
+    const day = await loadScoutBrokerContext(baseUrl);
+    if (!day) throw new Error("The day's records are unavailable");
+    const older = Object.values(day.snapshot.messages).filter((message) => message.conversationId === conversationId);
+    thread.messages = { ...Object.fromEntries(older.map((message) => [message.id, message])), ...thread.messages };
+  }
+
+  await Promise.all(options.actors(thread).map(async (actorId) => {
+    const readActor = async () => {
+      const actor = await readPairingSpineRecord<Record<string, unknown>>(baseUrl, "actor", actorId, { signal });
+      if (!actor) return;
+      thread.actors[actorId] = actor as unknown as ActorIdentity;
+      if (actor.kind === "agent") thread.agents[actorId] = actor as unknown as AgentDefinition;
+    };
+    const readEndpoints = async () => {
+      for (const endpoint of await listPairingSpineCollection<AgentEndpoint & Record<string, unknown>>(baseUrl, "endpoint",
+        { signal, params: { actorId } })) thread.endpoints[endpoint.id] = { ...endpoint, agentId: actorId };
+    };
+    const readRuns = async (state: FlightRecord["state"]) => {
+      for (const flight of await listPairingSpineCollection<FlightRecord & Record<string, unknown>>(baseUrl, "flight", {
+        signal,
+        params: { targetActorId: actorId, state },
+        // Newest first, and a run older than the day is not shown.
+        stopWhen: (page) => (epochMs(page.at(-1)?.startedAt ?? since) ?? since) < since,
+      })) thread.flights[flight.id] = flight;
+    };
+    await Promise.all([readActor(),
+      ...(options.work ? [readEndpoints(), readRuns("queued"), readRuns("running"), readRuns("waiting")] : [])]);
+  }));
+  return thread;
+}
+
 /**
  * One bounded page of this host's chats, or null where the runtime does not
  * serve it (an older one refuses the view). An unreachable or failing runtime

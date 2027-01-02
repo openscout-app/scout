@@ -18,6 +18,7 @@ import {
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import { isInactiveLocalAgent } from "./broker-endpoint-selection.js";
+import { markRoutingRegistryVersion } from "./registry.js";
 
 function makeAgent(input: {
   id: string;
@@ -1325,6 +1326,21 @@ describe("resolveBrokerRouteTarget", () => {
     }
   });
 
+  test("routes a target agent id that names a session without a card to that session", () => {
+    const sessionId = "session-replied-to";
+    const snapshot = makeSnapshot(
+      [],
+      [makeEndpoint({ id: "endpoint-chopin", agentId: sessionId, harness: "codex", sessionId, metadata: { cardless: true } })],
+      {},
+      { [sessionId]: makeSessionActor({ id: sessionId, handle: "project-chopin" }) },
+    );
+    const resolve = (targetAgentId: string) => resolveBrokerRouteTarget(snapshot, { targetAgentId }, { helpers });
+
+    const result = resolve(sessionId);
+    expect(result.kind === "resolved_session" ? result.session.actorId : result.kind).toBe(sessionId);
+    expect(resolve("session-nobody-knows").kind).toBe("unknown");
+  });
+
   test("keeps stale direct agent ids on the explicitly requested agent", () => {
     const snapshot = makeSnapshot([
       makeAgent({
@@ -1686,5 +1702,39 @@ describe("versioned routing indexes", () => {
     snapshot.agents.one = { ...snapshot.agents.one!, handle: "renamed" };
     expect(resolveAgentLabel(snapshot, "xyz", { helpers }).kind).toBe("unknown");
     expect(resolveAgentLabel(snapshot, "renamed", { helpers }).kind).toBe("resolved");
+  });
+
+  test("direct cardless session replies use the endpoint index instead of scanning all endpoints", async () => {
+    const runtime = createInMemoryControlRuntime();
+    for (let i = 0; i < 40; i += 1) {
+      await runtime.upsertActor(makeSessionActor({ id: `session-other-${i}`, handle: `other-${i}` }));
+      await runtime.upsertEndpoint(makeEndpoint({ id: `ep-other-${i}`, agentId: `session-other-${i}`, harness: "codex" }));
+    }
+    await runtime.upsertActor(makeSessionActor({ id: "session-target", handle: "target-session" }));
+    await runtime.upsertEndpoint(makeEndpoint({ id: "ep-target", agentId: "session-target", harness: "codex", sessionId: "session-target" }));
+
+    const base = runtime.routingSnapshot();
+    let scannedAllEndpoints = false;
+    const guarded = {
+      ...base,
+      endpoints: new Proxy(base.endpoints, {
+        ownKeys() {
+          scannedAllEndpoints = true;
+          return Reflect.ownKeys(base.endpoints);
+        },
+      }),
+    };
+    markRoutingRegistryVersion(guarded);
+    // Warm the versioned routing index once before asserting per-reply scans.
+    resolveBrokerRouteTarget(guarded, { targetAgentId: "session-other-0" }, { helpers });
+    scannedAllEndpoints = false;
+
+    const hit = resolveBrokerRouteTarget(guarded, { targetAgentId: "session-target" }, { helpers });
+    expect(hit.kind).toBe("resolved_session");
+    expect(scannedAllEndpoints).toBe(false);
+
+    const miss = resolveBrokerRouteTarget(guarded, { targetAgentId: "session-missing" }, { helpers });
+    expect(miss.kind).toBe("unknown");
+    expect(scannedAllEndpoints).toBe(false);
   });
 });
