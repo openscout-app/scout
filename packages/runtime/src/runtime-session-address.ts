@@ -13,9 +13,10 @@ import {
   endpointCandidateState,
   endpointLifecycleAt,
   endpointMatchesTargetSession,
+  endpointsForSession,
   isStaleLocalEndpoint,
 } from "./broker-endpoint-selection.js";
-import type { RuntimeRegistrySnapshot } from "./registry.js";
+import { registryValues, routingRegistryVersion, type RuntimeRegistrySnapshot } from "./registry.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 
 /** The slice of the runtime snapshot session addressing reads. */
@@ -70,6 +71,14 @@ export function endpointMatchesTargetSessionAddress(
   return onHost && endpointMatchesTargetSession(endpoint, address.handle);
 }
 
+/** Only a full runtime registry carries a version, and its session index answers without a scan. */
+function endpointsForSelector(snapshot: SessionAddressSnapshot, selector: string): readonly AgentEndpoint[] {
+  const registry = snapshot as RuntimeRegistrySnapshot;
+  return routingRegistryVersion(registry)
+    ? endpointsForSession(registry, selector)
+    : [...registryValues(snapshot.endpoints)].filter((endpoint) => endpointMatchesTargetSession(endpoint, selector));
+}
+
 /**
  * Address for any session selector the broker accepts (canonical handle,
  * native id, endpoint id). Returns null unless the selector names exactly one
@@ -82,8 +91,7 @@ export function runtimeSessionAddressForSessionId(
   const selector = sessionId?.trim();
   if (!selector) return null;
   const addresses = new Set(
-    Object.values(snapshot.endpoints)
-      .filter((endpoint) => endpointMatchesTargetSession(endpoint, selector))
+    endpointsForSelector(snapshot, selector)
       .map((endpoint) => runtimeSessionAddressForEndpoint(snapshot, endpoint))
       .filter((address): address is string => Boolean(address)),
   );

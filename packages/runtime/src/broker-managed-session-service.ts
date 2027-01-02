@@ -12,6 +12,7 @@ import {
   type EnsurePairingSessionForCodexThreadInput,
   type PairingSession,
 } from "./pairing-session-agents.js";
+import { agentDirectory, matchingEndpoints, registryValues } from "./registry.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { LiveTerminalSession } from "./live-terminal-session.js";
 import {
@@ -27,11 +28,10 @@ import {
   buildManagedLocalSessionPairingEndpointBinding,
   buildManagedPairingAgent,
   isLegacyPairingSessionMetadata,
-  legacyPairingEndpoints,
+  isManagedPairingSessionMetadata,
   managedLocalSessionDefaultDisplayName,
   managedLocalSessionEndpointForAgent,
   managedPairingEndpointForAgent,
-  managedPairingEndpoints,
   normalizeManagedAgentSelector,
   pairingExternalSessionId,
   resolveManagedSessionAttachTarget,
@@ -45,6 +45,8 @@ import {
 
 type BrokerManagedSessionRuntime = {
   snapshot(): RuntimeSnapshot;
+  /** The live registry, for the sync passes that touch only pairing records. */
+  peek(): Readonly<RuntimeSnapshot>;
 };
 
 export type BrokerManagedSessionServiceOptions = {
@@ -95,10 +97,19 @@ export class BrokerManagedSessionService {
   constructor(private readonly options: BrokerManagedSessionServiceOptions) {}
 
   async retireLegacyPairingSessionAgents(): Promise<void> {
-    const snapshot = this.options.runtime.snapshot();
+    const { agents, endpoints } = this.options.runtime.peek();
     const retiredAt = this.now();
+    // Read both sets before the first write, so every pass works from one version of the registry.
+    const legacyEndpoints = [...matchingEndpoints(endpoints, (endpoint) =>
+      endpoint.transport === "pairing_bridge"
+      && endpoint.nodeId === this.options.nodeId
+      && isLegacyPairingSessionMetadata(endpoint.metadata))];
+    const legacyAgents = [...registryValues(agents, Object.values(agentDirectory(agents))
+      .filter((agent) => isLegacyPairingSessionMetadata(agent.metadata)
+        && (!agent.authorityNodeId || agent.authorityNodeId === this.options.nodeId))
+      .map((agent) => agent.id))];
 
-    for (const endpoint of legacyPairingEndpoints(snapshot, this.options.nodeId)) {
+    for (const endpoint of legacyEndpoints) {
       const nextEndpoint = {
         ...endpoint,
         state: "offline" as const,
@@ -118,14 +129,7 @@ export class BrokerManagedSessionService {
       }
     }
 
-    for (const agent of Object.values(snapshot.agents)) {
-      if (!isLegacyPairingSessionMetadata(agent.metadata)) {
-        continue;
-      }
-      if (agent.authorityNodeId && agent.authorityNodeId !== this.options.nodeId) {
-        continue;
-      }
-
+    for (const agent of legacyAgents) {
       const nextAgent = {
         ...agent,
         metadata: {
@@ -144,9 +148,13 @@ export class BrokerManagedSessionService {
   }
 
   async reconcileManagedPairingEndpoints(): Promise<void> {
-    const snapshot = this.options.runtime.snapshot();
+    const { agents, endpoints } = this.options.runtime.peek();
+    const managedEndpoints = [...matchingEndpoints(endpoints, (endpoint) =>
+      endpoint.transport === "pairing_bridge"
+      && endpoint.nodeId === this.options.nodeId
+      && isManagedPairingSessionMetadata(endpoint.metadata))];
 
-    for (const endpoint of managedPairingEndpoints(snapshot, this.options.nodeId)) {
+    for (const endpoint of managedEndpoints) {
       const externalSessionId = pairingExternalSessionId(endpoint);
       if (!externalSessionId) {
         if (endpoint.state !== "offline") {
@@ -183,7 +191,7 @@ export class BrokerManagedSessionService {
         continue;
       }
 
-      const agent = snapshot.agents[endpoint.agentId];
+      const agent = agentDirectory(agents)[endpoint.agentId];
       const nextEndpoint = buildManagedPairingEndpointBinding({
         agentId: endpoint.agentId,
         nodeId: this.options.nodeId,

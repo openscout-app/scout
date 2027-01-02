@@ -1,6 +1,7 @@
 import type { ActorIdentity, MessageRecord, ScoutDeliverRequest, ScoutDeliverResponse, ScoutSessionInputReceipt } from "@openscout/protocol";
 import { blocksHostSessionReuse } from "./permission-policy.js";
 import type { BrokerDeliveryAcceptanceServiceOptions } from "./broker-delivery-acceptance-service.js";
+import { endpointsForSession } from "./broker-endpoint-selection.js";
 import { deliveryRequestMessageId } from "./broker-delivery-receipt-recovery.js";
 import { dispatchRequest } from "./broker-delivery-routing.js";
 import { flatDispatchSessionId } from "./broker-session-wake.js";
@@ -87,7 +88,8 @@ export async function acceptSessionInput(
   const sessionId = target.sessionId.trim();
   const harness = target.harness;
   const snapshot = deps.runtimeSnapshot();
-  const matchingEndpoints = Object.values(snapshot.endpoints)
+  // The session index also matches weaker aliases, so keep only the ids that prove the session.
+  const matchingEndpoints = endpointsForSession(snapshot, sessionId)
     .filter(endpoint => endpoint.nodeId === deps.nodeId && endpoint.harness === harness
       && [endpoint.sessionId, endpoint.metadata?.externalSessionId, endpoint.metadata?.threadId, endpoint.metadata?.nativeSessionId].includes(sessionId));
   // Ignore stale `relay-agent-registry` shadow twin actors when a real live endpoint already owns the same physical session.

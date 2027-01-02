@@ -15,7 +15,7 @@ import {
   type WorkItemRecord,
 } from "@openscout/protocol";
 
-import { sessionNameVersion } from "./registry.js";
+import { endpointDirectory, matchingEndpoints, sessionNameVersion } from "./registry.js";
 import { observedHarness } from "./broker-observed-sessions-read.js";
 import { endpointMatchesTargetSessionAddress } from "./runtime-session-address.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
@@ -159,11 +159,8 @@ export function deriveSessionWorkTitles(input: {
   // Few agents hold current work, so most endpoints are passed over by id alone.
   const sessionsByAgent = new Map<string, Set<string>>();
   const endpointsByAgent = new Map<string, AgentEndpoint[]>();
-  for (const id in input.endpoints) {
-    if (!Object.hasOwn(input.endpoints, id)) continue;
-    const endpoint = input.endpoints[id]!;
-    if (!workByAgent.has(endpoint.agentId) || endpoint.nodeId !== input.nodeId) continue;
-    if (!validId(endpoint.agentId) || !validId(endpoint.harness)) continue;
+  for (const endpoint of matchingEndpoints(input.endpoints, (entry) => workByAgent.has(entry.agentId)
+    && entry.nodeId === input.nodeId && validId(entry.agentId) && validId(entry.harness))) {
     const harness = observedHarness(endpoint.harness);
     // All ids of one endpoint name the same session; the harness's own id counts it once.
     const nativeIds = endpointNativeIds(endpoint);
@@ -327,7 +324,7 @@ export class SessionNameService {
     const prefixed = /^([a-z][a-z0-9-]*):(.+)$/u.exec(selector);
     const knownHarnesses = new Set([
       ...transcripts.map((transcript) => observedHarness(transcript.source)),
-      ...Object.values(registry.endpoints).map((endpoint) => observedHarness(endpoint.harness)),
+      ...Object.values(endpointDirectory(registry.endpoints)).map((endpoint) => observedHarness(endpoint.harness)),
       "claude", "codex", "pi",
     ]);
     if (prefixed && prefixed[1] !== "session" && knownHarnesses.has(observedHarness(prefixed[1]!))) {
@@ -340,8 +337,8 @@ export class SessionNameService {
     for (const transcript of transcripts) {
       if (transcript.sessionId === bare && validId(transcript.source)) add(transcript.source, bare);
     }
-    for (const endpoint of Object.values(registry.endpoints)) {
-      if (endpoint.nodeId !== this.options.nodeId || !validId(endpoint.harness)) continue;
+    for (const endpoint of matchingEndpoints(registry.endpoints, (entry) => entry.nodeId === this.options.nodeId
+      && validId(entry.harness) && (!harness || observedHarness(entry.harness) === harness))) {
       const matches = endpoint.agentId === bare
         || endpoint.id === bare
         || endpointMatchesTargetSessionAddress(registry, endpoint, selector);

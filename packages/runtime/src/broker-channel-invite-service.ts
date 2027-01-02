@@ -18,10 +18,13 @@ import {
   type ConversationDefinition,
 } from "@openscout/protocol";
 
+import { registryValues } from "./registry.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
 export type BrokerChannelInviteRuntime = {
   snapshot(): RuntimeSnapshot;
+  /** The live registry. Every read here is synchronous, so none needs a full copy. */
+  peek?(): Readonly<RuntimeSnapshot>;
 };
 
 export type BrokerChannelInviteServiceDeps = {
@@ -259,7 +262,7 @@ export class BrokerChannelInviteService {
         return { ok: false, error: rejection.message, rejection };
       }
 
-      const snapshot = this.deps.runtime.snapshot();
+      const snapshot = this.registry();
       const actorId = command.request.actorId?.trim() ?? "";
       const isRegistered = Boolean(snapshot.agents[actorId] || snapshot.actors[actorId]);
       if (!isRegistered) {
@@ -406,8 +409,7 @@ export class BrokerChannelInviteService {
   } | null => {
     const normalized = tokenHash.trim().toLowerCase();
     if (!normalized) return null;
-    const snapshot = this.deps.runtime.snapshot();
-    for (const conversation of Object.values(snapshot.conversations)) {
+    for (const conversation of registryValues(this.registry().conversations)) {
       const invite = findChannelInviteByTokenHash(
         readChannelInvites(conversation.metadata),
         normalized,
@@ -417,8 +419,12 @@ export class BrokerChannelInviteService {
     return null;
   };
 
+  private registry(): Readonly<RuntimeSnapshot> {
+    return this.deps.runtime.peek?.() ?? this.deps.runtime.snapshot();
+  }
+
   private channelConversation(channelId: string): ConversationDefinition | null {
-    const conversation = this.deps.runtime.snapshot().conversations[channelId.trim()];
+    const conversation = this.registry().conversations[channelId.trim()];
     if (!conversation) return null;
     // Invitations are a channel affordance. A direct message has no roster to
     // join, and a thread inherits its parent's membership.

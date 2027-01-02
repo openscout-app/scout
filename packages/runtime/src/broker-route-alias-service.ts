@@ -22,12 +22,14 @@ import { SCOUT_RESERVED_AGENT_NAMES } from "@openscout/protocol";
 
 import {
   endpointMatchesTargetSession,
+  endpointsForSession,
   isStaleLocalEndpoint,
 } from "./broker-endpoint-selection.js";
 import {
   BrokerRouteAliasStore,
   type RouteAliasScopeKey,
 } from "./broker-route-alias-store.js";
+import { agentDirectory, endpointCandidates, endpointDirectory } from "./registry.js";
 import {
   buildAgentLabelCandidates,
   resolveBrokerRouteTarget,
@@ -83,10 +85,12 @@ function metadataString(metadata: MetadataMap | undefined, key: string): string 
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+type ProjectEndpoint = Pick<AgentEndpoint, "id" | "projectRoot" | "cwd">;
+
 /** The endpoint that names each agent's project: the one with the greatest id. */
-function projectEndpointsByAgent(snapshot: RuntimeSnapshot): Map<string, AgentEndpoint> {
-  const byAgent = new Map<string, AgentEndpoint>();
-  for (const endpoint of Object.values(snapshot.endpoints)) {
+function projectEndpointsByAgent(snapshot: RuntimeSnapshot): Map<string, ProjectEndpoint> {
+  const byAgent = new Map<string, ProjectEndpoint>();
+  for (const endpoint of Object.values(endpointDirectory(snapshot.endpoints))) {
     const current = byAgent.get(endpoint.agentId);
     if (!current || endpoint.id.localeCompare(current.id) > 0) byAgent.set(endpoint.agentId, endpoint);
   }
@@ -94,8 +98,8 @@ function projectEndpointsByAgent(snapshot: RuntimeSnapshot): Map<string, AgentEn
 }
 
 function projectRootForAgent(
-  projectEndpoints: ReadonlyMap<string, AgentEndpoint>,
-  agent: AgentDefinition,
+  projectEndpoints: ReadonlyMap<string, ProjectEndpoint>,
+  agent: Pick<AgentDefinition, "id" | "metadata">,
 ): string | undefined {
   const endpoint = projectEndpoints.get(agent.id);
   return endpoint?.projectRoot?.trim()
@@ -106,7 +110,7 @@ function projectRootForAgent(
 function projectRoots(snapshot: RuntimeSnapshot): string[] {
   const projectEndpoints = projectEndpointsByAgent(snapshot);
   return [...new Set(
-    Object.values(snapshot.agents)
+    Object.values(agentDirectory(snapshot.agents))
       .map((agent) => projectRootForAgent(projectEndpoints, agent))
       .filter((value): value is string => Boolean(value))
       .map(normalizePath),
@@ -455,8 +459,7 @@ export class BrokerRouteAliasService {
       );
     }
     if (target.kind === "session_id") {
-      const matches = Object.values(this.options.runtimeSnapshot().endpoints)
-        .filter((endpoint) => endpointMatchesTargetSession(endpoint, target.sessionId))
+      const matches = endpointsForSession(this.options.runtimeSnapshot(), target.sessionId)
         .filter((endpoint) => !target.harness || endpoint.harness === target.harness);
       if (matches.length !== 1) {
         throw new BrokerRouteAliasError("alias_session_not_reachable", `session ${target.sessionId} resolves to ${matches.length} broker endpoints; use one exact broker-known session`);
@@ -487,10 +490,8 @@ export class BrokerRouteAliasService {
     }
     const claimedSession = metadataString(caller?.metadata, "sessionId")
       || metadataString(caller?.metadata, "runtimeSessionId");
-    const endpoints = Object.values(snapshot.endpoints).filter((endpoint) =>
-      endpoint.agentId === callerId
-      && (!claimedSession || endpointMatchesTargetSession(endpoint, claimedSession))
-    );
+    const endpoints = endpointCandidates(snapshot.endpoints, { agentId: callerId })
+      .filter((endpoint) => !claimedSession || endpointMatchesTargetSession(endpoint, claimedSession));
     if (endpoints.length !== 1) {
       throw new BrokerRouteAliasError("not_authorized", "broker cannot prove one exact attached session for this caller");
     }

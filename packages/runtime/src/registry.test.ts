@@ -11,9 +11,16 @@ import type {
 } from "@openscout/protocol";
 
 import {
+  ColdRegistry,
+  agentDirectory,
   createRuntimeRegistrySnapshot,
+  endpointDirectory,
+  isAgentOnActiveField,
+  isEndpointOnActiveField,
   queryRuntimeRegistrySnapshot,
+  queryRuntimeRegistrySnapshotAsync,
   queryRuntimeNotificationRouting,
+  type RuntimeRegistrySnapshot,
 } from "./registry.js";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -450,4 +457,79 @@ test("conversations carrying top-level createdAt older than since are excluded w
   });
   const selected = queryRuntimeRegistrySnapshot(snapshot, { since: 1_000, scope: "conversations" });
   expect(Object.keys(selected.conversations)).toEqual(["fresh"]);
+});
+
+/** The same rows with none resident, and the size of each store read by collection. */
+function coldCopy(full: RuntimeRegistrySnapshot) {
+  const reads = { actors: [] as number[], agents: [] as number[], endpoints: [] as number[], conversations: [] as number[] };
+  const load = <K extends keyof typeof reads>(kind: K) => (ids: string[]) => {
+    reads[kind].push(ids.length);
+    return new Map(ids.map(id => [id, full[kind][id]!])) as Map<string, RuntimeRegistrySnapshot[K][string]>;
+  };
+  const registry = new ColdRegistry({
+    actors: load("actors"), agents: load("agents"), endpoints: load("endpoints"), conversations: load("conversations"),
+  });
+  for (const row of Object.values(full.actors)) registry.actors.add(row, false);
+  for (const row of Object.values(full.agents)) registry.agents.add(row, false);
+  for (const row of Object.values(full.endpoints)) registry.endpoints.add(row, false);
+  for (const row of Object.values(full.conversations)) registry.conversations.add(row, false);
+  const snapshot = { ...full };
+  registry.attach(snapshot);
+  return { snapshot, reads };
+}
+
+describe("a registry whose rows are cold", () => {
+  test("index rows give the same active-field answer as full rows, without keeping their payload", () => {
+    const states: Record<string, Record<string, unknown>> = {
+      active: {},
+      stale: { staleLocalRegistration: true },
+      retired: { retiredFromFleet: true },
+      inactive: { inactiveAt: 5 },
+      archived: { archivedAt: 5 },
+      // Only a numeric stamp takes a record off the field.
+      unstamped: { inactiveAt: "5", archivedAt: null },
+    };
+    const entries = Object.entries(states).map(([id, metadata]) => [id, { ...metadata, profile: { prompt: "private" } }] as const);
+    const { snapshot, reads } = coldCopy(createRuntimeRegistrySnapshot({
+      agents: Object.fromEntries(entries.map(([id, metadata]) => [id, agent(id, metadata)])),
+      endpoints: Object.fromEntries(entries.map(([id, metadata]) => [id, { ...endpoint(id, id, "idle", metadata), updatedAt: 7 }])),
+    }));
+    const agents = agentDirectory(snapshot.agents);
+    const endpoints = endpointDirectory(snapshot.endpoints);
+
+    expect(Object.keys(states).filter(id => isAgentOnActiveField(agents[id]))).toEqual(["active", "unstamped"]);
+    expect(Object.keys(states).filter(id => isEndpointOnActiveField(endpoints[id]))).toEqual(["active", "unstamped"]);
+    expect(endpoints.active).toMatchObject({ updatedAt: 7 });
+    expect(JSON.stringify([agents, endpoints])).not.toContain("private");
+    expect(reads).toEqual({ actors: [], agents: [], endpoints: [], conversations: [] });
+  });
+
+  test("the agents scope reads cold agents in pages", async () => {
+    const full = createRuntimeRegistrySnapshot({
+      agents: Object.fromEntries(Array.from({ length: 600 }, (_, i) => ["agent-" + i, agent("agent-" + i)])),
+    });
+    for (const query of [queryRuntimeRegistrySnapshot, queryRuntimeRegistrySnapshotAsync]) {
+      const { snapshot, reads } = coldCopy(full);
+      expect((await query(snapshot, { scope: "agents" })).agents).toEqual(full.agents);
+      expect(reads.agents).toEqual([256, 256, 88]);
+    }
+  });
+
+  test("a conversation window reads each current endpoint once and no row alone", () => {
+    const ids = Array.from({ length: 300 }, (_, i) => "agent-" + i);
+    const full = createRuntimeRegistrySnapshot({
+      actors: { operator: actor("operator"), ...Object.fromEntries(ids.map(id => [id, agent(id)])) },
+      agents: Object.fromEntries(ids.map(id => [id, agent(id)])),
+      // Every third registration is stale, which the index alone can tell.
+      endpoints: Object.fromEntries(ids.map((id, i) => [id, endpoint(id, id, "idle", { staleLocalRegistration: i % 3 === 0 })])),
+      conversations: { room: { ...conversation("room", [...ids, "operator"], 10), kind: "channel" } },
+      messages: { recent: message("recent", "room", "operator", 10) },
+    });
+    const { snapshot, reads } = coldCopy(full);
+    const query = { since: 1, scope: "conversations" } as const;
+    expect(queryRuntimeRegistrySnapshot(snapshot, query)).toEqual(queryRuntimeRegistrySnapshot(full, query));
+    expect(reads.endpoints).toEqual([200]);
+    expect(reads.actors).toHaveLength(1);
+    expect(reads.agents).toHaveLength(1);
+  });
 });
