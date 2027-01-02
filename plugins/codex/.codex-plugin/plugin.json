@@ -1,7 +1,7 @@
 {
   "name": "openscout",
   "version": "0.3.0",
-  "description": "Unified OpenScout plugin: coordinate Scout Swarms and Scout Boards across harnesses and mesh hosts, with live SEP-1865 MCP Apps for Work & Swarms, Scout Board, Session Radar & Mesh, Rooms & Inbox, Computer Viewport, Operator Decisions, Show Previews, and the Scout Control Plane.",
+  "description": "Unified OpenScout plugin: four core inline views (Board, Radar, Inbox, Show), one composable Gen-UI `view` surface, six always-on MCP prompts (/scout, /board, /radar, /inbox, /brief, /show), and cross-harness coordination.",
   "author": {
     "name": "OpenScout",
     "url": "https://openscout.app"
@@ -11,6 +11,7 @@
   "license": "Apache-2.0",
   "keywords": [
     "openscout",
+    "scout",
     "mcp",
     "mcp-apps",
     "agents",
@@ -22,8 +23,8 @@
   "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "Scout",
-    "shortDescription": "Review plans, inspect sessions and coordinate work",
-    "longDescription": "See waiting and running sessions in Radar, peek without interrupting work, review artifacts and find ready tasks on Scout’s board. Claim a task only when you choose to.",
+    "shortDescription": "Board, Radar, Inbox, Show and composable Scout views",
+    "longDescription": "Open Scout's board, see waiting and running sessions in Radar, triage open decisions in Inbox, compose live cross-domain briefs with `view`, and review artifacts inline.",
     "category": "Productivity",
     "capabilities": [
       "Interactive",
@@ -32,9 +33,10 @@
     ],
     "brandColor": "#0a0a0a",
     "defaultPrompt": [
-      "Review this plan in Scout Canvas and ask for feedback.",
-      "Show my local sessions in Scout Radar.",
-      "Show blocked and ready work on my Scout board."
+      "Show blocked and ready work on my Scout board.",
+      "Show my active sessions in Scout Radar.",
+      "Compose a catch-up brief of decisions, board tasks, and sessions.",
+      "Review this plan in Scout Canvas and ask for feedback."
     ],
     "developerName": "OpenScout",
     "websiteURL": "https://openscout.app",

@@ -24,6 +24,7 @@ import type { LedgerRequest } from "./apps/ledger-read.ts";
 import type { WorkLedger } from "./apps/ledger-row.ts";
 import { compactTarget, isUsageEvent, ledgerTitle, toLedgerRow } from "./apps/ledger.ts";
 import { deferred, lazyCall } from "./lazy.ts";
+import { registerScoutViewTools } from "./apps/view-tool.ts";
 import type { DownscaledImage } from "./image-downscale.ts";
 import type { ScoutCheckpointReviewRecord } from "./checkpoint-review.ts";
 
@@ -165,6 +166,7 @@ export const SCOUT_WORK_APP_URI = "ui://scout/work.html";
 export const SCOUT_BOARD_APP_URI = "ui://scout/board.html";
 export const SCOUT_VERIFICATION_APP_URI = "ui://scout/verification.html";
 export const SCOUT_HANDOFF_APP_URI = "ui://scout/handoff.html";
+export const SCOUT_VIEW_APP_URI = "ui://scout/view.html";
 
 export const DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS = [
   "http://127.0.0.1:43120",
@@ -332,6 +334,11 @@ export const SCOUT_BOARD_TOOL_META: Record<string, unknown> = {
 /** Standard SEP-1865 MCP Apps metadata for the inline Scout handoff card. */
 export const SCOUT_HANDOFF_TOOL_META: Record<string, unknown> = {
   ui: { resourceUri: SCOUT_HANDOFF_APP_URI },
+};
+
+/** Standard SEP-1865 MCP Apps metadata for the unified composable Scout View card. */
+export const SCOUT_VIEW_TOOL_META: Record<string, unknown> = {
+  ui: { resourceUri: SCOUT_VIEW_APP_URI },
 };
 
 /**
@@ -542,6 +549,8 @@ export interface ScoutMcpAppsDependencies {
   codex?: boolean;
   /** Whether this server lists `task_handoff`, whose card needs its page. */
   handoffs?: boolean;
+  /** Active profile tool filter used to avoid registering orphaned `ui://` resources. */
+  toolFilter?: (toolName: string) => boolean;
   frameDomains?: readonly string[];
   /** Directories authorized for `scout_artifact_preview` reads after symlink resolution. */
   allowedPreviewRoots?: readonly string[] | (() => readonly string[]);
@@ -1241,28 +1250,49 @@ export function registerScoutMcpApps(
     );
   };
 
-  // 1. Register ui:// resources (SEP-1865 MCP Apps)
+  const hasAnyTool = (...names: string[]) => !deps.toolFilter || names.some((name) => deps.toolFilter!(name));
+
+  // 1. Register ui:// resources (SEP-1865 MCP Apps), strictly gated on active model tools
   if (!deps.codex) {
-    registerAppResource("scout-flight-tail-app", SCOUT_FLIGHT_TAIL_APP_URI, "flight-tail.html", "Scout Flight Tail", "Live inline Scout task lifecycle and harness tail card.");
-    registerAppResource("scout-artifacts-app", SCOUT_ARTIFACTS_APP_URI, "artifacts.html", "Scout Artifacts & Flights", "Persistent Scout artifacts, live previews, and task lifecycle panel.");
+    if (hasAnyTool("ask", "work_start", "flight_get", "wait", "board_plan")) {
+      registerAppResource("scout-flight-tail-app", SCOUT_FLIGHT_TAIL_APP_URI, "flight-tail.html", "Scout Flight Tail", "Live inline Scout task lifecycle and harness tail card.");
+    }
+    if (hasAnyTool("artifact_view")) {
+      registerAppResource("scout-artifacts-app", SCOUT_ARTIFACTS_APP_URI, "artifacts.html", "Scout Artifacts & Flights", "Persistent Scout artifacts, live previews, and task lifecycle panel.");
+    }
   }
-  registerAppResource("scout-show-preview-app", SCOUT_SHOW_PREVIEW_APP_URI, "show-preview.html", "Scout Show Preview", "Inline preview card for `scout show` packets, Atlas diagrams, before/after captures, code, and review questions.");
-  registerAppResource("scout-radar-app", SCOUT_RADAR_APP_URI, "radar.html", "Scout Radar & Mesh", "Live inline Scout session radar, session peek brief, and mesh host health card.");
+  if (hasAnyTool("view")) {
+    registerAppResource("scout-view-app", SCOUT_VIEW_APP_URI, "view.html", "Scout View", "Unified inline Scout view for presets (overview, board, radar, inbox) and composable Gen-UI briefs.");
+  }
+  if (hasAnyTool("show")) {
+    registerAppResource("scout-show-preview-app", SCOUT_SHOW_PREVIEW_APP_URI, "show-preview.html", "Scout Show Preview", "Inline preview card for `scout show` packets, Atlas diagrams, before/after captures, code, and review questions.");
+  }
+  if (hasAnyTool("session_radar", "session_peek", "host_list")) {
+    registerAppResource("scout-radar-app", SCOUT_RADAR_APP_URI, "radar.html", "Scout Radar & Mesh", "Live inline Scout session radar, session peek brief, and mesh host health card.");
+  }
   if (!deps.codex) {
-    registerAppResource("scout-rooms-app", SCOUT_ROOMS_APP_URI, "rooms.html", "Scout Rooms & Inbox", "Live inline Scout rooms, channels, broker feed, and enrolled chat console card.");
-    registerAppResource("scout-viewport-app", SCOUT_VIEWPORT_APP_URI, "viewport.html", "Scout Computer Viewport", "Inline Scout Computer capture viewer, click-to-target crosshair, drive lease HUD, and window stage map.");
-    registerAppResource("scout-decision-app", SCOUT_DECISION_APP_URI, "decision.html", "Scout Operator Decisions", "Inline operator decision cards and permission triage queue.");
+    if (hasAnyTool("message_inbox", "message_channel", "broker_feed", "room_read", "room_convene", "chat_status", "chat_catch_up")) {
+      registerAppResource("scout-rooms-app", SCOUT_ROOMS_APP_URI, "rooms.html", "Scout Rooms & Inbox", "Live inline Scout rooms, channels, broker feed, and enrolled chat console card.");
+    }
+    if (hasAnyTool("scua_status", "scua_drive_status", "scua_layer_snapshot", "scua_screenshot", "scua_wm_windows")) {
+      registerAppResource("scout-viewport-app", SCOUT_VIEWPORT_APP_URI, "viewport.html", "Scout Computer Viewport", "Inline Scout Computer capture viewer, click-to-target crosshair, drive lease HUD, and window stage map.");
+    }
+    if (hasAnyTool("decision_read")) {
+      registerAppResource("scout-decision-app", SCOUT_DECISION_APP_URI, "decision.html", "Scout Operator Decisions", "Inline operator decision cards and permission triage queue.");
+    }
   }
-  registerAppResource("scout-board-app", SCOUT_BOARD_APP_URI, "board.html", "Scout Board", "Inline Scout board: a work lifecycle as columns, with each card's owner, lease and active flight.");
+  if (hasAnyTool("board_read")) {
+    registerAppResource("scout-board-app", SCOUT_BOARD_APP_URI, "board.html", "Scout Board", "Inline Scout board: a work lifecycle as columns, with each card's owner, lease and active flight.");
+  }
   const isolatedCard = {
     ui: { prefersBorder: false, availableDisplayModes: SCOUT_MCP_APP_DISPLAY_MODES, csp: { frameDomains: [], connectDomains: [], resourceDomains: [] } },
     "com.google.antigravity/ui": { scrollable: false },
   };
-  if (deps.handoffs) {
+  if (deps.handoffs && hasAnyTool("task_handoff")) {
     registerAppResource("scout-handoff-app", SCOUT_HANDOFF_APP_URI, "handoff.html", "Scout Handoff", "Who leads a work item, what an offer would send, and whether the other agent accepted.", isolatedCard);
   }
 
-  if (!deps.codex) {
+  if (!deps.codex && hasAnyTool("work_read")) {
     const workMeta = {
       ui: {
         prefersBorder: false,
@@ -1278,6 +1308,8 @@ export function registerScoutMcpApps(
       _meta: { ui: { resourceUri: SCOUT_WORK_APP_URI } },
     }, input => workResult(input, deps.readCoordinationWork));
   }
+
+  registerScoutViewTools(server, deps, SCOUT_VIEW_TOOL_META, SCOUT_APP_ONLY_TOOL_META);
 
   // 2. App-only polling tool for live inline flight tails (zero LLM token cost)
   server.registerTool(
@@ -1943,7 +1975,7 @@ export function registerScoutMcpApps(
   );
 
   // 10. Optional read-only checkpoint review tool (registered only when supplied)
-  if (deps.readCheckpointReview || deps.readWorkVerification) {
+  if ((deps.readCheckpointReview || deps.readWorkVerification) && hasAnyTool("checkpoint_review")) {
     const { readCheckpointReview, readWorkVerification } = deps;
     const id = z.string().trim().max(200).regex(/^[a-zA-Z0-9][\w.:-]*$/);
     registerAppResource("scout-verification-app", SCOUT_VERIFICATION_APP_URI, "verification.html", "Scout Checks",

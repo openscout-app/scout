@@ -42,6 +42,8 @@ export type BoardToolDeps = {
   readHosts?: () => Promise<{ localId: string | null; nodes: ScoutSessionHostNode[] }>;
   /** The Codex profile registers no card for a plan. */
   codex?: boolean;
+  /** Whether task claim/lease tools (`task_claim`, `task_renew`, `task_release`) are exposed. */
+  hasClaimTools?: boolean;
 };
 
 /** A refused claim, as the claim client throws it. */
@@ -278,7 +280,9 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
         + "and `claim`: who holds the item's lease, until when, and whether the lease has run out. "
         + "Swarm cards include readiness, unmet needs, upstream context, attempts and the lane head for checkpoints. "
         + "`boards` lists every board; pass one of its ids as boardId to read another. "
-        + "To take, renew or give back a card, use task_claim, task_renew and task_release. "
+        + (deps.hasClaimTools !== false
+          ? "To take, renew or give back a card, use task_claim, task_renew and task_release. "
+          : "")
         + "Moving a card is a separate work tool. Read-only.",
       inputSchema: boardReadInputSchema,
       outputSchema: boardReadOutputSchema,

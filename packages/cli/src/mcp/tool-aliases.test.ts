@@ -134,8 +134,8 @@ describe("legacy MCP tool aliases", () => {
     await withClient(stubbedServer("coordination", calls), async (client) => {
       const listed = (await client.listTools()).tools.map((tool) => tool.name);
       expect(listed).not.toContain("query");
-      expect(listed).not.toContain("board_read");
-      for (const legacy of ["scout_query", "scout_board_read", "aliases_list"]) {
+      expect(listed).not.toContain("board_plan");
+      for (const legacy of ["scout_query", "scout_board_plan", "aliases_list"]) {
         const result = await client.callTool({ name: legacy, arguments: {} }) as CallResult;
         expect(result.isError).toBe(true);
         expect(JSON.stringify(result.content)).toContain(`Tool ${legacy} not found`);

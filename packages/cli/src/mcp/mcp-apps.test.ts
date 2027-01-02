@@ -36,6 +36,7 @@ import {
   SCOUT_RADAR_APP_URI,
   SCOUT_ROOMS_APP_URI,
   SCOUT_SHOW_PREVIEW_APP_URI,
+  SCOUT_VIEW_APP_URI,
   SCOUT_VIEWPORT_APP_URI,
 } from "./mcp-apps.ts";
 
@@ -686,6 +687,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
         SCOUT_VERIFICATION_APP_URI,
+        SCOUT_VIEW_APP_URI,
         SCOUT_VIEWPORT_APP_URI,
         SCOUT_WORK_APP_URI,
       ]);
@@ -714,6 +716,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
         SCOUT_VERIFICATION_APP_URI,
+        SCOUT_VIEW_APP_URI,
         SCOUT_VIEWPORT_APP_URI,
         SCOUT_WORK_APP_URI,
       ]) {

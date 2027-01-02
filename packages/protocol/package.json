@@ -43,6 +43,12 @@
       "import": "./dist/file-hashes.js",
       "default": "./dist/file-hashes.js"
     },
+    "./view-spec": {
+      "bun": "./src/view-spec.ts",
+      "types": "./dist/view-spec.d.ts",
+      "import": "./dist/view-spec.js",
+      "default": "./dist/view-spec.js"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",

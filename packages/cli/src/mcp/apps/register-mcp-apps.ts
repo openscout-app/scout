@@ -183,6 +183,7 @@ export function registerScoutMcpAppSurfaces(
   registerScoutMcpApps(ctx.server, {
     codex: ctx.codex,
     handoffs: !ctx.remotePrincipal && ctx.toolFilter("task_handoff"),
+    toolFilter: ctx.toolFilter,
     readCoordinationWork: ctx.remotePrincipal ? undefined : async input => {
       if (ctx.call().scope || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) {
         throw new Error("Work requires a local runtime.");

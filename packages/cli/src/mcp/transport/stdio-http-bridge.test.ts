@@ -625,8 +625,12 @@ describe("shared MCP /health and evergreen stdio bridge reconnect", () => {
     await defaultCollector.waitFor((items) => items.some((f) => f.id === 2));
     const defaultTools = ((defaultCollector.frames.find((f) => f.id === 2)?.result as { tools?: Array<{ name: string }> })?.tools) ?? [];
     const defaultToolNames = new Set(defaultTools.map((t) => t.name));
-    expect(defaultToolNames.has("artifact_view")).toBe(false);
-    expect(defaultToolNames.has("board_read")).toBe(false);
+    expect(defaultToolNames.has("view")).toBe(true);
+    expect(defaultToolNames.has("artifact_view")).toBe(true);
+    expect(defaultToolNames.has("board_read")).toBe(true);
+    expect(defaultToolNames.has("decision_read")).toBe(true);
+    expect(defaultToolNames.has("chat_status")).toBe(false);
+    expect(defaultToolNames.has("task_claim")).toBe(false);
 
     // Reject stdio-only profile header cleanly on shared HTTP.
     const badProfileRes = await fetch(server.url, {

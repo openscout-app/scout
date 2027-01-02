@@ -100,12 +100,12 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   memory: ["memory_radar", "memory_search", "memory_get", "memory_policy", "memory_history", "memory_put", "memory_supersede", "memory_forget"],
   work: ["skill_list", "skill_run", "flight_cancel", "work_read", "label_brief", "label_feed", "label_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
-  // Scout's own board: what `/board` opens in the generated plugins.
-  tasks: ["board_read", "board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release"],
+  // Scout's own board mutations: reading the board (`board_read`, `view`) is in the default spine.
+  tasks: ["board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release"],
   integrations: ["integration_setup", "integration_get", "integration_verify", "integration_manifest",
     "integration_start", "integration_pause", "integration_disconnect", "integration_resume",
     "vercel_board_plan", "vercel_board_dispatcher"],
-  operator: ["decision_read", "post"],
+  operator: ["post"],
   // The Vercel Board integration's viewer (`packages/board-app`). Not Scout's board.
   board: [
     "show_board_inline", "view_board", "vb_feed", "vb_thread", "vb_post", "vb_react", "vb_watch",
@@ -115,9 +115,8 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   ],
   // Opt-in read-only JavaScript metadata query sandbox (`query`).
   query: ["query"],
-  apps: [
-    "artifact_view",
-  ],
+  // Core viewer tools (`view`, `artifact_view`) are now in the default spine; kept for profile compatibility.
+  apps: [],
 } as const;
 
 // App-only supporting tools required by optional groups whose model-facing
@@ -169,10 +168,15 @@ const HANDOFF_TOOLS: readonly string[] = ["task_handoff", "scout_handoff_snapsho
 export function codexProfile(directory = false): LocalMcpProfile {
   const names = new Set<string>([
     ...(directory ? [] : LEAN_PROFILE_TOOLS),
+    "view", "scout_view_snapshot", "board_read", "decision_read", "scout_decisions_snapshot",
     "session_radar", "session_peek", "show", "scout_radar_snapshot", "scout_session_peek",
     ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot", "checkpoint_review", ...HANDOFF_TOOLS,
   ]);
-  if (directory) for (const tool of HANDOFF_TOOLS) names.delete(tool);
+  if (directory) {
+    for (const tool of [...HANDOFF_TOOLS, "view", "scout_view_snapshot", "decision_read", "scout_decisions_snapshot"]) {
+      names.delete(tool);
+    }
+  }
   const includes = (tool: string) => names.has(tool);
   return {
     name: "codex",
@@ -259,8 +263,17 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
     for (const backingTool of LOCAL_MCP_GROUP_APP_BACKING_TOOLS[groupKey] ?? []) tools.add(backingTool);
   }
 
-  // Keep the work cards available when tasks is added to a minimal base.
-  if (tokens.has("tasks")) tools.add("task_handoff");
+  // Keep the core viewer reads available when optional groups are added to a minimal base (`lean`, `computer`).
+  if (tokens.has("tasks")) {
+    tools.add("board_read");
+    tools.add("task_handoff");
+  }
+  if (tokens.has("operator")) tools.add("decision_read");
+  if (tokens.has("apps")) {
+    tools.add("view");
+    tools.add("artifact_view");
+    tools.add("scout_view_snapshot");
+  }
   if (tokens.has("apps") || tokens.has("tasks")) tools.add("checkpoint_review");
   const includes = (tool: string) => tools.has(tool);
   const leanGrantSet = hasLean ? new Set<ScoutQueryGrant>(LEAN_PROFILE_QUERY_GRANTS) : null;
@@ -289,10 +302,10 @@ export const LOCAL_MCP_TOOL_GROUP_DESCRIPTIONS: Record<keyof typeof LOCAL_MCP_TO
   work: "Skills, work runs, labels, retries, reviews, and derived views",
   tasks: "Plan swarms, and claim, checkpoint, renew, release and hand over Scout board tasks",
   integrations: "Connect and manage Slack, Vercel Board, and external bridges",
-  operator: "Read decision cards and post feed updates",
+  operator: "Post feed updates (decision_read is in the default spine)",
   board: "Vercel Board interactive MCP App viewer tools",
   query: "Read-only JavaScript metadata query sandbox (query)",
-  apps: "Interactive Scout artifact viewer backing tools",
+  apps: "Core Scout viewer tools (now included in the default spine)",
 };
 
 export type LocalMcpTransport = "stdio" | "shared";

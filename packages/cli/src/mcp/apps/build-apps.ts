@@ -18,6 +18,7 @@ import { coinCss, ledgerCss } from "./ledger-css.ts";
 import { planCss } from "./plan-css.ts";
 import { pruneCss } from "./prune-css.ts";
 import { verificationCss } from "./verification-css.ts";
+import { viewCss } from "./view-css.ts";
 
 const dir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(dir, "../../../../..");
@@ -88,6 +89,7 @@ const pages = [
   ["board.html", "Scout Board", "board-client.ts"],
   ["handoff.html", "Scout Handoff", "handoff-client.ts"],
   ["verification.html", "Scout Checks", "verification-client.ts"],
+  ["view.html", "Scout View", "view-client.ts"],
 ] as const;
 
 const htmlDir = resolve(dir, "html");
@@ -104,7 +106,11 @@ for (const [fileName, title, entry] of pages) {
         ? cardCss() + coinCss() + controlPlaneCss()
         : fileName === "handoff.html"
           ? cardCss() + coinCss() + handoffCss() + verificationCss()
-          : fileName === "verification.html" ? cardCss() + verificationCss() : undefined;
+          : fileName === "verification.html"
+            ? cardCss() + verificationCss()
+            : fileName === "view.html"
+              ? cardCss() + ledgerCss() + viewCss()
+              : undefined;
   const isolated = ["work.html", "verification.html", "handoff.html"].includes(fileName);
   const html = wrapCard(title, await bundleScript(entry), isolated, customCss);
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");
