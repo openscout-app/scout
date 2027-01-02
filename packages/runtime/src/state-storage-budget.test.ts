@@ -16,7 +16,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 
+import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
+import { openSpineKernel } from "./spine/index.js";
+import { SpineBrokerStore } from "./spine-broker-store.js";
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
+import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import {
   DEFAULT_STATE_STORAGE_BUDGET_MB,
   REGISTERED_RUNTIME_SQLITE_STORES,
@@ -456,11 +460,29 @@ describe("StateStorageBudget measurement and pullback", () => {
   });
 });
 
+/**
+ * Databases that belong to another program. Scout only reads them in place, so
+ * they have no Scout storage tier. A database that Scout creates belongs in
+ * REGISTERED_RUNTIME_SQLITE_STORES, never here.
+ */
+const EXTERNAL_OBSERVED_SQLITE_STORES: Record<string, string> = {
+  "conversation_summaries.db": "Antigravity conversation index",
+  "opencode.db": "OpenCode session store",
+  "sessions.db": "Devin CLI session store",
+  "queue_1.sqlite": "Codex message queue",
+};
+
+/** Quoted SQLite filenames, with or without a leading path: "a.sqlite", "cache/b.db". */
+function sqliteFilenameLiterals(text: string): string[] {
+  return [...text.matchAll(/["'`](?:[^"'`\n]*\/)?([a-z0-9._-]+\.(?:sqlite3?|db3?))["'`]/gi)].map((match) => match[1]!);
+}
+
 describe("runtime SQLite store registration guardrail", () => {
-  test("every literal .sqlite database filename in packages/runtime/src is registered in REGISTERED_RUNTIME_SQLITE_STORES", () => {
+  test("every literal SQLite database filename in packages/runtime/src is registered or a known external store", () => {
     const srcRoot = dirname(fileURLToPath(import.meta.url));
     const registered = new Set(Object.keys(REGISTERED_RUNTIME_SQLITE_STORES));
     const unregistered: string[] = [];
+    const observedExternal = new Set<string>();
 
     function walk(dir: string): void {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -471,12 +493,11 @@ describe("runtime SQLite store registration guardrail", () => {
           continue;
         }
         if (!entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) continue;
-        const text = readFileSync(full, "utf8");
-        const matches = text.matchAll(/["'`]([a-z0-9._-]+\.sqlite)["'`]/gi);
-        for (const match of matches) {
-          const filename = match[1]!;
+        for (const filename of sqliteFilenameLiterals(readFileSync(full, "utf8"))) {
           if (filename.endsWith(".quarantine.sqlite") || filename === "quarantine.sqlite") continue;
-          if (!registered.has(filename)) {
+          if (Object.hasOwn(EXTERNAL_OBSERVED_SQLITE_STORES, filename)) {
+            observedExternal.add(filename);
+          } else if (!registered.has(filename)) {
             unregistered.push(`${full.slice(srcRoot.length + 1)} -> ${filename}`);
           }
         }
@@ -485,6 +506,15 @@ describe("runtime SQLite store registration guardrail", () => {
 
     walk(srcRoot);
     expect(unregistered).toEqual([]);
+    // An external entry that nothing reads any more would hide a later first-party store of the same name.
+    expect([...observedExternal].sort()).toEqual(Object.keys(EXTERNAL_OBSERVED_SQLITE_STORES).sort());
+    expect(Object.keys(EXTERNAL_OBSERVED_SQLITE_STORES).filter((name) => registered.has(name))).toEqual([]);
+  });
+
+  test("recognizes .db and path-prefixed filenames, not bare extensions or templated names", () => {
+    expect(sqliteFilenameLiterals('join(home, "workspace-suggestions.db"); join(home, "cache/memory/index.sqlite");'))
+      .toEqual(["workspace-suggestions.db", "index.sqlite"]);
+    expect(sqliteFilenameLiterals('path.endsWith(".db"); `${id}.db`; this.db.query("SELECT 1");')).toEqual([]);
   });
 });
 
@@ -596,5 +626,61 @@ describe("compactControlPlaneSqlite", () => {
     expect(live.catalog?.autoVacuumAfter).toBe(2);
     expect(live.catalog?.freelistBytesAfter).toBe(0);
     expect(live.catalog?.afterBytes).toBeLessThan(live.catalog?.beforeBytes ?? 0);
+  });
+
+  test("keeps live dispatch jobs and delivery attempts while clearing superseded core tables", async () => {
+    const dir = makeTempDir("scout-cp-live-aux-");
+    const dbPath = join(dir, "control-plane.sqlite");
+    const openStore = () => {
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node-1", heartbeatMs: 0 });
+      const aux = new SQLiteControlPlaneStore(dbPath, { auxOnly: true });
+      return { aux, store: new SpineBrokerStore({ kernel, aux }), close: () => { aux.close(); kernel.close(); } };
+    };
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0);
+    const job: BrokerInvocationDispatchJob = {
+      id: "dispatch-inv-1", invocationId: "inv-1", flightId: "flt-1", targetAgentId: "agent-1",
+      state: "pending", attempts: 0, createdAt: now, updatedAt: now,
+    };
+
+    const seeded = openStore();
+    // Legacy rows from before Spine, including the delivery that the live attempt names.
+    seeded.aux.upsertConversation({
+      id: "conv-1", kind: "direct", title: "Legacy", visibility: "workspace", shareMode: "shared",
+      authorityNodeId: "node-1", participantIds: ["operator", "agent-1"],
+    });
+    seeded.aux.recordMessage({
+      id: "msg-1", conversationId: "conv-1", actorId: "operator", originNodeId: "node-1",
+      class: "agent", body: "Legacy", visibility: "workspace", policy: "durable", createdAt: now,
+    });
+    seeded.aux.writerDb.query(
+      `INSERT INTO deliveries (id, message_id, target_id, target_kind, transport, reason, policy, status, created_at)
+       VALUES ('dlv-1', 'msg-1', 'agent-1', 'agent', 'local_socket', 'direct_message', 'durable', 'pending', ?1)`,
+    ).run(now);
+    // The path a running runtime takes.
+    await seeded.store.commitEntries([
+      { kind: "invocation.dispatch_job.record", job },
+      { kind: "delivery.attempt.record", attempt: { id: "att-1", deliveryId: "dlv-1", attempt: 1, status: "sent", createdAt: now } },
+    ]);
+    seeded.close();
+
+    const report = await compactControlPlaneSqlite({ dbPath, freeDiskBytes: 500 * 1024 * 1024 });
+    expect(report.supersededCoreConfirmed).toBe(true);
+    expect(report.deletedSupersededCoreRows).toBeGreaterThanOrEqual(3);
+
+    const reopened = openStore();
+    try {
+      expect(reopened.store.listRecoverableInvocationDispatchJobs()).toEqual([job]);
+      expect(reopened.store.listDeliveryAttempts("dlv-1").map((attempt) => attempt.id)).toEqual(["att-1"]);
+      for (const table of ["conversations", "messages", "deliveries"]) {
+        expect(reopened.aux.readerDb.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n).toBe(0);
+      }
+    } finally {
+      reopened.close();
+    }
+
+    // Live rows are not reclaimable, so they must not make another compaction look necessary.
+    const second = await compactControlPlaneSqlite({ dbPath, dryRun: true, freeDiskBytes: 500 * 1024 * 1024 });
+    expect(second.supersededCoreRows).toBe(0);
+    expect(second.vacuumNeeded).toBe(false);
   });
 });
