@@ -1614,16 +1614,30 @@ const workLifecycles = new BrokerWorkLifecycleService({
   listEvents: options => journal.listCollaborationEvents(options),
   childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(record => record.parentId === recordId),
   listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
-  listClosedWorkItemsSince: (sinceMs, limit) => {
+  listClosedWorkItemsSince: (sinceMs) => {
     const out: WorkItemRecord[] = [];
+    const pageSize = 500;
     for (const state of ["done", "cancelled"] as const) {
-      for (const record of journal.listCollaborationRecords({
-        kind: "work_item",
-        state,
-        updatedAfter: sinceMs,
-        limit,
-      })) {
-        if (record.kind === "work_item") out.push(record);
+      let afterUpdatedAt: number | undefined;
+      let afterId: string | undefined;
+      while (true) {
+        const page = journal.listCollaborationRecords({
+          kind: "work_item",
+          state,
+          orderByUpdatedAt: true,
+          updatedAfter: sinceMs,
+          ...(afterUpdatedAt !== undefined && afterId !== undefined ? { afterUpdatedAt, afterId } : {}),
+          limit: pageSize,
+        });
+        if (page.length === 0) break;
+        for (const record of page) {
+          if (record.kind === "work_item") out.push(record);
+        }
+        if (page.length < pageSize) break;
+        const last = page[page.length - 1]!;
+        if (!Number.isSafeInteger(last.updatedAt) || !last.id) break;
+        afterUpdatedAt = last.updatedAt;
+        afterId = last.id;
       }
     }
     return out;
@@ -1652,6 +1666,7 @@ const boards = new BrokerBoardService({
   defaultLifecycleId: workLifecycleRegistry.defaultId,
   registry: () => runtime.peek(),
   latestEvents: recordIds => journal.latestCollaborationEvents(recordIds),
+  durableWorkItems: workIds => journal.getWorkItems(workIds),
 });
 // Derived records: written only through this service; asks for pending ones
 // start only when a lifecycle station names where its agent runs.

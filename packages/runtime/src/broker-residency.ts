@@ -7,7 +7,7 @@ import {
   type BrokerRecencyOptions,
   type BrokerRecencyPolicy,
 } from "./broker-cold-registry.js";
-import { indexedCollection, isCollaborationDormant, residentRows } from "./registry.js";
+import { indexedCollection, residentRows } from "./registry.js";
 import { flightCompletion, isCollaborationTerminalState, type FlightRecord, type InvocationRequest } from "@openscout/protocol";
 import type { InMemoryControlRuntime } from "./broker.js";
 import { invocationWorkId } from "./broker-failed-work.js";
@@ -230,15 +230,14 @@ export class BrokerResidency {
       if (workId) liveWorkIds.add(workId);
     }
     const records = Object.values(view.collaborationRecords);
-    const evictableCollab = records.filter(r =>
-      !liveWorkIds.has(r.id) && (isCollaborationTerminalState(r) || isCollaborationDormant(r)));
+    const terminal = records.filter(r => !liveWorkIds.has(r.id) && isCollaborationTerminalState(r));
     const cold = new Set<string>();
-    for (const record of evictableCollab) {
+    for (const record of terminal) {
       if (isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, this.recency.hotWindowMs, now)) {
         cold.add(record.id);
       }
     }
-    for (const id of overBudget(evictableCollab.filter(r => !cold.has(r.id)), 500, r => r.updatedAt)) {
+    for (const id of overBudget(terminal.filter(r => !cold.has(r.id)), 500, r => r.updatedAt)) {
       cold.add(id);
     }
     // Keep the ancestor and prerequisite (`needs`) chains of every retained record so

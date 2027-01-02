@@ -8,7 +8,7 @@ import {
   type BrokerRecencyOptions,
 } from "./broker-cold-registry.js";
 import { invocationWorkId } from "./broker-failed-work.js";
-import { ColdRegistry, isCollaborationDormant, matchingConversations, conversationDirectory } from "./registry.js";
+import { ColdRegistry, matchingConversations, conversationDirectory } from "./registry.js";
 import { HISTORY_PAGE, SESSION_PAGE, REQUESTER_PAGE } from "./spine/session-index.js";
 import {
   formatSpineThreadSnapshotMessages,
@@ -524,12 +524,7 @@ export class SpineBrokerStore {
           });
           if (page.length === 0) break;
           for (const record of page) {
-            if (!record.id) continue;
-            if (isCollaborationDormant(record) && !liveWorkIds.has(record.id)
-              && isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, recency.hotWindowMs, now)) {
-              continue;
-            }
-            snapshot.collaborationRecords[record.id] = record;
+            if (record.id) snapshot.collaborationRecords[record.id] = record;
           }
           if (page.length < COLLABORATION_HYDRATION_PAGE_SIZE) break;
           const last = page[page.length - 1]!;
@@ -539,17 +534,34 @@ export class SpineBrokerStore {
         }
       };
 
+      const hydrateMissingCollaborationIds = (ids: readonly string[]): CollaborationRecord[] => {
+        const missing = ids.filter(id => !snapshot.collaborationRecords[id]);
+        if (missing.length === 0) return [];
+        const loaded: CollaborationRecord[] = [];
+        const found = new Set<string>();
+        for (const workItem of this.getWorkItems(missing)) {
+          if (!workItem.id || snapshot.collaborationRecords[workItem.id]) continue;
+          snapshot.collaborationRecords[workItem.id] = workItem;
+          found.add(workItem.id);
+          loaded.push(workItem);
+        }
+        for (const id of missing) {
+          if (found.has(id) || snapshot.collaborationRecords[id]) continue;
+          const record = this.getCollaborationRecord(id);
+          if (!record?.id) continue;
+          snapshot.collaborationRecords[record.id] = record;
+          loaded.push(record);
+        }
+        return loaded;
+      };
+
       for (const state of ACTIVE_WORK_ITEM_STATES) {
         hydrateCollaborationState("work_item", state);
       }
       for (const state of ACTIVE_QUESTION_STATES) {
         hydrateCollaborationState("question", state);
       }
-      for (const workId of liveWorkIds) {
-        if (snapshot.collaborationRecords[workId]) continue;
-        const record = this.getCollaborationRecord(workId);
-        if (record?.id) snapshot.collaborationRecords[record.id] = record;
-      }
+      hydrateMissingCollaborationIds([...liveWorkIds]);
       for (const record of this.listCollaborationRecords({ limit: MAX_HYDRATED_RECENT_COLLABORATION_RECORDS })) {
         if (!record.id || snapshot.collaborationRecords[record.id]) continue;
         if (isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, recency.hotWindowMs, now)) continue;
@@ -565,11 +577,7 @@ export class SpineBrokerStore {
       while (pendingDepIds.size > 0) {
         const nextBatch = [...pendingDepIds];
         pendingDepIds.clear();
-        for (const depId of nextBatch) {
-          if (snapshot.collaborationRecords[depId]) continue;
-          const dep = this.getCollaborationRecord(depId);
-          if (!dep?.id) continue;
-          snapshot.collaborationRecords[dep.id] = dep;
+        for (const dep of hydrateMissingCollaborationIds(nextBatch)) {
           for (const nextDepId of collaborationDependencyIds(dep)) {
             if (!snapshot.collaborationRecords[nextDepId]) pendingDepIds.add(nextDepId);
           }

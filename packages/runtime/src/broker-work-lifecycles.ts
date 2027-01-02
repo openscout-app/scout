@@ -485,8 +485,8 @@ export interface BrokerWorkLifecycleServiceOptions {
   listEvents(options: { recordId?: string; limit?: number }): CollaborationEvent[];
   childrenOf(recordId: string): CollaborationRecord[];
   listWorkItems(): WorkItemRecord[];
-  /** Fresh durable lookup for closed work items within a board's closedSince window when evicted from hot RAM. */
-  listClosedWorkItemsSince?: (sinceMs: number, limit: number) => WorkItemRecord[];
+  /** Fresh durable lookup for all closed work items updated on or after `sinceMs` when evicted from hot RAM. */
+  listClosedWorkItemsSince?: (sinceMs: number) => WorkItemRecord[];
   durableWorkItem?: (workId: string) => CollaborationRecord | undefined;
   /** These work items as one batch. */
   durableWorkItems?: (workIds: readonly string[]) => WorkItemRecord[];
@@ -634,7 +634,7 @@ export class BrokerWorkLifecycleService {
       byId.set(record.id, record);
     }
     if (this.options.listClosedWorkItemsSince) {
-      for (const record of this.options.listClosedWorkItemsSince(closedSince, Math.max(limit * 2, 1000))) {
+      for (const record of this.options.listClosedWorkItemsSince(closedSince)) {
         if (!byId.has(record.id)) byId.set(record.id, record);
       }
     }
@@ -680,15 +680,13 @@ export class BrokerWorkLifecycleService {
       selected = records.slice(0, limit);
     }
     const items = selected.map(record => {
-      const position = this.position(record.id);
+      const position = this.positionOf(record);
       return { workId: record.id, station: position.station, reviewPending: position.reviewPending, revision: position.revision, next: position.next.map(n => n.station) };
     });
     return { lifecycle: summary, items, ...(page && { page }) };
   };
 
-  /** Where an item sits and the moves open to it, for agents deciding their next move. */
-  readonly position = (workId: string): WorkItemPosition => {
-    const record = this.workItem(workId);
+  private positionOf(record: WorkItemRecord): WorkItemPosition {
     const machine = this.options.registry.forRecord(record);
     const placement = workPlacementOf(record);
     const station = currentWorkStation(machine, { ...record, placement });
@@ -704,7 +702,10 @@ export class BrokerWorkLifecycleService {
       revision: placement?.revision ?? 0,
       next: machine.nextStations(station).map((id) => ({ station: id, name: stationName(machine, id), state: machine.stations.get(id)!.state })),
     };
-  };
+  }
+
+  /** Where an item sits and the moves open to it, for agents deciding their next move. */
+  readonly position = (workId: string): WorkItemPosition => this.positionOf(this.workItem(workId));
 
   readonly saveLifecycle = (doc: WorkLifecycle): WorkLifecycleSummary => this.options.registry.save(doc);
 

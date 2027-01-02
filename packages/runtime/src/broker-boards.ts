@@ -62,6 +62,8 @@ export interface BrokerBoardServiceOptions {
   registry(): Readonly<BoardRegistryView>;
   /** The newest ledger event of each named record. */
   latestEvents(recordIds: ReadonlySet<string>): Map<string, CollaborationEvent>;
+  /** Batch durable lookup for cold parent/prerequisite context referenced by placed board cards. */
+  durableWorkItems?: (workIds: readonly string[]) => WorkItemRecord[];
   /** The clock a lease is judged against. Defaults to `Date.now`. */
   now?: () => number;
 }
@@ -136,7 +138,15 @@ export class BrokerBoardService {
       matches.set(record.id, filters);
       return !query.filter || filters.includes(query.filter);
     });
-    const read = joinBoard(placed, registry, this.options.latestEvents, now, flights, resolvedRecords);
+    const read = joinBoard(
+      placed,
+      registry,
+      this.options.latestEvents,
+      now,
+      flights,
+      resolvedRecords,
+      this.options.durableWorkItems,
+    );
     for (const card of read.cards) card.filters = matches.get(card.workId);
     return { ...read, filterCounts, ...(query.filter && { filter: query.filter }) };
   };
@@ -154,12 +164,36 @@ export function joinBoard(
   now: number = Date.now(),
   workFlightsById?: Map<string, FlightRecord[]>,
   resolvedRecords?: ReadonlyMap<string, WorkItemRecord>,
+  durableWorkItems?: (workIds: readonly string[]) => WorkItemRecord[],
 ): BoardRead {
   const { lifecycle, hash } = placed.lifecycle;
   const records = new Map<string, WorkItemRecord>();
   for (const item of placed.items) {
     const record = registry.collaborationRecords[item.workId] ?? resolvedRecords?.get(item.workId);
     if (record?.kind === "work_item") records.set(item.workId, record);
+  }
+  const hasColdRecords = Array.from(records.keys()).some(id => !registry.collaborationRecords[id]);
+  let allRecords: Readonly<Record<string, CollaborationRecord>> = registry.collaborationRecords;
+  if (hasColdRecords || durableWorkItems) {
+    const merged: Record<string, CollaborationRecord> = Object.assign(Object.create(null), registry.collaborationRecords);
+    for (const [id, record] of records) merged[id] = record;
+    if (durableWorkItems) {
+      const missingDeps = new Set<string>();
+      for (const record of records.values()) {
+        if (record.parentId && !merged[record.parentId]) missingDeps.add(record.parentId);
+        const node = workSwarmNodeOf(record);
+        if (node) {
+          if (node.rootWorkId && !merged[node.rootWorkId]) missingDeps.add(node.rootWorkId);
+          for (const depId of node.needs) if (depId && !merged[depId]) missingDeps.add(depId);
+        }
+      }
+      if (missingDeps.size > 0) {
+        for (const dep of durableWorkItems([...missingDeps])) {
+          if (dep.id && !merged[dep.id]) merged[dep.id] = dep;
+        }
+      }
+    }
+    allRecords = merged;
   }
   const ids = new Set(records.keys());
   const events = latestEvents(ids);
@@ -170,18 +204,18 @@ export function joinBoard(
     if (!actorId) return null;
     return registry.actors[actorId]?.displayName?.trim() || registry.agents[actorId]?.displayName?.trim() || null;
   };
-  const getBackEdges = swarmBackEdgesFor(registry.collaborationRecords);
+  const getBackEdges = swarmBackEdgesFor(allRecords);
 
   const cards = placed.items.flatMap((item): BoardCard[] => {
     const record = records.get(item.workId);
     if (!record) return [];
-    const parent = record.parentId ? registry.collaborationRecords[record.parentId] : undefined;
+    const parent = record.parentId ? allRecords[record.parentId] : undefined;
     const workFlights = flights.get(record.id) ?? [];
     const meaningful = lastMeaningful(record, events.get(record.id), newestFlight(workFlights));
     const swarmNode = workSwarmNodeOf(record);
     const swarm = computeWorkCardSwarmView(
       record,
-      registry.collaborationRecords,
+      allRecords,
       now,
       swarmNode ? getBackEdges(swarmNode.rootWorkId) : undefined,
     );

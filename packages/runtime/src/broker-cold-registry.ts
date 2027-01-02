@@ -186,22 +186,22 @@ export function pinRegistry(
 ) {
   const now = options.now ?? Date.now();
   const recency = options.recency ?? resolveBrokerRecencyPolicy();
-  const ids = new Set<string>();
+  const mandatoryIds = new Set<string>();
   const chats = new Set(Object.values(snapshot.bindings).map(b => b.conversationId));
   for (const f of Object.values(snapshot.flights)) {
     if (isTerminalFlightState(f.state) && !flightCompletion(f)?.awaitingFinal) continue;
-    ids.add(f.requesterId);
-    ids.add(f.targetAgentId);
+    mandatoryIds.add(f.requesterId);
+    mandatoryIds.add(f.targetAgentId);
   }
   for (const inv of active) {
-    ids.add(inv.requesterId);
-    ids.add(inv.targetAgentId);
+    mandatoryIds.add(inv.requesterId);
+    mandatoryIds.add(inv.targetAgentId);
     if (inv.conversationId) chats.add(inv.conversationId);
   }
   for (const r of Object.values(snapshot.collaborationRecords)) {
     if (!isActiveCollaborationWithinWarmWindow(r, recency, now)) continue;
     if (r.conversationId) chats.add(r.conversationId);
-    for (const id of workParticipants(r)) if (id) ids.add(id);
+    for (const id of workParticipants(r)) if (id) mandatoryIds.add(id);
   }
   const conversations = indexedCollection(snapshot.conversations);
   if (!conversations) return chats;
@@ -209,9 +209,10 @@ export function pinRegistry(
   for (const id of chats) {
     const parent = directory[id]?.parentConversationId;
     if (parent) chats.add(parent);
-    for (const actor of directory[id]?.participantIds ?? []) ids.add(actor);
+    for (const actor of directory[id]?.participantIds ?? []) mandatoryIds.add(actor);
   }
   conversations.pin(chats);
+  const ids = new Set<string>(mandatoryIds);
   const agents = agentDirectory(snapshot.agents);
   for (const a of Object.values(agents)) {
     if (!isAgentOnActiveField(a)) continue;
@@ -227,16 +228,18 @@ export function pinRegistry(
   const pinnedEndpoints = new Set<string>();
   for (const e of endpoints) {
     if (!isEndpointOnActiveField(e)) continue;
+    if (mandatoryIds.has(e.agentId)) {
+      pinnedEndpoints.add(e.id);
+      continue;
+    }
     if (e.metadata?.managedByScout === true || !["offline", "stopped", "failed", "superseded", "unreachable"].includes(e.state)) {
       const endpointAt = directoryRecordActivityAt(e, ENDPOINT_ACTIVITY_KEYS);
       const agentAt = directoryRecordActivityAt(agents[e.agentId], AGENT_ACTIVITY_KEYS);
       const activityAt = endpointAt || agentAt;
       if (isAgedPastRecencyWindow(activityAt, recency.hotWindowMs, now)) continue;
+      pinnedEndpoints.add(e.id);
       ids.add(e.agentId);
     }
-  }
-  for (const e of endpoints) {
-    if (isEndpointOnActiveField(e) && ids.has(e.agentId)) pinnedEndpoints.add(e.id);
   }
   for (const id of ids) if (agents[id]?.ownerId) ids.add(agents[id]!.ownerId!);
   for (const [view, keep] of [[snapshot.actors, ids], [snapshot.agents, ids], [snapshot.endpoints, pinnedEndpoints]] as const) {

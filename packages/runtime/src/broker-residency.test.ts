@@ -283,6 +283,13 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
       {
         kind: "agent.endpoint.upsert",
         endpoint: {
+          id: "ep-hot-stale-sibling", agentId: "agent-hot", state: "idle", nodeId: "node",
+          harness: "codex", transport: "tmux", metadata: { lastSeenAt: coldAt },
+        },
+      },
+      {
+        kind: "agent.endpoint.upsert",
+        endpoint: {
           id: "ep-cold", agentId: "agent-cold", state: "idle", nodeId: "node",
           harness: "codex", transport: "tmux", metadata: { lastSeenAt: coldAt },
         },
@@ -343,10 +350,11 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
           startedAt: coldAt, completedAt: coldAt + 1000, state: "completed",
         },
       },
+      { kind: "agent.upsert", agent: makeAgent("agent-dormant-review", coldAt) },
       { kind: "collaboration.record", record: makeWork("work-working-old", "working", coldAt) },
       { kind: "collaboration.record", record: makeWork("work-review-warm", "review", warmAt, undefined, "agent-warm-review") },
       { kind: "collaboration.record", record: makeWork("work-review-cold", "review", coldAt) },
-      { kind: "collaboration.record", record: makeWork("work-dormant-cold", "review", coldAt, { dormantAt: coldAt }) },
+      { kind: "collaboration.record", record: makeWork("work-dormant-cold", "review", coldAt, { dormantAt: coldAt }, "agent-dormant-review") },
       {
         kind: "collaboration.record",
         record: makeWork("work-swarm-root", "open", warmAt, {
@@ -388,11 +396,14 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
 
     // Hot (<= 24h) agents, endpoints, conversations (including old ones with recent lastMessageAt),
     // and terminal flights/invocations (aged by completion time) stay hot in RAM.
-    // Warm-window review participants are pinned hot while cold agents stay out of hot RAM.
+    // Ordinary sibling endpoints age independently of their hot agent (ep-hot-stale-sibling stays cold).
+    // Warm-window review participants are pinned hot while dormant/cold agents stay out of hot RAM.
     expect(residentRows(view.agents).map(a => a.id)).toContain("agent-hot");
     expect(residentRows(view.agents).map(a => a.id)).toContain("agent-warm-review");
     expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-cold");
+    expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-dormant-review");
     expect(residentRows(view.endpoints).map(e => e.id)).toContain("ep-hot");
+    expect(residentRows(view.endpoints).map(e => e.id)).not.toContain("ep-hot-stale-sibling");
     expect(residentRows(view.endpoints).map(e => e.id)).not.toContain("ep-cold");
     expect(residentRows(view.conversations).map(c => c.id)).toContain("conv-hot");
     expect(residentRows(view.conversations).map(c => c.id)).toContain("conv-active-old");
@@ -404,12 +415,12 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
     expect(view.invocations["inv-long-just-done"]).toBeDefined();
     expect(view.invocations["inv-cold"]).toBeUndefined();
 
-    // Non-dormant active work + completed `needs` & swarm-lane `taskWorkIds` stay resident;
-    // dormant and unreferenced terminal records past 24h stay cold on disk.
+    // Non-terminal work (including dormant items so children_settled and includeDormant stay authoritative)
+    // plus completed `needs` & swarm-lane `taskWorkIds` stay resident; unreferenced terminal records past 24h cool to disk.
     expect(view.collaborationRecords["work-working-old"]).toBeDefined();
     expect(view.collaborationRecords["work-review-warm"]).toBeDefined();
     expect(view.collaborationRecords["work-review-cold"]).toBeDefined();
-    expect(view.collaborationRecords["work-dormant-cold"]).toBeUndefined();
+    expect(view.collaborationRecords["work-dormant-cold"]).toBeDefined();
     expect(view.collaborationRecords["work-prereq-done-old"]).toBeDefined();
     expect(view.collaborationRecords["work-lane-done-old"]).toBeDefined();
     expect(view.collaborationRecords["work-dependent-open"]).toBeDefined();
@@ -418,14 +429,15 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
 
     // Cold records beyond 24h/72h remain reachable via fresh SQLite fetch without promoting into hot RAM.
     expect(runtime.agent("agent-cold")?.displayName).toBe("agent-cold");
+    expect(runtime.endpoint("ep-hot-stale-sibling")?.agentId).toBe("agent-hot");
     expect(runtime.endpoint("ep-cold")?.agentId).toBe("agent-cold");
     expect(runtime.conversation("conv-cold")?.title).toBe("Conversation conv-cold");
     expect(runtime.flight("flt-cold")?.state).toBe("completed");
     expect(runtime.invocation("inv-cold")?.task).toBe("cold task");
-    expect(runtime.collaborationRecord("work-dormant-cold")?.title).toBe("Work work-dormant-cold");
     expect(runtime.collaborationRecord("work-done-cold")?.title).toBe("Work work-done-cold");
     // Fresh cold fetches did not re-promote cold rows back into hot memory.
     expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-cold");
+    expect(residentRows(view.endpoints).map(e => e.id)).not.toContain("ep-hot-stale-sibling");
     expect(residentRows(view.conversations).map(c => c.id)).not.toContain("conv-cold");
 
     // Gentle pressure trim respects the 24h hot window AND never blocks an immediate full tripwire trim.
@@ -463,7 +475,7 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
   }
 });
 
-test("BrokerBoardService reads non-resident closed cards within 7d window and excludes older ones", async () => {
+test("BrokerBoardService reads cold closed cards with parent context, preserves dormant children, and pages cleanly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "broker-board-cold-closed-"));
   const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node" });
   const aux = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
@@ -475,7 +487,12 @@ test("BrokerBoardService reads non-resident closed cards within 7d window and ex
     const closed10dAt = now - 10 * 24 * hour; // cold and outside 7d board closedSince
     const openAt = now - 2 * hour;
 
-    const workItem = (id: string, state: "open" | "done", updatedAt: number): WorkItemRecord => ({
+    const workItem = (
+      id: string,
+      state: "open" | "done" | "review",
+      updatedAt: number,
+      extra: Partial<WorkItemRecord> = {},
+    ): WorkItemRecord => ({
       id,
       kind: "work_item",
       title: `Card ${id}`,
@@ -485,18 +502,25 @@ test("BrokerBoardService reads non-resident closed cards within 7d window and ex
       updatedAt,
       acceptanceState: state === "done" ? "accepted" : "none",
       state,
+      ...extra,
     });
 
     await store.commitEntries([
       { kind: "collaboration.record", record: workItem("work-open", "open", openAt) },
-      { kind: "collaboration.record", record: workItem("work-closed-48h", "done", closed48hAt) },
+      { kind: "collaboration.record", record: workItem("work-dormant-child", "review", closed10dAt, { parentId: "work-open", metadata: { dormantAt: closed10dAt } }) },
+      { kind: "collaboration.record", record: workItem("work-cold-parent", "done", closed10dAt) },
+      { kind: "collaboration.record", record: workItem("work-closed-48h", "done", closed48hAt, { parentId: "work-cold-parent" }) },
       { kind: "collaboration.record", record: workItem("work-closed-10d", "done", closed10dAt) },
     ]);
 
     const runtime = createInMemoryControlRuntime(store.hydrateWorkingSnapshot({ now }));
-    // Neither cold closed card is resident in RAM after 24h-biased hydration.
+    const residency = new BrokerResidency(runtime, store);
+    residency.rotate(now);
+    // Cold closed cards are not resident in RAM; dormant non-terminal child stays resident.
     expect(runtime.peek().collaborationRecords["work-open"]).toBeDefined();
+    expect(runtime.peek().collaborationRecords["work-dormant-child"]).toBeDefined();
     expect(runtime.peek().collaborationRecords["work-closed-48h"]).toBeUndefined();
+    expect(runtime.peek().collaborationRecords["work-cold-parent"]).toBeUndefined();
     expect(runtime.peek().collaborationRecords["work-closed-10d"]).toBeUndefined();
 
     const registry = new WorkLifecycleRegistry();
@@ -508,21 +532,32 @@ test("BrokerBoardService reads non-resident closed cards within 7d window and ex
       childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(r => r.parentId === recordId),
       listWorkItems: () => Object.values(runtime.peek().collaborationRecords)
         .filter((r): r is WorkItemRecord => r.kind === "work_item"),
-      listClosedWorkItemsSince: (sinceMs, limit) => {
+      listClosedWorkItemsSince: (sinceMs) => {
         const out: WorkItemRecord[] = [];
         for (const state of ["done", "cancelled"] as const) {
-          for (const record of store.listCollaborationRecords({
-            kind: "work_item",
-            state,
-            updatedAfter: sinceMs,
-            limit,
-          })) {
-            if (record.kind === "work_item") out.push(record);
+          let afterUpdatedAt: number | undefined;
+          let afterId: string | undefined;
+          while (true) {
+            const page = store.listCollaborationRecords({
+              kind: "work_item",
+              state,
+              orderByUpdatedAt: true,
+              updatedAfter: sinceMs,
+              ...(afterUpdatedAt !== undefined && afterId !== undefined ? { afterUpdatedAt, afterId } : {}),
+              limit: 2, // exercise keyset pagination across pages
+            });
+            if (page.length === 0) break;
+            for (const record of page) if (record.kind === "work_item") out.push(record);
+            if (page.length < 2) break;
+            const last = page[page.length - 1]!;
+            afterUpdatedAt = last.updatedAt;
+            afterId = last.id;
           }
         }
         return out;
       },
       durableWorkItem: workId => store.getCollaborationRecord(workId),
+      durableWorkItems: workIds => store.getWorkItems(workIds),
       createId: prefix => `${prefix}-test`,
       operatorActorId: "operator",
       now: () => now,
@@ -533,6 +568,7 @@ test("BrokerBoardService reads non-resident closed cards within 7d window and ex
       defaultLifecycleId: registry.defaultId,
       registry: () => runtime.peek(),
       latestEvents: () => new Map(),
+      durableWorkItems: workIds => store.getWorkItems(workIds),
       now: () => now,
     });
 
@@ -541,7 +577,14 @@ test("BrokerBoardService reads non-resident closed cards within 7d window and ex
     expect(ids).toContain("work-open");
     expect(ids).toContain("work-closed-48h");
     expect(ids).not.toContain("work-closed-10d");
-    expect(board.cards.find(card => card.workId === "work-closed-48h")?.title).toBe("Card work-closed-48h");
+    expect(ids).not.toContain("work-dormant-child");
+    const coldCard = board.cards.find(card => card.workId === "work-closed-48h");
+    expect(coldCard?.title).toBe("Card work-closed-48h");
+    expect(coldCard?.parentTitle).toBe("Card work-cold-parent");
+
+    // Explicit includeDormant=true still surfaces dormant non-terminal work after rotation.
+    const withDormant = boards.read("default", { includeDormant: true });
+    expect(withDormant.cards.map(card => card.workId)).toContain("work-dormant-child");
   } finally {
     aux.close();
     kernel.close();
