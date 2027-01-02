@@ -17,10 +17,11 @@ describe("scout.view/v1 protocol contract", () => {
     expect(overview.map((b) => b.type)).toEqual([
       "attention-strip",
       "decision-card",
+      "asks-list",
       "board-list",
       "session-list",
     ]);
-    expect(overview[3]?.host).toBe("mini");
+    expect(overview[4]?.host).toBe("mini");
   });
 
   test("formats bounded markdown and valid A2UI Basic Catalog messages", () => {

@@ -626,6 +626,23 @@ export function registerScoutMcpAppSurfaces(
     listRecentFlights: async (limit) => {
       const brokerUrl = ctx.deps.resolveBrokerUrl();
       const broker = await loadScoutBrokerContext(brokerUrl).catch(() => null);
+      if (!broker && ctx.deps.listFlights) {
+        const listed = await ctx.deps.listFlights(brokerUrl, { limit }).catch(() => null);
+        if (listed?.flights?.length) {
+          return listed.flights.slice(0, limit).map((flight) => ({
+            id: flight.id,
+            invocationId: flight.invocationId,
+            targetAgentId: flight.targetAgentId,
+            state: flight.state,
+            summary: flight.summary,
+            output: flight.output,
+            error: flight.error,
+            startedAt: flight.startedAt,
+            completedAt: flight.completedAt,
+            metadata: flight.metadata,
+          }));
+        }
+      }
       const flightsMap = broker?.snapshot?.flights ?? {};
       const agentsMap = (broker?.snapshot?.agents ?? {}) as unknown as Record<string, Record<string, unknown>>;
       const endpointsList = Object.values((broker?.snapshot?.endpoints ?? {}) as unknown as Record<string, Record<string, unknown>>);

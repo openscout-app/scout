@@ -1242,14 +1242,14 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
       if (fileName !== "verification.html" && fileName !== "handoff.html" && fileName !== "view.html") original += bytes;
-      const limit = (fileName === "verification.html" ? 40 : fileName === "handoff.html" ? 64 : fileName === "view.html" ? 76
-        : fileName === "artifacts.html" ? 98
+      const limit = (fileName === "verification.html" ? 40 : fileName === "handoff.html" ? 64 : fileName === "view.html" ? 84
+        : fileName === "artifacts.html" ? 102
         : ["flight-tail.html", "radar.html"].includes(fileName) ? 76 : 48) * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(original).toBeLessThan(460 * 1024);
+    expect(original).toBeLessThan(470 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {

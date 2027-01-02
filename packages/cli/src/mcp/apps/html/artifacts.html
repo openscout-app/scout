@@ -835,7 +835,7 @@ function sessionRef(session, nodeId) {
 class ControlPlaneStore {
 	transport;
 	state;
-	seq = { overview: 0, board: 0, radar: 0, peek: 0, decisions: 0, rooms: 0 };
+	seq = { overview: 0, board: 0, radar: 0, peek: 0, decisions: 0, rooms: 0, tail: 0 };
 	seen = new Map;
 	now;
 	constructor(transport) {
@@ -843,7 +843,7 @@ class ControlPlaneStore {
 		this.now = transport.now ?? (() => Date.now());
 		this.state = {
 			activeTab: "overview",
-			overview: emptySlice(),
+			overview: { ...emptySlice(), selectedFlightId: null, tail: { ...emptySlice(), flightId: null } },
 			board: { ...emptySlice(), filter: "ready", boardId: null, selectedWorkId: null },
 			radar: { ...emptySlice(), mode: "local", selectedRef: null, peek: { ...emptySlice(), ref: null, host: null } },
 			decisions: { ...emptySlice(), selectedId: null },
@@ -941,19 +941,46 @@ class ControlPlaneStore {
 		this.state.decisions.selectedId = this.state.decisions.selectedId === id ? null : id;
 		this.transport.onChange();
 	}
+	async selectFlight(flightId) {
+		const next = this.state.overview.selectedFlightId === flightId ? null : flightId;
+		this.state.overview.selectedFlightId = next;
+		this.state.overview.tail = { ...emptySlice(), flightId: next };
+		if (!next) {
+			this.seq.tail += 1;
+			this.transport.onChange();
+			return;
+		}
+		this.recall("tail");
+		if (!this.transport.canTools())
+			this.transport.onChange();
+		await this.load("tail");
+	}
+	hasActiveWork() {
+		const ov = this.state.overview.data;
+		if ((ov?.attention?.working ?? 0) > 0 || (ov?.attention?.needsYou ?? 0) > 0 || (ov?.attention?.decisions ?? 0) > 0) return true;
+		if (ov?.flights?.some((f) => !f.terminal)) return true;
+		const decs = this.state.decisions.data;
+		if (decs && (decs.decisions ?? (decs.decision ? [decs.decision] : [])).some(isOpenDecision)) return true;
+		const rad = this.state.radar.data;
+		if (rad && radarSessions(rad).some((s) => s.activity?.state === "working" || s.activity?.state === "waiting_for_approval" || Boolean(s.approval))) return true;
+		return false;
+	}
 	async setRoomsView(view) {
 		this.state.rooms.view = view;
 		this.recall("rooms");
 		await this.load("rooms");
 	}
-	async load(name) {
+	async load(name, options) {
 		if (!this.transport.canTools()) return;
+		const silent = options?.silent === true;
 		const token = ++this.seq[name];
 		const slice = this.slice(name);
-		const failed = `Could not read ${name === "peek" ? "this session" : name}.`;
+		const failed = `Could not read ${name === "peek" ? "this session" : name === "tail" ? "this ask" : name}.`;
 		let error = null;
-		slice.loading = true;
-		this.transport.onChange();
+		if (!silent) {
+			slice.loading = true;
+			this.transport.onChange();
+		}
 		try {
 			const result = await this.transport.callTool(this.request(name));
 			if (token !== this.seq[name]) return;
@@ -971,13 +998,17 @@ class ControlPlaneStore {
 		this.transport.onChange();
 	}
 	slice(name) {
-		return name === "peek" ? this.state.radar.peek : this.state[name];
+		if (name === "peek") return this.state.radar.peek;
+		if (name === "tail") return this.state.overview.tail;
+		return this.state[name];
 	}
 	request(name) {
-		const { board, radar, rooms } = this.state;
+		const { overview, board, radar, rooms } = this.state;
 		switch (name) {
 			case "overview":
 				return { name: "artifact_view", arguments: {} };
+			case "tail":
+				return { name: "scout_flight_tail", arguments: { flightId: overview.tail.flightId, limit: 8 } };
 			case "board":
 				return {
 					name: "scout_board_snapshot",
@@ -1568,15 +1599,35 @@ function tile(go, count, label, urgent = false, aside = "") {
 function ask(f) {
 	const agent = agentLabel(f.targetAgentId);
 	const active = !f.terminal;
+	const open = store.state.overview.selectedFlightId === f.id;
+	const url = linkTo(f);
 	const coinMark = f.phase === "waiting" ? "waiting" : f.phase === "failed" ? "failed" : active ? "working" : "done";
+	const tail = store.state.overview.tail;
+	const events = open && tail.flightId === f.id && Array.isArray(tail.data?.events) ? tail.data.events : [];
 	return {
-		go: linkTo(f),
+		go: `flight:${f.id}`,
+		open,
 		tone: f.phase === "waiting" ? "need" : f.phase === "failed" ? "bad" : active ? "work" : "done",
 		coinHarness: f.harness ?? null,
 		coinMark,
 		title: firstText(f.title, f.prompt) ?? "Ask",
 		meta: [agent, f.phase !== "completed" ? f.phase : harness(f.harness), f.host && !agent?.endsWith(f.host) && f.host],
-		age: age(f.completedAt ?? f.startedAt)
+		age: age(f.completedAt ?? f.startedAt),
+		body: () => {
+			const summary = plainText(f.summary ?? f.prompt);
+			const stepItems = events.slice(-5).map((ev) => ({
+				kind: "step",
+				tone: "off",
+				title: plainText(ev.label ?? ev.detail ?? ev.text ?? ev.kind) ?? "Event",
+				age: age(ev.timestamp)
+			}));
+			return (summary ? `<p>${esc(summary)}</p>` : "") + facts([
+				["Agent", agent],
+				["State", plainText(f.phase) ?? (active ? "running" : "done")],
+				["Harness", harness(f.harness)],
+				["Host", plainText(f.host)]
+			]) + (open && tail.loading && !events.length ? skeleton(2) : stepItems.length ? groups([["Recent activity", stepItems]], 5) : "") + buttons(f.phase === "waiting" && card.can("tools") && button(`reviewFlight:${f.id}`, "Review permission", true), Boolean(f.canCancel) && active && card.can("tools") && button(`cancel:${f.id}`, "Cancel"), url ? button(url, "Open work") : null);
+		}
 	};
 }
 function overview(d) {
@@ -1592,7 +1643,9 @@ function overview(d) {
 		age: age(s.createdAt)
 	}));
 	const inline = surface === "inline";
-	return `<div class="cp-tiles">${tile("tab:radar", a?.needsYou, "Needs you", true)}${tile("tab:radar", a?.working, "Working")}${tile("tab:decisions", a?.decisions, "Decisions", true)}${tile(`board:${b && !b.ready && b.blocked ? "blocked" : "ready"}`, b?.ready, "Ready", false, b?.blocked ? `${b.blocked.toLocaleString()} blocked` : "")}</div>` + (asks.length + shows.length ? `<div class="cp-cols"><div>${groups([["Asks", asks]], inline ? 3 : 10)}</div><div>${groups([["Previews", shows]], inline ? 2 : 10)}</div></div>` : empty("Nothing new.", "No recent asks or previews."));
+	const selectedAsk = asks.find((i) => i.open);
+	const listHtml = `<div class="cp-tiles">${tile("tab:radar", a?.needsYou, "Needs you", true)}${tile("tab:radar", a?.working, "Working")}${tile("tab:decisions", a?.decisions, "Decisions", true)}${tile(`board:${b && !b.ready && b.blocked ? "blocked" : "ready"}`, b?.ready, "Ready", false, b?.blocked ? `${b.blocked.toLocaleString()} blocked` : "")}</div>` + (asks.length + shows.length ? `<div class="cp-cols"><div>${groups([["Asks", asks]], inline ? 3 : 10)}</div><div>${groups([["Previews", shows]], inline ? 2 : 10)}</div></div>` : empty("Nothing new.", "No recent asks or previews."));
+	return split(listHtml, selectedAsk);
 }
 function boardItem(c, d) {
 	const { filter, selectedWorkId } = store.state.board;
@@ -1871,6 +1924,25 @@ var verbs = {
 	peek: (arg) => store.peekSession(arg.slice(0, arg.lastIndexOf("|")), arg.slice(arg.lastIndexOf("|") + 1) || null),
 	again: () => store.load("peek"),
 	decide: (id) => store.selectDecision(id),
+	flight: (id) => store.selectFlight(id),
+	reviewFlight: async (id) => {
+		said = "Opening Scout confirmation…";
+		card.render();
+		said = await reviewPermission(card, { flightId: id });
+		card.render();
+	},
+	cancel: async (id) => {
+		said = "Cancelling…";
+		card.render();
+		try {
+			const res = await card.call({ name: "scout_flight_cancel", arguments: { flightId: id } });
+			said = res.isError ? "Could not cancel." : "Cancel requested.";
+		} catch {
+			said = "Could not cancel.";
+		}
+		card.render();
+		store.load("overview", { silent: true });
+	},
 	view: (view) => {
 		openMessage = null;
 		return store.setRoomsView(view);
@@ -1891,8 +1963,8 @@ function go(target) {
 	verbs[target.slice(0, at)]?.(target.slice(at + 1));
 }
 function closeDetail() {
-	const { board: b, decisions: d } = store.state;
-	openMessage = b.selectedWorkId = d.selectedId = null;
+	const { overview: o, board: b, decisions: d } = store.state;
+	openMessage = o.selectedFlightId = b.selectedWorkId = d.selectedId = null;
 	store.clearPeek();
 }
 document.addEventListener("click", (event) => {
@@ -1924,10 +1996,44 @@ addEventListener("resize", () => {
 	if (measure(card) !== surface)
 		card.render();
 });
+var pollTimer = null;
+var pollCount = 0;
+function schedulePoll() {
+	if (pollTimer) {
+		clearTimeout(pollTimer);
+		pollTimer = null;
+	}
+	if (document.hidden || !card.can("tools")) return;
+	const delay = store.hasActiveWork() ? 4000 : 15000;
+	pollTimer = setTimeout(async () => {
+		pollTimer = null;
+		if (document.hidden || !card.can("tools")) return;
+		const active = store.state.activeTab;
+		pollCount += 1;
+		await store.load(active, { silent: true });
+		if (active === "overview" && store.state.overview.selectedFlightId) {
+			await store.load("tail", { silent: true });
+		} else if (active !== "overview" && pollCount % 2 === 0) {
+			await store.load("overview", { silent: true });
+		}
+		schedulePoll();
+	}, delay);
+}
 document.addEventListener("visibilitychange", () => {
-	if (!document.hidden)
-		store.ensureTabLoaded(store.state.activeTab, false);
+	if (document.hidden) {
+		if (pollTimer) {
+			clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+	} else {
+		store.load(store.state.activeTab, { silent: true }).finally(schedulePoll);
+	}
 });
-card.start({ result: (result) => store.hydrateInitialResult(result) });</script>
+card.start({
+	result: (result) => {
+		store.hydrateInitialResult(result);
+		schedulePoll();
+	}
+});</script>
 </body>
 </html>

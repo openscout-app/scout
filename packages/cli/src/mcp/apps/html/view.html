@@ -123,6 +123,10 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .v-rail>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .v-rail>b{color:var(--c-muted);opacity:.65;font-weight:400}
 .v-none{box-sizing:border-box;width:16px;height:16px;border:1px dashed var(--c-line2);border-radius:30%}
+.v-opts{display:flex;flex-wrap:wrap;gap:6px}
+.v-btn{min-height:24px;padding:0 10px;border:1px solid var(--c-line2);border-radius:6px;background:color-mix(in srgb,var(--c-ink) 3%,transparent);color:var(--c-ink);font:500 12px/1 var(--sans);cursor:pointer;transition:background .12s}
+.v-btn:hover{background:var(--c-hover)}
+.v-btn[data-main]{border-color:transparent;background:var(--c-ink);color:var(--c-bg)}
 .v-strip{display:flex;flex-wrap:wrap;gap:12px;align-items:center;min-height:30px;padding:0 var(--l-pad);color:var(--c-muted);font-size:12px}
 .v-strip b{color:var(--c-ink);font-weight:500}
 .v-empty{display:flex;align-items:center;min-height:30px;padding:0 var(--l-pad);color:var(--c-muted);font-size:12px}
@@ -207,7 +211,31 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 </head>
 <body>
 <div id="app"></div>
-<script type="module">var PROTOCOL_VERSION = "2026-01-26";
+<script type="module">function briefActionRows(actions) {
+	const rows = [];
+	const clean = (value) => typeof value === "string" ? value.trim() : "";
+	for (const action of actions) {
+		const a = action && typeof action === "object" ? action : {};
+		const kind = clean(a.kind) || "action";
+		const tool = clean(a.tool);
+		const summary = clean(action) || clean(a.summary);
+		const target = clean(a.target);
+		const detail = summary !== tool && summary || target;
+		const text = detail || tool || clean(a.kind);
+		if (!text) continue;
+		const status = clean(a.status);
+		const at = typeof a.at === "number" ? a.at : null;
+		const last = rows.at(-1);
+		if (last && last.kind === kind && last.tool === tool && last.target === target && last.text === text && last.status === status) {
+			last.count++;
+			last.at = at;
+		} else {
+			rows.push({ kind, tool, text, target, at, status, count: 1, detailed: Boolean(detail) });
+		}
+	}
+	return rows;
+}
+var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
 class ProtocolError extends Error {
@@ -1121,44 +1149,64 @@ var busy = false;
 var switching = false;
 var failure = null;
 var openKey = null;
+var pollTimer = null;
+var noticeByKey = new Map;
 var peekCache = new Map;
+var tailCache = new Map;
 var card = new Card("View", draw);
 var permCtrl = createPermissionCardController(card, {
 	render: () => paintKeepingFocus(),
-	onDecided: () => void reload(lastArgs)
+	onDecided: () => void reload(lastArgs, { silent: true })
 });
-function str2(value) {
-	return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-function asArray(value) {
-	return Array.isArray(value) ? value : [];
-}
-function asRecord(value) {
-	return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
+var str2 = (v) => typeof v === "string" && v.trim() ? v.trim() : null;
+var asArray = (v) => Array.isArray(v) ? v : [];
+var asRecord = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : {};
 function groupHtml(label, body, count) {
 	const cnt = typeof count === "number" ? `<b>${count}</b>` : "";
 	return `<div class="v-group"><div class="v-rail"><span>${esc(label)}</span>${cnt}</div><ul>${body}</ul></div>`;
 }
-function isWaitingOnOperator(text) {
-	if (!text) return false;
-	return /\b(your|operator|approval|permission|answer|decision)\b/i.test(text);
-}
+var isWaitingOnOperator = (text) => Boolean(text && /\b(your|operator|approval|permission|answer|decision)\b/i.test(text));
 function renderAttention(block) {
-	const data = asRecord(block.data);
-	const parts = [];
-	if (typeof data.needsYou === "number" && data.needsYou > 0)
-		parts.push(`<span><b>${data.needsYou}</b> waiting</span>`);
-	if (typeof data.working === "number" && data.working > 0)
-		parts.push(`<span><b>${data.working}</b> working</span>`);
-	if (typeof data.decisions === "number" && data.decisions > 0)
-		parts.push(`<span><b>${data.decisions}</b> open decision${data.decisions === 1 ? "" : "s"}</span>`);
-	if (!parts.length) return "";
-	return groupHtml("Now", `<div class="v-strip">${parts.join("")}</div>`);
+	const d = asRecord(block.data);
+	const parts = [
+		typeof d.needsYou === "number" && d.needsYou > 0 ? `<span><b>${d.needsYou}</b> waiting</span>` : "",
+		typeof d.working === "number" && d.working > 0 ? `<span><b>${d.working}</b> working</span>` : "",
+		typeof d.decisions === "number" && d.decisions > 0 ? `<span><b>${d.decisions}</b> open decision${d.decisions === 1 ? "" : "s"}</span>` : ""
+	].filter(Boolean);
+	return parts.length ? groupHtml("Now", `<div class="v-strip">${parts.join("")}</div>`) : "";
+}
+function renderAsks(block) {
+	const flights = asArray(asRecord(block.data).flights);
+	const visible = flights.slice(0, ROW_CAP);
+	if (!visible.length) return "";
+	const items = visible.map((f) => {
+		const id = str2(f.id) ?? "ask";
+		const key = `ask:${id}`;
+		const isOpen = openKey === key;
+		const phase = str2(f.phase) ?? (f.terminal ? "completed" : "running");
+		const active = f.terminal !== true;
+		const waiting = phase === "waiting";
+		const failed = phase === "failed";
+		const mark = waiting ? "waiting" : failed ? "failed" : active ? "working" : "done";
+		const stateClass = waiting ? "m-waiting" : active ? "m-working" : "";
+		const agent = str2(f.targetAgentId)?.replace(/\.[^.]+$/, "") ?? null;
+		const tail = tailCache.get(id);
+		const notice = noticeByKey.get(key);
+		const workUrl = str2(f.workUrl) ?? str2(f.followUrl);
+		const eventsHtml = tail?.loading && !tail.events.length ? `<p>Loading recent activity…</p>` : tail?.events.length ? `<div class="l-lists"><div><h4>Recent activity</h4><ul>${tail.events.slice(-4).map((e) => `<li><span>${esc(age(e.at))}</span><span>${esc(e.label)}</span></li>`).join("")}</ul></div></div>` : "";
+		const acts = [
+			waiting && card.can("tools") ? `<button type="button" class="v-btn" data-main="1" data-review-flight="${esc(id)}">Review permission</button>` : "",
+			f.canCancel === true && active && card.can("tools") ? `<button type="button" class="v-btn" data-cancel-flight="${esc(id)}">Cancel</button>` : "",
+			workUrl ? `<button type="button" class="l-link" data-open="${esc(workUrl)}">Open work</button>` : ""
+		].filter(Boolean).join("");
+		const detail = `<div class="l-detail">${str2(f.summary ?? f.prompt) ? `<p>${esc(str2(f.summary ?? f.prompt))}</p>` : ""}${eventsHtml}${acts ? `<div class="v-opts">${acts}</div>` : ""}${notice ? `<p>${esc(notice)}</p>` : ""}</div>`;
+		const nowHtml = waiting ? `<span class="l-now"><span class="l-part"><i class="l-wait"></i><span>waiting</span></span></span>` : `<span class="l-now"><span class="l-quiet">${esc([agent, phase !== "completed" ? phase : str2(f.harness)].filter(Boolean).join(" · "))}</span></span>`;
+		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${coin({ harness: str2(f.harness), name: str2(f.title) ?? id, mark })}<span class="l-t"><span>${esc(str2(f.title) ?? str2(f.prompt) ?? id)}</span></span>` + `${nowHtml}<time>${esc(age(typeof f.completedAt === "number" ? f.completedAt : typeof f.startedAt === "number" ? f.startedAt : undefined))}</time>${CHEV}` + `</button><div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div></li>`;
+	}).join("");
+	return groupHtml(block.title, items, flights.length);
 }
 function renderBoard(block) {
-	const data = asRecord(block.data);
-	const cards = asArray(data.cards);
+	const cards = asArray(asRecord(block.data).cards);
 	const visible = cards.slice(0, ROW_CAP);
 	if (!visible.length) return groupHtml(block.title, `<div class="v-empty">Nothing matching on the board.</div>`, 0);
 	const items = visible.map((c) => {
@@ -1166,17 +1214,26 @@ function renderBoard(block) {
 		const key = `board:${workId}`;
 		const isOpen = openKey === key;
 		const claim = asRecord(c.claim);
+		const flight = asRecord(c.activeFlight);
 		const holder = str2(claim.claimantName) ?? str2(claim.claimantId) ?? str2(c.ownerName) ?? str2(c.ownerId);
-		const harness = str2(claim.claimantHarness) ?? str2(c.ownerHarness) ?? str2(asRecord(c.activeFlight).harness);
+		const leaseLeft = typeof claim.leaseExpiresAt === "number" ? Math.ceil((claim.leaseExpiresAt - Date.now()) / 60000) : 0;
+		const unmet = asArray(asRecord(c.swarm).unmetNeeds).length;
+		const harness = str2(claim.claimantHarness) ?? str2(c.ownerHarness) ?? str2(flight.harness);
 		const waiting = str2(c.waitingOn);
 		const yours = isWaitingOnOperator(waiting);
 		const col = str2(c.column);
 		const stateClass = yours ? "m-waiting" : holder || c.activeFlight ? "m-working" : "";
 		const mark = yours ? "waiting" : holder || c.activeFlight ? "working" : "idle";
 		const icon = harness ? coin({ harness, name: holder ?? workId, mark }) : `<i class="v-none" aria-hidden="true"></i>`;
-		const nowHtml = waiting ? `<span class="l-now">${yours ? `<span class="l-part"><i class="l-wait"></i><span>${esc(waiting)}</span></span>` : `<span class="l-quiet">${esc(waiting)}</span>`}</span>` : col ? `<span class="l-now"><span class="l-quiet">${esc(col)}</span></span>` : "";
-		const detail = `<div class="l-detail"><div class="l-lists"><div><h4>Details</h4><ul>` + `<li><span>Status</span><span>${esc(col ?? str2(c.state) ?? "open")}</span></li>` + `<li><span>Lead</span><span>${esc(holder ?? "Unclaimed")}</span></li>` + `</ul></div></div>${str2(c.summary) ? `<p>${esc(str2(c.summary))}</p>` : ""}</div>`;
-		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${icon}<span class="l-t"><span>${esc(str2(c.title) ?? workId)}</span></span>` + `${nowHtml}<time>${esc(age(typeof c.updatedAt === "number" ? c.updatedAt : undefined))}</time>${CHEV}` + `</button>` + `<div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div>` + `</li>`;
+		const nowText = waiting ?? [col, leaseLeft > 0 ? `${leaseLeft}m left` : null, c.reviewPending ? "review" : null].filter(Boolean).join(" · ");
+		const nowHtml = nowText ? `<span class="l-now">${yours ? `<span class="l-part"><i class="l-wait"></i><span>${esc(nowText)}</span></span>` : `<span class="l-quiet">${esc(nowText)}</span>`}</span>` : "";
+		const url = str2(c.url);
+		const acts = [
+			!holder && col === "ready" && card.can("message") ? `<button type="button" class="v-btn" data-main="1" data-claim-work="${esc(workId)}">Claim for 15m</button>` : "",
+			url ? `<button type="button" class="l-link" data-open="${esc(url)}">Open task</button>` : ""
+		].filter(Boolean).join("");
+		const detail = `<div class="l-detail"><div class="l-lists"><div><h4>Details</h4><ul>` + `<li><span>Status</span><span>${esc(col ?? str2(c.state) ?? "open")}</span></li>` + `<li><span>Lead</span><span>${esc(holder ? `${holder}${leaseLeft > 0 ? ` (${leaseLeft}m left)` : ""}` : "Unclaimed")}</span></li>` + (waiting ? `<li><span>Waiting</span><span>${esc(waiting)}</span></li>` : "") + (unmet ? `<li><span>Needs</span><span>${unmet} earlier task${unmet === 1 ? "" : "s"}</span></li>` : "") + (str2(flight.state) ? `<li><span>Run</span><span>${esc([str2(flight.harness), str2(flight.state)].filter(Boolean).join(" · "))}</span></li>` : "") + `</ul></div></div>${str2(c.summary) ? `<p>${esc(str2(c.summary))}</p>` : ""}${acts ? `<div class="v-opts">${acts}</div>` : ""}</div>`;
+		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${icon}<span class="l-t"><span>${esc(str2(c.title) ?? workId)}</span></span>` + `${nowHtml}<time>${esc(age(typeof c.updatedAt === "number" ? c.updatedAt : undefined))}</time>${CHEV}` + `</button><div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div></li>`;
 	}).join("");
 	return groupHtml(block.title, items, cards.length);
 }
@@ -1186,23 +1243,30 @@ function renderSessions(block) {
 	const visible = sessions.slice(0, ROW_CAP);
 	if (!visible.length) return groupHtml(block.title, `<div class="v-empty">No active sessions.</div>`, 0);
 	const items = visible.map((sess) => {
-		const identity = asRecord(sess.identity);
+		const idObj = asRecord(sess.identity);
 		const activity = asRecord(sess.activity);
-		const ref = str2(identity.nativeSessionId) ?? str2(sess.ref) ?? str2(sess.id) ?? "session";
+		const nativeId = str2(idObj.nativeSessionId);
+		const node = str2(idObj.nodeId) ?? str2(data.nodeId);
+		const harness = str2(idObj.harness) ?? str2(sess.harness);
+		const ref = node && harness && nativeId ? `${node}/${harness}/${nativeId}` : nativeId ?? str2(sess.ref) ?? str2(sess.id) ?? "session";
 		const key = `session:${ref}`;
 		const isOpen = openKey === key;
-		const harness = str2(identity.harness) ?? str2(sess.harness);
 		const state = str2(activity.state) ?? str2(sess.state) ?? "idle";
-		const yours = state === "waiting_for_approval" || isWaitingOnOperator(str2(sess.approval));
+		const approval = str2(sess.approval);
+		const yours = state === "waiting_for_approval" || isWaitingOnOperator(approval);
 		const working = state === "working";
 		const stateClass = yours ? "m-waiting" : working ? "m-working" : "";
 		const mark = yours ? "waiting" : working ? "working" : "idle";
 		const host = str2(sess.host);
-		const nowText = str2(sess.approval) ?? host;
+		const nowText = approval ?? host;
 		const nowHtml = nowText ? `<span class="l-now">${yours ? `<span class="l-part"><i class="l-wait"></i><span>${esc(nowText)}</span></span>` : `<span class="l-quiet">${esc(nowText)}</span>`}</span>` : "";
 		const peek = peekCache.get(ref);
-		const detail = `<div class="l-detail">${peek?.loading ? `<p>Loading session brief…</p>` : `<div class="l-lists"><div><h4>Session</h4><ul>` + (peek?.goal ? `<li><span>Goal</span><span>${esc(peek.goal)}</span></li>` : "") + (str2(sess.repoName) ? `<li><span>Repo</span><span>${esc(str2(sess.repoName))}</span></li>` : "") + `</ul></div></div><p>${esc(peek?.latest ?? peek?.summary ?? str2(sess.headline) ?? "No recent summary.")}</p>`}</div>`;
-		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${coin({ harness, name: str2(sess.title) ?? ref, mark })}<span class="l-t"><span>${esc(str2(sess.title) ?? str2(sess.headline) ?? ref)}</span></span>` + `${nowHtml}<time>${esc(age(typeof activity.lastActivityAt === "number" ? activity.lastActivityAt : undefined))}</time>${CHEV}` + `</button>` + `<div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div>` + `</li>`;
+		const notice = noticeByKey.get(key);
+		const blockers = peek?.blockers?.length ? peek.blockers : asArray(sess.blockers).filter((b) => typeof b === "string");
+		const actsHtml = peek?.actions?.length ? `<div class="l-lists"><div><h4>Recent</h4><ul>${peek.actions.slice(0, 4).map((a) => `<li><span>${esc(a.tool || a.kind)}</span><span>${esc(a.text)}</span></li>`).join("")}</ul></div></div>` : "";
+		const reviewBtn = yours && nativeId && card.can("tools") ? `<div class="v-opts"><button type="button" class="v-btn" data-main="1" data-review-session="${esc(nativeId)}" data-review-key="${esc(key)}">Review permission</button></div>` : "";
+		const detail = `<div class="l-detail">${peek?.loading ? `<p>Loading session brief…</p>` : `<div class="l-lists"><div><h4>Session</h4><ul>` + (peek?.goal ? `<li><span>Goal</span><span>${esc(peek.goal)}</span></li>` : "") + (str2(sess.repoName) ? `<li><span>Repo</span><span>${esc([str2(sess.repoName), str2(sess.branch)].filter(Boolean).join(" · "))}</span></li>` : "") + (approval ? `<li><span>Waiting</span><span>${esc(approval)}</span></li>` : "") + (blockers.length ? `<li><span>Blocked</span><span>${esc(blockers.join("; "))}</span></li>` : "") + `</ul></div></div><p>${esc(peek?.latest ?? peek?.summary ?? str2(sess.headline) ?? "No recent summary.")}</p>${actsHtml}${reviewBtn}${notice ? `<p>${esc(notice)}</p>` : ""}`}</div>`;
+		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${coin({ harness, name: str2(sess.title) ?? ref, mark })}<span class="l-t"><span>${esc(str2(sess.title) ?? str2(sess.headline) ?? ref)}</span></span>` + `${nowHtml}<time>${esc(age(typeof activity.lastActivityAt === "number" ? activity.lastActivityAt : undefined))}</time>${CHEV}` + `</button><div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div></li>`;
 	}).join("");
 	return groupHtml(block.title, items, sessions.length);
 }
@@ -1211,8 +1275,7 @@ function currentDecisionRecords() {
 	const out = [];
 	for (const block of payload.blocks) {
 		if (block.type !== "decision-card") continue;
-		const data = asRecord(block.data);
-		for (const item of asArray(data.decisions)) {
+		for (const item of asArray(asRecord(block.data).decisions)) {
 			if (typeof item.id === "string")
 				out.push(item);
 		}
@@ -1220,8 +1283,7 @@ function currentDecisionRecords() {
 	return out;
 }
 function renderDecisions(block) {
-	const data = asRecord(block.data);
-	const decisions = asArray(data.decisions);
+	const decisions = asArray(asRecord(block.data).decisions);
 	const first = decisions[0];
 	if (!first || typeof first.id !== "string") return "";
 	const openUrl = card.page(permissionInboxPath(first));
@@ -1247,7 +1309,7 @@ function renderMessages(block) {
 		const channel = str2(m.channel);
 		const bodyText = str2(m.body) ?? str2(m.summary) ?? str2(m.title) ?? "Message";
 		const detail = `<div class="l-detail"><p>${esc(bodyText)}</p>${channel ? `<footer><span class="l-who">#${esc(channel)}</span></footer>` : ""}</div>`;
-		return `<li class="l-item${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${coin({ harness: "channel", name: sender, mark: "idle" })}<span class="l-t"><span>${esc(bodyText)}</span></span>` + `<span class="l-now"><span class="l-quiet">${esc(sender)}</span></span>` + `<time>${esc(age(typeof m.createdAt === "number" ? m.createdAt : undefined))}</time>${CHEV}` + `</button>` + `<div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div>` + `</li>`;
+		return `<li class="l-item${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${coin({ harness: "channel", name: sender, mark: "idle" })}<span class="l-t"><span>${esc(bodyText)}</span></span>` + `<span class="l-now"><span class="l-quiet">${esc(sender)}</span></span>` + `<time>${esc(age(typeof m.createdAt === "number" ? m.createdAt : undefined))}</time>${CHEV}` + `</button><div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div></li>`;
 	}).join("");
 	return groupHtml(block.title, items, messages.length);
 }
@@ -1255,13 +1317,14 @@ function renderFallback(block) {
 	const lines = block.summary.split(`
 `).map((l) => l.trim()).filter(Boolean).slice(0, ROW_CAP);
 	if (!lines.length) return groupHtml(block.title, `<div class="v-empty">Nothing recorded.</div>`);
-	const items = lines.map((line) => `<div class="v-empty" style="color:var(--c-ink)">${esc(line.replace(/^[-*]\s*/, ""))}</div>`).join("");
-	return groupHtml(block.title, items);
+	return groupHtml(block.title, lines.map((line) => `<div class="v-empty" style="color:var(--c-ink)">${esc(line.replace(/^[-*]\s*/, ""))}</div>`).join(""));
 }
 function renderBlock(block) {
 	switch (block.type) {
 		case "attention-strip":
 			return renderAttention(block);
+		case "asks-list":
+			return renderAsks(block);
 		case "board-list":
 			return renderBoard(block);
 		case "session-list":
@@ -1274,17 +1337,43 @@ function renderBlock(block) {
 			return renderFallback(block);
 	}
 }
+function hasActiveLifecycle() {
+	if (!payload) return false;
+	for (const b of payload.blocks) {
+		const d = asRecord(b.data);
+		if (b.type === "attention-strip" && ((Number(d.working) || 0) > 0 || (Number(d.needsYou) || 0) > 0 || (Number(d.decisions) || 0) > 0)) return true;
+		if (b.type === "asks-list" && asArray(d.flights).some((f) => f.terminal !== true)) return true;
+		if (b.type === "decision-card" && asArray(d.decisions).some(isOpenDecisionRecord)) return true;
+		if (b.type === "session-list" && asArray(d.sessions).some((s) => {
+			const st = str2(asRecord(s.activity).state) ?? str2(s.state);
+			return st === "working" || st === "waiting_for_approval" || Boolean(str2(s.approval));
+		}))
+			return true;
+	}
+	return false;
+}
+function schedulePoll() {
+	if (pollTimer) {
+		clearTimeout(pollTimer);
+		pollTimer = null;
+	}
+	if (document.hidden || !card.can("tools") || switching) return;
+	pollTimer = setTimeout(() => {
+		pollTimer = null;
+		if (document.hidden || !card.can("tools") || busy || switching) return;
+		reload(lastArgs, { silent: true });
+	}, hasActiveLifecycle() ? 4000 : 15000);
+}
 function draw() {
 	if (!payload && !failure)
 		return `<section class="ledger">${skeleton(3)}</section>`;
-	if (failure && !payload) {
+	if (failure && !payload)
 		return `<section class="ledger">${failure.down ? noRuntime(card, "Scout") : empty("Could not load view.", failure.text)}</section>`;
-	}
 	const current = payload;
 	const sections = current.blocks.map(renderBlock).filter(Boolean).join("") || `<div class="v-empty">Everything is quiet.</div>`;
 	const presetName = current.preset ? PRESETS.find(([id]) => id === current.preset)?.[1] ?? current.title : current.title;
 	const switcher = switching && card.can("tools") ? `<span class="v-tabs" role="group" aria-label="Switch view">${PRESETS.map(([id, label]) => `<button type="button" class="l-link${current.preset === id ? " l-main" : ""}" data-preset="${id}" aria-pressed="${current.preset === id}"${busy ? " disabled" : ""}>${esc(label)}</button>`).join("")}</span>` : `<button type="button" class="l-link" data-switch="1">${esc(presetName)}${card.can("tools") ? " ▾" : ""}</button>`;
-	const caption = `<footer class="v-cap"><div>${scoutMark()}${switcher}<span class="v-cap-right">` + (card.can("tools") ? `<button type="button" class="l-link" data-refresh="1"${busy ? " disabled" : ""}>${busy ? "Updating…" : "Refresh"}</button>` : "") + `<button type="button" class="l-link" data-open="/work">Open Scout</button>` + `</span></div></footer>`;
+	const caption = `<footer class="v-cap"><div>${scoutMark()}${switcher}<span class="v-cap-right">` + (card.can("tools") ? `<button type="button" class="l-link" data-refresh="1"${busy ? " disabled" : ""}>${busy ? "Updating…" : "Refresh"}</button>` : "") + `<button type="button" class="l-link" data-open="/work">Open Scout</button></span></div></footer>`;
 	return `<section class="ledger">${sections}${caption}</section>`;
 }
 function paintKeepingFocus() {
@@ -1293,9 +1382,8 @@ function paintKeepingFocus() {
 	const attr = active?.dataset?.toggle ? "data-toggle" : active?.dataset?.preset ? "data-preset" : active?.dataset?.switch ? "data-switch" : active?.dataset?.refresh ? "data-refresh" : null;
 	card.render();
 	permCtrl.syncEmbeds(document);
-	if (attr && key) {
+	if (attr && key)
 		document.querySelector(`[${attr}="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
-	}
 }
 function accept(result) {
 	busy = false;
@@ -1303,24 +1391,29 @@ function accept(result) {
 	if (!result.isError && sc?.schema === "scout.view/v1" && Array.isArray(sc.blocks)) {
 		payload = sc;
 		failure = null;
-	} else {
+	} else if (!payload) {
 		const text = resultText(result, 240) || "View unavailable.";
 		failure = { text, down: runtimeUnavailable(result) };
 	}
 	paintKeepingFocus();
+	schedulePoll();
 }
-async function reload(args) {
+async function reload(args, options) {
 	if (!card.can("tools") || busy) return;
 	busy = true;
 	lastArgs = args;
-	paintKeepingFocus();
+	if (!options?.silent)
+		paintKeepingFocus();
 	try {
 		accept(await card.call({ name: "scout_view_snapshot", arguments: args }));
 	} catch (error) {
-		const text = error instanceof Error ? error.message : String(error);
 		busy = false;
-		failure = { text, down: runtimeUnavailable({ isError: true, content: [{ type: "text", text }] }) };
-		paintKeepingFocus();
+		if (!options?.silent) {
+			const text = error instanceof Error ? error.message : String(error);
+			failure = { text, down: runtimeUnavailable({ isError: true, content: [{ type: "text", text }] }) };
+			paintKeepingFocus();
+		}
+		schedulePoll();
 	}
 }
 function applyOpenKey(next) {
@@ -1329,19 +1422,16 @@ function applyOpenKey(next) {
 	for (const key of [prev, next]) {
 		if (!key) continue;
 		const expanded = key === next;
-		const item = document.querySelector(`[data-item="${CSS.escape(key)}"]`);
-		const btn = document.querySelector(`[data-toggle="${CSS.escape(key)}"]`);
-		const fold = document.querySelector(`[data-fold="${CSS.escape(key)}"]`);
-		item?.classList.toggle("l-open", expanded);
-		btn?.setAttribute("aria-expanded", String(expanded));
-		if (fold)
-			fold.toggleAttribute("data-open", expanded);
+		document.querySelector(`[data-item="${CSS.escape(key)}"]`)?.classList.toggle("l-open", expanded);
+		document.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.setAttribute("aria-expanded", String(expanded));
+		document.querySelector(`[data-fold="${CSS.escape(key)}"]`)?.toggleAttribute("data-open", expanded);
 	}
 }
 async function toggleRow(key) {
 	const next = openKey === key ? null : key;
 	applyOpenKey(next);
-	if (next && next.startsWith("session:") && card.can("tools")) {
+	if (!next || !card.can("tools")) return;
+	if (next.startsWith("session:")) {
 		const ref = next.slice("session:".length);
 		if (!peekCache.has(ref)) {
 			peekCache.set(ref, { loading: true, summary: "" });
@@ -1349,9 +1439,12 @@ async function toggleRow(key) {
 			try {
 				const res = await card.call({ name: "scout_session_peek", arguments: { ref } });
 				const sc = asRecord(res.structuredContent);
+				const brief = asRecord(sc.brief ?? sc);
 				peekCache.set(ref, {
-					goal: str2(sc.goal),
-					latest: str2(sc.lastTurn) ?? str2(sc.headline),
+					goal: str2(brief.goal),
+					latest: str2(brief.latestIntent) ?? str2(brief.lastTurn) ?? str2(brief.headline),
+					blockers: asArray(brief.blockers).filter((b) => typeof b === "string"),
+					actions: briefActionRows(asArray(brief.recentActions)),
 					summary: resultText(res, 220) || "No summary."
 				});
 			} catch {
@@ -1359,15 +1452,30 @@ async function toggleRow(key) {
 			}
 			paintKeepingFocus();
 		}
+	} else if (next.startsWith("ask:")) {
+		const flightId = next.slice("ask:".length);
+		if (!tailCache.has(flightId)) {
+			tailCache.set(flightId, { loading: true, events: [] });
+			paintKeepingFocus();
+			try {
+				const res = await card.call({ name: "scout_flight_tail", arguments: { flightId, limit: 6 } });
+				const events = asArray(asRecord(res.structuredContent).events).map((e) => ({ label: str2(e.label) ?? str2(e.detail) ?? str2(e.text) ?? str2(e.kind) ?? "Event", at: typeof e.timestamp === "number" ? e.timestamp : undefined }));
+				tailCache.set(flightId, { events });
+			} catch {
+				tailCache.set(flightId, { events: [] });
+			}
+			paintKeepingFocus();
+		}
 	}
 }
 document.addEventListener("click", (event) => {
 	if (permCtrl.handleClick(event.target, currentDecisionRecords())) return;
-	const el = event.target?.closest("[data-preset],[data-switch],[data-refresh],[data-open],[data-toggle],[data-choose]");
+	const el = event.target?.closest("[data-preset],[data-switch],[data-refresh],[data-open],[data-toggle],[data-claim-work],[data-cancel-flight],[data-review-flight],[data-review-session]");
 	if (!el) return;
 	if (el.dataset.switch) {
 		switching = !switching;
 		paintKeepingFocus();
+		schedulePoll();
 	} else if (el.dataset.preset) {
 		switching = false;
 		openKey = null;
@@ -1378,9 +1486,43 @@ document.addEventListener("click", (event) => {
 		openCardLink(card, el.dataset.open);
 	} else if (el.dataset.toggle) {
 		toggleRow(el.dataset.toggle);
-	} else if (el.dataset.choose && card.can("message")) {
-		const question = el.dataset.question ? ` (${el.dataset.question})` : "";
-		card.say(`Choose "${el.dataset.choose}"${question}`);
+	} else if (el.dataset.claimWork && card.can("message")) {
+		card.say(`Claim board task ${el.dataset.claimWork} for 15 minutes.`);
+	} else if (el.dataset.cancelFlight && card.can("tools")) {
+		const id = el.dataset.cancelFlight;
+		noticeByKey.set(`ask:${id}`, "Cancelling…");
+		paintKeepingFocus();
+		card.call({ name: "scout_flight_cancel", arguments: { flightId: id } }).then((res) => {
+			noticeByKey.set(`ask:${id}`, res.isError ? "Could not cancel." : "Cancel requested.");
+			paintKeepingFocus();
+			reload(lastArgs, { silent: true });
+		});
+	} else if (el.dataset.reviewFlight && card.can("tools")) {
+		const id = el.dataset.reviewFlight;
+		noticeByKey.set(`ask:${id}`, "Opening Scout confirmation…");
+		paintKeepingFocus();
+		reviewPermission(card, { flightId: id }).then((msg) => {
+			noticeByKey.set(`ask:${id}`, msg);
+			paintKeepingFocus();
+		});
+	} else if (el.dataset.reviewSession && card.can("tools")) {
+		const key = el.dataset.reviewKey ?? `session:${el.dataset.reviewSession}`;
+		noticeByKey.set(key, "Opening Scout confirmation…");
+		paintKeepingFocus();
+		reviewPermission(card, { sessionId: el.dataset.reviewSession }).then((msg) => {
+			noticeByKey.set(key, msg);
+			paintKeepingFocus();
+		});
+	}
+});
+document.addEventListener("visibilitychange", () => {
+	if (document.hidden) {
+		if (pollTimer) {
+			clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+	} else {
+		reload(lastArgs, { silent: true });
 	}
 });
 card.start({

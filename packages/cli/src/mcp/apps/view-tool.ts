@@ -29,7 +29,7 @@ import {
   type ScoutViewPayload,
 } from "@openscout/protocol/view-spec";
 import * as z from "zod/v4";
-import type { ScoutMcpAppsDependencies } from "../mcp-apps.ts";
+import { deriveFlightLifecycle, type ScoutMcpAppsDependencies } from "../mcp-apps.ts";
 import { deferred } from "../lazy.ts";
 
 const checkpointReview = deferred(() => import("../checkpoint-review.ts"));
@@ -37,7 +37,7 @@ const verificationText = deferred(() => import("../verification.ts"));
 
 const viewBlockInputSchema = z.object({
   type: z.enum(SCOUT_VIEW_BLOCK_TYPES).describe(
-    "Block type: attention-strip | board-list | session-list | decision-card | messages-list | checks-grid | handoff-card | show-list",
+    "Block type: attention-strip | asks-list | board-list | session-list | decision-card | messages-list | checks-grid | handoff-card | show-list",
   ),
   title: z.string().trim().max(80).optional(),
   filter: z.enum(BOARD_FILTERS).optional().describe("board-list filter: ready | blocked | claimed"),
@@ -109,6 +109,47 @@ async function resolveBlock(
     };
   }
 
+  if (spec.type === "asks-list") {
+    const rawFlights = await deps.listRecentFlights(limit).catch(() => []);
+    const flights = rawFlights.map((f) => {
+      const life = deriveFlightLifecycle(f);
+      return {
+        id: f.id,
+        workId: f.workId ?? null,
+        title: f.title ?? null,
+        prompt: f.prompt ?? null,
+        summary: f.summary ?? null,
+        targetAgentId: f.targetAgentId ?? null,
+        startedAt: f.startedAt ?? null,
+        completedAt: f.completedAt ?? null,
+        workUrl: f.workUrl ?? null,
+        followUrl: f.followUrl ?? null,
+        phase: life.phase,
+        terminal: life.terminal,
+        canCancel: life.canCancel,
+        harness: life.harness,
+        host: life.host,
+        durationMs: life.durationMs,
+      };
+    }).sort((a, b) => {
+      const aRank = (a.terminal ? 0 : 1e15) + (a.completedAt ?? a.startedAt ?? 0);
+      const bRank = (b.terminal ? 0 : 1e15) + (b.completedAt ?? b.startedAt ?? 0);
+      return bRank - aRank;
+    });
+    const lines = flights.slice(0, Math.min(limit, 8)).map((f) => {
+      const label = text(f.title) ?? text(f.prompt) ?? f.id;
+      const phase = text(f.phase) ?? (f.terminal ? "done" : "running");
+      return `- [${phase}] ${label}${f.targetAgentId ? ` (${f.targetAgentId})` : ""}`;
+    });
+    return {
+      id,
+      type: spec.type,
+      title,
+      summary: lines.length ? lines.join("\n") : "No recent asks.",
+      data: { flights },
+    };
+  }
+
   if (spec.type === "board-list") {
     if (!deps.readBoard) {
       return { id, type: spec.type, title, summary: "Board is unavailable on this server.", data: { cards: [] } };
@@ -148,8 +189,16 @@ async function resolveBlock(
     if (!radar) {
       return { id, type: spec.type, title, summary: "Could not read live sessions.", data: { sessions: [] } };
     }
-    const sessions = asArray<Record<string, unknown>>(radar.sessions);
-    const lines = sessions.slice(0, Math.min(limit, 10)).map((sess) => {
+    const rawSessions = Array.isArray(radar.sessions)
+      ? asArray<Record<string, unknown>>(radar.sessions)
+      : [
+          ...asArray<Record<string, unknown>>(radar.waitingOnOperator),
+          ...asArray<Record<string, unknown>>(radar.workingNow),
+          ...asArray<Record<string, unknown>>(radar.recentlyFinished)
+            .map((entry) => asRecord(entry.session))
+            .filter((sess) => Object.keys(sess).length > 0),
+        ];
+    const lines = rawSessions.slice(0, Math.min(limit, 10)).map((sess) => {
       const identity = asRecord(sess.identity);
       const activity = asRecord(sess.activity);
       const name = text(sess.title) ?? text(sess.headline) ?? text(identity.nativeSessionId) ?? "session";
@@ -162,7 +211,7 @@ async function resolveBlock(
       type: spec.type,
       title,
       summary: lines.length ? lines.join("\n") : "No active sessions.",
-      data: radar,
+      data: { ...radar, sessions: rawSessions },
     };
   }
 

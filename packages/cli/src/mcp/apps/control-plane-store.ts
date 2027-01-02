@@ -229,7 +229,10 @@ export interface TabSlice<T> {
 
 export interface ControlPlaneState {
   activeTab: ControlPlaneTab;
-  overview: TabSlice<OverviewPayload>;
+  overview: TabSlice<OverviewPayload> & {
+    selectedFlightId: string | null;
+    tail: TabSlice<{ events?: Array<{ timestamp?: number; label?: string; detail?: string; kind?: string; text?: string }>; flight?: Record<string, unknown> }> & { flightId: string | null };
+  };
   board: TabSlice<BoardSnapshotPayload> & {
     filter: BoardFilter;
     boardId: string | null;
@@ -258,7 +261,7 @@ export interface ControlPlaneTransport {
 /** A cached read older than this draws at once and refreshes behind itself. */
 const STALE_MS = 60_000;
 
-type SliceName = ControlPlaneTab | "peek";
+type SliceName = ControlPlaneTab | "peek" | "tail";
 
 function emptySlice<T>(): TabSlice<T> {
   return { data: null, loading: false, error: null, updatedAt: null };
@@ -299,7 +302,7 @@ export function sessionRef(session: RadarSessionItem, nodeId?: string): string |
  */
 export class ControlPlaneStore {
   readonly state: ControlPlaneState;
-  private readonly seq: Record<SliceName, number> = { overview: 0, board: 0, radar: 0, peek: 0, decisions: 0, rooms: 0 };
+  private readonly seq: Record<SliceName, number> = { overview: 0, board: 0, radar: 0, peek: 0, decisions: 0, rooms: 0, tail: 0 };
   /** The last good answer to each distinct read, so going back to a filter, mode or session draws at once. */
   private readonly seen = new Map<string, { data: unknown; updatedAt: number | null }>();
   private readonly now: () => number;
@@ -308,7 +311,7 @@ export class ControlPlaneStore {
     this.now = transport.now ?? (() => Date.now());
     this.state = {
       activeTab: "overview",
-      overview: emptySlice(),
+      overview: { ...emptySlice(), selectedFlightId: null, tail: { ...emptySlice(), flightId: null } },
       board: { ...emptySlice(), filter: "ready", boardId: null, selectedWorkId: null },
       radar: { ...emptySlice(), mode: "local", selectedRef: null, peek: { ...emptySlice(), ref: null, host: null } },
       decisions: { ...emptySlice(), selectedId: null },
@@ -420,6 +423,31 @@ export class ControlPlaneStore {
     this.transport.onChange();
   }
 
+  async selectFlight(flightId: string | null): Promise<void> {
+    const next = this.state.overview.selectedFlightId === flightId ? null : flightId;
+    this.state.overview.selectedFlightId = next;
+    this.state.overview.tail = { ...emptySlice(), flightId: next };
+    if (!next) {
+      this.seq.tail += 1;
+      this.transport.onChange();
+      return;
+    }
+    this.recall("tail");
+    if (!this.transport.canTools()) this.transport.onChange();
+    await this.load("tail");
+  }
+
+  hasActiveWork(): boolean {
+    const ov = this.state.overview.data;
+    if ((ov?.attention?.working ?? 0) > 0 || (ov?.attention?.needsYou ?? 0) > 0 || (ov?.attention?.decisions ?? 0) > 0) return true;
+    if (ov?.flights?.some((f) => !f.terminal)) return true;
+    const decs = this.state.decisions.data;
+    if (decs && (decs.decisions ?? (decs.decision ? [decs.decision] : [])).some(isOpenDecision)) return true;
+    const rad = this.state.radar.data;
+    if (rad && radarSessions(rad).some((s) => s.activity?.state === "working" || s.activity?.state === "waiting_for_approval" || Boolean(s.approval))) return true;
+    return false;
+  }
+
   async setRoomsView(view: RoomsView): Promise<void> {
     this.state.rooms.view = view;
     this.recall("rooms");
@@ -427,14 +455,17 @@ export class ControlPlaneStore {
   }
 
   /** Reads one slice through its app-only tool. A newer read of the same slice wins. */
-  async load(name: SliceName): Promise<void> {
+  async load(name: SliceName, options?: { silent?: boolean }): Promise<void> {
     if (!this.transport.canTools()) return;
+    const silent = options?.silent === true;
     const token = ++this.seq[name];
     const slice = this.slice(name);
-    const failed = `Could not read ${name === "peek" ? "this session" : name}.`;
+    const failed = `Could not read ${name === "peek" ? "this session" : name === "tail" ? "this ask" : name}.`;
     let error: TabLoadError | null = null;
-    slice.loading = true;
-    this.transport.onChange();
+    if (!silent) {
+      slice.loading = true;
+      this.transport.onChange();
+    }
     try {
       const result = await this.transport.callTool(this.request(name));
       if (token !== this.seq[name]) return;
@@ -451,14 +482,18 @@ export class ControlPlaneStore {
   }
 
   private slice(name: SliceName): TabSlice<unknown> {
-    return name === "peek" ? this.state.radar.peek : this.state[name];
+    if (name === "peek") return this.state.radar.peek;
+    if (name === "tail") return this.state.overview.tail;
+    return this.state[name];
   }
 
   private request(name: SliceName): CallToolParams {
-    const { board, radar, rooms } = this.state;
+    const { overview, board, radar, rooms } = this.state;
     switch (name) {
       case "overview":
         return { name: "artifact_view", arguments: {} };
+      case "tail":
+        return { name: "scout_flight_tail", arguments: { flightId: overview.tail.flightId, limit: 8 } };
       case "board":
         return {
           name: "scout_board_snapshot",
