@@ -4,11 +4,7 @@
  */
 
 export function esc(text: unknown): string {
-  return String(text ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+  return String(text ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
 }
 
 /** Real Scout hexagonal geometric mark (matching ScoutMark.tsx). */
@@ -17,21 +13,13 @@ export function scoutMark(): string {
 }
 
 /** Harness ids as agents spell them, folded to the mark Scout ships. */
-const HARNESS_ALIASES: Record<string, string> = {
-  claude: "claude", "claude-code": "claude", claudecode: "claude", anthropic: "claude",
-  codex: "codex", "codex-cli": "codex", openai: "codex",
-  cursor: "cursor", "cursor-agent": "cursor",
-  grok: "grok", xai: "grok",
-  pi: "pi",
-  antigravity: "antigravity", agy: "antigravity",
-  gemini: "gemini",
-  kimi: "kimi", moonshot: "kimi",
-  devin: "devin",
-  opencode: "opencode",
-  amp: "amp",
-  github: "github",
+const ALIAS: Record<string, string> = {
+  "claude-code": "claude", claudecode: "claude", anthropic: "claude", "claude-desktop": "claude",
+  "codex-cli": "codex", "codex-app-server": "codex", "codex-exec": "codex", openai: "codex",
+  "cursor-agent": "cursor", xai: "grok", "x-ai": "grok", "grok-build": "grok", "grok-cli": "grok",
+  agy: "antigravity", moonshot: "kimi", "kimi-code": "kimi", oc: "opencode",
 };
-const HARNESS_NAMES: Record<string, string> = {
+const CANONICAL: Record<string, string> = {
   claude: "Claude Code", codex: "Codex", cursor: "Cursor", grok: "Grok", pi: "Pi", antigravity: "Antigravity",
   gemini: "Gemini", kimi: "Kimi", devin: "Devin", opencode: "OpenCode", amp: "Amp", github: "GitHub",
 };
@@ -39,9 +27,10 @@ const HARNESS_NAMES: Record<string, string> = {
 /** The canonical harness key for a raw id, or null when Scout has no mark for it. */
 export function harnessKey(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  return HARNESS_ALIASES[raw.trim().toLowerCase()] ?? null;
+  const k = raw.trim().toLowerCase().replaceAll("_", "-").split("/")[0]?.replace(/-acp$/, "") ?? "";
+  return Object.hasOwn(CANONICAL, k) ? k : Object.hasOwn(ALIAS, k) ? ALIAS[k]! : null;
 }
 
 export function harnessName(key: string): string {
-  return HARNESS_NAMES[key] ?? key;
+  return Object.hasOwn(CANONICAL, key) ? CANONICAL[key]! : key;
 }

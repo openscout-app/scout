@@ -38,7 +38,7 @@ async function recentTouch(root: string, gitDir: string): Promise<number> {
 
 // Resolve ordinary clones, nested cwd hints, linked worktrees and symlinks
 // without spawning git. Linked worktrees collapse onto the same common dir.
-async function resolveRoot(path: string): Promise<Omit<Root, "hints"> | null> {
+export async function resolveRoot(path: string): Promise<Omit<Root, "hints"> | null> {
   let current: string;
   try {
     current = await realpath(path);
@@ -63,7 +63,7 @@ async function resolveRoot(path: string): Promise<Omit<Root, "hints"> | null> {
   return null;
 }
 
-async function mapBounded<T, R>(items: T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+export async function mapBounded<T, R>(items: T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {

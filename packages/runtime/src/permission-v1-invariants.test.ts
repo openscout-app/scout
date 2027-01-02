@@ -525,15 +525,15 @@ describe("Permission v1 invariants (storm prevention, structured hooks, and clea
         { scope: "project", path: "/workspace/app/restricted", level: "ask" },
       ],
     };
-    const policyWithProjectAllows: ContinuationPolicyFile = {
+    const policyWithProjectRules: ContinuationPolicyFile = {
       allowModel: false,
-      projectAllows: { "/workspace/app": ["Read(*)"] },
+      projectRules: { "/workspace/app": { allow: ["Read(*)"] } },
       grants: [
         { scope: "project", path: "/workspace/app", level: "workspace" },
         { scope: "project", path: "/workspace/app/restricted", level: "ask" },
       ],
     };
-    for (const candidatePolicy of [policy, policyWithParentAllow, policyWithProjectAllows]) {
+    for (const candidatePolicy of [policy, policyWithParentAllow, policyWithProjectRules]) {
       const childClaude = decideNativeToolSupervisor({
         projectRoot: "/workspace/app",
         cwd: "/workspace/app",

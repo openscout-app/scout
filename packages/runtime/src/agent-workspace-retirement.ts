@@ -133,7 +133,8 @@ function isInside(parent: string, child: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-function endpointPaths(endpoint: AgentEndpoint): string[] {
+/** The folders an endpoint's record names, absolute and not resolved. */
+export function endpointPaths(endpoint: AgentEndpoint): string[] {
   const values = [endpoint.cwd, endpoint.projectRoot, endpoint.metadata?.cwd, endpoint.metadata?.projectRoot];
   return values.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
     .map((value) => resolve(value));

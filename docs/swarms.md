@@ -146,9 +146,12 @@ or cancelled.
 - **Explicit agent targets** (`@agent`, `to:agent`, `label:@agent`) resolve
   separately.
 - **Slash-qualified selectors** require a recognized harness.
-- **Bare names** resolve in priority order: **profile → harness → crew role**.
-  An unconfigured role fails resolution; inspect bindings with `scout crew list`
-  and `scout crew check` (see [Crew Roles](./crew.md)).
+- **Bare names** resolve in priority order: **profile → harness → crew role →
+  model name**. Inspect role bindings with `scout crew list` and
+  `scout crew check` (see [Crew Roles](./crew.md)).
+- **Model names** (`gpt-6.3-astra`) resolve when they match exactly one model in
+  Scout's catalog or in an account's own model list. A name that matches none or
+  several stops the plan before launch and lists the candidates.
 - **Explicit `@host`** overrides any `host` configured on a Crew role binding.
 - **Built-in profiles:** `antigravity`, `carbon`, `neon`, `fable`, `kimi`,
   `grok`, `opus`, `oc`, `opencode`, `deepseek`, `dsf`.
@@ -157,6 +160,32 @@ or cancelled.
   `antigravity-acp`.
 - **Efforts:** `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
   `ultra`.
+
+### Who Will Answer, and Who Did
+
+A plan gives each worker a `route`. The CLI prints it, and `--json` and MCP
+`work_start` return it:
+
+| Field | Meaning |
+| --- | --- |
+| `harness`, `model` | What the launch names. A null `model` with `pinned: false` means the account default answers. |
+| `account` | The account or subscription, when the harness reports one. |
+| `availability` | `verified`: the account's own model list names the model. `not_listed`: Scout read that list and the model is not in it. `not_verified`: Scout has no such list. |
+| `detail`, `listedAt` | The reason, and when the harness wrote the list. |
+| `refusal` | Why the runtime will not launch the worker, when that is known. |
+
+Scout reads account model lists that Codex and Kimi Code keep on the runtime's
+host. It sends no request to check a model. Scout's catalog is not proof that an
+account can use a model, so a catalog match alone is `not_verified`. Workers on
+another host are always `not_verified`.
+
+An unverified worker is a warning, not a refusal. To change one worker, repeat
+the command with `--route <n>=<worker>`, for example
+`--route 2=codex/gpt-6.3-astra`. The rest of the plan stays the same.
+
+When a worker completes, `answered` records the harness and model that its
+harness reported, next to what the runtime launched. `substituted: true` means
+they differ. A harness that does not report its model leaves `model` null.
 
 ## Scaling Across Crew Roles and Mesh Hosts (6 to 12 Sessions)
 

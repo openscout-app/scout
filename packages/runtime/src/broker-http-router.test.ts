@@ -3058,6 +3058,32 @@ test("permission rules: only the operator reads the record or writes a rule", as
   }
 });
 
+test("permission rules: a project rule is saved without a grant, and ask grants are pointed out", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-permission-project-rules-"));
+  try {
+    const permissionFiles = { policyPath: join(dir, "continuation-policy.json"), auditPath: join(dir, "continuation-audit.jsonl") };
+    const original = { version: 1, grants: [{ scope: "project", path: "/work/old", level: "ask" }], permissions: { defaultMode: "auto" } };
+    writeFileSync(permissionFiles.policyPath, JSON.stringify(original));
+    const harness = createHarness({ permissionFiles });
+    const operator = { transportContext: { transport: "loopback", operator: true } as never };
+    for (const list of ["allow", "ask", "deny"]) {
+      const saved = await requestRouter(harness, "POST", "/v1/permissions/rules", { ...operator, body: { list, rule: `Bash(make ${list})`, project: "/work/app" } });
+      expect(saved.response.status).toBe(200);
+      expect(saved.body).toMatchObject({ added: true });
+    }
+    expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8"))).toEqual({
+      ...original, projectRules: { "/work/app": { allow: ["Bash(make allow)"], ask: ["Bash(make ask)"], deny: ["Bash(make deny)"] } },
+    });
+    const view = await requestRouter(harness, "GET", "/v1/permissions/rules", operator);
+    expect(view.body).toMatchObject({
+      scopes: expect.arrayContaining([expect.objectContaining({ scope: "project:/work/app", mode: "auto" })]),
+      diagnostics: [{ kind: "ask-grant", scope: "project:/work/old" }],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("permission mode: anyone local reads it, only the operator sets it, and each change is audited", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scout-permission-mode-"));
   try {

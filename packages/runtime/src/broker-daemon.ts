@@ -393,6 +393,7 @@ import {
   writeMeshApprovalsConfig,
 } from "./mesh-approvals.js";
 import { normalizeCodexAppServerLaunchArgs } from "./codex-app-server.js";
+import { readHarnessAccounts } from "./harness-accounts.js";
 import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, lastDependencyLinkReport, recordDependencyLinkReport, runtimeCheckoutRoot } from "./dependency-links.js";
 import { createFileStreamHandler } from "./broker-file-stream.js";
 import { isLocalSharedConversation } from "./spine/peer-changes.js";
@@ -519,6 +520,7 @@ import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
 import { resolveWorktreeRetirementSettings, WorktreeRetirementService } from "./agent-workspace-retirement.js";
+import { WorktreeInventoryService } from "./worktree-inventory.js";
 import { BrokerMachineService } from "./broker-machine-service.js";
 import {
   closeServer,
@@ -6767,16 +6769,13 @@ const trackerRunner = new TrackerRunner({
   log: line => console.log(line),
 });
 
-// Retires dispatched-agent worktrees once they are idle, clean and merged.
-// Releasing a dead cardless session stamps its endpoint stopped first, so
-// nothing relaunches into the folder after it is gone.
-const worktreeRetirement = new WorktreeRetirementService({
+// Releasing a dead cardless session stamps its endpoint stopped before its
+// worktree goes, so nothing relaunches into the folder after it is gone.
+const worktreeServiceOptions: ConstructorParameters<typeof WorktreeInventoryService>[0] = {
   nodeId,
   snapshot: () => runtime.peek(),
-  settings: () => resolveWorktreeRetirementSettings(loadUserConfig(), resolveRuntimeLifecycleConfig().inactivityHours),
   isEndpointAlive: isLocalAgentEndpointAliveAsync,
   ready: () => startupTrafficGate.snapshot().mutationsAdmitted,
-  intervalMs: Number.parseInt(process.env.OPENSCOUT_WORKTREE_RETIRE_INTERVAL_MS ?? "3600000", 10) || 3_600_000,
   releaseEndpoints: async (endpoints, worktree) => {
     const retiredAt = Date.now();
     for (const endpoint of endpoints) {
@@ -6793,7 +6792,22 @@ const worktreeRetirement = new WorktreeRetirementService({
       });
     }
   },
+};
+// Retires dispatched-agent worktrees once they are idle, clean and merged.
+const worktreeRetirement = new WorktreeRetirementService({
+  ...worktreeServiceOptions,
+  settings: () => resolveWorktreeRetirementSettings(loadUserConfig(), resolveRuntimeLifecycleConfig().inactivityHours),
+  intervalMs: Number.parseInt(process.env.OPENSCOUT_WORKTREE_RETIRE_INTERVAL_MS ?? "3600000", 10) || 3_600_000,
   log: (line) => console.log(line),
+});
+// Lists every linked worktree and removes the ones it is asked to. Unlike the
+// sweep, it never picks a worktree itself.
+const worktreeInventory = new WorktreeInventoryService({
+  ...worktreeServiceOptions,
+  knownPaths: async () => [
+    ...repoWatchHintsFromBrokerSnapshot(runtime.peek()),
+    ...repoWatchHintsFromTailDiscovery(await getTailDiscovery(false)),
+  ].map((hint) => hint.path),
 });
 
 const fallbackRunService = new BrokerFallbackRunService({
@@ -8820,6 +8834,7 @@ workOrchestrator = routeAliasDatabase
       ...(rolePasses?.watch ? { watch: rolePasses.watch } : {}),
       getWorkItem: (workId) => runtime.collaborationRecord(workId),
       runtimeCatalog: () => runtimeCatalogService.current(),
+      readHarnessAccounts: () => readHarnessAccounts(),
       getFlight: (flightId) => {
         const found = journal.getFlight(flightId) ?? runtime.flight(flightId);
         if (!found) return undefined;
@@ -8837,7 +8852,7 @@ workOrchestrator = routeAliasDatabase
       },
       resolveCrewRole: async (role, projectPath) => {
         const resolved = await resolveCrewRoleForAsk(role, { projectRoot: projectPath });
-        if (!resolved.ok) return null;
+        if (!resolved.ok) return resolved.code === "role_unavailable" ? { unavailable: resolved.error } : null;
         return {
           role: resolved.role,
           harness: resolved.selectedSpec.harness,
@@ -8988,7 +9003,7 @@ const routeRequest = createBrokerHttpRouter({
   trackers: { runner: trackerRunner },
   desk: { store: deskStore, onChanged: notifyDeskChanged },
   workspaceSuggestions: { service: workspaceSuggestionService },
-  worktreeRetirement: { service: worktreeRetirement },
+  worktreeRetirement: { service: worktreeRetirement, inventory: worktreeInventory },
   defaultRadarMaxAgeSeconds: () => Math.round(resolveRuntimeLifecycleConfig().inactivityHours * 3_600),
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
@@ -10138,6 +10153,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   trackerRunner.stop();
   roleStageController?.close();
   worktreeRetirement.stop();
+  worktreeInventory.stop();
   for (const timer of ownedWorktreeRetirementTimers.values()) clearTimeout(timer);
   ownedWorktreeRetirementTimers.clear();
   hostKeepAwake?.stop();

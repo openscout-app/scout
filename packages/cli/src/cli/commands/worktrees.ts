@@ -13,11 +13,14 @@ import { scoutBrokerPaths } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { retireWorktrees } from "../worktree-inventory.ts";
 
 type WorktreesOptions = {
   command: "status" | "retire";
   dryRun: boolean;
   projects: string[];
+  /** Exact worktrees to remove. Empty runs a sweep. */
+  paths: string[];
   json: boolean;
   help: boolean;
 };
@@ -27,6 +30,7 @@ export function renderWorktreesCommandHelp(): string {
     "Usage:",
     "  scout worktrees [status] [--json]",
     "  scout worktrees retire [--dry-run] [--project <path>]... [--json]",
+    "  scout worktrees retire <worktree>... [--dry-run] [--json]",
     "",
     "Agent worktrees are the folders under <project>/.scout-worktrees/ that Scout",
     "makes for sessions asked to run in a new worktree. The runtime retires one",
@@ -40,6 +44,9 @@ export function renderWorktreesCommandHelp(): string {
     "status  The setting, and what the last sweep retired and kept.",
     "retire  Run one sweep now. --dry-run reports what it would retire.",
     "        --project limits the sweep to that project folder.",
+    "        With worktree folders, it removes exactly those instead, without the",
+    "        idle threshold and whoever made them. They must be unused, clean and",
+    "        merged. See them all with scout worktree list --all.",
     "",
     "Settings: scout settings set worktree-retire on|off",
     "          scout settings set worktree-retire-idle-hours <hours>",
@@ -47,7 +54,7 @@ export function renderWorktreesCommandHelp(): string {
 }
 
 export function parseWorktreesCommandOptions(args: string[], cwd: string): WorktreesOptions {
-  const result: WorktreesOptions = { command: "status", dryRun: false, projects: [], json: false, help: false };
+  const result: WorktreesOptions = { command: "status", dryRun: false, projects: [], paths: [], json: false, help: false };
   const positional: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -65,12 +72,16 @@ export function parseWorktreesCommandOptions(args: string[], cwd: string): Workt
     if (arg.startsWith("-")) throw new ScoutCliError(`Unknown worktrees option: ${arg}`);
     positional.push(arg);
   }
-  if (positional.length > 1) throw new ScoutCliError("scout worktrees takes one command: status or retire");
-  const command = positional[0] ?? "status";
+  const [command = "status", ...paths] = positional;
   if (command !== "status" && command !== "retire") throw new ScoutCliError(`Unknown worktrees command: ${command}`);
   if (command === "status" && (result.dryRun || result.projects.length > 0)) {
     throw new ScoutCliError("--dry-run and --project go with scout worktrees retire");
   }
+  if (command === "status" && paths.length > 0) throw new ScoutCliError("Worktree folders go with scout worktrees retire");
+  if (paths.length > 0 && result.projects.length > 0) {
+    throw new ScoutCliError("Give worktree folders, or --project for a sweep, not both");
+  }
+  result.paths = paths.map((path) => resolve(cwd, path.replace(/^~(?=$|\/)/, homedir())));
   result.command = command;
   return result;
 }
@@ -129,6 +140,10 @@ export function renderWorktreeRetirementStatus(status: WorktreeRetirementStatus)
 export async function runWorktreesCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   const options = parseWorktreesCommandOptions(args, defaultScoutContextDirectory(context));
   if (options.help) { context.output.writeText(renderWorktreesCommandHelp()); return; }
+  if (options.paths.length > 0) {
+    await retireWorktrees(context, { paths: options.paths, dryRun: options.dryRun, json: options.json });
+    return;
+  }
   const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
   const socketPath = context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined;
   const json = options.json || context.output.mode === "json";

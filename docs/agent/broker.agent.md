@@ -160,6 +160,12 @@ Mesh ≠ exactly-once, consensus, or transcript replication.
 - `VercelBoardWorkerPool` in `vercel-board/worker.ts` shares workers by
   credential and retires idle processes (#1004). ACP turns and Claude
   transcript discovery load tail on demand, not at broker startup (#1017).
+- `GET /v1/worktrees` lists every linked worktree of every known repository, and
+  `POST /v1/worktrees/retire` `{ paths, dryRun? }` removes exact ones. Both are
+  `local` tier (`worktree-inventory.ts`). The list never waits for a scan:
+  `git`, `size` and `reclaim` are null or `scanning` until one reports. Retire
+  reads Git state and live use again before each removal. The hourly sweep
+  (`/v1/worktrees/retirement`) touches only `origin: "scout"` worktrees.
 - `GET /v1/host/inventory` serves a common host inventory (#1011).
   Unfiltered `GET /v1/messages` reads the global creation-time index
   instead of scanning each conversation (#1028).

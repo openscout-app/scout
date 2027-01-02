@@ -5,8 +5,15 @@ describe("ui-kit", () => {
   test("folds harness aliases to one key and names it", () => {
     expect(harnessKey("claude-code")).toBe("claude");
     expect(harnessKey("xAI")).toBe("grok");
+    expect(harnessKey("grok-acp")).toBe("grok");
+    expect(harnessKey("grok_acp")).toBe("grok");
+    expect(harnessKey("grok-acp/grok-4.7")).toBe("grok");
+    expect(harnessKey("kimi-code")).toBe("kimi");
+    expect(harnessKey("opencode-acp")).toBe("opencode");
+    expect(harnessKey("cursor-acp")).toBe("cursor");
     expect(harnessKey("openai")).toBe("codex");
     expect(harnessKey("unknown-harness")).toBeNull();
+    expect(harnessKey("flue")).toBeNull();
     expect(harnessName("claude")).toBe("Claude Code");
     expect(harnessName("mystery")).toBe("mystery");
   });
