@@ -445,7 +445,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         expect(opened).toEqual([origin + "/work/work-1", origin + sessionPath]);
       } finally { card.close(); }
 
-      const paths = ["/", "/work", "/work/board", "/inbox", "/messages", "/messages/agent/builder", "/hosts", "/sessions", "/chats", "/ops/tail",
+      const paths = ["/", "/work", "/work/board", "/inbox", "/inbox?request=permission%3Apermission-17", "/messages", "/messages/agent/builder", "/hosts", "/sessions", "/chats", "/ops/tail",
         "/sessions/session%3Acodex%3Anative-1", "/show/show-1", "/c/conversation-1", "/agents/agent-1/sessions/s-1",
         "/agents/agent-1?tab=observe", "/follow?view=tail&flightId=flight-1&invocationId=inv-1",
         "/follow?view=session&conversationId=ch-1&flightId=flight-1"];
@@ -466,6 +466,8 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
           "/agents/a?tab=observe&to=elsewhere", "/follow?view=tail", "/follow?view=session&flightId=..",
           "/follow?view=tail&flightId=a&flightId=b", "/follow?view=tail&redirect=elsewhere",
           "/follow?view=other&workId=w", "/follow?view=tail&workId=a%2Fb",
+          "/inbox?request=permission%3Ap1&decision=once", "/inbox?request=permission%3Ap1&request=permission%3Ap2",
+          "/inbox?request=permission%3A", "/inbox?request=permission%3Ap%2F1", "/inbox?request=another%3Ap1",
           "/work/w?redirect=elsewhere", "/inbox#other", "/inbox\n", "/show/x/extra",
         ].map(page => ({ origin, page })),
       ]) {

@@ -37,6 +37,13 @@ export type PermissionRuleScope = {
   rules: PermissionRuleSet;
   /** Lists taken from the built-in defaults because the file names none. */
   builtin: Partial<Record<PermissionList, boolean>>;
+  /**
+   * The names a path goes by in this scope, and the scope's folder. Relative
+   * patterns then start at the folder the rule was saved for, whichever
+   * subfolder or linked worktree the call runs in. Without it they start at the
+   * call's own directory.
+   */
+  locate?: (path: string, cwd: string) => { paths: readonly string[]; root: string };
 };
 
 export type PermissionRuleMatch = {
@@ -236,13 +243,19 @@ export function matchPermissionRules(
   call: PermissionCall,
 ): PermissionRuleMatch | null {
   const subjects = ruleSubjects(call);
-  const covers = (list: PermissionList, rule: string): boolean => {
+  const covers = (scope: PermissionRuleScope, list: PermissionList, rule: string): boolean => {
     // An allow rule never reads a command it cannot split safely.
     if (list === "allow" && call.tool === "Bash" && unsplittable(call.command)) return false;
-    return (list === "allow" ? [call] : subjects).some((subject) => permissionRuleMatches(rule, subject));
+    return (list === "allow" ? [call] : subjects).some((subject) => {
+      if (!scope.locate || typeof subject.path !== "string") return permissionRuleMatches(rule, subject);
+      // A deny or ask also keeps its reading from the call's own directory; an allow does not widen to it.
+      if (list !== "allow" && permissionRuleMatches(rule, subject)) return true;
+      const { paths, root } = scope.locate(subject.path, subject.root);
+      return paths.some((path) => permissionRuleMatches(rule, { ...subject, path, root }));
+    });
   };
   const matches = (list: PermissionList): PermissionRuleMatch[] => scopes.flatMap((scope) => scope.rules[list]
-    .filter((rule) => covers(list, rule))
+    .filter((rule) => covers(scope, list, rule))
     .map((rule) => ({ list, rule, scope: scope.scope, builtin: scope.builtin[list] === true })));
 
   const denies = matches("deny");

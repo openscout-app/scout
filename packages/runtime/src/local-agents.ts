@@ -9,8 +9,8 @@ import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
 import { hasExplicitCompletion, parseAgentThreading, type AgentThreading } from "@openscout/protocol";
 import { hasManagedPermissionContext, isNativePermissionPendingForSession } from "./managed-permission.js";
 import { hasUnboundedTmuxPermissionDialog, parseTmuxPermission } from "./tmux-permission.js";
-import { claudePermissionFloor, type ContinuationLevel } from "./continuation/policy.js";
-import { loadContinuationPolicy, resolveContinuationGrant, type ContinuationPolicyFile } from "./continuation/grants.js";
+import { claudePermissionFloor, continuationLevelRank, type ContinuationLevel } from "./continuation/policy.js";
+import { continuationPermissionScopes, loadContinuationPolicy, projectScopesInside, resolveContinuationGrant, type ContinuationPolicyFile } from "./continuation/grants.js";
 import { parsePermissionRule } from "./continuation/rules.js";
 import { SUPPORTED_LOCAL_AGENT_HARNESSES } from "./local-agent-harnesses.js";
 import { claudeCredentialShellDirectives } from "@openscout/agent-sessions/claude-credential";
@@ -123,6 +123,7 @@ import {
   relayAgentRuntimeDirectory,
   CODEX_BACKGROUND_HOMES,
   resolveOpenScoutSupportPaths,
+  resolveScoutSkillSourcePath,
 } from "./support-paths.js";
 import { sharedMcpLaunchEnvironment } from "./shared-mcp.js";
 import { SCOUTBOT_AGENT_ID, SCOUTBOT_SYSTEM_PROMPT, scoutbotCodexLaunchArgs, scoutbotMcpConfig } from "./scoutbot-role.js";
@@ -233,13 +234,13 @@ import {
 } from "./local-agents/broker-replies.js";
 import {
   isPlainOperatorTurn,
+  composerMessage,
   transcriptInvocationPrompt,
   buildScoutReplyContext,
-  buildInvocationAttachmentsPrompt,
-  invocationContextEntries,
+  terminalInvocationPrompt,
   buildLocalAgentDirectInvocationPrompt,
   buildAttachedSessionInvocationPrompt,
-  plainPromptParts,
+  operatorInvocationPrompt,
   buildBackgroundInvocationPrompt,
   buildPlainAcpInvocationPrompt,
   withScoutTaskMarker,
@@ -426,23 +427,6 @@ function createLocalAgentFlightId(): string {
 
 export { SUPPORTED_LOCAL_AGENT_HARNESSES, SUPPORTED_SCOUT_HARNESSES } from "./local-agent-harnesses.js";
 
-function resolveScoutSkillPath(): string {
-  const candidatePaths = [
-    join(OPENSCOUT_REPO_ROOT, ".agents", "skills", "scout", "SKILL.md"),
-    join(process.env.HOME ?? "", ".agents", "skills", "scout", "SKILL.md"),
-    join(OPENSCOUT_REPO_ROOT, ".agents", "skills", "relay-agent-comms", "SKILL.md"),
-    join(process.env.HOME ?? "", ".agents", "skills", "relay-agent-comms", "SKILL.md"),
-  ];
-
-  for (const path of candidatePaths) {
-    if (existsSync(path)) {
-      return path;
-    }
-  }
-
-  return candidatePaths[0]!;
-}
-
 function buildLocalAgentTemplateContext(
   agentId: string,
   projectName: string,
@@ -458,7 +442,7 @@ function buildLocalAgentTemplateContext(
     projectsRoot: resolveProjectsRoot(projectPath),
     relayHub: resolveRelayHub(),
     openscoutRoot: OPENSCOUT_REPO_ROOT,
-    scoutSkill: resolveScoutSkillPath(),
+    scoutSkill: resolveScoutSkillSourcePath() ?? resolveScoutSkillSourcePath("relay-agent-comms") ?? "",
   };
 }
 
@@ -840,18 +824,13 @@ function hasStricterOperatorRulesForFloor(
   floor: "acceptEdits" | "auto",
   projectRoot: string,
 ): boolean {
-  const projectGrant = grantSource.startsWith("project:")
-    ? policy.grants.find((entry) => entry.scope === "project" && `project:${entry.path}` === grantSource)
-    : undefined;
-  return rulesBlockFloor(policy.permissions, floor, projectRoot)
-    || (projectGrant?.scope === "project" && rulesBlockFloor(projectGrant.permissions, floor, projectRoot));
-}
-
-function continuationLevelRank(level: ContinuationLevel): number {
-  if (level === "silent") return 3;
-  if (level === "unattended") return 2;
-  if (level === "workspace") return 1;
-  return 0;
+  if (rulesBlockFloor(policy.permissions, floor, projectRoot)) return true;
+  // Every project scope that covers the launch counts, its repository's included.
+  // A rule there may name the main checkout's path for what is a worktree's own file.
+  return continuationPermissionScopes(policy, grantSource, "default", projectRoot)
+    .filter((scope) => scope.scope !== "policy")
+    .some((scope) => [projectRoot, ...(scope.locate?.(projectRoot, projectRoot).paths ?? [])]
+      .some((root) => rulesBlockFloor(scope.rules, floor, root)));
 }
 
 /**
@@ -866,25 +845,22 @@ function hasStricterChildGrantForFloor(
 ): boolean {
   const root = resolve(projectPath);
   const parentRank = continuationLevelRank(grantLevel);
-  for (const entry of policy.grants) {
-    if (entry.scope !== "project") continue;
-    const childPath = resolve(entry.path);
-    const rel = relative(root, childPath);
-    if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
-    if (continuationLevelRank(entry.level) < parentRank) return true;
-    if (rulesBlockFloor(entry.permissions, floor, root)) return true;
-  }
-  return false;
+  return projectScopesInside(policy, root).some((entry) =>
+    (entry.level !== undefined && continuationLevelRank(entry.level) < parentRank)
+    || rulesBlockFloor(entry.permissions, floor, root));
 }
 
 /**
  * The Claude floor for a resolved grant. Turbo (`defaultMode: "auto"`) lifts a
  * `workspace` grant to Claude's own `auto` mode; it never lifts `ask`, and
  * `silent` stays `bypassPermissions`, which the caller never injects.
+ * A linked worktree under its repository's grant gets `acceptEdits` at most:
+ * that mode stops at the working folder, while `auto` can pass a write to the
+ * main checkout without Scout seeing it.
  */
-function claudeLaunchFloor(policy: ContinuationPolicyFile, level: ContinuationLevel) {
-  if (policy.defaultMode === "auto" && level === "workspace") return "auto" as const;
-  return claudePermissionFloor(level);
+function claudeLaunchFloor(policy: ContinuationPolicyFile, level: ContinuationLevel, inherited: boolean) {
+  const floor = policy.defaultMode === "auto" && level === "workspace" ? "auto" as const : claudePermissionFloor(level);
+  return floor === "auto" && inherited ? "acceptEdits" as const : floor;
 }
 
 /**
@@ -906,7 +882,7 @@ export function claudePermissionModeArgsForProject(
     cwd: projectPath,
     foregroundCwd: projectPath,
   });
-  const floor = claudeLaunchFloor(policy, grant.level);
+  const floor = claudeLaunchFloor(policy, grant.level, grant.worktree !== undefined);
   if (
     (floor === "acceptEdits" || floor === "auto")
     && !hasStricterOperatorRulesForFloor(policy, grant.source, floor, projectPath)
@@ -2558,22 +2534,40 @@ function attachedPiEndpointLaunchArgs(endpoint: AgentEndpoint): string[] {
   );
 }
 
+// One replaceable hint on the existing endpoint. Only the automatic-reply
+// introduction can be abbreviated. An FYI, an explicit completion, or a
+// terminal command always says what this particular turn needs.
+const SCOUT_INTRODUCTION_VERSION = 1;
+
+function hasSentIntroduction(endpoint: AgentEndpoint, invocation: InvocationRequest, via: string,
+  sessionId: string | null | undefined = providerSessionIdFromMetadata(endpoint.metadata)): boolean {
+  const intro = endpoint.metadata?.scoutIntroduction;
+  // A named ask can request "new" and still resolve to a running agent.
+  if (!sessionId || invocation.execution?.session === "fork"
+    || endpoint.metadata?.pendingExternalSession === true || !intro || typeof intro !== "object") return false;
+  const last = intro as Record<string, unknown>;
+  return last.version === SCOUT_INTRODUCTION_VERSION && last.sessionId === sessionId && last.harness === endpoint.harness && last.via === via;
+}
+
+export function automaticIntroduction(endpoint: AgentEndpoint, invocation: InvocationRequest,
+  via: string, sessionId?: string | null): Record<string, unknown> {
+  if (!sessionId || via.endsWith("_acp") || isPlainOperatorTurn(invocation) || hasExplicitCompletion(invocation)
+    || invocation.action === "wake" || (!invocation.conversationId && !invocation.messageId)) return {};
+  return { scoutIntroduction: { version: SCOUT_INTRODUCTION_VERSION, sessionId, harness: endpoint.harness, via } };
+}
+
 export function endpointInvocationPrompt(
   endpoint: AgentEndpoint,
   agentName: string,
   invocation: InvocationRequest,
+  nativeSessionId?: string | null,
 ): string {
-  const source = endpointMetadataString(endpoint, "source");
-  const externalSource = endpointMetadataString(endpoint, "externalSource");
-  const attachedTransport = endpointMetadataString(endpoint, "attachedTransport");
-  const sessionBacked = endpoint.metadata?.sessionBacked === true;
-
   const acp = endpoint.transport.endsWith("_acp");
   if (isPlainOperatorTurn(invocation) && (
-    acp || endpoint.transport === "codex_app_server"
+    acp || endpoint.transport === "pairing_bridge" || endpoint.transport === "codex_app_server"
     || endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc"
   )) {
-    return plainPromptParts(invocation).join("\n\n");
+    return operatorInvocationPrompt(invocation);
   }
 
   if (
@@ -2581,32 +2575,29 @@ export function endpointInvocationPrompt(
     && !hasExplicitCompletion(invocation)
     && !invocation.conversationId
     && !invocation.messageId
-    && (
-      sessionBacked
-      || source === "local-session"
-      || externalSource === "local-session"
-      || attachedTransport === "codex_app_server"
-      || attachedTransport === "claude_stream_json"
-      || attachedTransport === "pi_rpc"
-    )
+    && isSessionBackedEndpoint(endpoint)
   ) {
     return invocation.task;
   }
 
   // An ACP turn's own answer is the reply: the runtime posts the result's
   // output back to the conversation. The relay envelope would only reach the
-  // harness as text, and its transcript would show it as the operator's
-  // prompt. An ask that opts into explicit completion still needs the reply
-  // instructions, because a plain final answer does not complete it.
+  // harness as text. Keep the sender and reply hint on ordinary turns.
+  // Explicit completion still needs the full reply instructions.
   if (acp && !hasExplicitCompletion(invocation)) {
     return buildPlainAcpInvocationPrompt(invocation);
   }
 
-  if (sessionBacked) {
-    return buildAttachedSessionInvocationPrompt(invocation, agentName);
-  }
-
-  return buildLocalAgentDirectInvocationPrompt(agentName, invocation);
+  const introduced = hasSentIntroduction(endpoint, invocation, endpoint.transport, nativeSessionId);
+  const prompt = endpoint.metadata?.sessionBacked === true
+    ? buildAttachedSessionInvocationPrompt(invocation, agentName, introduced)
+    : buildLocalAgentDirectInvocationPrompt(agentName, invocation, introduced);
+  // These harnesses can dispatch slash commands even over structured input.
+  // The operator's own native commands returned above. Keep peer text literal.
+  const acceptsCommands = endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc"
+    || endpoint.transport === "pairing_bridge";
+  if (acceptsCommands && prompt.trimStart().startsWith("/")) return composerMessage(prompt);
+  return prompt;
 }
 
 function isSessionBackedEndpoint(endpoint: AgentEndpoint): boolean {
@@ -2619,6 +2610,14 @@ function isSessionBackedEndpoint(endpoint: AgentEndpoint): boolean {
     || attachedTransport === "codex_app_server"
     || attachedTransport === "claude_stream_json"
     || attachedTransport === "pi_rpc";
+}
+
+// A placeholder base instruction can replace the host's own prompt on resume.
+// Only supply instructions to a borrowed session when explicitly configured.
+function endpointSystemPrompt(endpoint: AgentEndpoint): string {
+  return isSessionBackedEndpoint(endpoint)
+    ? endpointMetadataString(endpoint, "systemPrompt") ?? ""
+    : attachedLocalSessionSystemPrompt(endpoint);
 }
 
 export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): CodexAppServerSessionOptions & {
@@ -2649,7 +2648,7 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
     cwd: endpointCwd(endpoint),
     // Existing Scoutbot threads also use the current role, not the copy saved
     // on their endpoint when they were created.
-    systemPrompt: isScoutbot ? SCOUTBOT_SYSTEM_PROMPT : attachedLocalSessionSystemPrompt(endpoint),
+    systemPrompt: isScoutbot ? SCOUTBOT_SYSTEM_PROMPT : endpointSystemPrompt(endpoint),
     runtimeDirectory,
     logsDirectory: relayAgentLogsDirectory(agentName),
     env: {
@@ -2790,7 +2789,7 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
     ...endpointBootstrap(endpoint),
     sessionId: endpointRuntimeInstanceId(endpoint),
     cwd: endpointCwd(endpoint),
-    systemPrompt: attachedLocalSessionSystemPrompt(endpoint),
+    systemPrompt: endpointSystemPrompt(endpoint),
     runtimeDirectory: relayAgentRuntimeDirectory(agentName),
     logsDirectory: relayAgentLogsDirectory(agentName),
     launchArgs: attachedClaudeEndpointLaunchArgs(endpoint),
@@ -2964,29 +2963,8 @@ type CodexAppServerSessionOptions = Parameters<typeof ensureCodexAppServerAgentO
  * how to answer. Venue rules, verbs and command reference live in the Scout
  * skill, not in front of every message.
  */
-export function buildLocalAgentNudge(agentName: string, invocation: InvocationRequest, flightId: string): string {
-  const relayCommand = brokerRelayCommand();
-  const contextEntries = invocationContextEntries(invocation);
-  const parts: string[] = [invocation.task];
-  const attachmentsContext = buildInvocationAttachmentsPrompt(invocation);
-  if (attachmentsContext) parts.push(attachmentsContext);
-  if (contextEntries.length > 0) {
-    parts.push(`Context: ${JSON.stringify(Object.fromEntries(contextEntries))}`);
-  }
-
-  if (invocation.action === "wake") {
-    parts.push(`(For your information, from ${invocation.requesterId} through Scout. No reply needed.)`);
-    return parts.join(" ");
-  }
-
-  if (invocation.execution?.session === "fork") {
-    const source = invocation.execution.forkFromStateId?.trim() || invocation.execution.forkFromSessionId?.trim();
-    if (source) parts.push(`(This picks up from ${source} in a new session.)`);
-  }
-  parts.push(invocation.messageId
-    ? `(From ${invocation.requesterId} through Scout. Text in this terminal does not reach them, so when you are done, send your answer with the Scout reply tool, ref ${invocation.messageId}; from a shell: ${relayCommand} reply --as ${agentName} --ref ${invocation.messageId} "<your response>".)`
-    : `(From ${invocation.requesterId} through Scout. When you are done, send your answer with the Scout reply tool.)`);
-  return parts.join(" ");
+export function buildLocalAgentNudge(agentName: string, invocation: InvocationRequest, _flightId: string): string {
+  return terminalInvocationPrompt(agentName, invocation, brokerRelayCommand());
 }
 
 async function sendLocalAgentPrompt(agentName: string, record: LocalAgentRecord, prompt: string): Promise<void> {
@@ -5289,12 +5267,18 @@ async function invokeFlatSessionInPlace(
   const queueIfBusy =
     invocation.metadata?.deliveryMode === "queue"
     || (invocation.execution as Record<string, unknown> | undefined)?.queue === true;
+  let automaticVia: string | undefined;
   const result = await invokeSessionInPlace({
     ...session,
     cwds: [endpoint.cwd, endpoint.projectRoot],
     label: String(endpoint.metadata?.displayName ?? agentRuntimeId),
-    prompt: tagged(transcriptInvocationPrompt(invocation, agentRuntimeId)),
-    backgroundPrompt: buildBackgroundInvocationPrompt(invocation),
+    prompt: via => {
+      automaticVia = via;
+      const introduced = hasSentIntroduction(endpoint, invocation, via, session.sessionId);
+      return via === "claude-attach"
+        ? buildBackgroundInvocationPrompt(invocation, introduced)
+        : tagged(transcriptInvocationPrompt(invocation, agentRuntimeId, introduced));
+    },
     explicitReplyPrompt: tagged(buildLocalAgentNudge(agentRuntimeId, invocation, flightId)),
     marker,
     wake: invocation.action === "wake",
@@ -5321,7 +5305,11 @@ async function invokeFlatSessionInPlace(
   return {
     output: result.output,
     externalSessionId: session.sessionId,
-    ...(result.delivery ? { metadata: { lastInPlaceDelivery: { ...result.delivery, at: Date.now() } } } : {}),
+    ...(result.delivery ? { metadata: {
+      lastInPlaceDelivery: { ...result.delivery, at: Date.now() },
+      ...(automaticVia === result.delivery.via && result.delivery.replySource === "transcript"
+        ? automaticIntroduction(endpoint, invocation, result.delivery.via, session.sessionId) : {}),
+    } } : {}),
   };
 }
 
@@ -5483,8 +5471,8 @@ export async function invokeLocalAgentEndpoint(
 
   const agentRuntimeId = endpoint.agentId;
   const definitionId = String(endpoint.metadata?.definitionId ?? endpoint.metadata?.agentName ?? endpoint.agentId);
-  const prompt = endpointInvocationPrompt(endpoint, definitionId, invocation);
-  const replyContext = buildScoutReplyContext(agentRuntimeId, invocation);
+  const renderPrompt = (sessionId?: string | null) => endpointInvocationPrompt(endpoint, definitionId, invocation, sessionId);
+  const introduction = (id?: string | null) => automaticIntroduction(endpoint, invocation, endpoint.transport, id);
   const registry = await readLocalAgentRegistry();
   // Exact per-invocation runtime overrides attach a session endpoint to the
   // durable agent id. They must execute from the endpoint's isolated launch
@@ -5519,8 +5507,8 @@ export async function invokeLocalAgentEndpoint(
     const result = await invoke({
       ...buildCodexEndpointSessionOptions(launchEndpoint),
       ...(crewRole ? { crewRole } : {}),
-      prompt,
-      replyContext,
+      prompt: renderPrompt(),
+      replyContext: buildScoutReplyContext(agentRuntimeId, invocation),
       onSubmission: hooks.onCodexSubmission,
     });
 
@@ -5528,6 +5516,7 @@ export async function invokeLocalAgentEndpoint(
       output: result.output,
       externalSessionId: result.threadId,
       metadata: {
+        ...introduction(result.threadId),
         ...await observedRuntimeMetadataAfterInvocation(endpoint),
         ...(result.usage ? { usage: result.usage } : {}),
         ...(result.codexAppServer ? { codexAppServer: result.codexAppServer } : {}),
@@ -5541,13 +5530,14 @@ export async function invokeLocalAgentEndpoint(
       ...buildClaudeEndpointSessionOptions(launchEndpoint),
       ...(crewRole ? { crewRole } : {}),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      prompt,
+      prompt: renderPrompt,
     });
 
     return {
       output: result.output,
       externalSessionId: result.sessionId,
       metadata: {
+        ...introduction(result.sessionId),
         ...await observedRuntimeMetadataAfterInvocation(endpoint),
         ...(result.usage ? { usage: result.usage } : {}),
       },
@@ -5558,7 +5548,7 @@ export async function invokeLocalAgentEndpoint(
     await ensureLocalSessionEndpointOnline(launchEndpoint);
     const result = await invokePiRpcAgent({
       ...buildPiEndpointSessionOptions(launchEndpoint),
-      prompt,
+      prompt: renderPrompt(),
     });
     const metadata = {
       ...(result.metadata ?? {}),
@@ -5568,7 +5558,7 @@ export async function invokeLocalAgentEndpoint(
     return {
       output: result.output,
       externalSessionId: providerSessionIdFromMetadata(metadata),
-      metadata,
+      metadata: { ...metadata, ...introduction(providerSessionIdFromMetadata(metadata)) },
     };
   }
 
@@ -5699,7 +5689,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId,
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? (antigravity ? "Google Antigravity" : "Grok ACP")),
       timeoutMs: invocation.timeoutMs,
@@ -5725,7 +5715,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Kimi Code ACP"),
       timeoutMs: invocation.timeoutMs,
@@ -5751,7 +5741,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "OpenCode ACP"),
       timeoutMs: invocation.timeoutMs,
@@ -5778,7 +5768,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Devin ACP"),
       timeoutMs: invocation.timeoutMs,
@@ -5804,7 +5794,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Cursor ACP"),
       timeoutMs: invocation.timeoutMs,
@@ -5888,15 +5878,15 @@ export async function invokeLocalAgentEndpoint(
       ...(replyThread
         ? await registeredCodexReplyOptions(endpoint, onlineRecord, replyThread)
         : registeredCodexOptions(endpoint, onlineRecord)),
-      prompt,
-      replyContext,
+      prompt: renderPrompt(),
+      replyContext: buildScoutReplyContext(agentRuntimeId, invocation),
       onSubmission: hooks.onCodexSubmission,
     });
 
     return {
       output: result.output,
       externalSessionId: result.threadId,
-      ...(result.usage ? { metadata: { usage: result.usage } } : {}),
+      metadata: { ...introduction(result.threadId), ...(result.usage ? { usage: result.usage } : {}) },
     };
   }
 
@@ -5912,13 +5902,13 @@ export async function invokeLocalAgentEndpoint(
         ),
       ),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      prompt,
+      prompt: renderPrompt,
     });
 
     return {
       output: result.output,
       externalSessionId: result.sessionId,
-      ...(result.usage ? { metadata: { usage: result.usage } } : {}),
+      metadata: { ...introduction(result.sessionId), ...(result.usage ? { usage: result.usage } : {}) },
     };
   }
 
@@ -5933,13 +5923,13 @@ export async function invokeLocalAgentEndpoint(
           { transport: "pi_rpc" },
         ),
       ),
-      prompt,
+      prompt: renderPrompt(),
     });
 
     return {
       output: result.output,
       externalSessionId: providerSessionIdFromMetadata(result.metadata),
-      metadata: result.metadata,
+      metadata: { ...result.metadata, ...introduction(providerSessionIdFromMetadata(result.metadata)) },
     };
   }
 
@@ -5957,7 +5947,7 @@ export async function invokeLocalAgentEndpoint(
       ...endpointBootstrap(launchEndpoint, onlineRecord),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd: onlineRecord.cwd,
-      prompt,
+      prompt: renderPrompt(),
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       name: definitionId,
       timeoutMs: invocation.timeoutMs,
@@ -6017,7 +6007,7 @@ export async function invokeLocalAgentEndpoint(
     transcriptWaitMs: inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS),
   });
   await sendLocalAgentPrompt(agentRuntimeId, onlineRecord, transcriptReader
-    ? withScoutTaskMarker(transcriptInvocationPrompt(invocation, agentRuntimeId), invocation.id)
+    ? withScoutTaskMarker(transcriptInvocationPrompt(invocation, agentRuntimeId, hasSentIntroduction(endpoint, invocation, "tmux")), invocation.id)
     : buildLocalAgentNudge(agentRuntimeId, invocation, flightId));
   // The harness is up once the prompt landed, so its own session record exists
   // to be read. Evidence rides back on the result and never fails the turn.
@@ -6130,7 +6120,10 @@ export async function invokeLocalAgentEndpoint(
       ? async () => claudeLoginBlockedError(await captureTmuxPaneTail(onlineRecord.tmuxSession, 40).catch(() => ""))
       : undefined,
   });
-  return { output, ...await observedSessionMetadata() };
+  const observed = await observedSessionMetadata();
+  if (!transcriptReader) return { output, ...observed };
+  const sessionId = providerSessionIdFromMetadata(observed.metadata) ?? providerSessionIdFromMetadata(endpoint.metadata);
+  return { output, metadata: { ...observed.metadata, ...automaticIntroduction(endpoint, invocation, "tmux", sessionId) } };
 }
 
 function claudeLoginBlockedError(paneTail: string): DeliveryBlockedError | null {

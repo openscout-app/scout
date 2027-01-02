@@ -246,7 +246,9 @@ type Stats = {
   byVia: Array<{ via: string; total: number }>;
   bySignal?: Array<{ signal: string; total: number; held: number; yes: number; no: number }>;
 };
-type RulesView = { path: string; defaultMode: string; precedence: string; scopes: Array<{ scope: string; mode: string; lists: Record<string, Array<{ rule: string; builtin: boolean }>> }> };
+type RulesView = { path: string; defaultMode: string; precedence: string; scopes: Array<{ scope: string; mode: string; lists: Record<string, Array<{ rule: string; builtin: boolean }>> }>;
+  /** Left out by an older runtime. */
+  diagnostics?: Array<{ scope: string; message: string; fix: string }> };
 type DryRun = { rule: string; list: string; scope: string; total: number; matches: Array<Row & { wouldBe: string; wouldBeLabel?: string; shadowedBy?: { rule: string; list: string } }> };
 
 function when(at: number): string {
@@ -257,6 +259,8 @@ function renderRow(row: Row): string {
   const who = row.agentName ?? row.agentId ?? "unknown agent";
   const how = row.decision === "answered" ? `answered ${row.answer ?? ""}${row.via ? ` via ${row.via}` : ""}` : row.decision;
   const line = `${when(row.at)}  ${how.padEnd(18)} ${(row.label ?? row.rule).padEnd(28)} ${who} · ${row.tool ?? "?"} ${row.command ?? ""}`.trimEnd();
+  // No rule or person made this decision, so the label alone does not say why.
+  if (row.list === "scout") return `${line}\n${" ".repeat(18)}${row.reason}`;
   if (!row.signal) return line;
   return `${line}\n${" ".repeat(18)}signal ${row.signal}${row.held ? " (held)" : ""}: ${row.signalLine ?? ""}`.trimEnd();
 }
@@ -274,13 +278,17 @@ function renderStats(stats: Stats): string {
   return lines.join("\n");
 }
 
-function renderRules(view: RulesView): string {
+export function renderRules(view: RulesView): string {
   const lines = [view.path, view.precedence];
   for (const scope of view.scopes) {
     lines.push("", `${scope.scope}  (mode ${scope.mode})`);
     for (const list of ["deny", "ask", "allow"]) {
       for (const rule of scope.lists[list] ?? []) lines.push(`  ${list.padEnd(6)} ${rule.rule}${rule.builtin ? (list === "allow" ? "  (default; names what auto passes)" : "  (default)") : ""}`);
     }
+  }
+  if (view.diagnostics?.length) {
+    lines.push("", "check these:");
+    for (const item of view.diagnostics) lines.push(`  ${item.scope}  ${item.message}`, `    ${item.fix}`);
   }
   return lines.join("\n");
 }

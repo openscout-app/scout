@@ -640,6 +640,93 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
     }
   });
 
+  test("a dry run says who will answer each worker, --route moves one, and status says who did", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "scout-work-route-")));
+    const specPath = join(dir, "plan.json");
+    writeFileSync(specPath, JSON.stringify({ brief: "Review", workers: ["opus", "kimi", "codex/gpt-6.3-astra"], synthesize: false }));
+    const worker = (index: number, raw: string, route: object, more: object = {}) =>
+      ({ index, label: raw, raw, stageRole: "worker", stageIndex: 0, state: "planned", route, ...more });
+    const claude = { harness: "claude", harnessLabel: "Claude Code", model: "claude-opus-5-6", pinned: true, account: "Claude Max plan", availability: "not_verified", detail: "Scout has no list of the models this Claude Code account can use." };
+    const kimi = { harness: "kimi", harnessLabel: "Kimi Code", model: null, pinned: false, account: null, availability: "not_verified", detail: "Kimi Code picks the model when it starts." };
+    const codex = { harness: "codex", harnessLabel: "Codex", model: "gpt-6.3-astra", pinned: true, account: null, availability: "verified", detail: "Codex's model list for this account includes it.", listedAt: Date.UTC(2026, 10, 5) };
+    const run = {
+      workId: "work-run-1", runId: "run-1", mode: "panel", title: "t", brief: "Review", projectPath: dir, createdAt: 1,
+      followUrl: "http://127.0.0.1/work/work-run-1", topology: { kind: "swarm", isSwarm: true, members: [] }, synthesizer: null,
+    };
+    const sent = { harness: "codex", model: "gpt-6.3-astra" };
+    const bodies: any[] = [];
+    const server = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch: async (request) => {
+        if (request.method === "GET") {
+          return Response.json({ ...run, state: "active", workers: [
+            worker(0, "opus", claude, { state: "working" }),
+            worker(1, "codex", codex, { state: "completed", answered: { harness: "codex", model: "gpt-6.2-sol", sent, substituted: true } }),
+            worker(2, "codex", codex, { state: "completed", answered: { harness: "codex", model: null, sent, substituted: false } }),
+          ] });
+        }
+        const body = await request.json() as any;
+        bodies.push(body);
+        if (body.workers.includes("k3")) return Response.json({ error: '"k3" matches 2 models. Name one of these workers:\n  kimi  (K3)' }, { status: 400 });
+        return Response.json({
+          ...run, dryRun: true, state: "planned", warnings: ["Not confirmed before launch: kimi (model not pinned)."],
+          workers: [worker(0, "opus", claude), worker(1, "kimi", kimi), worker(2, "codex", codex), worker(3, "codex", codex)],
+        });
+      },
+    });
+    try {
+      const work = async (outputMode: "plain" | "json", ...args: string[]) => {
+        const { context, stdout } = captureContext(dir, dir, outputMode);
+        context.env.OPENSCOUT_BROKER_URL = `http://127.0.0.1:${server.port}`;
+        await runWorkCommand(context, args);
+        return stdout.join("");
+      };
+      const plan = await work("plain", "--spec", specPath, "--dry-run", "--route", "2=codex/gpt-6.3-astra");
+      expect(bodies[0].workers).toEqual(["opus", "codex/gpt-6.3-astra", "codex/gpt-6.3-astra"]);
+      expect(plan).toContain([
+        "  1. opus  planned",
+        "     model     claude-opus-5-6",
+        "     harness   Claude Code",
+        "     account   Claude Max plan",
+        "     available not verified. Scout has no list of the models this Claude Code account can use.",
+        "  2. kimi  planned",
+        "     model     account default, not pinned",
+        "     harness   Kimi Code",
+        "     account   not reported",
+        "     available not verified. Kimi Code picks the model when it starts.",
+        "  3. codex  planned",
+        "     model     gpt-6.3-astra",
+        "     harness   Codex",
+        "     account   not reported",
+        "     available verified. Codex's model list for this account includes it. List from 2026-11-05.",
+        "  4. codex  planned",
+        "     same route as 3",
+        "",
+        "warning: Not confirmed before launch: kimi (model not pinned).",
+        "",
+        "Change one worker with --route <n>=<worker>.",
+      ].join("\n"));
+      expect(JSON.parse(await work("json", "--spec", specPath, "--dry-run")).workers[2].route).toEqual(codex);
+
+      // The runtime's words reach the operator without the HTTP envelope.
+      const refused = await work("plain", "--workers", "k3", "--dry-run", "Review").catch((error) => error);
+      expect(refused).toBeInstanceOf(ScoutCliError);
+      expect(refused.message).toBe('"k3" matches 2 models. Name one of these workers:\n  kimi  (K3)');
+      const before = bodies.length;
+      await expect(work("plain", "--spec", specPath, "--route", "4=codex", "--dry-run")).rejects.toThrow("the plan lists 3");
+      await expect(work("plain", "--route", "1=codex", "--dry-run", "Review")).rejects.toThrow("needs a worker list");
+      expect(bodies).toHaveLength(before);
+
+      const status = await work("plain", "status", "work-run-1");
+      expect(status).toContain("     expected  claude-opus-5-6 on claude");
+      expect(status).toContain("     answered  gpt-6.2-sol on codex. SUBSTITUTED: launched as gpt-6.3-astra on codex");
+      expect(status).toContain("     answered  model not reported on codex. Launched as gpt-6.3-astra on codex");
+    } finally {
+      server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("parses bakeoff --no-worktrees, pool --items/--item/--items-file/--concurrency, and work retry alias", () => {
     expect(
       parseWorkCommandArgs([

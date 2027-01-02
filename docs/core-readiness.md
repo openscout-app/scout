@@ -24,11 +24,23 @@ writes or incomplete recovery. Optional app, local-edge, PTY and native
 supervision observations default to `not_checked`. They cannot repair or impair
 core assessment. `custody: "not_assessed"` is explicit.
 
-An independently configured `OPENSCOUT_NODE_ID`, when present, supplies the
-expected node. The CLI never copies an observed node into that expectation.
+A configured `OPENSCOUT_NODE_ID` supplies the expected node, and always wins.
+Without one, the CLI expects the node that this machine's own runtime starts
+with. It reads that node from the persisted `node-identity.json`, which the
+runtime creates before it first answers. This applies only to a runtime on a
+loopback URL: the local identity says nothing about a runtime on another
+machine. The read never creates or changes an identity, and the CLI never
+copies an observed node into the expectation.
+
 Without an expected identity, even an otherwise healthy report cannot complete
-setup. A mismatched identity remains unverified. Use only the selected
-instance's trusted configuration for this expectation.
+setup. A mismatched identity remains unverified. A service that sets its own
+`OPENSCOUT_NODE_ID` or `OPENSCOUT_MESH_ID` needs the same value in the shell
+that runs `scout setup` or `scout doctor`.
+
+Journal-write evidence is `storage.journal` in `/health`. The runtime reports
+`failing` when Spine cannot commit because its store is full, read-only or
+damaged, and `ok` again after the next commit that changes the store. A refused
+command does not count as a failure.
 
 ## Setup
 

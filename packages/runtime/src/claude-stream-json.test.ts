@@ -231,7 +231,7 @@ describe("invokeClaudeStreamJsonAgent", () => {
     writeFileSync(join(baseDirectory, "claude"), `#!/usr/bin/env bun
 import readline from "node:readline";
 import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, argv: process.argv }));
+writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, dialog: process.env.OPENSCOUT_PERMISSION_DIALOG ?? null, argv: process.argv }));
 for await (const line of readline.createInterface({ input: process.stdin })) {
   if (line.trim()) console.log(JSON.stringify({ type: "result", result: "done" }));
 }
@@ -257,6 +257,39 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     }
   }
 
+  test("an attached Claude session gets one introduction and returns both answers", () => withoutSignIn(async () => {
+    const { buildClaudeEndpointSessionOptions, invokeLocalAgentEndpoint } = await import("./local-agents.js");
+    const { promoteLocalEndpointProviderSession } = await import("./broker-local-endpoint-resolver.js");
+    const root = mkdtempSync(join(tmpdir(), "scout-claude-introduction-"));
+    tempPaths.add(root);
+    const saved = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = root;
+    process.env.OPENSCOUT_CLAUDE_BIN = writeFakeClaudeExecutable(root);
+    process.env.PATH = [root, originalPath ?? ""].join(delimiter);
+    const endpoint = {
+      id: "endpoint-1", agentId: "test-claude", nodeId: "node-1", harness: "claude", state: "idle",
+      transport: "claude_stream_json", cwd: root, sessionId: "scout-route", metadata: { sessionBacked: true },
+    } as const;
+    const request = {
+      id: "inv-1", requesterId: "peer", requesterNodeId: "node-1", targetAgentId: endpoint.agentId,
+      action: "consult", task: "first", conversationId: "dm.peer", messageId: "msg-1",
+      ensureAwake: true, stream: false, createdAt: 1, timeoutMs: 5_000,
+    } as const;
+    try {
+      const first = await invokeLocalAgentEndpoint(endpoint, request);
+      expect(first.output).toContain("Scout connects agents");
+      expect(first.externalSessionId).toBe("claude-test-session");
+      const next = promoteLocalEndpointProviderSession(endpoint, first);
+      const second = await invokeLocalAgentEndpoint(next, { ...request, id: "inv-2", messageId: "msg-2", task: "second", execution: { session: "new" } });
+      expect(second.output).toBe("reply 2: second\n\n(From @peer through Scout. Your final answer is the reply.)");
+      expect(second.externalSessionId).toBe(first.externalSessionId);
+    } finally {
+      await shutdownClaudeStreamJsonAgent(buildClaudeEndpointSessionOptions(endpoint));
+      if (saved === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+      else process.env.OPENSCOUT_SUPPORT_DIRECTORY = saved;
+    }
+  }));
+
   test("starts Claude with the stored token in its environment only", () => withoutSignIn(async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-token-"));
     tempPaths.add(tempRoot);
@@ -273,6 +306,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     const seen = JSON.parse(readFileSync(probe.seen, "utf8"));
     expect(seen.token).toBe("fake-stream-json-token");
     expect(JSON.stringify(seen.argv)).not.toContain("fake-stream-json-token");
+    // Its permission hook reads this: no terminal is behind the session.
+    expect(seen.dialog).toBe("none");
     await shutdownClaudeStreamJsonAgent(options);
   }));
 
@@ -327,6 +362,47 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 
     await shutdownClaudeStreamJsonAgent(options);
   });
+
+  test("a failed Claude resume introduces Scout on the fresh retry, then sends only the hint", () => withoutSignIn(async () => {
+    const { buildClaudeEndpointSessionOptions, invokeLocalAgentEndpoint } = await import("./local-agents.js");
+    const { promoteLocalEndpointProviderSession } = await import("./broker-local-endpoint-resolver.js");
+    const root = mkdtempSync(join(tmpdir(), "scout-claude-retry-"));
+    tempPaths.add(root);
+    const saved = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = root;
+    process.env.OPENSCOUT_CLAUDE_BIN = writeFakeClaudeExecutableWithStaleResumeRecovery(root);
+    process.env.PATH = [root, originalPath ?? ""].join(delimiter);
+    const sessionId = "stale-claude-session";
+    const endpoint = {
+      id: "ep", agentId: "retry-agent", nodeId: "node", harness: "claude", state: "idle",
+      transport: "claude_stream_json", cwd: root, sessionId: "route", metadata: {
+        sessionBacked: true, externalSessionId: sessionId,
+        scoutIntroduction: { sessionId, version: 1, harness: "claude", via: "claude_stream_json" },
+      },
+    } as const;
+    const request = {
+      id: "inv-1", requesterId: "peer", requesterNodeId: "node", targetAgentId: endpoint.agentId,
+      action: "consult", task: "retry", conversationId: "dm", messageId: "msg-1",
+      ensureAwake: true, stream: false, createdAt: 1,
+    } as const;
+    const options = buildClaudeEndpointSessionOptions(endpoint);
+    try {
+      mkdirSync(options.runtimeDirectory, { recursive: true });
+      writeFileSync(join(options.runtimeDirectory, "session-catalog.json"), JSON.stringify({
+        activeSessionId: sessionId, sessions: [{ id: sessionId, startedAt: 1, cwd: root }],
+      }));
+      const result = await invokeLocalAgentEndpoint(endpoint, request);
+      expect(result.output).toContain("recovered: retry\n\n(From @peer through Scout. Scout connects agents.");
+      expect(result.metadata?.scoutIntroduction).toMatchObject({ sessionId: "fresh-claude-session" });
+      const next = promoteLocalEndpointProviderSession(endpoint, result);
+      const follow = await invokeLocalAgentEndpoint(next, { ...request, id: "inv-2", task: "again", messageId: "msg-2" });
+      expect(follow.output).toBe("recovered: again\n\n(From @peer through Scout. Your final answer is the reply.)");
+    } finally {
+      await shutdownClaudeStreamJsonAgent(options);
+      if (saved === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+      else process.env.OPENSCOUT_SUPPORT_DIRECTORY = saved;
+    }
+  }));
 
   test("resets stale Claude resume ids and retries once", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-stale-resume-test-"));

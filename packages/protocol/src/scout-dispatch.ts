@@ -90,6 +90,11 @@ export type ScoutRouteTarget =
        * the path is resolved on that machine only: no local check, no peer ranking.
        */
       host?: string;
+      /**
+       * With `host: "cloud"`, the provider's environment to start the session in,
+       * such as a Codex Cloud environment id. The host's default when absent.
+       */
+      environment?: string;
       value?: string;
     }
   | { kind: "channel"; channel: string; value?: string }

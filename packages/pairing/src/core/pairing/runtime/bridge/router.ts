@@ -96,6 +96,7 @@ import {
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
 import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID, scoutStateFreeDiskBytes } from "../../../mobile/ask-session.ts";
+import { getMobileCloudStatus, startMobileCloudSession } from "../../../mobile/cloud-session.ts";
 import { readTranscriptPage, readTranscriptReplay } from "../../../mobile/transcript-page.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
@@ -620,8 +621,34 @@ function compactTranscriptStepLine(line: string): string | null {
   }
 }
 
+// A prompt delivered while Claude is working appears once as a queued
+// command attachment. Queue operations and rendered reminders are bookkeeping.
+// Project only the delivered human text into the existing user-line schema.
+function transcriptPrompt(line: string): string {
+  if (!line.includes('"queued_command"') || !line.includes('"attachment"')) return line;
+  try {
+    const entry = JSON.parse(line);
+    const command = entry?.attachment;
+    if (entry?.type !== "attachment" || entry.isMeta || entry.isSidechain || entry.isCompactSummary
+      || command?.type !== "queued_command" || command.commandMode !== "prompt"
+      || command.origin?.kind !== "human" || typeof command.prompt !== "string" || !command.prompt.trim()) return line;
+    return JSON.stringify({
+      type: "user",
+      timestamp: entry.timestamp ?? command.timestamp,
+      message: { role: "user", content: command.prompt },
+    });
+  } catch {
+    return line;
+  }
+}
+
+function transcriptMessage(line: string): string | null {
+  const prompt = transcriptPrompt(line);
+  return isTranscriptMessageLine(prompt) ? prompt : null;
+}
+
 function indexedTranscriptStep(line: string, index: number): string | null {
-  const compact = compactTranscriptStepLine(line);
+  const compact = compactTranscriptStepLine(transcriptPrompt(line));
   return compact ? `{"_line":${index},${compact.slice(1)}` : null;
 }
 
@@ -1572,6 +1599,24 @@ const mobileRouter = t.router({
       );
     }),
 
+  /** Where this host can start a cloud session, and the models each place runs. */
+  cloudStatus: protectedMobileProcedure
+    .query(() => getMobileCloudStatus()),
+
+  /** Strict, so a file sent to a cloud session is refused rather than dropped. */
+  startCloudSession: protectedMobileProcedure
+    .input(z.strictObject({
+      harness: z.string().min(1),
+      prompt: z.string(),
+      model: z.string().nullable().optional(),
+      environmentId: z.string().nullable().optional(),
+      idempotencyKey: z.string(),
+    }))
+    .mutation(({ input, ctx }) => startMobileCloudSession(input, {
+      currentDirectory: resolveMobileCurrentDirectory(),
+      deviceId: ctx.deviceId,
+    })),
+
   sendMessage: procedure
     .input(
       z.object({
@@ -1764,16 +1809,11 @@ const mobileRouter = t.router({
       });
       const stats = permissionStats({ since });
       const policy = loadContinuationPolicy();
-      const topRules = (policy.permissions?.allow?.length ?? 0)
-        + (policy.permissions?.ask?.length ?? 0)
-        + (policy.permissions?.deny?.length ?? 0);
-      const grantRules = policy.grants.reduce((sum, g) => {
-        if (g.scope !== "project" || !g.permissions) return sum;
-        return sum
-          + (g.permissions.allow?.length ?? 0)
-          + (g.permissions.ask?.length ?? 0)
-          + (g.permissions.deny?.length ?? 0);
-      }, 0);
+      const ruleCount = [
+        policy.permissions,
+        ...policy.grants.map((grant) => grant.scope === "project" ? grant.permissions : undefined),
+        ...Object.values(policy.projectRules ?? {}),
+      ].reduce((sum, lists) => sum + (lists?.allow?.length ?? 0) + (lists?.ask?.length ?? 0) + (lists?.deny?.length ?? 0), 0);
       return {
         records: records.map((r) => ({
           at: r.at,
@@ -1803,7 +1843,7 @@ const mobileRouter = t.router({
           allowModel: policy.allowModel === true,
           defaultMode: policy.defaultMode ?? "default",
           grantCount: policy.grants.length,
-          ruleCount: topRules + grantRules + Object.values(policy.projectAllows ?? {}).reduce((sum, rules) => sum + rules.length, 0),
+          ruleCount,
         },
       };
     }),
@@ -2376,7 +2416,7 @@ const historyRouter = t.router({
           before: input.before,
           limit: input.limit ?? (input.steps ? 120 : 500),
           project: input.steps ? indexedTranscriptStep
-            : input.messages ? (line) => isTranscriptMessageLine(line) ? line : null : undefined,
+            : input.messages ? transcriptMessage : undefined,
           checkOlderMatches: !input.steps && input.messages,
         });
         if (!input.steps && input.before === undefined && input.limit === undefined && !input.messages) {

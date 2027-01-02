@@ -1,10 +1,11 @@
-import type { FlightRecord, InvocationRequest, QuestionRecord, ScoutAttribution } from "@openscout/protocol";
+import { flightSessionTrace, type FlightRecord, type InvocationRequest, type QuestionRecord, type ScoutAttribution } from "@openscout/protocol";
+import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import { summarizePermissionBlocker, type PermissionWaitDetail } from "./broker-blocked-reply.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
 import { redactPromptText } from "./permission-sign-in.js";
-import { PERMISSION_SUPERVISOR_ACTOR_ID, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
+import { PERMISSION_SUPERVISOR_ACTOR_ID, permissionHold, type PermissionHeldBy, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 /** The surface that answered a permission request: the phone, the Mac Companion, the web app, the CLI, the watcher, or a deputized orchestrator. */
 export const PERMISSION_ANSWER_VIAS = ["ios", "mac-companion", "web", "cli", "watcher", "deputy"] as const;
@@ -138,6 +139,10 @@ export type PendingBrokerPermission = {
   auth: boolean;
   actionUrl: string | null;
   createdAt: number;
+  /** What held the call: a rule, a signal, the mode, a guard, the reviewer, the breaker, its size, or nothing that assessed it. */
+  heldBy: PermissionHeldBy;
+  /** Why it waits, in one line. */
+  reason: string;
 };
 
 /** What `GET /v1/permissions/pending` serves: open requests, without the secrets their commands carry. */
@@ -153,6 +158,7 @@ export function pendingPermissionsView(
       text: redactPromptText(item.text),
       title: redactPromptText(item.title),
       detail: item.detail === null ? null : redactPromptText(item.detail),
+      reason: redactPromptText(item.reason),
     }));
 }
 
@@ -192,6 +198,54 @@ function createPending(input: Omit<Pending, "settled" | "resolveSettled">): Pend
 
 const ENDED_FLIGHT_STATES = ["cancelled", "failed", "completed"];
 
+/** A native hook names the harness session. Scout's launch handle can differ.
+ * Only a single current dispatch can own the prompt. This associates a wait
+ * with its task and leaves the decision with the existing permission service. */
+export function findActivePermissionInvocation(
+  sessionId: string,
+  harness: string | undefined,
+  source: {
+    nodeId: string;
+    snapshot: Pick<RuntimeRegistrySnapshot, "flights" | "endpoints">;
+    current: (invocationId: string) => Pick<FlightRecord, "id"> | null | undefined;
+    invocation: (invocationId: string) => Pick<InvocationRequest, "conversationId" | "execution"> | null | undefined;
+  },
+): { invocationId: string; flightId: string; conversationId?: string } | null {
+  const needle = sessionId.trim();
+  if (!needle) return null;
+  let match: FlightRecord | undefined;
+  for (const flight of Object.values(source.snapshot.flights)) {
+    if (ENDED_FLIGHT_STATES.includes(flight.state)) continue;
+    const trace = flightSessionTrace(flight).at(-1);
+    if (trace) {
+      if (trace.endedAt !== undefined || (trace.nodeId && trace.nodeId !== source.nodeId)) continue;
+      const observedHarness = trace.harness ?? trace.executionResolution?.harness?.resolved;
+      if (harness && observedHarness && observedHarness !== harness) continue;
+      const nativeMatch = trace.nodeId === source.nodeId && harness && observedHarness === harness
+        && trace.executionResolution?.sessionId === needle;
+      if (trace.sessionId !== needle && !nativeMatch) continue;
+    } else {
+      // Older dispatches may have only the requested session or an endpoint.
+      const declared = flight.metadata?.sessionId === needle
+        || source.invocation(flight.invocationId)?.execution?.targetSessionId === needle;
+      if (!declared && !Object.values(source.snapshot.endpoints).some(ep =>
+        ep.agentId === flight.targetAgentId && ep.nodeId === source.nodeId
+        && (!harness || ep.harness === harness) && ep.sessionId === needle
+      )) continue;
+    }
+    if (source.current(flight.invocationId)?.id !== flight.id) continue;
+    if (match) return null;
+    match = flight;
+  }
+  if (!match) return null;
+  const conversationId = source.invocation(match.invocationId)?.conversationId;
+  return {
+    invocationId: match.invocationId,
+    flightId: match.id,
+    ...(conversationId ? { conversationId } : {}),
+  };
+}
+
 export class BrokerPermissionService {
   private readonly pending = new Map<string, Pending>();
   private readonly adopting = new Map<string, Promise<Pending>>();
@@ -200,7 +254,7 @@ export class BrokerPermissionService {
   constructor(private readonly deps: {
     conversationForSession?: (sessionId: string) => string | null;
     /** Finds the active managed invocation/flight running on a native harness sessionId, if any. */
-    invocationForSession?: (sessionId: string) => { invocationId: string; flightId?: string; conversationId?: string } | null;
+    invocationForSession?: (sessionId: string, harness?: string) => { invocationId: string; flightId?: string; conversationId?: string } | null;
     operatorId: string;
     nodeId: string;
     createId: () => string;
@@ -292,6 +346,7 @@ export class BrokerPermissionService {
         auth: blocker.auth,
         actionUrl: blocker.actionUrl ?? null,
         createdAt: record.createdAt,
+        ...permissionHold((record.metadata?.permissionVerdict ?? prompt?.supervisorVerdict) as Record<string, unknown> | null | undefined),
       };
     };
 
@@ -528,12 +583,16 @@ export class BrokerPermissionService {
   }
 
   /**
-   * Opens a request no flight follows: a native session's harness asked
-   * through its own permission hook. The caller holds the hook and ends the
+   * A native session's permission hook may belong to a running task or
+   * to a standalone session. The caller holds the hook and ends the
    * request with `withdraw` when the session stops waiting; `decide` answers
    * it through `prompt.answer`, as any other request. Resolves its id.
    */
   async raise(input: {
+    /** The id the caller already gave its hook. Default: a new one. */
+    id?: string;
+    /** Raise even while the flap breaker is open: the session has no dialog, so nothing else would show the call. */
+    duringCooldown?: boolean;
     prompt: ManagedPermissionPrompt;
     actorId: string;
     native: Record<string, unknown>;
@@ -548,10 +607,10 @@ export class BrokerPermissionService {
     const { prompt } = input;
     const existing = this.findOpenPending(prompt.sessionId, prompt.version);
     if (existing) return existing.id;
-    this.assertNotFlapping(prompt.sessionId);
-    const activeInvocation = this.deps.invocationForSession?.(prompt.sessionId) ?? null;
+    if (!input.duringCooldown) this.assertNotFlapping(prompt.sessionId);
+    const activeInvocation = this.deps.invocationForSession?.(prompt.sessionId, prompt.harness) ?? null;
     const conversationId = activeInvocation?.conversationId ?? this.deps.conversationForSession?.(prompt.sessionId) ?? null;
-    const id = this.deps.createId();
+    const id = input.id ?? this.deps.createId();
     const delayMs = typeof input.autoApplyDelayMs === "number" && Number.isFinite(input.autoApplyDelayMs) && input.autoApplyDelayMs > 0
       && input.autoApplyVerdict && prompt.decisions.includes("once")
       ? Math.round(input.autoApplyDelayMs)
@@ -1113,6 +1172,7 @@ export function verdictSummary(verdict: PermissionSupervisorVerdict): Record<str
     ...(verdict.signalLine ? { signalLine: verdict.signalLine } : {}),
     ...(verdict.signalSource ? { signalSource: verdict.signalSource } : {}),
     ...(verdict.held ? { held: "true" } : {}),
+    ...(verdict.heldBy ? { heldBy: verdict.heldBy } : {}),
     ...(verdict.chain ? { grantedBy: verdict.chain.grantedBy, chain: verdict.chain.path.join(" > ") } : {}),
   };
 }

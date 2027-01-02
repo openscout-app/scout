@@ -277,6 +277,13 @@ function summarizeKimiRecord(
 ): { kind: TailEventKind; summary: string } | null {
   const type = typeof record.type === "string" ? record.type : "";
   if (type === "turn.prompt") {
+    // Task notifications arrive in the prompt slot. Trust the native
+    // event discriminator so an operator can still paste notification XML.
+    const origin = recordValue(record.origin);
+    if (record.trigger === "notify" && origin?.kind === "task") {
+      const status = typeof origin.status === "string" ? origin.status : "update";
+      return { kind: "system", summary: clip(`background task ${status}`) };
+    }
     return { kind: "user", summary: clip(contentText(record.input) || "[user]") };
   }
   if (type === "turn.steer") {

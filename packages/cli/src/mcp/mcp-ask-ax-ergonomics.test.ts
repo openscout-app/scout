@@ -135,6 +135,24 @@ test("MCP work_start takes a watcher setup by name or with changes, and shows it
   } finally { await close(); }
 });
 
+test("MCP work_start says in text and in data who should answer each worker", async () => {
+  const route = { harness: "claude", harnessLabel: "Claude Code", model: "claude-opus-5-6", pinned: true, account: "Claude Max plan", availability: "not_verified", detail: "Scout has no list of the models this Claude Code account can use." };
+  const { client, close } = await connectMcp({
+    startWorkPlan: async () => ({
+      workers: [{ index: 0, label: "opus", raw: "opus", state: "planned", route }],
+      topology: { kind: "swarm" }, workId: "root", mode: "panel", dryRun: true,
+    }) as never,
+  });
+  try {
+    const result = await client.callTool({ name: "work_start", arguments: { brief: "Ship", workers: ["opus"], dryRun: true } });
+    expect((result.structuredContent as any).workers[0].route).toEqual(route);
+    expect((result.content as Array<{ text: string }>)[0]!.text).toContain([
+      "     model     claude-opus-5-6", "     harness   Claude Code", "     account   Claude Max plan",
+      "     available not verified. Scout has no list of the models this Claude Code account can use.",
+    ].join("\n"));
+  } finally { await close(); }
+});
+
 describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => {
   test("MCP ask and reply accept absolute promptFile paths outside repo (e.g. scratch/tmp) with 200-line briefs", async () => {
     const scratchDir = makeTempDir("openscout-scratch-");
@@ -160,7 +178,10 @@ describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => 
       },
       replyTask: async (input) => {
         capturedReplies.push(input.body);
-        return { ok: true, messageId: "msg-reply-1" };
+        return { ok: true, message: { id: "msg-reply-1", body: input.body, metadata: { completionReply: {
+          invocationId: "inv-1", flightId: "flt-1", revision: 0, kind: "blocked", held: "final",
+          waitingOn: { kind: "permission", summary: "Awaiting permission", requestRef: "permission-1" },
+        } } } };
       },
     });
 
@@ -178,6 +199,8 @@ describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => 
       });
       expect(replyRes.isError).toBeFalsy();
       expect(capturedReplies).toEqual(["Completed review from file."]);
+      expect(replyRes.content).toMatchObject([{ type: "text", text: "Blocked on permission. The task remains open." }]);
+      expect(replyRes.structuredContent).toMatchObject({ message: { id: "msg-reply-1", body: capturedReplies[0] } });
     } finally {
       await close();
     }
@@ -1227,6 +1250,9 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       expect(text).toContain("is waiting on auth. Sign-in needed.");
       expect(text).toContain("scout permissions decide permission-auth-9 --version v-3 --decision <once|deny>");
       expect(text).toContain("`decision_read` with id permission-auth-9");
+      const links = sc.links as Record<string, string>;
+      expect(links.approval).toBe(new URL("/inbox?request=permission%3Apermission-auth-9", links.follow).href);
+      expect(text).toContain(links.approval);
       expect(text).toContain("https://github.com/login/device");
     } finally {
       await close();

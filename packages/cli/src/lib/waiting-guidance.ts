@@ -1,6 +1,20 @@
-import { flightPermissionRequest, flightWaitingOn, type FlightPermissionRequest } from "@openscout/protocol";
+import { flightPermissionRefusals, flightPermissionRequest, flightSettlesAsk, flightWaitingOn, type FlightPermissionRequest } from "@openscout/protocol";
 
 import type { ScoutFlightRecord } from "./core/broker/transport.ts";
+
+/** Only a settled, successful wait can drop its follow-up instructions. */
+export function completedWaitAnswer(result: {
+  flight: ScoutFlightRecord | null;
+  output: string | null;
+  error: string | null;
+  pendingPermission?: FlightPermissionRequest;
+  timedOut: boolean;
+}): string | undefined {
+  if (result.flight?.state !== "completed" || !flightSettlesAsk(result.flight)
+    || !result.output?.trim() || result.error || result.pendingPermission || result.timedOut) return undefined;
+  const refusals = refusalDetailLines(result.flight);
+  return refusals.length ? [result.output, refusals.join("\n")].join("\n\n") : result.output;
+}
 
 /** The scopes `scout permissions decide` sends. A rule for every project is written in Scout, not here. */
 export const CLI_PERMISSION_DECISIONS = ["once", "project", "deny"] as const;
@@ -33,6 +47,12 @@ export function permissionNextStep(
   if (!request.auth) return `Only the operator can answer permission request ${request.requestId}${about}: ${how}.`;
   const signIn = request.actionUrl ? `sign in at ${request.actionUrl}` : "finish the sign-in it starts";
   return `Sign-in needed. Only the operator can allow request ${request.requestId}${about}: ${how}. Then they ${signIn}.`;
+}
+
+/** The calls the agent was refused while it worked, for whoever sent the work. Empty when there were none. */
+export function refusalDetailLines(flight: ScoutFlightRecord): string[] {
+  return flightPermissionRefusals(flight).map((entry) =>
+    `Refused call: ${entry.tool}${entry.count > 1 ? ` (${entry.count} times)` : ""}. ${entry.reason}`);
 }
 
 /** The lines that say what holds a waiting flight. Empty for any other flight. */

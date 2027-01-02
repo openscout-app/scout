@@ -249,7 +249,9 @@ is installed.
 
 `GET /v1/permissions/pending?sessionId=&id=` lists the open requests on this
 machine: `id`, `version`, `sessionId`, `invocationId`, `flightId`, `decisions`,
-`actionKind`, `title`, `detail`, `summary`, `auth`, `actionUrl` and `createdAt`.
+`actionKind`, `title`, `detail`, `summary`, `auth`, `actionUrl`, `createdAt`,
+`heldBy` and `reason`. `heldBy` names what stopped an automatic answer: `rule`,
+`signal`, `mode`, `guard`, `reviewer`, `breaker`, `size` or `unassessed`.
 Any local caller may read it, because an agent must be able to say what it waits
 on. Remote, guest, scoped and browser callers get 403. Secrets are redacted.
 
@@ -300,8 +302,10 @@ rule copies between it and `~/.claude/settings.json`:
 ```json
 {
   "version": 1,
-  "grants": [{ "scope": "project", "path": "/Users/me/dev/app", "level": "workspace",
-               "permissions": { "allow": ["Bash(make preview)"] } }],
+  "grants": [{ "scope": "project", "path": "/work/app", "level": "workspace" }],
+  "projectRules": {
+    "/work/app": { "allow": ["Bash(make preview)"], "ask": [], "deny": [] }
+  },
   "permissions": {
     "allow": [], "ask": ["Bash(git push:*)"], "deny": ["Bash(rm -rf:*)"],
     "defaultMode": "default"
@@ -317,7 +321,12 @@ rule copies between it and `~/.claude/settings.json`:
   folder under the home folder that is not inside a dot folder or `~/Library`.
   Anywhere else (`/`, `/etc`, `/tmp`, the home folder, `~/.config`,
   `~/Library/LaunchAgents`) the call is asked.
-- A project grant's `permissions` lists apply to calls inside that project.
+- `projectRules` holds the rules saved for one project, by folder. They apply in
+  that folder, its subfolders and its linked worktrees, and they never change the
+  project's level or turn `auto` off. A project grant's own `permissions` lists
+  apply in the same places. Scout still reads the older `projectAllows` as allow
+  rules.
+- A relative path in a project rule starts at that project's folder.
 - Deny and ask rules read every part of a chained command, split with quotes
   honoured, including `$(…)`, backtick, `sh -c` and `eval` bodies. They match each
   part as written and in a normal form: wrappers (`sudo`, `env`, `nohup`, `time`,
@@ -364,6 +373,31 @@ rule copies between it and `~/.claude/settings.json`:
   deny when its last segment starts with the deny's file name
   (`Read(./.env.example)` names `Read(//**/.env.*)`). A deny the operator wrote
   always wins, and an ask rule still holds a lifted call.
+
+### Linked worktrees
+
+A linked git worktree takes the grant and the rules of its repository, wherever
+the worktree's folder is.
+
+- The most specific grant wins: one on the worktree, then one on the repository,
+  then one on a broad folder around the worktree. A grant on a folder that only
+  holds the repository does not reach a worktree elsewhere.
+- Deny and ask rules add up across all of these and the top level. An allow rule
+  does not override a narrower grant.
+- The worktree takes the level, never the folder. What an inherited grant or
+  allow rule passes has to stay inside the worktree, with symlinks followed. A
+  call that reaches the main checkout or another worktree is asked. For the same
+  reason Claude starts in `acceptEdits` at most under an inherited grant, never in
+  `auto`.
+- Scout reads git's own files to find the repository, and the repository's record
+  has to point back at the worktree. A `.git` file without that record, a
+  submodule, or a symlink out of the worktree inherits nothing. Writes to a `.git`
+  file and to `.git/worktrees` are held for the operator, as agent config is.
+
+Saving a project rule used to add an `ask` grant for that project, which turned
+`auto` off there. Scout does not remove such a grant, because it can be
+deliberate. `scout permissions rules` lists each project grant at `ask`, with the
+edit that lifts it. Until then it also covers the repository's linked worktrees.
 
 ### Escalation signals
 
@@ -479,15 +513,19 @@ holds every session's commands; the rules view does not:
   `rule`, `tool`, `project` and `via`.
 - `GET /v1/permissions/stats`, with counts by decision, rule, agent, surface and tool.
 - `GET /v1/permissions/rules`, with each scope's lists and the defaults marked.
+  `diagnostics` names each project grant at `ask` and the edit that lifts it.
 - `GET /v1/permissions/rules/dry-run?list=&rule=&project=`, with the past records
   a rule would match and any deny or ask rule that would still win over it.
-- `POST /v1/permissions/rules {list, rule, project?}` appends a rule. It requires
-  operator proof, so an agent cannot write one.
+- `POST /v1/permissions/rules {list, rule, project?}` appends a rule. With a
+  `project` it goes to `projectRules`, under the main checkout when `project` is
+  inside a linked worktree. It never adds or changes a grant. It requires operator
+  proof, so an agent cannot write one.
 
 `scout permissions log|stats|rules|dry-run` prints the read routes.
 
 Grant resolution checks both the recorded project root and the actual working
-directory, including any narrower grant. Codex requests must carry an absolute
+directory, including any narrower grant and, in a linked worktree, the grant of
+its repository. Codex requests must carry an absolute
 working directory inside that project. Claude tmux requests read the live pane
 directory and check it before and after the final prompt capture.
 
@@ -502,6 +540,42 @@ uses `PermissionRequest`. Antigravity's native `PreToolUse` happens before
 its permission check, so Scout defers to the harness. Explicit questions and
 feedback remain visible. ACP permission requests and detected permission
 menus still use the supervisor.
+
+### Sessions with no dialog
+
+Claude Code's `PermissionRequest` hook hands a call back by printing nothing. In
+a terminal the session's dialog takes over. A headless session has no dialog:
+Claude Code refuses the call and tells nobody. So in a headless session the hook
+never prints nothing. It holds the call, or denies it with a reason.
+
+The hook reads its own environment to tell the two apart. Claude Code sets
+`CLAUDE_CODE_ENTRYPOINT` to `cli` for its terminal UI and to `sdk-cli` for
+`--print`. Scout also sets `OPENSCOUT_PERMISSION_DIALOG=none` on the headless
+Claude sessions it launches. `cli` wins over that mark, because a terminal opened
+inside a Scout session inherits it.
+
+| What happens | With a dialog | Without a dialog |
+| --- | --- | --- |
+| The open fails or takes longer than 3 seconds | Hands back | Asks again with the same key |
+| The policy reviewer is slow | Can outlast the open | The hook already has its request id; the review settles it later |
+| The policy reviewer fails | Continues under the policy | Holds for the operator (`heldBy: "reviewer"`) |
+| The breaker is open for the session | Hands back | Holds for the operator (`heldBy: "breaker"`); no automatic approval |
+| No session record, or a restarted runtime | Hands back unless the session still reads as waiting | Opens a new request |
+| The call is larger than the runtime accepts (64 KB) | Hands back | Sends it shortened and holds it for the operator (`heldBy: "size"`) |
+| The runtime cannot be reached for 10 minutes | Hands back | Denies with the reason |
+| The request card cannot be written | Hands back | Denies with the reason |
+| Nobody answers in 7 days | Claude Code ends the hook | Denies a minute before that |
+
+No failure allows a call. The denial tells the agent what happened and to name
+the refused call in its hand-back. A rule's or Scout's refusal posts one line to
+the operator in the system channel with a quiet push. Every refusal is kept on
+the flight as `metadata.permissionRefusals`, which `scout flight`, `scout wait`
+and the MCP lookups print, and in the permission record. A refusal nobody decided
+has `list: "scout"` there.
+
+A hook that cannot reach the runtime leaves its refusal as a note in
+`hooks/permission-refusals` under the runtime directory. The runtime reports the
+notes when it starts, then every 30 seconds.
 
 Automatic approvals, including the first of a kind, stay in history without
 a phone alert. A countdown can still be held. If the grant no longer applies

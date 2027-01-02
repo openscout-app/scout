@@ -10,6 +10,7 @@ import { transportPrincipal } from "../transport-principal.js";
 import { AgentRosterCursorError, AgentRosterTooLarge, readAgentRoster } from "./agent-roster.js";
 import { ChatSummaries, ChatSummaryTooLarge } from "./chat-summary.js";
 import { HeadFeed } from "./head-feed.js";
+import { installAuxiliaryHeads, readAuxiliaryHead, type AuxiliaryHead } from "./auxiliary-head.js";
 import { LiveSet } from "./live-set.js";
 import {
   chatSurface, digest, inboxSurface, rowBase, versioned, workSurface,
@@ -138,12 +139,20 @@ export class CoordinationReads {
   private readonly live: LiveSet;
   private readonly summaries: ChatSummaries;
   private readonly heads: HeadFeed;
+  private readonly auxiliary: HeadFeed<AuxiliaryHead>;
   private readonly beats = new Set<Beat>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private pulsing = false;
 
   constructor(private readonly input: Inputs, private readonly now = Date.now) {
     installJournal(input);
+    installAuxiliaryHeads(input);
+    // Match the previous 15 s reconciliation for silent writes. The server
+    // samples only two counters and, after work cutover, the primary head.
+    this.auxiliary = new HeadFeed<AuxiliaryHead>(
+      changed => input.subscribe?.(changed, "auxiliary") ?? (() => {}),
+      () => readAuxiliaryHead(input, this.epoch), now, 15_000,
+    );
     this.live = new LiveSet(input);
     this.summaries = new ChatSummaries(input.reader);
     this.heads = new HeadFeed(input.subscribe, (prior) => {
@@ -386,10 +395,11 @@ export class CoordinationReads {
       }
       // Local, whole-head observations are complete replacements. Filtered
       // subscribers use the resumable changes stream and its scoped cursors.
-      if (path === "head" && url.searchParams.get("live") === "1") {
+      const live = url.searchParams.get("live");
+      if (path === "head" && (live === "1" || live === "auxiliary")) {
         if (url.searchParams.size !== 1) throw new ReadError(400, "invalid_filter");
         if (restricted()) throw new ReadError(403, "access_revoked");
-        return this.heads.open(res, restricted);
+        return (live === "auxiliary" ? this.auxiliary : this.heads).open(res, restricted);
       }
       const params = query(path, url.searchParams);
       const scopeFilters = Object.fromEntries(Object.entries(params).filter(([k]) => scopes.includes(k)));

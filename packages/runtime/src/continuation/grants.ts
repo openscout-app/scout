@@ -21,6 +21,15 @@
  *
  * `permissions` holds rules in Claude Code's `Tool(pattern)` syntax (see
  * `rules.ts`). A project grant may carry its own `permissions` lists too.
+ *
+ * `projectRules` holds the rules saved for one project, by its main checkout:
+ *   "projectRules": { "/work/app": { "allow": ["Bash(make preview)"] } }
+ * They set no level, so saving one never changes what the mode decides.
+ *
+ * A linked worktree takes its repository's grant and rules, wherever it is on
+ * disk, once git's own records confirm it (see `git-checkout.ts`). The main
+ * checkout is only where they are looked up. What they allow stays inside the
+ * worktree.
  */
 
 import { parsePermissionSignalSettings, type PermissionSignalSettings } from "./signals.js";
@@ -46,18 +55,23 @@ import { gzipSync } from "node:zlib";
 import { homedir } from "node:os";
 import { redactSecrets } from "./redact.js";
 import { createHash } from "node:crypto";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { normalizeContinuationLevel, type ContinuationLevel } from "./policy.js";
+import { continuationLevelRank, normalizeContinuationLevel, type ContinuationLevel } from "./policy.js";
 import { parseChainGrants, type ChainGrant } from "./chain-grants.js";
 import {
+  PERMISSION_LISTS,
   normalizePermissionMode,
   parsePermissionRuleList,
   permissionScope,
+  safeSingleCommandWords,
+  type PermissionCall,
   type PermissionMode,
   type PermissionRuleScope,
   type PermissionRuleSet,
 } from "./rules.js";
+import { absolutePath, broadRoot } from "./shell.js";
+import { canonicalPath, resolveGitCheckout } from "../git-checkout.js";
 import { resolveOpenScoutHome } from "../support-paths.js";
 import { formatProcessClaimLine, isProcessClaimOwnedBy } from "../process-identity.js";
 
@@ -76,8 +90,12 @@ export type ContinuationPolicyFile = {
   /** Lets the cheap model read live dialogs on granted panes. Default false. */
   allowModel: boolean;
   grants: ContinuationGrant[];
-  /** Exact working roots with additional allow rules, independent of execution grants. */
-  projectAllows?: Record<string, string[]>;
+  /**
+   * Rules saved for a project, by its main checkout, or by folder outside git.
+   * Independent of grants: they never set a level. Reads the older
+   * `projectAllows` (allow rules by exact folder) as well.
+   */
+  projectRules?: Record<string, Partial<PermissionRuleSet>>;
   /** The file's own rule lists. A list left out takes the built-in default. */
   permissions?: Partial<PermissionRuleSet>;
   /** The mode outside every grant. Only an explicit `auto` changes `default`. */
@@ -118,6 +136,8 @@ export type ResolvedContinuationGrant = {
   level: ContinuationLevel;
   /** Human-readable pointer at the grant that applied, or `default`. */
   source: string;
+  /** Set when a linked worktree takes its repository's grant: the one folder the level reaches. */
+  worktree?: string;
 };
 
 const EMPTY_POLICY: ContinuationPolicyFile = { allowModel: false, grants: [] };
@@ -163,13 +183,7 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
       grants.push({ scope: "session", herdrSession, paneId, level });
     }
   }
-  const projectAllows: Record<string, string[]> = {};
-  if (record.projectAllows && typeof record.projectAllows === "object" && !Array.isArray(record.projectAllows)) {
-    for (const [path, values] of Object.entries(record.projectAllows)) {
-      const rules = parsePermissionRuleList(values);
-      if (isAbsolute(path) && resolve(path) !== sep && rules?.length) projectAllows[resolve(path)] = rules;
-    }
-  }
+  const projectRules = parseProjectRules(record);
   const permissions = parsePermissionLists(record.permissions);
   const signals = parsePermissionSignalSettings(record.signals);
   const chains = parseChainGrants(record.chains);
@@ -194,7 +208,7 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
   return {
     allowModel: record.allowModel === true,
     grants,
-    ...(Object.keys(projectAllows).length ? { projectAllows } : {}),
+    ...(Object.keys(projectRules).length ? { projectRules } : {}),
     ...(permissions ? { permissions } : {}),
     ...(defaultMode ? { defaultMode } : {}),
     ...(autoApplyDelayMs !== undefined ? { autoApplyDelayMs } : {}),
@@ -226,29 +240,236 @@ function parsePermissionLists(raw: unknown): Partial<PermissionRuleSet> | undefi
   return Object.keys(lists).length ? lists : undefined;
 }
 
+/** `projectRules`, with the older allow-only `projectAllows` read into the same lists. */
+function parseProjectRules(record: Record<string, unknown>): Record<string, Partial<PermissionRuleSet>> {
+  const rules: Record<string, Partial<PermissionRuleSet>> = {};
+  const add = (path: string, lists: Partial<PermissionRuleSet> | undefined) => {
+    if (!lists || !isAbsolute(path) || resolve(path) === sep) return;
+    const merged = { ...rules[resolve(path)] };
+    for (const list of PERMISSION_LISTS) {
+      if (lists[list]?.length) merged[list] = [...new Set([...(merged[list] ?? []), ...lists[list]])];
+    }
+    if (Object.keys(merged).length) rules[resolve(path)] = merged;
+  };
+  const entries = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : [];
+  for (const [path, lists] of entries(record.projectRules)) add(path, parsePermissionLists(lists));
+  for (const [path, allow] of entries(record.projectAllows)) add(path, parsePermissionLists({ allow }));
+  return rules;
+}
+
+/* ── which folders a grant or a rule covers ────────────────────────────── */
+
+/** A folder or file, and the same place in the main checkout when it is in a verified linked worktree. */
+type Place = { path: string; real: string; worktree?: { root: string; repoRoot: string; mapped: string } };
+
+function placeOf(path: string): Place {
+  const real = canonicalPath(path);
+  const checkout = resolveGitCheckout(real);
+  // A repository at the home folder or above would hand every project under it to the worktree.
+  if (!checkout?.linked || broadRoot(checkout.repoRoot)) return { path: resolve(path), real };
+  const { root, repoRoot } = checkout;
+  return { path: resolve(path), real, worktree: { root, repoRoot, mapped: join(repoRoot, relative(root, real)) } };
+}
+
+/**
+ * How a grant's or a rule's folder covers a place. The higher tier wins, then
+ * the deeper folder:
+ *
+ *   4  the checkout itself, a folder in it, or any folder outside a worktree
+ *   3  the same subfolder in the main checkout
+ *   2  the main checkout
+ *   1  a broad folder the worktree sits in
+ *   0  a broad folder only the main checkout sits in: its deny and ask rules follow, nothing else
+ */
+type Claim = {
+  tier: 0 | 1 | 2 | 3 | 4;
+  depth: number;
+  /** True when only the main checkout, not the folder itself, covers the place. */
+  inherited: boolean;
+};
+
+/** Real paths of the folders a policy names, kept for as long as that policy object is. */
+const realFolders = new WeakMap<ContinuationPolicyFile, Map<string, string>>();
+
+function realFolder(policy: ContinuationPolicyFile, folder: string): string {
+  let known = realFolders.get(policy);
+  if (!known) realFolders.set(policy, known = new Map());
+  let real = known.get(folder);
+  if (real === undefined) known.set(folder, real = canonicalPath(folder));
+  return real;
+}
+
+function claimOf(policy: ContinuationPolicyFile, folder: string, place: Place): Claim | null {
+  const real = realFolder(policy, folder);
+  const depth = real.length;
+  const direct = within(place.path, folder) || within(place.real, real);
+  const { worktree } = place;
+  if (!worktree || (direct && within(real, worktree.root))) return direct ? { tier: 4, depth, inherited: false } : null;
+  if (within(real, worktree.repoRoot)) {
+    if (real !== worktree.repoRoot && within(worktree.mapped, real)) return { tier: 3, depth, inherited: !direct };
+    if (direct || real === worktree.repoRoot) return { tier: 2, depth, inherited: !direct };
+  }
+  if (direct) return { tier: 1, depth, inherited: false };
+  return within(worktree.repoRoot, real) ? { tier: 0, depth, inherited: true } : null;
+}
+
+const moreSpecific = (left: Claim, right: Claim): boolean =>
+  left.tier !== right.tier ? left.tier > right.tier : left.depth > right.depth;
+
+/**
+ * The folder a project's rules are kept under: the main checkout for a
+ * verified linked worktree, the checkout's own root otherwise, and the folder
+ * itself outside git. Never the home folder or one above it.
+ */
+export function projectRuleRoot(project: string): string {
+  const checkout = resolveGitCheckout(project);
+  return [checkout?.repoRoot, checkout?.root].find((root) => root && !broadRoot(root)) ?? resolve(project);
+}
+
+/** True when rules kept under `folder` apply to calls in `directory`, directly or through its repository. */
+export function projectRulesCover(policy: ContinuationPolicyFile, folder: string, directory: string): boolean {
+  return (claimOf(policy, folder, placeOf(directory))?.tier ?? 0) > 0;
+}
+
+/**
+ * The grants and rules for folders strictly inside `directory`, with the same
+ * subfolders of the main checkout when `directory` is in a linked worktree.
+ */
+export function projectScopesInside(
+  policy: ContinuationPolicyFile,
+  directory: string,
+): Array<{ level?: ContinuationLevel; permissions?: Partial<PermissionRuleSet> }> {
+  const place = placeOf(directory);
+  const inside = (folder: string) => {
+    const real = realFolder(policy, folder);
+    return [[resolve(folder), place.path], [real, place.real], [real, place.worktree?.mapped]]
+      .some(([path, base]) => base !== undefined && path !== base && within(path!, base));
+  };
+  return [
+    ...policy.grants.flatMap((grant) => grant.scope === "project" && inside(grant.path) ? [{ level: grant.level, permissions: grant.permissions }] : []),
+    ...Object.entries(policy.projectRules ?? {}).flatMap(([folder, permissions]) => inside(folder) ? [{ permissions }] : []),
+  ];
+}
+
+/**
+ * True when every path the call names is inside `folder`, symlinks followed.
+ * What a repository's grant or allow rule lets a worktree do stops here, so an
+ * agent in the worktree never writes to the main checkout on its strength. A
+ * command that is not one plain command is never known to stay inside.
+ */
+export function callStaysInside(call: PermissionCall, folder: string): boolean {
+  const base = canonicalPath(folder);
+  const inside = (path: string) => !path.split("/").includes("..")
+    && !/^~[^/]/.test(path)
+    && within(canonicalPath(absolutePath(path, call.root)), base);
+  if (!within(canonicalPath(call.root), base)) return false;
+  if (call.tool === "Read" || call.tool === "Edit" || call.tool === "Write") return Boolean(call.path) && inside(call.path!);
+  if (call.tool !== "Bash") return true;
+  const words = safeSingleCommandWords(call.command);
+  if (!words) return false;
+  return words.every((word, index) => {
+    // The program itself may sit behind a link, as in a shared `node_modules/.bin`.
+    if (index === 0 && /^[\w.-][\w./-]*$/.test(word) && !word.includes("..")) return true;
+    const text = word.replace(/\bhttps?:\/\/\S+/giu, "");
+    if (/\bfile:/i.test(text)) return false;
+    // A quoted word can hold a whole script, and a flag its value: read each path-like piece.
+    return text.split(/[\s=@:,;'"`()[\]{}<>|&]+/).filter(Boolean).every((piece) => {
+      if (!piece.startsWith("-")) return inside(piece);
+      const path = piece.search(/[~/]|\.\./);
+      return (path < 0 || inside(piece.slice(path))) && (/^-[A-Za-z]./.test(piece) ? inside(piece.slice(2)) : true);
+    });
+  });
+}
+
 /**
  * The rule scopes for a call under the grant that `resolveContinuationGrant`
- * picked: the grant's own lists (for a project grant), then the file's.
+ * picked.
+ *
+ * Deny and ask rules add up: every scope that covers any of `folders`, or the
+ * file the call touches, counts. Allow rules are narrower. The picked grant's
+ * own count, and a project's count when it covers every one of `folders` and
+ * no narrower grant has its say. An allow rule a worktree takes from its
+ * repository also needs the call to stay inside the worktree.
+ *
  * Built-in allow labels join only when the mode is `auto`.
  */
 export function continuationPermissionScopes(
   policy: ContinuationPolicyFile,
   grantSource: string,
   mode: PermissionMode,
-  root?: string,
+  folders: string | readonly string[] = [],
+  call?: PermissionCall,
 ): PermissionRuleScope[] {
+  const places = [...new Set(typeof folders === "string" ? [folders] : folders)].filter((folder) => isAbsolute(folder)).map(placeOf);
+  const file = call && (call.tool === "Read" || call.tool === "Edit" || call.tool === "Write") && call.path
+    ? placeOf(absolutePath(call.path, call.root)) : undefined;
+  const claimsOn = (folder: string) => places.map((place) => claimOf(policy, folder, place));
+
+  // Every folder the call runs in is the same worktree, and the call stays inside it.
+  const worktree = places[0]?.worktree?.root;
+  let contained: boolean | undefined;
+  const staysInWorktree = () => contained ??= worktree !== undefined && call !== undefined
+    && places.every((place) => place.worktree?.root === worktree) && callStaysInside(call, worktree);
+  const inherits = (claims: ReadonlyArray<Claim | null>) => claims.some((claim) => claim?.inherited);
+
+  const isProject = (grant: ContinuationGrant): grant is ProjectGrant => grant.scope === "project";
+  const picked = policy.grants.filter(isProject).find((grant) => `project:${grant.path}` === grantSource);
+  const pickedClaims = picked ? claimsOn(picked.path) : [];
+  const ruleAllows = (folder: string, claims: ReadonlyArray<Claim | null>) => grantSource !== "conflict" && claims.length > 0
+    && claims.every((claim, index) => {
+      if (!claim || claim.tier === 0) return false;
+      // A symlink in the project that leads out of it does not carry the project's allow rules along.
+      if (!claim.inherited && !within(places[index]!.real, realFolder(policy, folder))) return false;
+      const narrower = pickedClaims[index];
+      return !narrower || !moreSpecific(narrower, claim);
+    })
+    // An agent in a worktree is held to it by any rule that is not the worktree's own.
+    && (inherits(claims) || (worktree !== undefined && claims.some((claim) => claim!.tier < 4)) ? staysInWorktree() : true);
+
+  const sources = [
+    ...Object.entries(policy.projectRules ?? {}).map(([folder, lists]) => ({ folder, lists, order: 0 })),
+    ...policy.grants.filter(isProject).map((grant) => ({ folder: grant.path, lists: grant.permissions ?? {}, order: grant === picked ? 1 : 2 })),
+  ].map((source) => {
+    const claims = claimsOn(source.folder);
+    const fileClaim = file ? claimOf(policy, source.folder, file) : null;
+    const best = [...claims, fileClaim].reduce((top, claim) => claim && (!top || moreSpecific(claim, top)) ? claim : top, null);
+    return { ...source, claims, best };
+  }).filter((source) => source.best || source.order === 1)
+    .sort((left, right) => left.order - right.order
+      || (left.best && right.best ? right.best.tier - left.best.tier || right.best.depth - left.best.depth : 0));
+
+  const none = { deny: false, ask: false, allow: false };
   const scopes: PermissionRuleScope[] = [];
-  const exactRoot = root && isAbsolute(root) ? resolve(root) : undefined;
-  const allows = exactRoot && grantSource !== "conflict" ? policy.projectAllows?.[exactRoot] : undefined;
-  if (allows) scopes.push(permissionScope(`project:${exactRoot}`, { allow: allows }, { deny: false, ask: false, allow: false }));
-  const project = grantSource.startsWith("project:")
-    ? policy.grants.find((grant) => grant.scope === "project" && `project:${grant.path}` === grantSource)
-    : undefined;
-  if (project?.scope === "project" && project.permissions) {
-    scopes.push(permissionScope(grantSource, project.permissions, { deny: false, ask: false, allow: false }));
+  for (const { folder, lists, order, claims } of sources) {
+    const name = `project:${folder}`;
+    const locate = locateFrom(policy, folder);
+    if (lists.ask?.length || lists.deny?.length) {
+      scopes.push({ ...permissionScope(name, { ask: lists.ask ?? [], deny: lists.deny ?? [] }, none), locate });
+    }
+    const allows = order === 0 ? ruleAllows(folder, claims) : order === 1 && (!inherits(claims) || staysInWorktree());
+    if (!lists.allow?.length || !allows) continue;
+    // A grant on the folder itself keeps reading relative allow patterns from the call's own directory.
+    scopes.push({ ...permissionScope(name, { allow: lists.allow }, none), ...(order === 1 && !inherits(claims) ? {} : { locate }) });
   }
   scopes.push(permissionScope("policy", policy.permissions, { deny: true, ask: true, allow: mode === "auto" }));
   return scopes;
+}
+
+/** Names a path as `folder` would: a worktree's `src/a.ts` is also the main checkout's `src/a.ts`. */
+function locateFrom(policy: ContinuationPolicyFile, folder: string): NonNullable<PermissionRuleScope["locate"]> {
+  const known = new Map<string, { paths: string[]; root: string }>();
+  return (path, cwd) => {
+    const absolute = absolutePath(path, cwd);
+    let located = known.get(absolute);
+    if (!located) {
+      const root = realFolder(policy, folder);
+      const { real, worktree } = placeOf(absolute);
+      const viaRepo = worktree && !within(root, worktree.root) && (within(root, worktree.repoRoot) || within(worktree.repoRoot, root));
+      located = { root, paths: [...new Set([absolute, real, ...(viaRepo ? [worktree.mapped] : [])])] };
+      known.set(absolute, located);
+    }
+    return located;
+  };
 }
 
 /** Read the operator's policy file. Missing or unreadable means no grants. */
@@ -266,15 +487,24 @@ function within(directory: string, root: string): boolean {
   return target === root || target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
 
+type ProjectGrant = Extract<ContinuationGrant, { scope: "project" }>;
+type GrantMatch = { grant: ProjectGrant; worktree?: string };
+
 /**
  * The level for one pane. A session grant (exact Herdr session + pane) wins
  * over a project grant. A project grant applies only when every working
  * directory Herdr reports for the pane is inside the project; a pane with no
  * directory never matches a project. No match is `ask`.
+ *
+ * In a linked worktree, a grant on the worktree wins over its repository's
+ * grant, and that one over a grant on a broad folder around the worktree.
+ * Directories that are not all in one worktree get what the folder grants
+ * alone say; a repository's grant can then only make that stricter.
  */
 export function resolveContinuationGrant(
   policy: ContinuationPolicyFile,
   pane: ContinuationPaneScope,
+  options: { inherit?: boolean } = {},
 ): ResolvedContinuationGrant {
   const paneIds = new Set([pane.paneId, pane.terminalId].filter((value): value is string => Boolean(value)));
   const session = policy.grants.find((grant) =>
@@ -285,33 +515,55 @@ export function resolveContinuationGrant(
     return { level: session.level, source: `session:${pane.herdrSession}:${(session as { paneId: string }).paneId}` };
   }
 
-  const directories = [pane.cwd, pane.foregroundCwd]
+  const directories = [...new Set([pane.cwd, pane.foregroundCwd]
     .map((value) => value?.trim())
-    .filter((value): value is string => Boolean(value && isAbsolute(value)));
+    .filter((value): value is string => Boolean(value && isAbsolute(value))))];
   if (directories.length === 0) return { level: "ask", source: "default" };
 
-  // Each directory resolves to its own deepest project grant. They must all
-  // land on the same grant; a pane straddling scopes (or one directory with
-  // no grant) is `ask`, so a narrower grant is never skipped.
-  const resolved = directories.map((directory) => deepestProjectGrant(policy, directory));
-  const first = resolved[0] ?? null;
-  if (!first || resolved.some((grant) => grant !== first)) {
-    return { level: "ask", source: resolved.some(Boolean) ? "conflict" : "default" };
-  }
-  return { level: first.level, source: `project:${first.path}` };
+  const byFolder = sharedGrant(directories.map((directory) => deepestProjectGrant(policy, directory)));
+  if (options.inherit === false || !policy.grants.some((grant) => grant.scope === "project")) return byFolder;
+  const places = directories.map(placeOf);
+  if (!places.some((place) => place.worktree)) return byFolder;
+  const matches = places.map((place) => place.worktree ? worktreeGrant(policy, place) : deepestProjectGrant(policy, place.path));
+  const shared = sharedGrant(matches);
+  if (shared.source.startsWith("project:")) return shared;
+  const stricter = matches.some((match) => match?.worktree
+    && (match.grant.level === "ask" || continuationLevelRank(match.grant.level) < continuationLevelRank(byFolder.level)));
+  return stricter ? { level: "ask", source: "conflict" } : byFolder;
 }
 
-function deepestProjectGrant(
-  policy: ContinuationPolicyFile,
-  directory: string,
-): Extract<ContinuationGrant, { scope: "project" }> | null {
-  let best: Extract<ContinuationGrant, { scope: "project" }> | null = null;
+/**
+ * Each directory resolves to its own grant. They must all land on the same
+ * one; a pane straddling scopes (or one directory with no grant) is `ask`, so
+ * a narrower grant is never skipped.
+ */
+function sharedGrant(matches: ReadonlyArray<GrantMatch | null>): ResolvedContinuationGrant {
+  const first = matches[0] ?? null;
+  if (!first || matches.some((match) => match?.grant !== first.grant || match.worktree !== first.worktree)) {
+    return { level: "ask", source: matches.some(Boolean) ? "conflict" : "default" };
+  }
+  return { level: first.grant.level, source: `project:${first.grant.path}`, ...(first.worktree ? { worktree: first.worktree } : {}) };
+}
+
+function deepestProjectGrant(policy: ContinuationPolicyFile, directory: string): GrantMatch | null {
+  let best: ProjectGrant | null = null;
   for (const grant of policy.grants) {
     if (grant.scope !== "project") continue;
     if (!within(directory, grant.path)) continue;
     if (!best || grant.path.length > best.path.length) best = grant;
   }
-  return best;
+  return best && { grant: best };
+}
+
+/** The most specific grant for a place in a linked worktree, its repository's included. */
+function worktreeGrant(policy: ContinuationPolicyFile, place: Place): GrantMatch | null {
+  let best: { grant: ProjectGrant; claim: Claim } | null = null;
+  for (const grant of policy.grants) {
+    if (grant.scope !== "project") continue;
+    const claim = claimOf(policy, grant.path, place);
+    if (claim && claim.tier > 0 && (!best || moreSpecific(claim, best.claim))) best = { grant, claim };
+  }
+  return best && { grant: best.grant, ...(best.claim.inherited ? { worktree: place.worktree!.root } : {}) };
 }
 
 export type ContinuationAuditClassifier = {
@@ -341,7 +593,7 @@ export type ContinuationAuditEntry = {
   via?: string;
   /** The rule, mode, operator answer or explicit absence of a verdict. */
   rule?: string;
-  /** allow, ask, deny, mode, operator or unassessed. */
+  /** allow, ask, deny, mode, operator, unassessed, or scout for a call refused because nobody could decide it. */
   list?: string;
   /** Where the rule is defined: `policy` or `project:<path>`. */
   ruleScope?: string;

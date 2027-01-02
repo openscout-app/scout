@@ -20,6 +20,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, ren
 import { gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
 
+import { canonicalPath } from "../git-checkout.js";
+
 import {
   clearClassifierCredential,
   classifierCredentialsPath,
@@ -38,6 +40,8 @@ import {
   MAX_AUTO_APPLY_DELAY_MS,
   MIN_AUTO_APPLY_DELAY_MS,
   normalizeAutoApplyDelayMs,
+  projectRuleRoot,
+  projectRulesCover,
   resolveContinuationGrant,
   rolledContinuationAuditFiles,
   type ContinuationAuditClassifier,
@@ -450,7 +454,38 @@ export type PermissionRulesView = {
     mode: PermissionMode;
     lists: Record<PermissionList, Array<{ rule: string; builtin: boolean }>>;
   }>;
+  /** Grants worth a second look. Scout never changes one on its own. */
+  diagnostics: PermissionRulesDiagnostic[];
 };
+
+/**
+ * A project grant at `ask`. It stops every automatic approval in that project,
+ * Turbo's included. Saving a project rule used to create one by accident, and
+ * the file does not say which ones the operator meant.
+ */
+export type PermissionRulesDiagnostic = {
+  kind: "ask-grant";
+  scope: string;
+  message: string;
+  /** The one edit that lifts it and keeps its rules. */
+  fix: string;
+};
+
+function askGrantDiagnostics(policy: ContinuationPolicyFile, path: string): PermissionRulesDiagnostic[] {
+  return policy.grants.flatMap((grant) => {
+    if (grant.scope !== "project" || grant.level !== "ask") return [];
+    const hasRules = PERMISSION_LISTS.some((list) => grant.permissions?.[list]?.length);
+    return [{
+      kind: "ask-grant" as const,
+      scope: `project:${grant.path}`,
+      message: `This project and its linked worktrees ask for everything no rule allows${policy.defaultMode === "auto" ? ", even though Turbo is on" : ""}.`
+        + (hasRules ? " Saving a project rule used to add a grant like this one." : ""),
+      fix: `If you did not mean that, edit ${path}: ${hasRules
+        ? `move this grant's "permissions" to "projectRules"[${JSON.stringify(grant.path)}] and delete the grant.`
+        : `delete the "ask" grant for ${grant.path}.`}`,
+    }];
+  });
+}
 
 /** What the watcher may answer: each scope's lists, with the built-in defaults marked. */
 export function permissionRulesView(policy = loadContinuationPolicy(), path = continuationPolicyPath()): PermissionRulesView {
@@ -465,12 +500,14 @@ export function permissionRulesView(policy = loadContinuationPolicy(), path = co
     if (grant.scope !== "project") continue;
     describe(`project:${grant.path}`, grant.level === "ask" ? "default" : "auto", false, grant.permissions, false);
   }
-  for (const [root, rules] of Object.entries(policy.projectAllows ?? {})) {
+  for (const [root, rules] of Object.entries(policy.projectRules ?? {})) {
     const existing = scopes.find(entry => entry.scope === `project:${root}`);
-    if (existing) {
-      for (const rule of rules) if (!existing.lists.allow.some(item => item.rule === rule)) existing.lists.allow.push({ rule, builtin: false });
-    } else {
-      describe(`project:${root}`, policy.defaultMode ?? "default", false, { allow: rules }, false);
+    if (!existing) {
+      describe(`project:${root}`, policy.defaultMode ?? "default", false, rules, false);
+      continue;
+    }
+    for (const list of PERMISSION_LISTS) {
+      for (const rule of rules[list] ?? []) if (!existing.lists[list].some(item => item.rule === rule)) existing.lists[list].push({ rule, builtin: false });
     }
   }
   describe("policy", policy.defaultMode ?? "default", true, policy.permissions, true);
@@ -479,6 +516,7 @@ export function permissionRulesView(policy = loadContinuationPolicy(), path = co
     defaultMode: policy.defaultMode ?? "default",
     precedence: "Deny beats ask, and ask beats allow. Anything no rule covers goes to the mode.",
     scopes,
+    diagnostics: askGrantDiagnostics(policy, path),
   };
 }
 
@@ -511,21 +549,33 @@ export function dryRunPermissionRule(
   auditPath = continuationAuditPath(),
 ): PermissionRuleDryRun {
   const { list, rule, project } = validateRuleInput(input);
-  const scope = project ? `project:${project}` : "policy";
-  const candidate = permissionScope(scope, { [list]: [rule] }, { deny: false, ask: false, allow: false });
+  const root = project && projectRuleRoot(project);
+  const scope = root ? `project:${root}` : "policy";
+  // A project rule is read the way a saved one is, so the preview covers the same subfolders and worktrees.
+  const saved: ContinuationPolicyFile = { allowModel: false, grants: [], ...(root ? { projectRules: { [root]: { [list]: [rule] } } } : {}) };
+  const covered = new Map<string, boolean>();
+  const covers = (directory: string) => {
+    let known = covered.get(directory);
+    if (known === undefined) covered.set(directory, known = !root || projectRulesCover(saved, root, directory));
+    return known;
+  };
+  const candidateFor = (call: PermissionCall) => root
+    ? continuationPermissionScopes(saved, "default", "default", call.root, call).filter((entry) => entry.scope === scope)
+    : [permissionScope(scope, { [list]: [rule] }, { deny: false, ask: false, allow: false })];
   const matches: PermissionRuleDryRun["matches"] = [];
   let total = 0;
   for (const row of readPermissionLog({ since: input.since ?? 0, limit: 5000 }, auditPath)) {
     const call = rowCall(row);
     if (!call) continue;
-    if (project && !within(call.root, project)) continue;
-    if (!matchPermissionRules([candidate], call)) continue;
+    if (!covers(call.root)) continue;
+    const candidate = candidateFor(call);
+    if (!matchPermissionRules(candidate, call)) continue;
     total++;
     if (matches.length >= (input.limit ?? 50)) continue;
     const resolved = resolveContinuationGrant(policy, { herdrSession: "", paneId: "", cwd: call.root, foregroundCwd: call.root });
     const mode: PermissionMode = resolved.level === "ask" ? "default" : "auto";
     // The new rule joins the existing ones; whatever then decides the call is the answer.
-    const decided = matchPermissionRules([candidate, ...continuationPermissionScopes(policy, resolved.source, mode, call.root)], call);
+    const decided = matchPermissionRules([...candidate, ...continuationPermissionScopes(policy, resolved.source, mode, call.root, call)], call);
     const ours = decided !== null && decided.scope === scope && decided.list === list && decided.rule === rule && !decided.builtin;
     const winner = !ours && decided && !(decided.list === "allow" && decided.builtin) ? decided : null;
     matches.push({
@@ -541,7 +591,7 @@ export function dryRunPermissionRule(
 
 /** `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`. */
 function ruleLabel(list: string, rule: string, overrides?: string[]): string {
-  if (list === "mode" || list === "operator" || list === "unassessed" || list === "deputy") return rule;
+  if (list === "mode" || list === "operator" || list === "unassessed" || list === "deputy" || list === "scout") return rule;
   return overrides?.length ? `${list} ${rule} (overrides default deny ${overrides.join(", ")})` : `${list} ${rule}`;
 }
 
@@ -571,49 +621,64 @@ function validateRuleInput(input: { list: unknown; rule: unknown; project?: unkn
 /**
  * Appends one rule to the operator's policy file and returns the dry run for
  * it. A top-level list the file did not name yet starts from its built-in
- * default, so adding one rule never drops the others. A project rule goes on
- * that project's grant; a project with no grant gets one at `ask`, which
- * changes nothing but the rule.
+ * default, so adding one rule never drops the others. A project rule goes in
+ * `projectRules` under the project's main checkout (see `projectRuleRoot`).
+ * Grants are never added or changed, so the project keeps its level and Turbo.
  */
 export function appendPermissionRule(
-  input: { list: PermissionList; rule: string; project?: string; preserveGrant?: boolean },
+  input: { list: PermissionList; rule: string; project?: string },
   path = continuationPolicyPath(),
   auditPath = continuationAuditPath(),
 ): { added: boolean; dryRun: PermissionRuleDryRun } {
   const { list, rule, project } = validateRuleInput(input);
   const raw = readPolicyForWrite(path);
   let target: Record<string, unknown>;
-  let key: string = list;
-  if (project && input.preserveGrant && list === "allow") {
-    if (raw.projectAllows === undefined) raw.projectAllows = {};
-    if (!raw.projectAllows || typeof raw.projectAllows !== "object" || Array.isArray(raw.projectAllows)) throw new PermissionRuleError("Invalid project allow rules");
-    target = raw.projectAllows as Record<string, unknown>;
-    key = project;
-  } else if (project) {
-    const grants = Array.isArray(raw.grants) ? raw.grants as Array<Record<string, unknown>> : [];
-    let grant = grants.find((entry) => entry?.scope === "project" && typeof entry.path === "string" && resolve(entry.path) === project);
-    if (!grant) {
-      grant = { scope: "project", path: project, level: "ask" };
-      grants.push(grant);
-    }
-    raw.grants = grants;
-    grant.permissions = grant.permissions && typeof grant.permissions === "object" && !Array.isArray(grant.permissions) ? grant.permissions : {};
-    target = grant.permissions as Record<string, unknown>;
+  let legacy: readonly string[] = [];
+  if (project) {
+    const root = projectRuleRoot(project);
+    target = projectRuleLists(raw, root);
+    if (list === "allow") legacy = legacyProjectAllows(raw, root);
   } else {
     raw.permissions = raw.permissions && typeof raw.permissions === "object" && !Array.isArray(raw.permissions) ? raw.permissions : {};
     target = raw.permissions as Record<string, unknown>;
     // Deny and ask defaults stay when the first rule of that list is written.
     if (!Array.isArray(target[list]) && list !== "allow") target[list] = [...DEFAULT_PERMISSION_RULES[list]];
   }
-  const current = Array.isArray(target[key]) ? target[key] as unknown[] : [];
-  const added = !current.includes(rule);
+  const current = Array.isArray(target[list]) ? target[list] as unknown[] : [];
+  const added = !current.includes(rule) && !legacy.includes(rule);
   if (added) {
     const updated = [...current, rule];
     if (!parsePermissionRuleList(updated)?.includes(rule)) throw new PermissionRuleError("This rule list is full.");
-    target[key] = updated;
+    target[list] = updated;
+    writePolicyFile(path, raw);
   }
-  writePolicyFile(path, raw);
   return { added, dryRun: dryRunPermissionRule({ list, rule, ...(project ? { project } : {}) }, loadContinuationPolicy(path), auditPath) };
+}
+
+/** The key an object of per-folder entries uses for `root`, however the path is spelled. */
+function folderKey(entries: Record<string, unknown>, root: string): string | undefined {
+  return Object.keys(entries).find((entry) => isAbsolute(entry) && canonicalPath(entry) === canonicalPath(root));
+}
+
+/** The raw rule lists kept for a project, added to the policy document when missing. */
+function projectRuleLists(raw: Record<string, unknown>, root: string): Record<string, unknown> {
+  raw.projectRules ??= {};
+  if (!isRecord(raw.projectRules)) throw new PermissionRuleError("projectRules in the policy file is not an object; fix it by hand first");
+  const key = folderKey(raw.projectRules, root) ?? root;
+  const lists = raw.projectRules[key] ??= {};
+  if (!isRecord(lists)) throw new PermissionRuleError(`projectRules for ${key} is not an object; fix it by hand first`);
+  return lists;
+}
+
+/** Allow rules an older Scout saved for this folder. They still apply, so saving one again adds nothing. */
+function legacyProjectAllows(raw: Record<string, unknown>, root: string): readonly string[] {
+  if (!isRecord(raw.projectAllows)) return [];
+  const key = folderKey(raw.projectAllows, root);
+  return key === undefined ? [] : parsePermissionRuleList(raw.projectAllows[key]) ?? [];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /** Preview or update a global rule without changing other policy keys. */

@@ -1,3 +1,5 @@
+import { __testing as tailTest, tailDiscoveryRevision } from "./tail/service.js";
+import type { DiscoverySnapshot as TailScan } from "./tail/types.js";
 import { MemoryTrim } from "./memory-snapshot.js";
 import { MeshPeerReadError } from "./mesh-peer-read.js";
 import { contractedWork, probe } from "./test-helpers/contracted-work.js";
@@ -1060,6 +1062,42 @@ describe("createBrokerHttpRouter", () => {
       expect(result.response.status).toBe(200);
     }
     expect(calls).toEqual(["list", "set", "import", "resolve"]);
+  });
+
+  test("only the current unfiltered local discovery can carry a revision", async () => {
+    const snapshot: TailScan = {
+      generatedAt: Date.now(), processes: [], transcripts: [],
+      readStatus: { initialized: true, scope: "shallow", sources: [] },
+      totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 0 },
+    };
+    const harness = createHarness({ getTailDiscovery: async () => snapshot });
+    const path = "/v1/tail/discover";
+    const headers = { "x-scout-observe-discovery": "1" };
+    const local = { headers, transportContext: { transport: "loopback" as const } };
+    const probe = async (suffix = "", options: Parameters<typeof requestRouter>[3] = local) => {
+      const { response } = await requestRouter(harness, "GET", path + suffix, options);
+      return new Headers(response.headers).get("X-Scout-Discovery-Revision");
+    };
+    tailTest.installDiscovery(snapshot);
+    try {
+      const first = await probe();
+      expect(first).toBeTruthy();
+      expect(first).toBe(tailDiscoveryRevision());
+      expect(await probe("?scope=hot")).toBeNull();
+      expect(await probe("?force=1")).toBeNull();
+      expect(await probe("?parentChain=0")).toBeNull();
+      expect(await probe("", { transportContext: local.transportContext })).toBeNull();
+      expect(await probe("", { headers, transportContext: { transport: "remote" } })).toBeNull();
+      expect(await probe("", { ...local, headers: { ...headers, "x-openscout-forwarded-node-id": "x" } })).toBeNull();
+      expect(await probe("", { headers, transportContext: { transport: "loopback", peer: true } })).toBeNull();
+      tailTest.installDiscovery({ ...snapshot });
+      expect(tailDiscoveryRevision()).not.toBe(first);
+      expect(await probe()).toBeNull(); // earlier snapshot bearing the same timestamp
+      tailTest.installDiscovery({ ...snapshot, generatedAt: 0 });
+      expect(tailDiscoveryRevision()).toBeNull();
+      tailTest.installDiscovery({ ...snapshot, readStatus: undefined });
+      expect(tailDiscoveryRevision()).toBeNull();
+    } finally { tailTest.resetDiscovery(); }
   });
 
   test("tail discovery can leave out parent chains and narrow to one pid", async () => {
@@ -3015,6 +3053,32 @@ test("permission rules: only the operator reads the record or writes a rule", as
     const operator = await requestRouter(harness, "POST", "/v1/permissions/rules", { body, transportContext: { transport: "loopback", operator: true } as never });
     expect(operator.response.status).toBe(200);
     expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8")).permissions.ask).toContain("Bash(npm publish:*)");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("permission rules: a project rule is saved without a grant, and ask grants are pointed out", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-permission-project-rules-"));
+  try {
+    const permissionFiles = { policyPath: join(dir, "continuation-policy.json"), auditPath: join(dir, "continuation-audit.jsonl") };
+    const original = { version: 1, grants: [{ scope: "project", path: "/work/old", level: "ask" }], permissions: { defaultMode: "auto" } };
+    writeFileSync(permissionFiles.policyPath, JSON.stringify(original));
+    const harness = createHarness({ permissionFiles });
+    const operator = { transportContext: { transport: "loopback", operator: true } as never };
+    for (const list of ["allow", "ask", "deny"]) {
+      const saved = await requestRouter(harness, "POST", "/v1/permissions/rules", { ...operator, body: { list, rule: `Bash(make ${list})`, project: "/work/app" } });
+      expect(saved.response.status).toBe(200);
+      expect(saved.body).toMatchObject({ added: true });
+    }
+    expect(JSON.parse(readFileSync(permissionFiles.policyPath, "utf8"))).toEqual({
+      ...original, projectRules: { "/work/app": { allow: ["Bash(make allow)"], ask: ["Bash(make ask)"], deny: ["Bash(make deny)"] } },
+    });
+    const view = await requestRouter(harness, "GET", "/v1/permissions/rules", operator);
+    expect(view.body).toMatchObject({
+      scopes: expect.arrayContaining([expect.objectContaining({ scope: "project:/work/app", mode: "auto" })]),
+      diagnostics: [{ kind: "ask-grant", scope: "project:/work/old" }],
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
