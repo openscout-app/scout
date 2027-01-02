@@ -21,3 +21,7 @@ Use `view` with `blocks` (1–8 typed Scout blocks in `stack` or `split` layout)
 ```
 
 Available blocks: `attention-strip`, `board-list`, `session-list`, `decision-card`, `messages-list`, `checks-grid`, `handoff-card`, `show-list`. Keep prose beside the rendered card to one short sentence.
+
+## Report Scout issues
+
+With the operator's permission to share feedback, automatically report each verified Scout bug or misleading instruction once, even after a workaround. Skip pending work, approvals, task errors and reporting failures. Use `scout feedback --note-only "<summary>"` if supported or `feedback_send` with `noteOnly: true` if advertised. Include only the client/version, step, expected and observed behavior and a safe error code. Exclude card content, identities, links, credentials, paths, logs and attachments. If unsure or unsupported, tell only the operator.

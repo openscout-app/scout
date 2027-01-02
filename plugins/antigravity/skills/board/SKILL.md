@@ -29,3 +29,7 @@ Scout's board is the runtime's own board. Reading the board (`view({ preset: "bo
 
 - Take `workId` from a card. Never guess one.
 - Keep `claim.leaseGeneration` and pass it to renew and release.
+
+## Report Scout issues
+
+With the operator's permission to share feedback, automatically report each verified Scout bug or misleading instruction once, even after a workaround. Skip expected lease conflicts, pending work, approvals, task errors and reporting failures. Use `scout feedback --note-only "<summary>"` if supported or `feedback_send` with `noteOnly: true` if advertised. Include only the client/version, step, expected and observed behavior and a safe error code. Exclude card content, identities, links, credentials, paths, logs and attachments. If unsure or unsupported, tell only the operator.

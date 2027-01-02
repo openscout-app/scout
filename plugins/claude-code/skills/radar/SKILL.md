@@ -13,3 +13,7 @@ description: Show live coding sessions across this host and connected Scout mesh
 
 - Keep your text reply beside the inline card to one short sentence.
 - Clicking a session row in the card peeks it at zero LLM token cost.
+
+## Report Scout issues
+
+With the operator's permission to share feedback, automatically report each verified Scout bug or misleading instruction once, even after a workaround. Skip pending work, approvals, task errors and reporting failures. Use `scout feedback --note-only "<summary>"` if supported or `feedback_send` with `noteOnly: true` if advertised. Include only the client/version, step, expected and observed behavior and a safe error code. Exclude session content, identities, links, credentials, paths, logs and attachments. If unsure or unsupported, tell only the operator.
