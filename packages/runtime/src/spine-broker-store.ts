@@ -1,6 +1,12 @@
 import { setTimeout as pause } from "node:timers/promises";
 import { registryCountsSql, retiredActorPage, type RegistryCounts } from "./spine/schema.js";
-import { pinRegistry } from "./broker-cold-registry.js";
+import {
+  isActiveCollaborationWithinWarmWindow,
+  isAgedPastRecencyWindow,
+  pinRegistry,
+  resolveBrokerRecencyPolicy,
+  type BrokerRecencyOptions,
+} from "./broker-cold-registry.js";
 import { ColdRegistry, matchingConversations, conversationDirectory } from "./registry.js";
 import { HISTORY_PAGE, SESSION_PAGE, REQUESTER_PAGE } from "./spine/session-index.js";
 import {
@@ -377,7 +383,9 @@ export class SpineBrokerStore {
   }
 
   /** Stream complete routing keys, retaining only active payloads and recent history. */
-  hydrateWorkingSnapshot(): RuntimeRegistrySnapshot {
+  hydrateWorkingSnapshot(options: { now?: number; recency?: BrokerRecencyOptions } = {}): RuntimeRegistrySnapshot {
+    const now = options.now ?? Date.now();
+    const recency = resolveBrokerRecencyPolicy(options.recency);
     const registry = new ColdRegistry({
       actors: ids => this.readRows("actor", ids, row => spineRecordToActorAndAgent(row).actor),
       agents: ids => this.readRows("actor", ids, row => spineRecordToActorAndAgent(row).agent),
@@ -419,8 +427,11 @@ export class SpineBrokerStore {
 
     for (const row of this.collectionPages("conversation")) {
       const conv = spineRecordToConversation(row);
-      if (conv.id) registry.conversations.add(conv, registry.conversations.hot.size < MAX_HYDRATED_CONVERSATIONS
-        || Boolean(conv.metadata?.pinned));
+      if (!conv.id) continue;
+      const updatedAt = Number(conv.metadata?.updatedAt ?? conv.createdAt ?? 0);
+      const isRecentHot = registry.conversations.hot.size < MAX_HYDRATED_CONVERSATIONS
+        && !isAgedPastRecencyWindow(updatedAt, recency.hotWindowMs, now);
+      registry.conversations.add(conv, Boolean(conv.metadata?.pinned) || isRecentHot);
     }
 
     const hydratedInvocationIds = new Set<string>();
@@ -435,10 +446,10 @@ export class SpineBrokerStore {
     }
     for (const row of this.collectionPages("flight", {}, MAX_HYDRATED_RECENT_FLIGHTS)) {
       const flight = spineRecordToFlight(row);
-      if (flight.id && !snapshot.flights[flight.id]) {
-        snapshot.flights[flight.id] = flight;
-        if (flight.invocationId) hydratedInvocationIds.add(flight.invocationId);
-      }
+      if (!flight.id || snapshot.flights[flight.id]) continue;
+      if (isAgedPastRecencyWindow(flight.completedAt ?? flight.startedAt ?? 0, recency.hotWindowMs, now)) continue;
+      snapshot.flights[flight.id] = flight;
+      if (flight.invocationId) hydratedInvocationIds.add(flight.invocationId);
     }
 
     // The runtime indexes the last sibling inserted for each invocation.
@@ -465,13 +476,14 @@ export class SpineBrokerStore {
     }
     for (const row of this.collectionPages("invocation", {}, MAX_HYDRATED_RECENT_INVOCATIONS)) {
       const inv = spineRecordToInvocation(row);
-      if (inv.id && !snapshot.invocations[inv.id]) {
-        snapshot.invocations[inv.id] = inv;
-      }
+      if (!inv.id || snapshot.invocations[inv.id]) continue;
+      if (isAgedPastRecencyWindow(inv.createdAt, recency.hotWindowMs, now)) continue;
+      snapshot.invocations[inv.id] = inv;
     }
 
     if (this.options.aux || this.kernel.reader.readInternal(workMigrationPhase) === "spine_authoritative") {
       const hydrateCollaborationState = (kind: CollaborationRecord["kind"], state: string): void => {
+        const enforceWarmWindow = !(kind === "work_item" && state === "working");
         let afterUpdatedAt: number | undefined;
         let afterId: string | undefined;
         while (true) {
@@ -483,10 +495,19 @@ export class SpineBrokerStore {
             limit: COLLABORATION_HYDRATION_PAGE_SIZE,
           });
           if (page.length === 0) break;
+          let hitWarmBoundary = false;
           for (const record of page) {
-            if (record.id) snapshot.collaborationRecords[record.id] = record;
+            if (!record.id) continue;
+            if (enforceWarmWindow && !isActiveCollaborationWithinWarmWindow(record, recency, now)) {
+              if (isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, recency.warmWindowMs, now)) {
+                hitWarmBoundary = true;
+                break;
+              }
+              continue;
+            }
+            snapshot.collaborationRecords[record.id] = record;
           }
-          if (page.length < COLLABORATION_HYDRATION_PAGE_SIZE) break;
+          if (hitWarmBoundary || page.length < COLLABORATION_HYDRATION_PAGE_SIZE) break;
           const last = page[page.length - 1]!;
           if (!Number.isSafeInteger(last.updatedAt) || !last.id) break;
           afterUpdatedAt = last.updatedAt;
@@ -501,9 +522,9 @@ export class SpineBrokerStore {
         hydrateCollaborationState("question", state);
       }
       for (const record of this.listCollaborationRecords({ limit: MAX_HYDRATED_RECENT_COLLABORATION_RECORDS })) {
-        if (record.id && !snapshot.collaborationRecords[record.id]) {
-          snapshot.collaborationRecords[record.id] = record;
-        }
+        if (!record.id || snapshot.collaborationRecords[record.id]) continue;
+        if (isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, recency.hotWindowMs, now)) continue;
+        snapshot.collaborationRecords[record.id] = record;
       }
 
       const pendingParentIds = new Set<string>();
@@ -529,7 +550,7 @@ export class SpineBrokerStore {
 
     const live = new Set(Object.values(snapshot.flights).filter(f => ACTIVE_FLIGHT_STATES.some(s => s === f.state) || flightCompletion(f)?.awaitingFinal)
       .map(f => f.invocationId));
-    pinRegistry(snapshot, Object.values(snapshot.invocations).filter(i => live.has(i.id)));
+    pinRegistry(snapshot, Object.values(snapshot.invocations).filter(i => live.has(i.id)), { now, recency });
     snapshot.readCursors = this.readCursorsFor(registry.conversations.hot.keys());
     this.working = registry;
     return snapshot;

@@ -239,6 +239,27 @@ struct Relief {
 }
 
 impl Relief {
+    fn request_trim(
+        &mut self,
+        now: Instant,
+        pid: i32,
+        check: &mut impl FnMut(i32, BrokerCheck) -> bool,
+    ) {
+        if self.blocked_until.is_some_and(|until| now < until) {
+            return;
+        }
+        if self
+            .last_trim
+            .is_some_and(|at| now.duration_since(at) < TRIM_COOLDOWN)
+        {
+            return;
+        }
+        self.last_trim = Some(now);
+        if !check(pid, BrokerCheck::Trim) {
+            self.blocked_until = Some(now + TRIM_COOLDOWN);
+        }
+    }
+
     fn ready(
         &mut self,
         now: Instant,
@@ -407,8 +428,22 @@ impl Policy {
             }
         }
 
-        // Under pressure, note the largest even when it is under its tripwire:
-        // the record shows who held the host.
+        // Under pressure, ask the broker to trim its caches (rate-limited by
+        // TRIM_COOLDOWN) even while under its tripwire, and record the largest
+        // process so we know who held the host.
+        if pressure != Pressure::Normal {
+            for proc in &candidates {
+                if proc.role == BROKER
+                    && !self.pending.contains_key(&proc.pid)
+                    && !self.stopping.contains_key(&proc.pid)
+                {
+                    self.relief
+                        .entry(proc.pid)
+                        .or_default()
+                        .request_trim(now, proc.pid, &mut check);
+                }
+            }
+        }
         if let Some(proc) = candidates.first() {
             let reason = match pressure {
                 Pressure::Warn => Some(Reason::PressureWarn),
@@ -1929,6 +1964,57 @@ mod tests {
             kinds(&policy.decide(kill_at, Pressure::Critical, &procs, &defaults())),
             ["kill"]
         );
+    }
+
+    #[test]
+    fn under_pressure_broker_is_trimmed_with_cooldown_without_stopping() {
+        let mut policy = Policy::new(1);
+        let t = Instant::now();
+        let procs = [proc(2, "scout-web", 900), proc(3, "scout-broker", 450)];
+        let mut trims = Vec::new();
+        let decisions = policy.decide_with_broker(t, Pressure::Warn, &procs, &defaults(), |pid, check| {
+            if check == BrokerCheck::Trim {
+                trims.push(pid);
+            }
+            true
+        });
+        assert_eq!(trims, [3]);
+        assert_eq!(
+            decisions,
+            [Decision::Snapshot {
+                pid: 2,
+                role: "scout-web".into(),
+                reason: Reason::PressureWarn
+            }]
+        );
+        // Second pressure tick within cooldown does not spam trim.
+        policy.decide_with_broker(
+            t + Duration::from_secs(30),
+            Pressure::Warn,
+            &procs,
+            &defaults(),
+            |pid, check| {
+                if check == BrokerCheck::Trim {
+                    trims.push(pid);
+                }
+                true
+            },
+        );
+        assert_eq!(trims, [3]);
+        // Once cooldown elapses, pressure triggers trim again.
+        policy.decide_with_broker(
+            t + TRIM_COOLDOWN,
+            Pressure::Warn,
+            &procs,
+            &defaults(),
+            |pid, check| {
+                if check == BrokerCheck::Trim {
+                    trims.push(pid);
+                }
+                true
+            },
+        );
+        assert_eq!(trims, [3, 3]);
     }
 
     #[test]

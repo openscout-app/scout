@@ -1,6 +1,13 @@
-import { residentRows } from "./registry.js";
+import { fetchFreshRegistryRecord, residentRows } from "./registry.js";
 import { expect, test } from "bun:test";
-import type { FlightRecord, InvocationRequest } from "@openscout/protocol";
+import type { CollaborationRecord, FlightRecord, InvocationRequest } from "@openscout/protocol";
+import {
+  BROKER_HOT_RECENCY_HOURS,
+  BROKER_HOT_RECENCY_MS,
+  BROKER_WARM_RECENCY_HOURS,
+  BROKER_WARM_RECENCY_MS,
+  resolveBrokerRecencyPolicy,
+} from "./broker-cold-registry.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import { BrokerResidency } from "./broker-residency.js";
 import { queryExactOwnedFlights } from "./broker-brief-read.js";
@@ -169,5 +176,182 @@ test("cold conversations and messages leave RAM only, with pins and active colla
     expect(runtime.peek().collaborationRecords.work1).toBeUndefined();
     expect(runtime.conversation("old")?.title).toBe("History");
     expect((await runtime.readMessage("m"))?.body).toBe("kept on disk");
+  } finally { kernel.close(); }
+});
+
+test("two-tier 24h/72h recency constants cool old records and fetch cold history fresh from SQLite", async () => {
+  expect(BROKER_HOT_RECENCY_HOURS).toBe(24);
+  expect(BROKER_WARM_RECENCY_HOURS).toBe(72);
+  expect(resolveBrokerRecencyPolicy({ env: {} })).toEqual({
+    hotWindowMs: BROKER_HOT_RECENCY_MS,
+    warmWindowMs: BROKER_WARM_RECENCY_MS,
+  });
+  expect(resolveBrokerRecencyPolicy({
+    env: { OPENSCOUT_BROKER_HOT_RECENCY_HOURS: "12", OPENSCOUT_BROKER_WARM_RECENCY_HOURS: "36" },
+  })).toEqual({
+    hotWindowMs: 12 * 60 * 60 * 1000,
+    warmWindowMs: 36 * 60 * 60 * 1000,
+  });
+  // Warm window never shrinks below hot window.
+  expect(resolveBrokerRecencyPolicy({
+    env: { OPENSCOUT_BROKER_HOT_RECENCY_HOURS: "48", OPENSCOUT_BROKER_WARM_RECENCY_HOURS: "24" },
+  })).toEqual({
+    hotWindowMs: 48 * 60 * 60 * 1000,
+    warmWindowMs: 48 * 60 * 60 * 1000,
+  });
+
+  const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: "node" });
+  try {
+    const store = new SpineBrokerStore({ kernel, aux: null });
+    const now = Date.UTC(2027, 0, 5, 12, 0, 0);
+    const hour = 60 * 60 * 1000;
+    const recentAt = now - 2 * hour; // inside 24h hot window
+    const warmAt = now - 48 * hour; // between 24h and 72h
+    const coldAt = now - 96 * hour; // beyond 72h warm window
+
+    const makeAgent = (id: string, lastSeenAt: number) => ({
+      id,
+      displayName: id,
+      kind: "agent" as const,
+      definitionId: id,
+      homeNodeId: "node",
+      authorityNodeId: "node",
+      agentClass: "general" as const,
+      capabilities: [],
+      wakePolicy: "on_demand" as const,
+      advertiseScope: "local" as const,
+      createdAt: lastSeenAt,
+      metadata: { source: "scout-managed", lastSeenAt },
+    });
+    const makeConv = (id: string, updatedAt: number) => ({
+      id,
+      title: `Conversation ${id}`,
+      visibility: "private" as const,
+      kind: "direct" as const,
+      authorityNodeId: "node",
+      participantIds: ["operator"],
+      shareMode: "local" as const,
+      createdAt: updatedAt,
+      metadata: { updatedAt },
+    });
+    const makeWork = (id: string, state: "working" | "review" | "done", updatedAt: number): CollaborationRecord => ({
+      id,
+      kind: "work_item",
+      title: `Work ${id}`,
+      createdById: "operator",
+      requestedById: "operator",
+      createdAt: updatedAt,
+      updatedAt,
+      acceptanceState: "none",
+      state,
+      ...(state === "working" ? { ownerId: "agent-hot" } : {}),
+    });
+
+    await store.commitEntries([
+      { kind: "agent.upsert", agent: makeAgent("agent-hot", recentAt) },
+      { kind: "agent.upsert", agent: makeAgent("agent-cold", coldAt) },
+      {
+        kind: "agent.endpoint.upsert",
+        endpoint: {
+          id: "ep-hot", agentId: "agent-hot", state: "idle", nodeId: "node",
+          harness: "codex", transport: "tmux", metadata: { lastSeenAt: recentAt },
+        },
+      },
+      {
+        kind: "agent.endpoint.upsert",
+        endpoint: {
+          id: "ep-cold", agentId: "agent-cold", state: "idle", nodeId: "node",
+          harness: "codex", transport: "tmux", metadata: { lastSeenAt: coldAt },
+        },
+      },
+      { kind: "conversation.upsert", conversation: makeConv("conv-hot", recentAt) },
+      { kind: "conversation.upsert", conversation: makeConv("conv-cold", coldAt) },
+      {
+        kind: "invocation.record",
+        invocation: {
+          id: "inv-hot", requesterId: "operator", requesterNodeId: "node", targetAgentId: "agent-hot",
+          action: "consult", task: "recent task", ensureAwake: true, stream: false,
+          createdAt: recentAt, origin: { source: "unknown" },
+        },
+      },
+      {
+        kind: "flight.record",
+        flight: {
+          id: "flt-hot", invocationId: "inv-hot", requesterId: "operator", targetAgentId: "agent-hot",
+          startedAt: recentAt, completedAt: recentAt + 1000, state: "completed",
+        },
+      },
+      {
+        kind: "invocation.record",
+        invocation: {
+          id: "inv-cold", requesterId: "operator", requesterNodeId: "node", targetAgentId: "agent-cold",
+          action: "consult", task: "cold task", ensureAwake: true, stream: false,
+          createdAt: coldAt, origin: { source: "unknown" },
+        },
+      },
+      {
+        kind: "flight.record",
+        flight: {
+          id: "flt-cold", invocationId: "inv-cold", requesterId: "operator", targetAgentId: "agent-cold",
+          startedAt: coldAt, completedAt: coldAt + 1000, state: "completed",
+        },
+      },
+      { kind: "collaboration.upsert", record: makeWork("work-working-old", "working", coldAt) },
+      { kind: "collaboration.upsert", record: makeWork("work-review-warm", "review", warmAt) },
+      { kind: "collaboration.upsert", record: makeWork("work-review-cold", "review", coldAt) },
+      { kind: "collaboration.upsert", record: makeWork("work-done-hot", "done", recentAt) },
+      { kind: "collaboration.upsert", record: makeWork("work-done-cold", "done", coldAt) },
+    ]);
+
+    const snapshot = store.hydrateWorkingSnapshot({ now });
+    const runtime = createInMemoryControlRuntime(snapshot);
+    const residency = new BrokerResidency(runtime, store);
+    const view = runtime.peek();
+
+    // Hot (<= 24h) agents, endpoints, conversations, terminal flights/invocations stay hot in RAM.
+    expect(residentRows(view.agents).map(a => a.id)).toContain("agent-hot");
+    expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-cold");
+    expect(residentRows(view.endpoints).map(e => e.id)).toContain("ep-hot");
+    expect(residentRows(view.endpoints).map(e => e.id)).not.toContain("ep-cold");
+    expect(residentRows(view.conversations).map(c => c.id)).toContain("conv-hot");
+    expect(residentRows(view.conversations).map(c => c.id)).not.toContain("conv-cold");
+    expect(view.flights["flt-hot"]).toBeDefined();
+    expect(view.flights["flt-cold"]).toBeUndefined();
+    expect(view.invocations["inv-hot"]).toBeDefined();
+    expect(view.invocations["inv-cold"]).toBeUndefined();
+
+    // Actively working records stay resident regardless of age; quiet reviews stay within 72h warm window only.
+    expect(view.collaborationRecords["work-working-old"]).toBeDefined();
+    expect(view.collaborationRecords["work-review-warm"]).toBeDefined();
+    expect(view.collaborationRecords["work-review-cold"]).toBeUndefined();
+    expect(view.collaborationRecords["work-done-hot"]).toBeDefined();
+    expect(view.collaborationRecords["work-done-cold"]).toBeUndefined();
+
+    // Cold records beyond 24h/72h remain reachable via fresh SQLite fetch without promoting into hot RAM.
+    expect(runtime.agent("agent-cold")?.displayName).toBe("agent-cold");
+    expect(runtime.endpoint("ep-cold")?.agentId).toBe("agent-cold");
+    expect(runtime.conversation("conv-cold")?.title).toBe("Conversation conv-cold");
+    expect(fetchFreshRegistryRecord(view.conversations, "conv-cold")?.title).toBe("Conversation conv-cold");
+    expect(runtime.flight("flt-cold")?.state).toBe("completed");
+    expect(runtime.invocation("inv-cold")?.task).toBe("cold task");
+    expect(runtime.collaborationRecord("work-review-cold")?.title).toBe("Work work-review-cold");
+    expect(runtime.collaborationRecord("work-done-cold")?.title).toBe("Work work-done-cold");
+    // Fresh cold fetches did not re-promote cold rows back into hot memory.
+    expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-cold");
+    expect(residentRows(view.conversations).map(c => c.id)).not.toContain("conv-cold");
+
+    // Shifting the two constants tighter (e.g., 1h hot / 24h warm) immediately rotates records past the new cutoffs.
+    const tighter = new BrokerResidency(runtime, store, {
+      recency: { hotWindowMs: 1 * hour, warmWindowMs: 24 * hour },
+    });
+    const evicted = tighter.rotate(now);
+    expect(evicted.flights).toBeGreaterThanOrEqual(1);
+    expect(evicted.invocations).toBeGreaterThanOrEqual(1);
+    expect(evicted.collaborationRecords).toBeGreaterThanOrEqual(2); // work-review-warm + work-done-hot
+    expect(view.collaborationRecords["work-working-old"]).toBeDefined();
+    expect(view.collaborationRecords["work-review-warm"]).toBeUndefined();
+    expect(runtime.collaborationRecord("work-review-warm")?.title).toBe("Work work-review-warm");
+    expect(tighter.stats().recencyWindows).toEqual({ hotHours: 1, warmHours: 24 });
+    expect(residency.stats().recencyWindows).toEqual({ hotHours: 24, warmHours: 72 });
   } finally { kernel.close(); }
 });
