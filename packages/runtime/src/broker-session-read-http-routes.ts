@@ -2,7 +2,7 @@
 import { performance } from "node:perf_hooks";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
 import { readSessionCausalGraph } from "./broker-session-graph-read.js";
-import { tailDiscoveryRevision } from "./tail/service.js";
+import { observeDiscoveryCommits, tailDiscoveryRevision } from "./tail/service.js";
 import { serveTailPage } from "./tail/page-stream.js";
 import { serveTailSseStream } from "./tail/sse-stream.js";
 import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
@@ -157,22 +157,37 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
   }
 
   const sessionProjection = url.searchParams.get("projection") === "sessions";
+  const replyProjection = url.searchParams.get("projection") === "replies";
   const transport = request.transportContext;
   const localReader = transport && ["loopback", "unix-socket"].includes(transport.transport)
     && !transport.peer && !transport.guest && !transport.scoped && request.headers["x-openscout-forwarded-node-id"] === undefined
     && (!transport.principal || ["local_process", "local_operator"].includes(transport.principal.kind));
-  if (sessionProjection && (url.pathname === "/v1/tail/recent" || url.pathname === "/v1/tail/stream")) {
+  if ((sessionProjection || replyProjection) && (url.pathname === "/v1/tail/recent" || url.pathname === "/v1/tail/stream")) {
     if (!localReader) {
       json(response, 403, { error: "local_session_projection_only" });
       return true;
     }
   }
 
+  // Reply pages have one direct, read-only stream. Reject ambiguous scopes
+  // before falling through to the ordinary history or forwarding routes.
+  if (replyProjection && (url.pathname === "/v1/tail/recent" || url.pathname === "/v1/tail/stream")) {
+    const allowed = new Set(["projection", "limit", "format"]);
+    if (method !== "GET" || url.pathname !== "/v1/tail/stream" || url.searchParams.get("format") !== "page"
+      || [...url.searchParams.keys()].some(key => !allowed.has(key) || url.searchParams.getAll(key).length !== 1)) {
+      json(response, 400, { error: "invalid_reply_projection" });
+      return true;
+    }
+    serveTailPage(request, response, brokerRepoTailService.replies, parseTailLimit(url), "replies");
+    return true;
+  }
+
   // Only the unfiltered local inventory can use this token. The owner
   // stamps the exact snapshot it returned and the authority on its titles.
   const observe = localReader && request.headers["x-scout-observe-discovery"] === "1";
+  const observeRows = observe && request.headers["x-scout-discovery-rows"] === "1";
   function discoveryRevision(snapshot?: DiscoverySnapshot) {
-    const current = tailDiscoveryRevision(snapshot);
+    const current = tailDiscoveryRevision(snapshot, observeRows);
     if (!current || !sessionNameService) return current;
     const names = sessionNameService.revision();
     return names ? current + "." + names : null;
@@ -193,7 +208,12 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     const timingDesc = [scope, limit ? `limit-${limit}` : null].filter(Boolean).join("-");
     const parentChainParam = url.searchParams.get("parentChain")?.trim().toLowerCase();
     const snapshot = await getTailDiscovery(discoveryOptions);
-    const revision = observe && !isMeshRead && !url.search ? discoveryRevision(snapshot) : null;
+    // A bounded prefix and removing parent chains are deterministic
+    // projections of the same inventory. Other reads keep their own scope.
+    const sameInventory = !url.search || (observeRows && [...url.searchParams.keys()].every(
+      key => key === "limit" || key === "parentChain",
+    ));
+    const revision = observe && !isMeshRead && sameInventory ? discoveryRevision(snapshot) : null;
     const shaped = trimTailDiscoverySnapshot(
       shapeTailDiscoverySnapshot(snapshot, {
         includeParentChain: !isMeshRead && !(parentChainParam === "0" || parentChainParam === "false"),
@@ -348,6 +368,7 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
       discovery: observe && sessionProjection && [...url.searchParams.keys()].every(
         key => ["projection", "limit", "since", "sinceEpoch"].includes(key),
       ) ? discoveryRevision : undefined,
+      observeDiscovery: observeRows ? observeDiscoveryCommits : undefined,
     });
     return true;
   }

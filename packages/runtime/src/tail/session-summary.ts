@@ -2,6 +2,9 @@ import { isTailNoiseEvent } from "./display.js";
 import { compareTailTimes } from "./recent-filter.js";
 import type { TailEvent } from "./types.js";
 
+/** A local display stream and its paired page each carry at most 200 rows. */
+export const TAIL_PAGE_LIMIT = 200;
+
 /** Six full 200-line transcript slices. A recent session keeps its turn
  * boundaries even when a single active log occupies most of the window. */
 export const SESSION_EVENT_LIMIT = 1_200;

@@ -1130,6 +1130,60 @@ describe("createBrokerHttpRouter", () => {
     } finally { tailTest.resetDiscovery(); }
   });
 
+  test("only a read of this pass can verify the rows, and only time can advance without changing them", async () => {
+    const now = Date.now();
+    let page: TailScan = {
+      generatedAt: now - 4, processes: [], transcripts: [],
+      readStatus: { initialized: true, scope: "hot", sources: [] },
+      totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 0 },
+    };
+    const harness = createHarness({ getTailDiscovery: async () => page });
+    const headers = { "x-scout-observe-discovery": "1", "x-scout-discovery-rows": "1" };
+    const probe = async (suffix = "", forwarded = false) => {
+      const requestHeaders = forwarded ? { ...headers, "x-openscout-forwarded-node-id": "remote" } : headers;
+      const { response } = await requestRouter(harness, "GET", "/v1/tail/discover" + suffix, {
+        headers: requestHeaders, transportContext: { transport: "loopback" },
+      });
+      return new Headers(response.headers).get("X-Scout-Discovery-Revision");
+    };
+    const key = (value: string | null) => value?.split("/").slice(2).join("/");
+    tailTest.installDiscovery(page);
+    try {
+      const first = await probe();
+      expect(first?.startsWith("rows-v1/" + page.generatedAt + "/")).toBe(true);
+      expect(await probe("?limit=2")).toBe(first);
+      expect(await probe("?parentChain=0")).toBe(first);
+      for (const query of ["?scope=hot", "?force=1", "?limit=3&pid=5", "?limit=4&unrecognized=1"]) {
+        expect(await probe(query)).toBeNull();
+      }
+      expect(await probe("?limit=2", true)).toBeNull();
+      const same = structuredClone(page);
+      same.generatedAt++;
+      tailTest.installDiscovery(same);
+      expect(await probe()).toBeNull();
+      page = same;
+      const next = await probe();
+      expect(next).not.toBe(first);
+      expect(key(next)).toBe(key(first));
+      page = { ...page, generatedAt: now - 2, readStatus: { ...page.readStatus!, scope: "deep" } };
+      tailTest.installDiscovery(page);
+      const deep = await probe();
+      expect(key(deep)).not.toBe(key(next));
+      page = { ...page, generatedAt: now - 1, issues: [
+        { kind: "transcript_path_collision", sessionKey: "k", message: "changed", transcriptPaths: [] },
+      ] };
+      tailTest.installDiscovery(page);
+      const issues = await probe();
+      expect(key(issues)).not.toBe(key(deep));
+      tailTest.resetDiscovery();
+      tailTest.installDiscovery(page);
+      expect(key(await probe())).not.toBe(key(issues));
+      page = { ...page, generatedAt: 0 };
+      tailTest.installDiscovery(page);
+      expect(await probe()).toBeNull();
+    } finally { tailTest.resetDiscovery(); }
+  });
+
   test("tail discovery can leave out parent chains and narrow to one pid", async () => {
     const chain = [{ pid: 10, command: "/bin/zsh -l" }, { pid: 1, command: "launchd" }];
     const snapshot = {

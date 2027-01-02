@@ -1,6 +1,7 @@
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { encodeSseFrame, onTailHeartbeat, waitForDrain } from "../sse-wire.js";
 import { isTailNoiseEvent } from "./display.js";
+import { sessionSummary, TAIL_PAGE_LIMIT } from "./session-summary.js";
 import type { TailSessionProjection } from "./session-projection.js";
 import type { TailEvent } from "./types.js";
 
@@ -9,6 +10,13 @@ import type { TailEvent } from "./types.js";
 function displayRow(row: TailEvent) {
   const { id, ts, source, sessionId, pid, parentPid, project, cwd, harness, kind, summary } = row;
   return { id, ts: Math.trunc(ts), source, sessionId, pid, parentPid: parentPid ?? null, project, cwd, harness, kind, summary };
+}
+
+// Only direct local readers of the replies projection can receive these
+// compact fields. Keep the narrower paired stream's wire contract unchanged.
+function replyRow(row: TailEvent) {
+  const { model, heartbeat, raw } = sessionSummary(row);
+  return { ...displayRow(row), model, heartbeat, raw };
 }
 
 function displayPage(rows: TailEvent[], limit: number) {
@@ -35,13 +43,28 @@ export function tailPageEdit(previous: TailEvent[] | undefined, next: TailEvent[
   return { op: "reset", drop: 0, events: next.map(displayRow) };
 }
 
+// The latest reply changes in place on almost every active turn. Index
+// retained rows by identity so replacing one reply never resends 199 peers.
+// Apply removals from the end and insertions from the front.
+export function replyPageEdit(previous: TailEvent[] | undefined, next: TailEvent[]) {
+  if (!previous) return { op: "reset", events: next.map(replyRow) };
+  const before = new Set(previous), after = new Set(next);
+  const remove: number[] = [];
+  const insert: [number, ReturnType<typeof replyRow>][] = [];
+  for (let i = previous.length - 1; i >= 0; i--) if (!after.has(previous[i]!)) remove.push(i);
+  next.forEach((row, i) => {
+    if (!before.has(row)) insert.push([i, replyRow(row)]);
+  });
+  if (remove.length || insert.length) return { op: "update", remove, insert };
+}
+
 /** A page subscriber holds one writer lease and at most one pending reread.
  * No history scans, file watches or per-subscriber event queues. */
 export function serveTailPage(
   request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike,
-  view: TailSessionProjection, requested: number,
+  view: TailSessionProjection, requested: number, format: "paired" | "replies" = "paired",
 ) {
-  const limit = Math.max(1, Math.min(requested, 200)); // paired Tail contract
+  const limit = Math.max(1, Math.min(requested, TAIL_PAGE_LIMIT)); // paired Tail contract
   let closed = false, blocked = false, dirty = false;
   let revision = 0;
   let previous: TailEvent[] | undefined;
@@ -76,7 +99,7 @@ export function serveTailPage(
     if (state === "unavailable") return close();
     if (state === "refreshing") return;
     const next = displayPage(rows, limit);
-    const change = tailPageEdit(previous, next);
+    const change = format === "replies" ? replyPageEdit(previous, next) : tailPageEdit(previous, next);
     if (!change) return;
     previous = next;
     revision++;
@@ -85,6 +108,7 @@ export function serveTailPage(
   response.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
     "cache-control": "no-store, no-transform", "x-accel-buffering": "no", "x-scout-tail-page": "1",
+    ...(format === "replies" ? { "x-scout-reply-page": "1" } : {}),
   });
   request.on("close", close);
   response.on("close", close);
