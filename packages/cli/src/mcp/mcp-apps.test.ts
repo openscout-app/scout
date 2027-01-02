@@ -1236,13 +1236,13 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
     // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
     // nine original pages combined stay under 400 KiB. Keep separate,
-    // tighter allowances for the two new cards.
+    // tighter allowances for the newer cards (`verification.html`, `handoff.html`, `view.html`).
     let original = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
-      if (fileName !== "verification.html" && fileName !== "handoff.html") original += bytes;
-      const limit = (fileName === "verification.html" ? 40 : fileName === "handoff.html" ? 64
+      if (fileName !== "verification.html" && fileName !== "handoff.html" && fileName !== "view.html") original += bytes;
+      const limit = (fileName === "verification.html" ? 40 : fileName === "handoff.html" ? 64 : fileName === "view.html" ? 60
         : ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 : 48) * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
