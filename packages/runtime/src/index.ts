@@ -79,6 +79,7 @@ export * from "./user-config.js";
 export * from "./user-config-fields.js";
 export * from "./execute-operations.js";
 export * from "./execute-profile-operations.js";
+export * from "./execute-session-share-operations.js";
 export * from "./crew.js";
 export * from "./settings-catalog.js";
 export * from "./settings-service.js";
