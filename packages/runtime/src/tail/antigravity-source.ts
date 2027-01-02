@@ -1,3 +1,4 @@
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import type { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
@@ -883,7 +884,10 @@ function parseLine(line: string, ctx: TailContext): ParsedTailEvents {
       const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|<ADDITIONAL_METADATA>|$)/u.exec(content);
       const rawText = (request?.[1] ?? content.split("<ADDITIONAL_METADATA>", 1)[0]).trim();
       const text = expandAntigravityQuotes(rawText, content);
-      return text ? event("user", text, { content: text }) : null;
+      if (!text) return null;
+      const prompt = classifyHarnessPrompt(SOURCE, text);
+      const row = event("user", prompt?.words ?? text, { content: text });
+      return prompt ? { ...row, prompt } : row;
     }
     case "PLANNER_RESPONSE": {
       const events = content ? [event("assistant", content, { content })] : [];

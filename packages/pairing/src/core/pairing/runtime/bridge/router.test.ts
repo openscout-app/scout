@@ -436,6 +436,35 @@ test("mobile endpoints advertise web/voice only when apps explicitly provide the
 describe("pairing transcript pages", () => {
   const message = (content: string) => JSON.stringify({ type: "user", message: { content } });
 
+  test("a mid-turn human prompt appears once between replies with its original line ID", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-transcript-"));
+    try {
+      const path = join(dir, "session.jsonl");
+      const history = createCaller(createBridgeStub().bridge).history;
+      const timestamp = "2026-11-19T10:20:30Z";
+      const attachment = { type: "queued_command", prompt: "Use violet", commandMode: "prompt", origin: { kind: "human" } };
+      const row = { type: "attachment", timestamp, attachment, rendered: [{ content: "internal reminder" }] };
+      const answer = (content: string) => JSON.stringify({ type: "assistant", message: { content } });
+      const lines = [
+        answer("Working"), JSON.stringify({ type: "queue-operation", content: attachment.prompt }),
+        JSON.stringify({ ...row, isSidechain: true }),
+        JSON.stringify({ ...row, attachment: { ...attachment, origin: { kind: "system" } } }),
+        JSON.stringify({ ...row, attachment: { ...attachment, commandMode: "bash" } }),
+        JSON.stringify(row), answer("Violet"),
+      ];
+      writeFileSync(path, lines.join("\n"));
+      const steps = await history.read({ path, steps: true, limit: 3 });
+      expect(steps.lines.map(line => JSON.parse(line)._line)).toEqual([0, 5, 6]);
+      const prompt = { type: "user", timestamp, message: { role: "user", content: "Use violet" } };
+      expect(JSON.parse(steps.lines[1]!)).toEqual({ ...prompt, _line: 5 });
+      const page = await history.read({ path, messages: true, before: 6, limit: 2 });
+      expect(page.lines).toEqual([lines[0], JSON.stringify(prompt)]);
+      expect((await history.read({ path })).lines).toEqual(lines);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("keeps nonblank cursors and step ids across chunk boundaries, filters and appends", async () => {
     const dir = mkdtempSync(join(tmpdir(), "scout-transcript-"));
     try {

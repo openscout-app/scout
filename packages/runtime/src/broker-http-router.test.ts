@@ -1,3 +1,5 @@
+import { __testing as tailTest, tailDiscoveryRevision } from "./tail/service.js";
+import type { DiscoverySnapshot as TailScan } from "./tail/types.js";
 import { MemoryTrim } from "./memory-snapshot.js";
 import { MeshPeerReadError } from "./mesh-peer-read.js";
 import { contractedWork, probe } from "./test-helpers/contracted-work.js";
@@ -1064,6 +1066,42 @@ describe("createBrokerHttpRouter", () => {
       else expect(result.body).not.toHaveProperty("revision");
     }
     expect(calls).toEqual(["list", "list", "set", "import", "resolve"]);
+  });
+
+  test("only the current unfiltered local discovery can carry a revision", async () => {
+    const snapshot: TailScan = {
+      generatedAt: Date.now(), processes: [], transcripts: [],
+      readStatus: { initialized: true, scope: "shallow", sources: [] },
+      totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 0 },
+    };
+    const harness = createHarness({ getTailDiscovery: async () => snapshot });
+    const path = "/v1/tail/discover";
+    const headers = { "x-scout-observe-discovery": "1" };
+    const local = { headers, transportContext: { transport: "loopback" as const } };
+    const probe = async (suffix = "", options: Parameters<typeof requestRouter>[3] = local) => {
+      const { response } = await requestRouter(harness, "GET", path + suffix, options);
+      return new Headers(response.headers).get("X-Scout-Discovery-Revision");
+    };
+    tailTest.installDiscovery(snapshot);
+    try {
+      const first = await probe();
+      expect(first).toBeTruthy();
+      expect(first).toBe(tailDiscoveryRevision());
+      expect(await probe("?scope=hot")).toBeNull();
+      expect(await probe("?force=1")).toBeNull();
+      expect(await probe("?parentChain=0")).toBeNull();
+      expect(await probe("", { transportContext: local.transportContext })).toBeNull();
+      expect(await probe("", { headers, transportContext: { transport: "remote" } })).toBeNull();
+      expect(await probe("", { ...local, headers: { ...headers, "x-openscout-forwarded-node-id": "x" } })).toBeNull();
+      expect(await probe("", { headers, transportContext: { transport: "loopback", peer: true } })).toBeNull();
+      tailTest.installDiscovery({ ...snapshot });
+      expect(tailDiscoveryRevision()).not.toBe(first);
+      expect(await probe()).toBeNull(); // earlier snapshot bearing the same timestamp
+      tailTest.installDiscovery({ ...snapshot, generatedAt: 0 });
+      expect(tailDiscoveryRevision()).toBeNull();
+      tailTest.installDiscovery({ ...snapshot, readStatus: undefined });
+      expect(tailDiscoveryRevision()).toBeNull();
+    } finally { tailTest.resetDiscovery(); }
   });
 
   test("tail discovery can leave out parent chains and narrow to one pid", async () => {

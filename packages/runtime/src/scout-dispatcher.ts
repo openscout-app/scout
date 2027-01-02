@@ -1104,6 +1104,11 @@ export function resolveBrokerRouteTarget(
     if (agent && !options.helpers.isStale(agent)) {
       return { kind: "resolved", agent };
     }
+    // A conversation names its participants by actor id, and a session that
+    // has no agent card is one of them. A reply there goes to that session.
+    if (!agent && !routeTarget && endpointsForAgent(snapshot, directId).length > 0) {
+      return resolveSessionTarget(snapshot, directId, { helpers: options.helpers, preferLocalNodeId });
+    }
   }
 
   const bindingRef = routeTarget?.kind === "binding_ref"

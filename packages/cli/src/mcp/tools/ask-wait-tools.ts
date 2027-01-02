@@ -970,6 +970,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       ? buildReactiveWaitGuidance(structuredContent.ids.flightId)
       : undefined;
 
+    const answer = structuredContent.ok && structuredContent.wait?.status === "completed"
+      && structuredContent.reply?.trim() && !structuredContent.workPageUnavailable ? structuredContent.reply : undefined;
     const cardAt = Date.now();
     const cardRow = ctx.codex ? null : buildAskCardRow(structuredContent, context, followArtifacts, radarHint, cardAt);
     if (cardRow && cardRow.kind === "note" && structuredContent.ok && !ctx.remotePrincipal) {
@@ -984,9 +986,9 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
     }
 
     return {
-      content: createPlainTextContent(
-        renderMcpAskPrimitiveSummary(structuredContent) + (context.followUrl ? ` Follow the task: ${context.followUrl}${renderSwarmLinkText(followArtifacts.links)}` : renderFollowLinkText(followArtifacts)),
-      ),
+      content: createPlainTextContent(answer ?? (renderMcpAskPrimitiveSummary(structuredContent)
+        + (context.followUrl ? ` Follow the task: ${context.followUrl}${renderSwarmLinkText(followArtifacts.links)}`
+          : renderFollowLinkText(followArtifacts)))),
       structuredContent: {
         ...structuredContent,
         ...(reactiveWait ? reactiveWait : {}),

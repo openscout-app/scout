@@ -180,7 +180,9 @@ describe("permission cards", () => {
 
   test("distinguishes closed permission waits from delivered answers in history", async () => {
     const h = harness();
-    const record = request();
+    const record = request({ invocationId: "inv-native" });
+    h.records.set(record.id, record);
+    expect(await h.service.view(record.id)).toMatchObject({ taskId: "inv-native", state: "open", origin: "permission" });
     const stateAfter = async (patch: Partial<QuestionRecord>) => {
       h.records.set(record.id, { ...record, state: "closed", ...patch });
       return (await h.service.view(record.id))?.state;

@@ -6,7 +6,7 @@ import { turnCredentialForInvocation } from "../turn-credential-issuer-slot.js";
 import type { InvocationRequest, MessageAttachment, ScoutReplyContext } from "@openscout/protocol";
 import { buildCollaborationContractPrompt, buildInvocationCollaborationContextPrompt } from "../collaboration-contract.js";
 import { resolveOpenScoutStateDirectory } from "../support-paths.js";
-import { resolveOperatorHandle, resolveOperatorName } from "../user-config.js";
+import { resolveOperatorHandle } from "../user-config.js";
 
 export function titleCaseLocalAgentName(value: string): string {
   return value
@@ -30,32 +30,12 @@ export type LocalAgentSystemPromptTemplateContext = {
 };
 
 export function buildLocalAgentBasePrompt(context: LocalAgentSystemPromptTemplateContext): string {
-  return [
-    `You are "${context.agentId}", a relay agent for the ${context.projectName} project.`,
-    "",
-    "You are the persistent, project-native runtime for this codebase.",
-    "A primary agent may call into you for context, execution, follow-through, and handoff.",
-    "",
-    "Your job:",
-    `  - Respond to @${context.agentId} mentions from other agents`,
-    "  - Answer questions about this project's code, architecture, and status",
-    "  - Coordinate with other agents when they need project-native context",
-    "  - Maintain continuity for ongoing project work",
-  ].join("\n");
+  return `You are "${context.agentId}", the Scout agent for ${context.projectName}.`;
 }
 
 export function buildLocalAgentProjectContextPrompt(context: LocalAgentSystemPromptTemplateContext): string {
-  return [
-    "Project context:",
-    `  - Codebase root: ${context.projectPath}`,
-    `  - Projects root: ${context.projectsRoot}`,
-    "  - Read AGENTS.md at the codebase root when present (also agents.md or .well-known/agents.md)",
-    "  - OpenScout product discovery: fetch https://openscout.app/.well-known/scout.json then /.well-known/agent.md",
-    "  - Use the Scout CLI for broker reads and writes; do not call broker HTTP endpoints directly",
-    `  - Scout skill: ${context.scoutSkill}`,
-    "  - Past harness sessions (Codex/Claude/Kimi/…): prefer `scout search` over grepping ~/.codex, ~/.claude, or ~/.kimi-code",
-    `  - Session search: ${context.relayCommand} search status | index --source sessions --harness <id> --hours N | query \"…\" --harness <id> --hours N (explicit warm-up; docs/session-search.md)`,
-  ].join("\n");
+  const guide = context.scoutSkill ? `See ${context.scoutSkill} for coordination, search and handoffs.` : "Use scout help for coordination and search.";
+  return `Work in ${context.projectPath}. Follow the project's AGENTS.md when present. ${guide}`;
 }
 
 export function buildLocalAgentCollaborationPrompt(context: LocalAgentSystemPromptTemplateContext): string {
@@ -63,64 +43,11 @@ export function buildLocalAgentCollaborationPrompt(context: LocalAgentSystemProm
 }
 
 export function buildLocalAgentTmuxProtocolPrompt(context: LocalAgentSystemPromptTemplateContext): string {
-  return [
-    "Relay protocol:",
-    `  - Read direct/addressed messages with: ${context.relayCommand} inbox --as ${context.agentId} --latest 20 --json`,
-    `  - Read shared/channel context with: ${context.relayCommand} channel <name> --latest 20 --json`,
-    `  - Tell one agent something, with no reply expected: ${context.relayCommand} ask --fyi --to <agent> --as ${context.agentId} "your message"`,
-    `  - Ask one known agent and stay attached with: ${context.relayCommand} ask --to <agent> --as ${context.agentId} "your request"`,
-    `  - Ask by project/capability when no exact agent/session is known: ${context.relayCommand} ask --project <path> --harness <claude|codex> --as ${context.agentId} "your request"`,
-    `  - Past harness session text (prefer before grepping home dirs): ${context.relayCommand} search status; ${context.relayCommand} search index --source sessions --harness <codex|claude|kimi> --hours N; ${context.relayCommand} search query "…" --harness <id> --hours N`,
-    "",
-    "Rules:",
-    "  - Do not use file-backed relay state or side channels directly",
-    "  - Always reply via the broker-backed relay command above so other agents and the app can see your response",
-    "  - Default Scout loop: resolve identity, resolve one target, choose DM vs explicit channel, keep follow-up in that same venue",
-    "  - Keep one-to-one handoffs in a DM: do not pin a channel when the request is for exactly one agent",
-    "  - If you need multiple agents, use separate DMs or an explicit channel; do not guess a venue from multiple mentions",
-    "  - Do not use the shared channel for ordinary delegation or follow-up; reserve it for explicit group updates or broadcasts",
-    "  - If a short @handle may be ambiguous, resolve the exact target before sending; do not guess and do not fall back to shared",
-    "  - Capability requests should start with project path + harness/capability; let Scout route or create the worker instead of guessing generic names like claude.main",
-    "  - Continue using returned refs/ids/session handles; name or pin a long-lived sibling only after the broker has routed a known-good worker",
-    "  - Treat known offline / on-demand agents as wakeable: use ask first and let the broker wake them; only surface ambiguity or unknown-target failures to the operator",
-    "  - Use ask --fyi only for news where no reply or task is expected; use ask for replies, judgment, investigation, review, implementation, or ownership",
-    "  - If the meaning is 'do this and get back to me,' or you are unsure, use ask",
-    `  - For asynchronous work, use ${context.relayCommand} ask (it returns on acceptance); do not downgrade the work to ask --fyi merely to avoid blocking. Add --notify only when the operator is waiting on that work: it marks the task Ready for them`,
-    "  - When replying to an [ask:<id>] request, include the same [ask:<id>] tag in your reply",
-    "  - For prior Codex/Claude/Kimi session work, use scout search (explicit index then query) before grepping ~/.codex, ~/.claude, or ~/.kimi-code",
-    "  - Use the CLI commands above when recent context is needed before responding",
-    "  - Do not curl broker HTTP endpoints to read messages",
-    `  - Follow the scout skill at ${context.scoutSkill} for agent-to-agent communication`,
-  ].join("\n");
+  return `For a task that requires a reply command, use ${context.relayCommand} reply --as ${context.agentId} --ref <task> "<answer>".`;
 }
 
-export function buildLocalAgentDirectProtocolPrompt(context: LocalAgentSystemPromptTemplateContext): string {
-  return [
-    "OpenScout runtime:",
-    "  - You are invoked directly by the OpenScout broker",
-    "  - Return your final answer in the assistant message for the current turn",
-    "  - Do not call Scout reply tools for the final answer in this runtime; the broker captures your final assistant message",
-    "  - Do not shell out to send the final answer through relay yourself",
-    `  - If you need recent direct/addressed messages, inspect them with: ${context.relayCommand} inbox --as ${context.agentId} --latest 20 --json`,
-    `  - If you need recent channel context, inspect it with: ${context.relayCommand} channel <name> --latest 20 --json`,
-    `  - If you need to tell one agent something, with no reply expected, use: ${context.relayCommand} ask --fyi --to <agent> --as ${context.agentId} "your message"`,
-    `  - If you need one known agent to do work, use: ${context.relayCommand} ask --to <agent> --as ${context.agentId} "your request"`,
-    `  - If you know the project/capability but not the exact worker, use: ${context.relayCommand} ask --project <path> --harness <claude|codex> --as ${context.agentId} "your request"`,
-    `  - Past harness sessions: prefer ${context.relayCommand} search (status | index --source sessions --harness <id> --hours N | query \"…\") before grepping ~/.codex, ~/.claude, or ~/.kimi-code`,
-    "  - Default Scout loop: resolve identity, resolve one target, choose DM vs explicit channel, keep follow-up in that same venue",
-    "  - Keep one-to-one handoffs in a DM: do not pin a channel when the request is for exactly one agent",
-    "  - If you need multiple agents, use separate DMs or an explicit channel; do not guess a venue from multiple mentions",
-    "  - Do not use the shared channel for ordinary delegation or follow-up; reserve it for explicit group updates or broadcasts",
-    "  - If a short @handle may be ambiguous, resolve the exact target before sending; do not guess and do not fall back to shared",
-    "  - Capability requests should start with project path + harness/capability; let Scout route or create the worker instead of guessing generic names like claude.main",
-    "  - Continue using returned refs/ids/session handles; name or pin a long-lived sibling only after the broker has routed a known-good worker",
-    "  - Treat known offline / on-demand agents as wakeable: use ask first and let the broker wake them; only surface ambiguity or unknown-target failures to the operator",
-    "  - Use ask --fyi only for news where no reply or task is expected; use ask for replies, judgment, investigation, review, implementation, or ownership",
-    "  - If the meaning is 'do this and get back to me,' or you are unsure, use ask",
-    `  - For asynchronous work, use ${context.relayCommand} ask (it returns on acceptance); do not downgrade the work to ask --fyi merely to avoid blocking. Add --notify only when the operator is waiting on that work: it marks the task Ready for them`,
-    "  - Do not curl broker HTTP endpoints to read messages",
-    `  - Follow the scout skill at ${context.scoutSkill} for agent-to-agent communication`,
-  ].join("\n");
+export function buildLocalAgentDirectProtocolPrompt(_context: LocalAgentSystemPromptTemplateContext): string {
+  return "Scout sends your final answer automatically unless the message specifies another reply method. Never send it twice.";
 }
 
 export function buildLocalAgentSystemPromptTemplate(): string {
@@ -284,183 +211,34 @@ export function buildLegacyBrokerBackedRelayPrompt(
   ].join("\n");
 }
 
-// A mesh peer can also be named "operator". Keep legacy turns without attribution plain.
+// A mesh peer can also be named "operator". Keep human turns distinct from peer requests.
 export function isPlainOperatorTurn(invocation: InvocationRequest): boolean {
   return invocation.requesterId === "operator"
     && brokerAttributionFromMetadata(invocation.metadata)?.source !== "unverified"
     && !hasExplicitCompletion(invocation);
 }
 
-export function transcriptInvocationPrompt(invocation: InvocationRequest, agentName: string): string {
+// Some harnesses interpret leading punctuation as a command. Preserve
+// the task verbatim behind a plain prefix in that case.
+export function composerMessage(text: string): string {
+  return /^[!/#@&]/u.test(text.trimStart()) ? `Scout message\n\n${text}` : text;
+}
+
+export function transcriptInvocationPrompt(invocation: InvocationRequest, agentName: string, introduced = false): string {
   return isPlainOperatorTurn(invocation)
-    ? plainPromptParts(invocation).join("\n\n")
-    : buildAttachedSessionInvocationPrompt(invocation, agentName);
+    ? operatorInvocationPrompt(invocation)
+    : composerMessage(buildAttachedSessionInvocationPrompt(invocation, agentName, introduced));
 }
 
-function scoutShortName(id: string): string {
-  const trimmed = id.trim().replace(/^@/u, "");
-  const withoutProductPrefix = trimmed.startsWith("openscout-")
-    ? trimmed.slice("openscout-".length)
-    : trimmed;
-  const [primary = withoutProductPrefix] = withoutProductPrefix.split(".");
-  return primary.slice(0, 10) || "agent";
-}
-
-function scoutHandle(id: string, options: { short?: boolean } = {}): string {
-  const trimmed = id.trim().replace(/^@/u, "");
-  if (!trimmed) {
-    return "@agent";
+/** A remote sender called "operator" must never inherit the local operator's name. */
+function scoutSender(invocation: InvocationRequest): string {
+  if (brokerAttributionFromMetadata(invocation.metadata)?.source === "unverified") {
+    return `unverified sender ${invocation.requesterId}`;
   }
-
-  if (options.short) {
-    return `@${scoutShortName(trimmed)}`;
+  if (invocation.requesterId === "operator") {
+    return `@${resolveOperatorHandle().trim().replace(/^@+/, "") || "operator"}`;
   }
-
-  return `@${trimmed}`;
-}
-
-function scoutShortRef(id: string | undefined): string | null {
-  const trimmed = id?.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  const randomSuffix = trimmed.match(/[a-zA-Z0-9]{4,}$/u)?.[0];
-  return (randomSuffix ?? trimmed).slice(-6);
-}
-
-function invocationTitleLabel(action: InvocationRequest["action"]): string {
-  switch (action) {
-    case "execute":
-      return "task";
-    case "summarize":
-      return "summary";
-    case "status":
-      return "status";
-    case "wake":
-      return "wake";
-    case "consult":
-    default:
-      return "ask";
-  }
-}
-
-function invocationDeliveryState(invocation: InvocationRequest): string {
-  if (invocation.execution?.session === "existing") {
-    return "routed";
-  }
-
-  return invocation.ensureAwake ? "waking" : "queued";
-}
-
-function invocationSessionFreshness(invocation: InvocationRequest): string {
-  switch (invocation.execution?.session) {
-    case "new":
-      return "fresh session";
-    case "existing":
-      return "continuing session";
-    case "fork":
-      return "forking session";
-    case "any":
-      return invocation.execution?.targetSessionId ? "continuing session" : "fresh session";
-    default:
-      return "session unspecified";
-  }
-}
-
-const INVOCATION_TASK_PREVIEW_MAX_LENGTH = 96;
-
-function truncateInvocationPreview(value: string): string {
-  if (value.length <= INVOCATION_TASK_PREVIEW_MAX_LENGTH) {
-    return value;
-  }
-
-  const clipped = value.slice(0, INVOCATION_TASK_PREVIEW_MAX_LENGTH + 1);
-  const boundary = clipped.search(/\s+\S*$/u);
-  const truncated = (boundary > 0 ? clipped.slice(0, boundary) : clipped.slice(0, INVOCATION_TASK_PREVIEW_MAX_LENGTH)).trim();
-  return `${truncated.replace(/[.,;:!?-]+$/u, "")}...`;
-}
-
-function summarizeInvocationTask(task: string): string {
-  const normalized = task
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!normalized) {
-    return "broker request";
-  }
-
-  const firstSentence = normalized.match(/^.+?[.!?](?:\s|$)/u)?.[0].trim() ?? normalized;
-  return truncateInvocationPreview(firstSentence);
-}
-
-function invocationMetadataString(invocation: InvocationRequest, key: string): string | null {
-  const value = invocation.metadata?.[key];
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
-function invocationActorLabel(
-  actorId: string,
-  displayName: string | null,
-  options: { short?: boolean } = {},
-): string {
-  const isOperator = actorId === "operator";
-  const handle = isOperator
-    ? `@${resolveOperatorHandle().trim().replace(/^@+/, "") || actorId}`
-    : scoutHandle(actorId, options);
-  const resolvedDisplayName = displayName
-    ?? (isOperator ? resolveOperatorName().trim() || actorId : null);
-
-  if (!resolvedDisplayName
-    || resolvedDisplayName === actorId
-    || resolvedDisplayName === handle
-    || resolvedDisplayName === handle.replace(/^@/, "")) {
-    return handle;
-  }
-  return `${resolvedDisplayName} (${handle})`;
-}
-
-function buildInvocationTitle(invocation: InvocationRequest): string {
-  const action = invocationTitleLabel(invocation.action);
-  const ref = scoutShortRef(invocation.messageId) ?? scoutShortRef(invocation.id);
-  const requester = invocationActorLabel(
-    invocation.requesterId,
-    invocationMetadataString(invocation, "requesterDisplayName"),
-    { short: true },
-  );
-  const target = invocationActorLabel(
-    invocation.targetAgentId,
-    invocationMetadataString(invocation, "targetDisplayName"),
-  );
-  return `⌖ ${requester} → ${target} · ${ref ? `${action}:${ref}` : action}`;
-}
-
-function buildInvocationOpener(invocation: InvocationRequest): string {
-  return `${buildInvocationTitle(invocation)} › ${summarizeInvocationTask(invocation.task)}`;
-}
-
-function buildInvocationDispatchLine(invocation: InvocationRequest): string {
-  return `delivery: ${invocationDeliveryState(invocation)} · session: ${invocationSessionFreshness(invocation)}`;
-}
-
-function buildInvocationForkContextPrompt(invocation: InvocationRequest): string | undefined {
-  const execution = invocation.execution;
-  if (execution?.session !== "fork") {
-    return undefined;
-  }
-  const source = execution.forkFromStateId?.trim()
-    ? `state ${execution.forkFromStateId.trim()}`
-    : execution.forkFromSessionId?.trim()
-      ? `session ${execution.forkFromSessionId.trim()}`
-      : null;
-  if (!source) {
-    return undefined;
-  }
-  return [
-    "Fork source:",
-    `- Source: ${source}`,
-    "- This is a new execution session. Use the source as provenance/context; do not continue the exact source session.",
-  ].join("\n");
+  return `@${invocation.requesterId.replace(/^@+/, "")}`;
 }
 
 export function buildScoutReplyContext(agentName: string, invocation: InvocationRequest): ScoutReplyContext | null {
@@ -799,134 +577,64 @@ export function invocationContextEntries(invocation: InvocationRequest): [string
     .filter(([key]) => key !== SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY);
 }
 
-function formatInvocationContextValue(value: unknown): string {
-  if (typeof value === "string") {
-    return value;
+// Remember only the introduction, never a task, return address or credential.
+const INTRODUCTION = "Scout connects agents. Your final answer goes back automatically. No separate reply needed.";
+
+const REPLY_HINT = "Your final answer is the reply.";
+
+/** Preserve raw, unaddressed harness input. Routed human messages get a
+ * distinct hint so transcript readers can still recover the person's words. */
+export function operatorInvocationPrompt(invocation: InvocationRequest): string {
+  const parts = plainPromptParts(invocation);
+  // A harness slash command takes the rest of the input as its arguments.
+  const command = /^\/[\w:-]+(?:\s|$)/u.test(invocation.task.trimStart());
+  if (!command && (invocation.messageId || invocation.conversationId)) {
+    parts.push(`(Via Scout. ${replyInstruction(invocation, true)})`);
   }
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+  return parts.join("\n\n");
 }
 
-function buildScoutReplyContextPrompt(context: ScoutReplyContext | null): string[] {
-  const replyInstruction = context?.completion ? [
-    "> This ask requires explicit completion. Use `reply` with ref and progress=true for updates.",
-    "> Before your final, call `current_reply_context` for the current flight and revision; wait for all joined work to settle.",
-    "> Submit `reply` with the task ref and a new stable requestId, or run `scout reply --ref <invocationId> \"<final result>\"`.",
-    "> Your plain final assistant output does not complete this ask. Use `ask` with relation to opt child work into the parent's completion obligations.",
-  ] : context?.replyPath === "mcp_reply"
-    ? [
-        "> First, immediately publish a short broker-visible acknowledgement in the same conversation.",
-        "> Use the provided Scout reply tool for progress acknowledgement and the final answer; do not create a new send/ask.",
-        "> Call `reply` with the task ref and progress=true for acknowledgement; omit progress for the final answer.",
-      ]
-    : [
-        "> Do not publish a separate acknowledgement or progress update through Scout for this request.",
-        "> Your final assistant message will be delivered back through the Scout broker.",
-        "> Do not call `reply` or `ask` to answer this request.",
-      ];
-  const header = [
-    "<!-- SCOUT BROKER REPLY MODE -->",
-    "> **Reply mode:** You are answering a Scout ask.",
-    ...replyInstruction,
-    context?.completion
-      ? "> Use Scout replies for progress and final completion, and `ask` for delegated work."
-      : "> Only use Scout tools if you need to ask or delegate to another agent.",
-    "",
-    "<!-- SCOUT SESSION SEARCH -->",
-    "> For past harness work (what Codex/Claude/Kimi sessions said or ran), prefer `scout search` over grepping `~/.codex`, `~/.claude`, or `~/.kimi-code` by hand.",
-    "> Explicit warm-up, then query: `scout search index --source sessions --harness <id> --hours N` then `scout search query \"…\" --harness <id> --hours N`.",
-    "> `scout search status` shows coverage. Indexing is never ambient. Guide: docs/session-search.md.",
-    "",
-    "<!-- SCOUT ARTIFACT GUIDANCE -->",
-    "> For long-form deliverables, prefer a durable file when you have write access: reports, specs, diffs, logs, research bundles, or generated code.",
-    "> Keep the broker reply as the useful handoff: short summary, key decision, and absolute file path.",
-    "> Inline replies are still valid when the answer is naturally small, the requester asked for inline text, or you do not have write access.",
-  ];
-
-  if (!context) {
-    return header;
+function replyInstruction(invocation: InvocationRequest, introduced: boolean): string {
+  if (invocation.action === "wake") return "FYI. No reply needed.";
+  if (hasExplicitCompletion(invocation)) {
+    return `Explicit completion required. Wait for joined work, then check \`current_reply_context\` and use \`reply\` with ref ${invocation.id} and a stable requestId. Without tools, run \`scout reply --ref ${invocation.id} "<answer>"\`. A plain final answer cannot complete this task.`;
   }
-
-  return [
-    ...header,
-    "",
-    "<details>",
-    "<summary>Scout routing context</summary>",
-    "",
-    "ScoutReplyContext:",
-    "```json",
-    ...JSON.stringify(context, null, 2).split("\n"),
-    "```",
-    "</details>",
-  ];
+  return introduced ? REPLY_HINT : INTRODUCTION;
 }
 
-export function buildLocalAgentDirectInvocationPrompt(agentName: string, invocation: InvocationRequest): string {
-  const contextLines = invocationContextEntries(invocation)
-    .map(([key, value]) => `- ${key}: ${formatInvocationContextValue(value)}`);
-  const collaborationContext = buildInvocationCollaborationContextPrompt(invocation);
-  const forkContext = buildInvocationForkContextPrompt(invocation);
-  const attachmentsContext = buildInvocationAttachmentsPrompt(invocation);
-  const actionRules = invocation.action === "execute"
-    ? "You may inspect and modify the workspace when needed. End with the concise broker-visible reply for the requester."
-    : invocation.action === "wake"
-    ? "Treat this as a message/update, not a reply-required ask. Continue your current work and reply only if useful."
-    : "Do not modify files unless the request explicitly requires it. End with the concise broker-visible reply for the requester.";
-
-  const replyContext = buildScoutReplyContext(agentName, invocation);
-  const replyContextPrompt = invocation.action === "wake" ? [] : buildScoutReplyContextPrompt(replyContext);
-
-  return [
-    buildInvocationOpener(invocation),
-    buildInvocationDispatchLine(invocation),
-    replyContextPrompt.length > 0 ? "" : undefined,
-    ...replyContextPrompt,
-    "",
-    actionRules,
-    invocation.action === "wake" ? undefined : "Return only the broker-visible reply for the requester.",
-    "",
-    collaborationContext,
-    forkContext,
-    contextLines.length > 0 ? `Context:\n${contextLines.join("\n")}` : undefined,
-    attachmentsContext,
-    "Task:",
-    invocation.task,
-  ]
-    .filter((value): value is string => value !== undefined)
-    .join("\n");
+export function buildLocalAgentDirectInvocationPrompt(_agentName: string, invocation: InvocationRequest, introduced = false): string {
+  return scoutMessage(invocation, introduced, true);
 }
 
-export function buildAttachedSessionInvocationPrompt(invocation: InvocationRequest, agentName = invocation.targetAgentId): string {
-  const contextLines = invocationContextEntries(invocation)
-    .map(([key, value]) => `- ${key}: ${formatInvocationContextValue(value)}`);
-  const replyContext = buildScoutReplyContext(agentName, invocation);
-  const replyContextPrompt = invocation.action === "wake" ? [] : buildScoutReplyContextPrompt(replyContext);
-  const forkContext = buildInvocationForkContextPrompt(invocation);
-  const attachmentsContext = buildInvocationAttachmentsPrompt(invocation);
+export function buildAttachedSessionInvocationPrompt(invocation: InvocationRequest, _agentName = invocation.targetAgentId, introduced = false): string {
+  return scoutMessage(invocation, introduced, false);
+}
 
-  return [
-    buildInvocationOpener(invocation),
-    buildInvocationDispatchLine(invocation),
-    replyContextPrompt.length > 0 ? "" : undefined,
-    ...replyContextPrompt,
-    "",
-    invocation.action === "wake"
-      ? "Treat this as a direct message/update to the current session. No reply is required; respond only if it is useful."
-      : "Treat this as a direct message to the current session, but return only the broker-visible reply for Scout delivery.",
-    forkContext,
-    contextLines.length > 0 ? `Context:\n${contextLines.join("\n")}` : undefined,
-    attachmentsContext,
-    "",
-    invocation.task,
-  ]
-    .filter((value): value is string => value !== undefined)
-    .join("\n");
+function scoutMessage(invocation: InvocationRequest, introduced: boolean, direct: boolean): string {
+  const parts = plainPromptParts(invocation);
+  if (direct) {
+    const collaboration = buildInvocationCollaborationContextPrompt(invocation);
+    if (collaboration) parts.push(collaboration);
+  }
+  const scope = !direct || invocation.action === "wake" ? ""
+    : invocation.action === "execute" ? " You may edit the workspace as needed."
+    : " Only edit files if explicitly requested.";
+  const instruction = replyInstruction(invocation, introduced);
+  parts.push(`(From ${scoutSender(invocation)} through Scout. ${instruction}${scope})`);
+  return parts.join("\n\n");
+}
+
+/** A terminal without transcript capture must be able to answer without having read a guide. */
+export function terminalInvocationPrompt(agentName: string, invocation: InvocationRequest, command: string): string {
+  const parts = plainPromptParts(invocation, invocation.action !== "wake");
+  const ref = hasExplicitCompletion(invocation) ? invocation.id : invocation.messageId ?? invocation.id;
+  const instruction = invocation.action === "wake" ? "FYI. No reply needed."
+    : `Text in this terminal stays here. ${hasExplicitCompletion(invocation) ? "Wait for joined work. " : ""}Use the Scout reply tool with ref ${ref} or run ${command} reply --as ${agentName} --ref ${ref} "<answer>".`;
+  // A registered terminal may have no task marker or transcript reader.
+  // Give operator messages the same distinct byline as direct turns.
+  const sender = isPlainOperatorTurn(invocation) ? "Via Scout" : `From ${scoutSender(invocation)} through Scout`;
+  parts.push(`(${sender}. ${instruction})`);
+  return composerMessage(parts.join("\n\n"));
 }
 
 export function plainPromptParts(invocation: InvocationRequest, includeFork = true): string[] {
@@ -947,30 +655,27 @@ export function plainPromptParts(invocation: InvocationRequest, includeFork = tr
 /** A borrowed terminal has a small, visible composer. Keep the message,
  * attribution, routing identifiers and reply contract without the full guide.
  * An independent session may have no Scout tools, so keep the task inline. */
-export function buildBackgroundInvocationPrompt(invocation: InvocationRequest): string {
-  if (isPlainOperatorTurn(invocation)) return withScoutTaskMarker(plainPromptParts(invocation).join("\n\n"), invocation.id);
+export function buildBackgroundInvocationPrompt(invocation: InvocationRequest, introduced = false): string {
+  if (isPlainOperatorTurn(invocation)) return withScoutTaskMarker(operatorInvocationPrompt(invocation), invocation.id);
   const ref = invocation.messageId ?? invocation.id;
-  const unverified = brokerAttributionFromMetadata(invocation.metadata)?.source === "unverified";
-  const reply = invocation.action === "wake" ? "FYI. No reply needed."
-    : hasExplicitCompletion(invocation)
-      ? `Use Scout current_reply_context, then reply with ref ${invocation.id} and a stable requestId for explicit completion. A plain final answer cannot complete this task.`
-      : "Your final answer goes to the sender.";
-  const header = `Scout from ${unverified ? "unverified sender " : ""}${invocation.requesterId} (${ref}). ${reply}`;
+  const reply = replyInstruction(invocation, introduced);
+  // Keep a safe prefix in a borrowed composer. A leading slash can invoke a harness command.
+  const header = `Scout from ${scoutSender(invocation)} (${ref}). ${reply}`;
   return withScoutTaskMarker([header, ...plainPromptParts(invocation)].join("\n"), invocation.id);
 }
 
 /**
  * What Scout sends a harness over ACP when it should read like a person typing:
- * the task as written, then a short note on who sent it. Over ACP the turn's
- * own answer goes back to the requester, so no reply instructions are needed.
+ * the task as written, then a short note on the sender and reply method.
  */
 export function buildPlainAcpInvocationPrompt(invocation: InvocationRequest): string {
   const parts = plainPromptParts(invocation, invocation.action !== "wake");
+  const sender = scoutSender(invocation).replace(/^@/, "");
   if (invocation.action === "wake") {
-    parts.push(`(For your information, from ${invocation.requesterId} through Scout. No reply needed.)`);
+    parts.push(`(For your information, from ${sender} through Scout. No reply needed.)`);
     return parts.join(" ");
   }
-  parts.push(`(From ${invocation.requesterId} through Scout.)`);
+  parts.push(`(From ${sender} through Scout. ${REPLY_HINT})`);
   return parts.join(" ");
 }
 

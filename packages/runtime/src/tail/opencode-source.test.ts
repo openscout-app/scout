@@ -198,6 +198,22 @@ describe("OpenCode SQLite store", () => {
     expect(parse(transcript).map((event) => event.kind)).toEqual(["tool"]);
   });
 
+  test("reads OpenCode controls before clipping previews and keeps original store text", () => {
+    const db = createV2Store(dbPath);
+    const now = Date.now();
+    addSession(db, "ses_marker", "/fixture", "Greetings", now);
+    const reminder = "<system-reminder><agent-context>" + "x".repeat(500) + "</agent-context></system-reminder>";
+    addRow(db, "ses_marker", "ask", 1, "user", { text: "Say hello.\n\n" + reminder }, now);
+    const text = "\n\n<greeting-message />\n### Welcome.";
+    addRow(db, "ses_marker", "reply", 2, "assistant", {
+      content: [{ type: "text", text, time: { completed: now } }], finish: "stop",
+    }, now);
+    db.close();
+    const [ask, reply] = parse(OpenCodeSource.findTranscript!("ses_marker")!);
+    expect(ask).toMatchObject({ summary: "Say hello.", prompt: { words: "Say hello." } });
+    expect(reply).toMatchObject({ kind: "assistant", summary: "### Welcome.", raw: { text } });
+  });
+
   test("findTranscript locates a session outside the discovery window", () => {
     const db = createV2Store(dbPath);
     addSession(db, "ses_archive", "/fixture/archive", "Archived fixture", Date.now() - 10 * 24 * 60 * 60 * 1000);
@@ -222,7 +238,7 @@ describe("OpenCode SQLite store", () => {
     db.query("INSERT INTO message VALUES ('msg_a', 'ses_v1', ?, ?, ?)").run(now - 900, now - 900, JSON.stringify({ role: "user", time: { created: now - 900 } }));
     db.query("INSERT INTO part VALUES ('prt_a', 'msg_a', 'ses_v1', ?, ?, ?)").run(now - 900, now - 900, JSON.stringify({ type: "text", text: "Hello from 1.x" }));
     db.query("INSERT INTO message VALUES ('msg_b', 'ses_v1', ?, ?, ?)").run(now - 800, now - 700, JSON.stringify({ role: "assistant", time: { created: now - 800, completed: now - 700 } }));
-    db.query("INSERT INTO part VALUES ('prt_b', 'msg_b', 'ses_v1', ?, ?, ?)").run(now - 800, now - 700, JSON.stringify({ type: "text", text: "Reply from 1.x" }));
+    db.query("INSERT INTO part VALUES ('prt_b', 'msg_b', 'ses_v1', ?, ?, ?)").run(now - 800, now - 700, JSON.stringify({ type: "text", text: "<greeting-message />\nReply from 1.x" }));
     db.close();
 
     const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0]!;

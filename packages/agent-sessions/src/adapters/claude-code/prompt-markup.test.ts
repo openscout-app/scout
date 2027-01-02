@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { promptHeadline } from "../../protocol/prompt-parts.ts";
+import { promptHeadline, promptRequestText } from "../../protocol/prompt-parts.ts";
 import { classifyClaudeCodePrompt } from "./prompt-markup.ts";
 
 // Samples are lifted from real Claude Code transcripts (paths shortened).
@@ -209,6 +209,19 @@ describe("classifyClaudeCodePrompt", () => {
     expect(result.parts).toEqual([{ kind: "context", name: "harness-text", label: "Added by Claude Code", text: "# /commit - Git Commit and Push\n\nYou are a helpful assistant that creates commits." }]);
     expect(result.words).toBe("");
     expect(result.harnessOnly).toBe(true);
+  });
+
+  test("literal tags in code, inline examples and pastes survive alongside a host reminder", () => {
+    const example = [
+      "Explain <system-reminder>x</system-reminder> markup.  ",
+      "Keep this line break.",
+      "```xml", "<system-reminder>example</system-reminder>", "```",
+    ].join("\n");
+    const input = "<system-reminder>internal</system-reminder>\n" + example + "\n<pasted_content>More examples</pasted_content>";
+    const classified = classifyClaudeCodePrompt(input);
+    expect(classified.words).toBe(example);
+    expect(promptRequestText(classified)).toBe(example + "\n\nMore examples");
+    expect(promptHeadline(classified)).toBe(example);
   });
 
   test("a headline reads as words, else as what Claude Code did", () => {

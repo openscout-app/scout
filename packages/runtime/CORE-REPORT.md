@@ -19,7 +19,9 @@ harness probing at runtime. It adds no route.
 `expectedNodeId` checks the returned node. Each `CoreHealthObservation` also
 names the instance/endpoint that was actually read and its observation time.
 A different endpoint, instance or node cannot establish the selected core's
-state. A missing expected identity is unverified, not matched.
+state. A missing expected identity is unverified, not matched. Take the
+expectation from configuration or from the persisted node identity
+(`readStableLocalNodeId`), never from the health response being checked.
 
 Health observation states are `observed`, `not_checked`, `unavailable`,
 `timed_out`, `cancelled`, `refused` and `invalid_response`.
@@ -58,7 +60,8 @@ There are five checks: health, startup, projection, journal and storage.
 - A degraded or disabled projection, nonzero skip ledger or open quarantine
   is impaired. A warming projection is starting.
 - Failing canonical journal writes are impaired. Error code, count and
-  timestamps remain in the original evidence.
+  timestamps remain in the original evidence. Spine is the canonical journal;
+  its writer supplies `storage.journal`.
 - Cached critical disk pressure, maintenance-needed storage or a storage
   maintenance error is impaired. Unknown measurements, missing sample time or
   a failed measurement are inconclusive. Last known pressure remains impaired

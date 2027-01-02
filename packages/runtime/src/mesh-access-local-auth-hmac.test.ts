@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { LOCAL_ADMIN_HEADER, LOCAL_ADMIN_HEADERS, signLocalAdminRequest, verifyLocalAdminRequest } from "./mesh-access-local-auth.js";
-import { PeerNonceCache, PEER_AUTH_MAX_SKEW_MS, PRE_BOOT_GRACE_MS, peerRequestSigningPayload, sha256Hex } from "./mesh-peer-auth.js";
+import { localAdminNonceClaim, LOCAL_ADMIN_HEADER, LOCAL_ADMIN_HEADERS, signLocalAdminRequest, verifyLocalAdminRequest } from "./mesh-access-local-auth.js";
+import { PeerNonceCache, PEER_AUTH_MAX_SKEW_MS, peerRequestSigningPayload, sha256Hex } from "./mesh-peer-auth.js";
 const key = "a1".repeat(32), now = 1_000_000, destinationKeyId = "b".repeat(64);
 const request = { method: "POST", path: "/v1/access/admin?mode=local", body: '{"operation":"status"}', destinationKeyId, ts: now, nonce: "0123456789abcdef" };
 function fixture() {
@@ -47,7 +47,7 @@ describe("local administration request HMAC", () => {
     const input = fixture();
     expect(verifyLocalAdminRequest(key, { ...input, now: now + PEER_AUTH_MAX_SKEW_MS + 1 }).ok).toBe(false);
     expect(verifyLocalAdminRequest(key, { ...input, now: now - PEER_AUTH_MAX_SKEW_MS - 1 }).ok).toBe(false);
-    expect(verifyLocalAdminRequest(key, { ...input, bootedAt: now + PRE_BOOT_GRACE_MS + 1 }).ok).toBe(false);
+    expect(verifyLocalAdminRequest(key, { ...input, bootedAt: now + 1 }).ok).toBe(false);
     expect(verifyLocalAdminRequest(key, { ...input, headers: { ...input.headers, [LOCAL_ADMIN_HEADERS.ts]: "Infinity" } }).ok).toBe(false);
     expect(verifyLocalAdminRequest(key, input).ok).toBe(true);
   });
@@ -57,4 +57,20 @@ describe("local administration request HMAC", () => {
     expect(() => signLocalAdminRequest(key, { ...request, nonce: "short" })).toThrow();
     expect(() => signLocalAdminRequest(key, { ...request, ts: NaN })).toThrow();
   });
+});
+
+test("local nonces stay in memory for as long as their proof is valid; a peer's go to the store", () => {
+  const stored: string[] = [];
+  const claims = localAdminNonceClaim({ claim: (keyId) => { stored.push(keyId); return true; } });
+  const now = 1_000_000, local = "local-admin:node";
+  expect(claims.claim(local, "a", now)).toBe(true);
+  expect(claims.claim(local, "a", now + 1)).toBe(false);
+  // Signed a full skew ahead, this proof is still within the skew here.
+  expect(claims.claim(local, "a", now + 2 * PEER_AUTH_MAX_SKEW_MS - 1)).toBe(false);
+  // More than the cap a peer has: a busy local client is never refused.
+  for (let i = 0; i < 12_000; i++) expect(claims.claim(local, `n${i}`, now + 2)).toBe(true);
+  expect(stored).toEqual([]);
+  claims.claim("peer-key", "a", now);
+  claims.claim("guest:key", "a", now);
+  expect(stored).toEqual(["peer-key", "guest:key"]);
 });

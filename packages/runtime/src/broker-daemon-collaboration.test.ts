@@ -10,6 +10,60 @@ import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harn
 const broker = createBrokerDaemonTestHarness();
 
 describe("broker daemon collaboration routes", () => {
+  test("a local head wakes on an event alone, a record and a failed dispatch before the safety sweep", async () => {
+    const harness = await broker.startBroker();
+    await broker.seedBasicConversation(harness);
+    // Three coalesced commits need 750 ms in an idle process. Give loaded
+    // hosts room, while failing well before the 15-second safety sweep.
+    const response = await fetch(harness.baseUrl + "/v1/coordination/head?live=auxiliary", {
+      headers: { accept: "text/event-stream" }, signal: AbortSignal.timeout(9_000),
+    });
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    async function next() {
+      while (!buffer.includes("\n\n")) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("local coordination head closed");
+        buffer += decoder.decode(value, { stream: true });
+      }
+      const end = buffer.indexOf("\n\n");
+      const frame = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      return JSON.parse(frame.slice(6)).head as { collaboration: string; dispatches: string };
+    }
+    try {
+      const start = await next();
+      const now = Date.now();
+      await broker.postJson(harness.baseUrl, "/v1/collaboration/records", {
+        id: "work-head", kind: "work_item", state: "working", acceptanceState: "none",
+        title: "Head coverage", createdById: "operator", ownerId: "fabric", nextMoveOwnerId: "fabric",
+        conversationId: "channel.shared", createdAt: now, updatedAt: now,
+      });
+      const record = await next();
+      expect(record.collaboration).not.toBe(start.collaboration);
+      expect(record.dispatches).toBe(start.dispatches);
+      await broker.postJson(harness.baseUrl, "/v1/collaboration/events", {
+        id: "event-head", recordId: "work-head", recordKind: "work_item", kind: "created",
+        actorId: "operator", at: now, summary: "Head coverage",
+      });
+      const event = await next();
+      expect(event.collaboration).not.toBe(record.collaboration);
+      expect(event.dispatches).toBe(record.dispatches);
+      const failed = await broker.postJsonStatus(harness.baseUrl, "/v1/deliver", {
+        requestId: "missing-head", requesterId: "operator", body: "Local fixture", intent: "consult",
+        target: { kind: "agent_label", label: "@missing-fixture-target" },
+      });
+      expect(failed.status).toBe(422);
+      const dispatch = await next();
+      expect(dispatch.dispatches).not.toBe(event.dispatches);
+      expect(dispatch.collaboration).toBe(event.collaboration);
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }, 15_000);
+
   test("links broker delivery work items to invocations and terminal flights", async () => {
     const harness = await broker.startBroker();
     await broker.seedBasicConversation(harness);
