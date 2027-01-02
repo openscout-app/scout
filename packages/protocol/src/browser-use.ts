@@ -58,8 +58,21 @@ export type BrowserWindowBounds = {
   height: number;
 };
 
+/**
+ * How a browser action was delivered:
+ * - "agent_screen": the browser window was checked to be on the agent screen first.
+ * - "direct": sent straight to the browser, on the operator's screen.
+ * - "none": not sent. The agent screen was refused, or was required and could not be used.
+ */
+export type BrowserDelivery = "agent_screen" | "direct" | "none";
+
 export type BrowserSupervisionReceipt = {
+  /** Where the action ran, or was going to run when `delivery` is "none". */
   screen: BrowserScreenSpace;
+  /** What was asked for, when the action did not run there. */
+  requestedScreen?: BrowserScreenSpace;
+  /** Left out when it is not known, or when the action needs no screen. */
+  delivery?: BrowserDelivery;
   active: boolean;
   leaseId?: string;
   screenId?: string;
@@ -166,6 +179,8 @@ export type BrowserActionRequest = {
   background?: boolean;
   /** Internal target window bounds resolved from Scout Computer's virtual agent screen. */
   windowBounds?: BrowserWindowBounds;
+  /** Internal: the action must not run unless the window is on the agent screen (`windowBounds`). */
+  requireAgentScreen?: boolean;
   scope?: "tab" | "browser";
   policy?: BrowserOriginPolicy;
 };
@@ -175,6 +190,7 @@ export type BrowserReceipt = {
   action: BrowserActionKind;
   adapter: BrowserAdapterId;
   mode: BrowserSurfaceMode;
+  /** Where the action actually ran, not what was asked for. */
   screen?: BrowserScreenSpace;
   leaseId?: string;
   url?: string;
@@ -184,6 +200,8 @@ export type BrowserReceipt = {
   artifactPath?: string;
   snapshot?: unknown;
   supervision?: BrowserSupervisionReceipt;
+  /** Internal: what an adapter given `windowBounds` found when it checked where the window is. */
+  windowPlacement?: "agent_screen" | "elsewhere";
   data?: unknown;
   error?: string;
   at: number;

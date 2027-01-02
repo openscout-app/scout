@@ -1,6 +1,13 @@
 import { setTimeout as pause } from "node:timers/promises";
 import { registryCountsSql, retiredActorPage, type RegistryCounts } from "./spine/schema.js";
-import { pinRegistry } from "./broker-cold-registry.js";
+import {
+  collaborationDependencyIds,
+  isAgedPastRecencyWindow,
+  pinRegistry,
+  resolveBrokerRecencyPolicy,
+  type BrokerRecencyOptions,
+} from "./broker-cold-registry.js";
+import { invocationWorkId } from "./broker-failed-work.js";
 import { ColdRegistry, matchingConversations, conversationDirectory } from "./registry.js";
 import { HISTORY_PAGE, SESSION_PAGE, REQUESTER_PAGE } from "./spine/session-index.js";
 import {
@@ -377,7 +384,9 @@ export class SpineBrokerStore {
   }
 
   /** Stream complete routing keys, retaining only active payloads and recent history. */
-  hydrateWorkingSnapshot(): RuntimeRegistrySnapshot {
+  hydrateWorkingSnapshot(options: { now?: number; recency?: BrokerRecencyOptions } = {}): RuntimeRegistrySnapshot {
+    const now = options.now ?? Date.now();
+    const recency = resolveBrokerRecencyPolicy(options.recency);
     const registry = new ColdRegistry({
       actors: ids => this.readRows("actor", ids, row => spineRecordToActorAndAgent(row).actor),
       agents: ids => this.readRows("actor", ids, row => spineRecordToActorAndAgent(row).agent),
@@ -418,12 +427,22 @@ export class SpineBrokerStore {
     }
 
     for (const row of this.collectionPages("conversation")) {
+      const lastMessageAt = Number(row.lastMessageAt ?? 0);
       const conv = spineRecordToConversation(row);
-      if (conv.id) registry.conversations.add(conv, registry.conversations.hot.size < MAX_HYDRATED_CONVERSATIONS
-        || Boolean(conv.metadata?.pinned));
+      if (!conv.id) continue;
+      const updatedAt = Math.max(
+        Number.isFinite(lastMessageAt) ? lastMessageAt : 0,
+        Number(conv.metadata?.updatedAt ?? 0),
+        Number(conv.createdAt ?? 0),
+      );
+      if (updatedAt > 0) registry.conversations.activityAt.set(conv.id, updatedAt);
+      const isRecentHot = registry.conversations.hot.size < MAX_HYDRATED_CONVERSATIONS
+        && !isAgedPastRecencyWindow(updatedAt, recency.hotWindowMs, now);
+      registry.conversations.add(conv, Boolean(conv.metadata?.pinned) || isRecentHot);
     }
 
     const hydratedInvocationIds = new Set<string>();
+    const flightActivityByInvocation = new Map<string, number>();
     for (const state of ACTIVE_FLIGHT_STATES) {
       for (const row of this.collectionPages("flight", { state })) {
         const flight = spineRecordToFlight(row);
@@ -435,9 +454,17 @@ export class SpineBrokerStore {
     }
     for (const row of this.collectionPages("flight", {}, MAX_HYDRATED_RECENT_FLIGHTS)) {
       const flight = spineRecordToFlight(row);
-      if (flight.id && !snapshot.flights[flight.id]) {
-        snapshot.flights[flight.id] = flight;
-        if (flight.invocationId) hydratedInvocationIds.add(flight.invocationId);
+      if (!flight.id || snapshot.flights[flight.id]) continue;
+      const completedAt = flight.completedAt ?? flight.startedAt ?? 0;
+      if (!flightCompletion(flight)?.awaitingFinal
+        && isAgedPastRecencyWindow(completedAt, recency.hotWindowMs, now)) {
+        continue;
+      }
+      snapshot.flights[flight.id] = flight;
+      if (flight.invocationId) {
+        hydratedInvocationIds.add(flight.invocationId);
+        const prev = flightActivityByInvocation.get(flight.invocationId) ?? 0;
+        if (completedAt > prev) flightActivityByInvocation.set(flight.invocationId, completedAt);
       }
     }
 
@@ -465,9 +492,22 @@ export class SpineBrokerStore {
     }
     for (const row of this.collectionPages("invocation", {}, MAX_HYDRATED_RECENT_INVOCATIONS)) {
       const inv = spineRecordToInvocation(row);
-      if (inv.id && !snapshot.invocations[inv.id]) {
-        snapshot.invocations[inv.id] = inv;
-      }
+      if (!inv.id || snapshot.invocations[inv.id]) continue;
+      const activityAt = flightActivityByInvocation.get(inv.id) ?? inv.createdAt;
+      if (isAgedPastRecencyWindow(activityAt, recency.hotWindowMs, now)) continue;
+      snapshot.invocations[inv.id] = inv;
+    }
+
+    const liveInvocationIds = new Set(
+      Object.values(snapshot.flights)
+        .filter(f => ACTIVE_FLIGHT_STATES.some(s => s === f.state) || flightCompletion(f)?.awaitingFinal)
+        .map(f => f.invocationId),
+    );
+    const liveWorkIds = new Set<string>();
+    for (const invId of liveInvocationIds) {
+      const inv = snapshot.invocations[invId];
+      const workId = inv ? invocationWorkId(inv) : undefined;
+      if (workId) liveWorkIds.add(workId);
     }
 
     if (this.options.aux || this.kernel.reader.readInternal(workMigrationPhase) === "spine_authoritative") {
@@ -494,42 +534,63 @@ export class SpineBrokerStore {
         }
       };
 
+      const hydrateMissingCollaborationIds = (ids: readonly string[]): CollaborationRecord[] => {
+        const missing = ids.filter(id => !snapshot.collaborationRecords[id]);
+        if (missing.length === 0) return [];
+        const loaded: CollaborationRecord[] = [];
+        const found = new Set<string>();
+        for (const workItem of this.getWorkItems(missing)) {
+          if (!workItem.id || snapshot.collaborationRecords[workItem.id]) continue;
+          snapshot.collaborationRecords[workItem.id] = workItem;
+          found.add(workItem.id);
+          loaded.push(workItem);
+        }
+        for (const id of missing) {
+          if (found.has(id) || snapshot.collaborationRecords[id]) continue;
+          const record = this.getCollaborationRecord(id);
+          if (!record?.id) continue;
+          snapshot.collaborationRecords[record.id] = record;
+          loaded.push(record);
+        }
+        return loaded;
+      };
+
       for (const state of ACTIVE_WORK_ITEM_STATES) {
         hydrateCollaborationState("work_item", state);
       }
       for (const state of ACTIVE_QUESTION_STATES) {
         hydrateCollaborationState("question", state);
       }
+      hydrateMissingCollaborationIds([...liveWorkIds]);
       for (const record of this.listCollaborationRecords({ limit: MAX_HYDRATED_RECENT_COLLABORATION_RECORDS })) {
-        if (record.id && !snapshot.collaborationRecords[record.id]) {
-          snapshot.collaborationRecords[record.id] = record;
+        if (!record.id || snapshot.collaborationRecords[record.id]) continue;
+        // Closed/declined questions cool past the hot window (fetched fresh via
+        // runtime.collaborationRecord); recent terminal work items keep the 500
+        // cap so 7-day work boards, swarm plans, and lane heads stay authoritative.
+        if (record.kind === "question" && isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, recency.hotWindowMs, now)) {
+          continue;
         }
+        snapshot.collaborationRecords[record.id] = record;
       }
 
-      const pendingParentIds = new Set<string>();
+      const pendingDepIds = new Set<string>();
       for (const record of Object.values(snapshot.collaborationRecords)) {
-        if (record.parentId && !snapshot.collaborationRecords[record.parentId]) {
-          pendingParentIds.add(record.parentId);
+        for (const depId of collaborationDependencyIds(record)) {
+          if (!snapshot.collaborationRecords[depId]) pendingDepIds.add(depId);
         }
       }
-      while (pendingParentIds.size > 0) {
-        const nextBatch = [...pendingParentIds];
-        pendingParentIds.clear();
-        for (const parentId of nextBatch) {
-          if (snapshot.collaborationRecords[parentId]) continue;
-          const parent = this.getCollaborationRecord(parentId);
-          if (!parent?.id) continue;
-          snapshot.collaborationRecords[parent.id] = parent;
-          if (parent.parentId && !snapshot.collaborationRecords[parent.parentId]) {
-            pendingParentIds.add(parent.parentId);
+      while (pendingDepIds.size > 0) {
+        const nextBatch = [...pendingDepIds];
+        pendingDepIds.clear();
+        for (const dep of hydrateMissingCollaborationIds(nextBatch)) {
+          for (const nextDepId of collaborationDependencyIds(dep)) {
+            if (!snapshot.collaborationRecords[nextDepId]) pendingDepIds.add(nextDepId);
           }
         }
       }
     }
 
-    const live = new Set(Object.values(snapshot.flights).filter(f => ACTIVE_FLIGHT_STATES.some(s => s === f.state) || flightCompletion(f)?.awaitingFinal)
-      .map(f => f.invocationId));
-    pinRegistry(snapshot, Object.values(snapshot.invocations).filter(i => live.has(i.id)));
+    pinRegistry(snapshot, Object.values(snapshot.invocations).filter(i => liveInvocationIds.has(i.id)), { now, recency });
     snapshot.readCursors = this.readCursorsFor(registry.conversations.hot.keys());
     this.working = registry;
     return snapshot;

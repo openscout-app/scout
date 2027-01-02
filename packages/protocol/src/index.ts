@@ -170,3 +170,4 @@ export * from "./sandbox.js";
 export * from "./flight-friction.js";
 export * from "./memory-proposal.js";
 export * from "./memory-radar.js";
+export type * from "./worktree-inventory.js";

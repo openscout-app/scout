@@ -68,8 +68,9 @@ Operator path: `scout service status|start|stop|restart` → the runtime's servi
 | `supervise` | long-running | spawn/restart base with backoff |
 | `probes serve` | long-running | serve probe and native read requests over a Unix socket |
 | `pipe-log --max-bytes <N> <path>` | stdin until EOF | rotate tmux pane logs without a Bun VM (#1003) |
+| `tree-size <folder> [--exclude <folder>]...` | one-shot | print private and allocated bytes as JSON; the runtime runs it for `GET /v1/worktrees` |
 
-Run the latter as `scoutd pipe-log --max-bytes <N> <path>`. Host inventory
+Run the pipe as `scoutd pipe-log --max-bytes <N> <path>`. Host inventory
 comes from the broker at `GET /v1/host/inventory`, not a menu child (#1011).
 
 ## Daemon State
@@ -125,11 +126,17 @@ the broker writer or routing path.
 
 ## Memory pressure and launch policy
 
+Under host `Pressure::Warn` or `Pressure::Critical` (when `scout-broker`
+is at least 256 MiB and below its soft threshold), `memory_watch.rs`
+issues an independently rate-limited gentle `POST /v1/memory/trim`
+(`x-openscout-trim-mode: gentle`, 5-minute cooldown) that respects the
+broker's hot recency window and never arms or delays tripwire relief.
 At the soft threshold (default 75% of the broker hard limit),
-`memory_watch.rs` requests `POST /v1/memory/trim` over the Unix socket.
-It signs the `local-admin:v1` request with HMAC-SHA256. Trimming is not
-permission to restart: check the matching PID and `safeToDrain` again
-before termination. See [the seven blockers](broker.agent.md#residency-and-service-boundaries)
+`memory_watch.rs` requests a full `POST /v1/memory/trim` over the Unix
+socket. Both sign the `local-admin:v1` request with HMAC-SHA256.
+Trimming is not permission to restart: check the matching PID and
+`safeToDrain` again before termination. See
+[the seven blockers](broker.agent.md#residency-and-service-boundaries)
 (#1022).
 
 With `OPENSCOUT_USE_AOT=1`, `base-daemon.ts` can substitute

@@ -145,21 +145,40 @@ Mesh ≠ exactly-once, consensus, or transcript replication.
 
 ## Residency and service boundaries
 
-- `BrokerResidency` in `broker-residency.ts` bounds terminal invocations at
-  512 entries or 8 MiB, whichever comes first. Rotation budgets eligible
-  flights (200), terminal collaboration records (500), messages (2,000)
-  and conversations (128). Live and pinned records are protected (#1001).
-- `broker-cold-registry.ts` keeps compact routing indexes complete. Fault
-  cold payloads from Spine and warm active participants, not the entire
-  registry. See [Spine and memory](spine-and-memory.agent.md) (#1013).
+- `BrokerResidency` in `broker-residency.ts` biases RAM residency toward
+  recency using two tunable constants in `broker-cold-registry.ts`:
+  `BROKER_HOT_RECENCY_HOURS = 24` (`OPENSCOUT_BROKER_HOT_RECENCY_HOURS`)
+  and `BROKER_WARM_RECENCY_HOURS = 72` (`OPENSCOUT_BROKER_WARM_RECENCY_HOURS`).
+  Terminal flights, terminal invocations (aged by completion time),
+  terminal questions, unpinned messages and conversations (aged by latest
+  message/update activity) cool out of RAM past the hot window while
+  staying within count caps (512 invocations / 8 MiB, 200 flights, 500
+  terminal collaboration records, 2,000 messages, 128 conversations).
+  Live work, non-terminal collaboration records, recent terminal work
+  items (within the 500-record cap so 7-day boards and swarm plans remain
+  authoritative), and parent/swarm/`needs` prerequisite chains of retained
+  records stay protected (#1001).
+- `broker-cold-registry.ts` keeps compact routing indexes complete, pins
+  active-field agents/endpoints within the hot window (and active
+  collaboration participants within the warm window), and faults cold
+  payloads fresh from Spine on demand without promoting them back into hot
+  RAM. See [Spine and memory](spine-and-memory.agent.md) (#1013).
 - `broker-operator-http-routes.ts` accepts signed local-admin `POST /v1/memory/trim`
-  over UDS, not browser or forwarded requests. Both 200 and cooldown 429
+  over UDS, not browser or forwarded requests (`x-openscout-trim-mode: gentle`
+  preserves hot-window terminal caches for host-pressure trims; soft/hard
+  tripwire trims clear terminal caches). Both 200 and cooldown 429
   include readiness. `safeToDrain` requires zero `activeInvocations`,
   `activeFlights`, `activeTasks`, `liveChildProcesses`, `pendingDispatches`
   and `pendingWrites`, and false `managedWebServer` (#1022).
 - `VercelBoardWorkerPool` in `vercel-board/worker.ts` shares workers by
   credential and retires idle processes (#1004). ACP turns and Claude
   transcript discovery load tail on demand, not at broker startup (#1017).
+- `GET /v1/worktrees` lists every linked worktree of every known repository, and
+  `POST /v1/worktrees/retire` `{ paths, dryRun? }` removes exact ones. Both are
+  `local` tier (`worktree-inventory.ts`). The list never waits for a scan:
+  `git`, `size` and `reclaim` are null or `scanning` until one reports. Retire
+  reads Git state and live use again before each removal. The hourly sweep
+  (`/v1/worktrees/retirement`) touches only `origin: "scout"` worktrees.
 - `GET /v1/host/inventory` serves a common host inventory (#1011).
   Unfiltered `GET /v1/messages` reads the global creation-time index
   instead of scanning each conversation (#1028).

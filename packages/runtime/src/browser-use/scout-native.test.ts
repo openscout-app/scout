@@ -2556,3 +2556,120 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     ).toBeNull();
   });
 });
+
+describe("managed Chrome on the agent screen", () => {
+  const screen = { x: 2560, y: 0, width: 1440, height: 900 };
+  const onOperatorScreen = { left: 100, top: 100, width: 1200, height: 800, windowState: "normal" };
+  const PRIVATE = "https://openscout.app/private";
+
+  /** Managed Chrome over a fake CDP endpoint that keeps one window, and may refuse to move it. */
+  async function chrome(options: { running: boolean; moves: boolean }, use: (browser: {
+    adapter: ReturnType<typeof createScoutNativeBrowserAdapter>;
+    log: string[];
+    launchedWith: () => string | undefined;
+  }) => Promise<void>) {
+    const { dir, cleanup } = makeSupportDir();
+    const portFile = join(dir, "Scout", "ChromeProfiles", "agent-browser", "DevToolsActivePort");
+    const base = "http://127.0.0.1:9399";
+    const log: string[] = [];
+    let launchedWith: string | undefined;
+    let bounds: Record<string, unknown> = { ...onOperatorScreen };
+    const tabs = [{ id: "tab-1", type: "page", title: "Blank", url: options.running ? "https://example.com/" : "about:blank", webSocketDebuggerUrl: "ws://127.0.0.1:9399/devtools/page/tab-1" }];
+    if (options.running) writeFileSync(portFile, "9399\n/devtools/browser/1\n");
+    try {
+      await use({
+        log,
+        launchedWith: () => launchedWith,
+        adapter: createScoutNativeBrowserAdapter({
+          readMacProfileOwner: fakeMacOwner,
+          supportDir: dir,
+          cdpPort: 9399,
+          chromeBin: process.execPath,
+          interactionRetryMs: 0,
+          launchChrome: async ({ url }) => { launchedWith = url; writeFileSync(portFile, "9399\n/devtools/browser/1\n"); },
+          connectCdp: async () => ({
+            async call(method, params) {
+              if (method === "Browser.getWindowForTarget") return { windowId: 7, bounds } as never;
+              if (method === "Browser.setWindowBounds" && options.moves) bounds = (params as { bounds: Record<string, unknown> }).bounds;
+              log.push(method === "Page.navigate" ? `navigate ${(params as { url: string }).url}` : method);
+              return {} as never;
+            },
+            async evaluate(expression) {
+              if (expression.includes("readyState")) return { readyState: "complete", url: PRIVATE, title: "Private" } as never;
+              log.push("evaluate");
+              return { ok: true, url: PRIVATE, title: "Private" } as never;
+            },
+            close() {},
+          }),
+          fetchImpl: (async (input: string | URL | Request) => {
+            const url = String(input);
+            if (!existsSync(portFile)) throw new Error("ECONNREFUSED");
+            if (url === `${base}/json/version`) return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9399/devtools/browser/1" });
+            if (url === `${base}/json/list`) return Response.json(tabs);
+            if (url.startsWith(`${base}/json/new?`)) {
+              const opened = decodeURIComponent(url.split("?")[1]!);
+              log.push(`new tab ${opened}`);
+              const tab = { id: "tab-2", type: "page", title: "", url: opened, webSocketDebuggerUrl: "ws://127.0.0.1:9399/devtools/page/tab-2" };
+              tabs.unshift(tab);
+              return Response.json(tab);
+            }
+            if (url.startsWith(`${base}/json/close/`)) { log.push(`close ${url.split("/").at(-1)}`); return new Response("ok"); }
+            return new Response("not found", { status: 404 });
+          }) as typeof fetch,
+        }),
+      });
+    } finally {
+      cleanup();
+    }
+  }
+
+  const open = { action: "open" as const, driverId: "a", mode: "managed" as const, profile: "agent-browser", url: PRIVATE, screen: "agent" as const, windowBounds: screen };
+
+  test("the page loads only after its window is on the agent screen", async () => {
+    await chrome({ running: false, moves: true }, async ({ adapter, log, launchedWith }) => {
+      expect(await adapter.execute(open)).toMatchObject({ ok: true, windowPlacement: "agent_screen" });
+      expect(launchedWith()).toBe("about:blank");
+      expect(log.indexOf("Browser.setWindowBounds")).toBeGreaterThanOrEqual(0);
+      expect(log.indexOf(`navigate ${PRIVATE}`)).toBeGreaterThan(log.indexOf("Browser.setWindowBounds"));
+    });
+    await chrome({ running: true, moves: true }, async ({ adapter, log }) => {
+      expect(await adapter.execute({ ...open, newTab: true })).toMatchObject({ ok: true, windowPlacement: "agent_screen" });
+      expect(log[0]).toBe("new tab about:blank");
+      expect(log).toContain(`navigate ${PRIVATE}`);
+    });
+  });
+
+  test("a window that does not move stops a required open before anything loads, and leaves no blank behind", async () => {
+    for (const [running, newTab, left] of [[false, false, "Browser.close"], [true, true, "close tab-2"], [true, false, undefined]] as const) {
+      await chrome({ running, moves: false }, async ({ adapter, log, launchedWith }) => {
+        const receipt = await adapter.execute({ ...open, newTab, requireAgentScreen: true });
+        expect(receipt).toMatchObject({ ok: false, windowPlacement: "elsewhere", data: { code: "agent_screen_not_placed" } });
+        expect(log.join("\n")).not.toContain(PRIVATE);
+        expect(launchedWith() ?? "").not.toContain(PRIVATE);
+        if (left) expect(log).toContain(left);
+        else expect(log.some((entry) => /close/i.test(entry))).toBe(false);
+      });
+    }
+  });
+
+  test("optional supervision still opens the page and reports that the window is elsewhere", async () => {
+    await chrome({ running: true, moves: false }, async ({ adapter, log }) => {
+      expect(await adapter.execute(open)).toMatchObject({ ok: true, windowPlacement: "elsewhere" });
+      expect(log).toContain(`navigate ${PRIVATE}`);
+    });
+  });
+
+  test("a click checks the window first, and does not run where it was not allowed", async () => {
+    const click = { action: "click" as const, driverId: "a", mode: "managed" as const, profile: "agent-browser", label: "Pay", screen: "agent" as const, windowBounds: screen, requireAgentScreen: true };
+    await chrome({ running: true, moves: false }, async ({ adapter, log }) => {
+      expect(await adapter.execute(click)).toMatchObject({ ok: false, data: { code: "agent_screen_not_placed" } });
+      expect(log).not.toContain("evaluate");
+    });
+    await chrome({ running: true, moves: true }, async ({ adapter, log }) => {
+      expect(await adapter.execute(click)).toMatchObject({ ok: true, windowPlacement: "agent_screen" });
+      expect(await adapter.execute(click)).toMatchObject({ ok: true, windowPlacement: "agent_screen" });
+      // Already there the second time, so the window is left alone.
+      expect(log.filter((entry) => entry === "Browser.setWindowBounds")).toHaveLength(1);
+    });
+  });
+});

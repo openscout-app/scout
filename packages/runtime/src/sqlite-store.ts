@@ -5427,8 +5427,9 @@ export class SQLiteControlPlaneStore {
       json_extract(data_json,'$.createdAt') AS created_at, conversation_id,
       json_extract(data_json,'$.ownerId') AS owner_id, json_extract(data_json,'$.nextMoveOwnerId') AS next_move_owner_id
       FROM work)`);
-    for (const { id } of queryAllDynamic<{ id: string }>(spine, sql, [...spineValues, limit])) {
-      records.push(spineWorkRecord(spine, id)!);
+    const spineIds = queryAllDynamic<{ id: string }>(spine, sql, [...spineValues, limit]).map(({ id }) => id);
+    if (spineIds.length > 0) {
+      records.push(...spineWorkRecords(spine, spineIds));
     }
     const key = options.orderByCreatedAt ? "createdAt" : "updatedAt";
     return mergePage(records, r => r[key], Boolean(options.orderByCreatedAt || options.orderByUpdatedAt), limit);

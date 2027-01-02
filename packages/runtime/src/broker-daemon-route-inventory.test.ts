@@ -261,6 +261,7 @@ const expectedRouteInventory = [
   "GET /v1/work/sweeps",
   "GET /v1/workspace/status",
   "GET /v1/workspace/suggestions",
+  "GET /v1/worktrees",
   "GET /v1/worktrees/retirement",
   "OPTIONS /v1/web/restart",
   "OPTIONS /v1/web/start",
@@ -548,6 +549,7 @@ const expectedRouteInventory = [
   "POST /v1/work/sweeps",
   "POST /v1/work/update",
   "POST /v1/workspace/ingest",
+  "POST /v1/worktrees/retire",
   "POST /v1/worktrees/retirement/sweep",
 ];
 

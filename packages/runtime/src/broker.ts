@@ -300,11 +300,15 @@ export class InMemoryControlRuntime implements ControlRuntime {
   }
 
   agent(agentId: ScoutId): AgentDefinition | undefined {
-    return this.registry.agents[agentId];
+    return this.registry.agents[agentId] ?? this.history?.getAgent?.(agentId);
   }
 
   actor(actorId: ScoutId): ActorIdentity | undefined {
-    return this.registry.actors[actorId];
+    return this.registry.actors[actorId] ?? this.history?.getActor?.(actorId);
+  }
+
+  endpoint(endpointId: ScoutId): AgentEndpoint | undefined {
+    return this.registry.endpoints[endpointId] ?? this.history?.getEndpoint?.(endpointId);
   }
 
   conversation(conversationId: ScoutId): ConversationDefinition | undefined {
@@ -328,7 +332,8 @@ export class InMemoryControlRuntime implements ControlRuntime {
   }
 
   private history?: Pick<import("./spine-broker-store.js").SpineBrokerStore,
-    "getReadCursor" | "getMessage" | "getFlight" | "getCurrentFlightForInvocation" | "getInvocation" | "getConversation" | "getCollaborationRecord">;
+    "getReadCursor" | "getMessage" | "getFlight" | "getCurrentFlightForInvocation" | "getInvocation" | "getConversation" | "getCollaborationRecord">
+    & Partial<Pick<import("./spine-broker-store.js").SpineBrokerStore, "getActor" | "getAgent" | "getEndpoint">>;
 
   attachHistory(history: NonNullable<InMemoryControlRuntime["history"]>): void { this.history = history; }
 

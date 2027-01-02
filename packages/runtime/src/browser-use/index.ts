@@ -55,9 +55,11 @@ export {
   createComputerBrowserSupervision,
   extractAgentScreenBounds,
   formatBrowserSupervisionNote,
+  isAgentScreenRequired,
   resolveBrowserScreenSpace,
   type BrowserSupervisionController,
   type BrowserSupervisionPreparation,
+  type BrowserSupervisionStop,
 } from "./supervision.js";
 
 import { BrowserRouter } from "./adapter.js";

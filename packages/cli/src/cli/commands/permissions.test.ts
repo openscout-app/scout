@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { parseChainArgs, parseDuration, parseSince, renderChainGrant, renderPermissionsCommandHelp } from "./permissions.ts";
+import { parseChainArgs, parseDuration, parseSince, renderChainGrant, renderPermissionsCommandHelp, renderRules } from "./permissions.ts";
 
 describe("permissions CLI", () => {
   test("help documents advise alongside log, stats, rules, and dry-run", () => {
@@ -16,6 +16,13 @@ describe("permissions CLI", () => {
     expect(parseSince("14d", now)).toBe(now - 14 * 86_400_000);
     expect(parseSince("12h", now)).toBe(now - 12 * 3_600_000);
     expect(parseSince("30m", now)).toBe(now - 30 * 60_000);
+  });
+
+  test("the rules view ends with what to check and how to fix it, and reads an older runtime", () => {
+    const view = { path: "/policy.json", defaultMode: "auto", precedence: "Deny beats ask.", scopes: [] };
+    expect(renderRules({ ...view, diagnostics: [{ scope: "project:/work/app", message: "Asks for everything.", fix: "Delete the grant." }] }))
+      .toBe("/policy.json\nDeny beats ask.\n\ncheck these:\n  project:/work/app  Asks for everything.\n    Delete the grant.");
+    expect(renderRules(view)).toBe("/policy.json\nDeny beats ask.");
   });
 });
 

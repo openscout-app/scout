@@ -23,6 +23,7 @@ import {
   type ComputerRecordingCodec,
   type ComputerRecordingFps,
 } from "./computer-use/index.js";
+import { describeComputerLeaseEnding, readComputerLease, type ComputerLeaseEnding } from "./computer-use/lease-state.js";
 import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "./computer-use/window-layout.js";
 import { createScoutComputerLauncher, openScoutComputerSetupUrl, type ScoutComputerLauncher } from "./computer-use/launcher.js";
 import { isMeshPeerTrustError, PeerTimeoutError } from "./mesh-peer-client.js";
@@ -1001,7 +1002,7 @@ export const HOST_AGENT_COMPUTER_ROUTES: readonly string[] = Object.freeze(
   [...DRIVE_ROUTES, ...Object.keys(ALL_OPERATIONS)].map((route) => route.replace(" ", ` ${HOST_AGENT_COMPUTER_PREFIX}`)),
 );
 
-const LEASE_FIELDS = ["leaseId", "agent", "task", "mode", "status", "consent", "screen", "startedAt", "lastActAt", "releasedAt", "outcome", "summary", "watchActivity"] as const;
+const LEASE_FIELDS = ["leaseId", "agent", "task", "mode", "status", "consent", "screen", "startedAt", "lastActAt", "releasedAt", "outcome", "summary", "endReason", "watchActivity"] as const;
 
 /** The parts of the agent's lease record a caller may see. Unknown fields are not copied. */
 function leaseSummary(value: unknown): Record<string, unknown> | null {
@@ -1055,23 +1056,29 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   /** Lease id to the agent's secret, the hash of the caller's drive token, and its bound screen. Memory only; see the note at the top of this file. */
   const held = new Map<string, { secret: string; tokenHash: Buffer; screen: "agent" | "live"; agent: string; begunAt: number; pendingAtBegin: boolean }>();
   /**
-   * How leases this runtime held ended, as drive status last showed them.
+   * How leases this runtime held ended, as Scout Computer last said.
    * Scout Computer forgets an ended lease a few seconds after it ends, and
-   * then answers lease_unknown for it; this keeps the reason so that answer
-   * can say why. No secrets: the lease id and what drive status lists.
+   * then answers lease_unknown for it; this keeps the reason so a later answer
+   * can say why. No secrets: what drive status lists, and the hash of the
+   * caller's drive token, so only the caller who began the lease is told here.
    */
-  const endings = new Map<string, { status?: string; outcome?: string; summary?: string; releasedAt?: string }>();
+  const endings = new Map<string, { ending: ComputerLeaseEnding; tokenHash: Buffer }>();
   const ENDINGS_KEPT = 64;
-  function rememberEnding(lease: Record<string, unknown>): void {
-    const leaseId = lease.leaseId as string;
+  let onRememberEnding: ((leaseId: string, ending: ComputerLeaseEnding) => void) | undefined;
+  /** Ends a held lease here: its secret is dropped and the reason is kept. */
+  function rememberEnding(leaseId: string, ending: ComputerLeaseEnding): void {
+    const entry = held.get(leaseId);
+    if (!entry) return;
+    held.delete(leaseId);
     endings.delete(leaseId);
-    endings.set(leaseId, {
-      ...(typeof lease.status === "string" ? { status: lease.status } : {}),
-      ...(typeof lease.outcome === "string" ? { outcome: lease.outcome } : {}),
-      ...(typeof lease.summary === "string" ? { summary: lease.summary } : {}),
-      ...(typeof lease.releasedAt === "string" ? { releasedAt: lease.releasedAt } : {}),
-    });
+    endings.set(leaseId, { ending, tokenHash: entry.tokenHash });
     if (endings.size > ENDINGS_KEPT) endings.delete(endings.keys().next().value!);
+    onRememberEnding?.(leaseId, ending);
+  }
+  /** The answer for a call under a lease that is over, with why it ended. */
+  function endedAnswer(ending: ComputerLeaseEnding): HostAgentComputerAnswer {
+    const { code, detail, next } = describeComputerLeaseEnding(ending);
+    return { status: AGENT_CODE_STATUS[code]!, body: scrubbed({ error: code, retryable: false, detail, next, ended: ending }) };
   }
   const secrets = {
     get size() { return held.size; },
@@ -1093,14 +1100,17 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   /**
    * The agent's secret for `leaseId`, or the refusal. The answer for a wrong
    * token is the same as for a lease that does not exist, and the comparison
-   * takes the same time either way.
+   * takes the same time either way. The right token for a lease that ended is
+   * told how it ended.
    */
   function unlock(leaseId: string, input: Fields): { secret: string } | HostAgentComputerAnswer {
     const token = input.driveToken;
     if (token === undefined || token === null || token === "") return TOKEN_REQUIRED;
     const entry = held.get(leaseId);
     const presented = hashToken(typeof token === "string" && DRIVE_TOKEN.test(token) ? token : "");
-    const matches = timingSafeEqual(presented, entry?.tokenHash ?? NO_LEASE_HASH);
+    const over = entry ? undefined : endings.get(leaseId);
+    const matches = timingSafeEqual(presented, entry?.tokenHash ?? over?.tokenHash ?? NO_LEASE_HASH);
+    if (over && matches) return endedAnswer(over.ending);
     return entry && matches ? { secret: entry.secret } : TOKEN_MISMATCH;
   }
   let methods: ReadonlySet<string> | null = null;
@@ -1251,33 +1261,41 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       // A code newer than this list: still a 502, but the code is passed on so it can be read.
       return { status: 502, body: scrubbed({ error: code, ...(detail ? { detail } : {}), ...setupFields }) };
     }
+    if (leaseId && (code === "lease_stopped" || code === "lease_refused")) {
+      // The code alone says the operator ended it. The answer keeps that and offers no way to ask again.
+      const ending: ComputerLeaseEnding = { endReason: code === "lease_stopped" ? "operator_stop" : "consent_refused" };
+      const answer = endedAnswer(ending);
+      const known = leaseEndNote(leaseId, code);
+      rememberEnding(leaseId, ending);
+      return { status: answer.status, body: { ...answer.body, ...known } };
+    }
     const over = leaseId && LEASE_OVER_CODES.has(code) ? leaseEndNote(leaseId, code) : {};
     const answer = { status, body: scrubbed({ error: code, ...(detail ? { detail } : {}), ...over, ...setupFields }) };
-    if (leaseId && LEASE_OVER_CODES.has(code)) secrets.delete(leaseId);
+    if (leaseId && code === "lease_ended") rememberEnding(leaseId, { status: "ended", ...(detail ? { summary: detail } : {}) });
+    else if (leaseId && LEASE_OVER_CODES.has(code)) secrets.delete(leaseId);
     return answer;
   }
 
   /**
-   * What the runtime knows about a lease the agent says is over: how drive
-   * status last showed it ending, how long ago it was begun, and whether the
-   * operator was still to answer at begin. Scout Computer keeps an ended lease
-   * for only a few seconds and then answers lease_unknown, so without this a
-   * lease that ended (a pending lease the operator did not answer within two
-   * minutes, an idle limit, a dropped connection) would just vanish.
+   * What the runtime knows about a lease the agent says is over: how long ago
+   * it was begun, and whether the operator was still to answer at begin. Scout
+   * Computer keeps an ended lease for only a few seconds and then answers
+   * lease_unknown, so without this a lease that ended would just vanish. The
+   * reason is not known here, so the note does not guess at one: the operator
+   * may have refused or stopped the lease.
    */
   function leaseEndNote(leaseId: string, code: string): Record<string, unknown> {
     const entry = held.get(leaseId);
-    const ending = endings.get(leaseId);
     const note: Record<string, unknown> = {};
-    if (ending) note.ended = ending;
     if (entry) {
       const seconds = Math.max(0, Math.round((Date.now() - entry.begunAt) / 1000));
       note.begunSecondsAgo = seconds;
       if (entry.pendingAtBegin) note.consentPendingAtBegin = true;
-      if (code === "lease_unknown" && !ending) {
-        note.hint = entry.pendingAtBegin && seconds >= LEASE_LIMITS_SECONDS.pendingConsent
-          ? `The lease was waiting for the operator when it was begun ${seconds} s ago. Scout Computer ends a lease the operator has not accepted within ${LEASE_LIMITS_SECONDS.pendingConsent} s, and an approval after that finds no lease. Begin again and ask the operator to accept within ${LEASE_LIMITS_SECONDS.pendingConsent / 60} minutes.`
-          : `Scout Computer has no record of the lease: it ended more than a few seconds ago (Scout Computer forgets an ended lease ${LEASE_LIMITS_SECONDS.endedKept} s after it ends), or it was begun on a connection that has since closed. Check scua_drive_status and begin again.`;
+      if (code === "lease_unknown") {
+        note.hint = `Scout Computer has no record of the lease: it ended more than a few seconds ago (Scout Computer forgets an ended lease ${LEASE_LIMITS_SECONDS.endedKept} s after it ends), or it was begun on a connection that has since closed.`
+          + (entry.pendingAtBegin
+            ? ` The operator was still to answer when it was begun ${seconds} s ago; a request they do not answer ends after ${LEASE_LIMITS_SECONDS.pendingConsent} s, and they may also have refused it. Check with them before asking again.`
+            : " Check scua_drive_status for why before beginning another.");
       }
     }
     return note;
@@ -1618,18 +1636,27 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const field = parsed(reply.result ?? {}, "snapshot");
     const snapshot = field.value && typeof field.value === "object" && !Array.isArray(field.value) ? field.value as Fields : null;
     if (!snapshot) return { status: 502, body: { error: "host_agent_error", detail: "Scout Computer sent an unreadable drive status." } };
-    const leases: Record<string, unknown>[] = [];
-    for (const value of Array.isArray(snapshot.leases) ? snapshot.leases.slice(0, HOST_AGENT_COMPUTER_LIMITS.leases) : []) {
+    // Every row is read before the list is cut, so a lease that matters is never cut unseen.
+    const rows: Array<{ leaseId: string; lease: Record<string, unknown>; rank: number }> = [];
+    for (const value of Array.isArray(snapshot.leases) ? snapshot.leases : []) {
       const lease = leaseSummary(value);
       if (!lease) continue;
       const leaseId = lease.leaseId as string;
-      // A released lease can never act again.
-      if (typeof lease.releasedAt === "string" && lease.releasedAt) {
-        if (secrets.has(leaseId)) rememberEnding(lease);
-        secrets.delete(leaseId);
-      }
-      leases.push({ ...lease, held: secrets.has(leaseId) });
+      const reading = readComputerLease(lease);
+      // An ended lease can never act again.
+      if (reading.state === "ended") rememberEnding(leaseId, reading.ending);
+      rows.push({ leaseId, lease, rank: reading.state !== "ended" ? 0 : endings.has(leaseId) ? 1 : 2 });
     }
+    // The host sorts by activity, so many ended leases can sit ahead of a quiet live one. When the
+    // list must be cut, leases that have not ended stay first, then the ones this runtime began.
+    const limit = HOST_AGENT_COMPUTER_LIMITS.leases;
+    const kept = rows.length <= limit ? rows : [...rows].sort((a, b) => a.rank - b.rank).slice(0, limit);
+    const listed = new Set(kept);
+    const leases = rows.filter((row) => listed.has(row)).map(({ leaseId, lease }) => ({ ...lease, held: secrets.has(leaseId) }));
+    const omitted = rows.length - leases.length;
+    // Leases begun here that ended and that the host no longer lists, so a late reader still gets the reason.
+    const shown = new Set(kept.map((row) => row.leaseId));
+    const recentlyEnded = [...endings].filter(([leaseId]) => !shown.has(leaseId)).map(([leaseId, { ending }]) => ({ leaseId, ...ending }));
     const liveScreenField = parsed(reply.result ?? {}, "liveScreen");
     const rawLiveScreen = liveScreenField.value && typeof liveScreenField.value === "object" && !Array.isArray(liveScreenField.value)
       ? liveScreenField.value as Fields
@@ -1657,6 +1684,8 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         connected: true,
         state: capped(snapshot.state, 64) ?? "idle",
         leases,
+        ...(omitted > 0 ? { incomplete: true, omitted } : {}),
+        ...(recentlyEnded.length ? { recentlyEnded } : {}),
         ...(liveScreen ? { liveScreen } : {}),
       }),
     };
@@ -1760,12 +1789,15 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
 
   const browserLeases = new Map<string, HeldBrowserLease>();
   const browserLeaseAcquires = new Map<string, Promise<HostAgentComputerAnswer>>();
+  type EndedBrowserLease = Extract<ReturnType<typeof readComputerLease>, { state: "ended" }>;
+  const pendingBrowserLeaseEndings = new Map<string, { leaseId: string; ended: EndedBrowserLease }>();
 
   function clearBrowserLeasesLocal(): void {
     for (const entry of browserLeases.values()) {
       if (entry.timer) clearTimeout(entry.timer);
     }
     browserLeases.clear();
+    pendingBrowserLeaseEndings.clear();
   }
 
   function browserLeaseKey(input: Fields): { key: string; driverId: string; profile: string } {
@@ -1841,6 +1873,118 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     secrets.delete(entry.leaseId);
   }
 
+  const REACQUIRABLE_BROWSER_END_REASONS = new Set([
+    "idle", "max_duration", "disconnected", "agent_restart", "presence_unavailable",
+  ]);
+
+  function isOperatorBrowserLeaseEnding(ended: EndedBrowserLease | undefined): ended is EndedBrowserLease {
+    return Boolean(ended && (!ended.ending.endReason || !REACQUIRABLE_BROWSER_END_REASONS.has(ended.ending.endReason)));
+  }
+
+  function recordPendingBrowserLeaseEnding(key: string, leaseId: string, ended: EndedBrowserLease | undefined): void {
+    if (!isOperatorBrowserLeaseEnding(ended)) return;
+    pendingBrowserLeaseEndings.delete(key);
+    pendingBrowserLeaseEndings.set(key, { leaseId, ended });
+    if (pendingBrowserLeaseEndings.size > ENDINGS_KEPT) {
+      pendingBrowserLeaseEndings.delete(pendingBrowserLeaseEndings.keys().next().value!);
+    }
+  }
+
+  function browserLeaseEndedAnswer(leaseId: string, ended: EndedBrowserLease): HostAgentComputerAnswer {
+    return {
+      status: 403,
+      body: scrubbed({
+        error: ended.code,
+        retryable: false,
+        leaseId,
+        consent: "ended",
+        detail: ended.detail,
+        next: ended.next,
+        ended: ended.ending,
+      }),
+    };
+  }
+
+  onRememberEnding = (leaseId, ending) => {
+    for (const entry of browserLeases.values()) {
+      if (entry.leaseId === leaseId) {
+        recordPendingBrowserLeaseEnding(entry.key, leaseId, describeComputerLeaseEnding(ending));
+        break;
+      }
+    }
+  };
+
+  function endedFromTouchError(error?: string): EndedBrowserLease | undefined {
+    if (!error) return undefined;
+    const code = BRACKET_CODE.exec(error)?.[1];
+    const detail = error.replace(BRACKET_CODE, "").trim().slice(0, HOST_AGENT_COMPUTER_LIMITS.resultString);
+    if (code === "lease_stopped") return describeComputerLeaseEnding({ endReason: "operator_stop" });
+    if (code === "lease_refused") return describeComputerLeaseEnding({ endReason: "consent_refused" });
+    if (code && (code === "lease_ended" || code === "lease_unknown" || LEASE_OVER_CODES.has(code))) {
+      return describeComputerLeaseEnding({ status: "ended", ...(detail ? { summary: detail } : {}) });
+    }
+    return undefined;
+  }
+
+  async function readEndedBrowserLease(
+    leaseId: string,
+    options?: { touchError?: string; treatUnlistedAsEnded?: boolean },
+  ): Promise<EndedBrowserLease | undefined> {
+    let statusListed = false;
+    let listedMatch = false;
+    const statusReply = await call!("drive.status", {}, { timeoutMs: 5_000 }).catch(() => null);
+    if (statusReply?.ok) {
+      const field = parsed(statusReply.result ?? {}, "snapshot");
+      const snapshot = field.value && typeof field.value === "object" && !Array.isArray(field.value)
+        ? field.value as Fields
+        : null;
+      if (snapshot && Array.isArray(snapshot.leases)) {
+        statusListed = true;
+        const list = snapshot.leases.map(leaseSummary).filter(Boolean);
+        const match = list.find((item) => item?.leaseId === leaseId);
+        if (match) {
+          listedMatch = true;
+          const reading = readComputerLease(match);
+          if (reading.state === "ended") {
+            rememberEnding(leaseId, reading.ending);
+            return reading;
+          }
+          if (reading.state === "live" || reading.state === "pending") return undefined;
+        }
+      }
+    }
+    const remembered = endings.get(leaseId);
+    if (remembered) return describeComputerLeaseEnding(remembered.ending);
+    const fromTouch = endedFromTouchError(options?.touchError);
+    if (fromTouch) {
+      rememberEnding(leaseId, fromTouch.ending);
+      return fromTouch;
+    }
+    if (options?.treatUnlistedAsEnded && statusListed && !listedMatch) {
+      const unknown = describeComputerLeaseEnding({
+        status: "ended",
+        summary: "The browser session ended and Scout Computer no longer lists why.",
+      });
+      rememberEnding(leaseId, unknown.ending);
+      return unknown;
+    }
+    return undefined;
+  }
+
+  function browserLeasePausedAnswer(entry: HeldBrowserLease): HostAgentComputerAnswer {
+    return {
+      status: 409,
+      body: scrubbed({
+        error: "screen_paused",
+        retryable: true,
+        leaseId: entry.leaseId,
+        ...(entry.screenId ? { screenId: entry.screenId } : {}),
+        detail: "The operator paused the agent screen.",
+        next: "Wait for the operator to hand the screen back before acting again.",
+      }),
+    };
+  }
+
   /**
    * The operator has the screen while it is paused: they took control of it, or
    * stopped the agent to look. The agent cannot act then, so its silence does
@@ -1862,9 +2006,9 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   /** Close an expired lease, unless it is only idle and the operator has its screen. The maximum always holds. */
   async function expireBrowserLease(entry: HeldBrowserLease): Promise<void> {
     if (browserLeases.get(entry.key) !== entry) return;
+    const idleSince = entry.lastActivityAt;
     const at = browserLeaseNow();
     if (at < entry.maxExpiresAt) {
-      const idleSince = entry.lastActivityAt;
       if (at - idleSince < browserLeaseIdleMs) {
         scheduleBrowserLeaseTimer(entry);
         return;
@@ -1880,6 +2024,19 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         scheduleBrowserLeaseTimer(entry);
         return;
       }
+    }
+    const ended = await readEndedBrowserLease(entry.leaseId, { treatUnlistedAsEnded: true });
+    if (browserLeases.get(entry.key) !== entry) return;
+    if (browserLeaseNow() < entry.maxExpiresAt && entry.lastActivityAt !== idleSince) return;
+    if (isOperatorBrowserLeaseEnding(ended)) {
+      recordPendingBrowserLeaseEnding(entry.key, entry.leaseId, ended);
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+      }
+      browserLeases.delete(entry.key);
+      secrets.delete(entry.leaseId);
+      return;
     }
     await teardownBrowserLease(entry, "done", browserLeaseNow() >= entry.maxExpiresAt ? "max_ttl_reached" : "idle_timeout");
   }
@@ -1906,6 +2063,8 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const expired: HeldBrowserLease[] = [];
     for (const entry of browserLeases.values()) {
       if (!held.has(entry.leaseId)) {
+        const remembered = endings.get(entry.leaseId);
+        if (remembered) recordPendingBrowserLeaseEnding(entry.key, entry.leaseId, describeComputerLeaseEnding(remembered.ending));
         if (entry.timer) clearTimeout(entry.timer);
         browserLeases.delete(entry.key);
         continue;
@@ -1925,14 +2084,33 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       : null;
     if (!snapshot || !Array.isArray(snapshot.leases)) return;
     const liveIds = new Set<string>();
+    const leasesById = new Map<string, Record<string, unknown>>();
     for (const raw of snapshot.leases) {
       const lease = leaseSummary(raw);
-      if (lease && typeof lease.leaseId === "string" && (lease.status === "driving" || lease.status === "pending")) {
-        liveIds.add(lease.leaseId);
+      if (lease && typeof lease.leaseId === "string") {
+        leasesById.set(lease.leaseId, lease);
+        if (lease.status === "driving" || lease.status === "pending") {
+          liveIds.add(lease.leaseId);
+        }
       }
     }
     for (const entry of [...browserLeases.values()]) {
       if (!liveIds.has(entry.leaseId)) {
+        const match = leasesById.get(entry.leaseId);
+        const reading = match ? readComputerLease(match) : undefined;
+        if (reading?.state === "ended") {
+          rememberEnding(entry.leaseId, reading.ending);
+          recordPendingBrowserLeaseEnding(entry.key, entry.leaseId, reading);
+        } else {
+          const remembered = endings.get(entry.leaseId);
+          const fallback = remembered
+            ? describeComputerLeaseEnding(remembered.ending)
+            : describeComputerLeaseEnding({
+                status: "ended",
+                summary: "The browser session ended and Scout Computer no longer lists why.",
+              });
+          recordPendingBrowserLeaseEnding(entry.key, entry.leaseId, fallback);
+        }
         if (entry.timer) clearTimeout(entry.timer);
         browserLeases.delete(entry.key);
         secrets.delete(entry.leaseId);
@@ -1991,9 +2169,26 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         const entry = browserLeases.get(key);
         const heldEntry = entry ? held.get(entry.leaseId) : undefined;
         if (entry && heldEntry) {
+          const touchReply = await call!("drive.touch", { leaseId: entry.leaseId, leaseSecret: heldEntry.secret, watchActivity: noteLine }, { timeoutMs: 5_000 }).catch(() => null);
+          if (touchReply?.ok && (touchReply.result?.status ?? "driving") === "driving") {
+            if (await operatorHasBrowserScreen(entry)) return browserLeasePausedAnswer(entry);
+            entry.lastActivityAt = browserLeaseNow();
+            scheduleBrowserLeaseTimer(entry);
+            return { status: 200, body: scrubbed(browserLeasePayload(entry, true)) };
+          }
+          const ended = await readEndedBrowserLease(entry.leaseId, { touchError: touchReply?.error, treatUnlistedAsEnded: true });
+          if (ended) {
+            if (entry.timer) clearTimeout(entry.timer);
+            if (browserLeases.get(key) === entry) browserLeases.delete(key);
+            secrets.delete(entry.leaseId);
+            pendingBrowserLeaseEndings.delete(key);
+            if (isOperatorBrowserLeaseEnding(ended)) {
+              return browserLeaseEndedAnswer(entry.leaseId, ended);
+            }
+            return browserLeaseAcquire(input, caller);
+          }
           entry.lastActivityAt = browserLeaseNow();
           scheduleBrowserLeaseTimer(entry);
-          await call!("drive.touch", { leaseId: entry.leaseId, leaseSecret: heldEntry.secret, watchActivity: noteLine }, { timeoutMs: 5_000 }).catch(() => {});
           return { status: 200, body: scrubbed(browserLeasePayload(entry, true)) };
         }
       }
@@ -2013,16 +2208,37 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
             watchActivity: noteLine,
           }, { timeoutMs: 5_000 });
           if (touchReply.ok && (touchReply.result?.status ?? "driving") === "driving") {
+            if (await operatorHasBrowserScreen(existing)) return browserLeasePausedAnswer(existing);
             existing.lastActivityAt = browserLeaseNow();
             scheduleBrowserLeaseTimer(existing);
             return { status: 200, body: scrubbed(browserLeasePayload(existing, true)) };
           }
-          // Existing lease is no longer active on Scout Computer; drop and re-acquire cleanly.
+          // Check why the lease ended before dropping; never silently re-acquire
+          // after the operator stopped, refused, or removed its allowance.
+          const ended = await readEndedBrowserLease(existing.leaseId, { touchError: touchReply.error, treatUnlistedAsEnded: true });
           if (existing.timer) clearTimeout(existing.timer);
           browserLeases.delete(key);
           secrets.delete(existing.leaseId);
+          pendingBrowserLeaseEndings.delete(key);
+          if (isOperatorBrowserLeaseEnding(ended)) {
+            return browserLeaseEndedAnswer(existing.leaseId, ended);
+          }
         } else {
+          const ended = await readEndedBrowserLease(existing.leaseId);
+          if (isOperatorBrowserLeaseEnding(ended)) {
+            if (existing.timer) clearTimeout(existing.timer);
+            browserLeases.delete(key);
+            secrets.delete(existing.leaseId);
+            pendingBrowserLeaseEndings.delete(key);
+            return browserLeaseEndedAnswer(existing.leaseId, ended);
+          }
           await teardownBrowserLease(existing, "done", "max_ttl_reached");
+        }
+      } else {
+        const pendingEnding = pendingBrowserLeaseEndings.get(key);
+        if (pendingEnding) {
+          pendingBrowserLeaseEndings.delete(key);
+          return browserLeaseEndedAnswer(pendingEnding.leaseId, pendingEnding.ended);
         }
       }
 
@@ -2094,6 +2310,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         pendingAtBegin: consent === "pending",
       });
 
+      let ending: { code: string; detail: string; next: string; ending?: ComputerLeaseEnding } | undefined;
       if (consent === "pending" && consentWaitMs > 0) {
         const deadline = Date.now() + consentWaitMs;
         while (Date.now() < deadline) {
@@ -2106,39 +2323,41 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
             : null;
           const list = Array.isArray(snapshot?.leases) ? snapshot.leases.map(leaseSummary).filter(Boolean) : [];
           const match = list.find((item) => item?.leaseId === leaseId);
-          if (!match) {
-            consent = "denied";
-            break;
-          }
-          if (match.status === "driving") {
+          const reading = match ? readComputerLease(match) : undefined;
+          if (reading?.state === "pending") continue;
+          if (reading?.state === "live") {
             consent = "active";
             break;
           }
-          if (match.status !== "pending") {
-            consent = String(match.status ?? "ended");
-            break;
-          }
+          // Refused, stopped, expired, gone or not understood: none of them is a yes.
+          consent = "ended";
+          ending = reading?.state === "ended"
+            ? reading
+            : { code: "lease_ended", detail: reading?.detail ?? "The request ended and the host no longer lists it, so its answer is not known.", next: "Check with the operator before asking again." };
+          break;
         }
       }
 
       if (consent !== "active") {
-        // Release unapproved/timed-out browser lease so it never sits orphaned on the host.
+        const refusedByOperator = ending !== undefined && ending.code !== "lease_ended";
+        // Release an unanswered lease so it never sits orphaned on the host.
         await call!("drive.release", {
           leaseId,
           leaseSecret: secret,
           outcome: "cancelled",
-          summary: consent === "denied" ? "consent_denied" : "consent_timeout",
+          summary: refusedByOperator ? "consent_denied" : ending ? "consent_ended" : "consent_timeout",
         }, { timeoutMs: 5_000 }).catch(() => {});
         secrets.delete(leaseId);
         return {
           status: 403,
           body: scrubbed({
-            error: consent === "denied" ? "consent_denied" : "consent_pending",
+            error: refusedByOperator ? "consent_denied" : ending ? ending.code : "consent_pending",
+            retryable: false,
             leaseId,
-            consent,
-            detail: consent === "denied"
-              ? "Operator declined the virtual agent screen request."
-              : "Operator did not approve the virtual agent screen request in time.",
+            consent: refusedByOperator ? "denied" : consent,
+            detail: ending?.detail ?? "The operator did not answer the request for an agent screen in time, and it was withdrawn.",
+            next: ending?.next ?? "Tell the operator the work is waiting on their answer.",
+            ...(ending?.ending ? { ended: ending.ending } : {}),
           }),
         };
       }
@@ -2204,6 +2423,8 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     if (!entry) return { status: 200, body: { ok: true, active: false, key } };
     const heldEntry = held.get(entry.leaseId);
     if (!heldEntry) {
+      const remembered = endings.get(entry.leaseId);
+      if (remembered) recordPendingBrowserLeaseEnding(key, entry.leaseId, describeComputerLeaseEnding(remembered.ending));
       if (entry.timer) clearTimeout(entry.timer);
       browserLeases.delete(key);
       return { status: 200, body: { ok: true, active: false, key } };
@@ -2214,9 +2435,14 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       watchActivity: note.line,
     }, { timeoutMs: 5_000 });
     if (!reply.ok) {
-      if (entry.timer) clearTimeout(entry.timer);
-      browserLeases.delete(key);
-      return refused(reply, entry.leaseId);
+      const ended = await readEndedBrowserLease(entry.leaseId, { touchError: reply.error, treatUnlistedAsEnded: true });
+      const answer = await refused(reply, entry.leaseId);
+      if (browserLeases.get(key) === entry) {
+        recordPendingBrowserLeaseEnding(key, entry.leaseId, ended);
+        if (entry.timer) clearTimeout(entry.timer);
+        browserLeases.delete(key);
+      }
+      return answer;
     }
     entry.lastActivityAt = browserLeaseNow();
     scheduleBrowserLeaseTimer(entry);
@@ -2238,6 +2464,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   async function browserLeaseRelease(input: Fields): Promise<HostAgentComputerAnswer> {
     await sweepBrowserLeases();
     const { key } = browserLeaseKey(input);
+    pendingBrowserLeaseEndings.delete(key);
     const outcome = choice(input, "outcome", ["done", "failed", "cancelled"]) ?? "done";
     const summary = text(input, "summary", { max: HOST_AGENT_COMPUTER_LIMITS.taskCharacters }) ?? "browser_closed";
     const entry = browserLeases.get(key);

@@ -669,15 +669,13 @@ export class BrokerWorkLifecycleService {
       selected = records.slice(0, limit);
     }
     const items = selected.map(record => {
-      const position = this.position(record.id);
+      const position = this.positionOf(record);
       return { workId: record.id, station: position.station, reviewPending: position.reviewPending, revision: position.revision, next: position.next.map(n => n.station) };
     });
     return { lifecycle: summary, items, ...(page && { page }) };
   };
 
-  /** Where an item sits and the moves open to it, for agents deciding their next move. */
-  readonly position = (workId: string): WorkItemPosition => {
-    const record = this.workItem(workId);
+  private positionOf(record: WorkItemRecord): WorkItemPosition {
     const machine = this.options.registry.forRecord(record);
     const placement = workPlacementOf(record);
     const station = currentWorkStation(machine, { ...record, placement });
@@ -693,7 +691,10 @@ export class BrokerWorkLifecycleService {
       revision: placement?.revision ?? 0,
       next: machine.nextStations(station).map((id) => ({ station: id, name: stationName(machine, id), state: machine.stations.get(id)!.state })),
     };
-  };
+  }
+
+  /** Where an item sits and the moves open to it, for agents deciding their next move. */
+  readonly position = (workId: string): WorkItemPosition => this.positionOf(this.workItem(workId));
 
   readonly saveLifecycle = (doc: WorkLifecycle): WorkLifecycleSummary => this.options.registry.save(doc);
 

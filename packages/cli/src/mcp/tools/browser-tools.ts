@@ -92,7 +92,7 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_open",
     {
-      description: "Open a URL in a real browser. Normal Chrome (mode='regular') defaults to the dedicated Scout profile with Companion. Never use a separate user data folder. Personal profiles require their own Companion setup, profile name and allowPersonalProfile=true or a personal-profile lease. Scout reports any missing approvals. Managed Chrome defaults to Virtual Agent Space (direct=true or screen='live' for direct CDP).",
+      description: "Open a URL in a real browser. Normal Chrome (mode='regular') defaults to the dedicated Scout profile with Companion. Never use a separate user data folder. Personal profiles require their own Companion setup, profile name and allowPersonalProfile=true or a personal-profile lease. Scout reports any missing approvals. Managed Chrome defaults to Virtual Agent Space (direct=true or screen='live' for direct CDP). An action the operator refused, has not answered or paused is not run.",
       inputSchema: {
         url: z.string().url(),
         direct: z.boolean().optional(),

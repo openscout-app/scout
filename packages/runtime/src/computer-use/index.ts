@@ -21,6 +21,7 @@ import {
   type ComputerRuntimeRequest,
   type ComputerRuntimeRequestOptions,
 } from "./runtime-route.js";
+import { describeComputerLeaseEnding, readComputerLease, type ComputerLeaseEnding } from "./lease-state.js";
 import type {
   ComputerActKind,
   ComputerBuildInfo,
@@ -31,6 +32,7 @@ import type {
 } from "@openscout/protocol";
 
 export { createComputerRuntimeRequest, HOSTS_COMPUTER_RPC_ROUTE };
+export * from "./lease-state.js";
 export type {
   ComputerRuntimeAnswer,
   ComputerRuntimeCapabilities,
@@ -142,7 +144,7 @@ export type ComputerLeaseRef = { leaseId?: string; driveToken?: string };
 /** The agent screen of a runtime lease. screenId is needed only by a process that did not open the screen itself. */
 export type ComputerLayerRef = ComputerLeaseRef & { screenId?: string };
 
-export const DRIVE_CONSENT_PENDING_NEXT = "The operator has been asked at the host. Retry the act; it answers pending until they decide.";
+export const DRIVE_CONSENT_PENDING_NEXT = "The operator has been asked at the host. Wait for their answer on this lease with scua_drive_wait (CLI: scout computer drive wait --lease-id <id>), and do not begin another.";
 
 export type ComputerDriveLeaseSummary = {
   leaseId: string;
@@ -153,7 +155,24 @@ export type ComputerDriveLeaseSummary = {
   pointerControl?: boolean;
   /** Set on a lease the operator was asked about: what it may touch, and whether they have answered. */
   targets?: string[] | string;
+  /** Kept as it was when the lease ends. Read a lease with `readComputerLease`, never by this alone. */
   consent?: string;
+  /** Why the lease ended, as the host recorded it. */
+  endReason?: string;
+  outcome?: string;
+  summary?: string;
+  releasedAt?: string;
+};
+
+export type ComputerDriveStatus = {
+  state: string;
+  leases: ComputerDriveLeaseSummary[];
+  /** The host has more leases than `leases` lists. A lease that is not listed is then unknown, not gone. */
+  incomplete?: boolean;
+  /** How many leases were left out. */
+  omitted?: number;
+  /** Leases the runtime held that ended and that the host no longer lists, with why. */
+  recentlyEnded?: Array<{ leaseId: string } & ComputerLeaseEnding>;
 };
 
 /** An app, by bundle id or by pid. A display name is not taken: it is refused by name. */
@@ -330,7 +349,7 @@ export interface ScoutComputerClient {
   status(options?: { forceRefresh?: boolean }): Promise<ComputerStatus>;
   /** Ask the runtime to start Scout Computer on demand (subject to computer policy). */
   start?(options?: { wait?: boolean; timeoutMs?: number; agent?: string }): Promise<ComputerReceipt>;
-  driveStatus(): Promise<{ connected: boolean; state: string; leases: ComputerDriveLeaseSummary[] }>;
+  driveStatus(): Promise<{ connected: boolean } & ComputerDriveStatus>;
   /**
    * Begins a scoped lease through the runtime. `targets` is required: without
    * it the call is refused with `scoped_lease_required`.
@@ -377,6 +396,8 @@ export interface ScoutComputerClient {
     consent?: string;
     code?: string;
     error?: string;
+    retryable?: boolean;
+    next?: string;
     expiresAt?: number;
     idleExpiresAt?: number;
   }>;
@@ -602,7 +623,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   // operator pressed Stop or No, and a plain retry must get that answer again.
   // The reason is given for the lease id, and for any call without a lease id
   // until a new drive begin.
-  const endedRuntimeLeases = new Map<string, { code: string; detail: string; recording?: string; ended?: unknown; hint?: string }>();
+  const endedRuntimeLeases = new Map<string, { code: string; detail: string; recording?: string; ended?: unknown; hint?: string; next?: string }>();
   let endedWithoutSuccessor: string | undefined;
   const ENDED_LEASES_KEPT = 256;
 
@@ -627,7 +648,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     }
   }
 
-  function endRuntimeLease(leaseId: string, code: string, detail: string, released = false, extra: { ended?: unknown; hint?: string } = {}): void {
+  function endRuntimeLease(leaseId: string, code: string, detail: string, released = false, extra: { ended?: unknown; hint?: string; next?: string } = {}): void {
     const recording = leaseClocks.get(leaseId)?.recording;
     leaseClocks.delete(leaseId);
     runtimeDriveTokens.delete(leaseId);
@@ -639,6 +660,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       ...(recording ? { recording: recording.path ?? "" } : {}),
       ...(extra.ended !== undefined ? { ended: extra.ended } : {}),
       ...(extra.hint ? { hint: extra.hint } : {}),
+      ...(extra.next ? { next: extra.next } : {}),
     });
     if (endedRuntimeLeases.size > ENDED_LEASES_KEPT) endedRuntimeLeases.delete(endedRuntimeLeases.keys().next().value!);
     if (lastRuntimeLeaseId === leaseId) {
@@ -656,9 +678,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     return {
       source: "scout-computer", ok: false, action, leaseId, at: Date.now(),
       error: `Lease ${leaseId} is over: ${ended.detail} (${ended.code})${ended.hint ? ` ${ended.hint}` : ""}${recording} Nothing was run, and nothing runs in its place. `
-        + "If the work should continue, begin a new lease with drive begin.",
+        + (ended.next ?? "If the work should continue, begin a new lease with drive begin."),
       data: {
-        code: ended.code, via: "runtime", ended: true,
+        code: ended.code, via: "runtime", ended: true, retryable: false,
+        ...(ended.next ? { next: ended.next } : {}),
         ...(ended.ended !== undefined ? { endedAs: ended.ended } : {}),
         ...(ended.recording !== undefined ? { recording: { path: ended.recording || undefined, stoppedWithLease: true } } : {}),
       },
@@ -674,6 +697,17 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     "host_agent_unavailable",
     "lease_pending",
   ]);
+
+  /** The next step after a call answered that its lease is over. The code says how when the host gave no reason. */
+  function nextAfterEnding(code: string, ended: unknown): string | undefined {
+    if (ended && typeof ended === "object" && !Array.isArray(ended)) {
+      const reading = readComputerLease({ status: "ended", ...ended });
+      if (reading.state === "ended") return reading.next;
+    }
+    if (code === "lease_stopped") return describeComputerLeaseEnding({ endReason: "operator_stop" }).next;
+    if (code === "lease_refused") return describeComputerLeaseEnding({ endReason: "consent_refused" }).next;
+    return code === "lease_ended" || code === "lease_unknown" ? describeComputerLeaseEnding({}).next : undefined;
+  }
 
   /** A call that was not sent. `why` is one plain sentence. */
   function refused(
@@ -790,6 +824,12 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         },
       };
     }
+    const recentlyEnded = (answer!.body as { recentlyEnded?: unknown }).recentlyEnded;
+    const over = lease ?? (Array.isArray(recentlyEnded) ? recentlyEnded.find((entry) => (entry as { leaseId?: unknown } | null)?.leaseId === leaseId) : undefined);
+    const reading = over ? readComputerLease(over) : undefined;
+    if (reading?.state === "ended") {
+      return { use: "refuse", receipt: refused(action, leaseId, reading.code, `Lease ${leaseId} is over: ${reading.detail}`, { retryable: false, next: reading.next }) };
+    }
     return {
       use: "refuse",
       receipt: refused(action, leaseId, "scoped_lease_required",
@@ -810,15 +850,16 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     const code = typeof body.error === "string" ? body.error : `http_${answer.status}`;
     const detail = typeof body.detail === "string" && body.detail ? body.detail : "The host refused the call.";
     const retryable = typeof body.retryable === "boolean" ? body.retryable : RETRYABLE_CODES.has(code);
+    const leaseOver = ["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "drive_token_mismatch", "secret_mismatch"].includes(code);
     const next = code === "lease_pending"
       ? DRIVE_CONSENT_PENDING_NEXT
-      : (typeof body.next === "string" && body.next ? body.next : undefined);
-    const leaseOver = ["lease_unknown", "lease_refused", "lease_ended", "lease_stopped", "drive_token_mismatch", "secret_mismatch"].includes(code);
+      : (typeof body.next === "string" && body.next ? body.next : leaseOver ? nextAfterEnding(code, body.ended) : undefined);
     const recordingStopped = leaseOver && leaseId ? leaseClocks.get(leaseId)?.recording : undefined;
     if (leaseOver && leaseId) {
       endRuntimeLease(leaseId, code, detail, false, {
         ...(body.ended !== undefined ? { ended: body.ended } : {}),
         ...(typeof body.hint === "string" ? { hint: body.hint } : {}),
+        ...(next ? { next } : {}),
       });
     }
     return {
@@ -924,15 +965,21 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   }
 
   /** Reads drive status through the runtime; a join that was pending and is now active gets its screen remembered. */
-  async function runtimeDriveStatus(): Promise<{ state: string; leases: ComputerDriveLeaseSummary[] } | null> {
+  async function runtimeDriveStatus(): Promise<ComputerDriveStatus | null> {
     if (!(await runtimeCan("drive.status"))) return null;
     const answer = await runtimeRequest("GET", "/drive/status").catch(() => null);
-    const body = answer?.status === 200 ? answer.body as { state?: unknown; leases?: unknown } | null : null;
+    const body = answer?.status === 200 ? answer.body as { state?: unknown; leases?: unknown; incomplete?: unknown; omitted?: unknown; recentlyEnded?: unknown } | null : null;
     if (!body || !Array.isArray(body.leases)) return null;
     for (const lease of body.leases as Array<{ leaseId?: unknown; screenId?: unknown; joinRole?: unknown } | null>) {
       if (typeof lease?.leaseId === "string" && pendingJoins.has(lease.leaseId)) rememberJoinedScreen(lease.leaseId, lease);
     }
-    return { state: typeof body.state === "string" ? body.state : "idle", leases: body.leases as ComputerDriveLeaseSummary[] };
+    return {
+      state: typeof body.state === "string" ? body.state : "idle",
+      leases: body.leases as ComputerDriveLeaseSummary[],
+      ...(body.incomplete === true ? { incomplete: true } : {}),
+      ...(typeof body.omitted === "number" ? { omitted: body.omitted } : {}),
+      ...(Array.isArray(body.recentlyEnded) ? { recentlyEnded: body.recentlyEnded as ComputerDriveStatus["recentlyEnded"] } : {}),
+    };
   }
 
   /** Before a screen call that needs the id: a join still pending here may have been accepted since. */
@@ -1266,19 +1313,39 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       while (true) {
         const status = await runtimeDriveStatus();
         if (!status) {
-          return refused("drive_wait", leaseId, "host_agent_unavailable", NO_HOST, { retryable: true });
-        }
-        const lease = status.leases.find((entry) => entry?.leaseId === leaseId);
-        if (!lease) {
-          endRuntimeLease(leaseId, "lease_unknown", "the lease is no longer present on the host.");
-          return refused("drive_wait", leaseId, "lease_unknown", `Lease ${leaseId} is no longer present on the host (it may have timed out waiting for consent or ended).`, {
-            retryable: false,
-            next: "Begin a new lease with scua_drive_begin.",
+          return refused("drive_wait", leaseId, "host_agent_unavailable", `${NO_HOST} Whether the operator has answered is not known.`, {
+            retryable: true,
+            next: "Call scua_drive_wait again with this leaseId once the host answers.",
           });
         }
-        const consent = lease.consent;
-        const leaseState = lease.status;
-        if (consent === "active" || leaseState === "driving" || leaseState === "granted") {
+        const lease = status.leases.find((entry) => entry?.leaseId === leaseId);
+        const row = lease ?? status.recentlyEnded?.find((entry) => entry?.leaseId === leaseId);
+        if (!row && status.incomplete) {
+          return refused("drive_wait", leaseId, "lease_unverified", `The host has more leases than its list shows, and lease ${leaseId} is not in the part shown, so its state is not known.`, {
+            retryable: true,
+            next: "Call scua_drive_wait again with this leaseId. Do not begin another lease for the same work.",
+          });
+        }
+        if (!row) {
+          const next = describeComputerLeaseEnding({}).next;
+          endRuntimeLease(leaseId, "lease_unknown", "the lease is no longer present on the host.", false, { next });
+          return refused("drive_wait", leaseId, "lease_unknown", `Lease ${leaseId} is no longer present on the host, and how it ended is not known.`, { retryable: false, next });
+        }
+        const reading = readComputerLease(row);
+        if (reading.state === "ended") {
+          const { code, detail, next, ending } = reading;
+          endRuntimeLease(leaseId, code, detail, false, { ended: ending, next });
+          const receipt = refused("drive_wait", leaseId, code, `Lease ${leaseId} is over: ${detail}`, { retryable: false, next });
+          receipt.data = { ...(receipt.data as Record<string, unknown>), ended: true, ...(ending.endReason ? { endReason: ending.endReason } : {}), endedAs: ending };
+          return receipt;
+        }
+        if (reading.state === "unclear") {
+          return refused("drive_wait", leaseId, "lease_unverified", reading.detail, {
+            retryable: false,
+            next: "Check scua_drive_status, and do not act under this lease until it is active.",
+          });
+        }
+        if (reading.state === "live") {
           const clock = leaseClocks.get(leaseId);
           if (clock) clock.pending = false;
           const screenId = runtimeScreens.get(leaseId);
@@ -1294,23 +1361,13 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
             data: {
               leaseId,
               consent: "active",
-              status: leaseState ?? "driving",
+              status: "driving",
               ...(screenId ? { screenId } : {}),
               lease,
               via: "runtime",
               next,
             },
           }, leaseId);
-        }
-        if (consent === "refused" || leaseState === "refused" || leaseState === "stopped" || leaseState === "ended" || leaseState === "released") {
-          const code = consent === "refused" || leaseState === "refused" ? "lease_refused"
-            : leaseState === "stopped" ? "lease_stopped"
-              : "lease_ended";
-          endRuntimeLease(leaseId, code, `the lease is ${leaseState ?? consent}.`);
-          return refused("drive_wait", leaseId, code, `Lease ${leaseId} was ${leaseState ?? consent} by the host.`, {
-            retryable: false,
-            next: "Begin a new lease with scua_drive_begin if you want to try again.",
-          });
         }
         if (now() >= deadline) {
           return {
@@ -1323,10 +1380,10 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
             data: {
               code: "lease_pending",
               consent: "pending",
-              status: leaseState ?? "pending",
+              status: "pending",
               retryable: true,
               via: "runtime",
-              next: "Call scua_drive_wait again or ask the operator to click Allow on the Scout Computer consent prompt.",
+              next: "Call scua_drive_wait again with this leaseId, or tell the operator the request is waiting at the host.",
             },
           };
         }
@@ -1714,7 +1771,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       if (answer.status === 404) {
         return { ok: false, unsupported: true, code: "not_found" };
       }
-      const body = answer.body as Record<string, unknown>;
+      const body = (answer.body && typeof answer.body === "object" ? answer.body : {}) as Record<string, unknown>;
       if (answer.status >= 200 && answer.status < 300 && body.ok === true) {
         const rawBounds = body.windowBounds && typeof body.windowBounds === "object"
           ? body.windowBounds as Record<string, unknown>
@@ -1742,6 +1799,8 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         code: typeof body.error === "string" ? body.error : undefined,
         consent: typeof body.consent === "string" ? body.consent : undefined,
         leaseId: typeof body.leaseId === "string" ? body.leaseId : undefined,
+        retryable: typeof body.retryable === "boolean" ? body.retryable : undefined,
+        next: typeof body.next === "string" && body.next ? body.next : undefined,
         error: typeof body.detail === "string" ? body.detail : (typeof body.error === "string" ? body.error : "Browser lease request failed."),
       };
     },

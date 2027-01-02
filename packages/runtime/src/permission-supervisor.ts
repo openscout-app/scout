@@ -9,8 +9,9 @@ import {
   type ContinuationRisk,
 } from "./continuation/decide.js";
 import { parseContinuationDialog } from "./continuation/dialog.js";
-import type { ContinuationLevel } from "./continuation/policy.js";
+import { continuationLevelRank, type ContinuationLevel } from "./continuation/policy.js";
 import {
+  callStaysInside,
   continuationPermissionScopes,
   continuationPolicyPath,
   continuationSignalSettings,
@@ -32,6 +33,7 @@ import {
 import { absolutePath, agentConfigTarget, autoProjectRoot, readFiles, scoutPolicyTarget, secretTarget, shellSegments, writtenFiles } from "./continuation/shell.js";
 import { AUDIT_ONLY_SIGNALS, type PermissionSignalName, type PermissionSignals } from "./continuation/signals.js";
 import type { ChainGrantMatch } from "./continuation/chain-grants.js";
+import { canonicalPath } from "./git-checkout.js";
 
 export const PERMISSION_SUPERVISOR_ACTOR_ID = "permission-supervisor";
 
@@ -135,8 +137,9 @@ export function isOperatorPromptTool(toolName: string, toolInput?: unknown): boo
 
 type Grant = ReturnType<typeof resolveContinuationGrant>;
 
-function levelRank(level: ContinuationLevel): number {
-  return level === "silent" ? 3 : level === "unattended" ? 2 : level === "workspace" ? 1 : 0;
+/** The same grant reached the same way: two worktrees of one repository are not the same. */
+function sameGrant(left: Grant, right: Grant): boolean {
+  return left.source === right.source && left.worktree === right.worktree;
 }
 
 /**
@@ -148,7 +151,7 @@ function levelRank(level: ContinuationLevel): number {
 function raisedByChain(resolved: Grant, chain: ChainGrantMatch | undefined): Grant {
   if (!chain || resolved.source === "conflict") return resolved;
   if (resolved.source !== "default" && resolved.level === "ask") return resolved;
-  return levelRank(chain.grant.level) > levelRank(resolved.level) ? { level: chain.grant.level, source: resolved.source } : resolved;
+  return continuationLevelRank(chain.grant.level) > continuationLevelRank(resolved.level) ? { ...resolved, level: chain.grant.level } : resolved;
 }
 
 /**
@@ -204,9 +207,10 @@ function withRules(
   judge: (grant: Grant, turbo: boolean) => PermissionSupervisorVerdict,
   context?: PermissionSignalContext,
   project?: string,
+  folders: readonly string[] = [project ?? root, root],
 ): PermissionSupervisorVerdict {
   const turbo = isTurbo(policy, judgedGrant(policy, resolved, root));
-  const decided = ruleVerdict(policy, resolved, call, root, offered, judge, project ?? root);
+  const decided = ruleVerdict(policy, resolved, call, root, offered, judge, project ?? root, folders);
   if (!context || !call) return decided;
   const signalCall = { tool: call.tool, command: call.command ?? null, path: call.path ?? null, url: call.url ?? null, project: project ?? root, cwd: root };
   let verdict = decided;
@@ -245,11 +249,13 @@ function ruleVerdict(
   offered: { once: boolean; deny: boolean; operatorOnly?: string },
   judge: (grant: Grant, turbo: boolean) => PermissionSupervisorVerdict,
   sourceProject: string,
+  /** The folders the call runs in: the session's, the command's, and a file under another grant. */
+  folders: readonly string[],
 ): PermissionSupervisorVerdict {
   const grant = judgedGrant(policy, resolved, root);
   const turbo = isTurbo(policy, grant);
   const mode: PermissionMode = grant.level === "ask" ? "default" : "auto";
-  const scopes = continuationPermissionScopes(policy, resolved.source, mode, withinProject(sourceProject, root) ? sourceProject : undefined);
+  const scopes = continuationPermissionScopes(policy, resolved.source, mode, folders, call ? { ...call, root } : undefined);
   const effectiveScopes = turbo ? turboPermissionScopes(scopes) : scopes;
   let match = call ? matchPermissionRules(effectiveScopes, { ...call, root }) : null;
   // Also evaluate the in-project localized form so `git -C /granted/worktree push`
@@ -295,7 +301,7 @@ function ruleVerdict(
       ? { act: "continue", level: grant.level, reason: permissionRuleLabel(match), risk, grant: grant.source, ...named }
       : { act: "notify", reason: "one-time approval is not offered", risk, grant: grant.source, ...named };
   } else {
-    const judged = judge(grant, turbo);
+    const judged = staysInWorktree(judge(grant, turbo), grant, turbo, call, root);
     // A built-in allow rule names what auto passed; it never passes anything itself.
     verdict = judged.act === "continue" && match?.builtin ? { ...judged, ...named! } : { ...judged, rule: `mode:${mode}`, list: "mode" };
   }
@@ -310,6 +316,22 @@ function ruleVerdict(
   if (guard.kind !== "policy" && exact) return verdict;
   const { level: _level, ...held } = verdict;
   return { ...held, act: "notify", reason: guard.reason, risk };
+}
+
+/**
+ * A linked worktree takes its repository's level, never its folder: what the
+ * level passes has to stay in the worktree, symlinks followed. Turbo lets calls
+ * leave a project whatever grant covers it, so there this adds nothing.
+ */
+function staysInWorktree(
+  verdict: PermissionSupervisorVerdict,
+  grant: Grant,
+  turbo: boolean,
+  call: Omit<PermissionCall, "root"> | null,
+  root: string,
+): PermissionSupervisorVerdict {
+  if (verdict.act !== "continue" || turbo || !grant.worktree || (call && callStaysInside({ ...call, root }, grant.worktree))) return verdict;
+  return { act: "notify", reason: "the call leaves the worktree", risk: verdict.risk, grant: grant.source };
 }
 
 type Guard = { kind: "policy" | "config" | "secret"; reason: string };
@@ -499,25 +521,34 @@ export function decideNativeToolSupervisor(
     foregroundCwd: effectiveCwd,
   });
   let ruleProjectRoot = input.projectRoot;
+  const folders = [input.projectRoot, effectiveCwd];
+  const isFileCall = ruleTool === "Read" || ruleTool === "Edit" || ruleTool === "Write";
+  // `~/` names the home folder, as the guards read it, never `<cwd>/~`.
+  let fileTarget = isFileCall && call.path ? absolutePath(call.path, effectiveCwd) : null;
   // If a file call targets a path covered by a different project grant (for
   // example a narrower child `ask` project), switch both the resolved grant and
-  // the rule lookup root before `withRules()` runs so neither parent grant
-  // `permissions.allow` nor `policy.projectAllows[parent]` can bypass it.
-  if ((ruleTool === "Read" || ruleTool === "Edit" || ruleTool === "Write") && call.path) {
-    // `~/` names the home folder, as the guards read it, never `<cwd>/~`.
-    const resolvedTarget = absolutePath(call.path, effectiveCwd);
-    const targetGrant = resolveContinuationGrant(policy, {
-      herdrSession: "",
-      paneId: "",
-      cwd: resolvedTarget,
-      foregroundCwd: resolvedTarget,
-    });
-    if (targetGrant.source !== "default" && targetGrant.source !== resolved.source) {
-      const rank = (level: ContinuationLevel): number =>
-        level === "silent" ? 3 : level === "unattended" ? 2 : level === "workspace" ? 1 : 0;
-      if (withinProject(input.projectRoot, resolvedTarget) && rank(targetGrant.level) <= rank(resolved.level)) {
+  // the rule lookup folders before `withRules()` runs so neither parent grant
+  // `permissions.allow` nor the parent's `projectRules` can bypass it.
+  if (fileTarget) {
+    // A repository's grant reaches one worktree. A link out of it is judged where it lands.
+    if (resolved.worktree) {
+      const landing = canonicalPath(fileTarget);
+      if (!withinProject(resolved.worktree, landing)) fileTarget = landing;
+    }
+    const target = { herdrSession: "", paneId: "", cwd: fileTarget, foregroundCwd: fileTarget };
+    const inside = withinProject(input.projectRoot, fileTarget);
+    let targetGrant = resolveContinuationGrant(policy, target);
+    // A file in some other worktree is not under that repository's grant for
+    // this session. Only a stricter grant there has a say.
+    if (targetGrant.worktree && !sameGrant(targetGrant, resolved) && targetGrant.level !== "ask"
+      && !(inside && continuationLevelRank(targetGrant.level) < continuationLevelRank(resolved.level))) {
+      targetGrant = resolveContinuationGrant(policy, target, { inherit: false });
+    }
+    if (targetGrant.source !== "default" && !sameGrant(targetGrant, resolved)) {
+      if (inside && continuationLevelRank(targetGrant.level) <= continuationLevelRank(resolved.level)) {
         resolved = targetGrant;
-        ruleProjectRoot = targetGrant.source.startsWith("project:") ? targetGrant.source.slice("project:".length) : "";
+        ruleProjectRoot = targetGrant.worktree ?? (targetGrant.source.startsWith("project:") ? targetGrant.source.slice("project:".length) : "");
+        folders.push(fileTarget);
       } else {
         resolved = { level: "ask", source: "conflict" };
         ruleProjectRoot = "";
@@ -555,15 +586,13 @@ export function decideNativeToolSupervisor(
       return passes(risk);
     }
 
-    if (ruleTool === "Read" || ruleTool === "Edit" || ruleTool === "Write") {
+    if (isFileCall) {
       const rawPath = call.path;
-      if (!rawPath) return notify("file path is missing");
+      if (!rawPath || !fileTarget) return notify("file path is missing");
       if (ENV_SECRET_PATH.test(rawPath) || SECRET_PATH.test(rawPath)) return notify("path matches secret pattern", "secrets");
-      const effectiveCwd = input.cwd ?? input.projectRoot;
-      const resolvedTarget = absolutePath(rawPath, effectiveCwd);
-      const inSameGrant = projectPathScope(input.projectRoot, policy, grant.source)(resolvedTarget) !== null;
+      const inSameGrant = projectPathScope(input.projectRoot, policy, grant.source)(fileTarget) !== null;
       if (!inSameGrant) {
-        if (!withinProject(input.projectRoot, resolvedTarget)) {
+        if (!withinProject(input.projectRoot, fileTarget)) {
           return turbo ? passes("unknown") : notify("file path leaves the granted project", "unknown");
         }
         return notify("file path is governed by a narrower project grant", "unknown");
@@ -577,7 +606,7 @@ export function decideNativeToolSupervisor(
     // Turbo passes any other tool; operator questions and plan gates returned above.
     if (turbo) return passes("unknown");
     return notify(`${input.toolName} requires operator approval`);
-  }, signalContext, ruleProjectRoot);
+  }, signalContext, ruleProjectRoot, folders);
   return creditChain(run(resolved, context), raised ? () => run(projectGrant) : undefined, chain);
 }
 

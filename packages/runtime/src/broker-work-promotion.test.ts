@@ -12,7 +12,7 @@ import { BrokerWorkItemStore } from "./broker-work-item-store.js";
 
 const directories: string[] = [];
 afterEach(() => { for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }); });
-const at = 1_800_000_000_000;
+const at = Date.now();
 const invocation: InvocationRequest = {
   id: "invocation-1", requesterId: "operator", requesterNodeId: "node-1", targetAgentId: "agent-1",
   action: "consult", task: "work", ensureAwake: true, stream: false, createdAt: at,

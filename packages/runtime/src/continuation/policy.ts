@@ -28,6 +28,11 @@ export type CodexPermissionFloor = {
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
 };
 
+/** How much a level lets through: 0 for `ask`, up to 3 for `silent`. */
+export function continuationLevelRank(level: ContinuationLevel): number {
+  return CONTINUATION_LEVELS.indexOf(level);
+}
+
 export function normalizeContinuationLevel(
   value: string | null | undefined,
 ): ContinuationLevel | undefined {

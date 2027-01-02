@@ -169,18 +169,19 @@ describe("rule writes and the dry run", () => {
     expect(readPermissionLog({ since: 2, until: 2 }, audit)[0]?.label).toBe("deny Bash(rm -rf:*)");
   });
 
-  test("the first ask rule written keeps the default asks; a project rule goes on its grant", () => {
+  test("the first ask rule written keeps the default asks; a project rule changes no grant", () => {
     const { audit, policy } = scratch();
-    writeFileSync(policy, JSON.stringify({ version: 1, allowModel: false, grants: [{ scope: "project", path: project, level: "workspace" }] }));
+    const grants = [{ scope: "project", path: project, level: "workspace" }];
+    writeFileSync(policy, JSON.stringify({ version: 1, allowModel: false, grants }));
     expect(appendPermissionRule({ list: "ask", rule: "Bash(npm publish:*)" }, policy, audit).added).toBe(true);
     expect(appendPermissionRule({ list: "ask", rule: "Bash(npm publish:*)" }, policy, audit).added).toBe(false);
     appendPermissionRule({ list: "allow", rule: "Bash(make preview)", project }, policy, audit);
     appendPermissionRule({ list: "allow", rule: "Bash(make lint)", project: "/work/other" }, policy, audit);
     const raw = JSON.parse(readFileSync(policy, "utf8"));
     expect(raw.permissions.ask).toEqual([...DEFAULT_PERMISSION_RULES.ask, "Bash(npm publish:*)"]);
-    expect(raw.grants[0]).toMatchObject({ level: "workspace", permissions: { allow: ["Bash(make preview)"] } });
-    // A project without a grant gets one at `ask`: the rule, and nothing else, changes.
-    expect(raw.grants[1]).toEqual({ scope: "project", path: "/work/other", level: "ask", permissions: { allow: ["Bash(make lint)"] } });
+    expect(raw.projectRules).toEqual({ [project]: { allow: ["Bash(make preview)"] }, "/work/other": { allow: ["Bash(make lint)"] } });
+    // A project without a grant does not get one: an `ask` grant would turn Turbo off there.
+    expect(raw.grants).toEqual(grants);
     const view = permissionRulesView(loadContinuationPolicy(policy), policy);
     expect(view.scopes.find((scope) => scope.scope === "policy")?.lists.deny[0]).toEqual({ rule: "Bash(rm -rf:*)", builtin: true });
   });
@@ -243,7 +244,7 @@ test("history offers only rules the watcher can apply without overriding a prote
   const history = permissionHistory(files, () => undefined);
   expect(history.requests.filter(row => row.rules.length).map(row => row.title)).toEqual(["bun test"]);
   const offered = history.requests.find(row => row.title === "bun test")!;
-  appendPermissionRule({ list: "allow", rule: "Bash(bun:*)", project, preserveGrant: true }, policy, audit);
+  appendPermissionRule({ list: "allow", rule: "Bash(bun:*)", project }, policy, audit);
   expect(permissionHistory(files, () => undefined, offered.id).requests[0]?.rules).toEqual(["Bash(bun test)"]);
   appendPermissionRule({ list: "ask", rule: "Bash(bun test)" }, policy, audit);
   expect(() => saveHistoricalRule({ id: offered.id, project, rule: offered.rules[0]!, version: offered.version! }, files, () => undefined)).toThrow();

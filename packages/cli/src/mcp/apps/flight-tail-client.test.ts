@@ -67,6 +67,27 @@ const listed = (...rows: LedgerRow[]): WorkLedger => ({ superseded: false, rows,
 const withSummary = (rows: LedgerRow[], more: number, summary: string): WorkLedger => ({ superseded: false, rows, more, summary });
 const folded: WorkLedger = { superseded: true, rows: null, more: 0 };
 
+test("the shipped card draws bundled harness marks, including a cancelled Grok row", async () => {
+  const since = Date.now() - 4 * 60_000;
+  const card = await workCard([withSummary([
+    row("g", { title: "Draft the migration notes", harness: "grok-acp", status: "Reading the schema", since }),
+    row("k", { title: "Review the sign-in flow", harness: "claude", status: "Checks are green", since: Date.now() - 14 * 60_000 }),
+    row("u", { title: "Watch the queue", harness: "zeta", status: "Waiting on the log", since }),
+    row("x", { title: "Tighten the query plan", harness: "codex", status: "Running the tests", since: Date.now() - 16 * 60_000 }),
+    row("c", { title: "Drop the extra pass", harness: "grok-acp", mark: "cancelled", status: "Cancelled", since }),
+  ], 1, "4 working — 1 more")]);
+  const html = await card.result(receipt);
+  expect(html).toContain("4 working — 1 more");
+  expect(html).toContain("viewBox='0 0 34 33'");
+  expect(html).toContain("viewBox='0 0 24 24'><path d='m4.7 16");
+  expect(html).toContain('aria-label="Draft the migration notes, Grok, Reading the schema, in progress"');
+  expect(html).toContain('aria-label="Drop the extra pass, Grok, Cancelled, cancelled"');
+  expect(html).toContain('class="l-stop"');
+  expect(html).toContain("<b>Z</b>");
+  expect(html).not.toContain("<b>G</b>");
+  expect(html).not.toContain("<b>C</b>");
+});
+
 test("a permission wait asks for review without navigating or sending a decision", async () => {
   const card = await workCard([listed(row("a", { mark: "waiting", permission: true }))]);
   await card.result(receipt);

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { BrowserActionRequest, BrowserAdapterHealth, BrowserReceipt } from "@openscout/protocol";
-import { BrowserRouter, type BrowserAdapter } from "@openscout/runtime";
+import { BrowserRouter, createComputerBrowserSupervision, type BrowserAdapter, type ScoutComputerClient } from "@openscout/runtime";
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -241,6 +241,27 @@ describe("scout browser CLI", () => {
     await expect(
       runBrowserCommand(badRun.context, ["open", "https://example.com", "--direct", "--screen", "agent"], router),
     ).rejects.toThrow("--direct cannot be combined with --screen agent");
+  });
+
+  test("an agent screen that is not available is a failure when required, and a stated direct run by default", async () => {
+    const adapter = stubAdapter("scout-native", true, "managed");
+    let ran = 0;
+    const counting: BrowserAdapter = { ...adapter, execute: (request) => { ran += 1; return adapter.execute(request); } };
+    const router = (code: string, error: string) => new BrowserRouter([counting], {
+      supervision: createComputerBrowserSupervision({ client: { browserLeaseAcquire: async () => ({ ok: false, code, error }) } as unknown as ScoutComputerClient }),
+    });
+    const open = ["open", "https://example.com", "--mode", "managed"];
+
+    const offline = makeContext("plain");
+    await runBrowserCommand(offline.context, open, router("host_agent_unavailable", "Scout Computer is not running."));
+    expect(offline.lines.join("\n")).toContain("The browser ran directly, not on the agent screen.");
+    expect(ran).toBe(1);
+
+    await expect(runBrowserCommand(makeContext("plain").context, [...open, "--screen", "agent"], router("host_agent_unavailable", "Scout Computer is not running.")))
+      .rejects.toThrow("Scout Computer is not running. The browser action was not run.");
+    await expect(runBrowserCommand(makeContext("plain").context, open, router("consent_denied", "The operator refused this lease.")))
+      .rejects.toThrow("The operator refused this lease. The browser action was not run.");
+    expect(ran).toBe(1);
   });
 
   test("passes --profile-scope and --allow-personal-profile and formats scout-scoped vs personal profiles", async () => {

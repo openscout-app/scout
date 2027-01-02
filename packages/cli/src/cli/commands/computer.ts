@@ -1,4 +1,4 @@
-import type { ComputerActKind } from "@openscout/protocol";
+import type { ComputerActKind, ComputerReceipt } from "@openscout/protocol";
 import {
   COMPUTER_RECORDING_CODECS,
   COMPUTER_RECORDING_FIDELITIES,
@@ -77,8 +77,9 @@ com.apple.Safari, or agent-screen for the agent's own off-screen display.
 --tiers is read (windows, UI tree, screenshots, ocr), act (pointer, keys, text)
 or both; the default is read. --screen is agent (the default) or live, the
 operator's screen. The answer says consent: active (use the lease now) or
-consent: pending (the operator has been asked at the host; each call answers
-pending until they decide).
+consent: pending (the operator has been asked at the host; drive wait waits for
+their answer on that lease). A lease that was refused, stopped or ended says so
+and why, and is not asked for again.
 
 drive begin also prints a drive token, once. Every later command for that
 lease needs both:
@@ -170,6 +171,23 @@ function numFlag(flags: Record<string, string | boolean>, key: string): number |
 function strFlag(flags: Record<string, string | boolean>, key: string): string | undefined {
   const raw = flags[key];
   return typeof raw === "string" ? raw : undefined;
+}
+
+/**
+ * One receipt for a begin that waited. The wait has the later word: a begin's
+ * own consent, status and next step were true only until the operator answered.
+ */
+function mergeWaited(begun: ComputerReceipt, waited: ComputerReceipt): ComputerReceipt {
+  const { consent: _consent, status: _status, next: _next, lease: _lease, driveToken, ...scope } = (begun.data ?? {}) as Record<string, unknown>;
+  const answer = (waited.data ?? {}) as Record<string, unknown>;
+  // A lease that is over takes no later command, so its token is not handed out.
+  const over = !waited.ok && answer.ended === true;
+  return {
+    ...begun,
+    ...waited,
+    action: begun.action,
+    data: { ...scope, ...(driveToken !== undefined && !over ? { driveToken } : {}), ...answer },
+  };
 }
 
 export type ComputerCommandDeps = {
@@ -314,7 +332,7 @@ async function runComputerCommandWith(
       if (flags.wait && receipt.ok && receipt.leaseId && data?.consent !== "active") {
         const token = data?.driveToken;
         const waited = await wait!({ leaseId: receipt.leaseId, driveToken: typeof token === "string" ? token : undefined, timeoutMs });
-        receipt = { ...receipt, ...waited, action: receipt.action, data: { ...data, ...waited.data as Record<string, unknown> } };
+        receipt = mergeWaited(receipt, waited);
       }
     } else if (action === "release") {
       const leaseId = strFlag(flags, "lease-id") ?? positional[0];

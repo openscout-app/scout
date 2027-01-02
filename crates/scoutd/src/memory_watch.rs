@@ -229,16 +229,46 @@ impl Decision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BrokerCheck {
     Trim,
+    PressureTrim,
     BeforeStop,
 }
+
+const PRESSURE_TRIM_COOLDOWN: Duration = Duration::from_secs(300);
+const PRESSURE_TRIM_MIN_BYTES: u64 = 256 * MB;
 
 #[derive(Default)]
 struct Relief {
     last_trim: Option<Instant>,
     blocked_until: Option<Instant>,
+    last_pressure_trim: Option<Instant>,
+    pressure_blocked_until: Option<Instant>,
 }
 
 impl Relief {
+    /// Cooldown-gated gentle trim triggered by host memory pressure while below
+    /// the soft/hard tripwires. Uses separate timestamps so it never arms,
+    /// shortcuts, or delays hard-tripwire relief in `ready`.
+    fn request_pressure_trim(
+        &mut self,
+        now: Instant,
+        pid: i32,
+        check: &mut impl FnMut(i32, BrokerCheck) -> bool,
+    ) {
+        if self.pressure_blocked_until.is_some_and(|until| now < until) {
+            return;
+        }
+        if self
+            .last_pressure_trim
+            .is_some_and(|at| now.duration_since(at) < PRESSURE_TRIM_COOLDOWN)
+        {
+            return;
+        }
+        self.last_pressure_trim = Some(now);
+        if !check(pid, BrokerCheck::PressureTrim) {
+            self.pressure_blocked_until = Some(now + PRESSURE_TRIM_COOLDOWN);
+        }
+    }
+
     fn ready(
         &mut self,
         now: Instant,
@@ -407,8 +437,24 @@ impl Policy {
             }
         }
 
-        // Under pressure, note the largest even when it is under its tripwire:
-        // the record shows who held the host.
+        // Under pressure, ask a sizeable broker to run a gentle recency trim
+        // (rate-limited independently of soft/hard tripwire relief), and record
+        // the largest process so we know who held the host.
+        if pressure != Pressure::Normal {
+            for proc in &candidates {
+                if proc.role == BROKER
+                    && proc.footprint >= PRESSURE_TRIM_MIN_BYTES
+                    && (soft == 0 || proc.footprint < soft)
+                    && !self.pending.contains_key(&proc.pid)
+                    && !self.stopping.contains_key(&proc.pid)
+                {
+                    self.relief
+                        .entry(proc.pid)
+                        .or_default()
+                        .request_pressure_trim(now, proc.pid, &mut check);
+                }
+            }
+        }
         if let Some(proc) = candidates.first() {
             let reason = match pressure {
                 Pressure::Warn => Some(Reason::PressureWarn),
@@ -1203,7 +1249,12 @@ fn trim_mac(key: &[u8; 32], destination: &str, ts: u128, nonce: &str) -> String 
 }
 
 #[cfg(target_os = "macos")]
-fn post_trim(config: &WatchConfig, socket: &Path, pid: i32) -> Result<serde_json::Value, String> {
+fn post_trim(
+    config: &WatchConfig,
+    socket: &Path,
+    pid: i32,
+    gentle: bool,
+) -> Result<serde_json::Value, String> {
     let key = operator_key(config)?;
     let node = broker_request(socket, pid, "GET /v1/node", "")?;
     let destination = node["card"]["keyId"]
@@ -1215,7 +1266,14 @@ fn post_trim(config: &WatchConfig, socket: &Path, pid: i32) -> Result<serde_json
     unsafe { libc::arc4random_buf(random.as_mut_ptr().cast(), random.len()) };
     let nonce = format!("{:032x}", u128::from_ne_bytes(random));
     let mac = trim_mac(&key, destination, ts, &nonce);
-    let headers = format!("x-openscout-local-admin: {mac}\r\nx-openscout-local-admin-ts: {ts}\r\nx-openscout-local-admin-nonce: {nonce}\r\n");
+    let mode_header = if gentle {
+        "x-openscout-trim-mode: gentle\r\n"
+    } else {
+        ""
+    };
+    let headers = format!(
+        "x-openscout-local-admin: {mac}\r\nx-openscout-local-admin-ts: {ts}\r\nx-openscout-local-admin-nonce: {nonce}\r\n{mode_header}"
+    );
     let body = broker_request(socket, pid, "POST /v1/memory/trim", &headers)?;
     if body["pid"] != pid {
         return Err("broker pid mismatch".into());
@@ -1297,7 +1355,7 @@ fn broker_request(
 
 #[cfg(target_os = "macos")]
 fn check_broker(config: &WatchConfig, socket: &Path, pid: i32, stage: BrokerCheck) -> bool {
-    let response = post_trim(config, socket, pid);
+    let response = post_trim(config, socket, pid, stage == BrokerCheck::PressureTrim);
     let completed = response.is_ok();
     let result = response.unwrap_or_else(|error| serde_json::json!({"error":error}));
     let safe = result["safeToDrain"] == true
@@ -1313,7 +1371,7 @@ fn check_broker(config: &WatchConfig, socket: &Path, pid: i32, stage: BrokerChec
         })
     );
     match stage {
-        BrokerCheck::Trim => completed,
+        BrokerCheck::Trim | BrokerCheck::PressureTrim => completed,
         BrokerCheck::BeforeStop => safe,
     }
 }
@@ -1928,6 +1986,164 @@ mod tests {
         assert_eq!(
             kinds(&policy.decide(kill_at, Pressure::Critical, &procs, &defaults())),
             ["kill"]
+        );
+    }
+
+    #[test]
+    fn under_pressure_broker_is_trimmed_gently_with_cooldown_without_stopping() {
+        let mut policy = Policy::new(1);
+        let t = Instant::now();
+        let small = [proc(2, "scout-web", 900), proc(3, "scout-broker", 120)];
+        let procs = [proc(2, "scout-web", 900), proc(3, "scout-broker", 450)];
+        let mut trims = Vec::new();
+        // Below PRESSURE_TRIM_MIN_BYTES, pressure does not thrash a tiny broker.
+        policy.decide_with_broker(t, Pressure::Warn, &small, &defaults(), |pid, check| {
+            trims.push((pid, check));
+            true
+        });
+        assert!(trims.is_empty());
+
+        let decisions = policy.decide_with_broker(
+            t + SNAPSHOT_EVERY,
+            Pressure::Warn,
+            &procs,
+            &defaults(),
+            |pid, check| {
+                trims.push((pid, check));
+                true
+            },
+        );
+        assert_eq!(trims, [(3, BrokerCheck::PressureTrim)]);
+        assert_eq!(
+            decisions,
+            [Decision::Snapshot {
+                pid: 2,
+                role: "scout-web".into(),
+                reason: Reason::PressureWarn
+            }]
+        );
+        // Second pressure tick within pressure cooldown does not spam trim.
+        policy.decide_with_broker(
+            t + SNAPSHOT_EVERY + Duration::from_secs(30),
+            Pressure::Warn,
+            &procs,
+            &defaults(),
+            |pid, check| {
+                trims.push((pid, check));
+                true
+            },
+        );
+        assert_eq!(trims, [(3, BrokerCheck::PressureTrim)]);
+        // Once pressure cooldown elapses, pressure triggers gentle trim again.
+        policy.decide_with_broker(
+            t + SNAPSHOT_EVERY + PRESSURE_TRIM_COOLDOWN,
+            Pressure::Warn,
+            &procs,
+            &defaults(),
+            |pid, check| {
+                trims.push((pid, check));
+                true
+            },
+        );
+        assert_eq!(
+            trims,
+            [
+                (3, BrokerCheck::PressureTrim),
+                (3, BrokerCheck::PressureTrim)
+            ]
+        );
+    }
+
+    #[test]
+    fn warn_trim_does_not_bypass_hard_tripwire_trim_or_grace() {
+        let mut policy = Policy::new(1);
+        let t = Instant::now();
+        let warn_procs = [proc(3, "scout-broker", 450)];
+        let hard_procs = [proc(3, "scout-broker", 2100)];
+        let mut checks = Vec::new();
+        policy.decide_with_broker(t, Pressure::Warn, &warn_procs, &defaults(), |pid, check| {
+            checks.push((pid, check));
+            true
+        });
+        assert_eq!(checks, [(3, BrokerCheck::PressureTrim)]);
+
+        // 15s later (past TRIM_GRACE, within TRIM_COOLDOWN), broker crosses hard tripwire.
+        // Warn trim must NOT arm `ready`: it must run a full Trim and wait TRIM_GRACE first.
+        let t_hard = t + TRIM_GRACE + Duration::from_secs(5);
+        let d_hard = policy.decide_with_broker(
+            t_hard,
+            Pressure::Warn,
+            &hard_procs,
+            &defaults(),
+            |pid, check| {
+                checks.push((pid, check));
+                true
+            },
+        );
+        assert_eq!(
+            checks,
+            [(3, BrokerCheck::PressureTrim), (3, BrokerCheck::Trim)]
+        );
+        assert!(
+            !d_hard.iter().any(|d| matches!(
+                d,
+                Decision::Snapshot {
+                    reason: Reason::Tripwire,
+                    ..
+                } | Decision::Stop { .. }
+            )),
+            "expected no immediate tripwire snapshot/stop before hard trim grace: {d_hard:?}"
+        );
+
+        // After full TRIM_GRACE from the hard trim, tripwire snapshot proceeds.
+        let d_after_grace = policy.decide_with_broker(
+            t_hard + TRIM_GRACE,
+            Pressure::Warn,
+            &hard_procs,
+            &defaults(),
+            |pid, check| {
+                checks.push((pid, check));
+                true
+            },
+        );
+        assert!(d_after_grace.iter().any(|d| matches!(
+            d,
+            Decision::Snapshot {
+                reason: Reason::Tripwire,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn failed_warn_trim_does_not_block_hard_tripwire_relief() {
+        let mut policy = Policy::new(1);
+        let t = Instant::now();
+        let warn_procs = [proc(3, "scout-broker", 450)];
+        let hard_procs = [proc(3, "scout-broker", 2100)];
+        let mut checks = Vec::new();
+        // Warn trim fails/times out -> sets pressure_blocked_until only.
+        policy.decide_with_broker(t, Pressure::Warn, &warn_procs, &defaults(), |pid, check| {
+            checks.push((pid, check));
+            false
+        });
+        assert_eq!(checks, [(3, BrokerCheck::PressureTrim)]);
+
+        // 15s later, broker crosses hard limit at Critical -> hard relief must NOT be blocked.
+        let t_hard = t + Duration::from_secs(15);
+        policy.decide_with_broker(
+            t_hard,
+            Pressure::Critical,
+            &hard_procs,
+            &defaults(),
+            |pid, check| {
+                checks.push((pid, check));
+                true
+            },
+        );
+        assert_eq!(
+            checks,
+            [(3, BrokerCheck::PressureTrim), (3, BrokerCheck::Trim)]
         );
     }
 

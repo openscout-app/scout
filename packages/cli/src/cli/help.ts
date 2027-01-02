@@ -22,7 +22,7 @@ export function renderScoutExtensionLines(installed: ScoutExtension[]): string {
 const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly string[] }> = [
   {
     title: "Coordinate & Swarms",
-    commands: ["ask", "work", "reply", "wait", "flight", "work-retry", "prompt", "run", "execute", "decision", "track"],
+    commands: ["ask", "work", "play", "reply", "wait", "flight", "work-retry", "prompt", "run", "execute", "decision", "track"],
   },
   {
     title: "Observe & Inspect",
@@ -101,7 +101,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions?:
     "  desktop      Open, install, or manage Scout Desktop (alias: app)",
     "",
     "Domains (scout <domain> --help):",
-    "  agent · address · board · chat · computer · crew · memory · mesh · session · skills · worktree",
+    "  agent · address · board · chat · computer · crew · memory · mesh · play · session · skills · worktree",
     'Examples: scout ask --harness codex "review this" | scout search query "<topic>" | scout work --swarm "<brief>"',
     "Help: scout <command> --help | scout help --detail (all) | scout feedback",
     QUICK_LINKS,
