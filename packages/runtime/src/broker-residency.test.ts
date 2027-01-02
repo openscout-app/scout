@@ -603,14 +603,15 @@ test("BrokerBoardService reads cold closed cards with parent context, preserves 
 
     // Counted-work check: paging a single cold closed card runs in fixed SQL statements
     // and hydrates O(perColumn) rows regardless of total closed history.
-    const { assertAction } = await import("./sql-gate.js");
-    const counted = assertAction(
-      aux.readDb as never,
+    const { assertBudget, counted } = await import("./sql-gate.js");
+    const readDb = (aux as unknown as { readDb: import("bun:sqlite").Database }).readDb;
+    const { result: countedBoard, tally } = counted(
+      readDb,
       () => boards.read("default", { column: "done", perColumn: 1 }),
-      { statements: 6, rows: 12, bytes: 65536 },
     );
-    expect(counted.cards.map(c => c.workId)).toEqual(["work-closed-48h"]);
-    expect(counted.page?.columnCounts.done).toBe(3);
+    assertBudget(tally, { statements: 6, rows: 12, bytes: 65536 });
+    expect(countedBoard.cards.map(c => c.workId)).toEqual(["work-closed-48h"]);
+    expect(countedBoard.page?.columnCounts.done).toBe(3);
 
     // Explicit includeDormant=true still surfaces dormant non-terminal work after rotation.
     const withDormant = boards.read("default", { includeDormant: true });
