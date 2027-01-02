@@ -81,16 +81,7 @@ import {
   type SpineCollection,
   type SpineRecordObject,
 } from "./spine/types.js";
-import {
-  type ActivityItem,
-  type BoardClosedWorkPage,
-  type BoardClosedWorkQuery,
-  SQLiteControlPlaneStore,
-  spineWorkRecord,
-  spineWorkRecords,
-  workMigrationPhase,
-  SPINE_WORK_COUNT,
-} from "./sqlite-store.js";
+import { type ActivityItem, SQLiteControlPlaneStore, spineWorkRecord, spineWorkRecords, workMigrationPhase, SPINE_WORK_COUNT } from "./sqlite-store.js";
 
 const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
 const ACTIVE_WORK_ITEM_STATES = ["open", "working", "waiting", "review"] as const;
@@ -573,7 +564,12 @@ export class SpineBrokerStore {
       hydrateMissingCollaborationIds([...liveWorkIds]);
       for (const record of this.listCollaborationRecords({ limit: MAX_HYDRATED_RECENT_COLLABORATION_RECORDS })) {
         if (!record.id || snapshot.collaborationRecords[record.id]) continue;
-        if (isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, recency.hotWindowMs, now)) continue;
+        // Closed/declined questions cool past the hot window (fetched fresh via
+        // runtime.collaborationRecord); recent terminal work items keep the 500
+        // cap so 7-day work boards, swarm plans, and lane heads stay authoritative.
+        if (record.kind === "question" && isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, recency.hotWindowMs, now)) {
+          continue;
+        }
         snapshot.collaborationRecords[record.id] = record;
       }
 
@@ -1577,17 +1573,6 @@ export class SpineBrokerStore {
       const aux = this.aux?.getCollaborationRecord(recordId);
       if (workMigrationPhase(db) !== "spine_authoritative") return aux;
       return spineWorkRecord(db, recordId) ?? (aux?.kind === "question" ? aux : undefined);
-    });
-  }
-
-  /** Bounded fixed-statement durable read for closed board work items since `sinceMs`. */
-  queryBoardClosedWork(query: BoardClosedWorkQuery): BoardClosedWorkPage {
-    return this.kernel.reader.readInternal(db => {
-      if (this.aux) return this.aux.queryBoardClosedWork(query, db);
-      if (workMigrationPhase(db) !== "spine_authoritative") {
-        return { stationCounts: {}, records: [], hasMoreByStation: {} };
-      }
-      return SQLiteControlPlaneStore.queryBoardClosedWorkOnSpine(db, query);
     });
   }
 

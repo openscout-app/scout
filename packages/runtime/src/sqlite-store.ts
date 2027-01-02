@@ -1368,26 +1368,6 @@ export type ActivityItemKind =
   | "flight_updated"
   | "collaboration_event";
 
-export type BoardClosedWorkQuery = {
-  sinceMs: number;
-  lifecycleId: string;
-  defaultLifecycleId: string;
-  otherLifecycleIds: readonly string[];
-  includeDormant: boolean;
-  defaultStationByState: { done: string; cancelled: string };
-  validStations: readonly string[];
-  station?: string;
-  cursor?: { at: number; id: string };
-  limit: number;
-  perStation: boolean;
-};
-
-export type BoardClosedWorkPage = {
-  stationCounts: Record<string, number>;
-  records: WorkItemRecord[];
-  hasMoreByStation: Record<string, boolean>;
-};
-
 export type ActivityItem = {
   id: string;
   kind: ActivityItemKind;
@@ -1832,139 +1812,6 @@ export function spineWorkRecords(db: ControlPlaneSqliteDatabase, ids: readonly s
     const row = rows.get(id);
     return row ? [decodeWorkRead(row).record as WorkItemRecord] : [];
   });
-}
-
-function runBoardClosedWorkQuery(
-  db: ControlPlaneSqliteDatabase,
-  useSpine: boolean,
-  query: BoardClosedWorkQuery,
-  hydrateAux?: (ids: readonly string[]) => WorkItemRecord[],
-): BoardClosedWorkPage {
-  const table = useSpine ? "work" : "collaboration_records";
-  const stateCol = useSpine ? "status" : "state";
-  const jsonCol = useSpine ? "data_json" : "detail_json";
-  const kindClause = useSpine ? [] : ["kind = 'work_item'"];
-  const validSet = new Set(query.validStations);
-  const normalizeStation = (rawStation: string | null, state: string): string => {
-    if (rawStation && validSet.has(rawStation)) return rawStation;
-    return state === "cancelled" ? query.defaultStationByState.cancelled : query.defaultStationByState.done;
-  };
-
-  const baseWhere: string[] = [...kindClause, `${stateCol} IN ('done', 'cancelled')`];
-  const baseValues: Array<string | number> = [];
-  const push = (val: string | number) => {
-    baseValues.push(val);
-    return `?${baseValues.length}`;
-  };
-
-  const sinceSlot = push(query.sinceMs);
-  baseWhere.push(`updated_at >= ${sinceSlot}`);
-
-  const lcExpr = `coalesce(json_extract(${jsonCol}, '$.metadata.workPlacement.lifecycleId'), json_extract(${jsonCol}, '$.metadata.workLifecycleId'))`;
-  if (query.lifecycleId !== query.defaultLifecycleId) {
-    const lcSlot = push(query.lifecycleId);
-    baseWhere.push(`${lcExpr} = ${lcSlot}`);
-  } else if (query.otherLifecycleIds.length > 0) {
-    const otherSlots = query.otherLifecycleIds.map(id => push(id)).join(", ");
-    baseWhere.push(`(${lcExpr} IS NULL OR ${lcExpr} NOT IN (${otherSlots}))`);
-  }
-
-  if (!query.includeDormant) {
-    baseWhere.push(`typeof(json_extract(${jsonCol}, '$.metadata.dormantAt')) NOT IN ('integer', 'real')`);
-  }
-
-  const stationExpr = `json_extract(${jsonCol}, '$.metadata.workPlacement.station')`;
-  const whereSql = baseWhere.join(" AND ");
-  const countRows = queryAllDynamic<{ raw_station: string | null; st: string; n: number }>(
-    db,
-    `SELECT ${stationExpr} AS raw_station, ${stateCol} AS st, COUNT(*) AS n FROM ${table} WHERE ${whereSql} GROUP BY raw_station, st`,
-    baseValues,
-  );
-
-  const stationCounts: Record<string, number> = {};
-  for (const row of countRows) {
-    const station = normalizeStation(row.raw_station, row.st);
-    stationCounts[station] = (stationCounts[station] ?? 0) + row.n;
-  }
-
-  const hasMoreByStation: Record<string, boolean> = {};
-  if (query.limit <= 0) {
-    return { stationCounts, records: [], hasMoreByStation };
-  }
-
-  const validList = [...validSet];
-  const stationFilterFor = (targetStation: string, values: Array<string | number>): string => {
-    const add = (val: string | number) => {
-      values.push(val);
-      return `?${values.length}`;
-    };
-    const targetSlot = add(targetStation);
-    const fallbackStates: string[] = [];
-    if (query.defaultStationByState.done === targetStation) fallbackStates.push("done");
-    if (query.defaultStationByState.cancelled === targetStation) fallbackStates.push("cancelled");
-    if (fallbackStates.length === 0) {
-      return `${stationExpr} = ${targetSlot}`;
-    }
-    const stateSlots = fallbackStates.map(s => add(s)).join(", ");
-    const validSlots = validList.map(s => add(s)).join(", ");
-    return `(${stationExpr} = ${targetSlot} OR ((${stationExpr} IS NULL OR ${stationExpr} NOT IN (${validSlots})) AND ${stateCol} IN (${stateSlots})))`;
-  };
-
-  const collectedIds: string[] = [];
-  const seenIds = new Set<string>();
-  const fetchPageIds = (stationFilter: string | undefined, pageLimit: number): { ids: string[]; hasMore: boolean } => {
-    const values = [...baseValues];
-    const filters = [...baseWhere];
-    if (stationFilter) {
-      filters.push(stationFilterFor(stationFilter, values));
-    }
-    if (query.cursor) {
-      const atSlot1 = values.push(query.cursor.at);
-      const atSlot2 = values.push(query.cursor.at);
-      const idSlot = values.push(query.cursor.id);
-      filters.push(`(updated_at < ?${atSlot1} OR (updated_at = ?${atSlot2} AND id > ?${idSlot}))`);
-    }
-    const limSlot = values.push(pageLimit + 1);
-    const rows = queryAllDynamic<{ id: string }>(
-      db,
-      `SELECT id FROM ${table} WHERE ${filters.join(" AND ")} ORDER BY updated_at DESC, id ASC LIMIT ?${limSlot}`,
-      values,
-    );
-    const hasMore = rows.length > pageLimit;
-    return { ids: rows.slice(0, pageLimit).map(r => r.id), hasMore };
-  };
-
-  if (query.perStation) {
-    const stations = query.station
-      ? (stationCounts[query.station] ? [query.station] : [])
-      : Object.keys(stationCounts).filter(s => (stationCounts[s] ?? 0) > 0);
-    for (const st of stations) {
-      const { ids, hasMore } = fetchPageIds(st, query.limit);
-      hasMoreByStation[st] = hasMore;
-      for (const id of ids) {
-        if (!seenIds.has(id)) {
-          seenIds.add(id);
-          collectedIds.push(id);
-        }
-      }
-    }
-  } else {
-    const { ids } = fetchPageIds(query.station, query.limit);
-    for (const id of ids) {
-      if (!seenIds.has(id)) {
-        seenIds.add(id);
-        collectedIds.push(id);
-      }
-    }
-  }
-
-  if (collectedIds.length === 0) {
-    return { stationCounts, records: [], hasMoreByStation };
-  }
-  const records = useSpine
-    ? spineWorkRecords(db, collectedIds)
-    : (hydrateAux ? hydrateAux(collectedIds) : []);
-  return { stationCounts, records, hasMoreByStation };
 }
 
 const DISPATCH_JOB_TERMINAL = "status IN ('completed', 'failed', 'cancelled', 'abandoned')";
@@ -5179,27 +5026,6 @@ export class SQLiteControlPlaneStore {
        FROM collaboration_records WHERE id IN (SELECT value FROM json_each(?1))`,
       JSON.stringify(recordIds),
     ).map(buildCollaborationRecord);
-  }
-
-  static queryBoardClosedWorkOnSpine(
-    spine: ControlPlaneSqliteDatabase,
-    query: BoardClosedWorkQuery,
-  ): BoardClosedWorkPage {
-    return runBoardClosedWorkQuery(spine, true, query);
-  }
-
-  /**
-   * Bounded fixed-statement durable read for closed board work items since
-   * `query.sinceMs`, returning authoritative per-station counts and an O(limit)
-   * hydrated page ordered newest-first (`updated_at DESC, id ASC`).
-   */
-  queryBoardClosedWork(
-    query: BoardClosedWorkQuery,
-    spine?: ControlPlaneSqliteDatabase,
-  ): BoardClosedWorkPage {
-    const useSpine = Boolean(spine && workMigrationPhase(spine) === "spine_authoritative");
-    return runBoardClosedWorkQuery(useSpine ? spine! : this.readDb, useSpine, query, ids =>
-      this.getCollaborationRecords(ids).filter((r): r is WorkItemRecord => r.kind === "work_item"));
   }
 
   latestCollaborationEvents(recordIds: readonly string[]): Map<string, CollaborationEvent> {

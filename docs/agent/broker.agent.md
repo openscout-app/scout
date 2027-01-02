@@ -150,14 +150,14 @@ Mesh ≠ exactly-once, consensus, or transcript replication.
   `BROKER_HOT_RECENCY_HOURS = 24` (`OPENSCOUT_BROKER_HOT_RECENCY_HOURS`)
   and `BROKER_WARM_RECENCY_HOURS = 72` (`OPENSCOUT_BROKER_WARM_RECENCY_HOURS`).
   Terminal flights, terminal invocations (aged by completion time),
-  terminal collaboration records, unpinned messages and
-  conversations (aged by latest message/update activity) cool out of RAM
-  past the hot window while staying within count caps (512 invocations /
-  8 MiB, 200 flights, 500 terminal collaboration records, 2,000 messages,
-  128 conversations). Live work, non-terminal collaboration records
-  (including dormant items so child-settlement guards and `includeDormant`
-  boards stay authoritative), and parent/swarm/`needs` prerequisite chains
-  of retained records stay protected (#1001).
+  terminal questions, unpinned messages and conversations (aged by latest
+  message/update activity) cool out of RAM past the hot window while
+  staying within count caps (512 invocations / 8 MiB, 200 flights, 500
+  terminal collaboration records, 2,000 messages, 128 conversations).
+  Live work, non-terminal collaboration records, recent terminal work
+  items (within the 500-record cap so 7-day boards and swarm plans remain
+  authoritative), and parent/swarm/`needs` prerequisite chains of retained
+  records stay protected (#1001).
 - `broker-cold-registry.ts` keeps compact routing indexes complete, pins
   active-field agents/endpoints within the hot window (and active
   collaboration participants within the warm window), and faults cold

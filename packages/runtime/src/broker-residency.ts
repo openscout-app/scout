@@ -233,7 +233,10 @@ export class BrokerResidency {
     const terminal = records.filter(r => !liveWorkIds.has(r.id) && isCollaborationTerminalState(r));
     const cold = new Set<string>();
     for (const record of terminal) {
-      if (isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, this.recency.hotWindowMs, now)) {
+      // Closed/declined questions age out at the hot window; terminal work items
+      // stay bounded by the 500-record cap so 7-day boards and swarm plans stay intact.
+      if (record.kind === "question"
+        && isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, this.recency.hotWindowMs, now)) {
         cold.add(record.id);
       }
     }

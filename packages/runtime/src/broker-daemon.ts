@@ -1614,7 +1614,6 @@ const workLifecycles = new BrokerWorkLifecycleService({
   listEvents: options => journal.listCollaborationEvents(options),
   childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(record => record.parentId === recordId),
   listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
-  queryClosedWork: query => journal.queryBoardClosedWork(query),
   durableWorkItem: workId => journal.getCollaborationRecord(workId),
   durableWorkItems: workIds => journal.getWorkItems(workIds),
   latestFlightForWork: workId => journal.newestFlightForWork(workId),
@@ -1639,7 +1638,6 @@ const boards = new BrokerBoardService({
   defaultLifecycleId: workLifecycleRegistry.defaultId,
   registry: () => runtime.peek(),
   latestEvents: recordIds => journal.latestCollaborationEvents(recordIds),
-  durableWorkItems: workIds => journal.getWorkItems(workIds),
 });
 // Derived records: written only through this service; asks for pending ones
 // start only when a lifecycle station names where its agent runs.
