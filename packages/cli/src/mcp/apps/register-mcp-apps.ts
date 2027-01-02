@@ -28,6 +28,7 @@ import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 import { readBoardForTool } from "../tools/board-tools.ts";
 import { deferred, lazyCall } from "../lazy.ts";
 import { extractFlightRuntimeMetadata, isPlainObject } from "./flight-metadata.ts";
+import { createBrokerEventHub } from "./events-wait.ts";
 import { LedgerCards } from "./ledger-cards.ts";
 import { cleanTitle } from "./ledger.ts";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
@@ -180,10 +181,15 @@ export function registerScoutMcpAppSurfaces(
     });
   };
 
+  const eventHub = !ctx.remotePrincipal
+    ? createBrokerEventHub({ resolveBrokerUrl: () => ctx.deps.resolveBrokerUrl() })
+    : null;
+
   registerScoutMcpApps(ctx.server, {
     codex: ctx.codex,
     handoffs: !ctx.remotePrincipal && ctx.toolFilter("task_handoff"),
     toolFilter: ctx.toolFilter,
+    waitForEvents: eventHub ? (input, signal) => eventHub.wait(input, signal) : undefined,
     readCoordinationWork: ctx.remotePrincipal ? undefined : async input => {
       if (ctx.call().scope || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) {
         throw new Error("Work requires a local runtime.");

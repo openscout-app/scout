@@ -19,6 +19,7 @@ import {
   renderStandardDecisionCard,
   type DecisionCardRecord,
 } from "./permission-card.ts";
+import { createLiveSync } from "./live-sync.ts";
 
 let views: DecisionCardRecord[] | null = null;
 let failure: { text: string; down: boolean } | null = null;
@@ -90,6 +91,21 @@ document.addEventListener("click", (event) => {
   }
 });
 
+const liveSync = createLiveSync(card, {
+  fallbackDelayMs: () => (views?.some(isOpenDecisionRecord) ? 8_000 : 20_000),
+  onDirty: async (dirty) => {
+    if (dirty.includes("decisions") || dirty.includes("overview")) await refreshSnapshot();
+  },
+  onFallbackTick: async () => {
+    if (views?.some(isOpenDecisionRecord)) await refreshSnapshot();
+  },
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) liveSync.pause();
+  else void refreshSnapshot().finally(() => liveSync.start());
+});
+
 card.start({
   result: (result: CallToolResult) => {
     if (result.isError) {
@@ -100,5 +116,6 @@ card.start({
       views = Array.isArray(sc.decisions) ? sc.decisions : sc.decision ? [sc.decision] : [];
     }
     paint();
+    liveSync.start();
   },
 });

@@ -294,7 +294,7 @@ test("default, additive groups and full partition the actual local registrations
     "checkpoint_review", "connection_status", "current_reply_context", "decision_read", "execute", "feedback_send", "flight_get",
     "host_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "message_channel", "message_inbox", "notify", "providers", "reply",
     "room_convene", "room_convene_status", "room_read", "room_say",
-    "scout_artifact_preview", "scout_board_snapshot", "scout_decisions_snapshot", "scout_flight_cancel", "scout_flight_tail",
+    "scout_artifact_preview", "scout_board_snapshot", "scout_decisions_snapshot", "scout_events_wait", "scout_flight_cancel", "scout_flight_tail",
     "scout_handoff_act", "scout_handoff_snapshot",
     "scout_permission_review", "scout_radar_snapshot", "scout_rooms_reply", "scout_rooms_snapshot", "scout_session_peek",
     "scout_view_snapshot", "scout_viewport_control", "scout_viewport_snapshot", "scout_work_open", "scout_work_snapshot",

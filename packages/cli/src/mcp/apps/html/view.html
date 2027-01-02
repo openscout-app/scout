@@ -1137,6 +1137,66 @@ function createPermissionCardController(card, callbacks) {
 		}
 	};
 }
+function createLiveSync(card, options) {
+	let active = false;
+	let running = false;
+	let afterSeq;
+	let fallbackTimer = null;
+	function clearFallback() {
+		if (fallbackTimer) {
+			clearTimeout(fallbackTimer);
+			fallbackTimer = null;
+		}
+	}
+	function scheduleFallback() {
+		clearFallback();
+		if (!active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+		fallbackTimer = setTimeout(async () => {
+			fallbackTimer = null;
+			if (!active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+			await options.onFallbackTick();
+			loop();
+		}, options.fallbackDelayMs());
+	}
+	async function loop() {
+		if (running || !active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+		running = true;
+		clearFallback();
+		try {
+			while (active && !document.hidden && card.can("tools") && !options.shouldPause?.()) {
+				const res = await card.call({
+					name: "scout_events_wait",
+					arguments: { ...afterSeq !== undefined ? { afterSeq } : {}, timeoutMs: 20000 }
+				});
+				const sc = res.structuredContent ?? {};
+				if (typeof sc.seq === "number" && Number.isFinite(sc.seq))
+					afterSeq = sc.seq;
+				if (res.isError || sc.live === false) {
+					scheduleFallback();
+					return;
+				}
+				const dirty = Array.isArray(sc.dirty) ? sc.dirty.filter((s) => typeof s === "string") : [];
+				if (dirty.length > 0 && active && !document.hidden) {
+					await options.onDirty(dirty);
+				}
+			}
+		} catch {
+			scheduleFallback();
+		} finally {
+			running = false;
+		}
+	}
+	return {
+		start() {
+			active = true;
+			loop();
+		},
+		pause() {
+			active = false;
+			clearFallback();
+		}
+	};
+}
 var PRESETS = [
 	["overview", "Overview"],
 	["board", "Board"],
@@ -1149,7 +1209,6 @@ var busy = false;
 var switching = false;
 var failure = null;
 var openKey = null;
-var pollTimer = null;
 var noticeByKey = new Map;
 var peekCache = new Map;
 var tailCache = new Map;
@@ -1352,17 +1411,23 @@ function hasActiveLifecycle() {
 	}
 	return false;
 }
-function schedulePoll() {
-	if (pollTimer) {
-		clearTimeout(pollTimer);
-		pollTimer = null;
+var liveSync = createLiveSync(card, {
+	shouldPause: () => switching,
+	fallbackDelayMs: () => hasActiveLifecycle() ? 8000 : 20000,
+	onDirty: async () => {
+		if (!busy && !switching)
+			await reload(lastArgs, { silent: true });
+	},
+	onFallbackTick: async () => {
+		if (!busy && !switching)
+			await reload(lastArgs, { silent: true });
 	}
-	if (document.hidden || !card.can("tools") || switching) return;
-	pollTimer = setTimeout(() => {
-		pollTimer = null;
-		if (document.hidden || !card.can("tools") || busy || switching) return;
-		reload(lastArgs, { silent: true });
-	}, hasActiveLifecycle() ? 4000 : 15000);
+});
+function schedulePoll() {
+	if (document.hidden || !card.can("tools") || switching)
+		liveSync.pause();
+	else
+		liveSync.start();
 }
 function draw() {
 	if (!payload && !failure)
@@ -1517,12 +1582,9 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("visibilitychange", () => {
 	if (document.hidden) {
-		if (pollTimer) {
-			clearTimeout(pollTimer);
-			pollTimer = null;
-		}
+		liveSync.pause();
 	} else {
-		reload(lastArgs, { silent: true });
+		reload(lastArgs, { silent: true }).finally(schedulePoll);
 	}
 });
 card.start({

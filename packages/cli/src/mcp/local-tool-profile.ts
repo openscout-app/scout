@@ -168,12 +168,12 @@ const HANDOFF_TOOLS: readonly string[] = ["task_handoff", "scout_handoff_snapsho
 export function codexProfile(directory = false): LocalMcpProfile {
   const names = new Set<string>([
     ...(directory ? [] : LEAN_PROFILE_TOOLS),
-    "view", "scout_view_snapshot", "board_read", "decision_read", "scout_decisions_snapshot",
+    "view", "scout_view_snapshot", "scout_events_wait", "board_read", "decision_read", "scout_decisions_snapshot",
     "session_radar", "session_peek", "show", "scout_radar_snapshot", "scout_session_peek",
     ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot", "checkpoint_review", ...HANDOFF_TOOLS,
   ]);
   if (directory) {
-    for (const tool of [...HANDOFF_TOOLS, "view", "scout_view_snapshot", "decision_read", "scout_decisions_snapshot"]) {
+    for (const tool of [...HANDOFF_TOOLS, "view", "scout_view_snapshot", "scout_events_wait", "decision_read", "scout_decisions_snapshot"]) {
       names.delete(tool);
     }
   }
@@ -273,6 +273,7 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
     tools.add("view");
     tools.add("artifact_view");
     tools.add("scout_view_snapshot");
+    tools.add("scout_events_wait");
   }
   if (tokens.has("apps") || tokens.has("tasks")) tools.add("checkpoint_review");
   const includes = (tool: string) => tools.has(tool);

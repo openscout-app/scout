@@ -23,6 +23,7 @@ import {
   type DecisionCardRecord,
 } from "./permission-card.ts";
 import { reviewPermission } from "./permission-review.ts";
+import { createLiveSync } from "./live-sync.ts";
 import { scoutMark } from "./ui-kit.ts";
 import { openCardLink } from "./work-link.ts";
 
@@ -39,7 +40,6 @@ let busy = false;
 let switching = false;
 let failure: { text: string; down: boolean } | null = null;
 let openKey: string | null = null;
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
 const noticeByKey = new Map<string, string>();
 const peekCache = new Map<string, { loading?: boolean; goal?: string | null; latest?: string | null; blockers?: string[]; actions?: ReturnType<typeof briefActionRows>; summary: string }>();
 const tailCache = new Map<string, { loading?: boolean; events: Array<{ label: string; at?: number }> }>();
@@ -289,14 +289,20 @@ function hasActiveLifecycle(): boolean {
   return false;
 }
 
+const liveSync = createLiveSync(card, {
+  shouldPause: () => switching,
+  fallbackDelayMs: () => (hasActiveLifecycle() ? 8_000 : 20_000),
+  onDirty: async () => {
+    if (!busy && !switching) await reload(lastArgs, { silent: true });
+  },
+  onFallbackTick: async () => {
+    if (!busy && !switching) await reload(lastArgs, { silent: true });
+  },
+});
+
 function schedulePoll(): void {
-  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
-  if (document.hidden || !card.can("tools") || switching) return;
-  pollTimer = setTimeout(() => {
-    pollTimer = null;
-    if (document.hidden || !card.can("tools") || busy || switching) return;
-    void reload(lastArgs, { silent: true });
-  }, hasActiveLifecycle() ? 4_000 : 15_000);
+  if (document.hidden || !card.can("tools") || switching) liveSync.pause();
+  else liveSync.start();
 }
 
 function draw(): string {
@@ -462,9 +468,9 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    liveSync.pause();
   } else {
-    void reload(lastArgs, { silent: true });
+    void reload(lastArgs, { silent: true }).finally(schedulePoll);
   }
 });
 
