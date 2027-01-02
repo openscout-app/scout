@@ -5619,13 +5619,16 @@ export class SQLiteControlPlaneStore {
     // No index leads with transport or reason, so those pages walk creation order.
     // Name the index: for a small LIMIT the planner otherwise scans and sorts the table.
     const seeks = options.invocationId || options.targetId || options.status || options.statuses;
+    const limit = options.limit !== undefined && Number.isFinite(options.limit)
+      ? Math.trunc(options.limit)
+      : 200;
     return queryAllDynamic<DeliveryProjectionRow>(
       this.readDb,
       `SELECT ${DELIVERY_COLUMNS} FROM deliveries ${seeks ? "" : "INDEXED BY idx_deliveries_created_at"}
         ${filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : ""}
         ORDER BY created_at ASC, id ASC
         LIMIT ?`,
-      [...values, options.limit ?? 200],
+      [...values, limit],
     ).map(deliveryIntentFromRow);
   }
 

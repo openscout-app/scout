@@ -130,10 +130,36 @@ describe("SQLite store deliveries", () => {
     }
   });
 
-  test("a page defaults to 200 deliveries", () => {
+  test("a page defaults to 200 deliveries, including non-finite limits", () => {
     const { store } = open();
-    store.recordDeliveries(Array.from({ length: 201 }, (_, index) => delivery(`d${index}`)));
+    store.recordDeliveries(Array.from({ length: 205 }, (_, index) => delivery(`d${index}`)));
     expect(store.listDeliveries()).toHaveLength(200);
+    expect(store.listDeliveries({ limit: Number.NaN })).toHaveLength(200);
+    expect(store.listDeliveries({ limit: Number.POSITIVE_INFINITY })).toHaveLength(200);
+  });
+
+  test("runReplayTransaction exposes uncommitted writes across all four reads and restores reader on rollback", () => {
+    const { store } = open();
+    store.recordDeliveries([delivery("committed")]);
+
+    expect(() => {
+      store.runReplayTransaction(() => {
+        store.recordDeliveries([delivery("tx-d1")]);
+        store.updateDeliveryStatus("tx-d1", "sent");
+        store.recordDeliveryAttempt(attempt("tx-a1", { deliveryId: "tx-d1" }));
+
+        expect(store.readDeliveries(["tx-d1"]).get("tx-d1")?.status).toBe("sent");
+        expect(ids(store.listDeliveries({ status: "sent" }))).toEqual(["tx-d1"]);
+        expect(store.listDeliveryAttempts("tx-d1")).toHaveLength(1);
+        expect(store.readDeliveryAttempts(["tx-a1"]).has("tx-a1")).toBe(true);
+
+        throw new Error("abort replay");
+      });
+    }).toThrow("abort replay");
+
+    expect(store.readDeliveries(["tx-d1"]).size).toBe(0);
+    expect(store.readDeliveryAttempts(["tx-a1"]).size).toBe(0);
+    expect(ids(store.listDeliveries())).toEqual(["committed"]);
   });
 
   test("a target's page in one status costs the same at ten times the deliveries", () => {
