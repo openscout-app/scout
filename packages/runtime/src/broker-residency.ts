@@ -1,7 +1,16 @@
-import { pinRegistry, warmParticipants } from "./broker-cold-registry.js";
+import {
+  collaborationDependencyIds,
+  isAgedPastRecencyWindow,
+  pinRegistry,
+  resolveBrokerRecencyPolicy,
+  warmParticipants,
+  type BrokerRecencyOptions,
+  type BrokerRecencyPolicy,
+} from "./broker-cold-registry.js";
 import { indexedCollection, residentRows } from "./registry.js";
 import { flightCompletion, isCollaborationTerminalState, type FlightRecord, type InvocationRequest } from "@openscout/protocol";
 import type { InMemoryControlRuntime } from "./broker.js";
+import { invocationWorkId } from "./broker-failed-work.js";
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
 import { asyncMessageRecordView } from "./broker-message-records.js";
 import type { SpineBrokerStore } from "./spine-broker-store.js";
@@ -21,11 +30,19 @@ export class BrokerResidency {
   private readonly liveFlights = new Map<string, string>();
   private readonly liveByInvocation = new Map<string, number>();
   private readonly terminal = new Map<string, number>();
+  private readonly terminalCompletedAt = new Map<string, number>();
+  private readonly recency: BrokerRecencyPolicy;
   private bytes = 0;
   private completions = 0;
   private readonly lastCompletion = new Map<string, number>();
+  private readonly conversationActivityAt = new Map<string, number>();
 
-  constructor(private runtime: InMemoryControlRuntime, private store: SpineBrokerStore) {
+  constructor(
+    private runtime: InMemoryControlRuntime,
+    private store: SpineBrokerStore,
+    options: { recency?: BrokerRecencyOptions } = {},
+  ) {
+    this.recency = resolveBrokerRecencyPolicy(options.recency);
     runtime.attachHistory(store);
     const view = runtime.peek();
     for (const f of Object.values(view.flights)) this.trackFlight(f);
@@ -34,6 +51,11 @@ export class BrokerResidency {
     }
     runtime.subscribe(event => {
       if (event.kind === "collaboration.upserted") warmParticipants(view, event.payload.record);
+      if (event.kind === "message.posted") {
+        const msg = event.payload.message;
+        const prev = this.conversationActivityAt.get(msg.conversationId) ?? 0;
+        if (msg.createdAt > prev) this.conversationActivityAt.set(msg.conversationId, msg.createdAt);
+      }
       if (event.kind !== "flight.updated") return;
       const flight = event.payload.flight;
       if (!runtime.peek().flights[flight.id]) return;
@@ -42,7 +64,15 @@ export class BrokerResidency {
         ?? (this.liveByInvocation.has(flight.invocationId) ? store.getInvocation(flight.invocationId) : undefined);
       if (inv) this.remember(inv);
       if (isTerminalFlightState(flight.state)) {
-        if (inv?.conversationId) this.lastCompletion.set(inv.conversationId, Date.now());
+        const completedAt = flight.completedAt ?? flight.startedAt ?? Date.now();
+        if (this.terminal.has(flight.invocationId)) {
+          this.terminalCompletedAt.set(flight.invocationId, completedAt);
+        }
+        if (inv?.conversationId) {
+          this.lastCompletion.set(inv.conversationId, Date.now());
+          const prev = this.conversationActivityAt.get(inv.conversationId) ?? 0;
+          if (completedAt > prev) this.conversationActivityAt.set(inv.conversationId, completedAt);
+        }
         if (++this.completions >= 64) this.rotate();
       }
     });
@@ -114,7 +144,9 @@ export class BrokerResidency {
     this.runtime.rememberInvocation(inv);
     this.bytes -= this.terminal.get(inv.id) ?? 0;
     this.terminal.delete(inv.id);
-    if (this.liveByInvocation.has(inv.id) || !this.currentFlight(inv.id)) {
+    this.terminalCompletedAt.delete(inv.id);
+    const current = this.currentFlight(inv.id);
+    if (this.liveByInvocation.has(inv.id) || !current) {
       if (!this.activeIds.has(inv.id)) warmParticipants(this.runtime.peek(), inv);
       this.activeIds.add(inv.id);
       return;
@@ -126,20 +158,36 @@ export class BrokerResidency {
       return;
     }
     this.terminal.set(inv.id, size);
+    this.terminalCompletedAt.set(inv.id, current.completedAt ?? current.startedAt ?? inv.createdAt);
     this.bytes += size;
     while (this.terminal.size > 512 || this.bytes > 8 * 1024 * 1024) {
       const id = this.terminal.keys().next().value!;
       this.bytes -= this.terminal.get(id)!;
       this.terminal.delete(id);
+      this.terminalCompletedAt.delete(id);
       this.runtime.applyHistoryRotation({ invocationIds: [id], flightIds: [], messageIds: [] });
     }
   }
 
   stats() {
     const counts = this.runtime.registryCounts();
-    return { ...counts, activeInvocations: this.activeIds.size, terminalInvocations: this.terminal.size,
-      terminalInvocationBytes: this.bytes, activeFlights: this.liveFlights.size,
-      terminalFlights: counts.flights - this.liveFlights.size };
+    const view = this.runtime.peek();
+    return {
+      ...counts,
+      hotActors: indexedCollection(view.actors)?.hot.size ?? counts.actors,
+      hotAgents: indexedCollection(view.agents)?.hot.size ?? counts.agents,
+      hotEndpoints: indexedCollection(view.endpoints)?.hot.size ?? counts.endpoints,
+      hotConversations: indexedCollection(view.conversations)?.hot.size ?? counts.conversations,
+      activeInvocations: this.activeIds.size,
+      terminalInvocations: this.terminal.size,
+      terminalInvocationBytes: this.bytes,
+      activeFlights: this.liveFlights.size,
+      terminalFlights: counts.flights - this.liveFlights.size,
+      recencyWindows: {
+        hotHours: this.recency.hotWindowMs / (60 * 60 * 1000),
+        warmHours: this.recency.warmWindowMs / (60 * 60 * 1000),
+      },
+    };
   }
 
   rotate(now = Date.now(), clearTerminalCache = false) {
@@ -165,18 +213,50 @@ export class BrokerResidency {
       const next = view.flights[id]?.metadata?.supersededByFlightId;
       if (typeof next === "string") pinned.add(next);
     }
-    const flightIds = overBudget(flights.filter(f => !pinned.has(f.id)), 200, f => f.completedAt ?? f.startedAt ?? 0);
+    const unpinnedFlights = flights.filter(f => !pinned.has(f.id));
+    const agedFlightIds = new Set(
+      unpinnedFlights
+        .filter(f => isAgedPastRecencyWindow(f.completedAt ?? f.startedAt ?? 0, this.recency.hotWindowMs, now))
+        .map(f => f.id),
+    );
+    const flightIds = [
+      ...agedFlightIds,
+      ...overBudget(unpinnedFlights.filter(f => !agedFlightIds.has(f.id)), 200, f => f.completedAt ?? f.startedAt ?? 0),
+    ];
+
+    const liveWorkIds = new Set<string>();
+    for (const inv of this.active()) {
+      const workId = invocationWorkId(inv);
+      if (workId) liveWorkIds.add(workId);
+    }
     const records = Object.values(view.collaborationRecords);
-    const terminal = records.filter(isCollaborationTerminalState);
-    const cold = new Set(overBudget(terminal, 500, r => r.updatedAt));
-    // Keep the ancestor chain of each retained record, not every historical parent.
-    for (const record of records) {
-      if (cold.has(record.id)) continue;
-      let parent = record.parentId;
-      while (parent && cold.delete(parent)) parent = view.collaborationRecords[parent]?.parentId;
+    const terminal = records.filter(r => !liveWorkIds.has(r.id) && isCollaborationTerminalState(r));
+    const cold = new Set<string>();
+    for (const record of terminal) {
+      // Closed/declined questions age out at the hot window; terminal work items
+      // stay bounded by the 500-record cap so 7-day boards and swarm plans stay intact.
+      if (record.kind === "question"
+        && isAgedPastRecencyWindow(record.updatedAt ?? record.createdAt, this.recency.hotWindowMs, now)) {
+        cold.add(record.id);
+      }
+    }
+    for (const id of overBudget(terminal.filter(r => !cold.has(r.id)), 500, r => r.updatedAt)) {
+      cold.add(id);
+    }
+    // Keep the ancestor and prerequisite (`needs`) chains of every retained record so
+    // completed prerequisites never look unmet to a retained dependent work item.
+    const keepQueue = records.filter(r => !cold.has(r.id));
+    for (let i = 0; i < keepQueue.length; i++) {
+      const record = keepQueue[i]!;
+      for (const depId of collaborationDependencyIds(record)) {
+        if (cold.delete(depId)) {
+          const dep = view.collaborationRecords[depId];
+          if (dep) keepQueue.push(dep);
+        }
+      }
     }
     const collaborationIds = [...cold];
-    const conversations = pinRegistry(view, this.active());
+    const conversations = pinRegistry(view, this.active(), { now, recency: this.recency });
     const messages = new Set<string>();
     for (const inv of this.active()) {
       if (inv.conversationId) conversations.add(inv.conversationId);
@@ -188,30 +268,76 @@ export class BrokerResidency {
       else conversations.add(id);
     }
     const resident = asyncMessageRecordView(view.messages) ? [] : Object.values(view.messages);
-    const messageIds = overBudget(resident.filter(m => !messages.has(m.id) && !conversations.has(m.conversationId)
-      && m.createdAt < cutoff && !m.metadata?.pinned), 2000, m => m.createdAt);
+    const evictableMessages = resident.filter(m => !messages.has(m.id) && !conversations.has(m.conversationId)
+      && m.createdAt < cutoff && !m.metadata?.pinned);
+    const agedMessageIds = new Set(
+      evictableMessages
+        .filter(m => isAgedPastRecencyWindow(m.createdAt, this.recency.hotWindowMs, now))
+        .map(m => m.id),
+    );
+    const messageIds = [
+      ...agedMessageIds,
+      ...overBudget(evictableMessages.filter(m => !agedMessageIds.has(m.id)), 2000, m => m.createdAt),
+    ];
     for (const m of resident) {
-      if (m.createdAt >= cutoff || m.metadata?.pinned) conversations.add(m.conversationId);
+      if ((m.createdAt >= cutoff || m.metadata?.pinned) && !agedMessageIds.has(m.id)) {
+        conversations.add(m.conversationId);
+      }
     }
     const all = residentRows(view.conversations);
     for (const c of all) {
       if (c.parentConversationId) conversations.add(c.parentConversationId);
     }
-    const updated = (c: typeof all[number]) => Number(c.metadata?.updatedAt ?? c.createdAt ?? now);
-    const conversationIds = overBudget(all.filter(c => !conversations.has(c.id) && !c.metadata?.pinned
-      && updated(c) < cutoff), clearTerminalCache ? 0 : 128, updated);
+    const chats = indexedCollection(view.conversations);
+    const updated = (c: typeof all[number]) => Math.max(
+      this.conversationActivityAt.get(c.id) ?? 0,
+      chats?.activityAt.get(c.id) ?? 0,
+      Number(c.metadata?.updatedAt ?? c.createdAt ?? now),
+    );
+    const evictableConversations = all.filter(c => !conversations.has(c.id) && !c.metadata?.pinned && updated(c) < cutoff);
+    const agedConversationIds = new Set(
+      evictableConversations
+        .filter(c => isAgedPastRecencyWindow(updated(c), this.recency.hotWindowMs, now))
+        .map(c => c.id),
+    );
+    const conversationIds = [
+      ...agedConversationIds,
+      ...overBudget(
+        evictableConversations.filter(c => !agedConversationIds.has(c.id)),
+        clearTerminalCache ? 0 : 128,
+        updated,
+      ),
+    ];
     // A cursor write alone need not load its entire conversation. Such
     // cursors are also recoverable from the member primary key.
-    const chats = indexedCollection(view.conversations);
     if (chats) {
       const orphaned = new Set(Object.values(view.readCursors).map(c => c.conversationId)
         .filter(id => !chats.hot.has(id) && !conversations.has(id)));
       for (const id of orphaned) conversationIds.push(id);
     }
-    const invocationIds = clearTerminalCache ? [...this.terminal.keys()] : [];
+    for (const [id, at] of this.conversationActivityAt) {
+      if (!conversations.has(id) && !chats?.hot.has(id)
+        && isAgedPastRecencyWindow(at, this.recency.hotWindowMs, now)) {
+        this.conversationActivityAt.delete(id);
+      }
+    }
+    const invocationIds: string[] = [];
     if (clearTerminalCache) {
+      invocationIds.push(...this.terminal.keys());
       this.terminal.clear();
+      this.terminalCompletedAt.clear();
       this.bytes = 0;
+    } else {
+      for (const [id, size] of this.terminal) {
+        const inv = view.invocations[id];
+        const completedAt = this.terminalCompletedAt.get(id) ?? inv?.createdAt;
+        if (!inv || isAgedPastRecencyWindow(completedAt, this.recency.hotWindowMs, now)) {
+          invocationIds.push(id);
+          this.bytes -= size;
+          this.terminal.delete(id);
+          this.terminalCompletedAt.delete(id);
+        }
+      }
     }
     this.runtime.applyHistoryRotation({ flightIds, messageIds, conversationIds, collaborationIds, invocationIds });
     return { flights: flightIds.length, messages: messageIds.length, conversations: conversationIds.length,

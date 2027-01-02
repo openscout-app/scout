@@ -594,6 +594,7 @@ const collections = new WeakMap<object, IndexedRecords<Row, Row>>();
 class IndexedRecords<T extends Row, I extends Row> {
   readonly index: Record<string, I> = Object.create(null);
   readonly hot = new Map<string, T>();
+  readonly activityAt = new Map<string, number>();
   byNaturalKey?: Map<string, string[]>;
   endpointGroups?: { ownerId: Map<string, string[]>; agentId: Map<string, string[]> };
   readonly view: Record<string, T>;
@@ -610,6 +611,7 @@ class IndexedRecords<T extends Row, I extends Row> {
         this.byNaturalKey = undefined;
         this.endpointGroups = undefined;
         this.hot.delete(String(key));
+        this.activityAt.delete(String(key));
         return Reflect.deleteProperty(target, key);
       },
     }) as unknown as Record<string, T>;

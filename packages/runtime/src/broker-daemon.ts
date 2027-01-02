@@ -1381,7 +1381,7 @@ function brokerTurnActuatorDeps(
     },
   };
 }
-const memoryTrim = new MemoryTrim(() => knownInvocations.rotate(Date.now(), true), () => {
+const memoryTrim = new MemoryTrim((clearTerminalCache = true) => knownInvocations.rotate(Date.now(), clearTerminalCache), () => {
   clearGitBranchCache();
   durableStore.shrinkMemory();
 });
