@@ -34,6 +34,8 @@ describe("hook allow-cache policy eligibility & generation state", () => {
       expect(isFastPathEligiblePolicy({ allowModel: false, grants: [], projectRules: { "/tmp/p": { [list]: ["Bash(ls:*)"] } } })).toBe(false);
     }
     expect(isFastPathEligiblePolicy({ allowModel: false, grants: [], permissions: { deny: ["Bash(rm:*)"] } })).toBe(false);
+    expect(isFastPathEligiblePolicy({ allowModel: false, grants: [], ceiling: "silent" })).toBe(false);
+    expect(isFastPathEligiblePolicy({ allowModel: false, grants: [], problem: "it is not valid JSON" })).toBe(false);
   });
 
   test("caps allow windows at 300 seconds and rejects stale generations after revocation", async () => {

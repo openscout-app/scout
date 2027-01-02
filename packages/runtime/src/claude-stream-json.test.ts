@@ -311,6 +311,46 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     await shutdownClaudeStreamJsonAgent(options);
   }));
 
+  test.each([
+    ["no policy file", undefined, [], []],
+    ["a workspace grant and no ceiling", { version: 1, grants: [{ scope: "project", path: "/", level: "workspace" }] }, ["--permission-mode", "bypassPermissions"], ["--permission-mode", "bypassPermissions"]],
+    ["a ceiling over a flag", { version: 1, ceiling: "workspace" }, ["--dangerously-skip-permissions"], ["--permission-mode", "acceptEdits"]],
+    ["a ceiling over the operator's Claude settings", { version: 1, ceiling: "ask" }, [], ["--permission-mode", "default"]],
+    ["an invalid policy file", { version: 1, ceiling: "strict" }, ["--permission-mode", "auto"], ["--permission-mode", "default"]],
+  ] as const)("starts Claude in the mode the operator chose, or the policy's ceiling: %s", (_, document, launchArgs, expected) => withoutSignIn(async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-mode-"));
+    tempPaths.add(tempRoot);
+    const probe = writeCredentialProbe(tempRoot, "echo fake-stream-json-token");
+    const claudeHome = join(tempRoot, "claude-home");
+    mkdirSync(claudeHome);
+    writeFileSync(join(claudeHome, "settings.json"), JSON.stringify({ permissions: { defaultMode: "bypassPermissions" } }));
+    if (document) writeFileSync(join(tempRoot, "continuation-policy.json"), JSON.stringify(document));
+    const previousHome = process.env.OPENSCOUT_HOME;
+    process.env.OPENSCOUT_HOME = tempRoot;
+    process.env.CLAUDE_CONFIG_DIR = claudeHome;
+    const options = {
+      agentName: "mode-agent",
+      sessionId: `mode-${crypto.randomUUID()}`,
+      cwd: tempRoot,
+      systemPrompt: "test",
+      runtimeDirectory: join(tempRoot, "runtime"),
+      logsDirectory: join(tempRoot, "logs"),
+      launchArgs: [...launchArgs],
+    };
+    try {
+      await invokeClaudeStreamJsonAgent({ ...options, prompt: "go", timeoutMs: 5_000 });
+      const { argv } = JSON.parse(readFileSync(probe.seen, "utf8")) as { argv: string[] };
+      const at = argv.indexOf("--permission-mode");
+      expect(at === -1 ? [] : argv.slice(at, at + 2)).toEqual([...expected]);
+      expect(argv).not.toContain("--dangerously-skip-permissions");
+      await shutdownClaudeStreamJsonAgent(options);
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+      if (previousHome === undefined) delete process.env.OPENSCOUT_HOME;
+      else process.env.OPENSCOUT_HOME = previousHome;
+    }
+  }));
+
   test("starts no process when it is shut down during the token lookup", () => withoutSignIn(async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-token-"));
     tempPaths.add(tempRoot);

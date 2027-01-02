@@ -1,4 +1,5 @@
 import {
+  acpPermissionModeFromEnvironment,
   invokeAcpAgent,
   type AcpAgentInvocationResult,
 } from "./acp-agent-invocation.js";
@@ -24,7 +25,6 @@ export type KimiAcpInvocationResult = AcpAgentInvocationResult;
 export async function invokeKimiAcpAgent(
   options: KimiAcpInvocationOptions,
 ): Promise<KimiAcpInvocationResult> {
-  const envPermissionMode = process.env.OPENSCOUT_KIMI_PERMISSION_MODE?.trim();
   return await invokeAcpAgent({
     ...options,
     adapterType: KIMI_ACP_DESCRIPTOR.adapterType,
@@ -36,8 +36,8 @@ export async function invokeKimiAcpAgent(
       // deny are both answered on the same ACP request. Outside a broker
       // invocation there is no one to ask, so the request is denied.
       // OPENSCOUT_KIMI_PERMISSION_MODE=auto_approve opts a host back into
-      // approving everything.
-      ...(envPermissionMode ? { permissionMode: envPermissionMode } : {}),
+      // approving everything, unless the policy has a ceiling.
+      ...acpPermissionModeFromEnvironment(process.env.OPENSCOUT_KIMI_PERMISSION_MODE),
     },
   });
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { parseChainArgs, parseDuration, parseSince, renderChainGrant, renderPermissionsCommandHelp, renderRules } from "./permissions.ts";
+import { parseChainArgs, parseDuration, parseSince, renderChainGrant, renderMode, renderPermissionsCommandHelp, renderRules } from "./permissions.ts";
 
 describe("permissions CLI", () => {
   test("help documents advise alongside log, stats, rules, and dry-run", () => {
@@ -23,6 +23,29 @@ describe("permissions CLI", () => {
     expect(renderRules({ ...view, diagnostics: [{ scope: "project:/work/app", message: "Asks for everything.", fix: "Delete the grant." }] }))
       .toBe("/policy.json\nDeny beats ask.\n\ncheck these:\n  project:/work/app  Asks for everything.\n    Delete the grant.");
     expect(renderRules(view)).toBe("/policy.json\nDeny beats ask.");
+  });
+
+  test("the rules view says when there is no file, when it is invalid, what caps it, and which rules are Scout's own", () => {
+    const view = { path: "/policy.json", defaultMode: "default", precedence: "Deny beats ask.", scopes: [] };
+    expect(renderRules({ ...view, status: "missing" })).toContain("No policy file. Scout forwards what each harness asks, and denies nothing.");
+    expect(renderRules({ ...view, status: "invalid", error: "it is not valid JSON" })).toContain("INVALID: it is not valid JSON. Every request comes to you until it is fixed.");
+    expect(renderRules({ ...view, status: "ok", ceiling: "workspace" })).toContain("ceiling workspace: no grant, chain or Turbo goes past it");
+    const rule = (name: string, builtin: boolean) => ({ allow: [], deny: [], ask: [{ rule: name, builtin }] });
+    const scopes = [
+      { scope: "policy", mode: "default", lists: rule("Bash(make ship:*)", false) },
+      { scope: "scout-safety", mode: "default", lists: rule("Bash(make drop:*)", true) },
+    ];
+    expect(renderRules({ ...view, scopes })).toContain("  ask    Bash(make ship:*)\n");
+    expect(renderRules({ ...view, scopes })).toContain("  ask    Bash(make drop:*)  (Scout safety hold)");
+  });
+
+  test("the mode line says when a ceiling holds Turbo back, and when the file is invalid", () => {
+    const path = "/policy.json";
+    expect(renderMode({ mode: "default", path })).toBe("mode default (Turbo off)  /policy.json");
+    expect(renderMode({ mode: "auto", path })).toBe("mode auto (Turbo on)  /policy.json");
+    expect(renderMode({ mode: "auto", path, ceiling: "workspace" })).toBe("mode auto (Turbo held back by ceiling workspace)  /policy.json");
+    expect(renderMode({ mode: "auto", path, ceiling: "unattended" })).toBe("mode auto (Turbo on)  /policy.json\nceiling unattended");
+    expect(renderMode({ mode: "default", path, error: "it is not valid JSON" })).toContain("INVALID: it is not valid JSON.");
   });
 });
 

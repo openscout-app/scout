@@ -14,6 +14,7 @@ import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
 import { bindManagedPermissionRequester } from "./managed-permission.js";
 import { describeNativePermission } from "./native-permission.js";
 import { decideNativeToolSupervisor, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
+import { capContinuationLevel, loadContinuationPolicy } from "./continuation/grants.js";
 import type { PermissionSignals } from "./continuation/signals.js";
 
 /** The runtime's escalation signals, so ACP calls are read like native ones. */
@@ -587,8 +588,18 @@ export async function existingAcpNativeSession(poolKey: string) {
   return entry.client.nativeAttention;
 }
 
+/**
+ * A host's permission mode for an ACP harness, from its environment.
+ * `auto_approve` answers every request without Scout's permission supervisor,
+ * so a policy ceiling below `silent` turns it off and the requests come to Scout.
+ */
+export function acpPermissionModeFromEnvironment(value: string | undefined): { permissionMode?: string } {
+  const mode = value?.trim();
+  if (!mode || (mode === "auto_approve" && capContinuationLevel(loadContinuationPolicy(), "silent") !== "silent")) return {};
+  return { permissionMode: mode };
+}
+
 export function invokeAntigravityAcpAgent(options: Omit<AcpAgentInvocationOptions, "adapterType" | "label">) {
-  const envPermissionMode = process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE?.trim();
   return invokeAcpAgent({
     ...options,
     adapterType: ANTIGRAVITY_ACP_DESCRIPTOR.adapterType,
@@ -598,8 +609,8 @@ export function invokeAntigravityAcpAgent(options: Omit<AcpAgentInvocationOption
       // about goes to Scout's permission supervisor, which continues what the
       // operator's rules and grants allow and asks the operator about the rest,
       // as the tmux menu does. OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE=auto_approve
-      // opts a host into approving everything.
-      ...(envPermissionMode ? { permissionMode: envPermissionMode } : {}),
+      // opts a host into approving everything, unless the policy has a ceiling.
+      ...acpPermissionModeFromEnvironment(process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE),
       ...(options.adapterOptions ?? {}),
     },
   });

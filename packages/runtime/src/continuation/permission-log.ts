@@ -33,27 +33,36 @@ import {
 } from "./classifier-credentials.js";
 import {
   appendContinuationAudit,
+  capContinuationLevel,
   continuationAuditPath,
   continuationPermissionScopes,
   continuationPolicyPath,
+  invalidPolicyReason,
   loadContinuationPolicy,
   MAX_AUTO_APPLY_DELAY_MS,
   MIN_AUTO_APPLY_DELAY_MS,
   normalizeAutoApplyDelayMs,
+  policyDocumentProblem,
   projectRuleRoot,
   projectRulesCover,
   resolveContinuationGrant,
   rolledContinuationAuditFiles,
+  turboEnabled,
   type ContinuationAuditClassifier,
   type ContinuationAuditEntry,
   type ContinuationPolicyFile,
+  type PolicyLoad,
 } from "./grants.js";
+import type { ContinuationLevel } from "./policy.js";
 import {
   DEFAULT_PERMISSION_RULES,
   PERMISSION_LISTS,
+  SAFETY_HOLD_RULES,
+  SAFETY_HOLD_SCOPE,
   matchPermissionRules,
   parsePermissionRule,
   parsePermissionRuleList,
+  permissionRuleLabel,
   permissionScope,
   permissionToolName,
   type PermissionCall,
@@ -78,7 +87,7 @@ export type PermissionRecordRow = {
   rule: string;
   list: string;
   ruleScope?: string;
-  /** The built-in deny rules the allow rule lifted. */
+  /** The Scout safety holds the allow rule lifted. */
   overrides?: string[];
   /** The escalation signal the call raised, its plain line, and the untrusted source behind it. */
   signal?: string;
@@ -92,7 +101,7 @@ export type PermissionRecordRow = {
   classifier?: ContinuationAuditClassifier;
   /** Short non-secret code when the classifier was enabled and fell back (e.g. `http_402`, `timeout`, `cooldown`). */
   classifierFallback?: string;
-  /** The rule as the page shows it: `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`. */
+  /** The rule as the page shows it: `allow Bash(rm -rf ./dist:*) (overrides Scout safety hold Bash(rm -rf:*))`. */
   label: string;
   risk: string;
   reason: string;
@@ -340,7 +349,7 @@ export function permissionRecordRow(entry: ContinuationAuditEntry): PermissionRe
     ...(entry.firstSeen ? { firstSeen: true } : {}),
     ...(entry.classifier ? { classifier: entry.classifier } : {}),
     ...(entry.classifierFallback ? { classifierFallback: entry.classifierFallback } : {}),
-    label: ruleLabel(list, rule, entry.overrides),
+    label: ruleLabel(list, rule, entry.overrides, entry.ruleScope),
     risk: entry.risk,
     reason: redactSecrets(entry.reason),
     ...(entry.agentId ? { agentId: entry.agentId } : {}),
@@ -447,6 +456,12 @@ export function permissionStats(
 
 export type PermissionRulesView = {
   path: string;
+  /** Whether there is a policy file and it can be relied on. See `readContinuationPolicy`. */
+  status: PolicyLoad["status"];
+  /** What is wrong with an invalid file. Every request comes to the operator until it is fixed. */
+  error?: string;
+  /** The ceiling the file sets, if any. */
+  ceiling?: ContinuationLevel;
   defaultMode: PermissionMode;
   precedence: string;
   scopes: Array<{
@@ -459,17 +474,57 @@ export type PermissionRulesView = {
 };
 
 /**
- * A project grant at `ask`. It stops every automatic approval in that project,
- * Turbo's included. Saving a project rule used to create one by accident, and
- * the file does not say which ones the operator meant.
+ * Something in the policy file worth a second look.
+ *
+ * - `invalid-policy`: the file cannot be relied on, so everything asks.
+ * - `ceiling`: something written above the file's own ceiling, so it gets less than it says.
+ * - `copied-denies`: deny rules Scout itself once copied into the file. They read
+ *   as the operator's and still refuse calls.
+ * - `ask-grant`: a project grant at `ask`. It stops every automatic approval in
+ *   that project, Turbo's included. Saving a project rule used to create one by
+ *   accident, and the file does not say which ones the operator meant.
  */
 export type PermissionRulesDiagnostic = {
-  kind: "ask-grant";
+  kind: "ask-grant" | "invalid-policy" | "ceiling" | "copied-denies";
   scope: string;
   message: string;
-  /** The one edit that lifts it and keeps its rules. */
+  /** The one edit that settles it and keeps the rest of the file. */
   fix: string;
 };
+
+function invalidPolicyDiagnostics(policy: ContinuationPolicyFile, path: string): PermissionRulesDiagnostic[] {
+  return policy.problem === undefined ? [] : [{
+    kind: "invalid-policy", scope: "policy", message: invalidPolicyReason(policy.problem), fix: `Correct ${path}, or move it away to go back to no policy.`,
+  }];
+}
+
+function ceilingDiagnostics(policy: ContinuationPolicyFile, path: string): PermissionRulesDiagnostic[] {
+  const { ceiling } = policy;
+  if (!ceiling || policy.problem !== undefined) return [];
+  const above = (level: ContinuationLevel) => capContinuationLevel(policy, level) !== level;
+  const capped = [
+    ...(policy.defaultMode === "auto" && !turboEnabled(policy) ? ["Turbo"] : []),
+    ...policy.grants.filter((grant) => above(grant.level)).map((grant) =>
+      `${grant.scope === "project" ? `project:${grant.path}` : `session:${grant.herdrSession}:${grant.paneId}`} (${grant.level})`),
+    ...(policy.chains ?? []).filter((chain) => above(chain.level)).map((chain) => `chain:${chain.id} (${chain.level})`),
+  ];
+  return capped.length === 0 ? [] : [{
+    kind: "ceiling", scope: "policy",
+    message: `The ceiling is ${ceiling}, so these get ${ceiling} at most: ${capped.join(", ")}.`,
+    fix: `If you want what they say, raise or remove "ceiling" in ${path}.`,
+  }];
+}
+
+/** Adding the first deny rule used to copy Scout's built-in denies into the file, in this order. */
+function copiedDenyDiagnostics(policy: ContinuationPolicyFile, path: string): PermissionRulesDiagnostic[] {
+  const deny = policy.permissions?.deny ?? [];
+  if (!SAFETY_HOLD_RULES.every((rule, index) => deny[index] === rule)) return [];
+  return [{
+    kind: "copied-denies", scope: "policy",
+    message: `The first ${SAFETY_HOLD_RULES.length} deny rules are ones Scout used to copy into this file. They refuse those calls. Without them Scout asks you instead.`,
+    fix: `If you did not mean to refuse them, edit ${path}: delete the first ${SAFETY_HOLD_RULES.length} entries of "permissions"."deny".`,
+  }];
+}
 
 function askGrantDiagnostics(policy: ContinuationPolicyFile, path: string): PermissionRulesDiagnostic[] {
   return policy.grants.flatMap((grant) => {
@@ -487,7 +542,7 @@ function askGrantDiagnostics(policy: ContinuationPolicyFile, path: string): Perm
   });
 }
 
-/** What the watcher may answer: each scope's lists, with the built-in defaults marked. */
+/** What the watcher may answer: each scope's lists, with the built-in defaults marked, then Scout's safety holds. */
 export function permissionRulesView(policy = loadContinuationPolicy(), path = continuationPolicyPath()): PermissionRulesView {
   const scopes: PermissionRulesView["scopes"] = [];
   const describe = (scope: string, mode: PermissionMode, inheritAllow: boolean, explicit: ContinuationPolicyFile["permissions"], inherit: boolean) => {
@@ -511,12 +566,24 @@ export function permissionRulesView(policy = loadContinuationPolicy(), path = co
     }
   }
   describe("policy", policy.defaultMode ?? "default", true, policy.permissions, true);
+  scopes.push({
+    scope: SAFETY_HOLD_SCOPE,
+    mode: policy.defaultMode ?? "default",
+    lists: { allow: [], ask: SAFETY_HOLD_RULES.map((rule) => ({ rule, builtin: true })), deny: [] },
+  });
   return {
     path,
+    status: policy.problem !== undefined ? "invalid" : existsSync(path) ? "ok" : "missing",
+    ...(policy.problem !== undefined ? { error: policy.problem } : policy.ceiling ? { ceiling: policy.ceiling } : {}),
     defaultMode: policy.defaultMode ?? "default",
-    precedence: "Deny beats ask, and ask beats allow. Anything no rule covers goes to the mode.",
+    precedence: "Deny beats ask, and ask beats allow. Anything no rule covers goes to the mode. Only your own rules deny: Scout's safety holds ask you.",
     scopes,
-    diagnostics: askGrantDiagnostics(policy, path),
+    diagnostics: [
+      ...invalidPolicyDiagnostics(policy, path),
+      ...ceilingDiagnostics(policy, path),
+      ...copiedDenyDiagnostics(policy, path),
+      ...askGrantDiagnostics(policy, path),
+    ],
   };
 }
 
@@ -529,9 +596,9 @@ export type PermissionRuleDryRun = {
     /** The decision this rule would give the call now, or the rule that would still win over it. */
     wouldBe: PermissionList | "unchanged";
     shadowedBy?: { rule: string; list: PermissionList; scope: string };
-    /** The built-in deny rules the new allow rule would lift for this call. */
+    /** The Scout safety holds the new allow rule would lift for this call. */
     overrides?: string[];
-    /** `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`. */
+    /** `allow Bash(rm -rf ./dist:*) (overrides Scout safety hold Bash(rm -rf:*))`. */
     wouldBeLabel?: string;
   }>;
   total: number;
@@ -589,10 +656,10 @@ export function dryRunPermissionRule(
   return { rule, list, scope, matches, total };
 }
 
-/** `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`. */
-function ruleLabel(list: string, rule: string, overrides?: string[]): string {
+/** A record row's rule in words. Lists that are not rule lists name themselves. */
+function ruleLabel(list: string, rule: string, overrides?: string[], scope?: string): string {
   if (list === "mode" || list === "operator" || list === "unassessed" || list === "deputy" || list === "scout") return rule;
-  return overrides?.length ? `${list} ${rule} (overrides default deny ${overrides.join(", ")})` : `${list} ${rule}`;
+  return permissionRuleLabel({ list, rule, overrides, scope });
 }
 
 function rowCall(row: PermissionRecordRow): PermissionCall | null {
@@ -620,8 +687,9 @@ function validateRuleInput(input: { list: unknown; rule: unknown; project?: unkn
 
 /**
  * Appends one rule to the operator's policy file and returns the dry run for
- * it. A top-level list the file did not name yet starts from its built-in
- * default, so adding one rule never drops the others. A project rule goes in
+ * it. A top-level ask list the file did not name yet starts from its built-in
+ * default, so adding one rule never drops the others. There is no default deny
+ * to copy: the file's deny list holds what the operator wrote. A project rule goes in
  * `projectRules` under the project's main checkout (see `projectRuleRoot`).
  * Grants are never added or changed, so the project keeps its level and Turbo.
  */
@@ -641,8 +709,8 @@ export function appendPermissionRule(
   } else {
     raw.permissions = raw.permissions && typeof raw.permissions === "object" && !Array.isArray(raw.permissions) ? raw.permissions : {};
     target = raw.permissions as Record<string, unknown>;
-    // Deny and ask defaults stay when the first rule of that list is written.
-    if (!Array.isArray(target[list]) && list !== "allow") target[list] = [...DEFAULT_PERMISSION_RULES[list]];
+    // The ask defaults stay when the first rule of that list is written.
+    if (!Array.isArray(target[list]) && list === "ask") target[list] = [...DEFAULT_PERMISSION_RULES.ask];
   }
   const current = Array.isArray(target[list]) ? target[list] as unknown[] : [];
   const added = !current.includes(rule) && !legacy.includes(rule);
@@ -722,6 +790,8 @@ function readPolicyForWrite(path: string): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.version !== 1) {
     throw new PermissionRuleError("the policy file is not version 1; fix it by hand first");
   }
+  const problem = policyDocumentProblem(raw);
+  if (problem) throw new PermissionRuleError(`the policy file is invalid: ${problem}; fix it by hand first`);
   return raw;
 }
 
@@ -739,6 +809,10 @@ function writePolicyFile(path: string, raw: Record<string, unknown>): void {
 export type PermissionModeView = {
   mode: PermissionMode;
   path: string;
+  /** The ceiling the file sets. One below `unattended` keeps Turbo off whatever `mode` says. */
+  ceiling?: ContinuationLevel;
+  /** What is wrong with an invalid policy file. Every request comes to the operator until it is fixed. */
+  error?: string;
   autoApplyDelayMs?: number;
   jevClassifier?: boolean;
 };
@@ -750,6 +824,7 @@ export function readPermissionMode(path = continuationPolicyPath()): PermissionM
   return {
     mode: policy.defaultMode ?? "default",
     path,
+    ...(policy.problem !== undefined ? { error: policy.problem } : policy.ceiling ? { ceiling: policy.ceiling } : {}),
     ...(policy.autoApplyDelayMs ? { autoApplyDelayMs: policy.autoApplyDelayMs } : {}),
     ...(classifierEnabled ? { jevClassifier: true } : {}),
   };

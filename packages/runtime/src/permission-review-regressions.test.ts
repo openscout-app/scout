@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { appendContinuationAudit, parseContinuationPolicy, type ContinuationPolicyFile } from "./continuation/grants.js";
 import { readPermissionLog } from "./continuation/permission-log.js";
 import { redactSecrets } from "./continuation/redact.js";
+import { SAFETY_HOLD_SCOPE } from "./continuation/rules.js";
 import { shellSegments } from "./continuation/shell.js";
 import { decideNativeToolSupervisor } from "./permission-supervisor.js";
 
@@ -26,6 +27,8 @@ function policy(extra: Record<string, unknown> = {}, grant: Record<string, unkno
 const native = (file: ContinuationPolicyFile, toolName: string, toolInput: Record<string, unknown>, cwd = project) =>
   decideNativeToolSupervisor({ projectRoot: cwd, cwd, toolName, toolInput }, file);
 const bash = (file: ContinuationPolicyFile, command: string, cwd = project) => native(file, "Bash", { command }, cwd);
+/** Held for the operator by one of Scout's own safety holds. */
+const held = { act: "notify", ruleScope: SAFETY_HOLD_SCOPE } as const;
 
 describe("defaultMode auto with no grant", () => {
   const auto = policy({ permissions: { defaultMode: "auto" } }, null);
@@ -78,31 +81,31 @@ describe("protected paths, whatever passed the call", () => {
   });
 });
 
-describe("lifting a default deny reads the allow word for word", () => {
+describe("lifting a safety hold reads the allow word for word", () => {
   const lift = (allow: string, command: string) => bash(policy({ permissions: { allow: [allow] } }), command);
 
   test("an extra argument means no lift", () => {
     expect(lift("Bash(rm -rf ./dist:*)", "rm -rf ./dist")).toMatchObject({ act: "continue", overrides: ["Bash(rm -rf:*)"] });
-    expect(lift("Bash(rm -rf ./dist:*)", "rm -rf ./dist /home")).toMatchObject({ act: "deny" });
-    expect(lift("Bash(rm -rf ./dist:*)", "rm -rf ./dist ~")).toMatchObject({ act: "deny" });
+    expect(lift("Bash(rm -rf ./dist:*)", "rm -rf ./dist /home")).toMatchObject(held);
+    expect(lift("Bash(rm -rf ./dist:*)", "rm -rf ./dist ~")).toMatchObject(held);
   });
 
   test("a * stands for part of one word, never a space or a /", () => {
     expect(lift("Bash(rm -rf /tmp/*)", "rm -rf /tmp/build-cache")).toMatchObject({ act: "continue" });
-    expect(lift("Bash(rm -rf /tmp/*)", "rm -rf /tmp/x /")).toMatchObject({ act: "deny" });
-    expect(lift("Bash(rm -rf /tmp/*)", "rm -rf /tmp/x/../..")).toMatchObject({ act: "deny" });
-    expect(lift("Bash(rm -rf *)", "rm -rf /")).toMatchObject({ act: "deny" });
+    expect(lift("Bash(rm -rf /tmp/*)", "rm -rf /tmp/x /")).toMatchObject(held);
+    expect(lift("Bash(rm -rf /tmp/*)", "rm -rf /tmp/x/../..")).toMatchObject(held);
+    expect(lift("Bash(rm -rf *)", "rm -rf /")).toMatchObject(held);
   });
 
   test("never for /, ~ or the home folder, whatever the rule says", () => {
     for (const target of ["/", "~", "~/", "$HOME", "${HOME}", home, "/*", "/Users"]) {
-      expect(lift("Bash(rm -rf *)", `rm -rf ${target}`)).toMatchObject({ act: "deny" });
+      expect(lift("Bash(rm -rf *)", `rm -rf ${target}`)).toMatchObject(held);
     }
     expect(lift("Bash(rm -rf ./build)", "rm -rf ./build")).toMatchObject({ act: "continue" });
   });
 });
 
-describe("default denies read the command, not its spelling", () => {
+describe("safety holds read the command, not its spelling", () => {
   const defaults = policy();
 
   test.each([
@@ -111,8 +114,8 @@ describe("default denies read the command, not its spelling", () => {
     "time rm -rf build", "FOO=1 BAR=2 rm -rf build", "timeout 10 rm -rf build", "xargs rm -rf < list",
     "git -C . reset --hard", "git -c core.x=y reset --hard HEAD~1", "git push -f origin main", "git push origin +main",
     "cat .env", "grep KEY .env", "sudo ls", "/usr/bin/sudo ls", "echo $(rm -rf build)",
-  ])("denies %s", (command) => {
-    expect(bash(defaults, command)).toMatchObject({ act: "deny" });
+  ])("holds %s", (command) => {
+    expect(bash(defaults, command)).toMatchObject(held);
   });
 
   test("asks for an absolute curl, as for curl", () => {
@@ -121,8 +124,8 @@ describe("default denies read the command, not its spelling", () => {
 
   test("a separator inside quotes is text, not a command", () => {
     expect(shellSegments(`git commit -m "x; rm -rf y"`).map((segment) => segment.words[0])).toEqual(["git"]);
-    expect(bash(defaults, `git commit -m "x; rm -rf y"`).act).not.toBe("deny");
-    expect(bash(defaults, `echo 'a && sudo b'`).act).not.toBe("deny");
+    expect(bash(defaults, `git commit -m "x; rm -rf y"`).ruleScope).not.toBe(SAFETY_HOLD_SCOPE);
+    expect(bash(defaults, `echo 'a && sudo b'`).ruleScope).not.toBe(SAFETY_HOLD_SCOPE);
   });
 });
 
@@ -174,12 +177,12 @@ describe("second review", () => {
     const lift = (allow: string, command: string) => bash(policy({ permissions: { allow: [allow] } }), command);
     expect(lift("Bash(rm -rf ./dist/*)", "rm -rf ./dist/cache")).toMatchObject({ act: "continue" });
     for (const command of ["rm -rf ./dist/..", "rm -rf ./dist/.", "rm -rf ./dist/../.."]) {
-      expect(lift("Bash(rm -rf ./dist/*)", command)).toMatchObject({ act: "deny" });
+      expect(lift("Bash(rm -rf ./dist/*)", command)).toMatchObject(held);
     }
     for (const command of ["rm -rf .", "rm -rf ..", "rm -rf ./", "rm -rf ../x", `rm -rf ${project}`, "rm -rf /work"]) {
-      expect(lift("Bash(rm -rf *)", command)).toMatchObject({ act: "deny" });
+      expect(lift("Bash(rm -rf *)", command)).toMatchObject(held);
     }
-    expect(lift(`Bash(rm -rf ${project})`, `rm -rf ${project}`)).toMatchObject({ act: "deny" });
+    expect(lift(`Bash(rm -rf ${project})`, `rm -rf ${project}`)).toMatchObject(held);
     expect(lift("Bash(rm -rf *)", "rm -rf build")).toMatchObject({ act: "continue" });
   });
 

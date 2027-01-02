@@ -5770,7 +5770,7 @@ function auditSignal(verdict: { signal?: unknown; signalLine?: unknown; signalSo
   };
 }
 
-/** The built-in denies an operator allow lifted, and the label the record shows for it. */
+/** The Scout safety holds an operator allow lifted, and the label the record shows for it. */
 function auditOverrides(overrides: string[] | undefined): Partial<ContinuationAuditEntry> {
   return overrides?.length ? { overrides } : {};
 }

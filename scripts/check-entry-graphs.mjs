@@ -41,7 +41,7 @@ export const ENTRY_BUDGETS = [
   { entry: `${RUNTIME}/facades/harnesses.ts`, maxFiles: 492, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE] },
   { entry: `${RUNTIME}/facades/mesh.ts`, maxFiles: 236, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/routing.ts`, maxFiles: 206, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/setup.ts`, maxFiles: 340, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/setup.ts`, maxFiles: 341, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/storage.ts`, maxFiles: 316, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
 ];
 

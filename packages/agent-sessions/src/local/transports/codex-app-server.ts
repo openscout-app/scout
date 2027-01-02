@@ -32,6 +32,8 @@ import { scoutUserSpawnEnvironment } from "../../scout-state-paths.js";
 
 export type CodexAppServerApprovalPolicy = "untrusted" | "on-request" | "on-failure" | "never";
 export type CodexAppServerSandboxMode = "read-only" | "workspace-write" | "danger-full-access";
+/** What a thread may touch, and when it asks. */
+export type CodexAppServerThreadPermissions = { approvalPolicy: CodexAppServerApprovalPolicy; sandbox: CodexAppServerSandboxMode };
 
 export type CodexAppServerRequest = {
   id: string | number;
@@ -118,6 +120,12 @@ export type CodexAppServerSessionOptions = {
   noMcp?: boolean;
   approvalPolicy?: CodexAppServerApprovalPolicy;
   sandbox?: CodexAppServerSandboxMode;
+  /**
+   * The permissions a thread starts or resumes with, given the ones asked for
+   * above. Read at each start, so a change in what it returns never replaces a
+   * running session or its thread.
+   */
+  resolveThreadPermissions?: (asked: CodexAppServerThreadPermissions) => CodexAppServerThreadPermissions;
   /** Start the thread without writing it to Codex's session history. */
   ephemeral?: boolean;
   threadId?: string;
@@ -1315,15 +1323,16 @@ export class CodexAppServerTransport {
     ];
   }
 
-  private threadPermissions() {
+  private threadPermissions(): CodexAppServerThreadPermissions {
     // Thread RPC overrides take precedence over server config, including on resume.
     if (this.options.noMcp || this.options.profiledScoutMcp) {
-      return { approvalPolicy: "never", sandbox: "read-only" } as const;
+      return { approvalPolicy: "never", sandbox: "read-only" };
     }
-    return {
+    const asked: CodexAppServerThreadPermissions = {
       approvalPolicy: this.options.approvalPolicy ?? "never",
       sandbox: this.options.sandbox ?? "danger-full-access",
     };
+    return this.options.resolveThreadPermissions?.(asked) ?? asked;
   }
 
   private configSignature(options: CodexAppServerSessionOptions): string {

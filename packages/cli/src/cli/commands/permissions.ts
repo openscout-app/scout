@@ -246,10 +246,10 @@ type Stats = {
   byVia: Array<{ via: string; total: number }>;
   bySignal?: Array<{ signal: string; total: number; held: number; yes: number; no: number }>;
 };
-type RulesView = { path: string; defaultMode: string; precedence: string; scopes: Array<{ scope: string; mode: string; lists: Record<string, Array<{ rule: string; builtin: boolean }>> }>;
+type RulesView = { path: string; status?: "missing" | "ok" | "invalid"; error?: string; ceiling?: string; defaultMode: string; precedence: string; scopes: Array<{ scope: string; mode: string; lists: Record<string, Array<{ rule: string; builtin: boolean }>> }>;
   /** Left out by an older runtime. */
   diagnostics?: Array<{ scope: string; message: string; fix: string }> };
-type DryRun = { rule: string; list: string; scope: string; total: number; matches: Array<Row & { wouldBe: string; wouldBeLabel?: string; shadowedBy?: { rule: string; list: string } }> };
+type DryRun = { rule: string; list: string; scope: string; total: number; matches: Array<Row & { wouldBe: string; wouldBeLabel?: string; shadowedBy?: { rule: string; list: string; scope?: string } }> };
 
 function when(at: number): string {
   return new Date(at).toISOString().replace("T", " ").slice(0, 16);
@@ -278,12 +278,25 @@ function renderStats(stats: Stats): string {
   return lines.join("\n");
 }
 
+type ModeView = { mode: string; path: string; ceiling?: string; error?: string };
+
+export function renderMode(view: ModeView): string {
+  if (view.error) return `mode ${view.mode}  ${view.path}\nINVALID: ${view.error}. Every request comes to you until it is fixed.`;
+  const heldBack = view.mode === "auto" && (view.ceiling === "ask" || view.ceiling === "workspace");
+  const turbo = view.mode !== "auto" ? "Turbo off" : heldBack ? `Turbo held back by ceiling ${view.ceiling}` : "Turbo on";
+  return `mode ${view.mode} (${turbo})  ${view.path}${view.ceiling && !heldBack ? `\nceiling ${view.ceiling}` : ""}`;
+}
+
 export function renderRules(view: RulesView): string {
-  const lines = [view.path, view.precedence];
+  const lines = [view.path];
+  if (view.status === "invalid") lines.push(`INVALID: ${view.error ?? "the file cannot be used"}. Every request comes to you until it is fixed.`);
+  else if (view.status === "missing") lines.push("No policy file. Scout forwards what each harness asks, and denies nothing.");
+  if (view.ceiling) lines.push(`ceiling ${view.ceiling}: no grant, chain or Turbo goes past it`);
+  lines.push(view.precedence);
   for (const scope of view.scopes) {
     lines.push("", `${scope.scope}  (mode ${scope.mode})`);
     for (const list of ["deny", "ask", "allow"]) {
-      for (const rule of scope.lists[list] ?? []) lines.push(`  ${list.padEnd(6)} ${rule.rule}${rule.builtin ? (list === "allow" ? "  (default; names what auto passes)" : "  (default)") : ""}`);
+      for (const rule of scope.lists[list] ?? []) lines.push(`  ${list.padEnd(6)} ${rule.rule}${rule.builtin ? (list === "allow" ? "  (default; names what auto passes)" : scope.scope === "scout-safety" ? "  (Scout safety hold)" : "  (default)") : ""}`);
     }
   }
   if (view.diagnostics?.length) {
@@ -296,7 +309,7 @@ export function renderRules(view: RulesView): string {
 function renderDryRun(result: DryRun): string {
   const lines = [`${result.list} ${result.rule} (${result.scope}) would have matched ${result.total} past records`];
   for (const match of result.matches) {
-    const outcome = match.shadowedBy ? `  — ${match.shadowedBy.list} ${match.shadowedBy.rule} still wins` : match.wouldBeLabel ? `  → ${match.wouldBeLabel}` : "";
+    const outcome = match.shadowedBy ? `  — ${match.shadowedBy.scope === "scout-safety" ? "Scout safety hold" : match.shadowedBy.list} ${match.shadowedBy.rule} still wins` : match.wouldBeLabel ? `  → ${match.wouldBeLabel}` : "";
     lines.push(`  ${renderRow(match)}${outcome}`);
   }
   return lines.join("\n");
@@ -443,10 +456,10 @@ export async function runPermissionsCommand(context: ScoutCommandContext, args: 
     return;
   }
   if (options.command === "mode") {
-    const result = await requestScoutBrokerJson<{ mode: string; path: string }>(baseUrl, "/v1/permissions/mode", options.mode
+    const result = await requestScoutBrokerJson<ModeView>(baseUrl, "/v1/permissions/mode", options.mode
       ? { method: "POST", socketPath, signal, body: { mode: options.mode } }
       : { method: "GET", socketPath, signal });
-    context.output.writeValue(result, (value) => `mode ${value.mode}${value.mode === "auto" ? " (Turbo on)" : " (Turbo off)"}  ${value.path}`);
+    context.output.writeValue(result, renderMode);
     return;
   }
   if (options.command === "classifier") {

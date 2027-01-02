@@ -292,7 +292,58 @@ operations; outside filesystem effects always escalate. Unknown prompts,
 unrecognized or broader `Yes` choices, sensitive or outside paths, and requests
 without an exact one-time allow choice stay with the operator. The supervisor
 never chooses a session-wide or persistent project grant. It denies only when a
-deny rule covers the call.
+deny rule the operator wrote covers the call.
+
+### What Scout adds to a harness
+
+By default Scout is no stricter than the harness. With no policy file:
+
+- What the harness asks goes to the operator. Scout approves nothing and denies
+  nothing.
+- The harness keeps the permission mode or sandbox it is configured with. Scout
+  passes no flag that changes it.
+
+Everything else is something the operator or their team wrote in
+`$OPENSCOUT_HOME/continuation-policy.json`: a grant or Turbo lets Scout approve
+more, and a deny rule, an ask rule or a `ceiling` restricts.
+
+The runtime reads that file at each request and each launch, and finds one of
+three states (`readContinuationPolicy` in
+`packages/runtime/src/continuation/grants.ts`):
+
+| State | Meaning | What happens |
+| --- | --- | --- |
+| `missing` | There is no file. | As above. |
+| `ok` | The file can be relied on. | Its grants, rules and ceiling apply. |
+| `invalid` | The file is there but cannot be read, is not version 1 JSON, or has a ceiling, level, deny rule or ask rule Scout cannot apply. | Every request goes to the operator, and harnesses start as they would under `"ceiling": "ask"`, until the file is fixed. No grant, allow rule or Turbo in it applies. |
+
+An invalid file never counts as no file, because it may hold a restriction. The
+request card gives the reason, the runtime logs it once, and `scout permissions
+rules` and `scout permissions mode` print it. An allow rule or a grant that
+cannot be read does not make the file invalid: dropping it only makes the file
+stricter. Scout refuses to write to an invalid file.
+
+### The mode a harness starts in
+
+- **Claude Code.** A grant can raise the mode set in the operator's Claude
+  settings. It never lowers it. In a terminal, a `workspace` grant passes
+  `--permission-mode acceptEdits` only when Claude would otherwise start in a
+  stricter mode, so a `defaultMode` of `auto` or `bypassPermissions` stays as it
+  is. Headless (`stream-json`) sessions get no mode flag from a grant. A mode in
+  the agent's own launch arguments always stands. Scout reads `defaultMode` in
+  Claude Code's order: `managed-settings.json`, `--settings`, the project's
+  settings, then the user's. It does not read managed settings from MDM or
+  `managed-settings.d`.
+- **Codex.** A managed Codex agent with no Scout permission profile starts its
+  thread with the `sandbox_mode` and `approval_policy` from the operator's Codex
+  config, its active profile or `-c` arguments. What those leave out is
+  `workspace-write` and `on-request`. An explicit Scout profile replaces them, and
+  `external_sandbox` still refuses a local launch. Scout does not read a
+  project's `.codex/config.toml`.
+  A one-off Codex session with no agent card and no posture of its own does not
+  follow the config yet: it starts with `danger-full-access` and `never`.
+
+A policy ceiling caps all of these. See [Policy ceiling](#policy-ceiling).
 
 ### Permission rules
 
@@ -339,14 +390,24 @@ rule copies between it and `~/.claude/settings.json`:
 - Not covered by that normal form: file access from interpreters
   (`python -c 'open(".env")'`, `node -e`), `find -delete`, rm called from a script,
   and other tools that delete or read files without naming them as operands.
-- A list the file leaves out takes the built-in default
+- An ask or allow list the file leaves out takes the built-in default
   (`DEFAULT_PERMISSION_RULES` in `packages/runtime/src/continuation/rules.ts`).
-  Its deny and ask rules only tighten. Its allow rules name what `auto` already
-  passes and never allow anything by themselves, so a file with no `permissions`
-  entry continues nothing that it did before.
-- A deny is sent back to the harness when it offers one. Otherwise the operator
-  is asked. The agent hears only "The operator's Scout permission rules deny this
-  call."; the rule and reason go to the decision record and the operator.
+  Its ask rules only tighten. Its allow rules name what `auto` already passes and
+  never allow anything by themselves. There is no default deny.
+- Only a deny rule the operator wrote denies. It is sent back to the harness when
+  the harness offers a deny. Otherwise the operator is asked. The agent hears only
+  "The operator's Scout permission rules deny this call."; the rule and reason go
+  to the decision record and the operator.
+- Scout's safety holds (`SAFETY_HOLD_RULES`) keep destructive and secret calls
+  from being approved automatically: recursive forced removal, `sudo`, a hard git
+  reset, a forced git push in any spelling (`-f`, `--force`,
+  `--force-with-lease`, `+ref`), and reads of `.env` files. They ask the operator
+  and never deny. They apply at every level and under Turbo, whatever lists the
+  file names. Cards and records call them `Scout safety hold <rule>`, with the
+  scope `scout-safety`, so they never read as the operator's own rules.
+- Earlier versions copied those rules into the file as deny rules when the first
+  deny rule was added. They now count as the operator's and still deny. `scout
+  permissions rules` points them out and says which entries to delete.
 - Some paths are held for the operator whatever approved the call, rule or mode:
   writes to Scout's policy file, always; writes to agent config (`.claude/`,
   `.codex/`, `.cursor/`, `.gemini/`, `.agents/`, `.vscode/`, `.mcp.json`,
@@ -357,22 +418,66 @@ rule copies between it and `~/.claude/settings.json`:
   names that exact path or command, with no wildcard.
 - A watcher that throws holds the call for the operator with the reason
   `watcher error`. It never approves.
-- A built-in deny gives way to an allow rule the operator wrote that names its
+- A safety hold gives way to an allow rule the operator wrote that names its
   command family, for the calls that allow matches.
-  `allow Bash(rm -rf ./dist:*)` on a project lifts the default
-  `deny Bash(rm -rf:*)` for that path in that project, and the record labels it
-  `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`. An allow
-  names a Bash deny when its fixed text, before the first wildcard, starts with
-  the denied command and spells every fixed word of the deny in order. It lifts
+  `allow Bash(rm -rf ./dist:*)` on a project lifts the hold
+  `Bash(rm -rf:*)` for that path in that project, and the record labels it
+  `allow Bash(rm -rf ./dist:*) (overrides Scout safety hold Bash(rm -rf:*))`. An allow
+  names a Bash hold when its fixed text, before the first wildcard, starts with
+  the held command and spells every fixed word of the hold in order. It lifts
   only a single command whose words match the allow's one for one: an extra
   argument means no lift, a `*` stands for part of one word and never crosses a
   space or a `/`, and an operand of `/`, `~`, `$HOME` or the home folder, one with
   a `.` or `..` segment, or one that is the project root or above it is never
   lifted. `Bash(rm -rf ./dist:*)` lifts `rm -rf ./dist` and not
   `rm -rf ./dist /home`. `Bash(*)`, `Bash`, and `Bash(rm:*)` lift nothing. A path allow names a path
-  deny when its last segment starts with the deny's file name
+  hold when its last segment starts with the hold's file name
   (`Read(./.env.example)` names `Read(//**/.env.*)`). A deny the operator wrote
   always wins, and an ask rule still holds a lifted call.
+
+### Policy ceiling
+
+`ceiling` is optional. An operator or a team sets it to cap what Scout approves
+and how far open Scout starts a harness:
+
+```json
+{ "version": 1, "ceiling": "workspace" }
+```
+
+It takes a grant level. It lowers what is above it and raises nothing.
+
+| Ceiling | Most Scout approves | Claude Code starts in at most | Codex starts in at most |
+| --- | --- | --- | --- |
+| `ask` | Nothing. | `default` | `read-only`, `untrusted` |
+| `workspace` | What a `workspace` grant does. | `acceptEdits` | `workspace-write`, `on-request` |
+| `unattended` | What an `unattended` grant does, and Turbo. | `auto` | `workspace-write`, `never` |
+| `silent` | No cap. | No cap. | No cap. |
+
+- It caps project grants, session grants and chain grants. Under `ask` and
+  `workspace` it turns Turbo off. An orchestrator that answers for its agents
+  cannot approve past it. Only the operator can.
+- It turns off `auto_approve` for ACP harnesses, except at `silent`.
+- Claude Code then gets an explicit `--permission-mode`, because the operator's
+  own Claude settings may set a higher one. Scout drops
+  `--dangerously-skip-permissions` from the launch arguments.
+- Allow rules the operator wrote still apply. A ceiling caps levels, not rules.
+- Cards, the record, `scout permissions rules` and `scout permissions mode` name
+  the ceiling when it is what stopped a call or Turbo.
+
+What a ceiling does not do:
+
+- It binds only a harness that takes Scout's launch flags or brings its
+  permission requests to Scout. Scout does not enforce it on a harness it defers
+  to, such as Antigravity's native `PreToolUse` hook, or on a session that was
+  not started by Scout.
+- It sets the mode at launch. A running session keeps its mode until the next
+  start, and a person at the terminal can change it.
+- It does not remove tools that are allowed by name, in `--allowedTools` or in the
+  harness's own settings.
+- It does not reach the opt-in V2 local invocation
+  (`OPENSCOUT_V2_LOCAL_INVOCATION=1`) or sessions that the phone pairing host
+  starts through its own adapters.
+- It is a guard for trusted local users. Anyone who can edit the file can change it.
 
 ### Linked worktrees
 
@@ -462,9 +567,10 @@ each approval made under it.
 - **Level.** The grant sets the level the request is judged at: `workspace` (the
   default), `unattended` or `silent`. The grant only raises a level. The project's
   own grant, rule lists and path scope still apply. A project grant that is
-  explicitly `ask`, or a conflict between grants, keeps its say.
-- **Limits.** Deny rules, ask rules and escalation signals still apply. The
-  grant never chooses a session-wide or persistent project rule.
+  explicitly `ask`, or a conflict between grants, keeps its say. A policy ceiling
+  caps the level.
+- **Limits.** Deny rules, ask rules, safety holds and escalation signals still
+  apply. The grant never chooses a session-wide or persistent project rule.
 - **Accountability.** An approval that the request would not get without the
   grant records `grant: chain:<id>`, `grantedBy` and `chain` (the agent ids from
   the orchestrator to the agent that asked) in the decision record. The
@@ -513,7 +619,10 @@ holds every session's commands; the rules view does not:
   `rule`, `tool`, `project` and `via`.
 - `GET /v1/permissions/stats`, with counts by decision, rule, agent, surface and tool.
 - `GET /v1/permissions/rules`, with each scope's lists and the defaults marked.
-  `diagnostics` names each project grant at `ask` and the edit that lifts it.
+  `status` is `missing`, `ok` or `invalid`, with `error` when it is invalid, and
+  `ceiling` is the file's ceiling. `diagnostics` names what is worth a second look
+  and the edit that settles it: an invalid file, grants above the ceiling, denies
+  an earlier version copied in, and each project grant at `ask`.
 - `GET /v1/permissions/rules/dry-run?list=&rule=&project=`, with the past records
   a rule would match and any deny or ask rule that would still win over it.
 - `POST /v1/permissions/rules {list, rule, project?}` appends a rule. With a

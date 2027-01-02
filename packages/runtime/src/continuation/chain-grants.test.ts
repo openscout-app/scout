@@ -104,8 +104,10 @@ describe("supervisor under a chain grant", () => {
     });
   });
 
-  test("still denies what a deny rule denies", () => {
-    expect(decideNativeToolSupervisor(bash("cat .env"), empty, undefined, match)).toMatchObject({ act: "deny" });
+  test("still denies what a deny rule denies, and holds what Scout's safety holds cover", () => {
+    const denies: ContinuationPolicyFile = { ...empty, permissions: { deny: ["Bash(bun test:*)"] } };
+    expect(decideNativeToolSupervisor(bash("bun test"), denies, undefined, match)).toMatchObject({ act: "deny", ruleScope: "policy" });
+    expect(decideNativeToolSupervisor(bash("cat .env"), empty, undefined, match)).toMatchObject({ act: "notify", ruleScope: "scout-safety" });
   });
 
   test("still asks about risks its level does not continue", () => {

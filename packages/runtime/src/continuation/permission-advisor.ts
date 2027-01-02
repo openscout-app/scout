@@ -34,9 +34,11 @@ import {
   isSafeSingleCommand,
   matchPermissionRules,
   parsePermissionRule,
+  permissionMatchRank,
   permissionScope,
   permissionToolName,
   safeSingleCommandWords,
+  safetyHoldScope,
   type PermissionCall,
   type PermissionList,
   type PermissionMode,
@@ -189,13 +191,13 @@ function rowToCall(row: PermissionRecordRow): PermissionCall | null {
 }
 
 function classifyClusterSafety(shape: string, sampleRows: PermissionRecordRow[]): AdvisorSafetyTier | "never" {
-  // Always run built-in deny and guardedCall (secret, agent-config, policy) checks
+  // Always run Scout's safety holds and guardedCall (secret, agent-config, policy) checks
   // on every observed row, including outside-grant file operations where rule is null.
-  const denyScope = permissionScope("builtin-deny", { deny: [...DEFAULT_PERMISSION_RULES.deny] }, { deny: false, ask: false, allow: false });
+  const holds = safetyHoldScope();
   for (const row of sampleRows) {
     const call = rowToCall(row);
     if (!call) continue;
-    if (matchPermissionRules([denyScope], call)?.list === "deny") return "never";
+    if (matchPermissionRules([holds], call)) return "never";
     const guard = guardedCall(call, call.root);
     if (guard?.kind === "policy" || guard?.kind === "secret" || guard?.kind === "config") return "never";
   }
@@ -316,15 +318,7 @@ function simulateCandidateAllow(
       const localized = localizeProjectCommand(call.command, inProject, call.root);
       if (localized !== call.command) {
         const localDecided = evaluate({ ...call, command: localized });
-        if (localDecided) {
-          const rank = (entry: ReturnType<typeof matchPermissionRules>): number => {
-            if (!entry) return 0;
-            if (entry.list === "deny") return entry.builtin ? 4 : 5;
-            if (entry.list === "ask") return entry.builtin ? 2 : 3;
-            return entry.builtin ? 0 : 1;
-          };
-          if (rank(localDecided) > rank(decided)) decided = localDecided;
-        }
+        if (permissionMatchRank(localDecided) > permissionMatchRank(decided)) decided = localDecided;
       }
     }
 

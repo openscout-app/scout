@@ -554,11 +554,11 @@ for await (const line of rl) {
     expect(safe.log).toContain(allowOnce);
     expect(safe.seenPrompts[0]?.supervisorVerdict?.act).toBe("continue");
 
-    // Destructive command is STILL denied by built-in deny rules even under Turbo mode.
+    // Turbo never approves a destructive command: it goes to the operator, whose Deny ends it here.
     const destructive = await runStreamedKimi("rm -rf /tmp/openscout-danger", "auto");
-    expect(destructive.notified).toEqual([]);
+    expect(destructive.notified).toHaveLength(1);
     expect(destructive.result.output).toBe("kimi-rejected");
     expect(destructive.log).toContain(rejectOnce);
-    expect(destructive.seenPrompts[0]?.supervisorVerdict?.act).toBe("deny");
+    expect(destructive.seenPrompts[0]?.supervisorVerdict).toMatchObject({ act: "notify", ruleScope: "scout-safety" });
   });
 });

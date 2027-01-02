@@ -12,16 +12,22 @@ import { parseContinuationDialog } from "./continuation/dialog.js";
 import { continuationLevelRank, type ContinuationLevel } from "./continuation/policy.js";
 import {
   callStaysInside,
+  capContinuationGrant,
   continuationPermissionScopes,
   continuationPolicyPath,
   continuationSignalSettings,
+  invalidPolicyReason,
   loadContinuationPolicy,
   resolveContinuationGrant,
+  turboEnabled,
   type ContinuationPolicyFile,
 } from "./continuation/grants.js";
 import {
+  SAFETY_HOLD_SCOPE,
   isSafeSingleCommand,
   matchPermissionRules,
+  permissionMatchRank,
+  permissionRuleLabel,
   permissionToolName,
   safeSingleCommandWords,
   type PermissionCall,
@@ -38,7 +44,7 @@ import { canonicalPath } from "./git-checkout.js";
 export const PERMISSION_SUPERVISOR_ACTOR_ID = "permission-supervisor";
 
 export type PermissionSupervisorVerdict = {
-  /** `deny` comes only from a deny rule. */
+  /** `deny` comes only from a deny rule the operator wrote. */
   act: "continue" | "notify" | "deny";
   /** The grant level that let a `continue` through. */
   level?: ContinuationLevel;
@@ -49,10 +55,12 @@ export type PermissionSupervisorVerdict = {
   rule?: string;
   /** The list the rule sits in, or `mode` when no rule covered the call. */
   list?: PermissionList | "mode";
-  /** Where the rule is defined: `policy` or `project:<path>`. */
+  /** Where the rule is defined: `policy`, `project:<path>`, or `scout-safety` for one of Scout's own holds. */
   ruleScope?: string;
-  /** The built-in deny rules an operator allow lifted for this call. */
+  /** The safety holds an operator allow lifted for this call. */
   overrides?: string[];
+  /** The policy's ceiling, when it sets one below `silent`. Only the operator approves past it. */
+  ceiling?: ContinuationLevel;
   /** The escalation signal this call raised, if any. */
   signal?: PermissionSignalName;
   /** The signal's one plain line for the phone. */
@@ -146,12 +154,14 @@ function sameGrant(left: Grant, right: Grant): boolean {
  * The grant a request is judged under once a chain grant covers it: the
  * chain's level when that is higher, with the project's own source, so the
  * project's rule lists and path scope still apply. A conflict between grants,
- * or a project grant that explicitly asks, keeps its say.
+ * or a project grant that explicitly asks, keeps its say. So does the policy's
+ * ceiling: a chain never reaches past it.
  */
-function raisedByChain(resolved: Grant, chain: ChainGrantMatch | undefined): Grant {
+function raisedByChain(policy: ContinuationPolicyFile, resolved: Grant, chain: ChainGrantMatch | undefined): Grant {
   if (!chain || resolved.source === "conflict") return resolved;
   if (resolved.source !== "default" && resolved.level === "ask") return resolved;
-  return continuationLevelRank(chain.grant.level) > continuationLevelRank(resolved.level) ? { ...resolved, level: chain.grant.level } : resolved;
+  return continuationLevelRank(chain.grant.level) > continuationLevelRank(resolved.level)
+    ? capContinuationGrant(policy, { ...resolved, level: chain.grant.level }) : resolved;
 }
 
 /**
@@ -171,20 +181,33 @@ function creditChain(
 /**
  * The grant a call is judged under. Only an explicit `defaultMode: "auto"`
  * judges calls outside every grant, and never with `/`, the home folder or
- * a folder above it as the project.
+ * a folder above it as the project. Under a ceiling that turns Turbo off, such
+ * a call gets the ceiling's own level, and the verdict says why.
  */
 function judgedGrant(policy: ContinuationPolicyFile, resolved: Grant, root: string): Grant {
-  const outside = resolved.level === "ask" && resolved.source === "default" && policy.defaultMode === "auto" && autoProjectRoot(root);
-  return outside ? { ...resolved, level: "workspace" } : resolved;
+  if (policy.defaultMode !== "auto") return resolved;
+  const outside = resolved.level === "ask" && resolved.source === "default" && autoProjectRoot(root);
+  const grant: Grant = outside ? capContinuationGrant(policy, { ...resolved, level: "workspace" }) : resolved;
+  return turboEnabled(policy) || grant.source === "conflict" ? grant : { ...grant, ceiling: policy.ceiling };
+}
+
+/** Says so when the policy's ceiling, not the grant, set what the call may do. */
+function underCeiling(grant: Grant): string {
+  return grant.ceiling ? ` (the permission policy's ceiling is ${grant.ceiling})` : "";
+}
+
+function noGrantReason(grant: Grant): string {
+  return grant.ceiling ? `the permission policy's ceiling is ${grant.ceiling}` : "no project continuation grant";
 }
 
 /**
  * Turbo: `defaultMode: "auto"` with a grant that judges. It allows everything
  * except disallows: deny rules, the operator's own asks, hosted CI triggers,
- * destructive and secret risks, Scout's policy file and agent config.
+ * destructive and secret risks, Scout's policy file and agent config. A policy
+ * ceiling below `unattended` turns it off.
  */
 function isTurbo(policy: ContinuationPolicyFile, grant: Grant): boolean {
-  return policy.defaultMode === "auto" && grant.level !== "ask";
+  return turboEnabled(policy) && grant.level !== "ask";
 }
 
 /**
@@ -192,12 +215,6 @@ function isTurbo(policy: ContinuationPolicyFile, grant: Grant): boolean {
  * judgement (today's risk classes) and runs only when no deny or ask rule
  * covers the call and no explicit allow rule does.
  */
-/** `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`, as the record shows it. */
-export function permissionRuleLabel(match: { list: string; rule: string; overrides?: string[] }): string {
-  const label = `${match.list} ${match.rule}`;
-  return match.overrides?.length ? `${label} (overrides default deny ${match.overrides.join(", ")})` : label;
-}
-
 function withRules(
   policy: ContinuationPolicyFile,
   resolved: Grant,
@@ -210,7 +227,8 @@ function withRules(
   folders: readonly string[] = [project ?? root, root],
 ): PermissionSupervisorVerdict {
   const turbo = isTurbo(policy, judgedGrant(policy, resolved, root));
-  const decided = ruleVerdict(policy, resolved, call, root, offered, judge, project ?? root, folders);
+  const judged = ruleVerdict(policy, resolved, call, root, offered, judge, project ?? root, folders);
+  const decided = policy.ceiling && policy.ceiling !== "silent" ? { ...judged, ceiling: policy.ceiling } : judged;
   if (!context || !call) return decided;
   const signalCall = { tool: call.tool, command: call.command ?? null, path: call.path ?? null, url: call.url ?? null, project: project ?? root, cwd: root };
   let verdict = decided;
@@ -265,15 +283,7 @@ function ruleVerdict(
     const localized = localizeProjectCommand(call.command, projectPathScope(sourceProject, policy, resolved.source), root);
     if (localized !== call.command) {
       const localMatch = matchPermissionRules(effectiveScopes, { ...call, command: localized, root });
-      if (localMatch) {
-        const rank = (entry: ReturnType<typeof matchPermissionRules>): number => {
-          if (!entry) return 0;
-          if (entry.list === "deny") return entry.builtin ? 4 : 5;
-          if (entry.list === "ask") return entry.builtin ? 2 : 3;
-          return entry.builtin ? 0 : 1;
-        };
-        if (rank(localMatch) > rank(match)) match = localMatch;
-      }
+      if (permissionMatchRank(localMatch) > permissionMatchRank(match)) match = localMatch;
     }
   }
   const named = match
@@ -284,13 +294,20 @@ function ruleVerdict(
   const guard = call && guardedCall(call, root);
   const risk: ContinuationRisk = guard || (call?.path && (ENV_SECRET_PATH.test(call.path) || SECRET_PATH.test(call.path)))
     ? "secrets" : call?.tool === "Bash" ? classifyContinuationRisk(call.command) : "unknown";
+  // No rule or grant in an invalid file is known, so nothing stands in for the operator.
+  if (policy.problem && !offered.operatorOnly) {
+    return { act: "notify", reason: invalidPolicyReason(policy.problem), risk, grant: grant.source };
+  }
   if (match?.list === "deny") {
     return offered.deny
       ? { act: "deny", reason: `deny rule ${match.rule}`, risk, grant: grant.source, ...named }
       : { act: "notify", reason: `deny rule ${match.rule}; the harness offers no deny`, risk, grant: grant.source, ...named };
   }
   if (match?.list === "ask") {
-    return { act: "notify", reason: `ask rule ${match.rule}`, risk, grant: grant.source, ...named };
+    // Say whose rule it is: the operator's own, Scout's safety hold, or Scout's default.
+    const reason = match.hold ? permissionRuleLabel(match)
+      : match.builtin ? `Scout's default ask rule ${match.rule}` : `ask rule ${match.rule}`;
+    return { act: "notify", reason, risk, grant: grant.source, ...named };
   }
   if (offered.operatorOnly) {
     return { act: "notify", reason: offered.operatorOnly, risk, grant: grant.source };
@@ -403,7 +420,7 @@ export function decidePermissionSupervisor(
     cwd: prompt.projectRoot,
     foregroundCwd: commandCwd,
   });
-  const resolved = raisedByChain(projectGrant, chain);
+  const resolved = raisedByChain(policy, projectGrant, chain);
   const raised = resolved !== projectGrant;
   const dialog = codex ? null : parseContinuationDialog(prompt.text);
   const call = codex
@@ -419,13 +436,13 @@ export function decidePermissionSupervisor(
     const passes = (risk: ContinuationRisk): PermissionSupervisorVerdict => ({
       act: "continue", level: grant.level, reason: `${turbo ? "turbo" : grant.level} continues ${risk}`, risk, grant: grant.source,
     });
-    const stops = (risk: ContinuationRisk) => notify(`${turbo ? "turbo" : grant.level} does not auto-continue ${risk}`, risk);
+    const stops = (risk: ContinuationRisk) => notify(`${turbo ? "turbo" : grant.level} does not auto-continue ${risk}${underCeiling(grant)}`, risk);
     if (codex && "invalid" in codex) return notify(codex.reason ?? "unparsed Codex command");
     if (codex && !codex.cwd) return notify("command has no working directory");
     if (!turbo && commandCwd !== undefined && !withinProject(prompt.projectRoot, commandCwd)) {
       return notify("command leaves the granted project");
     }
-    if (grant.level === "ask") return notify("no project continuation grant");
+    if (grant.level === "ask") return notify(noGrantReason(grant));
     if (!offered.once) return notify("one-time approval is not offered");
 
     const inProject = projectPathScope(prompt.projectRoot, policy, grant.source);
@@ -556,7 +573,7 @@ export function decideNativeToolSupervisor(
     }
   }
   const projectGrant = resolved;
-  resolved = raisedByChain(resolved, chain);
+  resolved = raisedByChain(policy, resolved, chain);
   const raised = resolved !== projectGrant;
   const operatorOnly = isOperatorPromptTool(input.toolName, input.toolInput)
     ? `${input.toolName} requires operator approval` : undefined;
@@ -573,7 +590,7 @@ export function decideNativeToolSupervisor(
     if (!turbo && input.cwd !== undefined && !withinProject(input.projectRoot, input.cwd)) {
       return notify("command leaves the granted project");
     }
-    if (grant.level === "ask") return notify("no project continuation grant");
+    if (grant.level === "ask") return notify(noGrantReason(grant));
 
     if (ruleTool === "Bash") {
       const command = call.command;
@@ -581,7 +598,7 @@ export function decideNativeToolSupervisor(
       const risk = classifyPermissionCommandRisk(command, projectPathScope(input.projectRoot, policy, grant.source), input.cwd ?? input.projectRoot);
       if (turbo) return turboAllowsRisk(risk) ? passes(risk) : notify(`turbo does not auto-continue ${risk}`, risk);
       if (!continuationAllowsRisk(grant.level, risk)) {
-        return notify(`${grant.level} does not auto-continue ${risk}`, risk);
+        return notify(`${grant.level} does not auto-continue ${risk}${underCeiling(grant)}`, risk);
       }
       return passes(risk);
     }
@@ -593,7 +610,7 @@ export function decideNativeToolSupervisor(
       const inSameGrant = projectPathScope(input.projectRoot, policy, grant.source)(fileTarget) !== null;
       if (!inSameGrant) {
         if (!withinProject(input.projectRoot, fileTarget)) {
-          return turbo ? passes("unknown") : notify("file path leaves the granted project", "unknown");
+          return turbo ? passes("unknown") : notify(`file path leaves the granted project${underCeiling(grant)}`, "unknown");
         }
         return notify("file path is governed by a narrower project grant", "unknown");
       }
@@ -757,6 +774,7 @@ export function permissionHold(verdict: Record<string, unknown> | null | undefin
   if (verdict.signal && (verdict.held === true || verdict.held === "true")) {
     return { heldBy: "signal", reason: typeof verdict.signalLine === "string" && verdict.signalLine ? verdict.signalLine : reason };
   }
+  if (verdict.ruleScope === SAFETY_HOLD_SCOPE) return { heldBy: "guard", reason };
   if (verdict.list === "allow" || verdict.list === "ask" || verdict.list === "deny") return { heldBy: "rule", reason };
   return { heldBy: verdict.list === "mode" ? "mode" : "guard", reason };
 }
