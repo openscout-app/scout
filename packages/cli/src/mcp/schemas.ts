@@ -206,6 +206,8 @@ export type ScoutFollowIds = {
 };
 
 export type ScoutFollowLinks = {
+  /** Open this live permission request in Inbox. Visiting it makes no decision. */
+  approval?: string;
   follow: string | null;
   tail: string | null;
   session: string | null;
@@ -1351,8 +1353,6 @@ export const replyContextSchema = z.object({
   replyToMessageId: z.string(),
   replyPath: z.enum(["final_response", "mcp_reply"]),
   action: z.string().optional(),
-  turn: z.object({ credential: z.string(), flightId: z.string(), expiresAt: z.number() }).optional()
-    .describe("The runtime-issued turn credential. Present it with an action taken for the asker."),
 });
 
 export const currentReplyContextResultSchema = z.object({

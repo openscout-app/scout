@@ -8,6 +8,7 @@ import type {
 } from "@openscout/protocol";
 
 import { activeFlightForAgent } from "./broker-cardless-session-reaper.js";
+import { preserveSessionIntroduction } from "./local-agents/agent-records.js";
 import type { LocalAgentBinding } from "./local-agents.js";
 import { latestTmuxSessionObservations, withObservedTmuxSession } from "./relay-endpoint-session-observation.js";
 import type { RelayAgentOverride } from "./setup.js";
@@ -302,7 +303,7 @@ export class BrokerLocalAgentSyncService {
         ),
         observations,
       );
-      await this.options.persistEndpoint(endpoint);
+      await this.options.persistEndpoint(preserveSessionIntroduction(previousEndpoints[endpoint.id], endpoint));
       this.options.log?.(
         `[openscout-runtime] local agent ${binding.agent.id} -> ${endpoint.transport}:${endpoint.sessionId ?? endpoint.id}`,
       );
@@ -496,15 +497,15 @@ export class BrokerLocalAgentSyncService {
       `[openscout-runtime] warming ${coreBindings.length} core local agent${coreBindings.length === 1 ? "" : "s"}`,
     );
 
-    const observations = latestTmuxSessionObservations(
-      Object.values(captureRegistries(this.options.runtime, ["endpoints"]).endpoints),
-    );
+    const previousEndpoints = captureRegistries(this.options.runtime, ["endpoints"]).endpoints;
+    const observations = latestTmuxSessionObservations(Object.values(previousEndpoints));
     for (const binding of coreBindings) {
       if (binding.actor.id !== binding.agent.id) {
         await this.options.upsertActor(binding.actor);
       }
       await this.options.upsertAgent(binding.agent);
-      await this.options.persistEndpoint(withObservedTmuxSession(binding.endpoint, observations));
+      const endpoint = withObservedTmuxSession(binding.endpoint, observations);
+      await this.options.persistEndpoint(preserveSessionIntroduction(previousEndpoints[endpoint.id], endpoint));
       this.options.log?.(
         `[openscout-runtime] core local agent ready ${binding.agent.id} -> ${binding.endpoint.transport}:${binding.endpoint.sessionId ?? binding.endpoint.id}`,
       );

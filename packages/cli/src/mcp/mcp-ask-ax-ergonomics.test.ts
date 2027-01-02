@@ -160,7 +160,10 @@ describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => 
       },
       replyTask: async (input) => {
         capturedReplies.push(input.body);
-        return { ok: true, messageId: "msg-reply-1" };
+        return { ok: true, message: { id: "msg-reply-1", body: input.body, metadata: { completionReply: {
+          invocationId: "inv-1", flightId: "flt-1", revision: 0, kind: "blocked", held: "final",
+          waitingOn: { kind: "permission", summary: "Awaiting permission", requestRef: "permission-1" },
+        } } } };
       },
     });
 
@@ -178,6 +181,8 @@ describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => 
       });
       expect(replyRes.isError).toBeFalsy();
       expect(capturedReplies).toEqual(["Completed review from file."]);
+      expect(replyRes.content).toMatchObject([{ type: "text", text: "Blocked on permission. The task remains open." }]);
+      expect(replyRes.structuredContent).toMatchObject({ message: { id: "msg-reply-1", body: capturedReplies[0] } });
     } finally {
       await close();
     }
@@ -1227,6 +1232,9 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       expect(text).toContain("is waiting on auth. Sign-in needed.");
       expect(text).toContain("scout permissions decide permission-auth-9 --version v-3 --decision <once|deny>");
       expect(text).toContain("`decision_read` with id permission-auth-9");
+      const links = sc.links as Record<string, string>;
+      expect(links.approval).toBe(new URL("/inbox?request=permission%3Apermission-auth-9", links.follow).href);
+      expect(text).toContain(links.approval);
       expect(text).toContain("https://github.com/login/device");
     } finally {
       await close();

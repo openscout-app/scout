@@ -16,6 +16,7 @@ import {
   nodeFingerprint,
   nodeIdentityPath,
   nodeKeyId,
+  readStableLocalNodeId,
   readStableNodeQualifier,
   resolveNodeIdentityHome,
   resolveNodeIdentitySupportDirectory,
@@ -470,6 +471,20 @@ describe("node identity home", () => {
     expect(loadOrCreateStableNodeQualifier("Host-12.local", host.stateDir, host.location)).toBe("host-local");
     expect(JSON.parse(readFileSync(host.identityFile, "utf8")).nodeQualifier).toBe("host-local");
     expect(JSON.parse(readFileSync(join(host.stateDir, "node-identity.json"), "utf8")).nodeQualifier).toBeUndefined();
+  });
+
+  test("reads the node id a runtime on this host starts with, without creating an identity", () => {
+    const host = fakeHost();
+    expect(readStableLocalNodeId("openscout", host.location)).toBeNull();
+    expect(existsSync(host.identityFile)).toBe(false);
+    loadOrCreateStableNodeQualifier("Studio-Mac-372.local", undefined, host.location);
+    // The runtime's own derivation, over the same file.
+    for (const meshId of ["openscout", "Lab Mesh", ""]) {
+      expect(readStableLocalNodeId(meshId, host.location)).toBe(resolveStableLocalNodeId({
+        nodeName: "renamed-host", meshId, supportDirectory: host.identityDir,
+      }));
+    }
+    expect(readStableLocalNodeId("openscout", host.location)).toBe("studio-mac-local-openscout");
   });
 
   test("non-darwin prod adopts from ~/.openscout/state and the old XDG store", () => {

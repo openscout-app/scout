@@ -379,6 +379,17 @@ export function providerSessionIdFromMetadata(
   return undefined;
 }
 
+/** Carry only the introduction when rebuilding a binding to the same conversation.
+ * The prompt renderer still checks the version and actual delivery method. */
+export function preserveSessionIntroduction(previous: AgentEndpoint | undefined, next: AgentEndpoint): AgentEndpoint {
+  const intro = previous?.metadata?.scoutIntroduction;
+  const sessionId = providerSessionIdFromMetadata(next.metadata);
+  if (!intro || typeof intro !== "object" || !sessionId || next.metadata?.pendingExternalSession === true
+    || previous?.harness !== next.harness || providerSessionIdFromMetadata(previous.metadata) !== sessionId
+    || !("sessionId" in intro) || intro.sessionId !== sessionId) return next;
+  return { ...next, metadata: { ...next.metadata, scoutIntroduction: intro } };
+}
+
 export function clearEndpointFailureMetadata(
   metadata: AgentEndpoint["metadata"] | undefined,
 ): NonNullable<AgentEndpoint["metadata"]> {

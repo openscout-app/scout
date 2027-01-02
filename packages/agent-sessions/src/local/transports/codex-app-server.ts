@@ -1549,7 +1549,7 @@ export class CodexAppServerTransport {
           threadId: storedThreadId,
           cwd: this.options.cwd,
           ...this.threadPermissions(),
-          baseInstructions: this.options.systemPrompt,
+          ...(this.options.systemPrompt ? { baseInstructions: this.options.systemPrompt } : {}),
           persistExtendedHistory: true,
           ...this.attachedRuntimeParams(),
         }, rpcTimeoutMs);
@@ -1598,7 +1598,7 @@ export class CodexAppServerTransport {
     const started = await this.request<ThreadStartResult>("thread/start", {
       cwd: this.options.cwd,
       ...this.threadPermissions(),
-      baseInstructions: this.options.systemPrompt,
+      ...(this.options.systemPrompt ? { baseInstructions: this.options.systemPrompt } : {}),
       ...(this.options.dynamicTools?.length && this.connectionConfig.mode === "spawn" ? {
         dynamicTools: this.options.dynamicTools.map(({ name, description, inputSchema }) =>
           ({ type: "function", name, description, inputSchema })),

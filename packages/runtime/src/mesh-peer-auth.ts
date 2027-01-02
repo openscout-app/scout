@@ -259,10 +259,10 @@ export class PeerNonceCache implements PeerNonceClaim {
 
   private sweep(now: number): void {
     for (const [keyId, nonces] of this.seen) {
+      // Oldest first, so a claim costs what has expired and not what is held.
       for (const [nonce, expiresAt] of nonces) {
-        if (expiresAt <= now) {
-          nonces.delete(nonce);
-        }
+        if (expiresAt > now) break;
+        nonces.delete(nonce);
       }
       if (nonces.size === 0) {
         this.seen.delete(keyId);

@@ -5,6 +5,7 @@ import {
 import { requestScoutBrokerJsonWithTrace, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
 import { resolveBrokerControlUrl } from "@openscout/runtime/local-config";
 import { resolveOpenScoutInstanceName } from "@openscout/runtime/instance";
+import { readStableLocalNodeId } from "@openscout/runtime/mesh";
 import type { HarnessCatalogSnapshot } from "@openscout/runtime/harness-catalog";
 
 export const APP_READINESS_UNCHECKED = Object.freeze({
@@ -17,11 +18,28 @@ function isHealth(value: unknown): value is CoreReportHealthPayload {
     && typeof (value as { ok?: unknown }).ok === "boolean";
 }
 
+function isLoopbackUrl(value: string): boolean {
+  try { return ["127.0.0.1", "localhost", "[::1]"].includes(new URL(value).hostname); } catch { return false; }
+}
+
+/** A configured node id always wins. Without one, a runtime on this machine must
+ * answer as the identity persisted here. That file is evidence apart from the
+ * response, and it says nothing about a runtime on another machine. */
+function resolveExpectedNodeId(env: NodeJS.ProcessEnv, brokerUrl: string): string | null {
+  const configured = env.OPENSCOUT_NODE_ID?.trim();
+  if (configured) return configured;
+  if (!isLoopbackUrl(brokerUrl)) return null;
+  // An unreadable identity leaves the node unverified; doctor's mesh-identity check names the file.
+  try { return readStableLocalNodeId(env.OPENSCOUT_MESH_ID ?? "openscout", { env }); } catch { return null; }
+}
+
 export function resolveScoutCoreReportTarget(env: NodeJS.ProcessEnv = process.env) {
+  const brokerUrl = env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
+  const expectedNodeId = resolveExpectedNodeId(env, brokerUrl);
   return {
     instance: resolveOpenScoutInstanceName(env),
-    brokerUrl: env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(),
-    ...(env.OPENSCOUT_NODE_ID?.trim() ? { expectedNodeId: env.OPENSCOUT_NODE_ID.trim() } : {}),
+    brokerUrl,
+    ...(expectedNodeId ? { expectedNodeId } : {}),
   };
 }
 
