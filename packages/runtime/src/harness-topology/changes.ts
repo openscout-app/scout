@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
-import { onTranscriptChange } from "../tail/transcript-changes.js";
+import { onTranscriptChange } from "../tail/transcript-files.js";
 import { observeOpenWrites } from "../tail/darwin-file-events.js";
 
 /** Keep directory discovery separate from open log updates. On Darwin

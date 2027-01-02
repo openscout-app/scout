@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
-import { TranscriptWatches } from "./transcript-files.js";
+import { reportTranscriptChange, TranscriptWatches } from "./transcript-files.js";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -30,7 +30,6 @@ import {
   type TailSessionUsage,
   type TailSessionUsageReply,
 } from "./session-usage.js";
-import { reportTranscriptChange } from "./transcript-changes.js";
 import { CodexSource, literalShellWrites } from "./codex-source.js";
 import { CursorSource } from "./cursor-source.js";
 import { DevinSource } from "./devin-source.js";

@@ -238,7 +238,7 @@ test("two observers share discovery and retire it with the last reader", async (
 });
 
 test("a transcript hint during a scan schedules a single follow-up and teardown cancels it", async () => {
-  const { reportTranscriptChange } = await import("./tail/transcript-changes.js");
+  const { reportTranscriptChange } = await import("./tail/transcript-files.js");
   const home = makeTempRoot();
   const observer = new HarnessTopologyObserver({ homeDir: home, sources: ["codex"] });
   const ready = Promise.withResolvers<string>();

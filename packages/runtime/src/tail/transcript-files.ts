@@ -4,6 +4,19 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 
 import { discoveryDirectoryDirents } from "./discovery-directory.js";
 
+// Already active readers may see a previously idle writer before the
+// platform reports the directory change. A hint never starts a tail reader.
+const transcriptObservers = new Set<(path: string) => void>();
+
+export function onTranscriptChange(handle: (path: string) => void) {
+  transcriptObservers.add(handle);
+  return () => { transcriptObservers.delete(handle); };
+}
+
+export function reportTranscriptChange(path: string) {
+  for (const listener of transcriptObservers) listener(path);
+}
+
 /** Enough of the last line read to tell an appended file from a rewritten one. */
 const ANCHOR_BYTES = 256;
 /** First read of a head; each further one doubles. Most headers are one short line. */
