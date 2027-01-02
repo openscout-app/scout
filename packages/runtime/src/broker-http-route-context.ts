@@ -26,6 +26,7 @@ import { BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { ExecuteRegistry } from "./execute-operations.js";
 import { createHandoffExecuteOperations } from "./execute-handoff-operations.js";
 import { createProfileExecuteOperations } from "./execute-profile-operations.js";
+import { createSessionShareExecuteOperations } from "./execute-session-share-operations.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { json } from "./broker-http-helpers.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
@@ -105,6 +106,7 @@ export function createBrokerRouteServices(deps: BrokerHttpRouterDeps) {
   const requestReceipts = deps.requestReceipts ?? new BrokerRequestReceipts();
   const executeRegistry = deps.executeRegistry ?? new ExecuteRegistry([
     ...createProfileExecuteOperations(),
+    ...createSessionShareExecuteOperations(),
     ...(deps.workHandoffs ? createHandoffExecuteOperations(deps.workHandoffs) : []),
   ]);
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);

@@ -227,6 +227,53 @@ export async function handleScoutQueryTool(
           ...serverCtx.deps.toolUseQueryDeps,
         }),
       );
+
+      if (!serverCtx.remotePrincipal && URL.canParse(brokerUrl) && isLoopbackProofOrigin(new URL(brokerUrl))) {
+        ops.push({
+          id: "sessionShareStatus",
+          section: "core",
+          methodName: "sessionShareStatus",
+          methodDts:
+            "/** Read-only live share status for one local session (active flag, access tier, joined guests, allowGuestQuestions policy, and pending guest questions). To start, stop, or toggle sharing, call execute({ op: \"session.share.start\" | \"session.share.stop\" | \"session.share.questions\", args }). */\n  sessionShareStatus(opts: { sessionId: string }): Promise<{ active: boolean; spaceId?: string; accessTier?: \"link\" | \"link_signin\" | \"signin_only\"; inviteUrl?: string; recipientEmail?: string; includeEarlier?: boolean; allowGuestQuestions?: boolean; guests?: Array<{ principalId: string; displayName: string }>; guestQuestions?: Array<{ questionId: string; targetTurnId: string; authorName: string; body: string; status: \"asked\" | \"forwarding\" | \"forwarded\" | \"failed\" | \"dismissed\" | \"saved_draft\"; createdAt: number }> }>;",
+          inputSchema: z.object({
+            sessionId: z.string().trim().min(1).max(128).regex(/^[\w-][\w.:-]{0,127}$/u),
+          }).strict(),
+          execute: async (opts) => {
+            try {
+              if (serverCtx.deps.readSessionShareStatus) {
+                return await serverCtx.deps.readSessionShareStatus(opts);
+              }
+              const { readWebAuthToken, resolveWebPort } = await import("@openscout/runtime/local-config");
+              const port = requestEnv.OPENSCOUT_WEB_PORT?.trim() || String(resolveWebPort());
+              const token = readWebAuthToken(requestEnv);
+              const res = await fetch(`http://127.0.0.1:${port}/api/team/session`, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  ...(token ? { authorization: `Bearer ${token}` } : {}),
+                },
+                body: JSON.stringify({ sessionId: opts.sessionId, action: "status" }),
+                signal: signal ?? AbortSignal.timeout(15_000),
+              }).catch(() => null);
+              if (!res) {
+                throw new ScoutQueryOperationError("The Scout app isn't running on this computer.", { retryable: true });
+              }
+              const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+              if (!res.ok) {
+                throw new ScoutQueryOperationError(
+                  typeof body.error === "string" ? `Could not read session share status (${body.error}).` : `HTTP ${res.status}`,
+                  { retryable: res.status >= 500 },
+                );
+              }
+              return body;
+            } catch (error) {
+              if (error instanceof ScoutQueryOperationError) throw error;
+              const message = error instanceof Error ? error.message : String(error);
+              throw new ScoutQueryOperationError(message, { retryable: /HTTP (?:503|504)\b/u.test(message) });
+            }
+          },
+        });
+      }
     }
 
     // Radar grants metadata, not transcript content, even on a built-in profile.

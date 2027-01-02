@@ -219,6 +219,7 @@ async function connectTestServer(options: {
   emptyProviders?: boolean;
   readNormalizedSessionImpl?: (input: Record<string, unknown>) => Promise<NormalizedSession>;
   readSessionRawSliceImpl?: (input: { rawRef: SessionRawRef; nodeId?: string }) => Promise<SessionRawSlice>;
+  readSessionShareStatusImpl?: (input: { sessionId: string }) => Promise<Record<string, unknown>>;
 } = {}) {
   const watchStorePath = options.watchStorePath ?? makeWatchStorePath();
   let claudeRem = options.claudeRemaining ?? 64;
@@ -289,6 +290,7 @@ async function connectTestServer(options: {
       readSessionRadar: async () => makeRadar(),
       ...(options.readNormalizedSessionImpl ? { readNormalizedSession: options.readNormalizedSessionImpl } : {}),
       ...(options.readSessionRawSliceImpl ? { readSessionRawSlice: options.readSessionRawSliceImpl } : {}),
+      ...(options.readSessionShareStatusImpl ? { readSessionShareStatus: options.readSessionShareStatusImpl } : {}),
       getFlight: async (_brokerUrl, flightId) =>
         options.getFlightImpl
           ? options.getFlightImpl(flightId)
@@ -2910,6 +2912,44 @@ describe("query session operations", () => {
       expect(apiText).toContain("interface NormalizedSession {");
       expect(apiText).toContain("normalized(opts:");
       expect(apiText).toContain("{ session: ScoutQuerySessionApi }");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("query code mode exposes read-only scout.sessionShareStatus on the lean profile", async () => {
+    const seen: Array<{ sessionId: string }> = [];
+    const harness = await connectTestServer({
+      profile: "lean",
+      readSessionShareStatusImpl: async (input) => {
+        seen.push(input);
+        return {
+          active: true,
+          spaceId: "rm_demo",
+          accessTier: "link",
+          allowGuestQuestions: true,
+          guests: [{ principalId: "guest_leo", displayName: "Leo" }],
+        };
+      },
+    });
+    try {
+      const res = await harness.client.callTool({
+        name: "query",
+        arguments: {
+          code: `return await scout.sessionShareStatus({ sessionId: "sess-42" });`,
+        },
+      });
+      expect(res.isError).not.toBe(true);
+      expect(seen).toEqual([{ sessionId: "sess-42" }]);
+      expect(res.structuredContent).toMatchObject({
+        ok: true,
+        value: {
+          active: true,
+          spaceId: "rm_demo",
+          accessTier: "link",
+          allowGuestQuestions: true,
+        },
+      });
     } finally {
       await harness.close();
     }

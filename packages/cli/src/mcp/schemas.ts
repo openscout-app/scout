@@ -652,6 +652,9 @@ export type ScoutMcpDependencies = {
   readSessionRawSlice?: (
     input: { rawRef: SessionRawRef; nodeId?: string; signal?: AbortSignal },
   ) => Promise<SessionRawSlice>;
+  readSessionShareStatus?: (
+    input: { sessionId: string },
+  ) => Promise<Record<string, unknown>>;
   toolUseQueryDeps?: ToolUseCodeModeDeps;
   startWorkPlan?: (
     brokerUrl: string,
