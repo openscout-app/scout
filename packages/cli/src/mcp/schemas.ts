@@ -206,6 +206,8 @@ export type ScoutFollowIds = {
 };
 
 export type ScoutFollowLinks = {
+  /** Open this live permission request in Inbox. Visiting it makes no decision. */
+  approval?: string;
   follow: string | null;
   tail: string | null;
   session: string | null;
