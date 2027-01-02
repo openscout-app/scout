@@ -98,7 +98,10 @@ export const REGISTERED_RUNTIME_SQLITE_STORES = Object.freeze({
   "owner-lock.sqlite": { tier: "ephemeral", owner: "roomListenerLock" },
   "sandbox-leases.sqlite": { tier: "ephemeral", owner: "sandboxLeases" },
   "session-attribution.sqlite": { tier: "cold", owner: "sessionAttribution" },
-  "index.sqlite": { tier: "cold", owner: "messageHistoryGenerations" },
+  // The memory store's rebuildable index at cache/memory/index.sqlite. The Markdown files are the truth.
+  "index.sqlite": { tier: "cold", owner: "memoryStoreCache" },
+  // Watermarks, seen events and suggestions for the workspace suggestion box.
+  "workspace-suggestions.db": { tier: "cold", owner: "workspaceSuggestions" },
   // A VACUUM INTO copy in a temporary directory, removed when the rehearsal ends.
   "spine-rehearsal.sqlite": { tier: "ephemeral", owner: "spineCutoverRehearsal" },
   // The Linear comment idempotency ledger. A pending row blocks a resend, so it is never pruned.
@@ -1511,8 +1514,17 @@ async function compactAuxiliarySqlite(options: {
  * once Spine authority is confirmed and legacy `thread_events` +
  * `message_reactions` are backfilled into Spine. Active aux tables
  * (`collaboration_records`, `collaboration_events`, `budget_usage_events`,
- * `bindings`, `scout_dispatches`, `durable_actions`, `message_attachments`,
- * and `collaboration_event` rows in `activity_items`) are preserved.
+ * `bindings`, `scout_dispatches`, `durable_actions`, `delivery_attempts`,
+ * `invocation_dispatch_jobs`, and `collaboration_event` rows in
+ * `activity_items`) are preserved.
+ *
+ * `delivery_attempts` and `invocation_dispatch_jobs` have no Spine table: the
+ * runtime writes them here and dispatch recovery reads them back after a
+ * restart. Clearing them would lose queued work. An attempt outlives its aux
+ * `deliveries` row because the delivery itself lives in Spine.
+ *
+ * `message_attachments` is also kept, but only legacy rows remain: Spine holds
+ * attachments in the message itself.
  */
 export const SUPERSEDED_AUX_CORE_TABLES = [
   "thread_events",
@@ -1525,9 +1537,7 @@ export const SUPERSEDED_AUX_CORE_TABLES = [
   "invocations",
   "conversations",
   "conversation_members",
-  "delivery_attempts",
   "deliveries",
-  "invocation_dispatch_jobs",
   "agent_endpoints",
   "agents",
   "actors",
