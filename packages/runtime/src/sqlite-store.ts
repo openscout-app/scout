@@ -22,8 +22,6 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { and, asc, eq, inArray } from "drizzle-orm";
-
 import {
   canonicalMeshNodeId,
   stripBonjourCollisionSuffix,
@@ -106,7 +104,6 @@ import {
   type RuntimeActorIdentity,
   type RuntimeRegistrySnapshot,
 } from "./registry.js";
-import { openControlPlaneDrizzle } from "./drizzle-client.js";
 import {
   openControlPlaneSqliteDatabase,
   optimizeSqliteStatistics,
@@ -120,10 +117,6 @@ import {
   migrateControlPlaneDatabaseSchema,
 } from "./control-plane-migrations.js";
 import { Conversations, type ConversationsApi } from "./conversations/api.js";
-import {
-  deliveryAttemptsTable,
-  deliveriesTable,
-} from "./drizzle-schema.js";
 import { readWorkRunUsage } from "./work-run-usage.js";
 import { budgetObservationsFromEndpoint, budgetUsageFromFlight } from "./budget-observations.js";
 import {
@@ -1484,7 +1477,12 @@ function flightRecordFromRow(row: FlightRow): FlightRecord {
   }) as FlightRecord);
 }
 
-/** The drizzle deliveries select shape — camelCase columns. */
+const DELIVERY_COLUMNS = `id, message_id AS messageId, invocation_id AS invocationId, target_id AS targetId,
+  target_node_id AS targetNodeId, target_kind AS targetKind, transport, reason, policy, status,
+  binding_id AS bindingId, lease_owner AS leaseOwner, lease_expires_at AS leaseExpiresAt,
+  metadata_json AS metadataJson`;
+
+/** One row of `DELIVERY_COLUMNS`. */
 interface DeliveryProjectionRow {
   id: string;
   messageId: string | null;
@@ -1521,6 +1519,10 @@ function deliveryIntentFromRow(row: DeliveryProjectionRow): DeliveryIntent {
   }) as DeliveryIntent;
 }
 
+const DELIVERY_ATTEMPT_COLUMNS = `id, delivery_id AS deliveryId, attempt, status, error,
+  external_ref AS externalRef, created_at AS createdAt, metadata_json AS metadataJson`;
+
+/** One row of `DELIVERY_ATTEMPT_COLUMNS`. */
 interface DeliveryAttemptProjectionRow {
   id: string;
   deliveryId: string;
@@ -1851,8 +1853,6 @@ export class SQLiteControlPlaneStore {
 
   private readonly db: ControlPlaneSqliteDatabase;
   private readDb: ControlPlaneSqliteDatabase;
-  private readonly drizzleDb: ReturnType<typeof openControlPlaneDrizzle>;
-  private readonly drizzleReadDb: ReturnType<typeof openControlPlaneDrizzle>;
   private readonly persistEventsBatch: (events: ControlEvent[]) => void;
   private pendingEvents: ControlEvent[] = [];
   private flushPendingEventsTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1901,8 +1901,6 @@ export class SQLiteControlPlaneStore {
     this.readDb = openControlPlaneSqliteDatabase(dbPath, { readonly: true });
     this.readDb.exec("PRAGMA busy_timeout = 5000;");
     this.readDb.exec("PRAGMA query_only = ON;");
-    this.drizzleDb = openControlPlaneDrizzle(this.db);
-    this.drizzleReadDb = openControlPlaneDrizzle(this.readDb);
     this.persistEventsBatch = (this.db as SQLiteTransactionalDatabase).transaction((events: ControlEvent[]) => {
       for (const event of events) this.recordEventDurably(event);
     });
@@ -5604,39 +5602,31 @@ export class SQLiteControlPlaneStore {
     reasons?: DeliveryIntent["reason"][];
     limit?: number;
   } = {}): DeliveryIntent[] {
-    const limit = options.limit ?? 200;
+    const filters: string[] = [];
+    const values: SQLiteBinding[] = [];
+    const where = (filter: string, value: SQLiteBinding) => {
+      filters.push(filter);
+      values.push(value);
+    };
+    if (options.invocationId) where("invocation_id = ?", options.invocationId);
+    if (options.transport) where("transport = ?", options.transport);
+    if (options.status) where("status = ?", options.status);
+    if (options.targetId) where("target_id = ?", options.targetId);
+    // An empty list matches nothing; an absent one does not filter.
+    if (options.statuses) where("status IN (SELECT value FROM json_each(?))", JSON.stringify(options.statuses));
+    if (options.reasons) where("reason IN (SELECT value FROM json_each(?))", JSON.stringify(options.reasons));
 
-    const baseQuery = this.drizzleReadDb
-      .select()
-      .from(deliveriesTable)
-      .orderBy(asc(deliveriesTable.createdAt), asc(deliveriesTable.id))
-      .limit(limit);
-    const filters = [
-      ...(options.invocationId ? [eq(deliveriesTable.invocationId, options.invocationId)] : []),
-      ...(options.transport ? [eq(deliveriesTable.transport, options.transport)] : []),
-      ...(options.status ? [eq(deliveriesTable.status, options.status)] : []),
-      ...(options.targetId ? [eq(deliveriesTable.targetId, options.targetId)] : []),
-      ...(options.statuses ? [inArray(deliveriesTable.status, options.statuses)] : []),
-      ...(options.reasons ? [inArray(deliveriesTable.reason, options.reasons)] : []),
-    ];
-    const rows = baseQuery.where(and(...filters)).all() as Array<{
-            id: string;
-            messageId: string | null;
-            invocationId: string | null;
-            targetId: string;
-            targetNodeId: string | null;
-            targetKind: DeliveryIntent["targetKind"];
-            transport: DeliveryIntent["transport"];
-            reason: DeliveryIntent["reason"];
-            policy: DeliveryIntent["policy"];
-            status: DeliveryIntent["status"];
-            bindingId: string | null;
-            leaseOwner: string | null;
-            leaseExpiresAt: number | null;
-            metadataJson: string | null;
-          }>;
-
-    return (rows as DeliveryProjectionRow[]).map(deliveryIntentFromRow);
+    // No index leads with transport or reason, so those pages walk creation order.
+    // Name the index: for a small LIMIT the planner otherwise scans and sorts the table.
+    const seeks = options.invocationId || options.targetId || options.status || options.statuses;
+    return queryAllDynamic<DeliveryProjectionRow>(
+      this.readDb,
+      `SELECT ${DELIVERY_COLUMNS} FROM deliveries ${seeks ? "" : "INDEXED BY idx_deliveries_created_at"}
+        ${filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : ""}
+        ORDER BY created_at ASC, id ASC
+        LIMIT ?`,
+      [...values, options.limit ?? 200],
+    ).map(deliveryIntentFromRow);
   }
 
   /**
@@ -5763,33 +5753,23 @@ export class SQLiteControlPlaneStore {
   }
 
   readDeliveries(ids: readonly string[]): Map<string, DeliveryIntent> {
-    const found = new Map<string, DeliveryIntent>();
-    for (const chunk of chunksOf(ids)) {
-      const rows = this.drizzleReadDb
-        .select()
-        .from(deliveriesTable)
-        .where(inArray(deliveriesTable.id, [...chunk]))
-        .all() as DeliveryProjectionRow[];
-      for (const row of rows) {
-        found.set(row.id, deliveryIntentFromRow(row));
-      }
-    }
-    return found;
+    if (ids.length === 0) return new Map();
+    const rows = queryAll<DeliveryProjectionRow, [string]>(
+      this.readDb,
+      `SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE id IN (SELECT value FROM json_each(?1))`,
+      JSON.stringify(ids),
+    );
+    return new Map(rows.map((row) => [row.id, deliveryIntentFromRow(row)]));
   }
 
   readDeliveryAttempts(ids: readonly string[]): Map<string, DeliveryAttempt> {
-    const found = new Map<string, DeliveryAttempt>();
-    for (const chunk of chunksOf(ids)) {
-      const rows = this.drizzleReadDb
-        .select()
-        .from(deliveryAttemptsTable)
-        .where(inArray(deliveryAttemptsTable.id, [...chunk]))
-        .all() as DeliveryAttemptProjectionRow[];
-      for (const row of rows) {
-        found.set(row.id, deliveryAttemptFromRow(row));
-      }
-    }
-    return found;
+    if (ids.length === 0) return new Map();
+    const rows = queryAll<DeliveryAttemptProjectionRow, [string]>(
+      this.readDb,
+      `SELECT ${DELIVERY_ATTEMPT_COLUMNS} FROM delivery_attempts WHERE id IN (SELECT value FROM json_each(?1))`,
+      JSON.stringify(ids),
+    );
+    return new Map(rows.map((row) => [row.id, deliveryAttemptFromRow(row)]));
   }
 
   readCollaborationEvents(ids: readonly string[]): Map<string, CollaborationEvent> {
@@ -5816,69 +5796,67 @@ export class SQLiteControlPlaneStore {
       leaseExpiresAt?: number | null;
     } = {},
   ): void {
-    const current = this.drizzleDb
-      .select({ metadataJson: deliveriesTable.metadataJson })
-      .from(deliveriesTable)
-      .where(eq(deliveriesTable.id, deliveryId))
-      .get();
+    const current = queryGet<{ metadata_json: string | null }, [string]>(
+      this.db,
+      "SELECT metadata_json FROM deliveries WHERE id = ?1 LIMIT 1",
+      deliveryId,
+    );
     const mergedMetadata = options.metadata
       ? {
-          ...parseJson<Record<string, unknown>>(current?.metadataJson, {}),
+          ...parseJson<Record<string, unknown>>(current?.metadata_json, {}),
           ...options.metadata,
         }
-      : current?.metadataJson
-        ? parseJson<Record<string, unknown>>(current.metadataJson, {})
+      : current?.metadata_json
+        ? parseJson<Record<string, unknown>>(current.metadata_json, {})
         : undefined;
 
-    this.drizzleDb
-      .update(deliveriesTable)
-      .set({
-        status,
-        leaseOwner: options.leaseOwner ?? null,
-        leaseExpiresAt: writeTimestampMs(options.leaseExpiresAt) ?? null,
-        metadataJson: stringify(mergedMetadata),
-      })
-      .where(eq(deliveriesTable.id, deliveryId))
-      .run();
+    this.db.query(
+      `UPDATE deliveries
+        SET status = ?2, lease_owner = ?3, lease_expires_at = ?4, metadata_json = ?5
+        WHERE id = ?1`,
+    ).run(
+      deliveryId,
+      status,
+      options.leaseOwner ?? null,
+      writeTimestampMs(options.leaseExpiresAt) ?? null,
+      stringify(mergedMetadata),
+    );
   }
 
+  /** Every attempt of one delivery. Callers number the next attempt from the count, so this is not paged. */
   listDeliveryAttempts(deliveryId: string): DeliveryAttempt[] {
-    const rows = this.drizzleReadDb
-      .select()
-      .from(deliveryAttemptsTable)
-      .where(eq(deliveryAttemptsTable.deliveryId, deliveryId))
-      .orderBy(asc(deliveryAttemptsTable.attempt), asc(deliveryAttemptsTable.createdAt))
-      .all();
-
-    return (rows as DeliveryAttemptProjectionRow[]).map(deliveryAttemptFromRow);
+    return queryAll<DeliveryAttemptProjectionRow, [string]>(
+      this.readDb,
+      `SELECT ${DELIVERY_ATTEMPT_COLUMNS} FROM delivery_attempts
+        WHERE delivery_id = ?1
+        ORDER BY attempt ASC, created_at ASC`,
+      deliveryId,
+    ).map(deliveryAttemptFromRow);
   }
 
   recordDeliveryAttempt(attempt: DeliveryAttempt): void {
-    this.drizzleDb
-      .insert(deliveryAttemptsTable)
-      .values({
-        id: attempt.id,
-        deliveryId: attempt.deliveryId,
-        attempt: attempt.attempt,
-        status: attempt.status,
-        error: attempt.error ?? null,
-        externalRef: attempt.externalRef ?? null,
-        metadataJson: stringify(attempt.metadata),
-        createdAt: writeTimestampMs(attempt.createdAt),
-      })
-      .onConflictDoUpdate({
-        target: deliveryAttemptsTable.id,
-        set: {
-          deliveryId: attempt.deliveryId,
-          attempt: attempt.attempt,
-          status: attempt.status,
-          error: attempt.error ?? null,
-          externalRef: attempt.externalRef ?? null,
-          metadataJson: stringify(attempt.metadata),
-          createdAt: writeTimestampMs(attempt.createdAt),
-        },
-      })
-      .run();
+    this.db.query(
+      `INSERT INTO delivery_attempts (
+        id, delivery_id, attempt, status, error, external_ref, metadata_json, created_at
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+      ON CONFLICT(id) DO UPDATE SET
+        delivery_id = excluded.delivery_id,
+        attempt = excluded.attempt,
+        status = excluded.status,
+        error = excluded.error,
+        external_ref = excluded.external_ref,
+        metadata_json = excluded.metadata_json,
+        created_at = excluded.created_at`,
+    ).run(
+      attempt.id,
+      attempt.deliveryId,
+      attempt.attempt,
+      attempt.status,
+      attempt.error ?? null,
+      attempt.externalRef ?? null,
+      stringify(attempt.metadata),
+      writeTimestampMs(attempt.createdAt),
+    );
   }
 
   createOrGetDurableAction(input: DurableActionCreateInput): {
