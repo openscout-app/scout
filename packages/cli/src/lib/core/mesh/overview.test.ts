@@ -67,6 +67,20 @@ describe("mesh overview", () => {
     expect(lines.at(-1)).toContain("Never ssh in");
   });
 
+  test("shows each machine's load, recent memory pressure, disk and heavy work", async () => {
+    const overview = await loadScoutMeshOverview({ machine: "archie", askCheck: false }, deps({
+      "http://archie:43110": report(archie, { machine: {
+        observedAt: 1_000_000,
+        cpu: { cores: 10, load: [28.02, 20, 14] },
+        memory: { totalBytes: 1, pressure: "normal", availablePercent: 63, swapUsedBytes: 0, recent: { pressure: "critical", lastAt: 880_000 } },
+        disk: { freeBytes: 16 * 1024 ** 3, totalBytes: 228 * 1024 ** 3 },
+        work: [{ tool: "xcodebuild", harness: "claude", projectRoot: "/code/web-app", cores: 5.2, memoryBytes: 1, runningForMs: 1 }],
+      } }),
+    }));
+    expect(renderScoutMeshOverviewLines(overview)[0]).toBe("archie: quiet · load 28.0 on 10 cores · memory normal now, critical 2 min ago"
+      + " · 16 GB disk free · running xcodebuild 5.2 cores (web-app)");
+  });
+
   describe("Scout build drift", () => {
     const peers = ["behind", "ahead", "same", "rebuilt", "older", "refused", "silent"]
       .map((name) => ({ id: `${name}-node`, meshId: "openscout", name, brokerUrl: `http://${name}:43110` }) as NodeDefinition);

@@ -121,8 +121,9 @@ guarantee parallel execution.
 
 Pass `dryRun: true` (`--dry-run --json`) to preview resolved workers, configured
 targets, and plan shape without persisting or dispatching flights (verify host
-readiness separately with `scout hosts` and `scout crew check`). Pass
-`requestId` (`--request-id`) for idempotent retries: replaying a matching
+readiness separately with `scout hosts` and `scout crew check`). The preview and
+the start receipt also list the [machines](#check-the-machines-first) the plan
+uses. Pass `requestId` (`--request-id`) for idempotent retries: replaying a matching
 `requestId` returns the existing receipt, while conflicting fingerprints return
 HTTP `409`. MCP `work_start` uses a strict input schema with inline `brief` and
 optional `currentDirectory` (it does not accept `promptFile`, `baseSha`,
@@ -215,6 +216,38 @@ scout crew list
 scout crew check
 scout hosts
 ```
+
+### Check the Machines First
+
+A plan can be right about its work and wrong about its machine. Seven agents on
+one laptop can each start a build that wants every core. Scout reports what each
+machine is already carrying, so a lead can move, stagger or narrow the work:
+
+- `scout hosts` shows load, memory, free disk and the heavy commands that agents
+  are running, for this machine and for each peer. `scout hosts <name>` shows
+  more detail.
+- `scout work --swarm --dry-run` lists each machine the plan uses, with the number
+  of members placed on it. The JSON field is `machines`.
+- An ask receipt names the machine when it is short of CPU, memory or disk. The
+  field is `machine`. A machine with room to spare adds nothing.
+- Over HTTP, send the header `x-scout-include: machine` to `POST /v1/deliver` or
+  `POST /v1/work/start`. Without it, the answer is the recorded receipt alone.
+
+```text
+build-host (4 members): load 28.0 on 10 cores · memory normal now, critical 2 min ago · 16 GB disk free · running xcodebuild 5.2 cores (web-app)
+```
+
+These are facts for the lead to weigh. Scout does not refuse or delay a dispatch
+because a machine is busy. Three details help when you read them:
+
+- **Memory** names the worst pressure of the last 30 minutes. It falls back to
+  normal between spikes, so the current level alone can mislead. This history
+  comes from `scoutd` on macOS.
+- **Heavy work** is a command that an agent started, together with everything
+  under it, that uses at least half a core or 1 GB. It gives a tool name and, when
+  known, the project of the agent that started it. It does not include arguments.
+- A machine that runs an older Scout, or does not answer in time, shows as
+  **unknown**. Unknown does not mean idle.
 
 Preview a cross-host research pool before dispatching:
 

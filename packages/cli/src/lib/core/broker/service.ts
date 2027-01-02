@@ -3,6 +3,7 @@ import {
   CHANNEL_ID_PREFIX,
   EMPTY_SESSION_TASK_LINK,
   REPLY_POINTS_CAPABILITY,
+  SCOUT_INCLUDE_HEADER,
   SCOUT_TASKS_CAPABILITY,
   agentRosterTag,
   resolveSessionTaskLink,
@@ -347,6 +348,8 @@ export type ScoutAskResult = {
   executionResolution?: import("@openscout/protocol").ScoutExecutionResolution;
   workItem?: ScoutTrackedWorkItem;
   workPageUnavailable?: true;
+  /** The machine the work landed on, as it was accepted. */
+  machine?: import("@openscout/protocol").HostMachineReading;
   unresolvedTarget?: string;
   targetDiagnostic?: ScoutAskTargetDiagnostic;
   preflightFailure?: {
@@ -468,12 +471,13 @@ function isScoutDeliverResponse(value: unknown): value is ScoutDeliverResponse {
 async function brokerPostDeliver(
   baseUrl: string,
   body: unknown,
+  headers?: Record<string, string>,
 ): Promise<ScoutDeliverResponse> {
   return brokerPostJson<ScoutDeliverResponse>(
     baseUrl,
     scoutBrokerPaths.v1.deliver,
     body,
-    { acceptErrorJson: isScoutDeliverResponse },
+    { acceptErrorJson: isScoutDeliverResponse, headers },
   );
 }
 
@@ -2839,7 +2843,7 @@ export async function deliverScoutAsk(input: {
     ...(labels ? { labels } : {}),
     messageMetadata: deliveryMetadata,
     invocationMetadata: deliveryMetadata,
-  });
+  }, { [SCOUT_INCLUDE_HEADER]: "machine" });
   if (delivery.kind !== "delivery") {
     return {
       usedBroker: true,
@@ -2877,6 +2881,7 @@ export async function deliverScoutAsk(input: {
     executionResolution: delivery.receipt?.executionResolution,
     workItem,
     ...(delivery.workPageUnavailable ? { workPageUnavailable: true } : {}),
+    ...(delivery.machine ? { machine: delivery.machine } : {}),
   };
 }
 

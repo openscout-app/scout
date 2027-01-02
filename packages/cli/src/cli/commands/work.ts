@@ -1,4 +1,5 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
+import { formatPlanMachines } from "../../lib/machine-context.ts";
 import { applyWorkerRoutes, formatWorkerOutcome, workerRouteFormatter, workStartRefusal } from "../../lib/work-route.ts";
 import { formatWorkUsage } from "../../lib/work-usage.ts";
 import { readRunContract } from "../run-contract.ts";
@@ -10,6 +11,7 @@ import { join, resolve } from "node:path";
 
 import {
   parseRunContractInput,
+  SCOUT_INCLUDE_HEADER,
   WORK_PLAN_MODES,
   compileWorkLifecycle,
   hashWorkLifecycle,
@@ -1071,6 +1073,8 @@ function formatWorkStartReceipt(result: WorkStartResponse): string {
   if (result.warnings?.length) {
     lines.push("", ...result.warnings.map((warning) => `warning: ${warning}`));
   }
+  const machines = formatPlanMachines(result.machines);
+  if (machines.length > 0) lines.push("", "machines", ...machines.map((line) => `  ${line}`));
   if (result.dryRun && result.workers.some(({ route }) => route && (route.refusal || route.availability !== "verified"))) {
     lines.push("", "Change one worker with --route <n>=<worker>.");
   }
@@ -1282,6 +1286,7 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
     if (spec.watch !== undefined) await requireWatchSetups(brokerUrl, socketPath);
     const result = await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
       method: "POST",
+      headers: { [SCOUT_INCLUDE_HEADER]: "machine" },
       body: spec,
       socketPath,
       signal: AbortSignal.timeout(30_000),

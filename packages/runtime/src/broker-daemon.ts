@@ -587,6 +587,8 @@ import {
   isInactiveLocalAgent,
 } from "./broker-endpoint-selection.js";
 import { readMeshNodeState } from "./mesh-node-state.js";
+import { HostMachineReader, hostProjectRoots } from "./host-machine-state.js";
+import { createHostMachineDispatch } from "./host-machine-dispatch.js";
 import { loadScoutNodeBuild } from "./node-build.js";
 import { describePeerErrorBody, readPeerErrorText } from "./peer-rejection.js";
 import { searchLocalSessionKnowledge } from "./knowledge/session-search.js";
@@ -694,6 +696,10 @@ const port = Number.parseInt(
   10,
 );
 const supportDirectory = resolveOpenScoutSupportPaths().supportDirectory;
+const hostMachine = new HostMachineReader({
+  runtimeDirectory: resolveOpenScoutSupportPaths().runtimeDirectory,
+  projectRoots: () => hostProjectRoots(runtime.peek(), nodeId),
+});
 const stateStorageBudget = new StateStorageBudgetController(
   {
     supportDirectory,
@@ -1255,6 +1261,29 @@ const daemonMeshPeerFetch = createMeshPeerFetch({
   },
   localNodeCard: () => currentSignedNodeCard(),
 });
+
+/** Where an agent runs. One just created for an ask has a home node before it has an endpoint. */
+function nodeRunningAgent(agentId: string): string | undefined {
+  const snapshot = runtime.peek();
+  return homeEndpointForAgent(snapshot, agentId)?.nodeId ?? snapshot.agents[agentId]?.homeNodeId;
+}
+
+/** The machine a caller names, counting only peers whose trust stands now. */
+function resolveTrustedMeshHost(host: string): ReturnType<typeof resolveMeshHost> {
+  const snapshot = runtime.peek();
+  const trustedNodeIds = new Set(
+    (trustedPeerStore?.listTrustedPeers() ?? [])
+      .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
+      .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
+  );
+  return resolveMeshHost({
+    host,
+    localNode: snapshot.nodes[nodeId],
+    nodes: Object.values(snapshot.nodes).filter((node) => node.meshId === meshId),
+    trustedNodeIds,
+    isReachable: isReachableMeshNode,
+  });
+}
 
 /**
  * The version in the last card each enrolled peer presented. A node record can
@@ -6378,14 +6407,19 @@ const brokerService = createBrokerCoreService({
   readConversation: readDurableConversation,
   // Observe-tier twin of the home feed: bounded, scoped to agents homed here,
   // and readable by a signed peer where /v1/home never is (mesh trust cone §4).
-  readMeshNodeState: (query) => readMeshNodeState({
-    snapshot: () => runtime.peek(),
-    nodeId,
-    meshId,
-    build: loadScoutNodeBuild(),
-    actorDisplayName: brokerActorDisplayName,
-    sessionNamer: sessionNameService ? () => sessionNameService.endpointNamer() : undefined,
-  }, query),
+  readMeshNodeState: async (query) => {
+    const report = readMeshNodeState({
+      snapshot: () => runtime.peek(),
+      nodeId,
+      meshId,
+      build: loadScoutNodeBuild(),
+      actorDisplayName: brokerActorDisplayName,
+      sessionNamer: sessionNameService ? () => sessionNameService.endpointNamer() : undefined,
+    }, query);
+    // A read scoped to one repo or agent asks about that, not about the host.
+    if (query?.projectRoot || query?.agentId) return report;
+    return { ...report, machine: await hostMachine.read() };
+  },
   readCapabilities: readBrokerCapabilityMatrixSnapshot,
   readRuntimeCatalog: readBrokerRuntimeCatalogSnapshot,
   executeCommand: handleCommand,
@@ -8990,6 +9024,24 @@ const routeRequest = createBrokerHttpRouter({
   workHandoffs,
   workSweeps,
   workOrchestrator,
+  hostMachineDispatch: createHostMachineDispatch({
+    nodeId,
+    node: (id) => runtime.node(id),
+    readLocal: (options) => hostMachine.read(options),
+    peerFetch: daemonMeshPeerFetch,
+    resolveHost: resolveTrustedMeshHost,
+    nodeForAgent: (target) => {
+      const label = target.replace(/^@/u, "");
+      const snapshot = runtime.peek();
+      const agent = Object.values(agentDirectory(snapshot.agents))
+        .find((candidate) => [candidate.id, candidate.handle, candidate.displayName].includes(label));
+      return nodeRunningAgent(agent?.id ?? label);
+    },
+  }),
+  nodeForAcceptedDelivery: (delivery) => {
+    const agentId = delivery.flight?.targetAgentId ?? delivery.targetAgentId;
+    return agentId ? nodeRunningAgent(agentId) ?? null : null;
+  },
   cancelFlight: cancelBrokerFlight,
   steerFlight: steerBrokerFlight,
   interruptSession: interruptBrokerSession,
@@ -9448,21 +9500,7 @@ const routeRequest = createBrokerHttpRouter({
   },
   forwardHostWebRequest: forwardAttachmentHostRead,
   hostComputerProxy: {
-    resolveHost: (hostName) => {
-      const snapshot = runtime.peek();
-      const trustedNodeIds = new Set(
-        (trustedPeerStore?.listTrustedPeers() ?? [])
-          .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
-          .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
-      );
-      return resolveMeshHost({
-        host: hostName,
-        localNode: snapshot.nodes[nodeId],
-        nodes: Object.values(snapshot.nodes).filter((node) => node.meshId === meshId),
-        trustedNodeIds,
-        isReachable: isReachableMeshNode,
-      });
-    },
+    resolveHost: resolveTrustedMeshHost,
     forwardPeerRpc: (brokerBaseUrl, payload, { timeoutMs }) =>
       postMeshPeerJson<{ status: number; body: unknown }>(
         brokerBaseUrl,

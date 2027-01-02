@@ -470,6 +470,7 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
 
       if (url.endsWith("/v1/node")) return Response.json({ id: "node", capabilities: ["scout.run-contract/v1", "scout.work-coverage/v1"] });
       if (url.endsWith("/v1/work/start") && method === "POST") {
+        expect(new Headers(init?.headers).get("x-scout-include")).toBe("machine");
         return new Response(
           JSON.stringify({
             dryRun: Boolean(body?.dryRun),

@@ -1,7 +1,8 @@
 import {
   SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, compareScoutBuilds, formatScoutNodeBuild, isScoutBuildMismatch, readScoutNodeBuild,
-  scoutSessionHostForNode, type NodeDefinition, type ScoutBuildDrift, type ScoutNodeBuild, type TrustedPeerRecord,
+  scoutSessionHostForNode, type HostMachineState, type NodeDefinition, type ScoutBuildDrift, type ScoutNodeBuild, type TrustedPeerRecord,
 } from "@openscout/protocol";
+import { describeHostMachine, describeHostMachineWork } from "../../machine-context.ts";
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
 import { meshKeyRef, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
 import { checkAskAccess, createAskCheckFetch, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
@@ -32,6 +33,8 @@ export type ScoutMeshMachine = {
 } & ({
   reach: "answering";
   activity: { agents: number; working: number; liveSessions: number; runningWork: number };
+  /** Load, memory, disk and heavy agent work. Undefined when the machine runs an older Scout. */
+  machine?: HostMachineState;
   /** Undefined when the machine runs a Scout older than the project list. */
   projects?: { total: number; truncated: boolean; items: MeshNodeStateProject[] };
   /** Copy-paste ask that starts fresh work on this machine. */
@@ -206,6 +209,7 @@ export async function loadScoutMeshOverview(
         liveSessions: report.sessions.total,
         runningWork: report.work.running,
       },
+      ...(report.machine ? { machine: report.machine } : {}),
       ...(projects ? { projects } : {}),
       startWork: startWorkCommand(host, projects?.items[0]?.root),
       ...(askChecks.has(state.nodeId) ? {
@@ -285,6 +289,11 @@ export function renderScoutMeshOverviewLines(overview: ScoutMeshOverview, option
     const activeWork = Math.max(a.working, a.runningWork);
     parts.push(activeWork > 0 ? `${activeWork} working` : "quiet");
     if (a.liveSessions > 0) parts.push(`${a.liveSessions} live session${a.liveSessions === 1 ? "" : "s"}`);
+    if (machine.machine) {
+      parts.push(describeHostMachine(machine.machine));
+      const heavy = describeHostMachineWork(machine.machine, 3);
+      if (heavy) parts.push(`running ${heavy}`);
+    }
     if (machine.projects) {
       const names = machine.projects.items.slice(0, limit).map((project) => options.roots ? project.root : project.name);
       const more = machine.projects.total - names.length;

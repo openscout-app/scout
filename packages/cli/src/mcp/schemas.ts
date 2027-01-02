@@ -1448,6 +1448,7 @@ export const askResultSchema = z.object({
 export const askReceiptSchema = z.object({
   recording: z.literal("recorded").optional(),
   workPageUnavailable: z.literal(true).optional(),
+  machine: z.object({ host: z.string(), concerns: z.array(z.string()), running: z.string().optional() }).optional(),
   notificationStatus: z.enum(["not_requested", "requested_unconfirmed"]).optional(),
   workerInterrupted: z.boolean().optional(),
   executionResolution: z.object({ schemaVersion: z.literal("openscout.execution-resolution.v1") }).catchall(z.unknown()).optional(),

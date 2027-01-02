@@ -675,6 +675,36 @@ describe("createBrokerHttpRouter", () => {
     }
   });
 
+  test("a local caller can ask how the machine is, and the recorded receipt stays the same", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "router-machine-"));
+    let load = 1;
+    const h = createHarness({
+      requestReceipts: new BrokerRequestReceipts(join(dir, "receipts")),
+      nodeForAcceptedDelivery: () => "node-1",
+      hostMachineDispatch: {
+        forPlan: async () => [],
+        forNode: async (nodeId) => ({ host: "desk", nodeId, local: true, state: { observedAt: load++ } as never }),
+      },
+      brokerService: { ...createHarness().deps.brokerService, deliver: async payload => ({ kind: "delivery", accepted: true,
+        receipt: { requestId: payload.requestId }, ...(payload.intent === "consult" ? { flight: { id: "flt-1" } } : {}) }) as never },
+    });
+    const send = async (transportContext: { transport: "loopback" | "remote"; guest?: boolean }, body: object = {}, headers = { "x-scout-include": "machine" }) =>
+      (await requestRouter(h, "POST", "/v1/deliver", { transportContext, headers, body: { requestId: "ask-1", requesterId: "lead", intent: "consult", body: "Build it.",
+        target: { kind: "agent_label", label: "builder" }, ...body } })).body as { machine?: { state: { observedAt: number } } };
+    try {
+      expect((await send({ transport: "loopback" })).machine?.state.observedAt).toBe(1);
+      // A retry reads the machine again, and one that does not ask gets the record alone.
+      expect((await send({ transport: "loopback" })).machine?.state.observedAt).toBe(2);
+      const recorded = { kind: "delivery", accepted: true, receipt: { requestId: "ask-1" }, flight: { id: "flt-1" } };
+      expect(await send({ transport: "loopback" }, {}, {} as never)).toEqual(recorded);
+      expect(await send({ transport: "loopback" }, { requestId: "note-1", intent: "tell" })).not.toHaveProperty("machine");
+      expect(await send({ transport: "loopback", guest: true }, { requestId: "guest-1" })).not.toHaveProperty("machine");
+      // The work is already accepted, so a failed reading must not turn it into an error.
+      h.deps.nodeForAcceptedDelivery = () => { throw new Error("no snapshot"); };
+      expect(await send({ transport: "loopback" })).toEqual(recorded);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("contracted delivery binds the caller before receipt reservation and refuses changed retries", async () => {
     const directory = mkdtempSync(join(tmpdir(), "broker-contract-"));
     try {

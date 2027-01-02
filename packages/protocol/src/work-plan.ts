@@ -1,3 +1,4 @@
+import type { HostMachineReading } from "./host-machine.js";
 import { splitScoutRuntimeModelAndEffort } from "./runtime-execution.js";
 import type { WatchBinding, WatchRequest } from "./watch.js";
 import type { WorkTopology } from "./work-topology.js";
@@ -275,7 +276,14 @@ export interface WorkStartResponse {
   worktrees?: boolean;
   watch?: WorkWatchSummary;
   warnings?: string[];
+  /** The machines this plan runs on, as they are now. Only with `x-scout-include: machine`, and never recorded. */
+  machines?: WorkPlanMachine[];
   sweep?: Record<string, unknown> | null;
+}
+
+export interface WorkPlanMachine extends HostMachineReading {
+  /** Members of this plan placed on the machine, the synthesizer included. */
+  members: number;
 }
 
 export interface WorkRunSummary {

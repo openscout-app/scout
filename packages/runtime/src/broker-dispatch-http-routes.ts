@@ -1,11 +1,12 @@
 /** Commands, deliveries to agents, skills, invocations and flights. */
 import { checkRunDeadline, deliveryRunContract } from "./delivery-run-contract.js";
 import { homedir } from "node:os";
-import { flightFriction, projectFlightRecord } from "@openscout/protocol";
+import { SCOUT_INCLUDE_HEADER, flightFriction, projectFlightRecord } from "@openscout/protocol";
 import type {
   ControlCommand,
   FlightState,
   InvocationRequest,
+  ScoutDeliverAcceptedResponse,
   ScoutDeliverResponse,
 } from "@openscout/protocol";
 import { SkillLookupError } from "./skills.js";
@@ -308,6 +309,16 @@ export async function handleDeliverAndInvokeRoute(ctx: BrokerRouteContext): Prom
         ...(payload.workItem ? { workItem: { ...payload.workItem, metadata: { ...payload.workItem.metadata, attribution } } } : {}),
       });
       payload.traceparent ??= typeof request.headers.traceparent === "string" ? request.headers.traceparent : undefined;
+      // Only this machine's own callers are told how busy a host is: not a guest
+      // or a peer. The work is already accepted, so a failed reading is dropped.
+      const withMachine = async (delivery: ScoutDeliverAcceptedResponse) => {
+        if (request.headers[SCOUT_INCLUDE_HEADER] !== "machine" || !delivery.flight || !mayUseControlRoute(false)) return delivery;
+        try {
+          const landedOn = deps.nodeForAcceptedDelivery?.(delivery);
+          const machine = landedOn ? await deps.hostMachineDispatch?.forNode(landedOn) : null;
+          return machine ? { ...delivery, machine } : delivery;
+        } catch { return delivery; }
+      };
       const execute = async () => {
         if ((payload.completion || payload.relation) && payload.target
           && payload.target.kind !== "agent_id" && payload.target.kind !== "session_id") {
@@ -353,12 +364,9 @@ export async function handleDeliverAndInvokeRoute(ctx: BrokerRouteContext): Prom
                   return () => {};
                 } : undefined)
           : await accept();
+        const answer = result.kind !== "delivery" ? result : runSkill ? skillRunResult(result) : await withMachine(result);
         throwIfAborted(signal);
-        json(
-          response,
-          result.kind === "delivery" ? 202 : result.kind === "question" ? 409 : 422,
-          runSkill && result.kind === "delivery" ? skillRunResult(result) : result,
-        );
+        json(response, result.kind === "delivery" ? 202 : result.kind === "question" ? 409 : 422, answer);
       };
       const claims = brokerService.assistantClaims;
       if (claims) await claims.admit(claims.deliveryAgent(payload), execute);

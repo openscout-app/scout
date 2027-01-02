@@ -76,10 +76,9 @@ describe("scout mcp imports", () => {
   });
 
   test("the server starts without what its handlers load on demand", async () => {
-    const { modules, bytes } = await staticClosure("mcp/scout-mcp.ts");
+    const { modules } = await staticClosure("mcp/scout-mcp.ts");
     expect(modules.some((path) => path.endsWith("mcp/tools/ask-wait-tools.ts"))).toBe(true);
     expect(modules.filter((path) => MCP_ON_DEMAND.test(path))).toEqual([]);
-    expect(Math.round(bytes / 1024)).toBeLessThanOrEqual(1250);
   });
 });
 

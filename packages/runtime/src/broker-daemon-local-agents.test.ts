@@ -118,17 +118,21 @@ describe("broker daemon local agent routing", () => {
     const clone = await stageAgentWorkspaceClone(project);
     await clone?.dispose();
     const harness = await broker.startBroker({ devInstance: true, startupTimeoutMs: 15_000, env: { OPENSCOUT_CORE_AGENTS: "" } });
-    const ask = (requestId: string, isolate: boolean) => broker.postJson<{ targetAgentId: string; accepted: boolean; flight: { id: string; invocationId: string } }>(
+    const ask = (requestId: string, isolate: boolean) => broker.postJson<{ targetAgentId: string; accepted: boolean; flight: { id: string; invocationId: string }; machine?: unknown }>(
       harness.baseUrl, "/v1/deliver", {
         requestId,
         target: { kind: "project_path", projectPath: project },
         execution: { harness: "claude", session: "new", placement: "background" },
         invocationMetadata: isolate ? { askWorkspace: "new_worktree" } : {},
         intent: "consult", ensureAwake: false, body: isolate ? "Edit the fixture." : "Read the fixture.",
-      },
+      }, { "x-scout-include": "machine" },
     );
     const shared = await ask("read-workspace", false);
     expect(shared.accepted).toBe(true);
+    // The answer says how the machine it landed on is, though this agent is brand new.
+    expect(shared.machine).toMatchObject({ nodeId: harness.nodeId, local: true, state: { cpu: { cores: expect.any(Number) } } });
+    expect(await broker.getJson(harness.baseUrl, "/v1/mesh/node-state")).toMatchObject({ machine: { cpu: { cores: expect.any(Number) } } });
+    expect(await broker.getJson(harness.baseUrl, `/v1/mesh/node-state?agentId=${shared.targetAgentId}`)).not.toHaveProperty("machine");
     expect(existsSync(join(project, ".scout-worktrees"))).toBe(false);
 
     const isolated = await ask("write-workspace", true);

@@ -11,7 +11,9 @@
  * output, endpoint addresses, panes and working directories. Enough to see
  * what a machine is doing; not enough to mirror its registry or read its
  * traffic. Summaries are truncated, and every list is capped with the true
- * total reported alongside.
+ * total reported alongside. The host's own load, memory, disk and heavy agent
+ * work are added at the route, under the same rule: a tool name and a project,
+ * never a command line.
  *
  * A peer that predates this route refuses it — 404 where the route is simply
  * absent, 403 where a deny-by-default route matrix rejects a name it does not
@@ -19,7 +21,7 @@
  * render it as such rather than as an idle machine with zero agents.
  */
 
-import type { AgentEndpoint, FlightRecord, ScoutNodeBuild } from "@openscout/protocol";
+import type { AgentEndpoint, FlightRecord, HostMachineState, ScoutNodeBuild } from "@openscout/protocol";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { projectHomeAgents } from "./broker-home-service.js";
 import { isWorkingFlightState } from "./broker-local-invocation-helpers.js";
@@ -148,6 +150,13 @@ export type MeshNodeStateReport = {
     truncated: boolean;
     items: MeshNodeStateProject[];
   };
+  /**
+   * Load, memory, disk and heavy agent work on this host. Heavy work names a
+   * tool and a declared repo, never arguments or a working directory.
+   * Absent on scoped reads and from peers older than this field, which means
+   * "unknown", never "idle".
+   */
+  machine?: HostMachineState;
 };
 
 export type MeshNodeStateDeps = {

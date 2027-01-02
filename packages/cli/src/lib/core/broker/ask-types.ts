@@ -167,6 +167,8 @@ export type ScoutAskReceipt = {
   workerInterrupted?: boolean;
   recording?: "recorded";
   workPageUnavailable?: true;
+  /** Present when the machine this landed on is short of CPU, memory or disk. */
+  machine?: import("../../machine-context.ts").AskMachineNote;
   notificationStatus?: "not_requested" | "requested_unconfirmed";
   completion?: ScoutCompletionState & { invocationId: string; flightId: string };
   parentCompletion?: { flightId: string; revision: number };
