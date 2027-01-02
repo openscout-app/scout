@@ -260,10 +260,11 @@ function commonParentDir(paths: string[]): string | null {
 
 function isLiftableBuiltinAsk(rule: string, policy: ContinuationPolicyFile): boolean {
   if (!BUILTIN_ASK_SET.has(rule)) return false;
-  // Never suggest lifting an ask rule that the operator explicitly pinned on a project grant.
+  // Never suggest lifting an ask rule that the operator explicitly pinned on a project.
   for (const grant of policy.grants) {
     if (grant.scope === "project" && grant.permissions?.ask?.includes(rule)) return false;
   }
+  if (Object.values(policy.projectRules ?? {}).some((lists) => lists.ask?.includes(rule))) return false;
   return true;
 }
 
@@ -299,7 +300,7 @@ function simulateCandidateAllow(
     if (!call) continue;
     const resolved = resolveContinuationGrant(simPolicy, { herdrSession: "", paneId: "", cwd: call.root, foregroundCwd: call.root });
     const mode: PermissionMode = resolved.level === "ask" ? "default" : "auto";
-    const scopes = [candidateScope, ...continuationPermissionScopes(simPolicy, resolved.source, mode, call.root)];
+    const scopes = [candidateScope, ...continuationPermissionScopes(simPolicy, resolved.source, mode, call.root, call)];
 
     const evaluate = (subject: PermissionCall) => matchPermissionRules(scopes, subject);
     let decided = evaluate(call);

@@ -30,7 +30,9 @@ describe("hook allow-cache policy eligibility & generation state", () => {
     expect(isFastPathEligiblePolicy({ allowModel: false, grants: [] })).toBe(true);
     expect(isFastPathEligiblePolicy({ allowModel: false, grants: [{ scope: "project", path: "/tmp/p", level: "workspace" }] })).toBe(false);
     expect(isFastPathEligiblePolicy({ allowModel: false, grants: [], defaultMode: "auto" })).toBe(false);
-    expect(isFastPathEligiblePolicy({ allowModel: false, grants: [], projectAllows: { "/tmp/p": ["Bash(ls:*)"] } })).toBe(false);
+    for (const list of ["allow", "ask", "deny"]) {
+      expect(isFastPathEligiblePolicy({ allowModel: false, grants: [], projectRules: { "/tmp/p": { [list]: ["Bash(ls:*)"] } } })).toBe(false);
+    }
     expect(isFastPathEligiblePolicy({ allowModel: false, grants: [], permissions: { deny: ["Bash(rm:*)"] } })).toBe(false);
   });
 

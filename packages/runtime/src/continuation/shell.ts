@@ -294,6 +294,9 @@ export function agentConfigTarget(path: string, cwd: string, policyPath?: string
   }
   if (name === ".mcp.json" || name === "mcp.json") return name;
   const git = parts.lastIndexOf(".git");
+  // A worktree's `.git` file and the repository's record of it decide whose grants and rules apply there.
+  if (git >= 0 && git + 1 === parts.length) return ".git";
+  if (git >= 0 && parts[git + 1] === "worktrees") return ".git/worktrees";
   if (git >= 0 && (parts[git + 1] === "hooks" || (parts[git + 1] === "config" && git + 2 === parts.length))) return `.git/${parts[git + 1]}`;
   if (/^(?:\.?venv|env|virtualenv)$/.test(parts[parts.length - 3] ?? "") && parts[parts.length - 2] === "bin") return "a virtualenv interpreter";
   if (/^\.(?:zshrc|zshenv|zprofile|zlogin|zlogout|bashrc|bash_profile|bash_login|bash_logout|profile|kshrc|tcshrc|cshrc|inputrc)$/.test(name)) return `~/${name}`;

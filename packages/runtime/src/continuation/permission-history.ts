@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { CollaborationRecord } from "@openscout/protocol";
 import { decideNativeToolSupervisor, guardedCall } from "../permission-supervisor.js";
-import { loadContinuationPolicy, type ContinuationPolicyFile } from "./grants.js";
+import { loadContinuationPolicy, projectRuleRoot, type ContinuationPolicyFile } from "./grants.js";
 import { parsePermissionRule, permissionToolName } from "./rules.js";
 import { appendPermissionRule, PermissionRuleError, readPermissionLog, type PermissionRecordRow } from "./permission-log.js";
 import { redactSecrets } from "./redact.js";
@@ -42,16 +42,25 @@ function ruleCandidates(native: Record<string, unknown>, row: PermissionRecordRo
   const value = typeof target === "string" ? target : null;
   const call = { tool, command: tool === "Bash" ? value : null, path: ["Read", "Edit", "Write"].includes(tool) ? value : null };
   if (guardedCall(call, project)) return [];
-  const root = resolve(project);
-  const existing = policy.projectAllows?.[root] ?? [];
+  const root = projectRuleRoot(project);
+  // Try each alternative independently. An overlapping allow already saved for
+  // this project must not mask another effective choice from the same menu.
+  const others = Object.fromEntries(Object.entries(policy.projectRules ?? {}).map(([folder, lists]) => [folder, { ...lists, allow: [] }]));
   return [...new Set(offered)].filter(rule => {
-    // Try each alternative independently. An overlapping allow already saved in
-    // this project must not mask another effective choice from the same menu.
-    const preview = { ...policy, projectAllows: { ...policy.projectAllows, [root]: [rule, ...existing] } };
-    const verdict = decideNativeToolSupervisor({ projectRoot: root, toolName: tool, toolInput: { command: call.command, path: call.path, url: value } }, preview);
+    const preview = { ...policy, projectRules: { ...others, [root]: { ...others[root], allow: [rule] } } };
+    const verdict = decideNativeToolSupervisor({ projectRoot: resolve(project), toolName: tool, toolInput: { command: call.command, path: call.path, url: value } }, preview);
     return verdict.act === "continue" && verdict.rule === rule && verdict.list === "allow"
       && verdict.ruleScope === `project:${root}` && !verdict.overrides?.length;
   });
+}
+
+/** The allow rules already kept for a project: its own, its repository's, and those on its grant. */
+function savedProjectAllows(policy: ContinuationPolicyFile, project: string): Set<string> {
+  const folders = new Set([resolve(project), projectRuleRoot(project)]);
+  return new Set([
+    ...Object.entries(policy.projectRules ?? {}).flatMap(([folder, lists]) => folders.has(folder) ? lists.allow ?? [] : []),
+    ...policy.grants.flatMap(grant => grant.scope === "project" && folders.has(grant.path) ? grant.permissions?.allow ?? [] : []),
+  ]);
 }
 
 /** Start with this host's audit, then join the recorded choices and settled answer by request ID. */
@@ -82,7 +91,8 @@ export function permissionHistory(files: Files, lookup: Lookup, id?: string, aft
       ? record.answer! : row.outcome === "sent" && row.answer && labels.has(row.answer) ? row.answer : null;
     const title = redactSecrets(typeof display.command === "string" ? display.command : typeof display.target === "string" ? display.target : row.command || record?.summary || row.tool || "Permission request");
     const rules = ruleCandidates(native, row, project, choices, policy);
-    const savedRules = rules.filter(rule => (project && policy.projectAllows?.[resolve(project)]?.includes(rule)) || policy.grants.some(grant => grant.scope === "project" && grant.path === project && grant.permissions?.allow?.includes(rule)));
+    const saved = rules.length && project ? savedProjectAllows(policy, project) : new Set<string>();
+    const savedRules = rules.filter(rule => saved.has(rule));
     result.push({ id: row.requestId, at: row.at, title, project, version, choices, answer,
       outcome: answer ? (row.via === "watcher" ? "Watcher decision" : "Answered") : row.outcome === "failed" ? "Delivery unconfirmed" : "Closed without a confirmed choice",
       rules, savedRules });
@@ -99,6 +109,6 @@ export function saveHistoricalRule(input: { id: string; project: string; version
     throw new PermissionRuleError("This saved request or rule changed. Reopen its history before saving.");
   }
   if (source.savedRules.includes(input.rule)) return { added: false };
-  const { added } = appendPermissionRule({ list: "allow", rule: input.rule, project: input.project, preserveGrant: true }, files.policyPath, files.auditPath);
+  const { added } = appendPermissionRule({ list: "allow", rule: input.rule, project: input.project }, files.policyPath, files.auditPath);
   return { added };
 }
