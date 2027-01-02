@@ -1820,7 +1820,7 @@ describe("SQLiteControlPlaneStore", () => {
     }
   });
 
-  test("round-trips deliveries and delivery attempts through the Drizzle proof path", () => {
+  test("round-trips deliveries and delivery attempts", () => {
     const store = createStore();
 
     try {
