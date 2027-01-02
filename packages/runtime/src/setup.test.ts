@@ -816,4 +816,18 @@ describe("setup inventory", () => {
     expect(gitignore).toContain(".openscout/*.local.*");
     expect(gitignore).toContain(".openscout/view.json");
   });
+
+  test("switching defaultHarness to grok normalizes stale foreign defaultTransport to grok_acp while preserving explicit tmux", async () => {
+    const home = join(tmpdir(), `openscout-grok-settings-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    testDirectories.add(home);
+    process.env.HOME = home;
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(home, "Library", "Application Support", "OpenScout");
+
+    const updated = await writeOpenScoutSettings({ agents: { defaultHarness: "grok" } });
+    expect(updated.agents.defaultHarness).toBe("grok");
+    expect(updated.agents.defaultTransport).toBe("grok_acp");
+
+    const explicitTmux = await writeOpenScoutSettings({ agents: { defaultHarness: "grok", defaultTransport: "tmux" } });
+    expect(explicitTmux.agents.defaultTransport).toBe("tmux");
+  });
 });

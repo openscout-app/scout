@@ -5375,12 +5375,14 @@ async function structuredTargetForRecord(
   }
   if (isLazyAcpTransport(transport)) {
     const launchArgs = record.launchArgs ?? [];
+    const sameHarness = endpoint.harness === harness;
     // A card keeps the model and effort it was configured with as launch arguments.
     return { harness, transport, settings: {
-      model: endpointMetadataString(endpoint, "model")
-        ?? readLaunchModelForHarness(normalizeLocalAgentHarness(harness), launchArgs),
-      reasoningEffort: endpointMetadataString(endpoint, "reasoningEffort")
-        ?? readFlagValue(launchArgs, "--reasoning-effort") ?? readFlagValue(launchArgs, "--effort"),
+      model: readLaunchModelForHarness(normalizeLocalAgentHarness(harness), launchArgs)
+        ?? (sameHarness ? endpointMetadataString(endpoint, "model") : undefined),
+      reasoningEffort: readFlagValue(launchArgs, "--reasoning-effort")
+        ?? readFlagValue(launchArgs, "--effort")
+        ?? (sameHarness ? endpointMetadataString(endpoint, "reasoningEffort") : undefined),
     }, options: {
       ...endpointBootstrap(endpoint, record),
       sessionId: record.tmuxSession || endpoint.agentId,
@@ -5457,8 +5459,12 @@ async function invokeStructuredLocalTransport(
   target: StructuredLocalTarget,
 ): Promise<LocalAgentInvocationResult> {
   const { endpoint, invocation, hooks, definitionId } = turn;
-  const renderPrompt = (sessionId?: string | null) => endpointInvocationPrompt(endpoint, definitionId, invocation, sessionId);
-  const introduction = (id?: string | null) => automaticIntroduction(endpoint, invocation, endpoint.transport, id);
+  const targetHarness = target.harness ?? endpoint.harness;
+  const targetEndpoint: AgentEndpoint = endpoint.transport === target.transport && endpoint.harness === targetHarness
+    ? endpoint
+    : { ...endpoint, transport: target.transport, harness: targetHarness };
+  const renderPrompt = (sessionId?: string | null) => endpointInvocationPrompt(targetEndpoint, definitionId, invocation, sessionId);
+  const introduction = (id?: string | null) => automaticIntroduction(targetEndpoint, invocation, target.transport, id);
   // ACP harnesses report their native session id only when the turn returns.
   // Bind it to the endpoint as soon as the session exists, so a long or
   // interrupted turn can still be found by that id while it works.

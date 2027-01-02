@@ -66,6 +66,7 @@ export function endpointStronglyMatchesSession(endpoint: AgentEndpoint, sessionI
 /** The harness's own id for the session: the bound id first, then the one it was observed running. */
 export function harnessSessionIdFromMetadata(metadata: Record<string, unknown> | undefined): string | null {
   return metadataStringValue(metadata, "externalSessionId")
+    ?? metadataStringValue(metadata, "threadId")
     ?? metadataStringValue(metadata, "observedSessionId")
     ?? metadataStringValue(metadata, "nativeSessionId");
 }

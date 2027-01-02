@@ -1054,6 +1054,10 @@ function normalizeTransport(
     return grokAcp;
   }
 
+  if (harness === "grok") {
+    return value === "tmux" || (value === undefined && fallback === "tmux") ? "tmux" : grokAcp;
+  }
+
   if (harness === "kimi") {
     return "kimi_acp";
   }
@@ -1092,10 +1096,6 @@ function normalizeTransport(
       return "tmux";
     }
     return "claude_stream_json";
-  }
-
-  if (harness === "grok") {
-    return fallback === "tmux" ? "tmux" : grokAcp;
   }
 
   return fallback;
