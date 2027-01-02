@@ -1,4 +1,10 @@
-import { flightCompletion, isCollaborationTerminalState, type CollaborationRecord, type InvocationRequest } from "@openscout/protocol";
+import {
+  flightCompletion,
+  isCollaborationTerminalState,
+  workSwarmNodeOf,
+  type CollaborationRecord,
+  type InvocationRequest,
+} from "@openscout/protocol";
 import {
   AGENT_ACTIVITY_KEYS,
   ENDPOINT_ACTIVITY_KEYS,
@@ -37,7 +43,7 @@ export const BROKER_RECENCY_ENV_VARS = {
 export type BrokerRecencyPolicy = {
   /** Fast in-memory hot payload window (default 24h). */
   hotWindowMs: number;
-  /** Extended warm residency window for quiet active work (default 72h). */
+  /** Extended warm residency window for participant pinning on quiet active work (default 72h). */
   warmWindowMs: number;
 };
 
@@ -124,6 +130,21 @@ export function isActiveCollaborationWithinWarmWindow(
   if (record.kind === "work_item" && record.state === "working") return true;
   const ts = Math.max(normalizeEpochMs(record.updatedAt), normalizeEpochMs(record.createdAt));
   return !isAgedPastRecencyWindow(ts, recency.warmWindowMs, now);
+}
+
+/** Parent and prerequisite work-item ids that must remain resident with a retained record. */
+export function collaborationDependencyIds(record: CollaborationRecord): string[] {
+  const deps: string[] = [];
+  if (record.parentId) deps.push(record.parentId);
+  if (record.kind === "work_item") {
+    const node = workSwarmNodeOf(record);
+    if (node) {
+      for (const depId of node.needs) {
+        if (depId) deps.push(depId);
+      }
+    }
+  }
+  return deps;
 }
 
 function workParticipants(r: CollaborationRecord) {

@@ -111,19 +111,24 @@ type TrimResult = {
   durationMs: number; evicted: Record<string, number>; at: number; reason: string;
 };
 
+export type MemoryTrimRequestOptions = {
+  /** Gentle trim respects the hot recency window instead of clearing all terminal caches. */
+  gentle?: boolean;
+};
+
 export class MemoryTrim {
   last?: TrimResult;
   private running = false;
 
-  constructor(private rotate: () => Record<string, number>, private shrink: () => void) {}
+  constructor(private rotate: (clearTerminalCache?: boolean) => Record<string, number>, private shrink: () => void) {}
 
-  run(reason: string): TrimResult | undefined {
+  run(reason: string, options: MemoryTrimRequestOptions = {}): TrimResult | undefined {
     if (this.running || (this.last && Date.now() - this.last.at < 60_000)) return;
     this.running = true;
     try {
       const start = performance.now();
       const before = memoryUsageMb();
-      const evicted = this.rotate();
+      const evicted = this.rotate(options.gentle !== true);
       this.shrink();
       if (typeof Bun !== "undefined") Bun.gc?.(true);
       const after = memoryUsageMb();
@@ -135,11 +140,15 @@ export class MemoryTrim {
     } finally { this.running = false; }
   }
 
-  request(unixListener: boolean, context?: import("./portable-types.js").RuntimeRequestTransportContext) {
+  request(
+    unixListener: boolean,
+    context?: import("./portable-types.js").RuntimeRequestTransportContext,
+    options: MemoryTrimRequestOptions = {},
+  ) {
     if (!unixListener || context?.transport !== "unix-socket" || !context.operator || context.peer) {
       return { status: 403, body: { error: "local_admin_required" } };
     }
-    const result = this.run("local-admin");
+    const result = this.run(options.gentle ? "pressure-trim" : "local-admin", options);
     return result ? { status: 200, body: result } : { status: 429, body: { error: "trim_cooldown" } };
   }
 }

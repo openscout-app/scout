@@ -594,6 +594,7 @@ const collections = new WeakMap<object, IndexedRecords<Row, Row>>();
 class IndexedRecords<T extends Row, I extends Row> {
   readonly index: Record<string, I> = Object.create(null);
   readonly hot = new Map<string, T>();
+  readonly activityAt = new Map<string, number>();
   byNaturalKey?: Map<string, string[]>;
   endpointGroups?: { ownerId: Map<string, string[]>; agentId: Map<string, string[]> };
   readonly view: Record<string, T>;
@@ -610,6 +611,7 @@ class IndexedRecords<T extends Row, I extends Row> {
         this.byNaturalKey = undefined;
         this.endpointGroups = undefined;
         this.hot.delete(String(key));
+        this.activityAt.delete(String(key));
         return Reflect.deleteProperty(target, key);
       },
     }) as unknown as Record<string, T>;
@@ -639,33 +641,6 @@ class IndexedRecords<T extends Row, I extends Row> {
     const missing = [...ids].filter(id => !this.hot.has(id) && Object.hasOwn(this.index, id));
     for (const row of this.records(missing)) this.hot.set(row.id, row);
   }
-
-  /** Fetch a record fresh from durable storage without promoting it into hot memory. */
-  fetchFresh(id: string): T | undefined {
-    return this.hot.get(id) ?? this.read([id]).get(id);
-  }
-
-  /** Fetch multiple records fresh from durable storage without promoting them into hot memory. */
-  fetchFreshMany(ids: Iterable<string>): Map<string, T> {
-    const out = new Map<string, T>();
-    const cold: string[] = [];
-    for (const id of ids) {
-      const cached = this.hot.get(id);
-      if (cached) out.set(id, cached);
-      else cold.push(id);
-    }
-    for (let i = 0; i < cold.length; i += 256) {
-      for (const [id, row] of this.read(cold.slice(i, i + 256))) {
-        out.set(id, row);
-      }
-    }
-    return out;
-  }
-}
-
-export function fetchFreshRegistryRecord<T extends Row>(view: Record<string, T>, id: string): T | undefined {
-  const indexed = collections.get(view);
-  return indexed ? (indexed.fetchFresh(id) as T | undefined) : view[id];
 }
 
 export function* registryValues<T extends Row>(view: Record<string, T>, ids = Object.keys(view)): Generator<T> {

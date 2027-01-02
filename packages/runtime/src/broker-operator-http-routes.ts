@@ -519,7 +519,14 @@ export async function handleOperatorDecisionRoute(ctx: BrokerRouteContext): Prom
       json(response, 403, { error: "local_admin_required" });
       return true;
     }
-    const { status, body } = deps.memoryTrim.request(deps.isUnixRequest?.(request) === true, request.transportContext);
+    const trimMode = typeof request.headers["x-openscout-trim-mode"] === "string"
+      ? request.headers["x-openscout-trim-mode"].trim().toLowerCase()
+      : undefined;
+    const { status, body } = deps.memoryTrim.request(
+      deps.isUnixRequest?.(request) === true,
+      request.transportContext,
+      trimMode === "gentle" ? { gentle: true } : undefined,
+    );
     json(response, status, body);
     return true;
   }
