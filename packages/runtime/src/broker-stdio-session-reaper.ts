@@ -1,7 +1,7 @@
 import type { AgentEndpoint } from "@openscout/protocol";
 
 import { activeFlightForAgent, isOneOffReaperEndpoint, lastSessionActivity } from "./broker-cardless-session-reaper.js";
-import type { RuntimeRegistrySnapshot } from "./registry.js";
+import { matchingEndpoints, registryValues, type RuntimeRegistrySnapshot } from "./registry.js";
 
 export const DEFAULT_MAX_IDLE_WORKERS = 4;
 
@@ -25,11 +25,17 @@ export function planIdleWorkerSleeps(workers: IdleWorker[], maxIdleWorkers: numb
   });
 }
 
+/** The part of stdioReaperEndpoint that an index row can answer. */
+function localStdioTransport(endpoint: Pick<AgentEndpoint, "nodeId" | "transport">, nodeId: string): boolean {
+  return endpoint.nodeId === nodeId
+    && (endpoint.transport === "codex_app_server" || endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc"
+      || endpoint.transport.endsWith("_acp"));
+}
+
 export function stdioReaperEndpoint(endpoint: AgentEndpoint, nodeId: string): boolean {
-  if (endpoint.nodeId !== nodeId || endpoint.pane || endpoint.metadata?.placement === "attached"
-    || endpoint.metadata?.placement === "foreground" || endpoint.metadata?.codexConnection === "attach") return false;
-  return endpoint.transport === "codex_app_server" || endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc"
-    || endpoint.transport.endsWith("_acp");
+  return localStdioTransport(endpoint, nodeId)
+    && !endpoint.pane && endpoint.metadata?.placement !== "attached"
+    && endpoint.metadata?.placement !== "foreground" && endpoint.metadata?.codexConnection !== "attach";
 }
 
 export async function idleStdioWorkers(input: {
@@ -48,7 +54,9 @@ export async function idleStdioWorkers(input: {
   const snapshot = input.snapshot();
   const workers = new Map<string, IdleWorker>();
   const aliases = new Map<string, AgentEndpoint[]>();
-  for (const endpoint of Object.values(snapshot.endpoints)) {
+  // Read every page before the first await, so the loop sees one version of the registry.
+  const candidates = [...matchingEndpoints(snapshot.endpoints, (endpoint) => localStdioTransport(endpoint, input.nodeId))];
+  for (const endpoint of candidates) {
     if (!stdioReaperEndpoint(endpoint, input.nodeId)) continue;
     const owner = await input.owner(endpoint);
     if (!owner) continue;
@@ -72,10 +80,7 @@ export async function idleStdioWorkers(input: {
           });
         });
         if (slept && input.onSlept) {
-          const current = input.snapshot();
-          const currentRecords = records
-            .map((record) => current.endpoints[record.id])
-            .filter((record): record is AgentEndpoint => Boolean(record));
+          const currentRecords = [...registryValues(input.snapshot().endpoints, records.map((record) => record.id))];
           if (currentRecords.length > 0) await input.onSlept(currentRecords);
         }
         return slept;

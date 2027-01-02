@@ -9,6 +9,7 @@ import {
   clearEndpointFailureMetadata,
   endpointStateAfterSuccessfulSessionWarmup,
 } from "./local-agents.js";
+import { endpointCandidates } from "./registry.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { ManagedLocalSessionTransport } from "./broker-managed-session-helpers.js";
 import type { BrokerManagedSessionService } from "./broker-managed-session-service.js";
@@ -139,9 +140,8 @@ export class BrokerManagedSessionHttpService {
     const snapshot = this.deps.runtimeSnapshot();
     const endpoint = input.endpointId?.trim()
       ? snapshot.endpoints[input.endpointId.trim()]
-      : Object.values(snapshot.endpoints).find((candidate) => (
-        candidate.agentId === input.agentId?.trim()
-        && candidate.nodeId === this.deps.nodeId
+      : endpointCandidates(snapshot.endpoints, { agentId: input.agentId?.trim() ?? "" }).find((candidate) => (
+        candidate.nodeId === this.deps.nodeId
         && isManagedLocalSessionTransport(candidate.transport)
         && candidate.state !== "offline"
       ));

@@ -289,6 +289,11 @@ export function queryRuntimeIdentitySnapshot(
   });
 }
 
+/** Every agent and nothing else. Spreading the view would fault cold agents one at a time. */
+function queryRuntimeAgentsSnapshot(snapshot: Pick<RuntimeRegistrySnapshot, "agents">): RuntimeRegistrySnapshot {
+  return createRuntimeRegistrySnapshot({ agents: recordById(registryValues(snapshot.agents)) });
+}
+
 function currentOrRecentEndpoint(endpoint: AgentEndpoint, since: number): boolean {
   return endpoint.metadata?.staleLocalRegistration !== true
     && (endpoint.state !== "offline" || recordTimestamp(endpoint) >= since);
@@ -308,11 +313,7 @@ export function queryRuntimeRegistrySnapshot(
   snapshot: RuntimeRegistrySnapshot,
   query: RuntimeRegistrySnapshotQuery = {},
 ): RuntimeRegistrySnapshot {
-  if (query.scope === "agents") {
-    return createRuntimeRegistrySnapshot({
-      agents: { ...snapshot.agents },
-    });
-  }
+  if (query.scope === "agents") return queryRuntimeAgentsSnapshot(snapshot);
   if (query.scope === "identity") {
     return queryRuntimeIdentitySnapshot(snapshot);
   }
@@ -415,11 +416,11 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
 
   const actorIds = new Set<string>();
   const agentIds = new Set<string>();
-  const currentEndpointAgentIds = new Set(
-    Object.values(snapshot.endpoints)
-      .filter((endpoint) => currentOrRecentEndpoint(endpoint, cutoff))
-      .map((endpoint) => endpoint.agentId),
-  );
+  const currentEndpoints = [...matchingEndpoints(snapshot.endpoints,
+    (endpoint) => endpoint.metadata?.staleLocalRegistration !== true)]
+    .filter((endpoint) => currentOrRecentEndpoint(endpoint, cutoff));
+  const currentEndpointAgentIds = new Set(currentEndpoints.map((endpoint) => endpoint.agentId));
+  const identities = actorDirectory(snapshot.actors);
   for (const conversation of conversations) {
     const keepWholeRoster = !conversationScoped
       || conversation.kind === "direct"
@@ -428,7 +429,7 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
       if (
         keepWholeRoster
         || index < 32
-        || snapshot.actors[participantId]?.kind === "person"
+        || identities[participantId]?.kind === "person"
         || currentEndpointAgentIds.has(participantId)
       ) {
         actorIds.add(participantId);
@@ -459,11 +460,8 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
     if (Object.hasOwn(snapshot.agents, actorId)) agentIds.add(actorId);
   }
 
-  const endpoints = [...registryValues(snapshot.endpoints)]
-    .filter((endpoint) =>
-      currentOrRecentEndpoint(endpoint, cutoff)
-      && (!conversationScoped || agentIds.has(endpoint.agentId) || actorIds.has(endpoint.agentId))
-    );
+  const endpoints = currentEndpoints
+    .filter((endpoint) => !conversationScoped || agentIds.has(endpoint.agentId) || actorIds.has(endpoint.agentId));
   for (const endpoint of endpoints) agentIds.add(endpoint.agentId);
   for (const agentId of agentIds) actorIds.add(agentId);
 
@@ -495,7 +493,7 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
 }
 
 export async function queryRuntimeRegistrySnapshotAsync(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegistrySnapshotQuery={},options?:{signal?:AbortSignal}):Promise<RuntimeRegistrySnapshot>{
- if(query.scope==='agents')return createRuntimeRegistrySnapshot({agents:{...snapshot.agents}});
+ if(query.scope==='agents')return queryRuntimeAgentsSnapshot(snapshot);
  if(query.scope==='identity')return queryRuntimeIdentitySnapshot(snapshot);
  const since=finiteTimestamp(query.since),conversationScoped=query.scope==='conversations';if(since===null&&!conversationScoped)return snapshot;
  const cutoff=since??0,messageConversationIds=new Set<string>(),messageActorIds=new Set<string>();
@@ -538,19 +536,21 @@ function activityIndex(metadata: Record<string, unknown> | undefined, keys: read
 
 // Deliberately whitelist scalars. In particular never keep a reference to the
 // enclosing metadata, which can carry profiles, transcripts and prompts.
+// A predicate that runs on an index row must find every field it reads here:
+// an omitted field reads as unset, so an archived row would look active.
 function identityIndex({ id, kind, displayName, handle, createdAt, metadata }: RuntimeActorIdentity) {
   return { id, kind, displayName, handle, createdAt, metadataHandle: scalar(metadata?.handle) };
 }
 
 function agentIndex(agent: RuntimeAgentDefinition) {
-  const { id, handle, displayName, createdAt, definitionId, homeNodeId, authorityNodeId, ownerId,
+  const { id, handle, displayName, definitionId, homeNodeId, authorityNodeId, ownerId,
     selector, defaultSelector, workspaceQualifier, nodeQualifier, metadata: m } = agent;
   const lifecycle = m?.cardLifecycle as { kind?: unknown } | undefined;
-  return { id, handle, displayName, createdAt, definitionId, homeNodeId, authorityNodeId, ownerId,
+  return { id, handle, displayName, ...recordTimes(agent), definitionId, homeNodeId, authorityNodeId, ownerId,
     selector, defaultSelector, workspaceQualifier, nodeQualifier, metadata: {
       ...activityIndex(m, AGENT_ACTIVITY_KEYS),
+      ...fieldStatusIndex(m),
       project: scalar(m?.project), staleMeshRegistration: m?.staleMeshRegistration === true,
-      staleLocalRegistration: m?.staleLocalRegistration === true, retiredFromFleet: m?.retiredFromFleet === true,
       managedByScout: m?.managedByScout === true,
       definitionId: scalar(m?.definitionId), projectRoot: scalar(m?.projectRoot),
       cwd: scalar(m?.cwd), workspaceRoot: scalar(m?.workspaceRoot),
@@ -562,12 +562,31 @@ function agentIndex(agent: RuntimeAgentDefinition) {
 
 function scalar(value: unknown) { return typeof value === "string" ? value : undefined; }
 
+/** What isAgentOnActiveField and isEndpointOnActiveField read from metadata. */
+function fieldStatusIndex(metadata: Record<string, unknown> | undefined) {
+  const { inactiveAt, archivedAt } = metadata ?? {};
+  return {
+    staleLocalRegistration: metadata?.staleLocalRegistration === true,
+    retiredFromFleet: metadata?.retiredFromFleet === true,
+    inactiveAt: typeof inactiveAt === "number" ? inactiveAt : undefined,
+    archivedAt: typeof archivedAt === "number" ? archivedAt : undefined,
+  };
+}
+
+/** Stored rows can carry these beside the declared fields; residency ages rows by them. */
+function recordTimes(row: object) {
+  const { createdAt, updatedAt } = row as { createdAt?: number; updatedAt?: number };
+  return { createdAt, updatedAt };
+}
+
 function routingIndex(e: AgentEndpoint) {
   const { id, state, agentId, nodeId, sessionId, transport, harness } = e;
   const surface = e.metadata?.terminalSurface as { sessionName?: unknown } | undefined;
   return { id, state, agentId, nodeId, sessionId, transport, harness, cwd: e.cwd, projectRoot: e.projectRoot,
+    ...recordTimes(e),
     metadata: {
       ...activityIndex(e.metadata, ENDPOINT_ACTIVITY_KEYS),
+      ...fieldStatusIndex(e.metadata),
       projectRoot: scalar(e.metadata?.projectRoot),
       model: scalar(e.metadata?.model), managedByScout: e.metadata?.managedByScout === true,
       ownerId: scalar(e.metadata?.ownerId), source: scalar(e.metadata?.source),
@@ -663,6 +682,20 @@ export function actorDirectory(view: ActorTimes) {
 
 export function endpointDirectory(view: Record<string, AgentEndpoint>) {
   return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof routingIndex> | AgentEndpoint>;
+}
+
+export type EndpointIndexRow = ReturnType<typeof endpointDirectory>[string];
+
+/**
+ * Complete endpoints whose index row matches, in registry order. `match` sees
+ * only the fields routingIndex keeps, so test any other field on the result.
+ */
+export function matchingEndpoints(
+  view: Record<string, AgentEndpoint>,
+  match: (endpoint: EndpointIndexRow) => boolean,
+): Generator<AgentEndpoint> {
+  const directory = endpointDirectory(view);
+  return registryValues(view, Object.keys(directory).filter(id => match(directory[id]!)));
 }
 
 export type EndpointSelector = { id: string } | { ownerId: string } | { agentId: string };

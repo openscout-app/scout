@@ -1,6 +1,7 @@
 import { buildScoutReturnAddress, type ScoutAgentCard } from "@openscout/protocol";
 import { observedRuntimeForEndpoint } from "./broker-local-endpoint-resolver.js";
 import { isCardlessSessionEndpoint, isFlatDispatchEndpoint } from "./broker-cardless-session.js";
+import { endpointCandidates } from "./registry.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
 function object(value: unknown): Record<string, unknown> {
@@ -15,8 +16,8 @@ function nonempty(value: unknown): string | undefined {
 export function sessionSenderProfile(snapshot: RuntimeSnapshot, actorId: string, nodeId?: string) {
   const actor = snapshot.actors[actorId];
   if (actor?.kind !== "session") return undefined;
-  const endpoints = Object.values(snapshot.endpoints).filter((endpoint) =>
-    endpoint.agentId === actorId && (!nodeId || endpoint.nodeId === nodeId)
+  const endpoints = endpointCandidates(snapshot.endpoints, { agentId: actorId }).filter((endpoint) =>
+    (!nodeId || endpoint.nodeId === nodeId)
     && isCardlessSessionEndpoint(endpoint) && !isFlatDispatchEndpoint(endpoint));
   if (endpoints.length !== 1) return undefined;
   const endpoint = endpoints[0]!;

@@ -2,6 +2,7 @@ import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { POST_LIMITS, type AgentEndpoint, type ScoutPost, type ScoutShow } from "@openscout/protocol";
+import { endpointCandidates, matchingEndpoints } from "./registry.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { json, readRequestBody, senderUnverified } from "./broker-http-helpers.js";
@@ -41,14 +42,15 @@ export class CallerMismatchError extends Error {
 export function resolveCallerSession(snapshot: Pick<RuntimeSnapshot, "endpoints">, caller: PostCaller, prefix: "show" | "post"): { sessionId?: string; harness?: string; endpoint?: AgentEndpoint } {
   const sessionId = caller.metadata?.sessionId?.trim() || undefined;
   const harness = caller.metadata?.harness?.trim() || undefined;
-  const all = Object.values(snapshot.endpoints);
-  const own = all.filter(e => e.agentId === caller.actorId);
+  const own = endpointCandidates(snapshot.endpoints, { agentId: caller.actorId });
   let endpoint: AgentEndpoint | undefined;
   if (sessionId) {
     endpoint = own.find(e => endpointStronglyMatchesSession(e, sessionId));
     if (!endpoint) {
-      const other = all.find(e => e.agentId !== caller.actorId && endpointStronglyMatchesSession(e, sessionId, harness as AgentEndpoint["harness"] | undefined));
-      if (other) throw new CallerMismatchError(`${prefix}_session_mismatch_check_caller`, `session ${sessionId} belongs to ${other.agentId}, not ${caller.actorId}; check OPENSCOUT_AGENT`);
+      for (const other of matchingEndpoints(snapshot.endpoints, e => e.agentId !== caller.actorId && (!harness || e.harness === harness))) {
+        if (!endpointStronglyMatchesSession(other, sessionId)) continue;
+        throw new CallerMismatchError(`${prefix}_session_mismatch_check_caller`, `session ${sessionId} belongs to ${other.agentId}, not ${caller.actorId}; check OPENSCOUT_AGENT`);
+      }
     }
   } else if (own.length === 1) endpoint = own[0];
   if (endpoint && harness && endpoint.harness !== harness) {
@@ -115,12 +117,8 @@ export async function listPosts(deps: PostHttpDeps, since: number, limit: number
   const authorName = deps.createAuthorName ? deps.createAuthorName() : deps.authorName;
   let endpointsByAgentId: Map<string, AgentEndpoint[]> | undefined;
   if (authorName) {
-    const snapshot = deps.snapshot();
     endpointsByAgentId = new Map<string, AgentEndpoint[]>();
-    for (const id in snapshot.endpoints) {
-      if (!Object.hasOwn(snapshot.endpoints, id)) continue;
-      const endpoint = snapshot.endpoints[id]!;
-      if (!showAgentIds.has(endpoint.agentId)) continue;
+    for (const endpoint of matchingEndpoints(deps.snapshot().endpoints, e => showAgentIds.has(e.agentId))) {
       const list = endpointsByAgentId.get(endpoint.agentId);
       if (list) list.push(endpoint);
       else endpointsByAgentId.set(endpoint.agentId, [endpoint]);
