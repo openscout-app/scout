@@ -504,7 +504,7 @@ describe("local agent lifecycle", () => {
     expect((await readRelayAgentOverrides())[agentId]?.inactiveAt).toBeUndefined();
   });
 
-  test("starts a new Grok local agent with tmux as the default transport", async () => {
+  test("starts a new Grok local agent with grok_acp as the default transport", async () => {
     const home = useIsolatedOpenScoutHome();
     const workspaceRoot = join(home, "dev");
     const projectRoot = join(workspaceRoot, "gamma");
@@ -524,14 +524,13 @@ describe("local agent lifecycle", () => {
     expect(status).toMatchObject({
       definitionId: "gamma-grok",
       harness: "grok",
-      transport: "tmux",
-      isOnline: false,
+      transport: "grok_acp",
     });
     expect(override?.runtime).toMatchObject({
       harness: "grok",
-      transport: "tmux",
+      transport: "grok_acp",
     });
-    expect(override?.harnessProfiles?.grok?.transport).toBe("tmux");
+    expect(override?.harnessProfiles?.grok?.transport).toBe("grok_acp");
     expect(override?.harnessProfiles?.grok?.launchArgs).toEqual([
       "--allowedTools",
       expect.stringContaining("mcp__scout__ask"),

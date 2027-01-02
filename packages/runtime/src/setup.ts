@@ -1048,8 +1048,10 @@ function normalizeTransport(
     return "opencode_acp";
   }
 
+  const grokAcp: RelayRuntimeTransport = "grok_acp";
+
   if (harness === "grok-acp") {
-    return "grok_acp";
+    return grokAcp;
   }
 
   if (harness === "kimi") {
@@ -1072,7 +1074,7 @@ function normalizeTransport(
     return "pi_rpc";
   }
 
-  if (value === "grok_acp" || value === "kimi_acp" || value === "cursor_acp" || value === "opencode_acp" || value === "antigravity_acp" || value === "devin_acp") {
+  if (value === grokAcp || value === "kimi_acp" || value === "cursor_acp" || value === "opencode_acp" || value === "antigravity_acp" || value === "devin_acp") {
     return value;
   }
 
@@ -1092,7 +1094,11 @@ function normalizeTransport(
     return "claude_stream_json";
   }
 
-  return harness === "grok" ? "tmux" : fallback;
+  if (harness === "grok") {
+    return fallback === "tmux" ? "tmux" : grokAcp;
+  }
+
+  return fallback;
 }
 
 function normalizeHarnessProfile(
