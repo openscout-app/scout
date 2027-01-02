@@ -24,6 +24,8 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
   if (command === "prompt") return false;
   // Editing personal files, reading catalogs and previewing a run never dispatch work.
   if (command === "skills" || (command === "run" && args.includes("--dry-run"))) return false;
+  // A restart could end the session a play continues. Preview, run and status use the runtime as it is.
+  if (command === "play") return false;
   // The work cutover reads the stores directly; restarting the broker would move the snapshot it inspects.
   if (command === "work" && args[0] === "cutover") return false;
   // The Linux updater owns the stop/migrate/restart sequence, including inactive services.

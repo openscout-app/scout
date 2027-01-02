@@ -161,6 +161,7 @@ Agents get the same through MCP: `session_search`, `session_radar`,
 | Start work in a project | `scout ask --project . --harness codex "<request>"` |
 | Start work by crew role | `scout ask --role worker "<request>"` |
 | Run a multi-agent Scout Swarm | `scout work --swarm --mode panel --workers codex,claude "<brief>"` |
+| Ask several sessions one saved question | `scout play <file.md>` |
 | Answer a task | `scout reply --ref <task> "<answer>"` |
 | Add context to unfinished work | `scout ask --ref <task> "<context>"` |
 | Find a past conversation ("where did we discuss X?") | `scout search query "<topic>"` |
@@ -365,6 +366,7 @@ and the [release guide](./docs/releases.md).
 
 - [Quickstart](./docs/quickstart.md)
 - [Scout Swarms and Scout Boards](./docs/swarms.md)
+- [Plays](./docs/plays.md)
 - [Crew roles](./docs/crew.md)
 - [MCP Apps and ADE plugins](./docs/mcp-apps.md) and [Plugins catalog](./plugins/README.md)
 - [Hosted MCP setup](https://openscout.app/mcp) for remote clients

@@ -135,6 +135,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "wait", summary: "Wait for a task by invocation, flight, message, or ref" },
   { name: "flight", summary: "Follow an existing task" },
   { name: "work", summary: "Run multi-agent swarms (panel, relay, bakeoff, pool, sweep) and lifecycles" },
+  { name: "play", summary: "Run a saved collaboration from a Markdown file: preview, run, compare" },
   { name: "work-retry", summary: "Retry a failed run in a fresh session with an idempotent attempt" },
   { name: "agent", summary: "Start, stop, list, restart local agents and manage agent cards" },
   { name: "worktree", summary: "List every linked worktree, and retire the clean, merged ones" },
