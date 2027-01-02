@@ -407,7 +407,7 @@ test("Codex keeps lean handoffs while the directory exposes only the local revie
       const optional = [
         "query", "ask", "reply", "wait", "execute",
         "task_handoff", "scout_handoff_snapshot", "scout_handoff_act",
-        "view", "scout_view_snapshot", "decision_read", "scout_decisions_snapshot",
+        "view", "scout_view_snapshot", "scout_events_wait", "decision_read", "scout_decisions_snapshot",
       ];
       for (const name of optional) expect(names.includes(name)).toBe(!directory);
       expect(names).toEqual(directory ? daily.filter(name => !optional.includes(name)) : daily);

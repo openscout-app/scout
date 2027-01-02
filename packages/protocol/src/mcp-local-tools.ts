@@ -20,6 +20,7 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
   "scout_handoff_snapshot",
   "scout_handoff_act",
   "scout_view_snapshot",
+  "scout_events_wait",
 ] as const;
 
 // Coordination, messaging, rooms, sessions, providers, and hub tools for local

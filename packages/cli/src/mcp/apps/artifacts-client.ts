@@ -45,6 +45,7 @@ import {
   type DecisionCardRecord,
 } from "./permission-card.ts";
 import { reviewPermission } from "./permission-review.ts";
+import { createLiveSync } from "./live-sync.ts";
 import { openCardLink, workLink } from "./work-link.ts";
 
 /** Most rows a pane lists before it says how many more there are. */
@@ -666,40 +667,41 @@ document.addEventListener("keydown", (event) => {
 addEventListener("resize", () => {
   if (measure(card) !== surface) card.render();
 });
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
-let pollCount = 0;
-
-function schedulePoll(): void {
-  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
-  if (document.hidden || !card.can("tools")) return;
-  const delay = store.hasActiveWork() ? 4_000 : 15_000;
-  pollTimer = setTimeout(async () => {
-    pollTimer = null;
-    if (document.hidden || !card.can("tools")) return;
+const liveSync = createLiveSync(card, {
+  fallbackDelayMs: () => (store.hasActiveWork() ? 8_000 : 20_000),
+  onDirty: async (dirty) => {
     const active = store.state.activeTab;
-    pollCount += 1;
+    if (dirty.includes(active)) {
+      await store.load(active, { silent: true });
+      if (active === "overview" && store.state.overview.selectedFlightId) {
+        await store.load("tail", { silent: true });
+      }
+    }
+    if (active !== "overview" && dirty.includes("overview")) {
+      await store.load("overview", { silent: true });
+    }
+  },
+  onFallbackTick: async () => {
+    const active = store.state.activeTab;
     await store.load(active, { silent: true });
     if (active === "overview" && store.state.overview.selectedFlightId) {
       await store.load("tail", { silent: true });
-    } else if (active !== "overview" && pollCount % 2 === 0) {
-      await store.load("overview", { silent: true });
     }
-    schedulePoll();
-  }, delay);
-}
+  },
+});
 
-// A pane left open catches up when the reader comes back to it, and polls live while visible.
+// A pane left open catches up on broker SSE events while visible and pauses when hidden.
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    liveSync.pause();
   } else {
-    void store.load(store.state.activeTab, { silent: true }).finally(schedulePoll);
+    void store.load(store.state.activeTab, { silent: true }).finally(() => liveSync.start());
   }
 });
 
 card.start({
   result: (result: CallToolResult) => {
     store.hydrateInitialResult(result);
-    schedulePoll();
+    liveSync.start();
   },
 });

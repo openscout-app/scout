@@ -25,6 +25,7 @@ import type { WorkLedger } from "./apps/ledger-row.ts";
 import { compactTarget, isUsageEvent, ledgerTitle, toLedgerRow } from "./apps/ledger.ts";
 import { deferred, lazyCall } from "./lazy.ts";
 import { registerScoutViewTools } from "./apps/view-tool.ts";
+import type { ScoutEventsWaitInput, ScoutEventsWaitResult } from "./apps/events-wait.ts";
 import type { DownscaledImage } from "./image-downscale.ts";
 import type { ScoutCheckpointReviewRecord } from "./checkpoint-review.ts";
 
@@ -519,6 +520,7 @@ export interface ScoutMcpAppsDependencies {
   readPlan?: (rootWorkId: string) => Promise<WorkSwarmStatusResponse>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
   reviewPermission?: (target: { sessionId?: string; flightId?: string; requestId?: string }) => Promise<boolean>;
+  waitForEvents?: (input: ScoutEventsWaitInput, signal?: AbortSignal) => Promise<ScoutEventsWaitResult>;
   openCardPage?: (path: string, origin: string) => Promise<boolean>;
   readCoordinationWork?: (input: WorkQuery) => Promise<CoordinationWorkPage>;
   readWorkSnapshot?: (input: {
@@ -1513,6 +1515,29 @@ export function registerScoutMcpApps(
           },
         ],
         structuredContent: fallbackSnapshot as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
+    "scout_events_wait",
+    {
+      title: "Wait for Scout Lifecycle Events (App)",
+      description: "App-only long-poll over the local broker SSE stream; wakes cards immediately when flights, permissions, board tasks, radar sessions, or messages change.",
+      inputSchema: z.object({
+        afterSeq: z.number().int().min(0).optional(),
+        timeoutMs: z.number().int().min(1_000).max(25_000).optional(),
+      }).strict(),
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async (input, extra) => {
+      const result: ScoutEventsWaitResult = deps.waitForEvents
+        ? await deps.waitForEvents(input, extra?.signal).catch(() => ({ seq: input.afterSeq ?? 0, dirty: [], live: false, timedOut: false }))
+        : { seq: input.afterSeq ?? 0, dirty: [], live: false, timedOut: false };
+      return {
+        content: [{ type: "text" as const, text: result.dirty.length ? `Dirty: ${result.dirty.join(", ")}` : result.timedOut ? "No changes." : "Events offline." }],
+        structuredContent: result as unknown as Record<string, unknown>,
       };
     },
   );

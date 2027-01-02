@@ -954,6 +954,66 @@ function createPermissionCardController(card, callbacks) {
 		}
 	};
 }
+function createLiveSync(card, options) {
+	let active = false;
+	let running = false;
+	let afterSeq;
+	let fallbackTimer = null;
+	function clearFallback() {
+		if (fallbackTimer) {
+			clearTimeout(fallbackTimer);
+			fallbackTimer = null;
+		}
+	}
+	function scheduleFallback() {
+		clearFallback();
+		if (!active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+		fallbackTimer = setTimeout(async () => {
+			fallbackTimer = null;
+			if (!active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+			await options.onFallbackTick();
+			loop();
+		}, options.fallbackDelayMs());
+	}
+	async function loop() {
+		if (running || !active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+		running = true;
+		clearFallback();
+		try {
+			while (active && !document.hidden && card.can("tools") && !options.shouldPause?.()) {
+				const res = await card.call({
+					name: "scout_events_wait",
+					arguments: { ...afterSeq !== undefined ? { afterSeq } : {}, timeoutMs: 20000 }
+				});
+				const sc = res.structuredContent ?? {};
+				if (typeof sc.seq === "number" && Number.isFinite(sc.seq))
+					afterSeq = sc.seq;
+				if (res.isError || sc.live === false) {
+					scheduleFallback();
+					return;
+				}
+				const dirty = Array.isArray(sc.dirty) ? sc.dirty.filter((s) => typeof s === "string") : [];
+				if (dirty.length > 0 && active && !document.hidden) {
+					await options.onDirty(dirty);
+				}
+			}
+		} catch {
+			scheduleFallback();
+		} finally {
+			running = false;
+		}
+	}
+	return {
+		start() {
+			active = true;
+			loop();
+		},
+		pause() {
+			active = false;
+			clearFallback();
+		}
+	};
+}
 var views = null;
 var failure = null;
 var card = new Card("Decision", draw);
@@ -1013,6 +1073,23 @@ document.addEventListener("click", (event) => {
 		event.stopPropagation();
 	}
 });
+var liveSync = createLiveSync(card, {
+	fallbackDelayMs: () => views?.some(isOpenDecisionRecord) ? 8000 : 20000,
+	onDirty: async (dirty) => {
+		if (dirty.includes("decisions") || dirty.includes("overview"))
+			await refreshSnapshot();
+	},
+	onFallbackTick: async () => {
+		if (views?.some(isOpenDecisionRecord))
+			await refreshSnapshot();
+	}
+});
+document.addEventListener("visibilitychange", () => {
+	if (document.hidden)
+		liveSync.pause();
+	else
+		refreshSnapshot().finally(() => liveSync.start());
+});
 card.start({
 	result: (result) => {
 		if (result.isError) {
@@ -1023,6 +1100,7 @@ card.start({
 			views = Array.isArray(sc.decisions) ? sc.decisions : sc.decision ? [sc.decision] : [];
 		}
 		paint();
+		liveSync.start();
 	}
 });</script>
 </body>

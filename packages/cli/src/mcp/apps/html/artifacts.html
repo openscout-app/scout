@@ -1494,6 +1494,66 @@ function createPermissionCardController(card, callbacks) {
 		}
 	};
 }
+function createLiveSync(card, options) {
+	let active = false;
+	let running = false;
+	let afterSeq;
+	let fallbackTimer = null;
+	function clearFallback() {
+		if (fallbackTimer) {
+			clearTimeout(fallbackTimer);
+			fallbackTimer = null;
+		}
+	}
+	function scheduleFallback() {
+		clearFallback();
+		if (!active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+		fallbackTimer = setTimeout(async () => {
+			fallbackTimer = null;
+			if (!active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+			await options.onFallbackTick();
+			loop();
+		}, options.fallbackDelayMs());
+	}
+	async function loop() {
+		if (running || !active || document.hidden || !card.can("tools") || options.shouldPause?.()) return;
+		running = true;
+		clearFallback();
+		try {
+			while (active && !document.hidden && card.can("tools") && !options.shouldPause?.()) {
+				const res = await card.call({
+					name: "scout_events_wait",
+					arguments: { ...afterSeq !== undefined ? { afterSeq } : {}, timeoutMs: 20000 }
+				});
+				const sc = res.structuredContent ?? {};
+				if (typeof sc.seq === "number" && Number.isFinite(sc.seq))
+					afterSeq = sc.seq;
+				if (res.isError || sc.live === false) {
+					scheduleFallback();
+					return;
+				}
+				const dirty = Array.isArray(sc.dirty) ? sc.dirty.filter((s) => typeof s === "string") : [];
+				if (dirty.length > 0 && active && !document.hidden) {
+					await options.onDirty(dirty);
+				}
+			}
+		} catch {
+			scheduleFallback();
+		} finally {
+			running = false;
+		}
+	}
+	return {
+		start() {
+			active = true;
+			loop();
+		},
+		pause() {
+			active = false;
+			clearFallback();
+		}
+	};
+}
 var PANE_CAP = 15;
 var surface = "inline";
 var cardHeight = 0;
@@ -1996,43 +2056,39 @@ addEventListener("resize", () => {
 	if (measure(card) !== surface)
 		card.render();
 });
-var pollTimer = null;
-var pollCount = 0;
-function schedulePoll() {
-	if (pollTimer) {
-		clearTimeout(pollTimer);
-		pollTimer = null;
-	}
-	if (document.hidden || !card.can("tools")) return;
-	const delay = store.hasActiveWork() ? 4000 : 15000;
-	pollTimer = setTimeout(async () => {
-		pollTimer = null;
-		if (document.hidden || !card.can("tools")) return;
+var liveSync = createLiveSync(card, {
+	fallbackDelayMs: () => store.hasActiveWork() ? 8000 : 20000,
+	onDirty: async (dirty) => {
 		const active = store.state.activeTab;
-		pollCount += 1;
+		if (dirty.includes(active)) {
+			await store.load(active, { silent: true });
+			if (active === "overview" && store.state.overview.selectedFlightId) {
+				await store.load("tail", { silent: true });
+			}
+		}
+		if (active !== "overview" && dirty.includes("overview")) {
+			await store.load("overview", { silent: true });
+		}
+	},
+	onFallbackTick: async () => {
+		const active = store.state.activeTab;
 		await store.load(active, { silent: true });
 		if (active === "overview" && store.state.overview.selectedFlightId) {
 			await store.load("tail", { silent: true });
-		} else if (active !== "overview" && pollCount % 2 === 0) {
-			await store.load("overview", { silent: true });
 		}
-		schedulePoll();
-	}, delay);
-}
+	}
+});
 document.addEventListener("visibilitychange", () => {
 	if (document.hidden) {
-		if (pollTimer) {
-			clearTimeout(pollTimer);
-			pollTimer = null;
-		}
+		liveSync.pause();
 	} else {
-		store.load(store.state.activeTab, { silent: true }).finally(schedulePoll);
+		store.load(store.state.activeTab, { silent: true }).finally(() => liveSync.start());
 	}
 });
 card.start({
 	result: (result) => {
 		store.hydrateInitialResult(result);
-		schedulePoll();
+		liveSync.start();
 	}
 });</script>
 </body>
