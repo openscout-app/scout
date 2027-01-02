@@ -967,6 +967,24 @@ function makePreview(body: string): string {
   return collapsed.length <= SPINE_DEFAULT_PREVIEW_CHARS ? collapsed : collapsed.slice(0, SPINE_DEFAULT_PREVIEW_CHARS);
 }
 
+/** Health of Spine commits. `failing` clears on the next commit that changes the store. */
+export type SpineWriteStatus =
+  | { state: "ok" }
+  | { state: "failing"; since: number; lastFailedAt: number; failures: number; code: string | null; error: string };
+
+// Primary SQLite result codes for a store that cannot take writes: READONLY,
+// IOERR, CORRUPT, FULL, CANTOPEN, NOTADB. A refused command, a constraint or
+// lock contention says nothing about the store.
+const STORAGE_WRITE_FAILURE_RESULTS = new Set([8, 10, 11, 13, 14, 26]);
+
+function isStorageWriteFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  // Bun reports the SQLite result as `errno`, Node as `errcode`; the low byte is the primary code.
+  const { errno, errcode } = error as { errno?: unknown; errcode?: unknown };
+  const result = typeof errcode === "number" ? errcode : errno;
+  return typeof result === "number" && result > 0 && STORAGE_WRITE_FAILURE_RESULTS.has(result & 0xff);
+}
+
 /**
  * Single serialized synchronous SQLite writer for the Spine Hard Kernel.
  * Every write runs inside BEGIN IMMEDIATE ... COMMIT with zero async, network, or subprocess I/O.
@@ -984,6 +1002,7 @@ export class SpineWriter {
   private deliveryRetentionCursor: { after: { updatedAt: number; id: string } | null; restartAt: number } = { after: null, restartAt: 0 };
   private receiptCompactionCursor: { after: SpineReceiptCompactionCursor | null; restartAt: number } = { after: null, restartAt: 0 };
   private bodyCompactionCursor: { after: SpineBodyCompactionCursor | null; restartAt: number } = { after: null, restartAt: 0 };
+  private writeFailure: Extract<SpineWriteStatus, { state: "failing" }> | null = null;
   private closed = false;
   private readonly flightListeners = new Set<(invocationId: string) => void>();
 
@@ -1041,6 +1060,11 @@ export class SpineWriter {
 
   head(): SpineHead {
     return readSpineHead(this.db);
+  }
+
+  /** Whether commits land. Reads memory only, so health can ask on every probe. */
+  writeStatus(): SpineWriteStatus {
+    return this.writeFailure ? { ...this.writeFailure } : { state: "ok" };
   }
 
   getJournalSyncJson(): string | null {
@@ -1700,15 +1724,42 @@ export class SpineWriter {
   }
 
   private inImmediateTx<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE;");
+    // Read only while failing: a commit that changed nothing proves nothing.
+    const changesBefore = this.writeFailure ? this.totalChanges() : null;
+    let value: T;
     try {
-      const value = fn();
-      this.db.exec("COMMIT;");
-      return value;
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        value = fn();
+        this.db.exec("COMMIT;");
+      } catch (error) {
+        try { this.db.exec("ROLLBACK;"); } catch {}
+        throw error;
+      }
     } catch (error) {
-      try { this.db.exec("ROLLBACK;"); } catch {}
+      this.noteWriteFailure(error);
       throw error;
     }
+    if (changesBefore !== null && this.totalChanges() > changesBefore) this.writeFailure = null;
+    return value;
+  }
+
+  private totalChanges(): number {
+    return this.db.query<{ n: number }>("SELECT total_changes() AS n").get()?.n ?? 0;
+  }
+
+  private noteWriteFailure(error: unknown): void {
+    if (!isStorageWriteFailure(error)) return;
+    const now = Date.now();
+    const code = (error as { code?: unknown }).code;
+    this.writeFailure = {
+      state: "failing",
+      since: this.writeFailure?.since ?? now,
+      lastFailedAt: now,
+      failures: (this.writeFailure?.failures ?? 0) + 1,
+      code: typeof code === "string" ? code : null,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 
   private upsert(table: string, pkCols: readonly string[], row: Record<string, string | number | null>): void {

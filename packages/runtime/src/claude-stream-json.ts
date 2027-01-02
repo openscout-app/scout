@@ -81,8 +81,12 @@ function stripResumeArgs(args: readonly string[]): string[] {
   return clean;
 }
 
+// Resolve the prompt after the worker chooses its conversation, including
+// when a missing resume target forces a fresh start.
+type ClaudePrompt = string | ((sessionId: string | null) => string);
+
 type InvocationOptions = SessionRequestOptions & {
-  prompt: string;
+  prompt: ClaudePrompt;
   timeoutMs?: number;
   onNativeSession?: (sessionId: string) => void | Promise<void>;
 };
@@ -998,7 +1002,7 @@ class ClaudeStreamJsonSession {
   }
 
   async invoke(
-    prompt: string,
+    prompt: ClaudePrompt,
     timeoutMs?: number,
     onNativeSession?: (sessionId: string) => void | Promise<void>,
   ): Promise<ClaudeResult> {
@@ -1006,7 +1010,7 @@ class ClaudeStreamJsonSession {
   }
 
   private async invokeWithRetry(
-    prompt: string,
+    prompt: ClaudePrompt,
     timeoutMs: number | undefined,
     allowStaleResumeRetry: boolean,
     onNativeSession?: (sessionId: string) => void | Promise<void>,
@@ -1016,7 +1020,8 @@ class ClaudeStreamJsonSession {
       .catch(() => undefined)
       .then(async () => {
         await this.ensureReadyForTurn();
-        return this.startTurn(prompt, onNativeSession);
+        const sessionId = this.claudeSessionId ?? this.options.nativeSession?.id ?? null;
+        return this.startTurn(typeof prompt === "function" ? prompt(sessionId) : prompt, onNativeSession);
       });
     this.turnQueue = queuedTurn.then(
       (turn) => turn.outputPromise.then(() => undefined, () => undefined),
@@ -1285,7 +1290,7 @@ class ClaudeStreamJsonSession {
       "--input-format", "stream-json",
       "--output-format", "stream-json",
       "--include-partial-messages",
-      "--append-system-prompt", this.options.systemPrompt,
+      ...(this.options.systemPrompt ? ["--append-system-prompt", this.options.systemPrompt] : []),
       ...(this.options.nativeSession || interrupted ? stripResumeArgs(this.options.launchArgs ?? []) : this.options.launchArgs ?? []),
       ...claudeStreamJsonResumeArgs(this.claudeSessionId, this.options.nativeSession, claudeNativeSessionExists),
     ];
@@ -1492,9 +1497,10 @@ export async function ensureClaudeStreamJsonAgentOnline(options: SessionRequestO
 }
 
 export async function invokeClaudeStreamJsonAgent(options: InvocationOptions): Promise<ClaudeResult> {
-  const session = getOrCreateSession(options);
-  session.update(options);
-  return session.invoke(options.prompt, options.timeoutMs, options.onNativeSession);
+  const { prompt, timeoutMs, onNativeSession, ...sessionOptions } = options;
+  const session = getOrCreateSession(sessionOptions);
+  session.update(sessionOptions);
+  return session.invoke(prompt, timeoutMs, onNativeSession);
 }
 
 export async function interruptClaudeStreamJsonAgent(options: InterruptOptions): Promise<void> {
@@ -1567,7 +1573,7 @@ export async function connectClaudeDeck(options: SessionRequestOptions): Promise
 }
 
 /** Native conflict guard and accepted-start boundary; never queues a Deck turn. */
-export async function startClaudeDeckTurn(options: InvocationOptions, signal?: AbortSignal): Promise<{ output: Promise<string>; sessionId: string | null }> {
+export async function startClaudeDeckTurn(options: SessionRequestOptions & { prompt: string }, signal?: AbortSignal): Promise<{ output: Promise<string>; sessionId: string | null }> {
   const session = getOrCreateSession(options);
   session.update(options);
   return session.startDeck(options.prompt, signal);

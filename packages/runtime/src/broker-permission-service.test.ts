@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { assertValidCollaborationRecord, projectFlightRecord, type FlightRecord, type InvocationRequest, type QuestionRecord } from "@openscout/protocol";
-import { BrokerPermissionService, PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, isDeputyEligiblePermission, permissionAnswerVia, type DeputyConsultationInput, type DeputyPermissionDecision, type PermissionDecisionLog, type PermissionReattachment } from "./broker-permission-service.js";
+import { assertValidCollaborationRecord, createScoutExecutionResolution, projectFlightRecord, type FlightRecord, type InvocationRequest, type QuestionRecord } from "@openscout/protocol";
+import { BrokerPermissionService, findActivePermissionInvocation, PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, isDeputyEligiblePermission, permissionAnswerVia, type DeputyConsultationInput, type DeputyPermissionDecision, type PermissionDecisionLog, type PermissionReattachment } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, withManagedPermissionContext } from "./managed-permission.js";
 import { parseTmuxPermission, tmuxPermissionPrompt, waitForTmuxPermission } from "./tmux-permission.js";
 import { waitForReadyComposer } from "./local-agents.js";
@@ -1050,7 +1050,40 @@ describe("the decision record", () => {
     expect(timeoutAnswers).toEqual(["once"]);
   });
 
-  test("native raise links an active flight via invocationForSession, parks it with blocker detail, and resumes on decide or withdraw", async () => {
+  const dispatch = {
+    sessionId: "scout-session", nodeId: "node", harness: "claude", transport: "claude_stream_json",
+    executionResolution: createScoutExecutionResolution({ sessionId: "claude-live-1", resolved: { harness: "claude" } }),
+    startedAt: 1, lastAcknowledgedAt: 2,
+  };
+  const active: FlightRecord = {
+    id: "flt-live", invocationId: "inv-live", requesterId: "operator", targetAgentId: "worker",
+    state: "running", metadata: { sessionTrace: [dispatch] },
+  };
+  const match = (flights: FlightRecord[], sessionId: string, harness?: string) =>
+    findActivePermissionInvocation(sessionId, harness, {
+      nodeId: "node",
+      snapshot: { flights: Object.fromEntries(flights.map(f => [f.id, f])), endpoints: {} },
+      current: id => flights.find(f => f.invocationId === id),
+      invocation: () => ({ conversationId: "chn-live" }),
+    });
+
+  test("native prompt identity needs one current dispatch on this host and harness", () => {
+    const local = (changes: Partial<typeof dispatch> & { endedAt?: number }) =>
+      ({ ...active, metadata: { sessionTrace: [{ ...dispatch, ...changes }] } });
+    const resolve = (...flights: FlightRecord[]) => match(flights, "claude-live-1", "claude");
+    expect(match([active], dispatch.sessionId, "claude")?.flightId).toBe(active.id);
+    expect(resolve(local({ nodeId: "another-host" }))).toBeNull();
+    expect(resolve(local({ endedAt: 3 }))).toBeNull();
+    expect(match([active], "claude-live-1", "codex")).toBeNull();
+    expect(resolve({ ...active, state: "completed" })).toBeNull();
+    expect(resolve(active, { ...active, id: "other", invocationId: "another-invocation" })).toBeNull();
+    const later = { ...dispatch, sessionId: "next", executionResolution: { ...dispatch.executionResolution, sessionId: "new-native" }, startedAt: 3 };
+    expect(resolve({ ...active, metadata: { sessionTrace: [dispatch, later] } })).toBeNull();
+    expect(resolve({ ...active, id: "replacement", metadata: { sessionTrace: [later] } }, active)).toBeNull();
+    expect(resolve({ ...active, metadata: { dispatchAck: { ...dispatch, acknowledgedAt: 2 } } })?.flightId).toBe(active.id);
+  });
+
+  test("a native Claude hook parks the task launched under Scout's session ID and resumes on decide or withdraw", async () => {
     const records = new Map<string, QuestionRecord>();
     const transitions: Array<{ invocationId: string; state: "waiting" | "running"; requestId: string | null; detail?: unknown }> = [];
     let seqId = 0;
@@ -1061,10 +1094,8 @@ describe("the decision record", () => {
       record: async (record) => { assertValidCollaborationRecord(record); records.set(record.id, record); },
       read: (id) => records.get(id),
       requests: () => [...records.values()],
-      flight: () => ({ id: "flt-live", state: "running" } as FlightRecord),
-      invocationForSession: (sessionId) => sessionId === "claude-live-1"
-        ? { invocationId: "inv-live", flightId: "flt-live", conversationId: "chn-live" }
-        : null,
+      flight: () => active,
+      invocationForSession: (sessionId, harness) => match([active], sessionId, harness),
       localInvocation: () => true,
       reattach: async () => ({ sessionOpen: false }),
       transition: async (invocationId, state, requestId, detail) => {

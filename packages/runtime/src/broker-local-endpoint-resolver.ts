@@ -29,6 +29,7 @@ import {
   clearEndpointFailureMetadata,
   type LocalAgentBinding,
 } from "./local-agents.js";
+import { preserveSessionIntroduction } from "./local-agents/agent-records.js";
 import type { InPlaceProbe } from "./in-place/deliver.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
@@ -403,10 +404,11 @@ export class BrokerLocalEndpointResolver {
 
     // An agent bound to the operator's own live session is reachable only
     // there. Never spawn a replacement when that process is gone.
-    const attachedLive = this.options.runtime.endpointsForAgent(invocation.targetAgentId, {
+    const localEndpoints = this.options.runtime.endpointsForAgent(invocation.targetAgentId, {
       nodeId: this.options.nodeId,
       includeOffline: true,
-    }).find(endpoint => (endpoint.state !== "offline" || endpoint.transport === "rex") && isAttachedLiveTerminalEndpoint(endpoint));
+    });
+    const attachedLive = localEndpoints.find(endpoint => (endpoint.state !== "offline" || endpoint.transport === "rex") && isAttachedLiveTerminalEndpoint(endpoint));
     if (attachedLive) {
       throw new Error(
         `live ${attachedLive.harness} session in ${describeAttachedLiveTerminal(attachedLive)} is no longer running; `
@@ -435,8 +437,10 @@ export class BrokerLocalEndpointResolver {
       await this.options.upsertActor(binding.actor);
     }
     await this.options.upsertAgent(binding.agent);
-    await this.options.persistEndpoint(binding.endpoint);
-    return binding.endpoint;
+    const previous = localEndpoints.find(candidate => candidate.id === binding.endpoint.id);
+    const endpoint = preserveSessionIntroduction(previous, binding.endpoint);
+    await this.options.persistEndpoint(endpoint);
+    return endpoint;
   }
 
   /**

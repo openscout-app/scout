@@ -65,6 +65,14 @@ export function respondSpineSnapshot(
     const items = conversationId ? all.filter((m) => m?.conversationId === conversationId) : all;
     return Response.json({ items, hasMore: false });
   }
+  if (path === "/v1/messages") {
+    const conversationId = url.searchParams.get("conversationId");
+    const since = Number(url.searchParams.get("since") ?? 0);
+    const items = (Object.values(snapshot.messages ?? {}) as Array<Record<string, any>>)
+      .filter((m) => (!conversationId || m?.conversationId === conversationId) && m?.createdAt >= since)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    return Response.json(items.slice(-Math.min(Number(url.searchParams.get("limit") ?? 100), 500)));
+  }
   if (path.startsWith("/v1/invocation/")) {
     const id = decodeURIComponent(path.slice("/v1/invocation/".length));
     const invocation = snapshot.invocations?.[id];
@@ -82,6 +90,8 @@ export function respondSpineSnapshot(
     let items = Object.values(snapshot.flights ?? {}) as Array<Record<string, any>>;
     if (invocationId) items = items.filter((f) => f?.invocationId === invocationId);
     if (targetActorId) items = items.filter((f) => f?.targetAgentId === targetActorId);
+    const state = url.searchParams.get("state");
+    if (state) items = items.filter((f) => f?.state === state);
     return Response.json({ items, hasMore: false });
   }
   return null;

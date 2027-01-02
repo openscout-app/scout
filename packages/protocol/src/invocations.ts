@@ -526,6 +526,7 @@ export function flightSessionTrace(
     ...(dispatchAck.transport ? { transport: dispatchAck.transport } : {}),
     ...(dispatchAck.strategy ? { strategy: dispatchAck.strategy } : {}),
     ...(dispatchAck.placement ? { placement: dispatchAck.placement } : {}),
+    ...(dispatchAck.executionResolution ? { executionResolution: dispatchAck.executionResolution } : {}),
     startedAt: dispatchAck.acknowledgedAt,
     lastAcknowledgedAt: dispatchAck.acknowledgedAt,
   }];

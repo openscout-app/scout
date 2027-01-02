@@ -62,6 +62,8 @@ function open(phase: Phase, n: number) {
 
   put({ op: "actor.put", record: { id: "worker", kind: "agent", displayName: "Worker" } });
   for (let i = 0; i < n; i++) {
+    store.recordScoutDispatch({ id: "d" + i, kind: "unknown", askedLabel: "worker",
+      detail: "not visible", candidates: [], dispatchedAt: START + i, dispatcherNodeId: "local" });
     put({ op: "conversation.put", record: { id: "c" + i, title: "Chat " + i, kind: "direct", visibility: "private",
       shareMode: "local", authorityNodeId: "local", createdAt: tick() } });
     put({ op: "member.put", record: { conversationId: "c" + i, actorId: "operator", readSeq: 0, lastReadAt: 0 } });
@@ -188,6 +190,32 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     if (!stores.has(n)) stores.set(n, open(phase, n));
     return stores.get(n)!;
   };
+
+  test("two auxiliary readers share one bounded observation per 15 seconds", () => {
+    compare(`auxiliary heads (${phase})`, n => {
+      const { reads, advance } = at(n);
+      const timers = spyOn(globalThis, "setInterval");
+      const clients = [0, 1].map(() => Object.assign(new EventEmitter(), {
+        writeHead() {}, write() { return true; }, end() {},
+      }));
+      try {
+        for (const client of clients) reads.handle({ transportContext: { transport: "loopback", operator: true },
+          headers: {} } as never, client as never, new URL("http://localhost/v1/coordination/head?live=auxiliary"));
+        expect(timers).toHaveBeenCalledTimes(1);
+        const [sample, ms] = timers.mock.calls[0]!;
+        expect(ms).toBe(15_000);
+        const idle = sampled(() => {
+          for (let sec = 15; sec <= 121; sec += 15) { advance(15_000); sample(); }
+        });
+        expect(idle.statements).toBeGreaterThanOrEqual(8);
+        expect(idle.rows).toBeLessThanOrEqual(8 * 4);
+        return idle;
+      } finally {
+        timers.mockRestore();
+        for (const client of clients) client.emit("close");
+      }
+    }, { statements: 8 * (phase === "spine" ? 4 : 2) });
+  }, 120_000);
 
   test("two idle readers cost less than one polling the head over 121 seconds", () => {
     compare(`live heads (${phase})`, n => {

@@ -23,6 +23,8 @@ export type MarkupScanOptions = {
   isKnown: (name: string) => boolean;
   /** Elements written as an opening tag alone (e.g. `<image name=… path=…>`). */
   openOnly?: ReadonlySet<string>;
+  /** Let an adapter exclude literal examples before looking for closing tags. */
+  ignore?: (name: string, at: number, placed: boolean) => boolean;
 };
 
 const OPEN_TAG = /<([a-zA-Z][\w.-]*)((?:\s[^<>]*?)?)\s*(\/?)>/g;
@@ -51,7 +53,7 @@ export function nextMarkupElement(text: string, from: number, options: MarkupSca
     // An unknown wrapper must start a line or follow the previous element;
     // a known one that closes is the harness's wherever it sits.
     const placed = atLineStart(text, match.index) || text.slice(from, match.index).trim() === "";
-    if (!known && !placed) continue;
+    if ((!known && !placed) || options.ignore?.(name, match.index, placed)) continue;
     const openEnd = match.index + match[0].length;
     const attrs = parseMarkupAttrs(match[2] ?? "");
     if (match[3] === "/") return { name, attrs, body: "", start: match.index, end: openEnd };

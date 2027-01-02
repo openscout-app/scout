@@ -51,6 +51,23 @@ export function markRoutingRegistryVersion(snapshot: RuntimeRegistrySnapshot, ve
   routingVersions.set(snapshot, version);
 }
 
+/** Title derivation uses endpoint identities and current work. A liveness
+ * refresh changes neither. Only the in-memory writer can version this join. */
+const sessionNameVersions = new WeakMap<object, number>();
+let nextNameVersion = 0;
+export function markSessionNamesChanged(snapshot: RuntimeRegistrySnapshot): void {
+  sessionNameVersions.set(snapshot, ++nextNameVersion);
+}
+export function sessionNameVersion(snapshot: Pick<RuntimeRegistrySnapshot, "endpoints" | "collaborationRecords">) {
+  return sessionNameVersions.get(snapshot);
+}
+
+export function sameSessionIdentity(a: AgentEndpoint | undefined, b: AgentEndpoint): boolean {
+  return !!a && a.agentId === b.agentId && a.nodeId === b.nodeId && a.harness === b.harness
+    && a.sessionId === b.sessionId && a.metadata?.nativeSessionId === b.metadata?.nativeSessionId
+    && a.metadata?.externalSessionId === b.metadata?.externalSessionId;
+}
+
 /** A synchronous resolver may index an unversioned caller's view for one call. */
 export function routingRegistryView(snapshot: RuntimeRegistrySnapshot): RuntimeRegistrySnapshot {
   if (routingVersions.has(snapshot)) return snapshot;

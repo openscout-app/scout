@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { TailReplayBuffer, type TailReplayCapture } from "./replay-buffer.js";
 import { TranscriptWatches } from "./transcript-files.js";
@@ -321,9 +322,7 @@ const knownTranscripts = new Map<string, DiscoveredTranscript>();
 const persistedObservedSessions = new Map<string, PersistedObservedSessionLifecycle>();
 const quietEventLastSeen = new Map<string, number>();
 let pollTimer: ReturnType<typeof setInterval> | null = null;
-let hotDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
-let shallowDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
-let deepDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
+let stopDiscoveryPasses: (() => void) | undefined;
 let discoveryInFlight: Promise<DiscoverySnapshot> | null = null;
 let lastDiscovery: DiscoverySnapshot | null = null;
 let readOnlyAllDiscoveryInFlight: Promise<DiscoverySnapshot> | null = null;
@@ -1699,7 +1698,7 @@ async function refreshDiscoveryPass(
       transcripts: allTranscripts.length,
     },
   };
-  installDiscovery(snapshot);
+  installDiscovery(snapshot, scope === "hot" && cachedProcesses.length > 0);
   return snapshot;
 }
 
@@ -1723,27 +1722,71 @@ function scheduleDiscovery(
   void runDiscovery(scope, options).catch(() => {});
 }
 
+const discoveryLevels = ["hot", "shallow", "deep"] as const;
+type DiscoveryLevel = typeof discoveryLevels[number];
+type DiscoveryClock = {
+  now(): number;
+  after(ms: number, wake: () => Promise<void>): () => void;
+};
+const monotonic: DiscoveryClock = {
+  now: () => performance.now(),
+  after(ms, wake) {
+    const timer = setTimeout(() => { void wake(); }, ms);
+    return () => clearTimeout(timer);
+  },
+};
+
+/**
+ * One wakeup for the next due pass. A deeper scan covers the lighter
+ * work due at the same time. A request already in progress can return a
+ * narrower scope, so credit the pass actually completed. A failed pass
+ * waits for its next deadline rather than retrying in a tight loop.
+ */
+function scheduleDiscoveryPasses(
+  periods: Record<DiscoveryLevel, number>,
+  run: (level: DiscoveryLevel) => Promise<TailDiscoveryScope>,
+  clock: DiscoveryClock = monotonic,
+): () => void {
+  const started = clock.now();
+  const jobs = discoveryLevels.map(level => ({ level, period: periods[level], due: started + periods[level] }));
+  let cancel: (() => void) | undefined;
+  let stopped = false;
+  function arm() {
+    const next = Math.min(...jobs.map(job => job.due));
+    cancel = clock.after(Math.max(0, Math.ceil(next - clock.now())), wake);
+  }
+  async function wake() {
+    if (stopped) return;
+    cancel = undefined;
+    const now = clock.now();
+    const due = jobs.filter(job => job.due <= now).at(-1);
+    if (due) {
+      let completed: TailDiscoveryScope = due.level;
+      try { completed = await run(due.level); } catch { /* wait for the next scheduled attempt */ }
+      if (stopped) return;
+      const end = clock.now();
+      for (const job of jobs) {
+        if (job.due <= end) job.due += (Math.floor((end - job.due) / job.period) + 1) * job.period;
+        if (job.level === completed) break;
+      }
+    }
+    arm();
+  }
+  arm();
+  return () => { stopped = true; cancel?.(); };
+}
+
 function ensureLoopRunning(): void {
   if (!pollTimer) {
     pollTimer = setInterval(() => {
       void pumpWatchersForCurrentDemand();
     }, TAIL_POLL_INTERVAL_MS);
   }
-  if (!hotDiscoveryTimer) {
-    hotDiscoveryTimer = setInterval(() => {
-      void runDiscovery("hot", { pruneMissing: false }).catch(() => {});
-    }, HOT_DISCOVERY_INTERVAL_MS);
-  }
-  if (!shallowDiscoveryTimer) {
-    shallowDiscoveryTimer = setInterval(() => {
-      void runDiscovery("shallow", { pruneMissing: true }).catch(() => {});
-    }, SHALLOW_DISCOVERY_INTERVAL_MS);
-  }
-  if (!deepDiscoveryTimer) {
-    deepDiscoveryTimer = setInterval(() => {
-      void runDiscovery("deep", { pruneMissing: true }).catch(() => {});
-    }, DEEP_DISCOVERY_INTERVAL_MS);
-  }
+  stopDiscoveryPasses ??= scheduleDiscoveryPasses({
+    hot: HOT_DISCOVERY_INTERVAL_MS,
+    shallow: SHALLOW_DISCOVERY_INTERVAL_MS,
+    deep: DEEP_DISCOVERY_INTERVAL_MS,
+  }, async scope => (await runDiscovery(scope)).readStatus?.scope ?? scope);
 }
 
 function stopLoopIfIdle(): void {
@@ -1756,18 +1799,8 @@ function stopLoopIfIdle(): void {
     clearInterval(pollTimer);
     pollTimer = null;
   }
-  if (hotDiscoveryTimer) {
-    clearInterval(hotDiscoveryTimer);
-    hotDiscoveryTimer = null;
-  }
-  if (shallowDiscoveryTimer) {
-    clearInterval(shallowDiscoveryTimer);
-    shallowDiscoveryTimer = null;
-  }
-  if (deepDiscoveryTimer) {
-    clearInterval(deepDiscoveryTimer);
-    deepDiscoveryTimer = null;
-  }
+  stopDiscoveryPasses?.();
+  stopDiscoveryPasses = undefined;
   for (const watcher of watchers.values()) detachWatcherFsWatch(watcher);
   watchers.clear();
   persistedObservedSessions.clear();
@@ -2149,6 +2182,7 @@ async function installWatcherForTest(input: {
 }
 
 export const __testing = {
+  scheduleDiscoveryPasses,
   redactTailEvent,
   installDiscovery,
   resetDiscovery: () => {
@@ -2626,8 +2660,24 @@ function transcriptMatchesSessionRef(
 let usageAliases: Map<string, DiscoveredTranscript> | null | undefined;
 let usageLookupSeen = false;
 
-function installDiscovery(snapshot: DiscoverySnapshot | null): void {
+let discoveryToken: string | null = null;
+let processesScannedAt = -Infinity;
+
+/** Report a fresh committed inventory, never an empty warmup, a previous
+ * generation or progress on a socket. Hot passes may reuse processes until
+ * the next shallow census. Do not let a stalled census appear healthy. */
+export function tailDiscoveryRevision(snapshot = lastDiscovery): string | null {
+  if (!snapshot || snapshot !== lastDiscovery || !snapshot.readStatus?.initialized) return null;
+  const now = Date.now();
+  if (now - snapshot.generatedAt > DISCOVERY_CACHE_MAX_AGE_MS
+      || now - processesScannedAt > SHALLOW_DISCOVERY_INTERVAL_MS) return null;
+  return discoveryToken;
+}
+
+function installDiscovery(snapshot: DiscoverySnapshot | null, reusedProcesses = false): void {
   lastDiscovery = snapshot;
+  discoveryToken = snapshot ? randomUUID() : null;
+  if (!reusedProcesses) processesScannedAt = snapshot?.generatedAt ?? -Infinity;
   usageAliases = undefined;
   usageLookupSeen = false;
 }

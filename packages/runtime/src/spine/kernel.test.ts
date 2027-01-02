@@ -583,6 +583,37 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
     }
   });
 
+  test("write status reports a full store until a commit lands, not a refused command", () => {
+    const { kernel } = createTempKernel();
+    try {
+      const { writer } = kernel;
+      const putActor = (id: string, displayName = id) => writer.commitBatch([
+        { op: "actor.put", idem: `put-${id}`, record: { id, kind: "agent", displayName, createdAt: 1 } },
+      ]);
+      putActor("first");
+      expect(writer.writeStatus()).toEqual({ state: "ok" });
+
+      expect(() => writer.writeUnlogged(() => { throw new SpineError(409, "conflict", "refused"); })).toThrow("refused");
+      expect(() => writer.writeUnlogged((db) => db.exec("INSERT INTO store_meta SELECT * FROM store_meta"))).toThrow();
+      expect(writer.writeStatus()).toEqual({ state: "ok" });
+
+      const pages = writer.db.query<{ page_count: number }>("PRAGMA page_count").get()!.page_count;
+      writer.db.exec(`PRAGMA max_page_count = ${pages}`);
+      for (const id of ["second", "third"]) expect(() => putActor(id, "x".repeat(64 * 1024))).toThrow(/full/);
+      expect(writer.writeStatus()).toMatchObject({ state: "failing", failures: 2, code: "SQLITE_FULL" });
+
+      // Periodic maintenance that finds nothing to write must not clear it.
+      writer.gcExpiredEndpoints(Date.now());
+      expect(writer.writeStatus()).toMatchObject({ state: "failing", failures: 2 });
+
+      writer.db.exec(`PRAGMA max_page_count = ${pages + 1_000}`);
+      putActor("fourth", "x".repeat(64 * 1024));
+      expect(writer.writeStatus()).toEqual({ state: "ok" });
+    } finally {
+      kernel.close();
+    }
+  });
+
   test("enforces immutable message conversation, refreshes latest preview, blob CHECK/rollback cleanup, and strict 256 KiB cap", () => {
     const { kernel } = createTempKernel();
     try {

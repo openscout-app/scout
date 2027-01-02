@@ -142,28 +142,27 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
       return true;
     }
 
-    if (method === "GET" && url.pathname === "/v1/work/runs" && url.searchParams.get("projection") === "schedules") {
-      if (ctx.localCallerRefused() || ctx.access.restricted()
-        || (ctx.access.principal?.kind !== "local_process" && ctx.access.principal?.kind !== "local_operator")) {
-        json(response, 403, { error: "local_schedule_projection_only" });
-        return true;
-      }
-      const ids = url.searchParams.getAll("runId").map(id => id.trim());
-      if (!ids.length || ids.length > SCHEDULE_PAGE_SIZE || ids.some(id => !id)) {
-        json(response, 400, { error: "invalid_schedule_page", max: SCHEDULE_PAGE_SIZE });
-        return true;
-      }
-      // There is no await between the stamp and the two indexed reads.
-      const head = orchestrator.scheduleHead;
-      response.setHeader?.("Cache-Control", "no-store");
-      json(response, 200, {
-        revision: head?.stamp(), heartbeatMs: head?.heartbeatMs,
-        schedules: orchestrator.schedules([...new Set(ids)]),
-      });
-      return true;
-    }
-
     if (method === "GET" && url.pathname === "/v1/work/runs") {
+      if (url.searchParams.get("projection") === "schedules") {
+        if (ctx.localCallerRefused() || ctx.access.restricted()
+          || (ctx.access.principal?.kind !== "local_process" && ctx.access.principal?.kind !== "local_operator")) {
+          json(response, 403, { error: "local_schedule_projection_only" });
+          return true;
+        }
+        const ids = url.searchParams.getAll("runId").map(id => id.trim());
+        if (!ids.length || ids.length > SCHEDULE_PAGE_SIZE || ids.some(id => !id)) {
+          json(response, 400, { error: "invalid_schedule_page", max: SCHEDULE_PAGE_SIZE });
+          return true;
+        }
+        // There is no await between the stamp and the two indexed reads.
+        const head = orchestrator.scheduleHead;
+        response.setHeader?.("Cache-Control", "no-store");
+        json(response, 200, {
+          revision: head?.stamp(), heartbeatMs: head?.heartbeatMs,
+          schedules: orchestrator.schedules([...new Set(ids)]),
+        });
+        return true;
+      }
       try {
         const state = url.searchParams.get("state")?.trim() as "active" | "paused" | "completed" | "partial" | "failed" | "cancelled" | undefined;
         const mode = url.searchParams.get("mode")?.trim() as WorkPlanMode | undefined;

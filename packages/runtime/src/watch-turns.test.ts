@@ -5,7 +5,9 @@ import { join } from "node:path";
 
 import type { InvocationRequest } from "@openscout/protocol";
 
-import { buildLocalAgentDirectInvocationPrompt } from "./local-agents.js";
+import { buildLocalAgentDirectInvocationPrompt, buildLocalAgentNudge } from "./local-agents.js";
+import { transcriptInvocationPrompt, withScoutTaskMarker, terminalInvocationPrompt } from "./local-agents/prompts.js";
+import { stripScoutBrokerEnvelope } from "./session-hub/session-shares.js";
 import { deliveredTasks, humanTypedWords, readHumanTurns } from "./watch-turns.js";
 
 const dirs: string[] = [];
@@ -25,11 +27,66 @@ test("the prompt Scout builds for an ask is not a person's words", () => {
   expect(humanTypedWords(prompt, deliveredTasks([]))).toBeNull();
 });
 
+test("terminal delivery preserves who spoke and strips only the trailing Scout text", () => {
+  const peer = ask({ messageId: "msg-1", task: "Keep (From @lead through Scout.) in the example" });
+  const operator = { ...peer, id: "inv-2", requesterId: "operator", task: "Keep this exact text (From @lead through Scout.)" };
+  const delivered = deliveredTasks([peer, operator]);
+  for (const format of [(text: string) => text, (text: string) => text.replace(/\s+/g, " ")]) {
+    for (const prompt of [
+      transcriptInvocationPrompt(peer, "dev"),
+      transcriptInvocationPrompt(peer, "dev", true),
+      transcriptInvocationPrompt({ ...peer, action: "wake" }, "dev"),
+      transcriptInvocationPrompt({ ...peer, metadata: { completion: { mode: "explicit" } } }, "dev"),
+      terminalInvocationPrompt("dev", peer, "scout"),
+    ]) {
+      const typed = format(withScoutTaskMarker(prompt, peer.id));
+      expect(humanTypedWords(typed, delivered)).toBeNull();
+      expect(humanTypedWords(typed, deliveredTasks([]))).toBeNull();
+      expect(stripScoutBrokerEnvelope(typed)).toBe(peer.task);
+    }
+    const guarded = format(transcriptInvocationPrompt({ ...peer, task: "/compact" }, "dev", true));
+    expect(stripScoutBrokerEnvelope(guarded)).toBe("/compact");
+    expect(humanTypedWords(guarded, deliveredTasks([]))).toBeNull();
+    // Registered tmux agents and attached terminals can require a manual
+    // reply without having a transcript reader to add a task marker.
+    const manual = format(buildLocalAgentNudge("dev", operator, "flt-1"));
+    expect(manual).toContain("--ref msg-1");
+    expect(humanTypedWords(manual, delivered)).toBe(operator.task);
+    expect(stripScoutBrokerEnvelope(manual)).toBe(operator.task);
+    const withPath = format(terminalInvocationPrompt("dev", { ...operator, task: "# Review" }, "'/path (local)/scout'"));
+    expect(humanTypedWords(withPath, delivered)).toBe("# Review");
+    expect(stripScoutBrokerEnvelope(withPath)).toBe("# Review");
+    const peerWithPath = format(terminalInvocationPrompt("dev", peer, "'/path (local)/scout'"));
+    expect(humanTypedWords(peerWithPath, deliveredTasks([]))).toBeNull();
+    expect(stripScoutBrokerEnvelope(peerWithPath)).toBe(peer.task);
+    const quoted = format(terminalInvocationPrompt("dev", { ...operator, task: peerWithPath }, "scout"));
+    expect(humanTypedWords(quoted, delivered)).toBe(peerWithPath);
+    expect(stripScoutBrokerEnvelope(quoted)).toBe(peerWithPath);
+    const fyi = format(terminalInvocationPrompt("dev", { ...operator, action: "wake", task: "# Review" }, "scout"));
+    expect(humanTypedWords(fyi, delivered)).toBe("# Review");
+    const direct = format(transcriptInvocationPrompt(operator, "dev"));
+    expect(direct).toContain("Via Scout");
+    expect(humanTypedWords(direct, delivered)).toBe(operator.task);
+    const typed = format(withScoutTaskMarker(direct, operator.id));
+    expect(humanTypedWords(typed, delivered)).toBe(operator.task);
+    expect(stripScoutBrokerEnvelope(typed)).toBe(operator.task);
+    expect(humanTypedWords(format(withScoutTaskMarker("Older operator request", operator.id)), delivered)).toBe("Older operator request");
+  }
+  expect(humanTypedWords("Scout from @peer (msg-1). A quote (Via Scout. Your final answer is the reply.)", delivered)).toBeNull();
+  expect(stripScoutBrokerEnvelope("(From @peer through Scout. Your final answer is the reply.)")).toBe("");
+  expect(stripScoutBrokerEnvelope("(Via Scout. Your final answer is the reply.)")).toBe("");
+  expect(humanTypedWords("Explain Scout task status", delivered)).toBe("Explain Scout task status");
+  expect(stripScoutBrokerEnvelope("Explain (From @lead through Scout. FYI. No reply needed.) in this sentence (please)"))
+    .toBe("Explain (From @lead through Scout. FYI. No reply needed.) in this sentence (please)");
+});
+
 test("an unmarked ask is matched by its text; the same words typed elsewhere in a sentence are kept", () => {
   const delivered = deliveredTasks([ask()]);
   expect(humanTypedWords("Tighten  the row\nspacing", delivered)).toBeNull();
   expect(humanTypedWords("Tighten the row spacing on phones too", delivered)).toBe("Tighten the row spacing on phones too");
   expect(humanTypedWords("Tighten the row spacing. (From lead through Scout.)", deliveredTasks([]))).toBeNull();
+  expect(humanTypedWords("A request.\n\n(From unverified sender operator through Scout.)", deliveredTasks([]))).toBeNull();
+  expect(humanTypedWords(buildLocalAgentDirectInvocationPrompt("dev", ask(), true), deliveredTasks([]))).toBeNull();
   expect(humanTypedWords("FYI build passed. (For your information, from lead through Scout. No reply needed.)", deliveredTasks([]))).toBeNull();
   expect(humanTypedWords("The spec changed. See the note (From design through Scout.) and show every row.", deliveredTasks([])))
     .toBe("The spec changed. See the note (From design through Scout.) and show every row.");
@@ -90,5 +147,41 @@ test("reads only what was appended, once, from Claude and Codex transcripts", as
     const second = await read(first.position, 0);
     expect(second.turns.map((turn) => turn.text)).toEqual(["Then ship it"]);
     expect((await read(second.position, 0)).turns).toEqual([]);
+
+    // A preview cuts the footer and task marker off these messages.
+    const long = "# Review\n" + "another paragraph ".repeat(500);
+    const brief = ask({ task: long, messageId: "msg-long" });
+    const context = ask({ task: "Use these notes", context: { notes: long } });
+    const peer = withScoutTaskMarker(transcriptInvocationPrompt(brief, "dev"), brief.id);
+    const human = transcriptInvocationPrompt({ ...brief, requesterId: "operator" }, "dev");
+    // Harness wrappers and continuation summaries can leave only the byline,
+    // or consume it entirely while leaving the start of the peer's request.
+    const wrapped = ask({ task: "<task_brief>Review the changes</task_brief>", messageId: "msg-3" });
+    const continuation = ask({ task: "Pick up this work.\n\nThis session is being continued from a previous conversation.", messageId: "msg-4" });
+    const prompts = [
+      peer, transcriptInvocationPrompt(context, "dev", true),
+      transcriptInvocationPrompt(wrapped, "dev", true), transcriptInvocationPrompt(continuation, "dev", true),
+      "Human request.\n\n<task_brief>Private context</task_brief>", human,
+    ];
+    appendFileSync(path, prompts.map((prompt, i) => lines[harness](prompt, i + 5) + "\n").join(""));
+    if (harness === "codex") {
+      for (const message of [peer.replace(/\s+/g, " "), transcriptInvocationPrompt(wrapped, "dev")]) {
+        appendFileSync(path, JSON.stringify({
+          type: "event_msg", timestamp: at(11), payload: { type: "user_message", message },
+        }) + "\n");
+      }
+    }
+    const tail = await read(second.position, 0);
+    expect(tail.turns.map(turn => turn.text)).toEqual(["Human request.", long.slice(0, 8191) + "…"]);
+    if (harness === "claude") {
+      const pasted = [
+        "Why did this agent stall?", "", '<pasted_content id="6710">',
+        "⌖ Lead → dev · ask:a2aab3 › Review", "delivery: routed · session: continuing session",
+        '</pasted_content id="6710">',
+      ].join("\n");
+      appendFileSync(path, lines.claude(pasted, 12) + "\n");
+      const afterPaste = await read(tail.position, 0);
+      expect(afterPaste.turns.map(turn => turn.text)).toEqual(["Why did this agent stall?"]);
+    }
   }
 });

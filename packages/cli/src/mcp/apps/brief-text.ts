@@ -38,7 +38,7 @@ export function humanText(raw: unknown): string | null {
     text = words < 0 ? "" : beforeDelivery(text.slice(words + 2));
   }
   text = text.replace(/ ?<!-- SCOUT .*$/, "")
-    .replace(/ ?\((?:From|For your information, from) \S+ through Scout\..*$/, "")
+    .replace(/ ?\((?:(?:From|For your information, from) (?:unverified sender )?\S+ through Scout\.|Via Scout\.)[^()]*(?:\)(?: Scout task \S+)?)?$/, "")
     .replace(/^#{1,6} /, "")
     .trim();
   return /[\p{L}\p{N}]/u.test(text) && !isRedacted(text) ? text : null;
