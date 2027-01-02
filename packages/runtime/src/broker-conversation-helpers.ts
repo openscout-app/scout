@@ -1,5 +1,6 @@
 import { actorDirectory, agentDirectory, matchingConversations } from "./registry.js";
-import { completionReply, hasExplicitCompletion } from "@openscout/protocol";
+import { completionReply, hasExplicitCompletion, isDeadFlight } from "@openscout/protocol";
+import { deadFlightCorrectionMetadata } from "./broker-local-invocation-helpers.js";
 import { iterateMessageRecords, iterateMessageRecordsAsync, readMessageRecord } from "./broker-message-records.js";
 import {
   buildScoutReturnAddress,
@@ -378,6 +379,9 @@ export function completedFlightFromBrokerReply(
     completedAt: reply.createdAt,
     metadata: {
       ...metadata,
+      ...(isDeadFlight(flight)
+        ? { ...deadFlightCorrectionMetadata(reply.createdAt), reconciledFailureCause: undefined, failureCause: undefined }
+        : {}),
       completedByBrokerReply: true,
       ...(invocation.metadata?.humanOwned === true ? { operatorOutcome: "answered" } : {}),
       replyMessageId: reply.id,

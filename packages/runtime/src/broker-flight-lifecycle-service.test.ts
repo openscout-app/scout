@@ -1037,7 +1037,7 @@ describe("flight supervisor", () => {
   test("a correction drops the supervisor's failure cause and keeps only a reported one", async () => {
     const dead = testFlight({
       state: "failed", startedAt: 100, completedAt: 5_000, error: "Didn't finish: gone",
-      metadata: { outcome: "dead", deathCause: "session_gone", failureCause: "endpoint_lost", declaredDeadAt: 5_000 },
+      metadata: { outcome: "dead", deathCause: "session_gone", failureCause: "endpoint_lost", reconciledFailureCause: true, declaredDeadAt: 5_000 },
     });
     const correct = async (report: Partial<FlightRecord>) => {
       const h = createHarness({ snapshot: testSnapshot({ flights: { [dead.id]: dead } }), now: 6_000 });
@@ -1048,6 +1048,7 @@ describe("flight supervisor", () => {
     };
     // This writer rebuilt its record from the dead one, so it carries the guess.
     expect(await correct({ state: "completed", output: "Done", error: undefined })).toBeUndefined();
+    expect(await correct({ error: "Boom", metadata: { ...dead.metadata, outcome: undefined } })).toBeUndefined();
     expect(await correct({ error: "Boom", metadata: {} })).toBeUndefined();
     expect(await correct({ error: "Boom", metadata: { failureCause: "harness_error" } })).toBe("harness_error");
     expect(await correct({ error: "Exited", metadata: { failureCause: "endpoint_lost" } })).toBe("endpoint_lost");

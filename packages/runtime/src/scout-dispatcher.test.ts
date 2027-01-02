@@ -800,8 +800,23 @@ describe("resolveBrokerRouteTarget", () => {
     test("an agent id or typed target still outranks the label", () => {
       const targetLabel = `session:${native}`;
       expect(route({ targetAgentId: other.id, targetLabel })).toEqual({ kind: "resolved", agent: other });
+      expect(route({ targetAgentId: other.id, targetLabel: "target:mw-talkie" })).toEqual({ kind: "resolved", agent: other });
       expect(route({ target: { kind: "agent_id", agentId: other.id }, targetLabel })).toEqual({ kind: "resolved", agent: other });
       expect(route({ targetAgentId: "gone.main", targetLabel })).toEqual({ kind: "resolved", agent: worker });
+    });
+
+    test("project paths with spaces and binding: prefixes resolve through targetLabel", () => {
+      const spaced = makeAgent({ id: "spaced.main", definitionId: "spaced" });
+      const snap = {
+        ...makeSnapshot([spaced], [
+          makeEndpoint({ id: "ep.spaced", agentId: spaced.id, harness: "claude", nodeId: "build-host", projectRoot: "/tmp/My App" }),
+        ]),
+        flights: { "flt-123": { id: "flt-123", invocationId: "inv-1", requesterId: "operator", targetAgentId: spaced.id, state: "running" } },
+      } as unknown as RuntimeSnapshot;
+      expect(resolveBrokerRouteTarget(snap, { targetLabel: "project:/tmp/My App" }, { preferLocalNodeId: "build-host", helpers }))
+        .toEqual({ kind: "resolved", agent: spaced });
+      expect(resolveBrokerRouteTarget(snap, { targetLabel: "binding:flt-123" }, { preferLocalNodeId: "build-host", helpers }))
+        .toEqual({ kind: "resolved", agent: spaced });
     });
 
     test("agent labels keep their selector grammar", () => {

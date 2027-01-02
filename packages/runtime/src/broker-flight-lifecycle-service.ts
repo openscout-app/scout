@@ -427,6 +427,9 @@ export class BrokerFlightLifecycleService {
         && (flightToRecord.state === "completed" || (flightToRecord.state === "failed" && !isDeadFlight(flightToRecord))));
       if (correcting && previous) {
         const now = this.now();
+        const inheritedSupervisorGuess =
+          flightToRecord.metadata?.reconciledFailureCause === true
+          && flightToRecord.metadata?.failureCause === previous.metadata?.failureCause;
         flightToRecord = {
           ...flightToRecord,
           completedAt: flightToRecord.completedAt && flightToRecord.completedAt !== previous.completedAt
@@ -435,9 +438,12 @@ export class BrokerFlightLifecycleService {
           metadata: {
             ...flightToRecord.metadata,
             ...deadFlightCorrectionMetadata(now),
+            reconciledFailureCause: undefined,
             // The supervisor's cause was part of the guess. Only a cause the
             // reported failure brings itself may stay on the record.
-            failureCause: flightToRecord.state === "failed" ? flightToRecord.metadata?.failureCause : undefined,
+            failureCause: flightToRecord.state === "failed" && !inheritedSupervisorGuess
+              ? flightToRecord.metadata?.failureCause
+              : undefined,
           },
         };
       }
@@ -810,6 +816,9 @@ export class BrokerFlightLifecycleService {
     const agent = this.live().agents[flight.targetAgentId] as AgentDefinition | undefined;
     const unrepliedOutput = flight.metadata?.awaitingFinalOutput;
     const local = this.options.localNodeId?.()?.trim();
+    const inferredFailureCause = flight.metadata?.failureCause === undefined
+      ? failedRunCauseFromDeathCause(failure.cause)
+      : undefined;
     const deadFlight: FlightRecord = {
       ...flight,
       ...(typeof unrepliedOutput === "string" && unrepliedOutput ? { output: unrepliedOutput } : {}),
@@ -826,7 +835,8 @@ export class BrokerFlightLifecycleService {
         ...(flight.metadata ?? {}),
         outcome: "dead",
         deathCause: failure.cause,
-        failureCause: flight.metadata?.failureCause ?? failedRunCauseFromDeathCause(failure.cause),
+        failureCause: flight.metadata?.failureCause ?? inferredFailureCause,
+        ...(inferredFailureCause !== undefined ? { reconciledFailureCause: true } : {}),
         declaredDeadAt: now,
         liveness: "stalled",
         ...(failure.movedOnToFlightId ? { movedOnToFlightId: failure.movedOnToFlightId } : {}),

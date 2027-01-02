@@ -1,4 +1,4 @@
-import { endpointsForSession } from "./broker-endpoint-selection.js";
+import { endpointsForAgent, endpointsForSession } from "./broker-endpoint-selection.js";
 import {
   isScoutSessionHandle,
   parseAgentIdentity,
@@ -24,6 +24,7 @@ import {
   bareRouteSessionId,
   resolveBrokerRouteTarget,
   sessionKnownOnlyByLocalChannel,
+  structuredLabelTarget,
   type BrokerLabelResolution,
   type BrokerRouteTargetInput,
   type RuntimeSnapshot,
@@ -105,9 +106,26 @@ export type BrokerDeliveryRouterOptions = {
   forwardSessionAddressLookup?: (input: SessionAddressForwardInput) => Promise<SessionAddressForwardResult>;
 };
 
+function effectiveStructuredTarget(
+  input: Pick<BrokerRouteTargetInput, "target" | "targetAgentId" | "targetLabel" | "routePolicy">,
+  snapshot?: RuntimeSnapshot,
+  isStale?: (agent: AgentDefinition | undefined) => boolean,
+): ScoutRouteTarget | undefined {
+  if (input.target) return input.target;
+  const directId = input.targetAgentId?.trim();
+  if (directId) {
+    if (!snapshot) return undefined;
+    const agent = snapshot.agents[directId];
+    const allowHistorical = input.routePolicy?.allowHistoricalDirectId ?? input.routePolicy?.allowStaleDirectId ?? true;
+    if (agent && (allowHistorical || !isStale?.(agent))) return undefined;
+    if (!agent && endpointsForAgent(snapshot, directId).length > 0) return undefined;
+  }
+  return structuredLabelTarget(input.targetLabel);
+}
+
 /** The text of an agent target that reads as a roster code (`OS-003`, `os003`, `003`), or null. */
-function rosterAddressText(input: BrokerRouteTargetInput): string | null {
-  const target = input.target;
+function rosterAddressText(input: BrokerRouteTargetInput, resolvedTarget = input.target): string | null {
+  const target = resolvedTarget;
   const text = target?.kind === "agent_label"
     ? target.label
     : target?.kind === "target_handle"
@@ -153,7 +171,7 @@ export function agentLabelForRouteParams(payload: Pick<ScoutDeliverRequest, "tar
   if (payload.target?.kind === "agent_label") {
     return payload.target.label;
   }
-  if (!payload.target && payload.targetLabel?.trim()) {
+  if (!payload.target && payload.targetLabel?.trim() && !structuredLabelTarget(payload.targetLabel)) {
     return payload.targetLabel;
   }
   return undefined;
@@ -221,23 +239,26 @@ export function executionWithRouteParams(payload: ScoutDeliverRequest): Invocati
 }
 
 export function projectPathRouteTarget(input: BrokerRouteTargetInput): string | undefined {
-  if (input.target?.kind === "project_path" || input.target?.kind === "runtime_profile") {
-    return input.target.projectPath.trim() || undefined;
+  const target = effectiveStructuredTarget(input);
+  if (target?.kind === "project_path" || target?.kind === "runtime_profile") {
+    return target.projectPath.trim() || undefined;
   }
   return undefined;
 }
 
 /** The mesh machine a project-path or runtime-profile ask names with `--on`, when it names one. */
 export function projectHostRouteTarget(input: BrokerRouteTargetInput): string | undefined {
-  if (input.target?.kind === "project_path" || input.target?.kind === "runtime_profile") {
-    return input.target.host?.trim() || undefined;
+  const target = effectiveStructuredTarget(input);
+  if (target?.kind === "project_path" || target?.kind === "runtime_profile") {
+    return target.host?.trim() || undefined;
   }
   return undefined;
 }
 
 /** The cloud provider's environment a project-path ask names, when it names one. */
 export function projectEnvironmentRouteTarget(input: BrokerRouteTargetInput): string | undefined {
-  return input.target?.kind === "project_path" ? input.target.environment?.trim() || undefined : undefined;
+  const target = effectiveStructuredTarget(input);
+  return target?.kind === "project_path" ? target.environment?.trim() || undefined : undefined;
 }
 
 /** Resolver refusal codes for a session address scoped to a host this broker cannot answer for. */
@@ -248,7 +269,10 @@ const SESSION_HOST_REFUSALS: ReadonlySet<string> = new Set([
 ]);
 
 /** Exact harness session route — never demotes to project/card workers. */
-export function exactSessionRouteTarget(input: BrokerRouteTargetInput): {
+export function exactSessionRouteTarget(
+  input: BrokerRouteTargetInput,
+  resolvedTarget = effectiveStructuredTarget(input),
+): {
   nativeSessionId: string;
   harness?: AgentHarness;
   host?: string;
@@ -257,20 +281,20 @@ export function exactSessionRouteTarget(input: BrokerRouteTargetInput): {
   forkIfLive?: boolean;
   forkKey?: string;
 } | null {
-  if (input.target?.kind === "session_id") {
-    const nativeSessionId = input.target.sessionId.trim();
+  if (resolvedTarget?.kind === "session_id") {
+    const nativeSessionId = resolvedTarget.sessionId.trim();
     if (!nativeSessionId) return null;
-    const harness = input.target.harness ?? input.execution?.harness;
-    const host = input.target.host?.trim();
-    const projectPath = input.target.projectPath?.trim();
+    const harness = resolvedTarget.harness ?? input.execution?.harness;
+    const host = resolvedTarget.host?.trim();
+    const projectPath = resolvedTarget.projectPath?.trim();
     const base = harness ? `session:${harness}:${nativeSessionId}` : `session:${nativeSessionId}`;
     return {
       nativeSessionId,
       ...(harness ? { harness } : {}),
       ...(host ? { host } : {}),
       ...(projectPath ? { projectPath } : {}),
-      ...(input.target.forkIfLive === true ? { forkIfLive: true } : {}),
-      ...(input.target.forkKey?.trim() ? { forkKey: input.target.forkKey.trim() } : {}),
+      ...(resolvedTarget.forkIfLive === true ? { forkIfLive: true } : {}),
+      ...(resolvedTarget.forkKey?.trim() ? { forkKey: resolvedTarget.forkKey.trim() } : {}),
       label: host ? `${base}@${host}` : base,
     };
   }
@@ -419,7 +443,11 @@ export class BrokerDeliveryRouter {
       nodeId: this.options.nodeId,
       currentDirectory: resolveOptions.currentDirectory,
     };
-    const target = input.target;
+    const target = effectiveStructuredTarget(
+      input,
+      this.options.runtimeSnapshot(),
+      this.options.isInactiveLocalAgent,
+    );
     if (target?.kind === "route_alias") {
       try {
         const remoteAlias = await this.options.resolveRemoteRouteAlias?.(target, caller);
@@ -442,7 +470,7 @@ export class BrokerDeliveryRouter {
     // frees, so that code answers with the roster's diagnostic and nothing
     // else. When no agent holds the code, an alias or a name that happens to
     // look like a code still resolves; otherwise the diagnostic is the answer.
-    const rosterAddress = rosterAddressText(input);
+    const rosterAddress = rosterAddressText(input, target);
     let rosterMiss: InvocationResolution | null = null;
     if (rosterAddress && this.options.rosterService) {
       const roster = this.options.rosterService.resolve(rosterAddress);
@@ -476,7 +504,7 @@ export class BrokerDeliveryRouter {
 
     // Exact session targets never fall through to project/label/capability
     // routing. If unknown, try harness-store wake then re-resolve only that id.
-    const exactSession = exactSessionRouteTarget(input);
+    const exactSession = exactSessionRouteTarget(input, target);
     const channelOnly = exactSession !== null
       && (native.kind === "resolved" || native.kind === "resolved_session")
       && this.options.wakeExactHarnessSession !== undefined

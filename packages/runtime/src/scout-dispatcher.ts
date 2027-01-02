@@ -996,19 +996,30 @@ function unknownOnHost(
 /**
  * The structured route a label spells out: `session:…`, `<handle>@<host>`,
  * `<node>/<harness>/<session>`, a native session UUID, `alias:…`, `target:…`,
- * `id:…` or `project:…`. Agent labels return undefined because
- * `resolveAgentLabel` reads a richer selector grammar than the parser does.
- * So do `ref:`, which has its own lookup, and channels and broadcast, which
- * name no single target.
+ * `id:…`, `project:…` or `ref:…` / `binding:…`. Agent labels return undefined
+ * because `resolveAgentLabel` reads a richer selector grammar than the parser
+ * does, and channels and broadcast name no single target.
  */
-function structuredLabelTarget(label: string | null | undefined): ScoutRouteTarget | undefined {
-  const parsed = label ? parseScoutComposerRouteTarget(label) : null;
+export function structuredLabelTarget(label: string | null | undefined): ScoutRouteTarget | undefined {
+  const trimmed = label?.trim();
+  if (!trimmed) return undefined;
+  // Project paths can contain spaces, whereas composer route tokens cannot.
+  const projectMatch = /^(project(?:-path|_path)?):(.+)$/iu.exec(trimmed);
+  if (projectMatch?.[2]?.trim()) {
+    const projectPath = projectMatch[2].trim();
+    const parsedProject = parseScoutComposerRouteTarget(trimmed);
+    return parsedProject?.kind === "project_path"
+      ? parsedProject
+      : { kind: "project_path", projectPath, value: trimmed };
+  }
+  const parsed = parseScoutComposerRouteTarget(trimmed);
   switch (parsed?.kind) {
     case "session_id":
     case "route_alias":
     case "target_handle":
     case "agent_id":
     case "project_path":
+    case "binding_ref":
       return parsed;
     default:
       return undefined;
@@ -1063,11 +1074,6 @@ export function resolveBrokerRouteTarget(
     });
   }
   const labelTarget = routeTarget ? undefined : structuredLabelTarget(input.targetLabel);
-  if (labelTarget?.kind === "target_handle") {
-    return resolveTargetHandle(snapshot, labelTarget.handle, {
-      helpers: options.helpers,
-    });
-  }
 
   if (directRouteAgentId) {
     const agent = snapshot.agents[directRouteAgentId];
@@ -1141,8 +1147,8 @@ export function resolveBrokerRouteTarget(
       targetLabel: undefined,
     }, options);
     // An agent id that names no agent leaves nothing else to look up.
-    return resolution.kind === "unparseable"
-      ? { kind: "unknown", label: input.targetLabel!.trim() }
+    return labelTarget.kind === "agent_id" && resolution.kind === "unparseable"
+      ? { kind: "unknown", label: labelTarget.value ?? input.targetLabel!.trim() }
       : resolution;
   }
 

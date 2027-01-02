@@ -831,4 +831,63 @@ describe("broker delivery routing", () => {
       expect(result.sessionFork).toEqual({ sourceSessionId: sourceId, sessionId: forkId });
     }
   });
+
+  test("resolves alias and wakes exact sessions passed via targetLabel without bare-alias scope corruption", async () => {
+    const runtime = createInMemoryControlRuntime();
+    const worker = testAgent({ id: "worker.main", definitionId: "worker" });
+    await runtime.upsertAgent(worker);
+    const nativeId = "5d3b8e14-7c2a-4f69-9b51-0e6a4c7d2f38";
+    const woken: string[] = [];
+
+    const router = new BrokerDeliveryRouter({
+      runtimeSnapshot: () => runtime.snapshot(),
+      nodeId: "node-1",
+      isInactiveLocalAgent: () => false,
+      routeAliasService: {
+        resolveForDispatch: (target: { alias: string }) =>
+          target.alias === "chief"
+            ? {
+                resolution: { kind: "resolved" as const, agent: worker },
+                proof: { alias: "chief", scope: { kind: "project" as const, projectRoot: "/repo" }, revision: 1, bindingId: "b1", target: { kind: "agent" as const, agentId: worker.id, nodeId: "node-1" } },
+              }
+            : null,
+        resolveBareForDispatch: () => {
+          throw new Error("ambiguous_alias_scope should not fire for structured targetLabel");
+        },
+      } as never,
+      wakeExactHarnessSession: async (input) => {
+        woken.push(input.nativeSessionId);
+        await runtime.upsertEndpoint({
+          id: "ep.woken",
+          agentId: "flat-session",
+          nodeId: "node-1",
+          harness: "claude",
+          transport: "claude_stream_json",
+          state: "idle",
+          sessionId: "sess.woken1234567890",
+          metadata: { cardless: true, externalSessionId: input.nativeSessionId, nativeSessionId: input.nativeSessionId },
+        });
+        return { ok: true };
+      },
+    });
+
+    const aliased = await router.resolveWithImplicitProjectAgent(
+      { targetLabel: "alias:chief" },
+      { requesterId: "operator", reason: "alias via targetLabel" },
+    );
+    expect(aliased).toMatchObject({ kind: "resolved", agent: worker });
+
+    const missingId = await router.resolveWithImplicitProjectAgent(
+      { targetLabel: "id:missing" },
+      { requesterId: "operator", reason: "missing id without cwd" },
+    );
+    expect(missingId).toEqual({ kind: "unknown", label: "id:missing" });
+
+    const awakened = await router.resolveWithImplicitProjectAgent(
+      { targetLabel: nativeId },
+      { requesterId: "operator", reason: "bare uuid via targetLabel" },
+    );
+    expect(woken).toEqual([nativeId]);
+    expect(awakened.kind).toBe("resolved_session");
+  });
 });
