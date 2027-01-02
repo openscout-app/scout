@@ -313,6 +313,12 @@ export class BrokerResidency {
         .filter(id => !chats.hot.has(id) && !conversations.has(id)));
       for (const id of orphaned) conversationIds.push(id);
     }
+    for (const [id, at] of this.conversationActivityAt) {
+      if (!conversations.has(id) && !chats?.hot.has(id)
+        && isAgedPastRecencyWindow(at, this.recency.hotWindowMs, now)) {
+        this.conversationActivityAt.delete(id);
+      }
+    }
     const invocationIds: string[] = [];
     if (clearTerminalCache) {
       invocationIds.push(...this.terminal.keys());

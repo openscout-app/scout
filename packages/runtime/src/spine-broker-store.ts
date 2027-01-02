@@ -456,7 +456,10 @@ export class SpineBrokerStore {
       const flight = spineRecordToFlight(row);
       if (!flight.id || snapshot.flights[flight.id]) continue;
       const completedAt = flight.completedAt ?? flight.startedAt ?? 0;
-      if (isAgedPastRecencyWindow(completedAt, recency.hotWindowMs, now)) continue;
+      if (!flightCompletion(flight)?.awaitingFinal
+        && isAgedPastRecencyWindow(completedAt, recency.hotWindowMs, now)) {
+        continue;
+      }
       snapshot.flights[flight.id] = flight;
       if (flight.invocationId) {
         hydratedInvocationIds.add(flight.invocationId);

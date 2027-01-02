@@ -2,6 +2,7 @@ import {
   flightCompletion,
   isCollaborationTerminalState,
   workSwarmNodeOf,
+  workSwarmRootOf,
   type CollaborationRecord,
   type InvocationRequest,
 } from "@openscout/protocol";
@@ -132,15 +133,22 @@ export function isActiveCollaborationWithinWarmWindow(
   return !isAgedPastRecencyWindow(ts, recency.warmWindowMs, now);
 }
 
-/** Parent and prerequisite work-item ids that must remain resident with a retained record. */
+/** Parent, swarm root/task, and prerequisite work-item ids that must remain resident with a retained record. */
 export function collaborationDependencyIds(record: CollaborationRecord): string[] {
   const deps: string[] = [];
   if (record.parentId) deps.push(record.parentId);
   if (record.kind === "work_item") {
     const node = workSwarmNodeOf(record);
     if (node) {
+      if (node.rootWorkId) deps.push(node.rootWorkId);
       for (const depId of node.needs) {
         if (depId) deps.push(depId);
+      }
+    }
+    const root = workSwarmRootOf(record);
+    if (root) {
+      for (const taskId of root.taskWorkIds) {
+        if (taskId) deps.push(taskId);
       }
     }
   }

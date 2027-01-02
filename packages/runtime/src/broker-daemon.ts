@@ -1614,6 +1614,39 @@ const workLifecycles = new BrokerWorkLifecycleService({
   listEvents: options => journal.listCollaborationEvents(options),
   childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(record => record.parentId === recordId),
   listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
+  listClosedWorkItemsSince: (sinceMs, limit) => {
+    const out: WorkItemRecord[] = [];
+    for (const state of ["done", "cancelled"] as const) {
+      let afterUpdatedAt: number | undefined;
+      let afterId: string | undefined;
+      while (out.length < limit) {
+        const pageSize = Math.min(500, limit - out.length);
+        const page = journal.listCollaborationRecords({
+          kind: "work_item",
+          state,
+          orderByUpdatedAt: true,
+          ...(afterUpdatedAt !== undefined && afterId !== undefined ? { afterUpdatedAt, afterId } : {}),
+          limit: pageSize,
+        });
+        if (page.length === 0) break;
+        let pastWindow = false;
+        for (const record of page) {
+          if (record.kind !== "work_item") continue;
+          if (record.updatedAt < sinceMs) {
+            pastWindow = true;
+            break;
+          }
+          out.push(record);
+        }
+        if (pastWindow || page.length < pageSize) break;
+        const last = page[page.length - 1]!;
+        if (!Number.isSafeInteger(last.updatedAt) || !last.id) break;
+        afterUpdatedAt = last.updatedAt;
+        afterId = last.id;
+      }
+    }
+    return out;
+  },
   durableWorkItem: workId => journal.getCollaborationRecord(workId),
   durableWorkItems: workIds => journal.getWorkItems(workIds),
   latestFlightForWork: workId => journal.newestFlightForWork(workId),

@@ -1,6 +1,15 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { residentRows } from "./registry.js";
 import { expect, test } from "bun:test";
-import type { CollaborationRecord, FlightRecord, InvocationRequest } from "@openscout/protocol";
+import {
+  WORK_SWARM_NODE_METADATA_KEY,
+  WORK_SWARM_ROOT_METADATA_KEY,
+  type CollaborationRecord,
+  type FlightRecord,
+  type InvocationRequest,
+} from "@openscout/protocol";
 import {
   BROKER_HOT_RECENCY_HOURS,
   BROKER_HOT_RECENCY_MS,
@@ -8,6 +17,7 @@ import {
   BROKER_WARM_RECENCY_MS,
   resolveBrokerRecencyPolicy,
 } from "./broker-cold-registry.js";
+import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import { BrokerResidency } from "./broker-residency.js";
 import { queryExactOwnedFlights } from "./broker-brief-read.js";
@@ -200,9 +210,11 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
     warmWindowMs: 48 * 60 * 60 * 1000,
   });
 
-  const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: "node" });
+  const dir = mkdtempSync(join(tmpdir(), "broker-recency-"));
+  const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node" });
+  const aux = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
   try {
-    const store = new SpineBrokerStore({ kernel, aux: null });
+    const store = new SpineBrokerStore({ kernel, aux });
     const now = Date.UTC(2027, 0, 5, 12, 0, 0);
     const hour = 60 * 60 * 1000;
     const recentAt = now - 2 * hour; // inside 24h hot window
@@ -239,6 +251,7 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
       state: "working" | "review" | "done" | "open",
       updatedAt: number,
       metadata?: Record<string, unknown>,
+      ownerId?: string,
     ): CollaborationRecord => ({
       id,
       kind: "work_item",
@@ -249,7 +262,7 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
       updatedAt,
       acceptanceState: "none",
       state,
-      ...(state === "working" ? { ownerId: "agent-hot" } : {}),
+      ...(ownerId ? { ownerId } : state === "working" ? { ownerId: "agent-hot" } : {}),
       ...(metadata ? { metadata } : {}),
     });
 
@@ -327,22 +340,42 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
           startedAt: coldAt, completedAt: coldAt + 1000, state: "completed",
         },
       },
-      { kind: "collaboration.upsert", record: makeWork("work-working-old", "working", coldAt) },
+      { kind: "collaboration.record", record: makeWork("work-working-old", "working", coldAt) },
+      { kind: "collaboration.record", record: makeWork("work-review-warm", "review", warmAt, undefined, "agent-warm-review") },
+      { kind: "collaboration.record", record: makeWork("work-review-cold", "review", coldAt) },
+      { kind: "collaboration.record", record: makeWork("work-dormant-cold", "review", coldAt, { dormantAt: coldAt }) },
       {
-        kind: "collaboration.upsert",
-        record: makeWork("work-review-warm", "review", warmAt, { ownerId: "agent-warm-review" }),
-      },
-      { kind: "collaboration.upsert", record: makeWork("work-review-cold", "review", coldAt) },
-      { kind: "collaboration.upsert", record: makeWork("work-dormant-cold", "review", coldAt, { dormantAt: coldAt }) },
-      { kind: "collaboration.upsert", record: makeWork("work-prereq-done-old", "done", coldAt) },
-      {
-        kind: "collaboration.upsert",
-        record: makeWork("work-dependent-open", "open", warmAt, {
-          swarm: { version: 1, needs: ["work-prereq-done-old"] },
+        kind: "collaboration.record",
+        record: makeWork("work-swarm-root", "open", warmAt, {
+          [WORK_SWARM_ROOT_METADATA_KEY]: {
+            version: 1,
+            leadActorId: "operator",
+            deputizeLead: false,
+            parentWorkId: null,
+            taskWorkIds: ["work-prereq-done-old", "work-lane-done-old", "work-dependent-open"],
+          },
         }),
       },
-      { kind: "collaboration.upsert", record: makeWork("work-done-hot", "done", recentAt) },
-      { kind: "collaboration.upsert", record: makeWork("work-done-cold", "done", coldAt) },
+      { kind: "collaboration.record", record: makeWork("work-prereq-done-old", "done", coldAt) },
+      { kind: "collaboration.record", record: makeWork("work-lane-done-old", "done", coldAt) },
+      {
+        kind: "collaboration.record",
+        record: makeWork("work-dependent-open", "open", warmAt, {
+          [WORK_SWARM_NODE_METADATA_KEY]: {
+            version: 1,
+            rootWorkId: "work-swarm-root",
+            key: "dependent",
+            lane: "lane-a",
+            stage: null,
+            needs: ["work-prereq-done-old"],
+            feedsBackTo: [],
+            contextPaths: [],
+            preferredHarness: null,
+          },
+        }),
+      },
+      { kind: "collaboration.record", record: makeWork("work-done-hot", "done", recentAt) },
+      { kind: "collaboration.record", record: makeWork("work-done-cold", "done", coldAt) },
     ]);
 
     const snapshot = store.hydrateWorkingSnapshot({ now });
@@ -352,7 +385,9 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
 
     // Hot (<= 24h) agents, endpoints, conversations (including old ones with recent lastMessageAt),
     // and terminal flights/invocations (aged by completion time) stay hot in RAM.
+    // Warm-window review participants are pinned hot while cold agents stay out of hot RAM.
     expect(residentRows(view.agents).map(a => a.id)).toContain("agent-hot");
+    expect(residentRows(view.agents).map(a => a.id)).toContain("agent-warm-review");
     expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-cold");
     expect(residentRows(view.endpoints).map(e => e.id)).toContain("ep-hot");
     expect(residentRows(view.endpoints).map(e => e.id)).not.toContain("ep-cold");
@@ -366,13 +401,14 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
     expect(view.invocations["inv-long-just-done"]).toBeDefined();
     expect(view.invocations["inv-cold"]).toBeUndefined();
 
-    // Non-dormant active work + completed `needs` prerequisites stay resident;
+    // Non-dormant active work + completed `needs` & swarm-lane `taskWorkIds` stay resident;
     // dormant and unreferenced terminal records past 24h stay cold on disk.
     expect(view.collaborationRecords["work-working-old"]).toBeDefined();
     expect(view.collaborationRecords["work-review-warm"]).toBeDefined();
     expect(view.collaborationRecords["work-review-cold"]).toBeDefined();
     expect(view.collaborationRecords["work-dormant-cold"]).toBeUndefined();
     expect(view.collaborationRecords["work-prereq-done-old"]).toBeDefined();
+    expect(view.collaborationRecords["work-lane-done-old"]).toBeDefined();
     expect(view.collaborationRecords["work-dependent-open"]).toBeDefined();
     expect(view.collaborationRecords["work-done-hot"]).toBeDefined();
     expect(view.collaborationRecords["work-done-cold"]).toBeUndefined();
@@ -389,13 +425,20 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
     expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-cold");
     expect(residentRows(view.conversations).map(c => c.id)).not.toContain("conv-cold");
 
-    // Gentle pressure trim respects the 24h hot window (keeps recent invocations & active conversations).
-    const gentleTrim = new MemoryTrim((clear = true) => residency.rotate(now, clear), () => {});
-    const gentleRes = gentleTrim.request(true, { transport: "unix-socket", operator: true }, { gentle: true });
+    // Gentle pressure trim respects the 24h hot window AND never blocks an immediate full tripwire trim.
+    const trim = new MemoryTrim((clear = true) => residency.rotate(now, clear), () => {});
+    const admin = { transport: "unix-socket", operator: true } as const;
+    const gentleRes = trim.request(true, admin, { gentle: true });
     expect(gentleRes.status).toBe(200);
     expect(view.invocations["inv-hot"]).toBeDefined();
     expect(view.invocations["inv-long-just-done"]).toBeDefined();
     expect(residentRows(view.conversations).map(c => c.id)).toContain("conv-active-old");
+    // Second gentle trim within cooldown is rate-limited, but a full tripwire trim still runs immediately.
+    expect(trim.request(true, admin, { gentle: true }).status).toBe(429);
+    const fullRes = trim.request(true, admin);
+    expect(fullRes.status).toBe(200);
+    expect(view.invocations["inv-hot"]).toBeUndefined();
+    expect(trim.request(true, admin).status).toBe(429);
 
     // Shifting the two constants tighter (e.g., 1h hot / 24h warm) immediately rotates records past the new cutoffs.
     const tighter = new BrokerResidency(runtime, store, {
@@ -403,12 +446,16 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
     });
     const evicted = tighter.rotate(now);
     expect(evicted.flights).toBeGreaterThanOrEqual(2);
-    expect(evicted.invocations).toBeGreaterThanOrEqual(2);
     expect(evicted.collaborationRecords).toBeGreaterThanOrEqual(1); // work-done-hot
     expect(view.collaborationRecords["work-prereq-done-old"]).toBeDefined(); // still needed by work-dependent-open
+    expect(view.collaborationRecords["work-lane-done-old"]).toBeDefined(); // still tracked by work-swarm-root
     expect(view.collaborationRecords["work-done-hot"]).toBeUndefined();
     expect(runtime.collaborationRecord("work-done-hot")?.title).toBe("Work work-done-hot");
     expect(tighter.stats().recencyWindows).toEqual({ hotHours: 1, warmHours: 24 });
     expect(residency.stats().recencyWindows).toEqual({ hotHours: 24, warmHours: 72 });
-  } finally { kernel.close(); }
+  } finally {
+    aux.close();
+    kernel.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

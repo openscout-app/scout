@@ -485,6 +485,8 @@ export interface BrokerWorkLifecycleServiceOptions {
   listEvents(options: { recordId?: string; limit?: number }): CollaborationEvent[];
   childrenOf(recordId: string): CollaborationRecord[];
   listWorkItems(): WorkItemRecord[];
+  /** Fresh durable lookup for closed work items within a board's closedSince window when evicted from hot RAM. */
+  listClosedWorkItemsSince?: (sinceMs: number, limit: number) => WorkItemRecord[];
   durableWorkItem?: (workId: string) => CollaborationRecord | undefined;
   /** These work items as one batch. */
   durableWorkItems?: (workIds: readonly string[]) => WorkItemRecord[];
@@ -627,7 +629,16 @@ export class BrokerWorkLifecycleService {
     const paged = query.perColumn !== undefined;
     const machine = this.options.registry.get(lifecycleId)!;
     const stationOf = (record: WorkItemRecord) => currentWorkStation(machine, { ...record, placement: workPlacementOf(record) });
-    const records = this.options.listWorkItems()
+    const byId = new Map<string, WorkItemRecord>();
+    for (const record of this.options.listWorkItems()) {
+      byId.set(record.id, record);
+    }
+    if (this.options.listClosedWorkItemsSince) {
+      for (const record of this.options.listClosedWorkItemsSince(closedSince, Math.max(limit * 2, 1000))) {
+        if (!byId.has(record.id)) byId.set(record.id, record);
+      }
+    }
+    const records = [...byId.values()]
       .filter(record => this.options.registry.forRecord(record).id === lifecycleId)
       .filter(record => query.includeDormant === true || !isCollaborationDormant(record))
       .filter(record => !isWorkItemTerminalState(record.state) || record.updatedAt >= closedSince)

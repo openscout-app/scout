@@ -118,22 +118,33 @@ export type MemoryTrimRequestOptions = {
 
 export class MemoryTrim {
   last?: TrimResult;
+  private lastFullAt = 0;
+  private lastGentleAt = 0;
   private running = false;
 
   constructor(private rotate: (clearTerminalCache?: boolean) => Record<string, number>, private shrink: () => void) {}
 
   run(reason: string, options: MemoryTrimRequestOptions = {}): TrimResult | undefined {
-    if (this.running || (this.last && Date.now() - this.last.at < 60_000)) return;
+    const gentle = options.gentle === true;
+    const now = Date.now();
+    // A gentle host-pressure trim must never block a subsequent full tripwire trim.
+    const cooledDown = gentle
+      ? (this.lastGentleAt > 0 && now - this.lastGentleAt < 60_000) || (this.lastFullAt > 0 && now - this.lastFullAt < 60_000)
+      : (this.lastFullAt > 0 && now - this.lastFullAt < 60_000);
+    if (this.running || cooledDown) return;
     this.running = true;
     try {
       const start = performance.now();
       const before = memoryUsageMb();
-      const evicted = this.rotate(options.gentle !== true);
+      const evicted = this.rotate(!gentle);
       this.shrink();
       if (typeof Bun !== "undefined") Bun.gc?.(true);
       const after = memoryUsageMb();
+      const finishedAt = Date.now();
+      if (gentle) this.lastGentleAt = finishedAt;
+      else this.lastFullAt = finishedAt;
       return this.last = {
-        at: Date.now(), reason, durationMs: Math.round(performance.now() - start), evicted,
+        at: finishedAt, reason, durationMs: Math.round(performance.now() - start), evicted,
         beforeRssMb: before.rssMb, beforeHeapMb: before.heapUsedMb,
         afterRssMb: after.rssMb, afterHeapMb: after.heapUsedMb,
       };
