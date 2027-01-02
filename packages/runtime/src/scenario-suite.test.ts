@@ -400,16 +400,19 @@ describe("runtime scenario suite", () => {
         8_000,
       );
 
-      expect(completed.flight?.output).toBe(`Echo: ${body}`);
+      // The adapter echoes the prompt verbatim. Only the prompt gets the
+      // reply hint. The original message in the conversation stays unchanged.
+      const echo = `Echo: ${body}\n\n(Via Scout. Your final answer is the reply.)`;
+      expect(completed.flight?.output).toBe(echo);
 
       const messages = await scenario.waitFor(
         () => scenario.listMessages(broker, delivery.conversation.id),
-        (records) => records.some((record) => record.actorId === attached.agentId && record.body === `Echo: ${body}`),
+        (records) => records.some((record) => record.actorId === attached.agentId && record.body === echo),
         8_000,
       );
       expect(messages.map((message) => message.body)).toEqual([
         body,
-        `Echo: ${body}`,
+        echo,
       ]);
 
       const reply = messages.find((message) => message.actorId === attached.agentId);

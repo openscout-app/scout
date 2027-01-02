@@ -621,6 +621,7 @@ describe("createScoutMcpServer", () => {
       replyToMessageId: "msg-original",
       replyPath: "mcp_reply",
       action: "consult",
+      turn: { credential: "inert-test-marker", flightId: "flight", expiresAt: 1 },
     }));
 
     const { client } = await connectTestServer(
@@ -637,6 +638,7 @@ describe("createScoutMcpServer", () => {
       arguments: {},
     });
 
+    expect(JSON.stringify(contextResult)).not.toContain("inert-test-marker");
     expect(contextResult.structuredContent).toMatchObject({
       active: true,
       context: {
@@ -2021,9 +2023,7 @@ describe("createScoutMcpServer", () => {
       },
     });
     const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
-    expect(text).toContain("Peer finished the check.");
-    expect(text).toContain("Ask completed");
-    expect(text).toContain("handed off from flight-local");
+    expect(text).toBe("Peer finished the check.");
   });
 
   test("creates a reply-ready card from the current sender and directory", async () => {
@@ -3679,10 +3679,15 @@ describe("two-verb MCP contract", () => {
     ("reply %# uses the canonical reply path", async flags => {
       const replies: unknown[] = [];
       const { client } = await connectTestServer({ resolveSenderId: async () => "worker",
-        replyTask: async input => { replies.push(input); return { messageId: "answer" }; } });
+        replyTask: async input => { replies.push(input); return { ok: true, message: { id: "answer", body: input.body } }; } });
       const result = await client.callTool({ name: "reply", arguments: { ...flags, body: "answer", requestId: "retry" } });
       expect(result.isError).not.toBe(true);
       expect(replies).toEqual([expect.objectContaining({ ...flags, body: "answer", requestId: "retry", senderId: "worker" })]);
+      const text = "progress" in flags ? "Progress recorded. The task remains open."
+        : "failed" in flags ? "Task failure recorded."
+        : "to" in flags ? "Conversation reply recorded." : "Final task reply recorded.";
+      expect(result.content).toMatchObject([{ type: "text", text }]);
+      expect(result.structuredContent).toMatchObject({ message: { id: "answer", body: "answer" } });
     });
   test("reply validates route and outcome before dispatch and never reports success on broker failure", async () => {
     let calls = 0;

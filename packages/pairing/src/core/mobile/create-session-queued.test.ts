@@ -115,9 +115,8 @@ test.skipIf(process.platform !== "darwin")("a start queued for memory answers th
   expect(workersStarted()).toBe(0);
 
   // The thread says what it is waiting for, without claiming to be working.
-  await until("the thread shows the wait", async () =>
-    (await getScoutMobileSessionSnapshot(conversationId)).turns.at(-1)?.id === `flight:${thread.flightId}`);
   const waiting = await getScoutMobileSessionSnapshot(conversationId);
+  expect(waiting.turns.at(-1)?.id).toBe(`flight:${thread.flightId}`);
   expect(waiting.turns.at(-1)?.blocks[0]?.block.text).toContain("host memory");
   expect(waiting.currentTurnId).toBeNull();
   expect((await getScoutMobileSessions()).map((session) => session.id)).toContain(conversationId);
@@ -136,8 +135,13 @@ test.skipIf(process.platform !== "darwin")("a start queued for memory answers th
   expect(empty.session.conversationId).not.toBe(conversationId);
   expect(await answeredInTime(phone.createSession(blank))).toEqual(empty);
 
+  // The phone has the thread open. The pairing process writes nothing from here until the work completes.
+  const showsWait = async () => (await getScoutMobileSessionSnapshot(conversationId)).turns
+    .some((turn) => turn.id === `flight:${thread.flightId}`);
+  expect(await showsWait()).toBe(true);
   setLaunchHold(false);
   await until("the work completes", async () => (await readRecords(baseUrl)).flights[0]?.state === "completed");
+  expect(await showsWait()).toBe(false);
   const done = await readRecords(baseUrl);
   expect(done.flights).toHaveLength(1);
   expect(done.asks).toHaveLength(1);

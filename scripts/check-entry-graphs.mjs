@@ -35,14 +35,14 @@ export const ENTRY_BUDGETS = [
   // uses assistant-text and OpenCode's greeting reader.
   { entry: `${RUNTIME}/facades/client.ts`, maxFiles: 343, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/config.ts`, maxFiles: 184, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/daemon.ts`, maxFiles: 228, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/daemon.ts`, maxFiles: 230, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/extensions.ts`, maxFiles: 14, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   // This facade re-exports local-agents.ts.
-  { entry: `${RUNTIME}/facades/harnesses.ts`, maxFiles: 487, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE] },
-  { entry: `${RUNTIME}/facades/mesh.ts`, maxFiles: 234, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/routing.ts`, maxFiles: 204, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/setup.ts`, maxFiles: 338, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/storage.ts`, maxFiles: 314, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/harnesses.ts`, maxFiles: 489, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE] },
+  { entry: `${RUNTIME}/facades/mesh.ts`, maxFiles: 236, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/routing.ts`, maxFiles: 206, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/setup.ts`, maxFiles: 340, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/storage.ts`, maxFiles: 316, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
 ];
 
 /** `export * from` statements in the runtime root. The count may only go down. */

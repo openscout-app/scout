@@ -252,7 +252,7 @@ function humanText(raw) {
 		const words = text.indexOf("› ");
 		text = words < 0 ? "" : beforeDelivery(text.slice(words + 2));
 	}
-	text = text.replace(/ ?<!-- SCOUT .*$/, "").replace(/ ?\((?:From|For your information, from) \S+ through Scout\..*$/, "").replace(/^#{1,6} /, "").trim();
+	text = text.replace(/ ?<!-- SCOUT .*$/, "").replace(/ ?\((?:(?:From|For your information, from) (?:unverified sender )?\S+ through Scout\.|Via Scout\.)[^()]*(?:\)(?: Scout task \S+)?)?$/, "").replace(/^#{1,6} /, "").trim();
 	return /[\p{L}\p{N}]/u.test(text) && !isRedacted(text) ? text : null;
 }
 var folded = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -630,7 +630,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
 	}
 }
 function esc(text) {
-	return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+	return String(text ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 }
 function scoutMark() {
 	return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;

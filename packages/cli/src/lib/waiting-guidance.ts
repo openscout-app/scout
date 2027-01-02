@@ -1,6 +1,20 @@
-import { flightPermissionRefusals, flightPermissionRequest, flightWaitingOn, type FlightPermissionRequest } from "@openscout/protocol";
+import { flightPermissionRefusals, flightPermissionRequest, flightSettlesAsk, flightWaitingOn, type FlightPermissionRequest } from "@openscout/protocol";
 
 import type { ScoutFlightRecord } from "./core/broker/transport.ts";
+
+/** Only a settled, successful wait can drop its follow-up instructions. */
+export function completedWaitAnswer(result: {
+  flight: ScoutFlightRecord | null;
+  output: string | null;
+  error: string | null;
+  pendingPermission?: FlightPermissionRequest;
+  timedOut: boolean;
+}): string | undefined {
+  if (result.flight?.state !== "completed" || !flightSettlesAsk(result.flight)
+    || !result.output?.trim() || result.error || result.pendingPermission || result.timedOut) return undefined;
+  const refusals = refusalDetailLines(result.flight);
+  return refusals.length ? [result.output, refusals.join("\n")].join("\n\n") : result.output;
+}
 
 /** The scopes `scout permissions decide` sends. A rule for every project is written in Scout, not here. */
 export const CLI_PERMISSION_DECISIONS = ["once", "project", "deny"] as const;

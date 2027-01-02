@@ -355,7 +355,8 @@ export class BrokerDecisionCardService {
     const invocation = messageId ? this.options.invocation(invocationIdForMessage(messageId)) : undefined;
     const flight = invocation ? this.options.currentFlight(invocation.id) : undefined;
     const taskMeta = invocation?.metadata ?? {};
-    const permission = metadata.permissionRequest as { decisionLabels?: Record<string, string>; decisions?: string[] } | undefined;
+    const permission = metadata.permissionRequest as { invocationId?: string; decisionLabels?: Record<string, string>; decisions?: string[] } | undefined;
+    const taskId = invocation?.id ?? text(permission?.invocationId);
     const answer = metadata.decisionAnswer as StoredAnswer | undefined;
     const requests = Array.isArray(metadata.decisionRequests) ? metadata.decisionRequests as Array<{ note?: string; at: number }> : undefined;
     const { card, origin } = this.cardFor(record);
@@ -374,7 +375,7 @@ export class BrokerDecisionCardService {
       id: record.id,
       ...(messageId ? { messageId } : {}),
       ...(record.conversationId ? { conversationId: record.conversationId } : {}),
-      ...(invocation ? { taskId: invocation.id } : {}),
+      ...(taskId ? { taskId } : {}),
       ...(record.askedById ? { askedBy: record.askedById } : {}),
       createdAt: record.createdAt,
       state,

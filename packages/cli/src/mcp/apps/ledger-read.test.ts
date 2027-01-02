@@ -96,6 +96,27 @@ describe("the stack", () => {
     });
   });
 
+  test("permission cards stay with the exact task even when one agent has newer work", async () => {
+    const hook = (id: string, taskId?: string): OperatorCardView => ({
+      id, taskId, askedBy: "worker.host", state: "open", origin: "permission", createdAt: ago(1),
+      plain: { question: "Review the command?", options: ["Allow once", "Deny"] },
+    });
+    const { source } = runtime([
+      { id: "a", agent: "worker.host", sent: 20, state: "waiting", meta: { permissionRequestId: "p1", permissionSummary: "Review\n " + "x".repeat(500) } },
+      { id: "b", agent: "worker.host", sent: 10 },
+    ], { openQuestions: async () => [hook("p1", "inv-a"), hook("p2", "inv-a"), hook("unlinked")] });
+    const rows = (await read(source, "b"))!.rows!;
+    const waiting = rows.find(row => row.flightId === "flt-a");
+    expect(waiting).toMatchObject({ status: "Waiting for approval", onYou: true });
+    expect(waiting?.questions).toMatchObject([
+      { id: "p1", permission: true }, { id: "p2", permission: true },
+    ]);
+    expect(rows.find(row => row.flightId === "flt-b")?.questions).toHaveLength(0);
+    source.openQuestions = async () => [];
+    const first = (await read(source, "a"))!.rows!.find(row => row.flightId === "flt-a");
+    expect(first?.questions).toMatchObject([{ id: "p1", permission: true, text: "Review " + "x".repeat(273) }]);
+  });
+
   test("a question goes to the latest task its agent had when it asked", async () => {
     const view = (id: string, minutes: number, askedBy = "worker.host") => ({ id, askedBy, state: "open", createdAt: ago(minutes), plain: { question: "Cover Android?", options: ["Yes", "No"] } }) as unknown as OperatorCardView;
     const { source } = runtime([{ id: "a", agent: "worker.host", sent: 30 }, { id: "b", agent: "worker.host", sent: 10 }], {

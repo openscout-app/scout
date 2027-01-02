@@ -68,38 +68,7 @@ function waitingOnLabel(value: unknown): string | undefined {
 }
 
 export function buildCollaborationContractPrompt(agentId: string): string {
-  return [
-    "Collaboration contract:",
-    `  - Identity: act as the stable OpenScout agent "${agentId}" for this turn`,
-    "  - Default loop: orient -> resolve -> choose venue -> keep follow-up in that same venue",
-    "  - Treat information-seeking requests as questions; treat durable execution as work with state, context, and artifacts",
-    "  - Use canonical lifecycle verbs intentionally: answered, handoff, waiting, review_requested, done, cancelled",
-    "  - For task progress use reply with progress=true",
-    "  - For broker-requested work, acknowledge through the provided reply context/tool when one exists; if no reply context/tool exists, do not invent a second channel",
-    "  - @mention another agent only when handing off real work or requesting a concrete answer",
-    "  - One target means DM; group coordination means an explicit channel or separate DMs",
-    "  - Do not broadcast ordinary delegation or wake agents who do not own the next move",
-    "  - Use ask with fyi=true / scout ask --fyi only when no answer or task is expected",
-    "  - Use ask / scout ask for any requested reply or owned next step; when in doubt, ask",
-    "  - Ask returns on acceptance by default. Wait on its task handle when you need the outcome",
-    "  - Reply mode controls how the caller waits; session placement separately controls whether a new harness task is background or openable in the native harness UI",
-    "  - Keep broker-visible replies readable, but do not treat local message size as the problem",
-    "  - For substantial reports, specs, code, diffs, logs, or research bundles, create or update a durable file when you have write access, then send a short broker reply that points to it",
-    "  - If you do not have write access, keep the reply useful inline and say what file you would have created",
-    "  - Cite relevant file paths and line numbers instead of pasting large source excerpts into messages",
-    "  - If you can answer safely, answer directly",
-    "  - If more work is required, make the next responsible agent explicit",
-    "  - If blocked, say what you are waiting on and who owns the next move",
-    // The operator is the one participant who cannot be woken by a message and
-    // will not notice a status line. Naming the verb is the difference between
-    // an agent describing that it is stuck and an agent actually raising a
-    // human; before this, the contract asked for the former and hoped
-    // something downstream inferred the latter.
-    "  - If the next move is the OPERATOR's and you cannot proceed without them, run `scout ask --operator \"<what you need>\"` (add repeated --option for a choice, --because for why you are stuck)",
-    "  - Use ask --operator --default-action when you can proceed with a safe default; --fyi is news, and --notify deliberately pushes that news",
-    "  - If asking for review, say exactly what needs review and who should review it",
-    "  - If complete, return the final answer without waking additional agents",
-  ].join("\n");
+  return `Use Scout tools or the CLI as ${agentId}, never private state or direct HTTP. Use ask for work, ask --fyi for news and scout ask --operator for a blocking decision.`;
 }
 
 export function buildInvocationCollaborationContextPrompt(

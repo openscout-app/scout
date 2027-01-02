@@ -1,4 +1,7 @@
+import contextlib
 import fcntl
+import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +18,11 @@ class QueueTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.env = dict(os.environ, SCOUT_BUILD_QUEUE_DIR=str(self.root / "queue"))
+        self.env = dict(
+            os.environ,
+            SCOUT_BUILD_QUEUE_DIR=str(self.root / "queue"),
+            SCOUT_BUILD_QUEUE_MEMORY_PRESSURE="1",
+        )
         self.env.pop("SCOUT_BUILD_QUEUE_ACTIVE", None)
 
     def launch(self, name, *flags, hold=False):
@@ -70,6 +77,43 @@ class QueueTest(unittest.TestCase):
             fcntl.flock(legacy, fcntl.LOCK_EX)
             self.assertEqual(self.launch("final", "--land", "--timeout", "0").wait(timeout=5), 0)
             self.assertEqual((self.root / "order").read_text(), "final\n")
+
+    def test_a_job_waits_for_memory_but_not_forever(self):
+        spec = importlib.util.spec_from_file_location("build_queue", SCRIPT)
+        queue = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(queue)
+        self.assertIn(queue.memory_pressure(), (1, 2, 4))
+
+        def waited(levels, limit):
+            now = [0]
+            readings = iter(levels)
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                queue.wait_for_memory(limit, lambda: next(readings, levels[-1]),
+                                      lambda seconds: now.__setitem__(0, now[0] + seconds), lambda: now[0])
+            return now[0], said.getvalue().count("Waiting for memory")
+
+        self.assertEqual(waited([1], 60), (0, 0))
+        self.assertEqual(waited([2], 60), (0, 0))
+        self.assertEqual(waited([4, 4, 2, 1], 60), (4, 1))
+        self.assertEqual(waited([4], 60), (60, 1))
+        self.assertEqual(waited([4], 0), (0, 0))
+
+    def test_land_can_pass_a_job_waiting_for_critical_memory(self):
+        # An ordinary build held on critical pressure releases the slot without
+        # dropping its ticket, so a --land job seeing normal pressure runs first.
+        held_env = dict(self.env, SCOUT_BUILD_QUEUE_MEMORY_PRESSURE="4")
+        writer = "import sys; open('order','a').write(sys.argv[1]+'\\n')"
+        ordinary = subprocess.Popen(
+            [sys.executable, SCRIPT, "--", sys.executable, "-c", writer, "ordinary"],
+            cwd=self.root, env=held_env, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(self.stop, ordinary)
+        pending = lambda: len(list((self.root / "queue").glob("*.wait")))
+        self.until(lambda: pending() == 1)
+        land = self.launch("final", "--land")
+        self.assertEqual(land.wait(timeout=5), 0)
+        self.assertEqual((self.root / "order").read_text().splitlines(), ["final"])
+        self.stop(ordinary)
 
     def test_dry_run_and_exit_status(self):
         self.assertEqual(self.launch("skip", "--dry-run").wait(timeout=5), 0)

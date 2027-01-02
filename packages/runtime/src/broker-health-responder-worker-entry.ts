@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { parentPort, workerData } from "node:worker_threads";
 import { closeServer, createUnixSocketRebindGuard, listenUnixSocket } from "./broker-server-lifecycle.js";
+import { recordSlowEvent } from "./slow-log.js";
 import type { BrokerHealthFlag, BrokerHealthResponderMessage, BrokerHealthResponderWorkerData } from "./broker-health-responder.js";
 
 if (!parentPort) throw new Error("health responder requires a parent port");
@@ -56,6 +57,7 @@ const stallWatch = setInterval(() => {
     }
   } else if (busySince !== null) {
     console.warn(`[openscout-runtime] ${new Date(now).toISOString()} main thread resumed after ${Math.round(main.lastTurnAt - busySince)} ms without a turn (from ${new Date(busySince).toISOString()})`);
+    recordSlowEvent({ source: "runtime", kind: "stall", name: "main_thread", ms: main.lastTurnAt - busySince, ts: main.lastTurnAt, pid: data.pid });
     busySince = null;
   }
 }, 250);

@@ -39,7 +39,7 @@ import { mobileReadWorker } from "../../db/mobile-read.ts";
 import { SQLiteControlPlaneStore } from "../../../../runtime/src/sqlite-store.ts";
 
 let broker: ReturnType<typeof Bun.serve> | undefined;
-let snapshotRequests = 0;
+let requests: string[] = [];
 const originalPublicUrl = process.env.OPENSCOUT_BROKER_URL;
 const originalBrokerUrl = process.env.OPENSCOUT_BROKER_INTERNAL_URL;
 const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
@@ -65,7 +65,7 @@ afterEach(() => {
   if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
   else process.env.OPENSCOUT_BROKER_SOCKET_PATH = originalSocketPath;
   if (fixtureRoot) rmSync(fixtureRoot, { recursive: true, force: true });
-  if (usedBroker) expect(snapshotRequests).toBeGreaterThan(0);
+  if (usedBroker) expect(requests).not.toHaveLength(0);
 });
 
 test("empty provider and terminal registry fixtures retain empty mobile shapes", async () => {
@@ -207,6 +207,72 @@ describe("getScoutMobileSessionSnapshot", () => {
 
     expect(snapshot.turns.map((turn) => turn.id)).toEqual(["msg-user"]);
     expect(snapshot.currentTurnId).toBe(null);
+  });
+
+  test("reads the same for one page however much this host has recorded", async () => {
+    const day = brokerSnapshotWithFlight({ id: "flight-running", state: "running", summary: "Working on it." });
+    installBrokerSnapshot(day);
+    const read = async () => {
+      requests = [];
+      expect((await getScoutMobileSessionSnapshot("dm.operator.scoutbot")).turns).toHaveLength(25);
+      return requests.map((path) => path.replace(/since=\d+/, "since=day")).sort();
+    };
+    const record = (count: number) => {
+      for (let i = 0; i < count; i += 1) {
+        addMessage(day, `mine-${i}`, { at: i });
+        addMessage(day, `other-${i}`, { at: i, conversationId: `chat-${i}` });
+      }
+    };
+    record(40);
+    const few = await read();
+    record(400);
+    expect(await read()).toEqual(few);
+    expect(few).toEqual([
+      "/v1/actor/scoutbot",
+      "/v1/conversation/dm.operator.scoutbot",
+      "/v1/endpoint?limit=250&maxBytes=262144&actorId=scoutbot",
+      ...["queued", "running", "waiting"].map((state) =>
+        `/v1/flight?limit=250&maxBytes=262144&targetActorId=scoutbot&state=${state}`),
+      "/v1/messages?conversationId=dm.operator.scoutbot&since=day&limit=25",
+    ]);
+  });
+
+  test("fills a page past messages it does not show", async () => {
+    const day = brokerSnapshotWithFlight({ id: "flight-queued", state: "queued", summary: "Stored." });
+    for (let i = 0; i < 24; i += 1) addMessage(day, `shown-${i}`, { at: i });
+    for (let i = 24; i < 60; i += 1) addMessage(day, `hidden-${i}`, { at: i,
+      metadata: { source: "broker-channel-attention", brokerGenerated: true, attentionKind: "channel_pointer" } });
+    installBrokerSnapshot(day);
+
+    const snapshot = await getScoutMobileSessionSnapshot("dm.operator.scoutbot", { limit: 20 });
+
+    expect(snapshot.turns.map((turn) => turn.id)).toEqual(
+      [...Array.from({ length: 19 }, (_, i) => `shown-${i + 5}`), "msg-user"]);
+    expect(snapshot.history.hasOlder).toBe(true);
+  });
+
+  test("keeps the rest of the day, and the newest answer, on a page longer than one read", async () => {
+    const day = brokerSnapshotWithFlight({ id: "flight-queued", state: "queued", summary: "Stored." });
+    for (let i = 0; i < 600; i += 1) addMessage(day, `m-${i}`, { at: i });
+    installBrokerSnapshot(day);
+    expect(await getScoutMobileConversationMessages("dm.operator.scoutbot", 1_000)).toHaveLength(601);
+
+    addMessage(day, "answer", { at: 0, createdAt: Date.now() });
+    const rows = await getScoutMobileConversationMessages("dm.operator.scoutbot", 1_000);
+
+    expect([rows.length, rows[0]?.id, rows.at(-1)?.id]).toEqual([602, "m-0", "answer"]);
+    const older = await getScoutMobileSessionSnapshot("dm.operator.scoutbot", { beforeTurnId: "m-50", limit: 2 });
+    expect(older.turns.map((turn) => turn.id)).toEqual(["m-48", "m-49"]);
+  });
+
+  test("opens an agent's chat by the agent's id, as it is now", async () => {
+    const day = brokerSnapshotWithFlight({ id: "flight-queued", state: "queued", summary: "Stored." });
+    installBrokerSnapshot(day);
+    expect((await getScoutMobileSessionSnapshot("scoutbot")).session.id).toBe("dm.operator.scoutbot");
+
+    addMessage(day, "answer", { at: 0, createdAt: Date.now() });
+
+    expect((await getScoutMobileSessionSnapshot("scoutbot")).turns.map((turn) => turn.id)).toEqual(["msg-user", "answer"]);
   });
 
   test("falls back when a resolved conversation has no title", async () => {
@@ -425,8 +491,27 @@ function brokerSnapshotWithFlight(flight: {
   };
 }
 
+/** One more message in the agent's chat, in order of `at` and an hour old. */
+function addMessage(
+  snapshot: ReturnType<typeof brokerSnapshotWithFlight>,
+  id: string,
+  { at, ...rest }: { at: number; conversationId?: string; createdAt?: number; metadata?: Record<string, unknown> },
+) {
+  (snapshot.messages as Record<string, unknown>)[id] = {
+    id,
+    conversationId: "dm.operator.scoutbot",
+    actorId: "scoutbot",
+    class: "agent",
+    body: id,
+    visibility: "private",
+    policy: "durable",
+    createdAt: Date.now() - 3_600_000 + at * 1_000,
+    ...rest,
+  };
+}
+
 function installBrokerSnapshot(snapshot: unknown) {
-  snapshotRequests = 0;
+  requests = [];
   // The core client uses the HTTP broker wire, not the legacy in-process registry.
   // Pair the control endpoint with the isolated absent Unix socket above.
   const service = {
@@ -443,18 +528,14 @@ function installBrokerSnapshot(snapshot: unknown) {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      if (snapshot === null) {
-        snapshotRequests++;
-        return new Response("unavailable", { status: 503 });
-      }
-      switch (new URL(request.url).pathname) {
+      const url = new URL(request.url);
+      requests.push(url.pathname + url.search);
+      if (snapshot === null) return new Response("unavailable", { status: 503 });
+      switch (url.pathname) {
         case "/health": return Response.json(await service.readHealth());
         case "/v1/node": return Response.json(await service.readNode());
-        case "/v1/head":
-          snapshotRequests++;
-          break;
-        }
-      return respondSpineSnapshot(new URL(request.url), await service.readSnapshot(), await service.readNode())
+      }
+      return respondSpineSnapshot(url, await service.readSnapshot(), await service.readNode())
         ?? new Response("unexpected broker route", { status: 404 });
     },
   });

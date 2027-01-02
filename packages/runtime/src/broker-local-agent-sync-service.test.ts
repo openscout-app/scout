@@ -275,6 +275,25 @@ describe("broker local agent sync helpers", () => {
     })).toEqual({ keep: "value" });
   });
 
+  test("registry refresh and core warmup keep the introduction only for the same native session", async () => {
+    const intro = { sessionId: "thread-1", version: 1, harness: "codex", via: "codex_app_server" };
+    const previous = endpoint({ metadata: { externalSessionId: "thread-1", scoutIntroduction: intro, lastError: "old failure" } });
+    for (const externalSessionId of ["thread-1", "thread-2", undefined]) {
+      const current = binding({ endpoint: endpoint({ metadata: { externalSessionId } }) });
+      const harness = createHarness({
+        snapshot: snapshot({ endpoints: { [previous.id]: previous } }),
+        bindings: [current], coreBindings: [current], configuredCoreAgentIds: [previous.agentId],
+        aliveEndpointIds: [previous.id],
+      });
+      await harness.service.bootstrap();
+      expect(harness.persistedEndpoints.length).toBeGreaterThanOrEqual(2);
+      for (const rebuilt of harness.persistedEndpoints) {
+        expect(rebuilt.metadata?.scoutIntroduction).toEqual(externalSessionId === "thread-1" ? intro : undefined);
+        expect(rebuilt.metadata?.lastError).toBeUndefined();
+      }
+    }
+  });
+
   test("preserves a missing tmux endpoint diagnostic across registry rematerialization", () => {
     const waiting = endpoint({
       id: "endpoint-missing",

@@ -14,6 +14,9 @@ test("keeps a person's words and drops only Scout's delivery wrapping", () => {
   expect(humanText("⌖ A → B · ask:abc123 › Tidy the parser delive…")).toBe("Tidy the parser…");
   expect(humanText("⌖ Sample Host (@sample) → sample-ag…")).toBeNull();
   expect(humanText("Tidy the parser. (From sample.main through Scout. When you are done, send your answer.)")).toBe("Tidy the parser.");
+  expect(humanText("Tidy the parser. (Via Scout. Your final answer is the reply.) Scout task inv-1")).toBe("Tidy the parser.");
+  expect(humanText("Tidy the parser. (From unverified sender operator through Scout. FYI. No reply needed.)")).toBe("Tidy the parser.");
+  expect(humanText("Keep (From @peer through Scout.) in this line.")).toBe("Keep (From @peer through Scout.) in this line.");
   expect(humanText("⌖talkie should show the route")).toBe("⌖talkie should show the route");
   expect(humanText("[redacted] [redacted]")).toBeNull();
   expect(humanText("Rotate [redacted] first")).toBe("Rotate [redacted] first");
