@@ -123,16 +123,6 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .v-rail>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .v-rail>b{color:var(--c-muted);opacity:.65;font-weight:400}
 .v-none{box-sizing:border-box;width:16px;height:16px;border:1px dashed var(--c-line2);border-radius:30%}
-.v-call{border-radius:8px;background:color-mix(in srgb,var(--c-warn) 7%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--c-warn) 24%,var(--c-line));transition:background .18s,box-shadow .18s}
-.v-call>.l-row{height:auto;min-height:30px;padding-block:5px;align-items:start}
-.v-call .l-coin{margin-top:2px}
-.v-call .l-t>span{font-weight:600;white-space:normal}
-.v-call .l-detail{gap:6px;padding:0 var(--l-pad) 9px 32px}
-.v-call .l-detail>p{color:var(--c-muted)}
-.v-opts{display:flex;flex-wrap:wrap;gap:6px}
-.v-btn{min-height:24px;padding:0 10px;border:1px solid var(--c-line2);border-radius:6px;background:color-mix(in srgb,var(--c-ink) 3%,transparent);color:var(--c-ink);font:500 12px/1 var(--sans);cursor:pointer;transition:background .12s}
-.v-btn:hover{background:var(--c-hover)}
-.v-btn[data-main]{border-color:transparent;background:var(--c-ink);color:var(--c-bg)}
 .v-strip{display:flex;flex-wrap:wrap;gap:12px;align-items:center;min-height:30px;padding:0 var(--l-pad);color:var(--c-muted);font-size:12px}
 .v-strip b{color:var(--c-ink);font-weight:500}
 .v-empty{display:flex;align-items:center;min-height:30px;padding:0 var(--l-pad);color:var(--c-muted);font-size:12px}
@@ -154,7 +144,66 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
   .l-row>.l-now{grid-column:2;grid-row:2;justify-content:flex-start;line-height:16px;text-align:left}
   .l-row:not(:has(>.l-now)){min-height:30px}
 }
-@media (prefers-reduced-motion:reduce){.ledger,.ledger *,.ledger *::before,.ledger *::after{animation:none!important;transition:none!important}}</style>
+@media (prefers-reduced-motion:reduce){.ledger,.ledger *,.ledger *::before,.ledger *::after{animation:none!important;transition:none!important}}.sp-wrap{position:relative;min-width:0}
+.sp-wrap[data-live="1"]>.sp-card{display:none}
+.sp-embed{display:none;width:100%;border:0;border-radius:7px;background:transparent}
+.sp-wrap[data-live="1"]>.sp-embed{display:block}
+.sp-card{display:flex;flex-direction:column;min-width:0;border:1px solid color-mix(in srgb,var(--c-warn) 46%,var(--c-line));border-radius:7px;background:var(--c-bg);overflow:hidden;font-size:12.5px}
+.sp-card[data-settled="1"]{border-color:var(--c-line)}
+.sp-card[data-kind="decision"]{border-color:var(--c-line2)}
+.sp-head{display:flex;align-items:center;gap:6px;min-width:0;padding:6px 10px;border-bottom:1px solid color-mix(in srgb,var(--c-warn) 28%,var(--c-line));background:color-mix(in srgb,var(--c-warn) 9%,var(--c-bg))}
+.sp-card[data-settled="1"] .sp-head,.sp-card[data-kind="decision"] .sp-head{border-bottom-color:var(--c-line);background:color-mix(in srgb,var(--c-ink) 3%,var(--c-bg))}
+.sp-dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--c-warn)}
+.sp-card[data-settled="1"] .sp-dot{background:var(--c-ok)}
+.sp-card[data-kind="decision"] .sp-dot{background:var(--c-ink);opacity:.65}
+.sp-label{flex:none;color:var(--c-warn);font:600 11px/1.2 var(--mono);white-space:nowrap}
+.sp-card[data-settled="1"] .sp-label,.sp-card[data-kind="decision"] .sp-label{color:var(--c-muted)}
+.sp-reason{flex:1 1 auto;min-width:0;overflow:hidden;color:var(--c-ink);font:500 12px/1.3 var(--sans);text-overflow:ellipsis;white-space:nowrap}
+.sp-where{flex:0 1 auto;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--c-muted);font-size:11px}
+.sp-body{display:flex;flex-direction:column;gap:6px;padding:7px 10px;min-width:0}
+.sp-ctx{font-size:11.5px;line-height:1.45;color:var(--c-muted);overflow-wrap:anywhere}
+.sp-cmd{display:grid;min-width:0;margin:0;overflow:hidden;border:1px solid var(--c-line);border-radius:5px;background:color-mix(in srgb,var(--c-ink) 3%,transparent)}
+.sp-cmd-hd{display:flex;align-items:center;gap:6px;height:22px;padding:0 4px 0 8px;border-bottom:1px solid var(--c-line);font:11px/1 var(--mono);color:var(--c-muted)}
+.sp-cmd-cwd{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp-cmd-copy,.sp-cmd-more{flex:none;padding:1px 6px;border:0;border-radius:4px;background:none;color:var(--c-muted);font:11px/18px var(--sans);cursor:pointer}
+.sp-cmd-copy:hover,.sp-cmd-more:hover{color:var(--c-ink);background:var(--c-hover)}
+.sp-cmd-more{justify-self:start;margin:0 0 4px 4px}
+.sp-cmd-body{margin:0;padding:6px 8px;max-height:190px;overflow:auto;font:11.5px/1.5 var(--mono);color:color-mix(in srgb,var(--c-ink) 86%,var(--c-muted));white-space:pre-wrap;overflow-wrap:anywhere;scrollbar-width:thin}
+.sp-cmd-body code{font:inherit}
+.sp-line{display:block;min-height:1.5em}
+.sp-cmd[data-shell="1"] .sp-line:first-child::before{content:"$ ";color:var(--c-muted);user-select:none}
+.sp-line[data-doc="1"]{margin-inline:-8px;padding-inline:16px 8px;background:color-mix(in srgb,var(--c-ink) 4%,transparent);color:var(--c-muted)}
+.sp-t[data-k="prog"]{color:var(--c-ink);font-weight:600}
+.sp-t[data-k="flag"]{color:color-mix(in srgb,var(--c-warn) 78%,var(--c-muted))}
+.sp-t[data-k="str"]{color:color-mix(in srgb,#3b82f6 80%,var(--c-ink))}
+.sp-t[data-k="var"]{color:color-mix(in srgb,var(--c-ok) 80%,var(--c-ink))}
+.sp-t[data-k="op"]{color:var(--c-muted)}
+.sp-fields{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 8px;margin:0;padding:6px 8px;font:11.5px/1.45 var(--mono)}
+.sp-fields dt{color:var(--c-muted)}
+.sp-fields dd{margin:0;color:var(--c-ink);overflow-wrap:anywhere}
+.sp-scope,.sp-ans span{font-size:11px;color:var(--c-muted)}
+.sp-ans{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--c-ink)}
+.sp-bar{display:flex;flex-direction:column;gap:5px;padding:6px 10px;border-top:1px solid var(--c-line);background:color-mix(in srgb,var(--c-ink) 2.5%,transparent)}
+.sp-acts{display:flex;flex-wrap:wrap;align-items:center;gap:5px 6px}
+.sp-acts[data-stack="1"]{display:grid;grid-template-columns:minmax(0,1fr);gap:4px}
+.sp-btn,.sp-deny{display:inline-flex;align-items:center;gap:6px;min-height:26px;padding:3px 9px;border-radius:5px;font:500 12px/1.25 var(--sans);text-align:left;cursor:pointer;max-width:100%}
+.sp-acts[data-stack="1"] :is(.sp-btn,.sp-deny){width:100%;padding:4px 8px}
+.sp-btn{border:1px solid var(--c-line2);background:transparent;color:var(--c-ink)}
+.sp-btn:hover:not(:disabled){background:var(--c-hover)}
+.sp-btn[data-pri="1"]{border-color:color-mix(in srgb,var(--c-warn) 55%,var(--c-line));background:color-mix(in srgb,var(--c-warn) 11%,transparent);color:var(--c-warn)}
+.sp-btn[data-pri="1"]:hover:not(:disabled){background:color-mix(in srgb,var(--c-warn) 18%,transparent)}
+.sp-card[data-kind="decision"] .sp-btn[data-pri="1"]{border-color:transparent;background:var(--c-ink);color:var(--c-bg)}
+.sp-deny{border:1px solid transparent;background:transparent;color:var(--c-muted)}
+.sp-acts[data-stack="1"] .sp-deny{border-color:var(--c-line)}
+.sp-deny:hover:not(:disabled){color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 8%,transparent)}
+.sp-opt-txt{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
+.sp-opt-sub{font-size:11px;font-weight:400;color:var(--c-muted);overflow-wrap:anywhere}
+.sp-kbd{flex:none;display:inline-grid;place-items:center;min-width:16px;height:16px;padding:0 4px;border:1px solid var(--c-line2);border-radius:3px;font:500 10px/1 var(--mono);color:var(--c-muted)}
+.sp-btn[data-pri="1"] .sp-kbd{border-color:color-mix(in srgb,currentColor 32%,transparent);color:currentColor}
+.sp-meta-row{display:flex;align-items:center;gap:10px;min-height:18px;font-size:11px;color:var(--c-muted)}
+.sp-status{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp-link{flex:none;padding:0;border:0;background:none;color:var(--c-muted);font:11px/1.2 var(--sans);cursor:pointer;white-space:nowrap}
+.sp-link:hover{color:var(--c-ink);text-decoration:underline}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -713,6 +762,13 @@ function coin(r) {
 	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
 	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
 }
+async function reviewPermission(card, target) {
+	try {
+		const result = await card.call({ name: "scout_permission_review", arguments: target });
+		if (!result.isError && result.structuredContent?.opened === true) return "Confirmation requested. Check the action in the system prompt.";
+	} catch {}
+	return "Couldn’t confirm a single local request. Refresh or open Scout to check.";
+}
 function workLink(data) {
 	for (const value of [data.workUrl, data.followUrl]) {
 		if (!value) continue;
@@ -770,6 +826,289 @@ async function openCardLink(card, value) {
 	card.linkFallback = result === "opened" ? null : url.href;
 	card.render();
 }
+var FOLD = 5;
+var SHELL_RE = /^(?:bash|shell|run_command|terminal|sh|zsh)$/i;
+var NATIVE_RE = /^native:([a-z0-9_-]+):[0-9a-f-]{8,}$/i;
+var EMBED_PREFIX = "scout:permission-embed:";
+var str = (v) => typeof v === "string" && v.trim() ? v.trim() : null;
+var isOpenDecisionRecord = (v) => v.state === "open" || v.state === "needs_material";
+var isPermissionRecord = (v) => v.card?.kind === "permission";
+function cleanAskedBy(raw) {
+	const s = str(raw);
+	if (!s) return null;
+	return NATIVE_RE.exec(s)?.[1] ?? s.replace(/\.[^.]+$/, "").replace(/^agent\./, "");
+}
+function formatDecisionWhere(v) {
+	const w = v.card?.where;
+	if (typeof w === "string" && w.trim())
+		return { label: w.trim(), project: null };
+	if (w && typeof w === "object") {
+		const project = str(w.project);
+		const parts = [str(w.session), str(w.harness), !str(w.session) ? project : null, str(w.host)].filter((p) => Boolean(p)).filter((p, i, a) => a.indexOf(p) === i);
+		return { label: parts.join(" · ") || cleanAskedBy(v.askedBy), project };
+	}
+	return { label: cleanAskedBy(v.askedBy), project: null };
+}
+function normalizeDecisionOptions(v) {
+	const c = v.card;
+	if (c?.kind === "permission" && Array.isArray(c.answers) && c.answers.length) {
+		const raw = c.answers.slice(0, 6);
+		const stacked = raw.length >= 4 || raw.some((a) => (str(a.label)?.length ?? 0) > 22 || Boolean(a.grants?.length));
+		return raw.map((a, i) => {
+			const rk = str(a.kind);
+			const kind = rk === "deny" ? "deny" : rk === "allow_always" ? "allow_always" : rk === "allow_once" ? "allow_once" : "choice";
+			const label = str(a.label) ?? (kind === "allow_once" ? "Allow once" : kind === "allow_always" ? "Allow always" : kind === "deny" ? "Deny" : `Option ${i + 1}`);
+			const sub = Array.isArray(a.grants) && a.grants.length ? `Grants ${a.grants.slice(0, 2).join(", ")}` : null;
+			const kbd = stacked ? String(i + 1) : kind === "allow_once" ? "Y" : kind === "allow_always" ? "A" : kind === "deny" ? "N" : String(i + 1);
+			return { key: rk ?? String(i + 1), label, sub, kind, primary: kind === "allow_once" || i === 0 && kind !== "deny", kbd };
+		});
+	}
+	if (Array.isArray(c?.options) && c.options.length) {
+		return c.options.slice(0, 6).map((o, i) => ({
+			key: str(o.key) ?? String(i + 1),
+			label: str(o.label) ?? str(o.key) ?? `Option ${i + 1}`,
+			sub: str(o.result),
+			kind: "choice",
+			primary: i === 0,
+			kbd: str(o.key) ?? String(i + 1)
+		}));
+	}
+	return (v.plain?.options ?? []).filter((o) => typeof o === "string" && o.trim()).slice(0, 6).map((label, i) => ({
+		key: String(i + 1),
+		label: label.trim(),
+		sub: null,
+		kind: "choice",
+		primary: i === 0,
+		kbd: String(i + 1)
+	}));
+}
+function tokenizeShell(line, progFirst) {
+	let seen = !progFirst;
+	return line.split(/(\s+)/).map((p) => {
+		if (!p || /^\s+$/.test(p)) return esc(p);
+		if (/^(?:&&|\|\||\||;|>|>>|<|<<-?'?[\w-]+'?|2>&1)$/.test(p)) {
+			seen = false;
+			return `<span class="sp-t" data-k="op">${esc(p)}</span>`;
+		}
+		if (/^['"].*['"]$/.test(p))
+			return `<span class="sp-t" data-k="str">${esc(p)}</span>`;
+		if (/^\$[A-Za-z_]\w*$|^[A-Za-z_]\w*=/.test(p))
+			return `<span class="sp-t" data-k="var">${esc(p)}</span>`;
+		if (/^--?[\w-]+/.test(p))
+			return `<span class="sp-t" data-k="flag">${esc(p)}</span>`;
+		if (!seen) {
+			seen = true;
+			return `<span class="sp-t" data-k="prog">${esc(p)}</span>`;
+		}
+		return esc(p);
+	}).join("");
+}
+function renderCommand(id, action, project, expanded) {
+	const tool = str(action.tool);
+	const cmd = str(action.command);
+	const target = str(action.target);
+	const fields = Array.isArray(action.fields) ? action.fields.filter((f) => str(f.key) && str(f.value)) : [];
+	const text = cmd ?? target;
+	if (!text && !fields.length) return "";
+	const shell = Boolean(cmd && (tool ? SHELL_RE.test(tool) : /(?:&&|\|\||\||<<|\b(?:python3?|bun|npm|git|sed|cat|rm|mv|cp|curl)\b)/.test(cmd)));
+	const rawLines = text ? text.split(/\r?\n/) : [];
+	const hasMore = rawLines.length > FOLD;
+	const shown = hasMore && !expanded ? rawLines.slice(0, FOLD) : rawLines;
+	let docEnd = null;
+	const body = shown.map((line, i) => {
+		if (docEnd !== null) {
+			if (line.trim() === docEnd)
+				docEnd = null;
+			return `<span class="sp-line" data-doc="1">${esc(line)}</span>`;
+		}
+		const hd = /<<-?\s*['"]?([A-Za-z_][\w-]*)['"]?/.exec(line);
+		if (hd)
+			docEnd = hd[1];
+		return `<span class="sp-line">${shell ? tokenizeShell(line, i === 0) : esc(line)}</span>`;
+	}).join("");
+	return `<figure class="sp-cmd" data-shell="${shell ? "1" : "0"}"><figcaption class="sp-cmd-hd"><span class="sp-cmd-cwd">${esc(project ?? tool ?? (shell ? "shell" : "action"))}</span>` + (text ? `<button type="button" class="sp-cmd-copy" data-sp-copy="${esc(id)}" aria-label="Copy command">Copy</button>` : "") + `</figcaption>` + (text ? `<pre class="sp-cmd-body" tabindex="0"><code>${body}</code></pre>` : "") + (hasMore ? `<button type="button" class="sp-cmd-more" data-sp-more="${esc(id)}" aria-expanded="${expanded}">${expanded ? "Show less" : `Show all (${rawLines.length} lines)`}</button>` : "") + (fields.length ? `<dl class="sp-fields">${fields.slice(0, 6).map((f) => `<dt>${esc(f.key)}</dt><dd>${esc(f.value)}</dd>`).join("")}</dl>` : "") + `</figure>`;
+}
+function isLoopbackWebOrigin(origin) {
+	if (!origin) return false;
+	try {
+		const u = new URL(origin);
+		return (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]");
+	} catch {
+		return false;
+	}
+}
+var permissionInboxPath = (v) => `/inbox?request=${encodeURIComponent(isPermissionRecord(v) && !v.id.startsWith("permission:") ? `permission:${v.id}` : v.id)}`;
+function renderStandardDecisionCard(v, opts = {}) {
+	const c = v.card;
+	const settled = !isOpenDecisionRecord(v);
+	const perm = isPermissionRecord(v);
+	const { label: where, project } = formatDecisionWhere(v);
+	const tool = str(c?.action?.tool);
+	const reason = str(v.plain?.because) ?? str(c?.reason);
+	const question = str(c?.question) ?? str(v.plain?.question) ?? str(c?.action?.summary) ?? "Decision waiting";
+	const scope = str(c?.scope);
+	const choices = normalizeDecisionOptions(v);
+	const stack = choices.length >= 4 || choices.some((o) => o.label.length > 22 || Boolean(o.sub));
+	const answerSaid = str(v.answer?.text) ?? str(v.answer?.answer);
+	const headText = perm ? reason ?? str(c?.action?.summary) ?? question : question;
+	const timeText = settled ? v.state ?? "settled" : age(v.createdAt);
+	let body = "";
+	if (perm && c?.action) {
+		body += renderCommand(v.id, c.action, project, Boolean(opts.expanded));
+		if (scope && !settled)
+			body += `<div class="sp-scope">${esc(scope)}</div>`;
+	} else if (reason) {
+		body += `<div class="sp-ctx">${esc(reason)}</div>`;
+	}
+	if (settled) {
+		const meta = [v.answer?.by === "default" ? "default" : null, typeof v.answer?.at === "number" ? `${age(v.answer.at)} ago` : null].filter(Boolean).join(" · ");
+		body += `<div class="sp-ans"><b>${esc(answerSaid ?? v.state ?? "Settled")}</b>${meta ? `<span>${esc(meta)}</span>` : ""}</div>`;
+	}
+	let bar = "";
+	if (!settled) {
+		const buttons = choices.map((o) => {
+			const kbd = o.kbd ? `<kbd class="sp-kbd">${esc(o.kbd)}</kbd>` : "";
+			const txt = o.sub ? `<span class="sp-opt-txt"><span>${esc(o.label)}</span><span class="sp-opt-sub">${esc(o.sub)}</span></span>` : `<span>${esc(o.label)}</span>`;
+			const attr = perm ? `data-sp-review="${esc(v.id)}"` : `data-sp-pick="${esc(v.id)}"`;
+			return `<button type="button" class="${o.kind === "deny" ? "sp-deny" : "sp-btn"}"${o.primary ? ` data-pri="1"` : ""} ${attr} data-sp-choice="${esc(o.label)}">${stack ? `${kbd}${txt}` : `${txt}${kbd}`}</button>`;
+		}).join("");
+		const links = [
+			opts.canMessage ? `<button type="button" class="sp-link" data-sp-discuss="${esc(v.id)}">Discuss</button>` : "",
+			opts.openUrl ? `<button type="button" class="sp-link" data-sp-open="${esc(opts.openUrl)}">Open in Scout</button>` : ""
+		].filter(Boolean).join("");
+		bar = `<div class="sp-bar">${buttons ? `<div class="sp-acts"${stack ? ` data-stack="1"` : ""} role="group" aria-label="${perm ? "Permission choices" : "Decision choices"}">${buttons}</div>` : ""}${opts.status || links ? `<div class="sp-meta-row"><span class="sp-status" role="status">${esc(opts.status ?? "")}</span>${links}</div>` : ""}</div>`;
+	} else if (opts.openUrl) {
+		bar = `<div class="sp-bar"><div class="sp-meta-row"><span class="sp-status"></span><button type="button" class="sp-link" data-sp-open="${esc(opts.openUrl)}">Open in Scout</button></div></div>`;
+	}
+	const cardHtml = `<section class="sp-card" data-kind="${perm ? "permission" : "decision"}" data-settled="${settled ? "1" : "0"}" data-sp-id="${esc(v.id)}">` + `<header class="sp-head"><span class="sp-dot" aria-hidden="true"></span><span class="sp-label">${esc(perm ? `Permission${tool ? ` · ${tool}` : ""}` : "Decision")}</span>` + `<span class="sp-reason" title="${esc(headText)}">${esc(headText)}</span>` + (where ? `<span class="sp-where" title="${esc(where)}">${esc(where)}</span>` : "") + (timeText ? `<span class="sp-where">${esc(timeText)}</span>` : "") + `</header>${body ? `<div class="sp-body">${body}</div>` : ""}${bar}</section>`;
+	const canEmbed = !settled && perm && isLoopbackWebOrigin(opts.embedOrigin);
+	return `<div class="sp-wrap"${canEmbed ? ` data-sp-embed-id="${esc(v.id)}" data-sp-embed-origin="${esc(opts.embedOrigin)}"` : ""}>${cardHtml}</div>`;
+}
+function createPermissionCardController(card, callbacks) {
+	const expandedIds = new Set;
+	const statusById = new Map;
+	let listening = false;
+	function ensureListener() {
+		if (listening || typeof window === "undefined") return;
+		listening = true;
+		window.addEventListener("message", (ev) => {
+			const d = ev.data;
+			if (!d || typeof d.type !== "string" || !d.type.startsWith(EMBED_PREFIX) || typeof d.id !== "string" || !d.id) return;
+			for (const wrap of document.querySelectorAll(`.sp-wrap[data-sp-embed-id="${CSS.escape(d.id)}"]`)) {
+				if (wrap.dataset.spEmbedOrigin !== ev.origin) continue;
+				const frame = wrap.querySelector("iframe.sp-embed");
+				if (!frame) continue;
+				if (d.type === `${EMBED_PREFIX}ready` || d.type === `${EMBED_PREFIX}resize`) {
+					const h = typeof d.height === "number" && Number.isFinite(d.height) ? Math.max(88, Math.min(560, Math.ceil(d.height))) : 180;
+					frame.style.height = `${h}px`;
+					wrap.dataset.live = "1";
+				} else if (d.type === `${EMBED_PREFIX}decided`) {
+					statusById.set(d.id, "Decision sent.");
+					callbacks.onDecided?.(d.id);
+				}
+			}
+		});
+	}
+	return {
+		expandedIds,
+		statusById,
+		syncEmbeds(root) {
+			if (typeof document === "undefined") return;
+			const wraps = root.querySelectorAll(".sp-wrap[data-sp-embed-id]");
+			if (!wraps.length) return;
+			ensureListener();
+			const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+			for (const wrap of wraps) {
+				const id = wrap.dataset.spEmbedId;
+				const origin = wrap.dataset.spEmbedOrigin;
+				if (!id || !isLoopbackWebOrigin(origin) || wrap.querySelector("iframe.sp-embed")) continue;
+				const frame = document.createElement("iframe");
+				frame.className = "sp-embed";
+				frame.title = "Scout permission approval";
+				frame.src = `${origin}/embed/permission?id=${encodeURIComponent(id)}&theme=${theme}`;
+				wrap.appendChild(frame);
+			}
+		},
+		handleClick(target, records) {
+			if (!target) return false;
+			const btn = target.closest("button[data-sp-copy],button[data-sp-more],button[data-sp-review],button[data-sp-pick],button[data-sp-discuss],button[data-sp-open]");
+			if (!btn) return false;
+			if (btn.dataset.spCopy) {
+				const rec = records.find((r) => r.id === btn.dataset.spCopy);
+				const raw = str(rec?.card?.action?.command) ?? str(rec?.card?.action?.target) ?? "";
+				if (raw)
+					card.copy(raw).then((ok) => {
+						btn.textContent = ok ? "Copied" : "Copy";
+						if (ok)
+							window.setTimeout(() => {
+								btn.textContent = "Copy";
+							}, 1400);
+					});
+				return true;
+			}
+			if (btn.dataset.spMore) {
+				const id = btn.dataset.spMore;
+				if (expandedIds.has(id))
+					expandedIds.delete(id);
+				else
+					expandedIds.add(id);
+				callbacks.render();
+				return true;
+			}
+			if (btn.dataset.spReview) {
+				const id = btn.dataset.spReview;
+				if (card.can("tools")) {
+					statusById.set(id, "Opening Scout confirmation…");
+					callbacks.render();
+					reviewPermission(card, { requestId: id }).then((msg) => {
+						statusById.set(id, msg);
+						callbacks.render();
+					});
+				} else {
+					const rec = records.find((r) => r.id === id);
+					const url = rec ? card.page(permissionInboxPath(rec)) : null;
+					if (url) {
+						if (callbacks.onOpen)
+							callbacks.onOpen(url);
+						else
+							openCardLink(card, url);
+					}
+				}
+				return true;
+			}
+			if (btn.dataset.spPick) {
+				const id = btn.dataset.spPick;
+				const choice = btn.dataset.spChoice ?? "";
+				if (card.can("message") && choice) {
+					statusById.set(id, `Sending "${choice}"…`);
+					callbacks.render();
+					card.say(`For Scout decision ${id}, choose: ${choice}`).then((ok) => {
+						statusById.set(id, ok ? `Sent "${choice}" to chat.` : "Chat did not accept the message.");
+						callbacks.render();
+					});
+				}
+				return true;
+			}
+			if (btn.dataset.spDiscuss) {
+				const id = btn.dataset.spDiscuss;
+				if (card.can("message"))
+					card.say(`Help me decide on Scout decision ${id}.`).then((ok) => {
+						statusById.set(id, ok ? "Sent to chat." : "Chat did not accept the message.");
+						callbacks.render();
+					});
+				return true;
+			}
+			if (btn.dataset.spOpen) {
+				if (callbacks.onOpen)
+					callbacks.onOpen(btn.dataset.spOpen);
+				else
+					openCardLink(card, btn.dataset.spOpen);
+				return true;
+			}
+			return false;
+		}
+	};
+}
 var PRESETS = [
 	["overview", "Overview"],
 	["board", "Board"],
@@ -784,7 +1123,11 @@ var failure = null;
 var openKey = null;
 var peekCache = new Map;
 var card = new Card("View", draw);
-function str(value) {
+var permCtrl = createPermissionCardController(card, {
+	render: () => paintKeepingFocus(),
+	onDecided: () => void reload(lastArgs)
+});
+function str2(value) {
 	return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 function asArray(value) {
@@ -819,21 +1162,21 @@ function renderBoard(block) {
 	const visible = cards.slice(0, ROW_CAP);
 	if (!visible.length) return groupHtml(block.title, `<div class="v-empty">Nothing matching on the board.</div>`, 0);
 	const items = visible.map((c) => {
-		const workId = str(c.workId) ?? "task";
+		const workId = str2(c.workId) ?? "task";
 		const key = `board:${workId}`;
 		const isOpen = openKey === key;
 		const claim = asRecord(c.claim);
-		const holder = str(claim.claimantName) ?? str(claim.claimantId) ?? str(c.ownerName) ?? str(c.ownerId);
-		const harness = str(claim.claimantHarness) ?? str(c.ownerHarness) ?? str(asRecord(c.activeFlight).harness);
-		const waiting = str(c.waitingOn);
+		const holder = str2(claim.claimantName) ?? str2(claim.claimantId) ?? str2(c.ownerName) ?? str2(c.ownerId);
+		const harness = str2(claim.claimantHarness) ?? str2(c.ownerHarness) ?? str2(asRecord(c.activeFlight).harness);
+		const waiting = str2(c.waitingOn);
 		const yours = isWaitingOnOperator(waiting);
-		const col = str(c.column);
+		const col = str2(c.column);
 		const stateClass = yours ? "m-waiting" : holder || c.activeFlight ? "m-working" : "";
 		const mark = yours ? "waiting" : holder || c.activeFlight ? "working" : "idle";
 		const icon = harness ? coin({ harness, name: holder ?? workId, mark }) : `<i class="v-none" aria-hidden="true"></i>`;
 		const nowHtml = waiting ? `<span class="l-now">${yours ? `<span class="l-part"><i class="l-wait"></i><span>${esc(waiting)}</span></span>` : `<span class="l-quiet">${esc(waiting)}</span>`}</span>` : col ? `<span class="l-now"><span class="l-quiet">${esc(col)}</span></span>` : "";
-		const detail = `<div class="l-detail"><div class="l-lists"><div><h4>Details</h4><ul>` + `<li><span>Status</span><span>${esc(col ?? str(c.state) ?? "open")}</span></li>` + `<li><span>Lead</span><span>${esc(holder ?? "Unclaimed")}</span></li>` + `</ul></div></div>${str(c.summary) ? `<p>${esc(str(c.summary))}</p>` : ""}</div>`;
-		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${icon}<span class="l-t"><span>${esc(str(c.title) ?? workId)}</span></span>` + `${nowHtml}<time>${esc(age(typeof c.updatedAt === "number" ? c.updatedAt : undefined))}</time>${CHEV}` + `</button>` + `<div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div>` + `</li>`;
+		const detail = `<div class="l-detail"><div class="l-lists"><div><h4>Details</h4><ul>` + `<li><span>Status</span><span>${esc(col ?? str2(c.state) ?? "open")}</span></li>` + `<li><span>Lead</span><span>${esc(holder ?? "Unclaimed")}</span></li>` + `</ul></div></div>${str2(c.summary) ? `<p>${esc(str2(c.summary))}</p>` : ""}</div>`;
+		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${icon}<span class="l-t"><span>${esc(str2(c.title) ?? workId)}</span></span>` + `${nowHtml}<time>${esc(age(typeof c.updatedAt === "number" ? c.updatedAt : undefined))}</time>${CHEV}` + `</button>` + `<div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div>` + `</li>`;
 	}).join("");
 	return groupHtml(block.title, items, cards.length);
 }
@@ -845,43 +1188,52 @@ function renderSessions(block) {
 	const items = visible.map((sess) => {
 		const identity = asRecord(sess.identity);
 		const activity = asRecord(sess.activity);
-		const ref = str(identity.nativeSessionId) ?? str(sess.ref) ?? str(sess.id) ?? "session";
+		const ref = str2(identity.nativeSessionId) ?? str2(sess.ref) ?? str2(sess.id) ?? "session";
 		const key = `session:${ref}`;
 		const isOpen = openKey === key;
-		const harness = str(identity.harness) ?? str(sess.harness);
-		const state = str(activity.state) ?? str(sess.state) ?? "idle";
-		const yours = state === "waiting_for_approval" || isWaitingOnOperator(str(sess.approval));
+		const harness = str2(identity.harness) ?? str2(sess.harness);
+		const state = str2(activity.state) ?? str2(sess.state) ?? "idle";
+		const yours = state === "waiting_for_approval" || isWaitingOnOperator(str2(sess.approval));
 		const working = state === "working";
 		const stateClass = yours ? "m-waiting" : working ? "m-working" : "";
 		const mark = yours ? "waiting" : working ? "working" : "idle";
-		const host = str(sess.host);
-		const nowText = str(sess.approval) ?? host;
+		const host = str2(sess.host);
+		const nowText = str2(sess.approval) ?? host;
 		const nowHtml = nowText ? `<span class="l-now">${yours ? `<span class="l-part"><i class="l-wait"></i><span>${esc(nowText)}</span></span>` : `<span class="l-quiet">${esc(nowText)}</span>`}</span>` : "";
 		const peek = peekCache.get(ref);
-		const detail = `<div class="l-detail">${peek?.loading ? `<p>Loading session brief…</p>` : `<div class="l-lists"><div><h4>Session</h4><ul>` + (peek?.goal ? `<li><span>Goal</span><span>${esc(peek.goal)}</span></li>` : "") + (str(sess.repoName) ? `<li><span>Repo</span><span>${esc(str(sess.repoName))}</span></li>` : "") + `</ul></div></div><p>${esc(peek?.latest ?? peek?.summary ?? str(sess.headline) ?? "No recent summary.")}</p>`}</div>`;
-		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${coin({ harness, name: str(sess.title) ?? ref, mark })}<span class="l-t"><span>${esc(str(sess.title) ?? str(sess.headline) ?? ref)}</span></span>` + `${nowHtml}<time>${esc(age(typeof activity.lastActivityAt === "number" ? activity.lastActivityAt : undefined))}</time>${CHEV}` + `</button>` + `<div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div>` + `</li>`;
+		const detail = `<div class="l-detail">${peek?.loading ? `<p>Loading session brief…</p>` : `<div class="l-lists"><div><h4>Session</h4><ul>` + (peek?.goal ? `<li><span>Goal</span><span>${esc(peek.goal)}</span></li>` : "") + (str2(sess.repoName) ? `<li><span>Repo</span><span>${esc(str2(sess.repoName))}</span></li>` : "") + `</ul></div></div><p>${esc(peek?.latest ?? peek?.summary ?? str2(sess.headline) ?? "No recent summary.")}</p>`}</div>`;
+		return `<li class="l-item ${stateClass}${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${coin({ harness, name: str2(sess.title) ?? ref, mark })}<span class="l-t"><span>${esc(str2(sess.title) ?? str2(sess.headline) ?? ref)}</span></span>` + `${nowHtml}<time>${esc(age(typeof activity.lastActivityAt === "number" ? activity.lastActivityAt : undefined))}</time>${CHEV}` + `</button>` + `<div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div>` + `</li>`;
 	}).join("");
 	return groupHtml(block.title, items, sessions.length);
+}
+function currentDecisionRecords() {
+	if (!payload) return [];
+	const out = [];
+	for (const block of payload.blocks) {
+		if (block.type !== "decision-card") continue;
+		const data = asRecord(block.data);
+		for (const item of asArray(data.decisions)) {
+			if (typeof item.id === "string")
+				out.push(item);
+		}
+	}
+	return out;
 }
 function renderDecisions(block) {
 	const data = asRecord(block.data);
 	const decisions = asArray(data.decisions);
 	const first = decisions[0];
-	if (!first) return "";
-	const plain = asRecord(first.plain);
-	const cardData = asRecord(first.card);
-	const question = str(plain.question) ?? str(cardData.question) ?? str(first.summary) ?? "Open decision";
-	const reason = str(plain.because) ?? str(cardData.reason);
-	const askedBy = str(first.askedBy);
-	const opts = asArray(plain.options ?? cardData.options).slice(0, 3).map((o) => {
-		if (typeof o === "string")
-			return { key: o, label: o };
-		const rec = asRecord(o);
-		const label = str(rec.label) ?? str(rec.key) ?? "";
-		return { key: str(rec.key) ?? label, label };
-	}).filter((o) => o.label);
-	const callHtml = `<li class="l-item v-call m-waiting">` + `<div class="l-row">${coin({ harness: "scout", name: askedBy ?? "Scout", mark: "waiting" })}` + `<span class="l-t"><span>${esc(question)}</span></span>` + `<time>${esc(age(typeof first.createdAt === "number" ? first.createdAt : undefined))}</time>` + `</div>` + `<div class="l-detail">${reason || askedBy ? `<p>${esc([reason, askedBy ? `${askedBy} asked.` : null].filter(Boolean).join(" "))}</p>` : ""}` + (opts.length ? `<div class="v-opts">${opts.map((opt, i) => `<button type="button" class="v-btn"${i === 0 ? " data-main" : ""} data-choose="${esc(opt.label)}" data-question="${esc(question)}">${esc(opt.label)}</button>`).join("")}</div>` : "") + `</div></li>`;
-	return groupHtml("Your call", callHtml);
+	if (!first || typeof first.id !== "string") return "";
+	const openUrl = card.page(permissionInboxPath(first));
+	const cardHtml = renderStandardDecisionCard(first, {
+		expanded: permCtrl.expandedIds.has(first.id),
+		status: permCtrl.statusById.get(first.id) ?? null,
+		canMessage: card.can("message"),
+		canTools: card.can("tools"),
+		openUrl: card.linkable(openUrl) ? openUrl : null,
+		embedOrigin: card.web
+	});
+	return groupHtml("Your call", `<li class="l-item" style="padding:3px var(--l-pad)">${cardHtml}</li>`, decisions.length);
 }
 function renderMessages(block) {
 	const data = asRecord(block.data);
@@ -889,11 +1241,11 @@ function renderMessages(block) {
 	const visible = messages.slice(0, ROW_CAP);
 	if (!visible.length) return groupHtml(block.title, `<div class="v-empty">Inbox is quiet.</div>`, 0);
 	const items = visible.map((m, idx) => {
-		const key = `msg:${str(m.id) ?? idx}`;
+		const key = `msg:${str2(m.id) ?? idx}`;
 		const isOpen = openKey === key;
-		const sender = str(m.actorId) ?? str(m.senderId) ?? "agent";
-		const channel = str(m.channel);
-		const bodyText = str(m.body) ?? str(m.summary) ?? str(m.title) ?? "Message";
+		const sender = str2(m.actorId) ?? str2(m.senderId) ?? "agent";
+		const channel = str2(m.channel);
+		const bodyText = str2(m.body) ?? str2(m.summary) ?? str2(m.title) ?? "Message";
 		const detail = `<div class="l-detail"><p>${esc(bodyText)}</p>${channel ? `<footer><span class="l-who">#${esc(channel)}</span></footer>` : ""}</div>`;
 		return `<li class="l-item${isOpen ? " l-open" : ""}" data-item="${esc(key)}">` + `<button type="button" class="l-row" data-toggle="${esc(key)}" aria-expanded="${isOpen}">` + `${coin({ harness: "channel", name: sender, mark: "idle" })}<span class="l-t"><span>${esc(bodyText)}</span></span>` + `<span class="l-now"><span class="l-quiet">${esc(sender)}</span></span>` + `<time>${esc(age(typeof m.createdAt === "number" ? m.createdAt : undefined))}</time>${CHEV}` + `</button>` + `<div class="v-fold" data-fold="${esc(key)}"${isOpen ? " data-open" : ""}><div>${detail}</div></div>` + `</li>`;
 	}).join("");
@@ -940,6 +1292,7 @@ function paintKeepingFocus() {
 	const key = active?.dataset?.toggle ?? active?.dataset?.preset ?? active?.dataset?.switch ?? active?.dataset?.refresh ?? null;
 	const attr = active?.dataset?.toggle ? "data-toggle" : active?.dataset?.preset ? "data-preset" : active?.dataset?.switch ? "data-switch" : active?.dataset?.refresh ? "data-refresh" : null;
 	card.render();
+	permCtrl.syncEmbeds(document);
 	if (attr && key) {
 		document.querySelector(`[${attr}="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
 	}
@@ -997,8 +1350,8 @@ async function toggleRow(key) {
 				const res = await card.call({ name: "scout_session_peek", arguments: { ref } });
 				const sc = asRecord(res.structuredContent);
 				peekCache.set(ref, {
-					goal: str(sc.goal),
-					latest: str(sc.lastTurn) ?? str(sc.headline),
+					goal: str2(sc.goal),
+					latest: str2(sc.lastTurn) ?? str2(sc.headline),
 					summary: resultText(res, 220) || "No summary."
 				});
 			} catch {
@@ -1009,6 +1362,7 @@ async function toggleRow(key) {
 	}
 }
 document.addEventListener("click", (event) => {
+	if (permCtrl.handleClick(event.target, currentDecisionRecords())) return;
 	const el = event.target?.closest("[data-preset],[data-switch],[data-refresh],[data-open],[data-toggle],[data-choose]");
 	if (!el) return;
 	if (el.dataset.switch) {

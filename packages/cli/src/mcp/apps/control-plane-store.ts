@@ -184,10 +184,17 @@ export interface DecisionItem {
     kind?: "decision" | "permission";
     question?: string;
     options?: DecisionOptionItem[];
-    action?: { summary?: string };
-    where?: string;
+    action?: {
+      summary?: string;
+      tool?: string;
+      command?: string;
+      target?: string;
+      fields?: Array<{ key: string; value: string }>;
+    };
+    where?: string | { project?: string; session?: string; harness?: string; host?: string };
+    scope?: string;
     reason?: string;
-    answers?: Array<{ kind?: string; label?: string }>;
+    answers?: Array<{ kind?: string; label?: string; grants?: string[] }>;
   };
   answer?: { answer?: string; text?: string; at?: number; by?: "operator" | "default" };
 }

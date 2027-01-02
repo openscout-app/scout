@@ -191,7 +191,7 @@ export function registerScoutMcpAppSurfaces(
       return readWorkPage(ctx.brokerRequest, input);
     },
     frameDomains: extraFrameDomains,
-    reviewPermission: async ({ sessionId, flightId }) => {
+    reviewPermission: async ({ sessionId, flightId, requestId }) => {
       // A local stdio bridge has a session scope. Like openCardPage it can
       // request presentation, while decisions stay outside the MCP server.
       if (ctx.remotePrincipal || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) return false;
@@ -201,10 +201,15 @@ export function registerScoutMcpAppSurfaces(
       const flight = flightId ? await ctx.deps.getFlight(ctx.deps.resolveBrokerUrl(), flightId) : null;
       const pinned = flightPermissionRequest(flight);
       if (flightId && (!pinned?.version || pinned.auth)) return false;
-      const query = pinned ? "?id=" + encodeURIComponent(pinned.requestId) : "?sessionId=" + encodeURIComponent(sessionId!);
+      const query = pinned
+        ? "?id=" + encodeURIComponent(pinned.requestId)
+        : requestId
+          ? "?id=" + encodeURIComponent(requestId)
+          : "?sessionId=" + encodeURIComponent(sessionId!);
       const { permissions } = await ctx.brokerRequest<{ permissions: Pending[] }>("/v1/permissions/pending" + query);
       const current = permissions[0];
       if (permissions.length !== 1 || !current?.id || !current.version || current.auth) return false;
+      if (requestId && current.id !== requestId) return false;
       if (pinned && (current.id !== pinned.requestId || current.version !== pinned.version || current.flightId !== flightId)) return false;
       const response = await fetch(new URL("/api/operator-attention/permissions/review", web), {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(12_000),

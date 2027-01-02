@@ -93,6 +93,8 @@ html:not([data-view=wide]) .cp-row[aria-expanded=true] .cp-t{display:block;white
 [data-view=wide] .cp-split{display:grid;grid-template-columns:minmax(0,1fr) minmax(360px,420px);gap:32px;align-items:start}
 [data-view=wide] .cp-row[aria-expanded=true]{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover)}
 .cp aside{position:sticky;top:12px;max-height:calc(100vh - 130px);overflow-y:auto;margin-top:12px;padding:14px 16px 16px;border:1px solid var(--c-line2);border-radius:var(--br)}
+.cp aside.cp-aside-bare{padding:0;border:0;background:none}
+.cp-under-bare{padding:4px 0 8px}
 .cp aside h2{margin:0 0 8px;font-size:14px;line-height:20px;font-weight:600;overflow-wrap:anywhere}
 @media (max-width:460px){.cp-nav{order:1;width:100%;margin:0 -7px -1px}.cp-row{align-items:start;padding:5px 0}.cp-main{flex-direction:column;gap:0}.cp-m{margin-left:0;max-width:none}.cp-row .l-coin{margin-top:1px}.cp-row .c-dot{margin-top:6px}}
 @media (prefers-reduced-motion:no-preference){.cp-icon[aria-busy=true] svg{animation:cp-turn .9s linear infinite}@keyframes cp-turn{to{transform:rotate(1turn)}}}

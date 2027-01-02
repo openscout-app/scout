@@ -4,8 +4,8 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Scout Decision</title>
-<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));color-scheme:light}
-:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));color-scheme:dark}
+<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
 :root{--sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
@@ -33,14 +33,6 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
 .c-btn:focus-visible{outline:2px solid var(--c-muted);outline-offset:1px}
-.c-kv{display:grid;grid-template-columns:72px minmax(0,1fr);gap:4px 10px;margin:8px 0 0;font-size:12px}
-.c-kv dt{color:var(--c-muted)}
-.c-kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
-.c-opts{margin:8px 0 0;padding-left:20px;color:var(--c-muted);font-size:12px}
-.c-opts li{margin:3px 0;overflow-wrap:anywhere}
-.c-opts b{color:var(--c-ink);font-weight:500}
-.c-q{margin:8px 0 0;font-size:13px;overflow-wrap:anywhere}
-.c-ctx{color:var(--c-muted);margin:4px 0 0;font-size:12px;overflow-wrap:anywhere}
 .c-empty{font-size:12px;color:var(--c-muted);padding:8px 2px 2px;overflow-wrap:anywhere}
 .c-empty b{font-size:13px;color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
 .c-cmd{font:12px var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
@@ -55,7 +47,67 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-skdot{width:7px;height:7px;border-radius:50%}
 .c-skage{width:28px}
 @media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
-@media (pointer:coarse){:root{--rh:44px;--bh:40px}}</style>
+@media (pointer:coarse){:root{--rh:44px;--bh:40px}}
+.sp-wrap{position:relative;min-width:0}
+.sp-wrap[data-live="1"]>.sp-card{display:none}
+.sp-embed{display:none;width:100%;border:0;border-radius:7px;background:transparent}
+.sp-wrap[data-live="1"]>.sp-embed{display:block}
+.sp-card{display:flex;flex-direction:column;min-width:0;border:1px solid color-mix(in srgb,var(--c-warn) 46%,var(--c-line));border-radius:7px;background:var(--c-bg);overflow:hidden;font-size:12.5px}
+.sp-card[data-settled="1"]{border-color:var(--c-line)}
+.sp-card[data-kind="decision"]{border-color:var(--c-line2)}
+.sp-head{display:flex;align-items:center;gap:6px;min-width:0;padding:6px 10px;border-bottom:1px solid color-mix(in srgb,var(--c-warn) 28%,var(--c-line));background:color-mix(in srgb,var(--c-warn) 9%,var(--c-bg))}
+.sp-card[data-settled="1"] .sp-head,.sp-card[data-kind="decision"] .sp-head{border-bottom-color:var(--c-line);background:color-mix(in srgb,var(--c-ink) 3%,var(--c-bg))}
+.sp-dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--c-warn)}
+.sp-card[data-settled="1"] .sp-dot{background:var(--c-ok)}
+.sp-card[data-kind="decision"] .sp-dot{background:var(--c-ink);opacity:.65}
+.sp-label{flex:none;color:var(--c-warn);font:600 11px/1.2 var(--mono);white-space:nowrap}
+.sp-card[data-settled="1"] .sp-label,.sp-card[data-kind="decision"] .sp-label{color:var(--c-muted)}
+.sp-reason{flex:1 1 auto;min-width:0;overflow:hidden;color:var(--c-ink);font:500 12px/1.3 var(--sans);text-overflow:ellipsis;white-space:nowrap}
+.sp-where{flex:0 1 auto;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--c-muted);font-size:11px}
+.sp-body{display:flex;flex-direction:column;gap:6px;padding:7px 10px;min-width:0}
+.sp-ctx{font-size:11.5px;line-height:1.45;color:var(--c-muted);overflow-wrap:anywhere}
+.sp-cmd{display:grid;min-width:0;margin:0;overflow:hidden;border:1px solid var(--c-line);border-radius:5px;background:color-mix(in srgb,var(--c-ink) 3%,transparent)}
+.sp-cmd-hd{display:flex;align-items:center;gap:6px;height:22px;padding:0 4px 0 8px;border-bottom:1px solid var(--c-line);font:11px/1 var(--mono);color:var(--c-muted)}
+.sp-cmd-cwd{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp-cmd-copy,.sp-cmd-more{flex:none;padding:1px 6px;border:0;border-radius:4px;background:none;color:var(--c-muted);font:11px/18px var(--sans);cursor:pointer}
+.sp-cmd-copy:hover,.sp-cmd-more:hover{color:var(--c-ink);background:var(--c-hover)}
+.sp-cmd-more{justify-self:start;margin:0 0 4px 4px}
+.sp-cmd-body{margin:0;padding:6px 8px;max-height:190px;overflow:auto;font:11.5px/1.5 var(--mono);color:color-mix(in srgb,var(--c-ink) 86%,var(--c-muted));white-space:pre-wrap;overflow-wrap:anywhere;scrollbar-width:thin}
+.sp-cmd-body code{font:inherit}
+.sp-line{display:block;min-height:1.5em}
+.sp-cmd[data-shell="1"] .sp-line:first-child::before{content:"$ ";color:var(--c-muted);user-select:none}
+.sp-line[data-doc="1"]{margin-inline:-8px;padding-inline:16px 8px;background:color-mix(in srgb,var(--c-ink) 4%,transparent);color:var(--c-muted)}
+.sp-t[data-k="prog"]{color:var(--c-ink);font-weight:600}
+.sp-t[data-k="flag"]{color:color-mix(in srgb,var(--c-warn) 78%,var(--c-muted))}
+.sp-t[data-k="str"]{color:color-mix(in srgb,#3b82f6 80%,var(--c-ink))}
+.sp-t[data-k="var"]{color:color-mix(in srgb,var(--c-ok) 80%,var(--c-ink))}
+.sp-t[data-k="op"]{color:var(--c-muted)}
+.sp-fields{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 8px;margin:0;padding:6px 8px;font:11.5px/1.45 var(--mono)}
+.sp-fields dt{color:var(--c-muted)}
+.sp-fields dd{margin:0;color:var(--c-ink);overflow-wrap:anywhere}
+.sp-scope,.sp-ans span{font-size:11px;color:var(--c-muted)}
+.sp-ans{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--c-ink)}
+.sp-bar{display:flex;flex-direction:column;gap:5px;padding:6px 10px;border-top:1px solid var(--c-line);background:color-mix(in srgb,var(--c-ink) 2.5%,transparent)}
+.sp-acts{display:flex;flex-wrap:wrap;align-items:center;gap:5px 6px}
+.sp-acts[data-stack="1"]{display:grid;grid-template-columns:minmax(0,1fr);gap:4px}
+.sp-btn,.sp-deny{display:inline-flex;align-items:center;gap:6px;min-height:26px;padding:3px 9px;border-radius:5px;font:500 12px/1.25 var(--sans);text-align:left;cursor:pointer;max-width:100%}
+.sp-acts[data-stack="1"] :is(.sp-btn,.sp-deny){width:100%;padding:4px 8px}
+.sp-btn{border:1px solid var(--c-line2);background:transparent;color:var(--c-ink)}
+.sp-btn:hover:not(:disabled){background:var(--c-hover)}
+.sp-btn[data-pri="1"]{border-color:color-mix(in srgb,var(--c-warn) 55%,var(--c-line));background:color-mix(in srgb,var(--c-warn) 11%,transparent);color:var(--c-warn)}
+.sp-btn[data-pri="1"]:hover:not(:disabled){background:color-mix(in srgb,var(--c-warn) 18%,transparent)}
+.sp-card[data-kind="decision"] .sp-btn[data-pri="1"]{border-color:transparent;background:var(--c-ink);color:var(--c-bg)}
+.sp-deny{border:1px solid transparent;background:transparent;color:var(--c-muted)}
+.sp-acts[data-stack="1"] .sp-deny{border-color:var(--c-line)}
+.sp-deny:hover:not(:disabled){color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 8%,transparent)}
+.sp-opt-txt{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
+.sp-opt-sub{font-size:11px;font-weight:400;color:var(--c-muted);overflow-wrap:anywhere}
+.sp-kbd{flex:none;display:inline-grid;place-items:center;min-width:16px;height:16px;padding:0 4px;border:1px solid var(--c-line2);border-radius:3px;font:500 10px/1 var(--mono);color:var(--c-muted)}
+.sp-btn[data-pri="1"] .sp-kbd{border-color:color-mix(in srgb,currentColor 32%,transparent);color:currentColor}
+.sp-meta-row{display:flex;align-items:center;gap:10px;min-height:18px;font-size:11px;color:var(--c-muted)}
+.sp-status{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp-link{flex:none;padding:0;border:0;background:none;color:var(--c-muted);font:11px/1.2 var(--sans);cursor:pointer;white-space:nowrap}
+.sp-link:hover{color:var(--c-ink);text-decoration:underline}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -612,33 +664,318 @@ function noRuntime(card, what) {
 		{ id: "setup", label: "Set up Scout", primary: true, run: () => card.say("Help me set up Scout on this machine.") }
 	]);
 }
+async function reviewPermission(card, target) {
+	try {
+		const result = await card.call({ name: "scout_permission_review", arguments: target });
+		if (!result.isError && result.structuredContent?.opened === true) return "Confirmation requested. Check the action in the system prompt.";
+	} catch {}
+	return "Couldn’t confirm a single local request. Refresh or open Scout to check.";
+}
+var FOLD = 5;
+var SHELL_RE = /^(?:bash|shell|run_command|terminal|sh|zsh)$/i;
+var NATIVE_RE = /^native:([a-z0-9_-]+):[0-9a-f-]{8,}$/i;
+var EMBED_PREFIX = "scout:permission-embed:";
+var str = (v) => typeof v === "string" && v.trim() ? v.trim() : null;
+var isOpenDecisionRecord = (v) => v.state === "open" || v.state === "needs_material";
+var isPermissionRecord = (v) => v.card?.kind === "permission";
+function cleanAskedBy(raw) {
+	const s = str(raw);
+	if (!s) return null;
+	return NATIVE_RE.exec(s)?.[1] ?? s.replace(/\.[^.]+$/, "").replace(/^agent\./, "");
+}
+function formatDecisionWhere(v) {
+	const w = v.card?.where;
+	if (typeof w === "string" && w.trim())
+		return { label: w.trim(), project: null };
+	if (w && typeof w === "object") {
+		const project = str(w.project);
+		const parts = [str(w.session), str(w.harness), !str(w.session) ? project : null, str(w.host)].filter((p) => Boolean(p)).filter((p, i, a) => a.indexOf(p) === i);
+		return { label: parts.join(" · ") || cleanAskedBy(v.askedBy), project };
+	}
+	return { label: cleanAskedBy(v.askedBy), project: null };
+}
+function normalizeDecisionOptions(v) {
+	const c = v.card;
+	if (c?.kind === "permission" && Array.isArray(c.answers) && c.answers.length) {
+		const raw = c.answers.slice(0, 6);
+		const stacked = raw.length >= 4 || raw.some((a) => (str(a.label)?.length ?? 0) > 22 || Boolean(a.grants?.length));
+		return raw.map((a, i) => {
+			const rk = str(a.kind);
+			const kind = rk === "deny" ? "deny" : rk === "allow_always" ? "allow_always" : rk === "allow_once" ? "allow_once" : "choice";
+			const label = str(a.label) ?? (kind === "allow_once" ? "Allow once" : kind === "allow_always" ? "Allow always" : kind === "deny" ? "Deny" : `Option ${i + 1}`);
+			const sub = Array.isArray(a.grants) && a.grants.length ? `Grants ${a.grants.slice(0, 2).join(", ")}` : null;
+			const kbd = stacked ? String(i + 1) : kind === "allow_once" ? "Y" : kind === "allow_always" ? "A" : kind === "deny" ? "N" : String(i + 1);
+			return { key: rk ?? String(i + 1), label, sub, kind, primary: kind === "allow_once" || i === 0 && kind !== "deny", kbd };
+		});
+	}
+	if (Array.isArray(c?.options) && c.options.length) {
+		return c.options.slice(0, 6).map((o, i) => ({
+			key: str(o.key) ?? String(i + 1),
+			label: str(o.label) ?? str(o.key) ?? `Option ${i + 1}`,
+			sub: str(o.result),
+			kind: "choice",
+			primary: i === 0,
+			kbd: str(o.key) ?? String(i + 1)
+		}));
+	}
+	return (v.plain?.options ?? []).filter((o) => typeof o === "string" && o.trim()).slice(0, 6).map((label, i) => ({
+		key: String(i + 1),
+		label: label.trim(),
+		sub: null,
+		kind: "choice",
+		primary: i === 0,
+		kbd: String(i + 1)
+	}));
+}
+function tokenizeShell(line, progFirst) {
+	let seen = !progFirst;
+	return line.split(/(\s+)/).map((p) => {
+		if (!p || /^\s+$/.test(p)) return esc(p);
+		if (/^(?:&&|\|\||\||;|>|>>|<|<<-?'?[\w-]+'?|2>&1)$/.test(p)) {
+			seen = false;
+			return `<span class="sp-t" data-k="op">${esc(p)}</span>`;
+		}
+		if (/^['"].*['"]$/.test(p))
+			return `<span class="sp-t" data-k="str">${esc(p)}</span>`;
+		if (/^\$[A-Za-z_]\w*$|^[A-Za-z_]\w*=/.test(p))
+			return `<span class="sp-t" data-k="var">${esc(p)}</span>`;
+		if (/^--?[\w-]+/.test(p))
+			return `<span class="sp-t" data-k="flag">${esc(p)}</span>`;
+		if (!seen) {
+			seen = true;
+			return `<span class="sp-t" data-k="prog">${esc(p)}</span>`;
+		}
+		return esc(p);
+	}).join("");
+}
+function renderCommand(id, action, project, expanded) {
+	const tool = str(action.tool);
+	const cmd = str(action.command);
+	const target = str(action.target);
+	const fields = Array.isArray(action.fields) ? action.fields.filter((f) => str(f.key) && str(f.value)) : [];
+	const text = cmd ?? target;
+	if (!text && !fields.length) return "";
+	const shell = Boolean(cmd && (tool ? SHELL_RE.test(tool) : /(?:&&|\|\||\||<<|\b(?:python3?|bun|npm|git|sed|cat|rm|mv|cp|curl)\b)/.test(cmd)));
+	const rawLines = text ? text.split(/\r?\n/) : [];
+	const hasMore = rawLines.length > FOLD;
+	const shown = hasMore && !expanded ? rawLines.slice(0, FOLD) : rawLines;
+	let docEnd = null;
+	const body = shown.map((line, i) => {
+		if (docEnd !== null) {
+			if (line.trim() === docEnd)
+				docEnd = null;
+			return `<span class="sp-line" data-doc="1">${esc(line)}</span>`;
+		}
+		const hd = /<<-?\s*['"]?([A-Za-z_][\w-]*)['"]?/.exec(line);
+		if (hd)
+			docEnd = hd[1];
+		return `<span class="sp-line">${shell ? tokenizeShell(line, i === 0) : esc(line)}</span>`;
+	}).join("");
+	return `<figure class="sp-cmd" data-shell="${shell ? "1" : "0"}"><figcaption class="sp-cmd-hd"><span class="sp-cmd-cwd">${esc(project ?? tool ?? (shell ? "shell" : "action"))}</span>` + (text ? `<button type="button" class="sp-cmd-copy" data-sp-copy="${esc(id)}" aria-label="Copy command">Copy</button>` : "") + `</figcaption>` + (text ? `<pre class="sp-cmd-body" tabindex="0"><code>${body}</code></pre>` : "") + (hasMore ? `<button type="button" class="sp-cmd-more" data-sp-more="${esc(id)}" aria-expanded="${expanded}">${expanded ? "Show less" : `Show all (${rawLines.length} lines)`}</button>` : "") + (fields.length ? `<dl class="sp-fields">${fields.slice(0, 6).map((f) => `<dt>${esc(f.key)}</dt><dd>${esc(f.value)}</dd>`).join("")}</dl>` : "") + `</figure>`;
+}
+function isLoopbackWebOrigin(origin) {
+	if (!origin) return false;
+	try {
+		const u = new URL(origin);
+		return (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]");
+	} catch {
+		return false;
+	}
+}
+var permissionInboxPath = (v) => `/inbox?request=${encodeURIComponent(isPermissionRecord(v) && !v.id.startsWith("permission:") ? `permission:${v.id}` : v.id)}`;
+function renderStandardDecisionCard(v, opts = {}) {
+	const c = v.card;
+	const settled = !isOpenDecisionRecord(v);
+	const perm = isPermissionRecord(v);
+	const { label: where, project } = formatDecisionWhere(v);
+	const tool = str(c?.action?.tool);
+	const reason = str(v.plain?.because) ?? str(c?.reason);
+	const question = str(c?.question) ?? str(v.plain?.question) ?? str(c?.action?.summary) ?? "Decision waiting";
+	const scope = str(c?.scope);
+	const choices = normalizeDecisionOptions(v);
+	const stack = choices.length >= 4 || choices.some((o) => o.label.length > 22 || Boolean(o.sub));
+	const answerSaid = str(v.answer?.text) ?? str(v.answer?.answer);
+	const headText = perm ? reason ?? str(c?.action?.summary) ?? question : question;
+	const timeText = settled ? v.state ?? "settled" : age(v.createdAt);
+	let body = "";
+	if (perm && c?.action) {
+		body += renderCommand(v.id, c.action, project, Boolean(opts.expanded));
+		if (scope && !settled)
+			body += `<div class="sp-scope">${esc(scope)}</div>`;
+	} else if (reason) {
+		body += `<div class="sp-ctx">${esc(reason)}</div>`;
+	}
+	if (settled) {
+		const meta = [v.answer?.by === "default" ? "default" : null, typeof v.answer?.at === "number" ? `${age(v.answer.at)} ago` : null].filter(Boolean).join(" · ");
+		body += `<div class="sp-ans"><b>${esc(answerSaid ?? v.state ?? "Settled")}</b>${meta ? `<span>${esc(meta)}</span>` : ""}</div>`;
+	}
+	let bar = "";
+	if (!settled) {
+		const buttons = choices.map((o) => {
+			const kbd = o.kbd ? `<kbd class="sp-kbd">${esc(o.kbd)}</kbd>` : "";
+			const txt = o.sub ? `<span class="sp-opt-txt"><span>${esc(o.label)}</span><span class="sp-opt-sub">${esc(o.sub)}</span></span>` : `<span>${esc(o.label)}</span>`;
+			const attr = perm ? `data-sp-review="${esc(v.id)}"` : `data-sp-pick="${esc(v.id)}"`;
+			return `<button type="button" class="${o.kind === "deny" ? "sp-deny" : "sp-btn"}"${o.primary ? ` data-pri="1"` : ""} ${attr} data-sp-choice="${esc(o.label)}">${stack ? `${kbd}${txt}` : `${txt}${kbd}`}</button>`;
+		}).join("");
+		const links = [
+			opts.canMessage ? `<button type="button" class="sp-link" data-sp-discuss="${esc(v.id)}">Discuss</button>` : "",
+			opts.openUrl ? `<button type="button" class="sp-link" data-sp-open="${esc(opts.openUrl)}">Open in Scout</button>` : ""
+		].filter(Boolean).join("");
+		bar = `<div class="sp-bar">${buttons ? `<div class="sp-acts"${stack ? ` data-stack="1"` : ""} role="group" aria-label="${perm ? "Permission choices" : "Decision choices"}">${buttons}</div>` : ""}${opts.status || links ? `<div class="sp-meta-row"><span class="sp-status" role="status">${esc(opts.status ?? "")}</span>${links}</div>` : ""}</div>`;
+	} else if (opts.openUrl) {
+		bar = `<div class="sp-bar"><div class="sp-meta-row"><span class="sp-status"></span><button type="button" class="sp-link" data-sp-open="${esc(opts.openUrl)}">Open in Scout</button></div></div>`;
+	}
+	const cardHtml = `<section class="sp-card" data-kind="${perm ? "permission" : "decision"}" data-settled="${settled ? "1" : "0"}" data-sp-id="${esc(v.id)}">` + `<header class="sp-head"><span class="sp-dot" aria-hidden="true"></span><span class="sp-label">${esc(perm ? `Permission${tool ? ` · ${tool}` : ""}` : "Decision")}</span>` + `<span class="sp-reason" title="${esc(headText)}">${esc(headText)}</span>` + (where ? `<span class="sp-where" title="${esc(where)}">${esc(where)}</span>` : "") + (timeText ? `<span class="sp-where">${esc(timeText)}</span>` : "") + `</header>${body ? `<div class="sp-body">${body}</div>` : ""}${bar}</section>`;
+	const canEmbed = !settled && perm && isLoopbackWebOrigin(opts.embedOrigin);
+	return `<div class="sp-wrap"${canEmbed ? ` data-sp-embed-id="${esc(v.id)}" data-sp-embed-origin="${esc(opts.embedOrigin)}"` : ""}>${cardHtml}</div>`;
+}
+function createPermissionCardController(card, callbacks) {
+	const expandedIds = new Set;
+	const statusById = new Map;
+	let listening = false;
+	function ensureListener() {
+		if (listening || typeof window === "undefined") return;
+		listening = true;
+		window.addEventListener("message", (ev) => {
+			const d = ev.data;
+			if (!d || typeof d.type !== "string" || !d.type.startsWith(EMBED_PREFIX) || typeof d.id !== "string" || !d.id) return;
+			for (const wrap of document.querySelectorAll(`.sp-wrap[data-sp-embed-id="${CSS.escape(d.id)}"]`)) {
+				if (wrap.dataset.spEmbedOrigin !== ev.origin) continue;
+				const frame = wrap.querySelector("iframe.sp-embed");
+				if (!frame) continue;
+				if (d.type === `${EMBED_PREFIX}ready` || d.type === `${EMBED_PREFIX}resize`) {
+					const h = typeof d.height === "number" && Number.isFinite(d.height) ? Math.max(88, Math.min(560, Math.ceil(d.height))) : 180;
+					frame.style.height = `${h}px`;
+					wrap.dataset.live = "1";
+				} else if (d.type === `${EMBED_PREFIX}decided`) {
+					statusById.set(d.id, "Decision sent.");
+					callbacks.onDecided?.(d.id);
+				}
+			}
+		});
+	}
+	return {
+		expandedIds,
+		statusById,
+		syncEmbeds(root) {
+			if (typeof document === "undefined") return;
+			const wraps = root.querySelectorAll(".sp-wrap[data-sp-embed-id]");
+			if (!wraps.length) return;
+			ensureListener();
+			const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+			for (const wrap of wraps) {
+				const id = wrap.dataset.spEmbedId;
+				const origin = wrap.dataset.spEmbedOrigin;
+				if (!id || !isLoopbackWebOrigin(origin) || wrap.querySelector("iframe.sp-embed")) continue;
+				const frame = document.createElement("iframe");
+				frame.className = "sp-embed";
+				frame.title = "Scout permission approval";
+				frame.src = `${origin}/embed/permission?id=${encodeURIComponent(id)}&theme=${theme}`;
+				wrap.appendChild(frame);
+			}
+		},
+		handleClick(target, records) {
+			if (!target) return false;
+			const btn = target.closest("button[data-sp-copy],button[data-sp-more],button[data-sp-review],button[data-sp-pick],button[data-sp-discuss],button[data-sp-open]");
+			if (!btn) return false;
+			if (btn.dataset.spCopy) {
+				const rec = records.find((r) => r.id === btn.dataset.spCopy);
+				const raw = str(rec?.card?.action?.command) ?? str(rec?.card?.action?.target) ?? "";
+				if (raw)
+					card.copy(raw).then((ok) => {
+						btn.textContent = ok ? "Copied" : "Copy";
+						if (ok)
+							window.setTimeout(() => {
+								btn.textContent = "Copy";
+							}, 1400);
+					});
+				return true;
+			}
+			if (btn.dataset.spMore) {
+				const id = btn.dataset.spMore;
+				if (expandedIds.has(id))
+					expandedIds.delete(id);
+				else
+					expandedIds.add(id);
+				callbacks.render();
+				return true;
+			}
+			if (btn.dataset.spReview) {
+				const id = btn.dataset.spReview;
+				if (card.can("tools")) {
+					statusById.set(id, "Opening Scout confirmation…");
+					callbacks.render();
+					reviewPermission(card, { requestId: id }).then((msg) => {
+						statusById.set(id, msg);
+						callbacks.render();
+					});
+				} else {
+					const rec = records.find((r) => r.id === id);
+					const url = rec ? card.page(permissionInboxPath(rec)) : null;
+					if (url) {
+						if (callbacks.onOpen)
+							callbacks.onOpen(url);
+						else
+							openCardLink(card, url);
+					}
+				}
+				return true;
+			}
+			if (btn.dataset.spPick) {
+				const id = btn.dataset.spPick;
+				const choice = btn.dataset.spChoice ?? "";
+				if (card.can("message") && choice) {
+					statusById.set(id, `Sending "${choice}"…`);
+					callbacks.render();
+					card.say(`For Scout decision ${id}, choose: ${choice}`).then((ok) => {
+						statusById.set(id, ok ? `Sent "${choice}" to chat.` : "Chat did not accept the message.");
+						callbacks.render();
+					});
+				}
+				return true;
+			}
+			if (btn.dataset.spDiscuss) {
+				const id = btn.dataset.spDiscuss;
+				if (card.can("message"))
+					card.say(`Help me decide on Scout decision ${id}.`).then((ok) => {
+						statusById.set(id, ok ? "Sent to chat." : "Chat did not accept the message.");
+						callbacks.render();
+					});
+				return true;
+			}
+			if (btn.dataset.spOpen) {
+				if (callbacks.onOpen)
+					callbacks.onOpen(btn.dataset.spOpen);
+				else
+					openCardLink(card, btn.dataset.spOpen);
+				return true;
+			}
+			return false;
+		}
+	};
+}
 var views = null;
 var failure = null;
 var card = new Card("Decision", draw);
-function str(value) {
-	return typeof value === "string" && value.trim() ? value.trim() : null;
+async function refreshSnapshot() {
+	if (!card.can("tools")) return;
+	try {
+		const res = await card.call({ name: "scout_decisions_snapshot", arguments: { all: true } });
+		if (!res.isError) {
+			const sc = res.structuredContent ?? {};
+			views = Array.isArray(sc.decisions) ? sc.decisions : sc.decision ? [sc.decision] : [];
+			failure = null;
+			paint();
+		}
+	} catch {}
 }
-function isOpen(v) {
-	return v.state === "open" || v.state === "needs_material";
-}
-function question(v) {
-	return str(v.card?.question) ?? str(v.plain?.question) ?? str(v.card?.action?.summary) ?? "A decision is waiting.";
-}
-function options(v) {
-	if (v.card?.kind === "permission" && Array.isArray(v.card.answers)) {
-		return v.card.answers.map((a) => ({ label: str(a.label) ?? str(a.kind) ?? "Answer", result: null }));
-	}
-	if (Array.isArray(v.card?.options) && v.card.options.length) {
-		return v.card.options.map((o) => ({ label: str(o.label) ?? str(o.key) ?? "Option", result: str(o.result) }));
-	}
-	return (v.plain?.options ?? []).filter((o) => typeof o === "string" && o.trim()).map((o) => ({ label: o.trim(), result: null }));
-}
-function answerText(v) {
-	const a = v.answer;
-	if (!a) return null;
-	const said = str(a.text) ?? str(a.answer);
-	if (!said) return null;
-	return `${said}${a.by === "default" ? " (default)" : ""}${typeof a.at === "number" ? ` · ${age(a.at)} ago` : ""}`;
+var ctrl = createPermissionCardController(card, {
+	render: () => paint(),
+	onDecided: () => void refreshSnapshot()
+});
+function paint() {
+	card.render();
+	ctrl.syncEmbeds(document);
 }
 function draw() {
 	if (failure) {
@@ -646,34 +983,36 @@ function draw() {
 		return header("Decision") + empty("Scout could not read decisions.", failure.text) + card.footer(null, [openInbox()]);
 	}
 	if (!views) return header("Decision", null, "reading…") + skeleton(2);
-	const open = views.filter(isOpen);
+	const open = views.filter(isOpenDecisionRecord);
 	const shown = open[0] ?? (views.length === 1 ? views[0] : null);
 	if (!shown) {
 		return header("Decision") + empty("Nothing to decide.", "No operator asks are open.") + card.footer(null, [openInbox()]);
 	}
-	const settled = !isOpen(shown);
-	const because = str(shown.plain?.because) ?? str(shown.card?.reason);
-	const opts = options(shown);
-	let body = `<div class="c-q">${esc(question(shown))}</div>`;
-	if (because)
-		body += `<div class="c-ctx">${esc(because)}</div>`;
-	if (settled) {
-		const said = answerText(shown);
-		body += `<dl class="c-kv"><dt>Answer</dt><dd>${esc(said ?? shown.state ?? "settled")}</dd></dl>`;
-	} else if (opts.length) {
-		body += `<ol class="c-opts">${opts.slice(0, 5).map((o) => `<li><b>${esc(o.label)}</b>${o.result ? ` — ${esc(o.result)}` : ""}</li>`).join("")}</ol>`;
-	}
+	const settled = !isOpenDecisionRecord(shown);
 	const more = open.length - (settled ? 0 : 1);
 	const note = more > 0 ? `${more} more waiting` : null;
-	return header("Decision", str(shown.askedBy), settled ? shown.state ?? null : age(shown.createdAt)) + body + card.footer(note, [
-		!settled && card.can("message") ? { id: "discuss", label: "Discuss", primary: true, run: () => card.say(`Help me decide on Scout decision ${shown.id}.`) } : null,
-		openInbox()
+	const openUrl = card.page(permissionInboxPath(shown));
+	return renderStandardDecisionCard(shown, {
+		expanded: ctrl.expandedIds.has(shown.id),
+		status: ctrl.statusById.get(shown.id) ?? null,
+		canMessage: card.can("message"),
+		canTools: card.can("tools"),
+		openUrl: card.linkable(openUrl) ? openUrl : null,
+		embedOrigin: card.web
+	}) + card.footer(note, [
+		card.can("tools") && !settled ? { id: "refresh", label: "Refresh", run: () => refreshSnapshot() } : null,
+		openInbox(shown)
 	]);
 }
-function openInbox() {
-	const url = card.page("/inbox");
+function openInbox(shown) {
+	const url = card.page(shown ? permissionInboxPath(shown) : "/inbox");
 	return card.linkable(url) ? { id: "inbox", label: "Open inbox", run: () => openCardLink(card, url) } : null;
 }
+document.addEventListener("click", (event) => {
+	if (views && ctrl.handleClick(event.target, views)) {
+		event.stopPropagation();
+	}
+});
 card.start({
 	result: (result) => {
 		if (result.isError) {
@@ -683,7 +1022,7 @@ card.start({
 			const sc = result.structuredContent ?? {};
 			views = Array.isArray(sc.decisions) ? sc.decisions : sc.decision ? [sc.decision] : [];
 		}
-		card.render();
+		paint();
 	}
 });</script>
 </body>

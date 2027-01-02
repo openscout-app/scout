@@ -518,7 +518,7 @@ export interface ScoutMcpAppsDependencies {
   /** Where each task of one `board_plan` stands. Absent for a guest, whose card keeps what the result said. */
   readPlan?: (rootWorkId: string) => Promise<WorkSwarmStatusResponse>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
-  reviewPermission?: (target: { sessionId?: string; flightId?: string }) => Promise<boolean>;
+  reviewPermission?: (target: { sessionId?: string; flightId?: string; requestId?: string }) => Promise<boolean>;
   openCardPage?: (path: string, origin: string) => Promise<boolean>;
   readCoordinationWork?: (input: WorkQuery) => Promise<CoordinationWorkPage>;
   readWorkSnapshot?: (input: {
@@ -1521,16 +1521,18 @@ export function registerScoutMcpApps(
     "scout_permission_review",
     {
       title: "Review a local permission",
-      description: "Ask the local host to show the current permission for one session or flight. Only the operator can decide there.",
+      description: "Ask the local host to show the current permission for one session, flight, or request. Only the operator can decide there.",
       inputSchema: z.object({
         sessionId: z.string().trim().min(1).max(256).optional(),
         flightId: z.string().trim().min(1).max(256).optional(),
+        requestId: z.string().trim().min(1).max(256).optional(),
       }).strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
     async (input) => {
-      const opened = Boolean(input.sessionId) !== Boolean(input.flightId)
+      const keys = [input.sessionId, input.flightId, input.requestId].filter(Boolean).length;
+      const opened = keys === 1
         && await deps.reviewPermission?.(input).catch(() => false) === true;
       return {
         isError: !opened,

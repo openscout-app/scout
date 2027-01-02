@@ -12,6 +12,12 @@ import type { ScoutViewBlockPayload, ScoutViewPayload, ScoutViewPreset } from "@
 import type { CallToolResult, ToolInput } from "./host-bridge.ts";
 import { Card, ROW_CAP, age, empty, esc, noRuntime, resultText, runtimeUnavailable, skeleton } from "./card.ts";
 import { CHEV, coin, type CoinMark } from "./coin.ts";
+import {
+  createPermissionCardController,
+  permissionInboxPath,
+  renderStandardDecisionCard,
+  type DecisionCardRecord,
+} from "./permission-card.ts";
 import { scoutMark } from "./ui-kit.ts";
 import { openCardLink } from "./work-link.ts";
 
@@ -31,6 +37,10 @@ let openKey: string | null = null;
 const peekCache = new Map<string, { loading?: boolean; goal?: string | null; latest?: string | null; summary: string }>();
 
 const card = new Card("View", draw);
+const permCtrl = createPermissionCardController(card, {
+  render: () => paintKeepingFocus(),
+  onDecided: () => void reload(lastArgs),
+});
 
 function str(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -150,35 +160,34 @@ function renderSessions(block: ScoutViewBlockPayload): string {
   return groupHtml(block.title, items, sessions.length);
 }
 
+function currentDecisionRecords(): DecisionCardRecord[] {
+  if (!payload) return [];
+  const out: DecisionCardRecord[] = [];
+  for (const block of payload.blocks) {
+    if (block.type !== "decision-card") continue;
+    const data = asRecord(block.data);
+    for (const item of asArray<Record<string, unknown>>(data.decisions)) {
+      if (typeof item.id === "string") out.push(item as unknown as DecisionCardRecord);
+    }
+  }
+  return out;
+}
+
 function renderDecisions(block: ScoutViewBlockPayload): string {
   const data = asRecord(block.data);
   const decisions = asArray<Record<string, unknown>>(data.decisions);
-  const first = decisions[0];
-  if (!first) return "";
-  const plain = asRecord(first.plain);
-  const cardData = asRecord(first.card);
-  const question = str(plain.question) ?? str(cardData.question) ?? str(first.summary) ?? "Open decision";
-  const reason = str(plain.because) ?? str(cardData.reason);
-  const askedBy = str(first.askedBy);
-  const opts = asArray<unknown>(plain.options ?? cardData.options).slice(0, 3).map((o) => {
-    if (typeof o === "string") return { key: o, label: o };
-    const rec = asRecord(o);
-    const label = str(rec.label) ?? str(rec.key) ?? "";
-    return { key: str(rec.key) ?? label, label };
-  }).filter((o) => o.label);
-
-  const callHtml = `<li class="l-item v-call m-waiting">`
-    + `<div class="l-row">${coin({ harness: "scout", name: askedBy ?? "Scout", mark: "waiting" })}`
-    + `<span class="l-t"><span>${esc(question)}</span></span>`
-    + `<time>${esc(age(typeof first.createdAt === "number" ? first.createdAt : undefined))}</time>`
-    + `</div>`
-    + `<div class="l-detail">${reason || askedBy ? `<p>${esc([reason, askedBy ? `${askedBy} asked.` : null].filter(Boolean).join(" "))}</p>` : ""}`
-    + (opts.length
-      ? `<div class="v-opts">${opts.map((opt, i) => `<button type="button" class="v-btn"${i === 0 ? " data-main" : ""} data-choose="${esc(opt.label)}" data-question="${esc(question)}">${esc(opt.label)}</button>`).join("")}</div>`
-      : "")
-    + `</div></li>`;
-
-  return groupHtml("Your call", callHtml);
+  const first = decisions[0] as unknown as DecisionCardRecord | undefined;
+  if (!first || typeof first.id !== "string") return "";
+  const openUrl = card.page(permissionInboxPath(first));
+  const cardHtml = renderStandardDecisionCard(first, {
+    expanded: permCtrl.expandedIds.has(first.id),
+    status: permCtrl.statusById.get(first.id) ?? null,
+    canMessage: card.can("message"),
+    canTools: card.can("tools"),
+    openUrl: card.linkable(openUrl) ? openUrl : null,
+    embedOrigin: card.web,
+  });
+  return groupHtml("Your call", `<li class="l-item" style="padding:3px var(--l-pad)">${cardHtml}</li>`, decisions.length);
 }
 
 function renderMessages(block: ScoutViewBlockPayload): string {
@@ -257,6 +266,7 @@ function paintKeepingFocus(): void {
     : active?.dataset?.switch ? "data-switch"
     : active?.dataset?.refresh ? "data-refresh" : null;
   card.render();
+  permCtrl.syncEmbeds(document);
   if (attr && key) {
     document.querySelector<HTMLElement>(`[${attr}="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
   }
@@ -331,6 +341,7 @@ async function toggleRow(key: string): Promise<void> {
 }
 
 document.addEventListener("click", (event) => {
+  if (permCtrl.handleClick(event.target as HTMLElement | null, currentDecisionRecords())) return;
   const el = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-preset],[data-switch],[data-refresh],[data-open],[data-toggle],[data-choose]");
   if (!el) return;
   if (el.dataset.switch) {
