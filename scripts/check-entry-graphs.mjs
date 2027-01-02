@@ -38,7 +38,7 @@ export const ENTRY_BUDGETS = [
   { entry: `${RUNTIME}/facades/daemon.ts`, maxFiles: 230, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/extensions.ts`, maxFiles: 14, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   // This facade re-exports local-agents.ts.
-  { entry: `${RUNTIME}/facades/harnesses.ts`, maxFiles: 490, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE] },
+  { entry: `${RUNTIME}/facades/harnesses.ts`, maxFiles: 491, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE] },
   { entry: `${RUNTIME}/facades/mesh.ts`, maxFiles: 236, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/routing.ts`, maxFiles: 206, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/setup.ts`, maxFiles: 340, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },

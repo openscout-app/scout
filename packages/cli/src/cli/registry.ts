@@ -137,7 +137,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "work", summary: "Run multi-agent swarms (panel, relay, bakeoff, pool, sweep) and lifecycles" },
   { name: "work-retry", summary: "Retry a failed run in a fresh session with an idempotent attempt" },
   { name: "agent", summary: "Start, stop, list, restart local agents and manage agent cards" },
-  { name: "worktree", summary: "Inspect, clean up, or retire clean, merged Scout worktrees" },
+  { name: "worktree", summary: "List every linked worktree, and retire the clean, merged ones" },
   { name: "worktrees", summary: "Alias for worktree status|retire", hidden: true, grammar: SCOUT_COMMAND_GRAMMAR.worktrees },
   { name: "label", summary: "Watch, feed, or brief related work by label" },
   { name: "card", summary: "Alias for agent card", hidden: true, grammar: SCOUT_COMMAND_GRAMMAR.card },

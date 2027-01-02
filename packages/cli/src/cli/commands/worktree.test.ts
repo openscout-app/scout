@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { WorktreeInventory, WorktreeRetireReport, WorktreeRetireRequest } from "@openscout/protocol";
 import { execSystemFile } from "@openscout/runtime/setup";
 import { createScoutCommandContext } from "../context.ts";
 import { scoutCommandHelp } from "../command-help.ts";
@@ -18,6 +19,9 @@ test("parses worktree options and rejects invalid invocations", () => {
     .toEqual({ command: "gc", projectRoot: "/work/repo", baseRef: "topic", dryRun: true, json: true });
   expect(parseWorktreeCommandOptions(["--help"], "/work")).toBeNull();
   expect(parseWorktreeCommandOptions(["list", "--base", "help"], "/work")).toMatchObject({ baseRef: "help" });
+  expect(parseWorktreeCommandOptions(["list", "--all", "--json"], "/work")).toMatchObject({ all: true, projectRoot: "/work", json: true });
+  expect(() => parseWorktreeCommandOptions(["gc", "--all"], "/work")).toThrow("only to scout worktree list");
+  expect(() => parseWorktreeCommandOptions(["list", "--all", "--base", "main"], "/work")).toThrow("--base does not go with --all");
   expect(() => parseWorktreeCommandOptions(["list", "--dry-run"], "/work")).toThrow("only to scout worktree gc");
   expect(() => parseWorktreeCommandOptions(["gc", "--base", "--json"], "/work")).toThrow("--base requires");
   expect(() => parseWorktreeCommandOptions(["gc", "--force"], "/work")).toThrow("Unknown worktree option");
@@ -33,6 +37,66 @@ test("registers worktree help and never requests a broker restart", () => {
   });
   expect(renderWorktreeCommandHelp()).toContain("git branch -d");
   expect(shouldEnsureBrokerUptodateForCommand("worktree", ["gc"])).toBe(false);
+});
+
+test("lists every worktree and retires exact folders through the runtime", async () => {
+  const git = {
+    dirty: false, untracked: 0, ahead: 2, behind: 1, baseRef: "origin/main", mergedIntoBase: true,
+    mergeKind: "squash" as const, ignoredFiles: [".env", "node_modules/"], ignoredFileCount: 2,
+  };
+  const entry = { canonicalRepoRoot: "/srv/app", repoName: "app", head: "a".repeat(40), origin: "linked" as const, activeSessions: [] };
+  const inventory: WorktreeInventory = {
+    generatedAt: 0, totalCount: 2, activeCount: 0, reclaimableCount: 1, totalPrivateBytes: 3 * 1024 ** 2,
+    reclaimablePrivateBytes: 3 * 1024 ** 2, sizesReady: false, warnings: [],
+    worktrees: [
+      { ...entry, path: "/srv/done", branch: "done", git, size: { privateBytes: 3 * 1024 ** 2, approxDuBytes: 9 * 1024 ** 2, scanning: false }, reclaim: { reclaimable: true, reason: "squash-merged into origin/main" } },
+      { ...entry, path: "/srv/new", branch: "new", git: null, size: { privateBytes: null, approxDuBytes: null, scanning: true }, reclaim: null },
+    ],
+  };
+  const calls: Array<{ path: string; query: string; body: unknown }> = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      const body = request.method === "POST" ? await request.json() as WorktreeRetireRequest : null;
+      calls.push({ path: url.pathname, query: url.search, body });
+      if (url.pathname === "/v1/worktrees") return Response.json(inventory);
+      if (url.pathname !== "/v1/worktrees/retire" || !body) return new Response(null, { status: 404 });
+      return Response.json({
+        dryRun: body.dryRun ?? false, startedAt: 0, finishedAt: 0, retired: 1, kept: 0, privateBytes: 3 * 1024 ** 2,
+        worktrees: [{
+          ...entry, path: body.paths[0]!, branch: "done", git, action: "would_retire", reason: "squash-merged into origin/main",
+          blockers: [], ignoredFiles: git.ignoredFiles, ignoredFileCount: 2, privateBytes: 3 * 1024 ** 2, branchDeleted: false,
+        }],
+      } satisfies WorktreeRetireReport);
+    },
+  });
+  try {
+    const stdout: string[] = [];
+    const context = createScoutCommandContext({
+      cwd: "/srv/app", env: { OPENSCOUT_BROKER_URL: server.url.href }, stdout: line => stdout.push(line), stderr: () => undefined,
+    });
+    const run = await loadScoutCommandHandler("worktree");
+    await run(context, ["list", "--all", "--json"]);
+    expect(JSON.parse(stdout.pop()!)).toEqual(inventory);
+    await run(context, ["list", "--all"]);
+    const listed = stdout.pop()!;
+    expect(listed).toContain("2 linked worktrees: 0 in use, 1 reclaimable (frees at least 3 MB).");
+    expect(listed).toContain("/srv/new  [new]  measuring");
+    expect(listed).toContain("still checking in the background");
+
+    await run(context, ["retire", "../done", "--dry-run"]);
+    const preview = stdout.pop()!;
+    expect(preview).toContain("Dry run: would remove 1 of 1 worktree, at least 3 MB. Nothing was changed.");
+    expect(preview).toContain("ignored files it would delete: .env, node_modules/");
+    expect(calls).toEqual([
+      { path: "/v1/worktrees", query: "?project=%2Fsrv%2Fapp", body: null },
+      { path: "/v1/worktrees", query: "?project=%2Fsrv%2Fapp", body: null },
+      { path: "/v1/worktrees/retire", query: "", body: { paths: ["/srv/done"], dryRun: true } },
+    ]);
+  } finally {
+    await server.stop(true);
+  }
 });
 
 test("reports local live sessions in JSON and previews offline without mutating worktrees", async () => {

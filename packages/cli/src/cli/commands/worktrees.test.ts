@@ -11,6 +11,10 @@ describe("scout worktrees", () => {
     expect(parseWorktreesCommandOptions([], "/work")).toMatchObject({ command: "status", dryRun: false, projects: [] });
     expect(parseWorktreesCommandOptions(["retire", "--dry-run", "--project", "app", "--project=/srv/api"], "/work"))
       .toMatchObject({ command: "retire", dryRun: true, projects: ["/work/app", "/srv/api"] });
+    expect(parseWorktreesCommandOptions(["retire", "../topic", "/srv/done", "--dry-run"], "/work/app"))
+      .toMatchObject({ command: "retire", dryRun: true, projects: [], paths: ["/work/topic", "/srv/done"] });
+    expect(() => parseWorktreesCommandOptions(["retire", "topic", "--project", "app"], "/work")).toThrow("not both");
+    expect(() => parseWorktreesCommandOptions(["status", "topic"], "/work")).toThrow("go with scout worktrees retire");
     expect(() => parseWorktreesCommandOptions(["status", "--dry-run"], "/work")).toThrow("go with scout worktrees retire");
     expect(() => parseWorktreesCommandOptions(["prune"], "/work")).toThrow("Unknown worktrees command");
     expect(() => parseWorktreesCommandOptions(["retire", "--force"], "/work")).toThrow("Unknown worktrees option");

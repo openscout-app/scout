@@ -15,18 +15,30 @@ import { createCliSpineClient, loadSpineLiveSessionContext } from "../../lib/cor
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
+import { listWorktreeInventory } from "../worktree-inventory.ts";
 import type { ScoutCommandHandler } from "./index.ts";
 import { runWorktreesCommand } from "./worktrees.ts";
 
 export function renderWorktreeCommandHelp(): string {
   return [
     "Usage:",
+    "  scout worktree list --all [--project <path>] [--json]",
     "  scout worktree list [--project <path>] [--base <ref>] [--json]",
     "  scout worktree gc [--project <path>] [--base <ref>] [--dry-run] [--json]",
     "  scout worktree status [--json]",
     "  scout worktree retire [--dry-run] [--project <path>]... [--json]",
+    "  scout worktree retire <worktree>... [--dry-run] [--json]",
     "",
-    "Inspect, clean up, or retire Git worktrees under <project>/.scout-worktrees/.",
+    "Inspect, clean up, or retire linked Git worktrees.",
+    "",
+    "Every worktree (asks the runtime):",
+    "  list --all         Every linked worktree of every repository Scout knows, wherever it is: who uses it,",
+    "                     its Git state, what removing it frees, and whether that is safe. Sizes fill in as",
+    "                     background scans finish. --project adds a repository the runtime does not know.",
+    "  retire <worktree>  Remove exactly these worktrees if they are unused, clean and merged (squash merges count).",
+    "                     Preview with --dry-run: it lists the ignored files, such as .env, that removal deletes.",
+    "",
+    "The other commands cover only the worktrees under <project>/.scout-worktrees/.",
     "",
     "Project commands (direct Git inspection):",
     "  list    Inspect worktrees in a project (defaults to current directory; base: origin/main, main, HEAD).",
@@ -45,6 +57,8 @@ export function renderWorktreeCommandHelp(): string {
 
 type WorktreeOptions = {
   command: "list" | "gc";
+  /** Every linked worktree, from the runtime. */
+  all?: boolean;
   projectRoot: string;
   baseRef?: string;
   dryRun: boolean;
@@ -62,6 +76,11 @@ export function parseWorktreeCommandOptions(args: string[], cwd: string): Worktr
   for (let i = 0; i < flags.length; i++) {
     const arg = flags[i]!;
     if (arg === "--json") { options.json = true; continue; }
+    if (arg === "--all") {
+      if (command !== "list") throw new ScoutCliError("--all applies only to scout worktree list.");
+      options.all = true;
+      continue;
+    }
     if (arg === "--dry-run") {
       if (command !== "gc") throw new ScoutCliError("--dry-run applies only to scout worktree gc.");
       options.dryRun = true;
@@ -82,6 +101,9 @@ export function parseWorktreeCommandOptions(args: string[], cwd: string): Worktr
       if (options.baseRef !== undefined) throw new ScoutCliError("--base may appear only once.");
       options.baseRef = value;
     }
+  }
+  if (options.all && options.baseRef !== undefined) {
+    throw new ScoutCliError("--base does not go with --all, which checks each repository's own default branch.");
   }
   return options;
 }
@@ -151,6 +173,7 @@ export async function runWorktreeCommand(
   }
   const options = parseWorktreeCommandOptions(args, defaultScoutContextDirectory(context));
   if (!options) { context.output.writeText(renderWorktreeCommandHelp()); return; }
+  if (options.all) return listWorktreeInventory(context, options);
   const activePaths = await readActivePaths(context);
   const input = { baseRef: options.baseRef, activePaths };
   const report = options.command === "gc"

@@ -156,7 +156,7 @@ The runtime retires a Scout worktree when all of these hold:
 
 | Check | Meaning |
 | --- | --- |
-| Scout made it | A registered worktree directly under `.scout-worktrees/`, with `scout/<folder name>` checked out. Any other worktree or branch is never touched. |
+| Scout made it | A registered worktree directly under `.scout-worktrees/`, with `scout/<folder name>` checked out. The sweep never touches any other worktree or branch. |
 | Idle | No endpoint whose working directory is the worktree is alive, owes a flight or an open work item, or belongs to a registered agent that can be woken there. Nothing happened there (session records, commits, reflog, index) for the idle threshold. |
 | Clean | `git status --porcelain --untracked-files=all` is empty. Ignored files such as `node_modules` do not count and are removed with the worktree. |
 | Merged | The branch tip is part of `main` (or `master`), local or on `origin`. A squash merge is not detected, so that worktree is kept. |
@@ -180,9 +180,44 @@ scout settings set worktree-retire off
 The reclaimed size is `du -sk` before removal, so it is approximate: APFS
 clones and shared blocks make `du` read high.
 
+### See and remove any linked worktree
+
+`scout worktree list --all` asks the runtime for every linked worktree of every
+repository it knows, wherever the folder is and whoever made it. Add a
+repository it does not know with `--project`.
+
+```bash
+scout worktree list --all                       # who uses each one, its Git state, its size, and whether it can go
+scout worktree retire ../app-topic --dry-run    # what removal would do, and the ignored files it would delete
+scout worktree retire ../app-topic
+```
+
+The list returns at once. Git state and sizes come from background scans, so
+run the command again to see the rest. On macOS, "frees at least" counts only
+the bytes that no other file shares. `du` reads much higher for APFS clones.
+Where the private size is not available, Scout shows the `du` size instead.
+
+A worktree is reclaimable when all of these hold:
+
+- No live agent session, terminal or other process has its working directory
+  there, and no flight, open work item or registered agent needs it.
+- Git status is clean, and no path is marked `assume-unchanged` or
+  `skip-worktree`.
+- Its commits reached the default branch, local or on `origin`: as they are, or
+  through a squash or rebase merge. A branch with no commits of its own does
+  not count as merged.
+- It is not locked, does not have the default branch checked out, and has no
+  other checkout inside it.
+
+`scout worktree retire <worktree>...` removes only the folders you name. It
+does not apply the idle threshold. It checks all of the above again right before
+each removal, and it never forces one. Ignored files are deleted with the
+worktree, so preview first if it can hold an `.env` file. The branch of a linked
+worktree stays. A `scout/` branch goes when Git agrees that it is merged.
+
 ### Inspect or clean up one project
 
-Use the singular `scout worktree` command for a local Git inspection or
+Use `scout worktree list` and `scout worktree gc` for a local Git inspection or
 immediate cleanup. It does not use the runtime's idle threshold.
 
 ```bash
