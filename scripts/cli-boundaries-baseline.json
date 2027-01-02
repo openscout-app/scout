@@ -150,7 +150,7 @@
       "packages/cli/src/mcp/tools/identity-messages-tools.ts": 1,
       "packages/cli/src/mcp/tools/memory-tools.ts": 1,
       "packages/cli/src/mcp/tools/operation-tools.ts": 1,
-      "packages/cli/src/mcp/tools/query-tools.ts": 1,
+      "packages/cli/src/mcp/tools/query-tools-handler.ts": 1,
       "packages/cli/src/mcp/tools/routing-tools.ts": 2,
       "packages/cli/src/mcp/tools/session-discovery.ts": 1,
       "packages/cli/src/mcp/tools/window-tools.ts": 1,
