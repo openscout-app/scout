@@ -49,6 +49,7 @@ import { registerMemoryTools } from "./tools/memory-tools.ts";
 import { DEFINED_OPERATIONS, registerOperationTools } from "./tools/operation-tools.ts";
 import { registerOperatorHubTools } from "./tools/operator-hub.ts";
 import { registerRouteContext } from "./tools/route-context.ts";
+import { registerScoutViewPrompts } from "./tools/view-prompts.ts";
 import { registerRoutingTools, routingToolDependencies } from "./tools/routing-tools.ts";
 import type { ScoutMcpDependencies, ScoutMcpSessionScope } from "./schemas.ts";
 import { registerSessionDiscoveryTools, sessionDiscoveryDependencies } from "./tools/session-discovery.ts";
@@ -129,7 +130,7 @@ export function createServerCore(options: {
     version: SCOUT_APP_VERSION,
   }, {
     instructions: codex ? [
-      "Scout works on one machine. Start with session_radar locally. Only query connected machines when requested. Pass a returned ref to session_peek for a read-only brief.",
+      "Scout works on one machine. Use `view` (`overview`, `board`, `radar`, `inbox`, or composed `blocks[]`) for live inline cards, or `session_radar` + `session_peek` for read-only session briefs. Only query connected machines when requested.",
       SCOUT_BOARD_MCP_INSTRUCTIONS,
       ...(!options.remotePrincipal && toolFilter("task_handoff") ? [SCOUT_HANDOFF_MCP_INSTRUCTIONS] : []),
       ...(!options.remotePrincipal && toolFilter("checkpoint_review") ? [SCOUT_CHECKS_MCP_INSTRUCTIONS] : []),
@@ -172,8 +173,9 @@ export function createServerCore(options: {
   registerRouteContext(
     server,
     lazyClient(async () => (await routeContext()).routeContextDependencies({ brokerUrl: deps.resolveBrokerUrl() })),
-    toolFilter("route_context") && toolFilter("ask"),
+    false,
   );
+  registerScoutViewPrompts(server, toolFilter);
   registerSessionDiscoveryTools(server, sessionDiscoveryDependencies(resolveScoutWebOrigin(env), { env }));
   registerHerdrWorkspaceTools(server, herdrWorkspacesDependencies({ env }));
   registerSessionSendTool(server, sessionSendDependencies(env, deps.resolveBrokerUrl()));

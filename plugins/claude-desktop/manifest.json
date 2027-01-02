@@ -3,7 +3,7 @@
   "name": "openscout",
   "display_name": "Scout MCP",
   "version": "0.3.0",
-  "description": "Unified OpenScout plugin: coordinate Scout Swarms and Scout Boards across harnesses and mesh hosts, with live SEP-1865 MCP Apps for Work & Swarms, Scout Board, Session Radar & Mesh, Rooms & Inbox, Computer Viewport, Operator Decisions, Show Previews, and the Scout Control Plane.",
+  "description": "Unified OpenScout plugin: four core inline views (Board, Radar, Inbox, Show), one composable Gen-UI `view` surface, six always-on MCP prompts (/scout, /board, /radar, /inbox, /brief, /show), and cross-harness coordination.",
   "author": {
     "name": "OpenScout",
     "url": "https://openscout.app"
@@ -31,18 +31,18 @@
   "prompts": [
     {
       "name": "scout_prompt_1",
-      "description": "Preview a Scout Swarm review panel across my configured Scout Crew roles",
-      "text": "Preview a Scout Swarm review panel across my configured Scout Crew roles"
+      "description": "Show blocked and ready work on my Scout board",
+      "text": "Show blocked and ready work on my Scout board"
     },
     {
       "name": "scout_prompt_2",
-      "description": "Show blocked and ready work on my Scout Board",
-      "text": "Show blocked and ready work on my Scout Board"
+      "description": "Show active sessions in Scout radar across my hosts",
+      "text": "Show active sessions in Scout radar across my hosts"
     },
     {
       "name": "scout_prompt_3",
-      "description": "Show me Scout Radar across all my mesh hosts and peek any active sessions",
-      "text": "Show me Scout Radar across all my mesh hosts and peek any active sessions"
+      "description": "Compose a live catch-up brief of decisions, board tasks, and active sessions",
+      "text": "Compose a live catch-up brief of decisions, board tasks, and active sessions"
     },
     {
       "name": "scout_prompt_4",

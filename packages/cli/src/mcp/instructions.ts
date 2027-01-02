@@ -115,10 +115,11 @@ export function buildScoutMcpInstructions(
   ].filter(toolFilter);
   const hasComputer = hasBrowser || hasDrive || wmTools.length > 0 || toolFilter("scua_act");
   const hasQuery = toolFilter("query");
+  const hasView = toolFilter("view");
   const hasBoard = toolFilter("board_read");
   const hasArtifactView = toolFilter("artifact_view");
   const hasBoardInline = !options.shared && toolFilter("show_board_inline");
-  const hasCoord = hasAsk || hasWorkStart || hasReply || waitTools.length > 0 || lookupTools.length > 0 || hasShow;
+  const hasCoord = hasAsk || hasWorkStart || hasReply || waitTools.length > 0 || lookupTools.length > 0 || hasShow || hasView;
 
   if (!hasFeedback && !hasCoord && !hasComputer && !hasQuery && !hasBoard && !hasBoardInline) {
     return "";
@@ -199,11 +200,16 @@ export function buildScoutMcpInstructions(
   if (hasDrive && !hasCoord && toolFilter("scua_drive_release")) {
     lines.push("- Release every lease with `scua_drive_release` when you are done, with a one-line summary of what you did.");
   }
+  if (hasView) {
+    lines.push(
+      "- Live inline views & Gen-UI briefs: call `view` with a preset (`overview`, `board`, `radar`, `inbox`) for single-focus questions, or compose `blocks` (`attention-strip`, `board-list`, `session-list`, `decision-card`, `messages-list`, `checks-grid`, `handoff-card`, `show-list`) in `stack` or `split` layout when a question crosses domains. Keep prose beside the rendered card to one short sentence.",
+    );
+  }
   if (hasShow) {
     lines.push("- Visual progress, before/after captures, or diagrams: publish with `show` after writing and checking the files first (never reveal an empty page), and include the clickable URL in your reply.");
   }
   if (hasArtifactView) {
-    const inlineExamples = ["session_radar", "board_read"].filter(toolFilter).map((t) => `\`${t}\``);
+    const inlineExamples = ["view", "session_radar", "board_read"].filter(toolFilter).map((t) => `\`${t}\``);
     lines.push(
       inlineExamples.length > 0
         ? `- Persistent Scout side panel: \`artifact_view\` opens the side panel / control plane; use ${inlineExamples.join(" or ")} when the user wants an inline view in chat.`
@@ -216,9 +222,9 @@ export function buildScoutMcpInstructions(
     );
   }
   if (hasBoard) {
-    const taskTools = LOCAL_MCP_TOOL_GROUPS.tasks.filter(name => name !== "board_read" && toolFilter(name));
+    const taskTools = LOCAL_MCP_TOOL_GROUPS.tasks.filter(toolFilter);
     lines.push(
-      taskTools.length === LOCAL_MCP_TOOL_GROUPS.tasks.length - 1
+      taskTools.length === LOCAL_MCP_TOOL_GROUPS.tasks.length && taskTools.length > 0
         ? SCOUT_BOARD_MCP_INSTRUCTIONS
         : taskTools.length > 0
           ? `- Scout's board (what \`/board\` means): \`board_read\` reads it and shows it inline on MCP Apps hosts; manage cards with ${taskTools.map((t) => `\`${t}\``).join(" / ")}.`

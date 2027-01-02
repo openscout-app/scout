@@ -290,14 +290,14 @@ test("default, additive groups and full partition the actual local registrations
   const names = (env: NodeJS.ProcessEnv) => withClient({ env }, async c => (await c.listTools()).tools.map(t => t.name).sort());
   const defaults = await names({});
   expect(defaults).toEqual([
-    "agent_resolve", "agent_search", "announce", "ask", "attachment_read", "broker_feed",
-    "checkpoint_review", "connection_status", "current_reply_context", "execute", "feedback_send", "flight_get",
+    "agent_resolve", "agent_search", "announce", "artifact_view", "ask", "attachment_read", "board_read", "broker_feed",
+    "checkpoint_review", "connection_status", "current_reply_context", "decision_read", "execute", "feedback_send", "flight_get",
     "host_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "message_channel", "message_inbox", "notify", "providers", "reply",
     "room_convene", "room_convene_status", "room_read", "room_say",
     "scout_artifact_preview", "scout_board_snapshot", "scout_decisions_snapshot", "scout_flight_cancel", "scout_flight_tail",
     "scout_handoff_act", "scout_handoff_snapshot",
     "scout_permission_review", "scout_radar_snapshot", "scout_rooms_reply", "scout_rooms_snapshot", "scout_session_peek",
-    "scout_viewport_control", "scout_viewport_snapshot", "scout_work_open", "scout_work_snapshot",
+    "scout_view_snapshot", "scout_viewport_control", "scout_viewport_snapshot", "scout_work_open", "scout_work_snapshot",
     "scua_act",
     "scua_browser_click", "scua_browser_close", "scua_browser_fill", "scua_browser_open", "scua_browser_profiles",
     "scua_browser_resize", "scua_browser_screenshot", "scua_browser_snapshot", "scua_browser_status", "scua_browser_tabs",
@@ -306,7 +306,7 @@ test("default, additive groups and full partition the actual local registrations
     "scua_layer_pip", "scua_layer_place", "scua_layer_record", "scua_layer_share", "scua_layer_snapshot", "scua_layer_status",
     "scua_screenshot", "scua_status", "scua_windows",
     "scua_wm_distribute", "scua_wm_place", "scua_wm_stage", "scua_wm_undo", "scua_wm_windows",
-    "search", "session_attach_current", "session_peek", "session_radar", "show", "task_handoff", "wait", "whoami", "work_start",
+    "search", "session_attach_current", "session_peek", "session_radar", "show", "task_handoff", "view", "wait", "whoami", "work_start",
   ]);
   const legacyFlag = { OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1" };
   expect(await names(legacyFlag)).toEqual(defaults);
@@ -323,8 +323,9 @@ test("default, additive groups and full partition the actual local registrations
   expect(await names({ ...legacyFlag, OPENSCOUT_MCP_PROFILE: "full" })).toEqual([...catalog].sort());
 });
 
-test("default local registration rejects calls to opt-in tools", () => withClient({ env: {} }, async client => {
-  expect(client.getServerCapabilities()?.prompts).toBeUndefined(); // The routing prompt needs route_context.
+test("default local registration exposes core view prompts and rejects calls to opt-in tools", () => withClient({ env: {} }, async client => {
+  expect(client.getServerCapabilities()?.prompts).toBeDefined();
+  expect((await client.listPrompts()).prompts.map(p => p.name).sort()).toEqual(["board", "brief", "inbox", "radar", "scout", "show"]);
   const result = await client.callTool({ name: "alias_list", arguments: {} });
   expect(result.isError).toBe(true);
   expect(JSON.stringify(result.content)).toContain("Tool alias_list not found");

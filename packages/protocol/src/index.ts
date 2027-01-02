@@ -159,6 +159,7 @@ export * from "./session-hub.js";
 export * from "./checkpoint.js";
 export * from "./checkpoint-review.js";
 export * from "./handoff.js";
+export type * from "./view-spec.js";
 export * from "./run-contract.js";
 export * from "./clue.js";
 export * from "./scope-taxonomy.js";

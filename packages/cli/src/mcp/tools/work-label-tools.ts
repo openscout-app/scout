@@ -400,6 +400,7 @@ export function registerWorkAndLabelTools(ctx: McpServerContext): void {
     resolveSender: resolveWorkSender,
     sessionAddress: () => claimedSessionId(ctx.call().env),
     codex: ctx.codex,
+    hasClaimTools: ctx.toolFilter("task_claim"),
     // A guest learns nothing about the owner's other hosts.
     readHosts: ctx.remotePrincipal ? undefined : async () => {
       const [local, nodes] = await Promise.all([

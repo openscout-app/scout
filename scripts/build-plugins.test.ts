@@ -167,7 +167,7 @@ describe("build-plugins multi-ADE generator", () => {
 
     // Canonical Antigravity plugin bundles the full shared Scout skill suite plus /show and swarm-liaison
     const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-swarm", "scout-listener", "board", "vercel-board"]);
+    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-swarm", "scout-listener", "board", "radar", "brief", "vercel-board"]);
     const agySkillIds = ANTIGRAVITY_PLUGIN_SKILLS.map((skill) => skill.id);
     expect(agySkillIds).toEqual([...expectedSkills, "show", "swarm-liaison"]);
     for (const skillId of agySkillIds) {

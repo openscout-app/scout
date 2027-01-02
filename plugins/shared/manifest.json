@@ -2,7 +2,7 @@
   "id": "scout",
   "version": "0.3.0",
   "displayName": "OpenScout",
-  "description": "Unified OpenScout plugin: coordinate Scout Swarms and Scout Boards across harnesses and mesh hosts, with live SEP-1865 MCP Apps for Work & Swarms, Scout Board, Session Radar & Mesh, Rooms & Inbox, Computer Viewport, Operator Decisions, Show Previews, and the Scout Control Plane.",
+  "description": "Unified OpenScout plugin: four core inline views (Board, Radar, Inbox, Show), one composable Gen-UI `view` surface, six always-on MCP prompts (/scout, /board, /radar, /inbox, /brief, /show), and cross-harness coordination.",
   "license": "Apache-2.0",
   "author": {
     "name": "OpenScout",
@@ -10,7 +10,7 @@
   },
   "homepage": "https://openscout.app",
   "repository": "https://github.com/openscout-app/scout",
-  "keywords": ["openscout", "mcp", "mcp-apps", "agents", "mesh", "local-first"],
+  "keywords": ["openscout", "scout", "mcp", "mcp-apps", "agents", "mesh", "local-first"],
   "hostedChatUrl": "https://chat.openscout.app/mcp",
   "profiles": {
     "ui": "default,chat,routing,operator,apps,tasks",
@@ -18,15 +18,15 @@
     "codex": "default,chat,routing,operator,tasks"
   },
   "suggestedPrompts": [
-    "Preview a Scout Swarm review panel across my configured Scout Crew roles",
-    "Show blocked and ready work on my Scout Board",
-    "Show me Scout Radar across all my mesh hosts and peek any active sessions",
+    "Show blocked and ready work on my Scout board",
+    "Show active sessions in Scout radar across my hosts",
+    "Compose a live catch-up brief of decisions, board tasks, and active sessions",
     "Show an architecture diagram or before/after preview inline with Scout"
   ],
   "codex": {
     "displayName": "Scout",
-    "shortDescription": "Review plans, inspect sessions and coordinate work",
-    "longDescription": "See waiting and running sessions in Radar, peek without interrupting work, review artifacts and find ready tasks on Scout’s board. Claim a task only when you choose to.",
+    "shortDescription": "Board, Radar, Inbox, Show and composable Scout views",
+    "longDescription": "Open Scout's board, see waiting and running sessions in Radar, triage open decisions in Inbox, compose live cross-domain briefs with `view`, and review artifacts inline.",
     "category": "Productivity",
     "capabilities": [
       "Interactive",
@@ -35,9 +35,10 @@
     ],
     "brandColor": "#0a0a0a",
     "defaultPrompt": [
-      "Review this plan in Scout Canvas and ask for feedback.",
-      "Show my local sessions in Scout Radar.",
-      "Show blocked and ready work on my Scout board."
+      "Show blocked and ready work on my Scout board.",
+      "Show my active sessions in Scout Radar.",
+      "Compose a catch-up brief of decisions, board tasks, and sessions.",
+      "Review this plan in Scout Canvas and ask for feedback."
     ]
   }
 }

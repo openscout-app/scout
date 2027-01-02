@@ -57,12 +57,14 @@ Check `scua_browser_status` (`readiness.ready` / `readiness.recommendedAdapter`)
 
 - Managed Chrome profiles live under `~/Library/Application Support/Scout/ChromeProfiles/` (default: `agent-browser`). Run `scua_browser_profiles` to list them, or pass a new `profile` name to `scua_browser_open` for persistent cookies/logins.
 - Never copy passwords or Keychain secrets manually, and pass `allowOrigins` on authenticated flows.
+- **Where a browser action runs:** managed Chrome uses the Agent Screen by default and runs directly when Scout Computer is offline. `supervision.delivery` in the receipt says which: `agent_screen`, `direct`, or `none` (not run). `screen: "agent"` requires the Agent Screen: the action runs there or not at all. `screen: "live"` (`direct: true`) chooses direct browsing. In MCP, later actions follow the choice made on open; in the CLI, pass `--screen agent` or `--direct` on each command.
+- **When the operator refuses, has not answered, or has the screen,** the action is not run (`agent_screen_refused`, `agent_screen_pending`, `agent_screen_paused`). Follow `data.next`. Do not switch to direct browsing or another browser to get around it.
 
 ### Agent Screen & native desktop leases (`scua_drive_*`, `scua_layer_*`, `scua_*`)
 
 - **App identity:** Always pass `bundleId` or `pid` (discoverable via `scua_windows {}`). Display names (`app`) and window titles are rejected.
 - **Lease reuse:** In MCP, omit `leaseId` on follow-up calls to reuse the session's active lease. In CLI, pass `--lease-id` + `--drive-token` (or `SCOUT_DRIVE_TOKEN`).
-- **Supervision HUD:** Call `scua_drive_note { line }` before notable steps. If `scua_drive_begin` returns `consent: "pending"`, call `scua_drive_wait` to wait for operator approval. Prefer Accessibility (`ax_press`, `ax_set`, `scua_inspect`) over raw coordinates.
+- **Supervision HUD:** Call `scua_drive_note { line }` before notable steps. If `scua_drive_begin` returns `consent: "pending"`, call `scua_drive_wait` to wait for operator approval. If the lease is over, the answer says why (`endReason`): do not ask again after the operator refused or stopped it. Prefer Accessibility (`ax_press`, `ax_set`, `scua_inspect`) over raw coordinates.
 - **Recording:** Pass `record: true` to `scua_layer_open`, or use `scua_layer_record { action: "start" | "stop", out? }` to capture an Agent Screen movie.
 - **Live desktop (`screen: "live"`):** Only use when the user explicitly points at something on their live screen. Denied by default; requires operator policy allow.
 - **Sharing an Agent Screen:** Pass `sharing: "watch"` or `"act"` on `scua_layer_open` (or update with `scua_layer_share`). A second agent joins via `scua_drive_begin { targets: ["agent-screen", ...], tiers, joinScreen: "<screenId>", joinRole: "watch"|"act" }` (`any-app` is forbidden on joins).
