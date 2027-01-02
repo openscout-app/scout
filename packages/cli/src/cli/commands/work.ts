@@ -1,4 +1,5 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
+import { applyWorkerRoutes, formatWorkerOutcome, workerRouteFormatter, workStartRefusal } from "../../lib/work-route.ts";
 import { formatWorkUsage } from "../../lib/work-usage.ts";
 import { readRunContract } from "../run-contract.ts";
 import { requireRunContracts, requireWatchSetups, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
@@ -65,8 +66,9 @@ export const WORK_COMMAND_HELP = [
   "Start options (`scout work --swarm ...` or `scout work start ...`):",
   "  --swarm                         Run as a multi-agent swarm (auto-picks crew/ready runtimes if --workers omitted)",
   "  --mode <mode>                   Execution shape: panel (default), relay, bakeoff, pool, or sweep",
-  "  --workers <w1,w2,...>           Comma-separated worker specs (roles, harnesses, profiles, RuntimeSpecs, @host)",
+  "  --workers <w1,w2,...>           Comma-separated worker specs (roles, harnesses, profiles, models, RuntimeSpecs, @host)",
   "  --worker <spec>                 Add one worker spec (repeatable)",
+  "  --route <n>=<spec>              Send worker n to another spec, leaving the rest of the plan as is (repeatable)",
   "  --synthesize <spec>             Fan-in synthesizer / bake-off judge target (e.g. opus, codex/gpt-6.2-astra)",
   "  --no-synthesize                 Disable automatic fan-in synthesis",
   "  --worktrees / --no-worktrees    Isolate each bake-off contender in its own git worktree (default on for bakeoff)",
@@ -99,6 +101,7 @@ export const WORK_COMMAND_HELP = [
   "  scout work --swarm --mode sweep --rep /home --pages /home,/work \"Tighten card spacing\"",
   "  scout work --swarm --watch watcher --watch-every 1h --watch-anchor STORY.md --dry-run --json \"Ship the new inbox\"",
   "  scout work --spec ./plan.json --dry-run --json",
+  "  scout work --spec ./plan.json --route 2=codex/gpt-6.3-astra --dry-run",
   "  scout work list --swarm",
   "  scout work wait work-run-1234abcd --timeout 300",
   "  scout work retry work-1234abcd",
@@ -164,6 +167,7 @@ export interface ParsedWorkStartCommand {
   swarm: boolean;
   mode?: WorkPlanMode;
   workers: string[];
+  routes?: string[];
   synthesize?: string | false;
   items: string[];
   itemsFile?: string;
@@ -503,6 +507,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
   let swarm = false;
   let mode: WorkPlanMode | undefined;
   const workers: string[] = [];
+  const routes: string[] = [];
   let synthesize: string | false | undefined;
   const items: string[] = [];
   let itemsFile: string | undefined;
@@ -593,6 +598,10 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     } else if (arg === "--worker" || arg.startsWith("--worker=")) {
       const read = readFlagValue(args, i, "--worker");
       if (read.value.trim()) workers.push(read.value.trim());
+      i = read.nextIndex;
+    } else if (arg === "--route" || arg.startsWith("--route=")) {
+      const read = readFlagValue(args, i, "--route");
+      routes.push(read.value.trim());
       i = read.nextIndex;
     } else if (arg === "--synthesize" || arg.startsWith("--synthesize=")) {
       const read = readFlagValue(args, i, "--synthesize");
@@ -702,6 +711,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     swarm,
     mode,
     workers,
+    ...(routes.length ? { routes } : {}),
     synthesize,
     items,
     itemsFile,
@@ -1041,24 +1051,28 @@ function formatWorkStartReceipt(result: WorkStartResponse): string {
     ...(result.coverage ? [formatWorkCoverage(result)] : []),
     ...(result.watch ? [formatWatch(result.watch)] : []),
   ];
+  const routeLines = workerRouteFormatter();
   if (result.workers.length > 0) {
     lines.push("", unit);
     for (const worker of result.workers) {
-      const target = [worker.harness, worker.model, worker.host ? `@${worker.host}` : null].filter(Boolean).join("/");
+      const target = worker.route ? null : [worker.harness, worker.model, worker.host ? `@${worker.host}` : null].filter(Boolean).join("/");
       const flight = worker.flightId ? `  ${worker.flightId}` : "";
       const branch = worker.branchName ? `  branch:${worker.branchName}` : "";
       const err = worker.error ? `  (${worker.error})` : "";
-      lines.push(`  ${worker.index + 1}. ${worker.label}${target && target !== worker.label ? ` [${target}]` : ""}${branch}${flight}  ${worker.state}${err}`);
+      lines.push(`  ${worker.index + 1}. ${worker.label}${target && target !== worker.label ? ` [${target}]` : ""}${branch}${flight}  ${worker.state}${err}`, ...routeLines(worker));
     }
   }
   if (result.synthesizer) {
     const s = result.synthesizer;
-    const target = [s.harness, s.model, s.host ? `@${s.host}` : null].filter(Boolean).join("/");
+    const target = s.route ? null : [s.harness, s.model, s.host ? `@${s.host}` : null].filter(Boolean).join("/");
     const flight = s.flightId ? `  ${s.flightId}` : "";
-    lines.push(`  -> ${s.label}${target && target !== s.label ? ` [${target}]` : ""}${flight}  ${s.state}`);
+    lines.push(`  -> ${s.label}${target && target !== s.label ? ` [${target}]` : ""}${flight}  ${s.state}`, ...routeLines(s));
   }
   if (result.warnings?.length) {
     lines.push("", ...result.warnings.map((warning) => `warning: ${warning}`));
+  }
+  if (result.dryRun && result.workers.some(({ route }) => route && (route.refusal || route.availability !== "verified"))) {
+    lines.push("", "Change one worker with --route <n>=<worker>.");
   }
   if (!result.dryRun) {
     lines.push("", `next: scout work status ${result.workId} | scout wait ${result.workId}`);
@@ -1101,14 +1115,14 @@ function formatWorkRunDetail(run: WorkRunSummary): string {
       const flight = worker.flightId ? `  ${worker.flightId}` : "";
       const branch = worker.branchName ? `  branch:${worker.branchName}` : "";
       const note = worker.error ? ` — ${worker.error}` : worker.summary ? ` — ${worker.summary}` : "";
-      lines.push(`  ${worker.index + 1}. ${worker.label}${branch}${flight}  ${worker.state}${note}`);
+      lines.push(`  ${worker.index + 1}. ${worker.label}${branch}${flight}  ${worker.state}${note}`, ...formatWorkerOutcome(worker));
     }
   }
   if (run.synthesizer) {
     const s = run.synthesizer;
     const flight = s.flightId ? `  ${s.flightId}` : "";
     const note = s.error ? ` — ${s.error}` : s.summary ? ` — ${s.summary}` : "";
-    lines.push(`  -> ${s.label}${flight}  ${s.state}${note}`);
+    lines.push(`  -> ${s.label}${flight}  ${s.state}${note}`, ...formatWorkerOutcome(s));
     if (s.output?.trim()) {
       lines.push("", "synthesis", s.output.trim());
     }
@@ -1254,6 +1268,13 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
     if (spec.minCompleted !== undefined || spec.optionalIndices !== undefined) {
       await requireWorkCoverage(brokerUrl, socketPath);
     }
+    if (parsed.routes) {
+      try {
+        spec.workers = applyWorkerRoutes(spec.workers ?? [], parsed.routes);
+      } catch (error) {
+        throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+      }
+    }
     if (parsed.watch) {
       const planned = typeof baseSpec.watch === "string" ? { setup: baseSpec.watch } : baseSpec.watch;
       spec.watch = { ...planned, ...watchRequestFromFlags(parsed.watch, spec.projectPath) };
@@ -1264,6 +1285,9 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       body: spec,
       socketPath,
       signal: AbortSignal.timeout(30_000),
+    }).catch((error: unknown) => {
+      const refusal = workStartRefusal(error);
+      throw refusal ? new ScoutCliError(refusal) : error;
     });
     context.output.writeValue(result, () => formatWorkStartReceipt(result));
     return;

@@ -1,3 +1,4 @@
+import { splitScoutRuntimeModelAndEffort } from "./runtime-execution.js";
 import type { WatchBinding, WatchRequest } from "./watch.js";
 import type { WorkTopology } from "./work-topology.js";
 
@@ -149,6 +150,45 @@ export type WorkPlanWorkerState =
   | "failed"
   | "cancelled";
 
+/**
+ * `verified`: the account's own model list names the model.
+ * `not_listed`: Scout read that list and the model is not in it.
+ * `not_verified`: Scout has no such list, or the model is not known yet.
+ */
+export type WorkPlanModelAvailability = "verified" | "not_listed" | "not_verified";
+
+/** Who is expected to answer for a worker, and how much of that Scout checked. */
+export interface WorkPlanWorkerRoute {
+  harness: string | null;
+  /** The harness's display name. */
+  harnessLabel: string | null;
+  /** The exact model id the launch names. Null when the harness or agent picks it. */
+  model: string | null;
+  /** False when the launch names no model, so the account default answers. */
+  pinned: boolean;
+  /** The account or subscription that carries the work. Null when Scout cannot tell. */
+  account: string | null;
+  availability: WorkPlanModelAvailability;
+  /** Why the availability is what it is, in words. */
+  detail: string;
+  /** When the harness wrote the account's model list, in milliseconds. */
+  listedAt?: number;
+  /** Why the runtime will refuse this launch, from the check delivery runs. */
+  refusal?: string;
+}
+
+/** What a completed worker ran on, as its harness reported it. */
+export interface WorkPlanWorkerAnswer {
+  /** Null when the harness did not report it. */
+  harness: string | null;
+  /** Null when the harness did not report it. */
+  model: string | null;
+  /** What the runtime launched. A null model is the account default. */
+  sent: { harness: string | null; model: string | null };
+  /** True when the reported harness or model differs from what was launched. */
+  substituted: boolean;
+}
+
 export interface WorkPlanResolvedWorker {
   index: number;
   label: string;
@@ -166,6 +206,10 @@ export interface WorkPlanResolvedWorker {
    * dispatch reads `model`.
    */
   resolvedModel?: string | null;
+  /** Recorded when the worker is planned. Dispatch does not read it. */
+  route?: WorkPlanWorkerRoute | null;
+  /** Set once the worker completes. */
+  answered?: WorkPlanWorkerAnswer | null;
   reasoningEffort?: string | null;
   host?: string | null;
   agentTarget?: string | null;
@@ -330,7 +374,8 @@ export interface WorkCancelResponse {
  * - `@hudson` or `to:hudson` -> explicit agent target
  * - `[label:]<harness>[/<model>[/<effort>]][@<host>]` -> runtime spec
  * - `[label:]<profile>[@<host>]` -> launch profile (`opus`, `kimi`, `grok`, ...)
- * - `[label:]<role>[@<host>]` -> crew role slot (`worker`, `architect`, ...)
+ * - `[label:]<role>[@<host>]` -> crew role slot (`worker`, `architect`, ...), or a
+ *   bare model name (`gpt-6.3-astra`) when no such role is configured
  */
 export function parseWorkWorkerSpec(rawToken: string): ParsedWorkWorkerSpec {
   const raw = rawToken.trim();
@@ -387,8 +432,8 @@ export function parseWorkWorkerSpec(rawToken: string): ParsedWorkWorkerSpec {
     if (!harness || !WORK_PLAN_KNOWN_HARNESSES.has(harness)) {
       throw new Error(`Unknown harness "${parts[0] ?? ""}" in worker spec "${raw}".`);
     }
-    const model = parts[1] || undefined;
-    const effort = parts[2]?.toLowerCase() || undefined;
+    const { model, effort: rawEffort } = splitScoutRuntimeModelAndEffort(harness, parts.slice(1));
+    const effort = rawEffort?.toLowerCase();
     if (effort && !WORK_PLAN_EFFORTS.has(effort)) {
       throw new Error(`Invalid reasoning effort "${effort}" in worker spec "${raw}".`);
     }
