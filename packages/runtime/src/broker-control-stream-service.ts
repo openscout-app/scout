@@ -21,6 +21,8 @@ export const DEFAULT_INBOX_STATUSES = new Set<DeliveryStatus>([
   "leased",
 ]);
 
+type FeedHead = { storeId: string; storeEpoch: number; seq: number };
+
 export type BrokerControlStreamServiceDeps = {
   enqueueEvent: (event: ControlEvent) => void;
   findDeliveryById: (deliveryId: string) => DeliveryIntent | undefined;
@@ -40,6 +42,10 @@ export type BrokerControlStreamServiceDeps = {
    * knows.
    */
   presenceSnapshot?: () => ControlEvent[];
+  /** The existing transport heartbeat, if enabled. No separate reaction timer. */
+  heartbeatMs?: number;
+  /** Seed once per active group, then follow the writer's post-commit head. */
+  feedHead?: { read(): FeedHead; subscribe(listener: (seq: number) => void): () => void };
 };
 
 export function parseInboxStatuses(url: URL): Set<DeliveryStatus> | undefined {
@@ -105,6 +111,9 @@ export class BrokerControlStreamService {
   get clientCount(): number { return this.clients.size; }
 
   private readonly eventClients = new Set<RuntimeHttpResponseLike>();
+  private readonly reactionClients = new Map<RuntimeHttpResponseLike, { allowed: () => boolean; sequence: number }>();
+  private feedHead?: FeedHead;
+  private stopFeedHead?: () => void;
   private readonly invocationStreamClients = new Map<string, Set<RuntimeHttpResponseLike>>();
   private readonly inboxStreamClients = new Map<string, Set<RuntimeHttpResponseLike>>();
 
@@ -233,6 +242,7 @@ export class BrokerControlStreamService {
     request: RuntimeHttpRequestLike;
     response: RuntimeHttpResponseLike;
     hello: unknown;
+    allowReactions?: () => boolean;
   }): void {
     options.response.writeHead(200, {
       "content-type": "text/event-stream",
@@ -249,7 +259,23 @@ export class BrokerControlStreamService {
     }
     this.clients.add(options.response);
     this.eventClients.add(options.response);
+    if (options.allowReactions?.() && this.deps.heartbeatMs && this.deps.heartbeatMs > 0) {
+      if (!this.reactionClients.size && this.deps.feedHead) {
+        try {
+          const { storeId, storeEpoch, seq } = this.deps.feedHead.read();
+          const head = { storeId, storeEpoch, seq };
+          this.stopFeedHead = this.deps.feedHead.subscribe(next => { head.seq = next; });
+          this.feedHead = head;
+        } catch {
+          // Keep the ordinary stream available. Never confirm a partial view.
+          this.feedHead = undefined;
+        }
+      }
+      this.reactionClients.set(options.response, { allowed: options.allowReactions, sequence: 0 });
+      this.confirmReactions(options.response, 0);
+    }
     options.request.on("close", () => {
+      this.removeReactionClient(options.response);
       this.clients.delete(options.response);
       this.eventClients.delete(options.response);
       options.response.end();
@@ -308,9 +334,48 @@ export class BrokerControlStreamService {
     }
   }
 
+  /** A fresh subscriber rereads its selection after the first confirmation.
+   * The count is scoped to this connection and advances only for commits.
+   * No message, actor or emoji is sent or added to the control journal. */
+  reactionCommitted(channelId: string): void {
+    for (const [client, reader] of this.reactionClients) {
+      if (!this.authorized(client, reader.allowed)) continue;
+      const sequence = ++reader.sequence;
+      this.writeClient(client, encodeSseFrame("reaction.changed", { channelId, sequence }));
+    }
+  }
+
+  private authorized(client: RuntimeHttpResponseLike, allowed: () => boolean) {
+    try { if (allowed()) return true; } catch { /* Permissions must be current. */ }
+    this.closeClient(client);
+    return false;
+  }
+
+  private removeReactionClient(client: RuntimeHttpResponseLike) {
+    if (this.reactionClients.delete(client) && !this.reactionClients.size) this.releaseFeedHead();
+  }
+
+  private releaseFeedHead() {
+    this.stopFeedHead?.();
+    this.stopFeedHead = undefined;
+    this.feedHead = undefined;
+  }
+
+  private confirmReactions(client: RuntimeHttpResponseLike, sequence: number) {
+    if (this.feedHead) {
+      this.writeClient(client, encodeSseFrame("reaction.coverage", {
+        sequence, heartbeatMs: this.deps.heartbeatMs, head: this.feedHead,
+      }));
+    } else {
+      this.writeClient(client, ": keepalive\n\n");
+    }
+  }
+
   streamKeepAlive(): void {
     for (const client of this.eventClients) {
-      this.writeClient(client, ": keepalive\n\n");
+      const reader = this.reactionClients.get(client);
+      if (!reader) this.writeClient(client, ": keepalive\n\n");
+      else if (this.authorized(client, reader.allowed)) this.confirmReactions(client, reader.sequence);
     }
     for (const subscribers of this.invocationStreamClients.values()) {
       for (const client of subscribers) {
@@ -335,6 +400,8 @@ export class BrokerControlStreamService {
     }
     this.clients.clear();
     this.eventClients.clear();
+    this.reactionClients.clear();
+    this.releaseFeedHead();
     this.invocationStreamClients.clear();
     this.inboxStreamClients.clear();
   }
@@ -384,6 +451,7 @@ export class BrokerControlStreamService {
   private closeClient(client: RuntimeHttpResponseLike): void {
     this.clients.delete(client);
     this.eventClients.delete(client);
+    this.removeReactionClient(client);
     for (const groups of [this.invocationStreamClients, this.inboxStreamClients]) {
       for (const [key, subscribers] of groups) {
         subscribers.delete(client);

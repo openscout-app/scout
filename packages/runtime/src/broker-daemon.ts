@@ -1429,7 +1429,13 @@ const meshForwardingService = new BrokerMeshForwardingService({
   projectRootForTarget: brokerTargetProjectRoot,
   peerFetch: daemonMeshPeerFetch,
 });
+const sseKeepAliveIntervalMs = Number.parseInt(process.env.OPENSCOUT_SSE_KEEPALIVE_MS ?? "15000", 10);
 const controlStreams = new BrokerControlStreamService({
+  heartbeatMs: sseKeepAliveIntervalMs,
+  feedHead: {
+    read: () => spineBridge.kernel.reader.head(),
+    subscribe: changed => spineBridge.kernel.writer.subscribeHead(changed),
+  },
   enqueueEvent: () => {},
   findDeliveryById: (deliveryId) => durableStore.getDelivery(deliveryId),
   listDeliveries: (options) => durableStore.listDeliveries(options),
@@ -2168,7 +2174,6 @@ if (runtimeCatalogRefreshMs > 0) {
 }
 void runtimeCatalogService.read();
 let shuttingDown = false;
-const sseKeepAliveIntervalMs = Number.parseInt(process.env.OPENSCOUT_SSE_KEEPALIVE_MS ?? "15000", 10);
 // Presence observation cadence. The TTL is sized at three missed samples, so a
 // dropped sample never flaps an agent out of freshness.
 const presenceSampleIntervalMs = Number.parseInt(process.env.OPENSCOUT_PRESENCE_SAMPLE_MS ?? "30000", 10);
@@ -6385,8 +6390,16 @@ const brokerService = createBrokerCoreService({
   readRuntimeCatalog: readBrokerRuntimeCatalogSnapshot,
   executeCommand: handleCommand,
   postConversationMessage,
-  upsertMessageReaction: async (input) => durableStore.upsertMessageReaction(input),
-  removeMessageReaction: async (input) => durableStore.removeMessageReaction(input),
+  upsertMessageReaction: async (input) => {
+    const result = durableStore.upsertMessageReaction(input);
+    if (!result.replayed) controlStreams.reactionCommitted(input.channelId);
+    return result;
+  },
+  removeMessageReaction: async (input) => {
+    const result = durableStore.removeMessageReaction(input);
+    if (!result.replayed) controlStreams.reactionCommitted(input.channelId);
+    return result;
+  },
   listMessageReactions: async (channelId) => durableStore.listMessageReactions(channelId),
   deliver: (payload, options) => deliveryAcceptanceService.accept(payload, options),
   invokeAgent: handleInvocationRequest,
