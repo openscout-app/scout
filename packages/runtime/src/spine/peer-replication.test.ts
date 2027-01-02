@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { VercelProjectionPeer } from "../vercel-board/projection-drainer.js";
 import { openSpineKernel, type SpineKernel } from "./index.js";
 import { openPeerChangeStream, peerSnapshotEntries } from "./peer-changes.js";
 import { SpinePeerMirror, MIRROR_PAGE_SQL, MIRROR_TAIL_SQL, mirrorListQuery } from "./peer-mirror.js";
@@ -342,6 +343,101 @@ describe("peer mirror", () => {
   const message = (seq: number, id: string, body: string): SpineChangeEntry => ({
     seq, ts: seq, coll: "message", id, rev: 1, op: "put",
     record: { id, conversationId: "c-shared", originNodeId: PEER, body, createdAt: seq },
+  });
+
+  test("two idle readers wake on a commit from another wrapper, with no timer or read on replay", async () => {
+    const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: NODE, heartbeatMs: 0 });
+    kernels.push(kernel);
+    let reads = 0;
+    const db = new Proxy(kernel.writer.db, {
+      get(target, key) {
+        if (key !== "query") return Reflect.get(target, key);
+        return (sql: string) => {
+          if (sql === MIRROR_TAIL_SQL) reads++;
+          return target.query(sql);
+        };
+      },
+    });
+    const writer = new Proxy(kernel.writer, {
+      get: (target, key) => key === "db" ? db : Reflect.get(target, key),
+    });
+    const source = new SpinePeerMirror(writer);
+    const peer = new SpinePeerMirror(writer);
+    const other = new SpinePeerMirror(makeKernel("other").writer);
+    const fence = begin(peer, PEER, store);
+    peer.finishSnapshot(PEER, store, 0, fence);
+    const abort = new AbortController();
+    const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+    const clock = spyOn(globalThis, "setTimeout");
+    try {
+      const a = source.stream(abort.signal, 0).getReader();
+      const b = source.stream(abort.signal, 0).getReader();
+      const first = a.read();
+      const second = b.read();
+      await settle();
+      expect(reads).toBe(2);
+      expect(clock).not.toHaveBeenCalled();
+      const row = message(1, "one", "text");
+      other.forgetPeer(PEER);
+      peer.applyEntries(PEER, store, [], fence);
+      const adapter = { origin: "vercel:fixture", scope: "a", from: null, to: "1" };
+      expect(() => peer.applyAdapterPage({ ...adapter, entries: [row, { ...row, rev: -1 }] })).toThrow();
+      await settle();
+      expect(reads).toBe(2);
+
+      peer.applyEntries(PEER, store, [row], { ...fence, cursorSeq: 1 });
+      for (const event of await Promise.all([first, second])) {
+        expect(new TextDecoder().decode(event.value)).toContain('"id":"one"');
+      }
+      await settle();
+      const after = reads;
+      peer.applyEntries(PEER, store, [row], fence);
+      peer.advanceCursor(PEER, store, 2, fence);
+      await settle();
+      expect(reads).toBe(after);
+      await a.cancel();
+      const pending = b.read();
+      abort.abort();
+      expect((await pending).done).toBe(true);
+      peer.forgetPeer(PEER);
+      await settle();
+      expect(reads).toBe(after);
+    } finally {
+      abort.abort();
+      clock.mockRestore();
+    }
+  });
+
+  test("a parked reader sees adapter withdrawals and an origin reset across a page boundary", async () => {
+    const { writer } = makeKernel();
+    const mirror = new SpinePeerMirror(writer);
+    const board = new VercelProjectionPeer(writer);
+    const origin = "vercel:reader";
+    const abort = new AbortController();
+    const reader = mirror.stream(abort.signal, 0).getReader();
+    const read = async () => new TextDecoder().decode((await reader.read()).value);
+    const page = { origin, scope: "coordination/v1", from: null, to: "1" };
+    try {
+      const first = read();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const entries = Array.from({ length: 65 }, (_, i) => message(i + 1, "m" + i, "message"));
+      expect(board.applyAdapterPage({ ...page, entries })).toBe(true);
+      expect(await first).toContain("id: 1\n");
+      for (let i = 2; i <= entries.length; i++) expect(await read()).toContain("id: " + i + "\n");
+      const withdrawal = read();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(board.withdrawAdapterPage(origin, "1", "2", [{ coll: "message", id: "m0", op: "del" }])).toBe(true);
+      expect(await withdrawal).toContain('"op":"del"');
+      const reset = read();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      board.forgetPeer(origin);
+      let event = await reset;
+      while (event.includes('"op":"del"')) event = await read();
+      expect(event).toContain('"op":"origin_reset"');
+    } finally {
+      abort.abort();
+      await reader.cancel();
+    }
   });
 
   test("all mirror list shapes, snapshot and tail use indexed seeks", () => {

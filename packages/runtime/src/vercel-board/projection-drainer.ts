@@ -1,6 +1,5 @@
 import type { VercelBoardTaskState } from "@openscout/protocol";
 import { redactSecrets } from "../continuation/redact.js";
-import type { SpineWriter } from "../spine/writer.js";
 import { SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineChangeEntry } from "../spine/types.js";
 import type { ControlPlaneSqliteTransactionalDatabase as Database } from "../sqlite-adapter.js";
@@ -17,11 +16,9 @@ type Mutation = Pick<SpineChangeEntry, "id" | "op" | "record"> & { coll: "messag
 // rows and their handoff dedup markers, atomically with the same page CAS.
 // The mirror DELETE trigger publishes invalidations for existing readers.
 export class VercelProjectionPeer extends SpinePeerMirror {
-  constructor(private readonly projectionWriter: SpineWriter) { super(projectionWriter); }
-
   withdrawAdapterPage(origin: string, from: string | null, to: string, entries: Mutation[]) {
     if (!/^vercel:[A-Za-z0-9_-]+$/.test(origin)) throw new Error("Invalid Vercel origin");
-    return this.projectionWriter.writeUnlogged(db => {
+    return this.writeMirror((db, changed) => {
       if (this.readAdapterCursor(origin, SCOPE) !== from) return false;
       for (const { coll, id } of entries) {
         if (coll === "work_event") {
@@ -29,8 +26,8 @@ export class VercelProjectionPeer extends SpinePeerMirror {
             SELECT json_extract(data_json,'$.cursor') FROM peer_mirror
             WHERE origin_node_id=?1 AND coll='work_event' AND id=?2 AND deleted=0)`).run(origin, id);
         }
-        db.query("DELETE FROM peer_mirror WHERE origin_node_id=?1 AND coll=?2 AND id=?3 AND deleted=0")
-          .run(origin, coll, id);
+        if (db.query("DELETE FROM peer_mirror WHERE origin_node_id=?1 AND coll=?2 AND id=?3 AND deleted=0 RETURNING 1")
+          .get(origin, coll, id)) changed();
       }
       db.query(`INSERT INTO adapter_cursor(origin_node_id,scope,cursor,updated_at) VALUES (?1,?2,?3,?4)
         ON CONFLICT(origin_node_id,scope) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at`)
