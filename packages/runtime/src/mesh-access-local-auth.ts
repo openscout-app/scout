@@ -9,7 +9,7 @@ export {
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { PEER_AUTH_MAX_SKEW_MS, PRE_BOOT_GRACE_MS, peerRequestSigningPayload, sha256Hex, type PeerNonceClaim } from "./mesh-peer-auth.js";
+import { PEER_AUTH_MAX_SKEW_MS, PeerNonceCache, peerRequestSigningPayload, sha256Hex, type PeerNonceClaim } from "./mesh-peer-auth.js";
 import type { RuntimeHttpHeaders } from "./portable-types.js";
 
 export const LOCAL_ADMIN_HEADER = "x-openscout-local-admin";
@@ -27,6 +27,7 @@ export type LocalAdminRequestInput = {
 function localAdminPayload(input: LocalAdminRequestInput & { ts: number; nonce: string }): string {
   return ["local-admin:v1", ...peerRequestSigningPayload({ ...input, bodySha256Hex: sha256Hex(input.body ?? "") }).split("\n").slice(1)].join("\n");
 }
+const LOCAL_ADMIN_NONCE_PREFIX = "local-admin:";
 function localAdminMac(key: string, payload: string): string {
   if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("invalid local administration key");
   return createHmac("sha256", Buffer.from(key, "hex")).update(payload).digest("hex");
@@ -41,6 +42,23 @@ export function signLocalAdminRequest(key: string, input: LocalAdminRequestInput
     [LOCAL_ADMIN_HEADERS.nonce]: nonce,
   };
 }
+/**
+ * Replay guard for this machine's own signed requests, kept in memory. Every
+ * local call makes a claim, and a claim on disk is a synchronous write on the
+ * runtime's main thread. Under load, single claims have taken seconds.
+ * Nothing is lost at a restart, because a proof signed before boot is refused:
+ * signer and verifier share a clock, so it needs none of a peer's grace.
+ *
+ * A proof dated ahead by the full skew stays valid for twice the skew, so its
+ * nonce is kept that long. Only a caller with the key can add one, so there is
+ * no cap that a busy client could hit.
+ */
+export function localAdminNonceClaim(peers: PeerNonceClaim): PeerNonceClaim {
+  const local = new PeerNonceCache(2 * PEER_AUTH_MAX_SKEW_MS, Number.POSITIVE_INFINITY);
+  return {
+    claim: (keyId, nonce, now) => (keyId.startsWith(LOCAL_ADMIN_NONCE_PREFIX) ? local : peers).claim(keyId, nonce, now),
+  };
+}
 export function verifyLocalAdminRequest(key: string, input: LocalAdminRequestInput & {
   headers: RuntimeHttpHeaders;
   bootedAt: number;
@@ -53,12 +71,12 @@ export function verifyLocalAdminRequest(key: string, input: LocalAdminRequestInp
     || typeof nonce !== "string" || !/^[A-Za-z0-9+/=_-]{16,128}$/.test(nonce)) return { ok: false, reason: "missing or malformed local administration proof" };
   const timestamp = Number(ts), now = input.now ?? Date.now(), maxSkewMs = input.maxSkewMs ?? PEER_AUTH_MAX_SKEW_MS;
   if (!Number.isSafeInteger(timestamp) || !Number.isFinite(now) || Math.abs(now - timestamp) > maxSkewMs) return { ok: false, reason: "timestamp outside acceptable skew" };
-  if (!Number.isFinite(input.bootedAt) || timestamp < input.bootedAt - PRE_BOOT_GRACE_MS) return { ok: false, reason: "timestamp predates broker boot" };
+  if (!Number.isFinite(input.bootedAt) || timestamp < input.bootedAt) return { ok: false, reason: "timestamp predates broker boot" };
   try {
     const expected = localAdminMac(key, localAdminPayload({ ...input, ts: timestamp, nonce }));
     if (!timingSafeEqual(Buffer.from(mac, "hex"), Buffer.from(expected, "hex"))) return { ok: false, reason: "invalid local administration MAC" };
   } catch { return { ok: false, reason: "invalid local administration signing context" }; }
-  if (!input.nonceClaim.claim(`local-admin:${input.destinationKeyId}`, nonce, now)) return { ok: false, reason: "local administration nonce replay" };
+  if (!input.nonceClaim.claim(`${LOCAL_ADMIN_NONCE_PREFIX}${input.destinationKeyId}`, nonce, now)) return { ok: false, reason: "local administration nonce replay" };
   return { ok: true };
 }
 

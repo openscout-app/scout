@@ -10,6 +10,7 @@ import {
   sendRoutingAdviceSchema,
   type ScoutMcpSessionScope,
 } from "./schemas.ts";
+import { permissionInboxPath } from "./apps/local-card-path.ts";
 import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./target-text.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { classifyAskReceiptErrorOrigin, classifyFailedFlightOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
@@ -603,7 +604,9 @@ export function buildScoutFollowArtifacts(
   const tailPath = buildFollowPath(ids, "tail");
   const sessionPath = buildFollowPath(ids, "session");
   const observe = observePath ? buildScoutPath(origin, observePath) : null;
+  const permission = flightPermissionRequest(input.flight);
   const links: ScoutFollowLinks = {
+    ...(permission ? { approval: buildScoutPath(origin, permissionInboxPath(permission.requestId)) } : {}),
     follow,
     tail: tailPath ? buildScoutPath(origin, tailPath) : null,
     session: sessionPath ? buildScoutPath(origin, sessionPath) : null,
@@ -787,8 +790,9 @@ export function renderInvocationLookupSummary(result: {
     const permission = flightPermissionRequest(result.flight);
     if (waitingOn || permission) {
       const kind = waitingOn?.kind ?? "permission";
+      const review = permission && result.links?.approval ? ` [Review in Scout](${result.links.approval})` : "";
       const readHint = permission ? ` \`decision_read\` with id ${permission.requestId} shows the full prompt.` : "";
-      return `Flight ${result.flightId} is waiting on ${kind}. ${waitingNextStep(result.flight)}${readHint} Then resume waiting.${followText}`;
+      return `Flight ${result.flightId} is waiting on ${kind}. ${waitingNextStep(result.flight)}${review}${readHint} Then resume waiting.${followText}`;
     }
   }
   if (result.waitStatus === "pending") {

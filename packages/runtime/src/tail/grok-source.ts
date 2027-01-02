@@ -26,6 +26,8 @@ import {
   resolveTailDiscoveryLimit,
   TAIL_METADATA_CACHE_LIMIT,
 } from "./lifecycle-policy.js";
+import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
+import { promptHeadline } from "@openscout/agent-sessions";
 import { oneLine } from "./tool-format.js";
 import {
   visitAppendedLines,
@@ -649,6 +651,7 @@ function parseGrokLine(line: string, ctx: TailContext): ParsedTailEvents {
     raw: enriched,
   };
   if (message) {
+    const prompt = message.kind === "user" ? classifyHarnessPrompt(SOURCE_NAME, message.text) : null;
     const reply: TailEvent = {
       id: `${SOURCE_NAME}:${sessionId}:${ctx.lineOffset}`,
       ts: eventTs,
@@ -660,7 +663,8 @@ function parseGrokLine(line: string, ctx: TailContext): ParsedTailEvents {
       cwd,
       harness: ctx.process.harness,
       kind: message.kind,
-      summary: clip(message.text),
+      summary: clip(prompt ? promptHeadline(prompt) : message.text),
+      ...(prompt ? { prompt } : {}),
       raw: { ...enriched, text: message.text },
     };
     return type === "turn_ended" ? [reply, lifecycle] : reply;

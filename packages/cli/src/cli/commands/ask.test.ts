@@ -493,6 +493,25 @@ describe("runAskWithOptions inline wait parity", () => {
     return { context, stdout, stderr, getValue: () => writtenValue };
   }
 
+  test("a completed inline answer keeps the full receipt outside the text", async () => {
+    const { context, stdout, getValue } = captureAskContext();
+    await runAskWithOptions(
+      context,
+      parseAskCommandOptions(["--to", "worker", "--reply-mode", "inline", "Review"], "/tmp"),
+      {
+        brokerUrl: "http://broker.test",
+        askHandler: async () => acceptedReceipt,
+        waitForFlight: async () => ({
+          id: "flight-inline", invocationId: "inv-inline", requesterId: "operator.main",
+          targetAgentId: "worker.main", state: "completed", output: "Review complete.",
+        }),
+        loadFlight: async () => null,
+      },
+    );
+    expect(stdout.join("").trim()).toBe("Review complete.");
+    expect(getValue()).toMatchObject({ receipt: { ids: acceptedReceipt.ids }, wait: { status: "completed" } });
+  });
+
   test("inline ask without --timeout uses the finite default budget and returns on acknowledgement", async () => {
     const previousExitCode = process.exitCode;
     process.exitCode = 0;

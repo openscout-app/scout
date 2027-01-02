@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
 import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
-import { classifyHarnessPrompt, codexTaskCompleteError } from "@openscout/agent-sessions";
+import { classifyHarnessPrompt, codexTaskCompleteError, promptRequestText } from "@openscout/agent-sessions";
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
 import {
@@ -18,6 +18,8 @@ export interface TranscriptTailOptions {
   projectRoot?: string;
   now?: () => number;
   maxReadBytes?: number;
+  /** Inspect redacted words and the redacted turn before harness markup was removed. */
+  projectUserText?: (text: string, original: string) => string | null;
   /** A single-session grant must not follow rotation or rewind on truncation. */
   pinned?: { dev: number; ino: number; startOffset: number };
 }
@@ -55,8 +57,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function truncateText(text: string, maxChars: number): string {
-  const safe = redactHookText(text);
+function truncateText(
+  text: string, maxChars: number, project?: TranscriptTailOptions["projectUserText"], original = text,
+): string {
+  const redacted = redactHookText(text);
+  const safe = project ? project(redacted, original === text ? redacted : redactHookText(original)) ?? "" : redacted;
   return safe.length > maxChars ? `${safe.slice(0, maxChars - 1)}…` : safe;
 }
 
@@ -245,15 +250,17 @@ function parseClaudeLine(
       if (hasToolResult) return { events, candidatePaths };
     }
     const raw = extractTextFromContent(content);
-    const classified = options.pinned ? classifyHarnessPrompt(options.harness, raw) : null;
-    const text = classified?.words ?? raw;
+    // Share reads pass a file pin; the live hub tail does not. Both are
+    // user-facing, so Claude Code's wrappers come out of either one.
+    const classified = classifyHarnessPrompt(options.harness, raw, { meta: record.isMeta === true });
+    const text = !classified ? raw : options.pinned ? classified.words : promptRequestText(classified);
     if (text && !classified?.harnessOnly) {
       events.push({
         eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
         kind: "turn.user",
         turnId,
         payload: {
-          text: truncateText(text, MAX_TEXT_CHARS),
+          text: truncateText(text, MAX_TEXT_CHARS, options.projectUserText, raw),
           ...(gitBranch ? { gitBranch } : {}),
         },
         at,
@@ -361,7 +368,7 @@ function parseCodexLine(
             eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
             kind: "turn.user",
             turnId,
-            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
+            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS, options.projectUserText, raw) },
             at,
           });
         }
@@ -436,7 +443,7 @@ function parseCodexLine(
           eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
           kind: "turn.user",
           turnId,
-          payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
+          payload: { text: truncateText(operatorText, MAX_TEXT_CHARS, options.projectUserText, payload.message) },
           at,
         });
       }

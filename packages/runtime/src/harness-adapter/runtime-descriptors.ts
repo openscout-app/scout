@@ -325,6 +325,20 @@ export type CloudAgentTransport = "managed_agents" | "codex_cloud";
 
 export const DEFAULT_MANAGED_CLOUD_MODEL = "claude-opus-5-5";
 
+/** What each provider is called, and the harness whose models it runs. */
+export const CLOUD_AGENT_PROVIDERS = {
+  "managed-agents": { label: "Claude Managed Agents", harness: "claude" },
+  "codex-cloud": { label: "Codex Cloud", harness: "codex" },
+} as const satisfies Record<CloudAgentProvider, { label: string; harness: string }>;
+
+/** True for a model its provider can run. A harness can also be set up with other providers' models. */
+export function cloudProviderRunsModel(provider: CloudAgentProvider, modelId: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  return provider === "managed-agents"
+    ? /^claude-|^(?:opus|sonnet|haiku)$/u.test(id)
+    : /codex|^(?:gpt-|o3|o4)/u.test(id);
+}
+
 export function isCloudHost(value: string | null | undefined): boolean {
   return value?.trim().toLowerCase() === CLOUD_HOST_SENTINEL;
 }

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute, resolve } from "node:path";
 
+import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
+import { promptRequestText } from "@openscout/agent-sessions/client";
 import { projectCodexAssistantText } from "@openscout/agent-sessions/adapters/codex/host-metadata";
 import { redactSecrets as redactRegisteredSecrets } from "@openscout/agent-sessions/secret-redaction";
 import type {
@@ -15,6 +17,32 @@ import { redactSecrets as redactTraceSecrets } from "../trace-rotation/redact.js
 export interface NormalizeHookOptions {
   now?: () => number;
   createEventId?: () => string;
+}
+
+// A harness may keep only the byline, or flatten the blank line before it.
+// Allow parentheses in the executable path. Stop at the first reply command
+// so a quoted byline cannot consume the actual byline after flattening.
+const manualReply = /Text in this terminal stays here\. (?:Wait for joined work\. )?Use the Scout reply tool with ref \S+ or run (?:(?! reply --as )[^\n])+ reply --as \S+ --ref \S+ "<answer>"\./.source;
+const peerNote = /(?:Scout connects agents\.|Your final answer is the reply\.|You may edit the workspace|Only edit files|FYI\.|Explicit completion required\.)[^()\n]*/.source;
+const sender = /(?:unverified sender )?\S+ through Scout\./.source;
+function scoutFooter(byline: string): RegExp {
+  return new RegExp(String.raw`(?:^|\r?\n\r?\n| )\((?:${byline})\)(?:\s+Scout task \S+)?\s*$`);
+}
+export const SCOUT_DELIVERY_FOOTER = scoutFooter(
+  `From ${sender}(?: (?:${peerNote}|${manualReply}))?|For your information, from ${sender} No reply needed\\.`,
+);
+export const SCOUT_OPERATOR_FOOTER = scoutFooter(
+  `Via Scout\\. (?:Your final answer is the reply\\.|FYI\\. No reply needed\\.|${manualReply})`,
+);
+
+export function withoutScoutFooter(text: string, footer: RegExpExecArray | null): string {
+  if (!footer) return text;
+  const body = text.slice(0, footer.index);
+  const mayHavePrefix = footer[0].trimStart().startsWith("(From ")
+    || footer[0].includes("Text in this terminal stays here.") || footer[0].includes("FYI. No reply needed.");
+  return mayHavePrefix
+    ? body.replace(/^Scout message(?:\r?\n\r?\n| )(?=\s*[!/#@&])/u, "")
+    : body;
 }
 
 const MAX_INLINE_TEXT_CHARS = 8_192;
@@ -302,7 +330,8 @@ export function normalizeClaudeHookPayload(
     }
 
     case "UserPromptSubmit": {
-      const prompt = firstString(payload.prompt, payload.user_prompt, payload.text, payload.message);
+      const submitted = firstString(payload.prompt, payload.user_prompt, payload.text, payload.message);
+      const prompt = submitted && promptRequestText(classifyClaudeCodePrompt(submitted));
       events.push(
         event(
           "turn.user",

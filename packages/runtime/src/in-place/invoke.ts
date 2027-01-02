@@ -62,9 +62,7 @@ export type InPlaceInvokeInput = {
   /** The session's name in summaries and errors. */
   label: string;
   /** Typed when the answer can be read from the transcript. Must contain `marker`. */
-  prompt: string;
-  /** Compact, self-contained form for a borrowed Claude terminal. */
-  backgroundPrompt?: string;
+  prompt: string | ((via: InPlaceVia) => string);
   /** Typed when it cannot: it asks the session to reply through Scout. */
   explicitReplyPrompt: string;
   /** A string unique to this ask that the typed words carry. */
@@ -309,9 +307,8 @@ export async function invokeSessionInPlace(
       reader = input.wake || viaChannel || (midTurn && !allowMidTurnTranscript)
         ? null
         : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
-      const words = input.wake || (reader && !midTurn)
-        ? (probe.via === "claude-attach" ? input.backgroundPrompt ?? input.prompt : input.prompt)
-        : input.explicitReplyPrompt;
+      const words = !input.wake && (!reader || midTurn) ? input.explicitReplyPrompt
+        : typeof input.prompt === "function" ? input.prompt(probe.via) : input.prompt;
       // A plain terminal is typed key by key, where a newline submits.
       const body = probe.via === "scout-computer" && inPlaceReceipt(probe).surface === "terminal" ? words.split(/\s+/u).filter(Boolean).join(" ") : words;
       if (!proceed()) return stopped;

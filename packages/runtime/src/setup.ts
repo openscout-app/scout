@@ -43,7 +43,7 @@ import {
   type DirectNetworkingRuntimeSettings,
   type OpenScoutNetworkRuntimeSettings,
 } from "./open-scout-network.js";
-import { assertTestIsolatedUserData, ensureOpenScoutCleanSlateSync, resolveOpenScoutStateDirectory, resolveOpenScoutSupportPaths } from "./support-paths.js";
+import { assertTestIsolatedUserData, ensureOpenScoutCleanSlateSync, resolveScoutSkillSourcePath, resolveOpenScoutStateDirectory, resolveOpenScoutSupportPaths } from "./support-paths.js";
 import type { RuntimePresetConfig } from "./user-config.js";
 import { collectUserLevelProjectRootHints, encodeClaudeProjectsSlug } from "./user-project-hints.js";
 import { isProdOpenScoutInstance, resolveOpenScoutInstanceName } from "./instance.js";
@@ -2175,9 +2175,6 @@ const BUNDLED_SCOUT_SKILLS = [
   { id: "scout-swarm", name: "scout-swarm-skill", title: "Scout Swarms skill" },
 ] as const;
 
-const SETUP_MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
-const SCOUT_SKILL_REPO_ROOT = resolve(SETUP_MODULE_DIRECTORY, "..", "..", "..");
-
 // Host/harness skill roots that should receive the shared Scout skills on setup.
 // Codex and Antigravity read `~/.agents/skills/` (Codex marks `~/.codex/skills/`
 // as deprecated). Claude Code keys off `~/.claude/skills/`, Cursor off
@@ -2228,25 +2225,6 @@ function scoutSkillInstallTargets(skillId: string = "scout", home: string = proc
       target: join(home, ".cursor", "skills", skillId, SCOUT_SKILL_FILE_NAME),
     },
   ];
-}
-
-function resolveScoutSkillSourcePath(skillId: string = "scout"): string | null {
-  const home = process.env.HOME?.trim() || homedir();
-  const candidates = [
-    // Bundled inside published @openscout/scout (packages/cli/dist/../skills/<id>/SKILL.md)
-    resolve(SETUP_MODULE_DIRECTORY, "..", "skills", skillId, SCOUT_SKILL_FILE_NAME),
-    // Canonical monorepo checkout (.agents/skills/<id>/SKILL.md)
-    join(SCOUT_SKILL_REPO_ROOT, ".agents", "skills", skillId, SCOUT_SKILL_FILE_NAME),
-    // Built monorepo CLI package (packages/cli/skills/<id>/SKILL.md)
-    join(SCOUT_SKILL_REPO_ROOT, "packages", "cli", "skills", skillId, SCOUT_SKILL_FILE_NAME),
-    // Legacy docs path fallback
-    join(SCOUT_SKILL_REPO_ROOT, "docs", "skills", skillId, SCOUT_SKILL_FILE_NAME),
-    join(home, ".agents", "skills", skillId, SCOUT_SKILL_FILE_NAME),
-  ];
-  for (const path of candidates) {
-    if (existsSync(path)) return path;
-  }
-  return null;
 }
 
 export type ScoutSkillInstallEntry = {

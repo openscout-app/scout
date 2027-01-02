@@ -4,12 +4,12 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Scout Work</title>
-<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.475 0.0138 285.9) 62%,oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light;
---sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
+<style>:root{--c-bg:var(--color-background-primary,oklch(0.998 0.001 286));--c-ink:var(--color-text-primary,oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary,oklch(0.475 0.0138 285.9));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.82 0.008 286) 48%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.82 0.008 286) 85%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.22 0.004 286) 3.5%,oklch(0.998 0.001 286)));--c-ok:var(--color-text-success,oklch(0.48 0.13 150));--c-warn:var(--color-text-warning,oklch(0.50 0.10 85));--c-bad:var(--color-text-danger,oklch(0.52 0.20 27));color-scheme:light}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
+:root{--sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
 --fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
-:root[data-theme="dark"]{--c-bg:var(--color-background-primary,oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary,oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary,oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary,color-mix(in srgb,oklch(0.79 0.0129 286.1) 55%,oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 55%,transparent));--c-line2:var(--color-border-secondary,color-mix(in srgb,oklch(0.43 0.0119 285.8) 90%,transparent));--c-inset:var(--color-background-secondary,color-mix(in srgb,oklch(0.96 0.0013 286.4) 5%,oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success,oklch(0.76 0.115 155));--c-warn:var(--color-text-warning,oklch(0.82 0.15 85));--c-bad:var(--color-text-danger,oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
@@ -851,7 +851,11 @@ function status(r) {
 	return `<span class="${r.mark === "part" ? "l-part" : "l-pill"}" title="${esc((r.lead ?? "") + r.status)}"><i class="l-wait"></i><span>${r.lead ? `<span class="l-lead">${esc(r.lead)}</span>` : ""}${esc(r.status)}</span></span>`;
 }
 function detail(r, v, now) {
-	const asks = r.questions.map((q) => `<div class="l-q"><p>${esc(q.text)}</p><p class="l-dim">${esc([q.options.join(" / "), q.since && `waiting ${span(q.since, now)}`].filter(Boolean).join(" · "))}</p>${v.web ? ctrl("answer", "Answer in Scout", "l-link l-main", `Answer in Scout ${ARROW}`) : ""}</div>`).join("");
+	const answer = (id) => {
+		const label = id ? "Review in Scout" : "Answer in Scout";
+		return ctrl(id ? `answer:${id}` : "answer", label, "l-link l-main", `${label} ${ARROW}`);
+	};
+	const asks = r.questions.map((q) => `<div class="l-q"><p>${esc(q.text)}</p><p class="l-dim">${esc([q.options.join(" / "), q.since && `waiting ${span(q.since, now)}`].filter(Boolean).join(" · "))}</p>${v.web ? answer(q.permission ? q.id : undefined) : ""}</div>`).join("");
 	const sec = (n, items) => items.length ? `<section><h4>${n}</h4><ul>${items.join("")}</ul></section>` : "";
 	const lists = sec("Parts", r.parts.map((p) => `<li><span>${esc(p.label)}</span>${p.waits ? `<b><i class="l-wait"></i>${esc([p.state, span(p.since, now)].filter(Boolean).join(" · "))}</b>` : `<span>${esc(p.state)}</span>`}</li>`)) + sec("Latest", r.latest.map((s) => `<li><span>${esc(s.text)}</span><time>${span(s.ts, now)}</time></li>`));
 	const tag = actorOf(r), id = (r.flightId ?? (r.key.startsWith("note:") ? r.key.slice(5) : null))?.split("-").at(-1)?.slice(-6);
@@ -1139,6 +1143,10 @@ function planHtml(v) {
 	const note = !started && v.asked ? v.asked === "sent" ? "Asked in the chat to start it." : "This chat did not take the message." : noteWords(plan, live);
 	return `<section class="plan" data-standing="${standing}" aria-label="${esc(`Scout plan: ${plan.title}`)}">` + `<header class="p-head">${scoutMark()}<b>${headWord(plan, live)}</b><span${full(plan.title)}</span>${plan.source === "board" && v.web ? ctrl(`open:${plan.id}`, `Open plan: ${plan.title}`, "l-link", `Open ${ARROW}`) : ""}</header>` + `<ul class="p-rows${drawn && !started ? " p-quiet" : ""}"${drawn ? " data-rail" : ""}><li class="p-labels" aria-hidden="true"><span></span>${labels.map(([cls, text]) => `<span class="${cls}">${text}</span>`).join("")}</li>` + shown.map((stage) => row(v, stage, drawn)).join("") + (shared ? `<li class="p-brief"${covered ? " data-off" : ""} style="grid-row:2/span ${shared};--span:${shared}"><span><b>${plan.mode === "relay" ? "One brief, handed down the line." : "The same brief."}</b> ${esc(plan.brief ?? "")}</span></li>` : "") + "</ul>" + (long ? ctrl(v.all ? "less" : "more", fold, `l-more p-more${v.all ? " l-less" : ""}`, `${fold} ${CHEV}`) : "") + `<footer class="p-foot"><span role="status">${esc(note)}</span>${v.canStart && !started && v.asked !== "sent" ? ctrl("start", `Start ${plan.title}`, "c-btn pri", "Start") : ""}</footer></section>`;
 }
+var indexes = new Set(["/", "/work", "/work/board", "/sessions", "/hosts", "/inbox", "/messages", "/chats", "/ops/tail"]);
+function permissionInboxPath(id) {
+	return `/inbox?request=${encodeURIComponent("permission:" + id)}`;
+}
 var rows = [];
 var more = 0;
 var summary = null;
@@ -1265,7 +1273,7 @@ function act(key) {
 	} else if (verb === "start")
 		start(plan);
 	else {
-		const url = verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work") : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});
+		const url = key.startsWith("answer:") ? card.page(permissionInboxPath(id)) : verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work") : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});
 		if (url) {
 			card.linkFallback = null;
 			openCardLink(card, url);

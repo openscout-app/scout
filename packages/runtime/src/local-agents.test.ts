@@ -3,7 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AgentEndpoint } from "@openscout/protocol";
+import type { AgentEndpoint, InvocationRequest } from "@openscout/protocol";
+import { promoteLocalEndpointProviderSession } from "./broker-local-endpoint-resolver.js";
 
 import {
   tmuxReplyExitError,
@@ -206,7 +207,7 @@ const rl = readline.createInterface({
 });
 
 let activeThreadId = "thread-unknown";
-let resumedSandbox;
+let resumedSandbox, resumedInstructions;
 
 for await (const line of rl) {
   const trimmed = line.trim();
@@ -223,6 +224,7 @@ for await (const line of rl) {
 
   if (method === "thread/resume") {
     resumedSandbox = params.sandbox;
+    resumedInstructions = params.baseInstructions;
     activeThreadId = String(params.threadId ?? "thread-unknown");
     const thread = { id: activeThreadId, path: \`/tmp/\${activeThreadId}.jsonl\` };
     console.log(JSON.stringify({ id, result: { thread } }));
@@ -233,7 +235,7 @@ for await (const line of rl) {
   if (method === "turn/start") {
     const contextPath = process.env.OPENSCOUT_REPLY_CONTEXT_FILE ?? "";
     const observed = {
-      resumedSandbox, pid: process.pid,
+      resumedSandbox, resumedInstructions, pid: process.pid, input: params.input,
       contextPath,
       exists: contextPath ? existsSync(contextPath) : false,
       context: contextPath && existsSync(contextPath) ? JSON.parse(readFileSync(contextPath, "utf8")) : null,
@@ -642,38 +644,22 @@ describe("local agent prompts", () => {
     expect(binding?.endpoint.metadata?.threadId).toBe("codex-thread-talkie");
   });
 
-  test("system prompt composes shared base, project context, and broker-backed protocol", () => {
-    process.env.OPENSCOUT_PROJECTS_ROOT = "/Users/guest/dev";
-    process.env.OPENSCOUT_RELAY_HUB = "/Users/guest/.openscout/relay";
-
-    const prompt = buildLocalAgentSystemPrompt("shaper", "shaper", "/Users/guest/dev/shaper");
-
-    expect(prompt).toContain('You are "shaper", a relay agent for the shaper project.');
-    expect(prompt).toContain("Project context:");
-    expect(prompt).toContain("Codebase root: /Users/guest/dev/shaper");
-    expect(prompt).toContain("Projects root: /Users/guest/dev");
-    expect(prompt).toContain(`${scoutCli} inbox --as shaper --latest 20 --json`);
-    expect(prompt).toContain(`${scoutCli} channel <name> --latest 20 --json`);
-    expect(prompt).toContain(`${scoutCli} ask --fyi --to <agent> --as shaper "your message"`);
-    expect(prompt).not.toMatch(/ send --/);
-    expect(prompt).toContain(`${scoutCli} ask --to <agent> --as shaper "your request"`);
-    expect(prompt).toContain("prefer `scout search` over grepping");
-    expect(prompt).toContain(`${scoutCli} search status`);
-    expect(prompt).toContain(`${scoutCli} search index --source sessions`);
-    expect(prompt).toContain("Relay protocol:");
-    expect(prompt).toContain("Do not use file-backed relay state or side channels directly");
-    expect(prompt).toContain("Do not curl broker HTTP endpoints to read messages");
-    expect(prompt).toContain("Default Scout loop: resolve identity, resolve one target, choose DM vs explicit channel, keep follow-up in that same venue");
-    expect(prompt).toContain("Keep one-to-one handoffs in a DM");
-    expect(prompt).toContain("If you need multiple agents, use separate DMs or an explicit channel");
-    expect(prompt).toContain("Do not use the shared channel for ordinary delegation or follow-up");
-    expect(prompt).toContain("Treat known offline / on-demand agents as wakeable");
-    expect(prompt).toContain("Use ask --fyi only for news where no reply or task is expected");
-    expect(prompt).toContain("If the meaning is 'do this and get back to me,' or you are unsure, use ask");
-    expect(prompt).toContain(`${scoutCli} ask (it returns on acceptance)`);
-    expect(prompt).toContain("For substantial reports, specs, code, diffs, logs, or research bundles, create or update a durable file when you have write access");
-    expect(prompt).toContain("If you do not have write access, keep the reply useful inline");
-    expect(prompt).toContain(scoutSkillPath);
+  test("registered agents get a local reference and only their transport's reply rule", () => {
+    for (const transport of ["tmux", "codex_app_server", "claude_stream_json", "pi_rpc"] as const) {
+      const prompt = buildLocalAgentSystemPrompt("shaper", "shaper", "/project/shaper", { transport });
+      expect(prompt).toContain('"shaper"');
+      expect(prompt).toContain("/project/shaper");
+      expect(prompt).toContain(scoutSkillPath);
+      expect(prompt).toContain("scout ask --operator");
+      expect(prompt).not.toMatch(/search index|inbox --as|channel <name>|Collaboration contract/);
+      if (transport === "tmux") {
+        expect(prompt).toContain(`${scoutCli} reply --as shaper --ref`);
+        expect(prompt).not.toContain("automatically");
+      } else {
+        expect(prompt).toContain("final answer automatically unless");
+        expect(prompt).not.toContain("reply --as");
+      }
+    }
   });
 
   test("legacy generated node-based prompts normalize away so bun defaults can replace them", () => {
@@ -696,54 +682,6 @@ describe("local agent prompts", () => {
     expect(
       normalizeLocalAgentSystemPrompt("shaper", "shaper", "/Users/guest/dev/shaper", legacyPrompt),
     ).toBeUndefined();
-  });
-
-  test("direct claude runtime prompt forbids reply tools for final-response capture", () => {
-    process.env.OPENSCOUT_PROJECTS_ROOT = "/Users/guest/dev";
-    process.env.OPENSCOUT_RELAY_HUB = "/Users/guest/.openscout/relay";
-
-    const prompt = buildLocalAgentSystemPrompt(
-      "shaper",
-      "shaper",
-      "/Users/guest/dev/shaper",
-      { transport: "claude_stream_json" },
-    );
-
-    expect(prompt).toContain("OpenScout runtime:");
-    expect(prompt).toContain("Do not call Scout reply tools for the final answer in this runtime");
-    expect(prompt).toContain("the broker captures your final assistant message");
-  });
-
-  test("direct Pi RPC runtime prompt captures final responses through the broker", () => {
-    process.env.OPENSCOUT_PROJECTS_ROOT = "/Users/guest/dev";
-    process.env.OPENSCOUT_RELAY_HUB = "/Users/guest/.openscout/relay";
-
-    const prompt = buildLocalAgentSystemPrompt(
-      "minimax",
-      "openscout",
-      "/Users/guest/dev/openscout",
-      { transport: "pi_rpc" },
-    );
-
-    expect(prompt).toContain("OpenScout runtime:");
-    expect(prompt).toContain("Do not call Scout reply tools for the final answer in this runtime");
-    expect(prompt).toContain("the broker captures your final assistant message");
-  });
-
-  test("tmux claude runtime remains the default local agent context", () => {
-    process.env.OPENSCOUT_PROJECTS_ROOT = "/Users/guest/dev";
-    process.env.OPENSCOUT_RELAY_HUB = "/Users/guest/.openscout/relay";
-
-    const prompt = buildLocalAgentSystemPrompt(
-      "shaper",
-      "shaper",
-      "/Users/guest/dev/shaper",
-    );
-
-    expect(prompt).toContain("Relay protocol:");
-    expect(prompt).toContain("Use the Scout CLI for broker reads and writes");
-    expect(prompt).not.toContain("OpenScout runtime:");
-    expect(prompt).not.toContain("the broker captures your final assistant message");
   });
 
   test("explicit tmux generated prompts normalize away as current defaults", () => {
@@ -791,26 +729,10 @@ describe("local agent prompts", () => {
       },
     );
 
-    expect(prompt).toContain('You are "shaper", a relay agent for the shaper project.');
-    expect(prompt).toContain("Codebase root: /Users/guest/dev/shaper");
-    expect(prompt).toContain("Projects root: /Users/guest/dev");
     expect(prompt).toContain("Base path: /Users/guest/dev");
     expect(prompt).toContain("Workspace root: /Users/guest/dev/shaper");
     expect(prompt).not.toContain(`Broker URL: ${DEFAULT_BROKER_URL}`);
-    expect(prompt).toContain("Use the Scout CLI for broker reads and writes");
-    expect(prompt).toContain("bun relay inbox --as shaper --latest 20 --json");
-    expect(prompt).toContain("bun relay channel <name> --latest 20 --json");
-    expect(prompt).toContain('bun relay ask --fyi --to <agent> --as shaper "your message"');
-    expect(prompt).not.toMatch(/ send --/);
-    expect(prompt).toContain('bun relay ask --to <agent> --as shaper "your request"');
-    expect(prompt).toContain("Do not curl broker HTTP endpoints to read messages");
-    expect(prompt).toContain("Default Scout loop: resolve identity, resolve one target, choose DM vs explicit channel, keep follow-up in that same venue");
-    expect(prompt).toContain("Keep one-to-one handoffs in a DM");
-    expect(prompt).toContain("If you need multiple agents, use separate DMs or an explicit channel");
-    expect(prompt).toContain("Treat known offline / on-demand agents as wakeable");
-    expect(prompt).toContain("Use ask --fyi only for news where no reply or task is expected");
-    expect(prompt).toContain("If the meaning is 'do this and get back to me,' or you are unsure, use ask");
-    expect(prompt).toContain("bun relay ask (it returns on acceptance)");
+    expect(prompt).toContain("bun relay reply --as shaper --ref");
     expect(prompt).toContain(scoutSkillPath);
     expect(prompt).toContain("Flag: broker-ready");
   });
@@ -840,14 +762,14 @@ describe("local agent prompts", () => {
     // The task comes first, as written; no header in front of it.
     expect(prompt.startsWith("Find the session restore race.")).toBe(true);
     expect(prompt).toContain('Context: {"file":"ShaperProvider.tsx"}');
-    expect(prompt).toContain(`${scoutCli} reply --as shaper --ref msg-request-1 "<your response>"`);
-    expect(prompt).toContain("Text in this terminal does not reach them");
+    expect(prompt).toContain(`${scoutCli} reply --as shaper --ref msg-request-1 "<answer>"`);
+    expect(prompt).toContain("Text in this terminal stays here");
     expect(prompt).not.toContain("collaboration contract");
     expect(prompt).not.toContain("[ask:flt-1]");
     expect(prompt).not.toContain("@hudson <your response>");
   });
 
-  test("agy over ACP gets the task as written and who sent it, nothing else", () => {
+  test("agy over ACP gets the task, sender and reply hint", () => {
     const base = {
       id: "inv-1",
       requesterId: "hudson",
@@ -861,7 +783,7 @@ describe("local agent prompts", () => {
       createdAt: 1,
     } as const;
     expect(buildPlainAcpInvocationPrompt({ ...base, action: "consult" }))
-      .toBe("Find the session restore race. (From hudson through Scout.)");
+      .toBe("Find the session restore race. (From hudson through Scout. Your final answer is the reply.)");
     expect(buildPlainAcpInvocationPrompt({ ...base, action: "wake" }))
       .toBe("Find the session restore race. (For your information, from hudson through Scout. No reply needed.)");
     const execute = buildPlainAcpInvocationPrompt({ ...base, action: "execute" });
@@ -896,7 +818,7 @@ describe("local agent prompts", () => {
     } as AgentEndpoint;
   }
 
-  test("new and continued direct-return turns send the operator's exact text", () => {
+  test("new and continued Scout messages keep the operator text and one reply hint", () => {
     for (const transport of [
       "codex_app_server", "claude_stream_json", "pi_rpc", "grok_acp", "kimi_acp",
       "cursor_acp", "opencode_acp", "devin_acp", "antigravity_acp",
@@ -905,7 +827,23 @@ describe("local agent prompts", () => {
         const endpoint = promptEndpoint(transport, session === "existing");
         expect(endpointInvocationPrompt(endpoint, "codex", {
           ...operatorTurn, execution: { session },
-        })).toBe(operatorTurn.task);
+        })).toBe(operatorTurn.task + "\n\n(Via Scout. Your final answer is the reply.)");
+        expect(endpointInvocationPrompt(endpoint, "codex", { ...operatorTurn, task: "/compact" })).toBe("/compact");
+      }
+    }
+  });
+
+  test("peer slash commands stay messages in Claude, Pi and pairing while operator commands stay native", () => {
+    for (const transport of ["claude_stream_json", "pi_rpc", "pairing_bridge"] as const) {
+      for (const attached of [false, true]) {
+        const endpoint = promptEndpoint(transport, attached);
+        const command = { ...operatorTurn, task: "/compact keep the plan" };
+        for (const action of ["consult", "wake"] as const) {
+          const peer = endpointInvocationPrompt(endpoint, "agent", { ...command, requesterId: "lead", action });
+          expect(peer).toStartWith("Scout message\n\n" + command.task + "\n\n");
+          expect(peer).toContain("From @lead through Scout.");
+        }
+        expect(endpointInvocationPrompt(endpoint, "agent", command)).toBe(command.task);
       }
     }
   });
@@ -916,15 +854,14 @@ describe("local agent prompts", () => {
     expect(endpointInvocationPrompt(endpoint, "codex", {
       ...operatorTurn,
       metadata: { attribution: { ...actor, source: "local-admin" } },
-    })).toBe(operatorTurn.task);
+    })).toBe(operatorTurn.task + "\n\n(Via Scout. Your final answer is the reply.)");
 
     const remote = endpointInvocationPrompt(endpoint, "codex", {
       ...operatorTurn,
       requesterNodeId: "node-2",
       metadata: { attribution: { ...actor, source: "unverified", peerKeyId: "operator" } },
     });
-    expect(remote).toContain("ScoutReplyContext");
-    expect(remote).toContain('"fromAgentId": "operator"');
+    expect(remote).toContain("unverified sender operator");
   });
 
   test("operator prompts keep attachments, user context and fork provenance", () => {
@@ -950,9 +887,11 @@ describe("local agent prompts", () => {
     const peer = { ...operatorTurn, requesterId: "reviewer", metadata: { source: "scout-web" } };
     for (const sessionBacked of [true, false]) {
       const prompt = endpointInvocationPrompt(promptEndpoint("codex_app_server", sessionBacked), "codex", peer);
-      expect(prompt).toContain("SCOUT BROKER REPLY MODE");
-      expect(prompt).toContain("ScoutReplyContext");
-      expect(prompt).toContain('"fromAgentId": "reviewer"');
+      expect(prompt.startsWith(peer.task)).toBe(true);
+      expect(prompt.split(peer.task)).toHaveLength(2);
+      expect(prompt).toContain("From @reviewer through Scout");
+      expect(prompt).toContain("final answer goes back automatically");
+      expect(prompt).not.toMatch(/ScoutReplyContext|SCOUT BROKER|search index|delivery:|msg-request-1|dm.operator/);
     }
     expect(endpointInvocationPrompt(promptEndpoint("grok_acp"), "codex", peer))
       .toBe(buildPlainAcpInvocationPrompt(peer));
@@ -964,8 +903,11 @@ describe("local agent prompts", () => {
         ...operatorTurn,
         metadata: { completion: { mode: "explicit" }, completionFlightId: "flt-1" },
       });
-      expect(prompt).toContain("SCOUT BROKER REPLY MODE");
-      expect(prompt).toContain("explicit completion");
+      expect(prompt).toContain("Explicit completion");
+      expect(prompt).toContain("current_reply_context");
+      expect(prompt).toContain("ref inv-1");
+      expect(prompt).toContain("stable requestId");
+      expect(prompt).not.toContain("automatically");
     }
   });
 
@@ -987,7 +929,7 @@ describe("local agent prompts", () => {
     );
 
     expect(prompt.startsWith("The branch is ready for review.")).toBe(true);
-    expect(prompt).toContain("from hudson through Scout. No reply needed.");
+    expect(prompt).toContain("From @hudson through Scout. FYI. No reply needed.");
     expect(prompt).not.toContain("[ask:flt-1]");
     expect(prompt).not.toContain(`${scoutCli} send --as shaper`);
   });
@@ -1343,54 +1285,43 @@ describe("local agent prompts", () => {
     }
   });
 
-  test("direct invocation prompt starts with a compact Scout title and collapses routing context", () => {
-    const prompt = buildLocalAgentDirectInvocationPrompt(
-      "ranger",
-      {
-        id: "inv-1",
-        requesterId: "operator",
-        requesterNodeId: "node-1",
-        targetAgentId: "ranger",
-        action: "consult",
-        task: "Review how invocation prompt titles should read in Codex conversations.",
-        conversationId: "dm.operator.ranger.main.mini",
-        messageId: "msg-moi5w7kt-1hjg5e",
-        execution: {
-          session: "new",
-        },
-        ensureAwake: true,
-        stream: false,
-        createdAt: 1,
-      },
-    );
+  test("borrowed sessions keep their own instructions unless explicitly configured", () => {
+    for (const [endpoint, build] of [
+      [promptEndpoint("codex_app_server"), buildCodexEndpointSessionOptions],
+      [{ ...promptEndpoint("claude_stream_json"), harness: "claude" as const }, buildClaudeEndpointSessionOptions],
+    ] as const) {
+      expect(build(endpoint).systemPrompt).toBe("");
+      expect(build({ ...endpoint, metadata: { ...endpoint.metadata, systemPrompt: "Project role" } }).systemPrompt).toBe("Project role");
+    }
+  });
 
-    expect(prompt.startsWith("⌖ @operator → @ranger · ask:1hjg5e › Review how invocation prompt titles should read in Codex conversations.\ndelivery: waking · session: fresh session\n\n")).toBe(true);
-    expect(prompt.replace(/\n/g, "")).toContain("@operator → @ranger · ask:1hjg5e › Review how invocation prompt titles should read in Codex conversations.delivery: waking · session: fresh session");
-    expect(prompt).toContain("<!-- SCOUT BROKER REPLY MODE -->");
-    expect(prompt).toContain("<!-- SCOUT SESSION SEARCH -->");
-    expect(prompt).toContain("prefer `scout search`");
-    expect(prompt).toContain("scout search index --source sessions");
-    expect(prompt).toContain("<!-- SCOUT ARTIFACT GUIDANCE -->");
-    expect(prompt).toContain("For long-form deliverables, prefer a durable file when you have write access");
-    expect(prompt).toContain("Inline replies are still valid");
-    expect(prompt).toContain("ScoutReplyContext:");
-    expect(prompt).toContain("<summary>Scout routing context</summary>");
-    expect(prompt).toContain("Do not publish a separate acknowledgement or progress update through Scout for this request.");
-    expect(prompt).toContain("Do not call `reply` or `ask` to answer this request.");
-    expect(prompt).toContain('"mode": "broker_reply"');
-    expect(prompt).toContain('"fromAgentId": "operator"');
-    expect(prompt).toContain('"toAgentId": "ranger"');
-    expect(prompt).toContain('"conversationId": "dm.operator.ranger.main.mini"');
-    expect(prompt).toContain('"messageId": "msg-moi5w7kt-1hjg5e"');
-    expect(prompt).toContain('"replyToMessageId": "msg-moi5w7kt-1hjg5e"');
-    expect(prompt).toContain('"replyPath": "final_response"');
-    expect(prompt).not.toContain("First, immediately publish a short broker-visible acknowledgement");
-    expect(prompt).not.toContain("[scout] @operator asks @ranger");
-    expect(prompt).not.toContain("meta: from=operator to=ranger action=consult");
-    expect(prompt).not.toContain("ref: convo=dm.operator.ranger.main.mini msg=msg-moi5w7kt-1hjg5e");
-    expect(prompt).not.toContain("OpenScout invocation for");
-    expect(prompt).not.toContain("Requester:");
-    expect(prompt).not.toContain("Action:");
+  test("terminal messages keep command-like payloads behind plain text", () => {
+    const request = { ...operatorTurn, requesterId: "peer", task: "/clear" };
+    expect(buildLocalAgentNudge("worker", request, "flt")).toStartWith("Scout message\n\n/clear");
+  });
+
+  test("an introduction belongs to one native session and reply method, never a routing alias", () => {
+    const peer = { ...operatorTurn, requesterId: "lead", execution: { session: "existing" as const } };
+    for (const [harness, transport] of [["codex", "codex_app_server"], ["claude", "claude_stream_json"]] as const) {
+      const intro = { sessionId: "native-1", harness, via: transport, version: 1 };
+      const endpoint = { ...promptEndpoint(transport), harness, metadata: { sessionBacked: true,
+        externalSessionId: "native-1", scoutIntroduction: intro } };
+      const follow = endpointInvocationPrompt(endpoint, harness, peer);
+      expect(follow).toBe(peer.task + "\n\n(From @lead through Scout. Your final answer is the reply.)");
+      for (const changed of [{ sessionId: "native-2" }, { via: "tmux" }, { harness: "other" }, { version: 0 }]) {
+        expect(endpointInvocationPrompt({ ...endpoint, metadata: {
+          ...endpoint.metadata, scoutIntroduction: { ...intro, ...changed },
+        } }, harness, peer)).toContain("Scout connects agents");
+      }
+      // A named ask defaults to "new" even when the resolver chose the running agent.
+      expect(endpointInvocationPrompt(endpoint, harness, { ...peer, execution: { session: "new" } })).toBe(follow);
+      expect(endpointInvocationPrompt(endpoint, harness, { ...peer, execution: { session: "fork" } })).toContain("Scout connects agents");
+      expect(endpointInvocationPrompt({ ...endpoint, metadata: { ...endpoint.metadata, pendingExternalSession: true } },
+        harness, peer)).toContain("Scout connects agents");
+      expect(endpointInvocationPrompt(endpoint, harness, { ...peer, action: "wake" })).toContain("No reply needed");
+      expect(endpointInvocationPrompt(endpoint, harness, { ...peer, metadata: { completion: { mode: "explicit" } } }))
+        .toContain("ref inv-1");
+    }
   });
 
   test("registered Codex replies resume and reuse the qualified worker even when its display alias differs", async () => {
@@ -1459,41 +1390,28 @@ describe("local agent prompts", () => {
     const logsDirectory = join(runtimeDirectory, "logs");
 
     try {
-      const result = await invokeLocalAgentEndpoint(
-        {
-          agentId: agentName,
-          harness: "codex",
-          transport: "codex_app_server",
-          cwd,
-          projectRoot: cwd,
-          sessionId,
-          metadata: {
-            agentName,
-            source: "local-session",
-            attachedTransport: "codex_app_server",
-            threadId: "thread-reply-context-1",
-            sessionBacked: true,
-          },
-        } as any,
-        {
-          id: "inv-reply-context",
-          requesterId: "sender.agent",
-          requesterNodeId: "node-1",
-          targetAgentId: agentName,
-          action: "consult",
-          task: "observe reply context",
-          conversationId: "dm.sender.codex",
-          messageId: "msg-original",
-          ensureAwake: true,
-          stream: false,
-          createdAt: 1,
-          timeoutMs: 5_000,
-        } as any,
-      );
+      const endpoint = {
+        ...promptEndpoint("codex_app_server"), agentId: agentName, cwd, projectRoot: cwd, sessionId,
+        metadata: {
+          agentName, source: "local-session", attachedTransport: "codex_app_server",
+          threadId: "thread-reply-context-1", sessionBacked: true,
+        },
+      };
+      const request: InvocationRequest = {
+        id: "inv-reply-context", requesterId: "sender.agent", requesterNodeId: "node-1",
+        targetAgentId: agentName, action: "consult", task: "observe reply context",
+        conversationId: "dm.sender.codex", messageId: "msg-original",
+        ensureAwake: true, stream: false, createdAt: 1, timeoutMs: 5_000,
+      };
+      const result = await invokeLocalAgentEndpoint(endpoint, request);
 
       expect(result.output).toBe("Reply context observed");
+      expect(result.metadata?.scoutIntroduction).toEqual({
+        sessionId: "thread-reply-context-1", harness: "codex", via: "codex_app_server", version: 1,
+      });
 
       const observed = JSON.parse(readFileSync(observedContextPath, "utf8")) as {
+        input: unknown;
         contextPath?: string;
         exists?: boolean;
         context?: {
@@ -1503,6 +1421,9 @@ describe("local agent prompts", () => {
         } | null;
       };
       const expectedContextPath = join(runtimeDirectory, "scout-reply-context.json");
+      expect(observed).not.toHaveProperty("resumedInstructions");
+      expect(JSON.stringify(observed.input)).toContain("Scout connects agents");
+      expect(JSON.stringify(observed.input)).not.toMatch(/ScoutReplyContext|msg-original|dm.sender.codex/);
       expect(observed.exists).toBe(true);
       expect(observed.contextPath).toBe(expectedContextPath);
       expect(observed.context).toMatchObject({
@@ -1511,12 +1432,25 @@ describe("local agent prompts", () => {
         replyPath: "final_response",
       });
       expect(existsSync(expectedContextPath)).toBe(false);
+
+      // The session keeps the introduction. The return address belongs to this turn alone.
+      const next = promoteLocalEndpointProviderSession(endpoint, result);
+      const follow = await invokeLocalAgentEndpoint(next, {
+        ...request, id: "inv-follow", task: "one more", messageId: "msg-follow",
+        requesterId: "other", conversationId: "dm.other.codex", execution: { session: "new" },
+      });
+      expect(follow.output).toBe("Reply context observed");
+      const second = JSON.parse(readFileSync(observedContextPath, "utf8"));
+      expect(JSON.stringify(second.input)).toContain("From @other through Scout. Your final answer is the reply.");
+      expect(JSON.stringify(second.input)).not.toMatch(/Scout connects agents|msg-original|msg-follow/);
+      expect(second.context).toMatchObject({ conversationId: "dm.other.codex", replyToMessageId: "msg-follow" });
+      expect(existsSync(expectedContextPath)).toBe(false);
     } finally {
       await shutdownCodexAppServerAgent({
         agentName,
         sessionId,
         cwd,
-        systemPrompt: "Resume the existing session without changing its identity or prior context.",
+        systemPrompt: "",
         runtimeDirectory,
         logsDirectory,
         threadId: "thread-reply-context-1",
@@ -1529,165 +1463,22 @@ describe("local agent prompts", () => {
     }
   });
 
-  test("direct wake follow-up prompt does not expose the standing collaboration contract", () => {
+  test("direct turns keep the payload, scope, work context and fork provenance", () => {
+    const task = "/review\n```text\nTask:\nkeep this intact\n```";
+    const request = { ...operatorTurn, requesterId: "reviewer", task, context: { focus: "routing" },
+      execution: { session: "fork" as const, forkFromSessionId: "session-1" },
+      metadata: { waitingOn: "design" } };
+    const prompt = buildLocalAgentDirectInvocationPrompt("codex", request);
+    expect(prompt.startsWith(task)).toBe(true);
+    expect(prompt).toContain("Only edit files if explicitly requested");
+    expect(prompt).toContain("design");
+    expect(prompt).toContain("routing");
+    expect(prompt).toContain("session-1");
+    expect(buildLocalAgentDirectInvocationPrompt("codex", { ...request, action: "execute" }))
+      .toContain("may edit the workspace");
     useTestOperatorIdentity("Arach", "arach");
-
-    const prompt = buildLocalAgentDirectInvocationPrompt(
-      "openscout-codex.main.arachs-mac-mini-local",
-      {
-        id: "inv-wake-08vm",
-        requesterId: "operator",
-        requesterNodeId: "node-1",
-        targetAgentId: "openscout-codex.main.arachs-mac-mini-local",
-        action: "wake",
-        task: "hello?",
-        messageId: "msg-wake-08vm",
-        execution: {
-          session: "existing",
-        },
-        ensureAwake: true,
-        stream: false,
-        createdAt: 1,
-        metadata: {
-          requesterDisplayName: "Arach",
-        },
-      },
-    );
-
-    expect(prompt).toBe([
-      "⌖ Arach (@arach) → @openscout-codex.main.arachs-mac-mini-local · wake:08vm › hello?",
-      "delivery: routed · session: continuing session",
-      "",
-      "Treat this as a message/update, not a reply-required ask. Continue your current work and reply only if useful.",
-      "",
-      "Task:",
-      "hello?",
-    ].join("\n"));
-    expect(prompt).not.toContain("Collaboration contract:");
-    expect(prompt).not.toContain("Default loop:");
-    expect(prompt).not.toContain("Return only the broker-visible reply");
-  });
-
-  test("direct invocation prompt shows configured actor display names without losing ids", () => {
-    useTestOperatorIdentity("Arach", "arach");
-    const prompt = buildLocalAgentDirectInvocationPrompt(
-      "ranger",
-      {
-        id: "inv-1",
-        requesterId: "operator",
-        requesterNodeId: "node-1",
-        targetAgentId: "ranger",
-        action: "consult",
-        task: "Review the handoff labels.",
-        conversationId: "dm.operator.ranger.main.mini",
-        messageId: "msg-moi5w7kt-1hjg5e",
-        execution: {
-          session: "new",
-        },
-        ensureAwake: true,
-        stream: false,
-        createdAt: 1,
-        metadata: {
-          requesterDisplayName: "Arach",
-          targetDisplayName: "Ranger",
-        },
-      },
-    );
-
-    expect(prompt.startsWith(
-      "⌖ Arach (@arach) → Ranger (@ranger) · ask:1hjg5e › Review the handoff labels.",
-    )).toBe(true);
-    expect(prompt).toContain('"fromAgentId": "operator"');
-    expect(prompt).toContain('"toAgentId": "ranger"');
-  });
-
-  test("direct invocation prompt skips fenced protocol blocks when summarizing title text", () => {
-    const prompt = buildLocalAgentDirectInvocationPrompt(
-      "ranger",
-      {
-        id: "inv-1",
-        requesterId: "operator",
-        requesterNodeId: "node-1",
-        targetAgentId: "ranger",
-        action: "execute",
-        task: [
-          "```",
-          "OpenScout invocation for ranger.",
-          "Requester: operator.",
-          "```",
-          "",
-          "Improve the Scout invocation title format.",
-        ].join("\n"),
-        execution: {
-          session: "new",
-        },
-        ensureAwake: true,
-        stream: false,
-        createdAt: 1,
-      },
-    );
-
-    expect(prompt.startsWith("⌖ @operator → @ranger · task:inv-1 › Improve the Scout invocation title format.\ndelivery: waking · session: fresh session\n\n")).toBe(true);
-    expect(prompt).toContain("<!-- SCOUT BROKER REPLY MODE -->");
-    expect(prompt).not.toContain("meta: from=operator to=ranger action=execute");
-  });
-
-  test("direct invocation opener gives sidebar previews a visible payload boundary", () => {
-    const prompt = buildLocalAgentDirectInvocationPrompt(
-      "ranger",
-      {
-        id: "inv-1",
-        requesterId: "operator",
-        requesterNodeId: "node-1",
-        targetAgentId: "ranger",
-        action: "consult",
-        task: "Hey — @arach asked me to verify whether the invocation preview title is coming from a stale Claude session before changing code. Then patch the runtime if needed.",
-        conversationId: "dm.operator.ranger.main.mini",
-        messageId: "msg-recent-t5if6t",
-        execution: {
-          session: "new",
-        },
-        ensureAwake: true,
-        stream: false,
-        createdAt: 1,
-      },
-    );
-
-    expect(prompt.startsWith("⌖ @operator → @ranger · ask:t5if6t › Hey — @arach asked me to verify whether the invocation preview title is coming from a stale...\ndelivery: waking · session: fresh session\n\n")).toBe(true);
-    expect(prompt).not.toContain("ask:t5if6t\n\nHey");
-    expect(prompt).not.toContain("ask:t5if6tHey");
-  });
-
-  test("attached session invocation prompt uses the same Scout opener", () => {
-    const prompt = buildAttachedSessionInvocationPrompt(
-      {
-        id: "inv-1",
-        requesterId: "operator",
-        requesterNodeId: "node-1",
-        targetAgentId: "ranger",
-        action: "status",
-        task: "Check whether the broker reply landed.",
-        conversationId: "dm.operator.ranger.main.mini",
-        messageId: "msg-attached-abc123",
-        execution: {
-          session: "existing",
-        },
-        ensureAwake: true,
-        stream: false,
-        createdAt: 1,
-      },
-      "ranger",
-    );
-
-    expect(prompt.startsWith("⌖ @operator → @ranger · status:abc123 › Check whether the broker reply landed.\ndelivery: routed · session: continuing session\n\n")).toBe(true);
-    expect(prompt).toContain("<!-- SCOUT BROKER REPLY MODE -->");
-    expect(prompt).toContain('"conversationId": "dm.operator.ranger.main.mini"');
-    expect(prompt).toContain('"replyToMessageId": "msg-attached-abc123"');
-    expect(prompt).not.toContain("[scout] @operator checks @ranger");
-    expect(prompt).not.toContain("meta: from=operator to=ranger action=status");
-    expect(prompt).toContain("Treat this as a direct message to the current session, but return only the broker-visible reply for Scout delivery.");
-    expect(prompt).not.toContain("Scout message from");
-    expect(prompt).not.toContain("Requested action:");
+    expect(buildLocalAgentDirectInvocationPrompt("codex", { ...operatorTurn, action: "wake" }))
+      .toBe(operatorTurn.task + "\n\n(From @arach through Scout. FYI. No reply needed.)");
   });
 
   test("claude runtime launch args preapprove Scout MCP coordination tools", () => {

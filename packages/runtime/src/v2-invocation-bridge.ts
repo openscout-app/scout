@@ -7,7 +7,7 @@
 import type { AgentEndpoint, InvocationRequest } from "@openscout/protocol";
 import type { DeliveryMode, Flight, RuntimeConfig, SessionPolicy } from "@openscout/core";
 import { harnessForLegacyTransport, type ScoutRuntime } from "@openscout/adapters";
-import { endpointInvocationPrompt } from "./local-agents.js";
+import { automaticIntroduction, endpointInvocationPrompt } from "./local-agents.js";
 import { assertLocalPlacement } from "./permission-policy.js";
 
 const CANCEL_POLL_SLICE_MS = 1_000;
@@ -111,7 +111,9 @@ export async function invokeLocalEndpointViaV2(
   }
 
   const definitionId = String(endpoint.metadata?.definitionId ?? endpoint.metadata?.agentName ?? endpoint.agentId);
-  const body = endpointInvocationPrompt(endpoint, definitionId, invocation).trim();
+  // Unlike a named agent lookup, "new" here actually launches a fresh conversation.
+  const wantsFresh = invocation.execution?.session === "new";
+  const body = endpointInvocationPrompt(endpoint, definitionId, invocation, wantsFresh ? null : undefined).trim();
   if (!body) {
     throw new Error(`Invocation ${invocation.id} has an empty prompt body.`);
   }
@@ -124,7 +126,6 @@ export async function invokeLocalEndpointViaV2(
     || process.cwd();
 
   const { pipeline, store, events } = options.runtime;
-  const wantsFresh = invocation.execution?.session === "new";
   const mode: DeliveryMode = wantsFresh ? "new" : "submit";
 
   let targetSessionId: string | null = null;
@@ -147,7 +148,7 @@ export async function invokeLocalEndpointViaV2(
 
   // Subscribe ONLY once targetSessionId/activeFlightId are known (avoids cross-talk on concurrent new spawns).
   let activeFlightId: string | null = null;
-  let observedNativeId: string | null = knownNativeId ?? null;
+  let observedNativeId: string | null = wantsFresh ? null : knownNativeId ?? null;
   let lastProgressAt = 0;
 
   const unsub = events.subscribe((ev) => {
@@ -239,6 +240,7 @@ export async function invokeLocalEndpointViaV2(
           v2SessionId: dispatched.session.id,
           v2FlightId: finished.id,
           v2AdapterId: dispatched.adapterId,
+          ...automaticIntroduction(endpoint, invocation, endpoint.transport, finalNativeId),
           ...(finalSession?.observedRuntime.model ? { observedModel: finalSession.observedRuntime.model } : {}),
         },
       };

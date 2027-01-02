@@ -283,7 +283,70 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     // The work goes on when the watcher cannot be attached, and says so.
     refuse = true;
     const unwatched = await orchestrator.start(spec);
-    expect(unwatched).toMatchObject({ state: "active", watch: { assignmentId: null }, warnings: [expect.stringContaining("the store is closed")] });
+    expect(unwatched).toMatchObject({ state: "active", watch: { assignmentId: null }, warnings: expect.arrayContaining([expect.stringContaining("the store is closed")]) });
+  });
+
+  test("a plan records who should answer and who did, and stops only for a name it cannot place", async () => {
+    const runs = new WorkRunStore(createTestDb());
+    const flights = new Map<string, FlightRecord>();
+    const deliveries: ScoutDeliverRequest[] = [];
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local", operatorActorId: "operator", runs, defaultProjectPath: () => "/tmp/project",
+      runtimeCatalog: () => SCOUT_RUNTIME_CATALOG,
+      readHarnessAccounts: async () => ({
+        codex: { label: null, models: [{ id: "gpt-6.3-astra" }] },
+        kimi: { label: "kimi-code subscription", models: [{ id: "kimi-code/k3", label: "K3" }] },
+      }),
+      resolveCrewRole: async (role) => role === "sonnet" ? { role, harness: "codex", model: "gpt-6.3-astra" }
+        : role === "haiku" ? { unavailable: 'crew role "haiku" has no available runtime' } : null,
+      getFlight: (id) => flights.get(id),
+      acceptDelivery: async (req) => {
+        deliveries.push(req);
+        const flight = { id: `flt-${deliveries.length}`, invocationId: `inv-${deliveries.length}`, state: "running" } as FlightRecord;
+        flights.set(flight.id, flight);
+        return { kind: "delivery", accepted: true, flight } as ScoutDeliverResponse;
+      },
+    });
+    const plan = (...workers: string[]) => ({ brief: "Review", mode: "panel" as const, workers });
+
+    // A crew role keeps its name, even one that is also a model family.
+    const dry = await orchestrator.start({ ...plan("gpt-6.3-astra", "sonnet", "opus", "kimi"), dryRun: true });
+    expect(dry.workers.map(({ role, route }) => [role, route!.harness, route!.model, route!.availability])).toEqual([
+      [null, "codex", "gpt-6.3-astra", "verified"], ["sonnet", "codex", "gpt-6.3-astra", "verified"],
+      [null, "claude", "claude-opus-5-6", "not_verified"], [null, "kimi", null, "not_verified"],
+    ]);
+    expect(dry.warnings).toEqual(["Not confirmed before launch: opus (claude-opus-5-6 not verified for the account), kimi (model not pinned)."]);
+
+    await expect(orchestrator.start(plan("haiku"))).rejects.toMatchObject({ code: "crew_role_unavailable" });
+    await expect(orchestrator.start(plan("k3"))).rejects.toMatchObject({
+      status: 400, code: "ambiguous_model_name", message: expect.stringMatching(/\n  kimi  \(.*cannot select a model.*\n  opencode\/opencode-go\/kimi-k3  /),
+    });
+    await expect(orchestrator.start(plan("minimax"))).rejects.toMatchObject({
+      status: 400, code: "unknown_crew_role", message: expect.stringContaining("  opencode/opencode-go/minimax-m3  "),
+    });
+    expect(deliveries).toHaveLength(0);
+    expect(runs.listRuns()).toHaveLength(0);
+
+    const started = await orchestrator.start(plan("gpt-6.3-astra", "opus"));
+    expect(started.warnings).toEqual(["Not confirmed before launch: opus (claude-opus-5-6 not verified for the account)."]);
+    const settle = async (id: string, model: object) => {
+      const flight = { ...flights.get(id)!, state: "completed", metadata: { dispatchAck: { executionResolution: { harness: { resolved: "codex", observed: "codex" }, model } } } } as FlightRecord;
+      flights.set(id, flight);
+      await orchestrator.onTerminalFlight(flight, { metadata: { workPlanRunId: started.runId, workPlanWorkerIndex: 0, workPlanStageRole: "worker" } } as unknown as InvocationRequest);
+    };
+    await settle("flt-1", { resolved: "gpt-6.3-astra" });
+    expect(orchestrator.detail(started.workId)!.workers[0]!.answered).toMatchObject({ model: null, substituted: false });
+    // The harness names its model after the flight completed.
+    flights.set("flt-1", { ...flights.get("flt-1")!, metadata: { dispatchAck: { executionResolution: { harness: { resolved: "codex", observed: "codex" }, model: { resolved: "gpt-6.3-astra", observed: "gpt-6.2-sol" } } } } });
+    const [answered, waiting] = orchestrator.detail(started.workId)!.workers;
+    expect(answered).toMatchObject({ route: { model: "gpt-6.3-astra" }, answered: { model: "gpt-6.2-sol", substituted: true } });
+    expect(waiting!.answered ?? null).toBeNull();
+
+    // Handing one worker over plans a new route and leaves the others alone.
+    const moved = await orchestrator.reassignWorker(started.workId, 1, { worker: "kimi" });
+    expect(moved.run.workers.map(({ route }) => [route!.harness, route!.pinned])).toEqual([["codex", true], ["kimi", false]]);
+    const added = await orchestrator.addWorker(started.workId, { worker: "codex/gpt-6.2-sol" });
+    expect(added.run.workers.map(({ route }) => route!.availability)).toEqual(["verified", "not_verified", "not_listed"]);
   });
 
   test("responses name the model a profile or alias resolves to, and dispatch still sends the profile", async () => {

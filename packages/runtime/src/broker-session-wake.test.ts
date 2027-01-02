@@ -387,7 +387,9 @@ describe("wakeLocalHarnessSession", () => {
   });
 
   test("re-registers over a terminal endpoint instead of reusing it", async () => {
-    const stopped = endpoint({ id: "endpoint-stopped", state: "stopped" });
+    const scoutIntroduction = { sessionId: NATIVE_SESSION_ID, version: 1, harness: "claude", via: "claude_stream_json" };
+    const stopped = endpoint({ id: "endpoint-stopped", state: "stopped",
+      metadata: { externalSessionId: NATIVE_SESSION_ID, scoutIntroduction } });
     const { deps, upsertedEndpoints } = createLocalDeps({
       endpoints: { [stopped.id]: stopped },
     });
@@ -396,6 +398,7 @@ describe("wakeLocalHarnessSession", () => {
 
     expect(result.ok).toBe(true);
     expect(upsertedEndpoints).toHaveLength(1);
+    expect(upsertedEndpoints[0]?.metadata?.scoutIntroduction).toEqual(scoutIntroduction);
   });
 });
 
@@ -1042,7 +1045,10 @@ describe("wakeLocalHarnessSession keyed (thread) forks", () => {
 
   test("a stopped thread fork relaunches on its own transport, not the parent's", async () => {
     const forkId = threadForkSessionId(NATIVE_SESSION_ID, "thread-a");
-    const stopped = { ...threadFork("thread-a", forkId), transport: "claude_stream_json" as const, state: "stopped" as const };
+    const fork = threadFork("thread-a", forkId);
+    const scoutIntroduction = { sessionId: forkId, version: 1, harness: "claude", via: "claude_stream_json" };
+    const stopped = { ...fork, transport: "claude_stream_json" as const, state: "stopped" as const,
+      metadata: { ...fork.metadata, scoutIntroduction } };
     const parent = endpoint({
       id: "endpoint-parent",
       agentId: "agent-wren",
@@ -1055,7 +1061,7 @@ describe("wakeLocalHarnessSession keyed (thread) forks", () => {
       const result = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-a" });
       expect(result).toMatchObject({ ok: true, forkedSession: { sessionId: forkId } });
       expect(upsertedEndpoints[0]?.transport).toBe("claude_stream_json");
-      expect(upsertedEndpoints[0]?.metadata).toMatchObject({ nativeSessionId: forkId, forkedFromSessionId: NATIVE_SESSION_ID });
+      expect(upsertedEndpoints[0]?.metadata).toMatchObject({ nativeSessionId: forkId, forkedFromSessionId: NATIVE_SESSION_ID, scoutIntroduction });
     }
   });
 

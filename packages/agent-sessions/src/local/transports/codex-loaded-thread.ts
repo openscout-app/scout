@@ -43,12 +43,12 @@ function isProvenTurnEndedRefusal(error: unknown): error is RpcRefusal {
   return error instanceof RpcRefusal && TURN_ENDED_REFUSAL_RE.test(error.message);
 }
 
-async function withDaemon<T>(socketPath: string, use: (request: Request) => Promise<T>): Promise<T> {
+async function withDaemon<T>(socketPath: string, use: (request: Request, userAgent?: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
   // Calls on this connection run sequentially. Ignore notifications and
   // requests for the client that owns the session, even if their ids collide.
   let sequence = 0;
   let pending: { id: string; resolve: (value: unknown) => void; reject: (error: Error) => void } | undefined;
-  const connection = await connectCodexAppServerSocket({ socketPath, connectTimeoutMs: 1200, handlers: {
+  const connection = await connectCodexAppServerSocket({ socketPath, signal, connectTimeoutMs: 1200, handlers: {
     onMessage(text) {
       let message;
       try { message = JSON.parse(text); } catch { return; }
@@ -64,21 +64,72 @@ async function withDaemon<T>(socketPath: string, use: (request: Request) => Prom
     onClose() { pending?.reject(new Error("Codex disconnected.")); },
   } });
   const request: Request = async <R>(method: string, params: unknown) => {
+    signal?.throwIfAborted();
     const id = String(++sequence);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await new Promise<R>((resolve, reject) => {
         pending = { id, resolve: value => resolve(value as R), reject };
-        timer = setTimeout(() => reject(new Error("Codex did not respond.")), 3000);
+        timer = setTimeout(() => reject(new Error("Codex did not respond.")), method === "thread/sample" ? 10_000 : 3000);
         connection.send(JSON.stringify({ id, method, params }));
       });
     } finally { clearTimeout(timer); pending = undefined; }
   };
+  const abort = () => pending?.reject(new Error("Codex request cancelled."));
+  signal?.addEventListener("abort", abort, { once: true });
   try {
-    await request("initialize", { clientInfo: { name: "scout", version: "1" }, capabilities: { experimentalApi: true } });
+    const hello = await request<{ userAgent?: string }>("initialize", { clientInfo: { name: "scout", version: "1" }, capabilities: { experimentalApi: true } });
     connection.send(JSON.stringify({ method: "initialized" }));
-    return await use(request);
-  } finally { await connection.close(); }
+    return await use(request, hello?.userAgent);
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    await connection.close();
+  }
+}
+
+export type LoadedCodexSample =
+  | { status: "unavailable" | "skipped" }
+  | { status: "sampled"; text: string | null; inputTokens?: number; cachedInputTokens?: number };
+
+/** One ephemeral response from the exact finished turn. Never resume, steer or
+ * start a thread. Only definite lack of support permits a separate completion. */
+export async function sampleLoadedCodexThread(
+  input: { threadId: string; expectedTurnId: string; model: string; prompt: string; signal?: AbortSignal },
+  socketPath = localSocket(),
+): Promise<LoadedCodexSample> {
+  const { threadId, expectedTurnId, model, prompt, signal } = input;
+  if (signal?.aborted || !threadId.trim() || !expectedTurnId.trim() || !prompt.trim() || !model.trim()) {
+    return { status: "skipped" };
+  }
+  let submitted = false;
+  try {
+    return await withDaemon<LoadedCodexSample>(socketPath, async (request, userAgent) => {
+      // Older servers can silently ignore the model override and bill the parent model.
+      const version = userAgent?.match(/\/(\d+)\.(\d+)\.\d+(-)?/u);
+      if (!version || (Number(version[1]) === 0 && Number(version[2]) < (version[3] ? 174 : 173))) {
+        return { status: "unavailable" };
+      }
+      const { thread } = await request<{ thread: ThreadRead["thread"] & { modelProvider?: string } }>("thread/read", { threadId });
+      if (thread.id !== threadId || thread.modelProvider !== "openai") return { status: "skipped" };
+      if (thread.status.type === "notLoaded") return { status: "unavailable" };
+      if (thread.status.type !== "idle") return { status: "skipped" };
+      submitted = true;
+      const result = await request<{
+        sourceTurnId: string; text?: string | null; inputTokens?: number; cachedInputTokens?: number;
+      }>("thread/sample", {
+        threadId, expectedTurnId, prompt, model, effort: "low", disableMcp: true, interruptOnCancel: true,
+      });
+      if (result.sourceTurnId !== expectedTurnId || signal?.aborted) return { status: "skipped" };
+      return {
+        status: "sampled", text: typeof result.text === "string" ? result.text : null,
+        inputTokens: result.inputTokens, cachedInputTokens: result.cachedInputTokens,
+      };
+    }, signal);
+  } catch (error) {
+    if (signal?.aborted) return { status: "skipped" };
+    if (!submitted || (error instanceof RpcRefusal && error.code === -32601)) return { status: "unavailable" };
+    return { status: "skipped" };
+  }
 }
 
 type Turn = { id: string; status: string };

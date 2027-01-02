@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { classifyHarnessPrompt } from "@openscout/agent-sessions/prompt-classifiers";
+import { classifyHarnessPrompt, projectHarnessPromptText } from "@openscout/agent-sessions/prompt-classifiers";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import { classifiedPrompt, compactClassifiedPrompt, promptHeadline, type ClassifiedPrompt } from "@openscout/agent-sessions";
@@ -12,7 +12,28 @@ describe("public prompt contract", () => {
     expect(classifyHarnessPrompt(" Claude-Code ", input)).toEqual(classified);
     expect(classifyHarnessPrompt("codex", "Fix the sidebar sort")).toEqual(classifyCodexPrompt("Fix the sidebar sort"));
     expect(promptHeadline(classified)).toBe("Fix the sidebar sort");
+    expect(projectHarnessPromptText("claude", input)).toBe("Fix the sidebar sort");
+    expect(projectHarnessPromptText("claude", input, { meta: true })).toBe("");
+    expect(projectHarnessPromptText("unknown", input)).toBe(input);
     expect(clientHeadline(classified)).toBe("Fix the sidebar sort");
+  });
+
+  test("explicit voice envelopes keep every spoken user line, including a final untimed one", () => {
+    const text = [
+      "<voice_instructions>Use <talker_agent_context> below.</voice_instructions>",
+      "<talker_agent_context>",
+      '[2026-12-18T10:11:12-04:00] user: "Check the logs."',
+      '[2026-12-18T10:11:13-04:00] talker: "Looking."',
+      'user: "Only today."',
+      "</talker_agent_context>",
+    ].join("\n");
+    const voice = classifyHarnessPrompt("antigravity", text);
+    expect(voice?.words).toBe("Check the logs.\n\nOnly today.");
+    expect(JSON.stringify(voice)).not.toContain("Looking.");
+    expect(classifyHarnessPrompt("pi", text)).toBeNull();
+    expect(classifyHarnessPrompt("antigravity", "Explain " + text)).toBeNull();
+    expect(classifyHarnessPrompt("antigravity", text.slice(0, -1))).toBeNull();
+    expect(classifyHarnessPrompt("opencode", "<system-reminder>Example</system-reminder>")).toBeNull();
   });
 
   test("unknown harnesses cannot dispatch inherited object properties", () => {
