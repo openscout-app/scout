@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  acpPermissionModeFromEnvironment,
   acpTurnCeilingMs,
   hasLiveAcpWorker,
   idleAcpWorker,
@@ -23,6 +24,28 @@ import { captureSessionMemory } from "./memory/session-bootstrap.js";
 import { MemoryStore } from "./memory/store.js";
 
 const tempPaths = new Set<string>();
+
+test("a policy ceiling turns off a host's auto_approve, and no other mode", () => {
+  const home = mkdtempSync(join(tmpdir(), "openscout-acp-mode-"));
+  tempPaths.add(home);
+  const previousHome = process.env.OPENSCOUT_HOME;
+  process.env.OPENSCOUT_HOME = home;
+  const write = (document: object) => writeFileSync(join(home, "continuation-policy.json"), JSON.stringify(document));
+  try {
+    expect(acpPermissionModeFromEnvironment(undefined)).toEqual({});
+    expect(acpPermissionModeFromEnvironment(" auto_approve ")).toEqual({ permissionMode: "auto_approve" });
+    write({ version: 1, ceiling: "silent" });
+    expect(acpPermissionModeFromEnvironment("auto_approve")).toEqual({ permissionMode: "auto_approve" });
+    for (const document of [{ version: 1, ceiling: "unattended" }, { version: 1, ceiling: "ask" }, { version: 2 }]) {
+      write(document);
+      expect(acpPermissionModeFromEnvironment("auto_approve")).toEqual({});
+      expect(acpPermissionModeFromEnvironment("safe_reject")).toEqual({ permissionMode: "safe_reject" });
+    }
+  } finally {
+    if (previousHome === undefined) delete process.env.OPENSCOUT_HOME;
+    else process.env.OPENSCOUT_HOME = previousHome;
+  }
+});
 
 describe("acpTurnCeilingMs", () => {
   const original = process.env.OPENSCOUT_ACP_HARD_CEILING_MS;
@@ -373,8 +396,8 @@ for await (const line of rl) {
       "outside.md\nThe file is outside the workspace.\nWhy Scout asks: file path leaves the granted project.");
     setGrants([]);
     expect((await run(read)).output).toBe("deny");
-    // `rm -rf dist` meets the default deny rule, which answers it without asking the operator.
-    expect(notifications).toHaveLength(6);
+    // Every one of them reached the operator, `rm -rf dist` included: Scout holds it and refuses nothing itself.
+    expect(notifications).toHaveLength(7);
 
     // An ACP title can name the file without proving what the operation does.
     // It must remain interactive even under a workspace grant.

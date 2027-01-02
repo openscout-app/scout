@@ -2002,6 +2002,41 @@ describe("ensureCodexAppServerAgentOnline", () => {
     await shutdownCodexAppServerAgent(options, { resetThread: true });
   });
 
+  test.each([
+    ["the operator's own posture with no policy file", undefined, true, { approvalPolicy: "never", sandbox: "danger-full-access" }],
+    ["that posture under a workspace ceiling", { version: 1, ceiling: "workspace" }, true, { approvalPolicy: "on-request", sandbox: "workspace-write" }],
+    ["a requested posture under an ask ceiling", { version: 1, ceiling: "ask" }, false, { approvalPolicy: "untrusted", sandbox: "read-only" }],
+    ["the strictest posture while the policy file is invalid", { version: 1, ceiling: "strict" }, true, { approvalPolicy: "untrusted", sandbox: "read-only" }],
+  ] as const)("starts a thread with %s", async (_, document, configured, expected) => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-codex-posture-test-"));
+    tempPaths.add(tempRoot);
+    const { executablePath, paramsPath } = writeThreadParamCaptureFakeCodexExecutable(tempRoot);
+    process.env.OPENSCOUT_CODEX_BIN = executablePath;
+    const previousHome = process.env.OPENSCOUT_HOME;
+    process.env.OPENSCOUT_HOME = tempRoot;
+    if (document) writeFileSync(join(tempRoot, "continuation-policy.json"), JSON.stringify(document));
+    const options = {
+      agentName: "codex-posture",
+      sessionId: `codex-posture-${crypto.randomUUID()}`,
+      cwd: tempRoot,
+      systemPrompt: "Start with the posture the operator chose.",
+      runtimeDirectory: join(tempRoot, "runtime"),
+      logsDirectory: join(tempRoot, "logs"),
+      launchArgs: [],
+      approvalPolicy: "on-request" as const,
+      sandbox: "workspace-write" as const,
+      ...(configured ? { configuredPosture: () => ({ approvalPolicy: "never" as const, sandbox: "danger-full-access" as const }) } : {}),
+    };
+    try {
+      await ensureCodexAppServerAgentOnline(options);
+      expect(JSON.parse(readFileSync(paramsPath, "utf8"))).toMatchObject({ method: "thread/start", params: expected });
+      await shutdownCodexAppServerAgent(options, { resetThread: true });
+    } finally {
+      if (previousHome === undefined) delete process.env.OPENSCOUT_HOME;
+      else process.env.OPENSCOUT_HOME = previousHome;
+    }
+  });
+
   test("resumes a requested thread id without starting a new thread", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-codex-attach-test-"));
     tempPaths.add(tempRoot);

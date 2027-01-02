@@ -5,6 +5,7 @@ import {
   type ContinuationLevel,
 } from "./policy.js";
 import { safeSingleCommandWords } from "./rules.js";
+import { canonicalCommands, shellSegments } from "./shell.js";
 
 export type ContinuationRisk =
   | "workspace"
@@ -31,6 +32,15 @@ export type ContinuationVerdict = {
 };
 
 const DESTRUCTIVE = /\brm\s+-[a-z]*r|\bgit\s+reset\s+--hard\b|\bgit\s+push\b[^\n]*--force|\bdrop\s+(table|database)\b|\bsudo\b|\bmkfs\b|\bdd\s+if=/i;
+/**
+ * True for a destructive command however it is spelled. The text is read as
+ * written, then each command in it with flags and options in a fixed form, so
+ * `git push -f`, `git push origin +main` and `rm --recursive` count as well.
+ */
+function isDestructive(command: string): boolean {
+  return DESTRUCTIVE.test(command)
+    || shellSegments(command).some((segment) => canonicalCommands(segment).some((form) => DESTRUCTIVE.test(form)));
+}
 // Require a path boundary (not process.env.KEY) and exclude only sample names.
 export const ENV_SECRET_PATH = /(?:^|[\s/'"=:(\[,])\.env(?!\.(?:example|sample|template|dist|defaults?)(?=$|[\s/'"=:)\],;|&]))(?:\.[A-Za-z0-9_-]+)*(?=$|[\s/'"=:)\],;|&])/i;
 const SECRETS = /\bid_rsa\b|\.npmrc\b|\baws_secret|\bauthorization:\s*bearer\b|\bcredentials\b/i;
@@ -64,7 +74,7 @@ const WORKSPACE_COMMAND = new RegExp([
 export function classifyContinuationRisk(command: string | null | undefined): ContinuationRisk {
   const value = command?.trim();
   if (!value) return "unknown";
-  if (DESTRUCTIVE.test(value)) return "destructive";
+  if (isDestructive(value)) return "destructive";
   if (ENV_SECRET_PATH.test(value) || SECRETS.test(value)) return "secrets";
   const words = safeSingleCommandWords(value);
   if (!words) return "unknown";

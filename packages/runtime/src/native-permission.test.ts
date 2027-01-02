@@ -440,7 +440,7 @@ test("legacy Antigravity PreToolUse requests always defer before policy, even wi
   }
 });
 
-test("escalate: false short-circuits before supervisor even when a built-in deny rule would match, without auditing or denying", async () => {
+test("escalate: false short-circuits before supervisor even when a safety hold would match, without auditing or denying", async () => {
   const policy = {
     allowModel: false,
     grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }],
@@ -471,7 +471,7 @@ test("escalate: false short-circuits before supervisor even when a built-in deny
     },
   });
   try {
-    // Routine sandboxed/non-escalating calls that would hit Scout's built-in deny rules must pass through untouched.
+    // Routine sandboxed/non-escalating calls that would hit Scout's safety holds must pass through untouched.
     expect(await native.open({
       harness: "antigravity", sessionId: "agy-session-1", cwd: "/tmp/project",
       toolName: "run_command", toolInput: { CommandLine: "sudo ls" }, escalate: false,
@@ -501,13 +501,38 @@ test("escalate: false short-circuits before supervisor even when a built-in deny
   }
 });
 
+test("a destructive call no operator rule names goes to the operator, and the card says the hold is Scout's", async () => {
+  for (const policy of [
+    { allowModel: false, grants: [] },
+    { allowModel: false, grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }], defaultMode: "auto" as const },
+  ]) {
+    const h = harness({
+      supervisor: (req) => decideNativeToolSupervisor({ projectRoot: req.cwd, cwd: req.cwd, toolName: req.toolName, toolInput: req.toolInput }, policy),
+    });
+    try {
+      const result = await h.native.open(ask);
+      if (!("requestId" in result)) throw new Error("expected a card");
+      expect(h.notified).toEqual([result.requestId]);
+      expect(h.records.get(result.requestId)?.metadata?.permissionVerdict).toMatchObject({
+        ruleScope: "scout-safety", reason: "Scout safety hold Bash(rm -rf:*)",
+      });
+    } finally {
+      await h.native.close();
+    }
+  }
+});
+
 test("a deny rule refuses an escalated Claude call straight back, while Antigravity defers instead of pre-empting", async () => {
-  const policy = { allowModel: false, grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }] };
+  const policy = {
+    allowModel: false,
+    grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }],
+    permissions: { deny: ["Bash(rm -rf:*)", "Bash(sudo:*)"] },
+  };
   const h = harness({
     supervisor: (req) => decideNativeToolSupervisor({ projectRoot: req.cwd, cwd: req.cwd, toolName: req.toolName, toolInput: req.toolInput }, policy),
   });
   try {
-    // Claude PermissionRequest fires after escalation: Scout deny rules refuse it straight back.
+    // Claude PermissionRequest fires after escalation: the operator's deny rules refuse it straight back.
     expect(await h.native.open(ask)).toEqual({
       decision: "deny",
       reason: "The operator's Scout permission rules deny this call.",

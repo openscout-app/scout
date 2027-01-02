@@ -1842,6 +1842,7 @@ const mobileRouter = t.router({
         policy: {
           allowModel: policy.allowModel === true,
           defaultMode: policy.defaultMode ?? "default",
+          ...(policy.problem !== undefined ? { error: policy.problem } : policy.ceiling ? { ceiling: policy.ceiling } : {}),
           grantCount: policy.grants.length,
           ruleCount,
         },

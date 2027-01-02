@@ -1,6 +1,10 @@
 /**
  * Continuation grants: the operator's explicit, scoped opt-in.
  *
+ * With no policy file Scout adds nothing of its own: whatever the harness asks
+ * goes to the operator, nothing is refused on their behalf, and the harness
+ * keeps the permission mode it was configured with.
+ *
  * Nothing continues by default. A pane runs at `ask` (notify every stop)
  * unless a Scout-owned grant names it — by Herdr session + pane, or by a
  * project directory that the pane's working directories sit inside. The grant
@@ -16,8 +20,14 @@
  *       { "scope": "project", "path": "/Users/me/dev/app", "level": "workspace" },
  *       { "scope": "session", "herdrSession": "default", "paneId": "w1:p2", "level": "unattended" }
  *     ],
- *     "permissions": { "allow": [], "ask": [], "deny": [], "defaultMode": "default" }
+ *     "permissions": { "allow": [], "ask": [], "deny": [], "defaultMode": "default" },
+ *     "ceiling": "unattended"
  *   }
+ *
+ * `ceiling` is optional and off by default. An operator or team sets it to cap
+ * every level Scout grants (chain grants and Turbo included) and the
+ * permission flags Scout starts a harness with. It can only bind a harness
+ * that takes such flags or brings its prompts to Scout.
  *
  * `permissions` holds rules in Claude Code's `Tool(pattern)` syntax (see
  * `rules.ts`). A project grant may carry its own `permissions` lists too.
@@ -40,7 +50,6 @@ import {
 import {
   appendFileSync,
   closeSync,
-  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -57,7 +66,7 @@ import { redactSecrets } from "./redact.js";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { continuationLevelRank, normalizeContinuationLevel, type ContinuationLevel } from "./policy.js";
+import { CONTINUATION_LEVELS, continuationLevelRank, normalizeContinuationLevel, type ContinuationLevel } from "./policy.js";
 import { parseChainGrants, type ChainGrant } from "./chain-grants.js";
 import {
   PERMISSION_LISTS,
@@ -65,6 +74,7 @@ import {
   parsePermissionRuleList,
   permissionScope,
   safeSingleCommandWords,
+  safetyHoldScope,
   type PermissionCall,
   type PermissionMode,
   type PermissionRuleScope,
@@ -87,6 +97,16 @@ export type ClassifierPolicyConfig = {
 };
 
 export type ContinuationPolicyFile = {
+  /**
+   * The most any level may let through, set by the operator or their team.
+   * Without it nothing is capped. See `capContinuationLevel`.
+   */
+  ceiling?: ContinuationLevel;
+  /**
+   * Why the file could not be used. Set only on the policy that stands in for
+   * an invalid file; its `ceiling` is `ask`, so everything goes to the operator.
+   */
+  problem?: string;
   /** Lets the cheap model read live dialogs on granted panes. Default false. */
   allowModel: boolean;
   grants: ContinuationGrant[];
@@ -138,7 +158,21 @@ export type ResolvedContinuationGrant = {
   source: string;
   /** Set when a linked worktree takes its repository's grant: the one folder the level reaches. */
   worktree?: string;
+  /** Set when the policy's ceiling lowered the level: the ceiling itself. */
+  ceiling?: ContinuationLevel;
 };
+
+/**
+ * What reading the policy file found.
+ *
+ * - `missing`: there is no file. Scout behaves as the harness does on its own.
+ * - `ok`: the file as written.
+ * - `invalid`: there is a file, and it cannot be relied on. Its rules are not
+ *   known, so `policy` asks the operator for everything and caps at `ask`.
+ */
+export type PolicyLoad =
+  | { status: "missing" | "ok"; policy: ContinuationPolicyFile }
+  | { status: "invalid"; policy: ContinuationPolicyFile; error: string };
 
 const EMPTY_POLICY: ContinuationPolicyFile = { allowModel: false, grants: [] };
 
@@ -158,7 +192,26 @@ function continuationLockDirectory(): string {
   return join(continuationHome(), "run", "continuation-locks");
 }
 
-/** Parse a policy document. Anything malformed is dropped, never widened. */
+/** `level`, or the policy's ceiling when that is lower. */
+export function capContinuationLevel(policy: ContinuationPolicyFile, level: ContinuationLevel): ContinuationLevel {
+  return policy.ceiling && continuationLevelRank(policy.ceiling) < continuationLevelRank(level) ? policy.ceiling : level;
+}
+
+/** The grant under the policy's ceiling, marked when the ceiling lowered it. */
+export function capContinuationGrant<T extends ResolvedContinuationGrant>(policy: ContinuationPolicyFile, grant: T): T {
+  const level = capContinuationLevel(policy, grant.level);
+  return level === grant.level ? grant : { ...grant, level, ceiling: level };
+}
+
+/** Turbo is on: the file asks for it, and no ceiling below `unattended` holds it back. */
+export function turboEnabled(policy: ContinuationPolicyFile): boolean {
+  return policy.defaultMode === "auto" && capContinuationLevel(policy, "unattended") === "unattended";
+}
+
+/**
+ * Parse a policy document. Anything malformed is dropped, never widened. This
+ * does not say whether the document can be relied on: see `readContinuationPolicy`.
+ */
 export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return EMPTY_POLICY;
   const record = raw as Record<string, unknown>;
@@ -205,7 +258,9 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
       ...(typeof rawClassifier.endpoint === "string" && rawClassifier.endpoint.trim() ? { endpoint: rawClassifier.endpoint.trim().slice(0, 400) } : {}),
     }
     : undefined;
+  const ceiling = typeof record.ceiling === "string" ? normalizeContinuationLevel(record.ceiling) : undefined;
   return {
+    ...(ceiling ? { ceiling } : {}),
     allowModel: record.allowModel === true,
     grants,
     ...(Object.keys(projectRules).length ? { projectRules } : {}),
@@ -451,7 +506,7 @@ export function continuationPermissionScopes(
     // A grant on the folder itself keeps reading relative allow patterns from the call's own directory.
     scopes.push({ ...permissionScope(name, { allow: lists.allow }, none), ...(order === 1 && !inherits(claims) ? {} : { locate }) });
   }
-  scopes.push(permissionScope("policy", policy.permissions, { deny: true, ask: true, allow: mode === "auto" }));
+  scopes.push(permissionScope("policy", policy.permissions, { deny: true, ask: true, allow: mode === "auto" }), safetyHoldScope());
   return scopes;
 }
 
@@ -472,14 +527,99 @@ function locateFrom(policy: ContinuationPolicyFile, folder: string): NonNullable
   };
 }
 
-/** Read the operator's policy file. Missing or unreadable means no grants. */
-export function loadContinuationPolicy(path = continuationPolicyPath()): ContinuationPolicyFile {
+/** The problem last reported for each file, so a broken one is logged once and not at every request. */
+const reportedProblems = new Map<string, string>();
+
+/**
+ * Read the operator's policy file, and say which of three things was found.
+ * A file that is there but cannot be read, parsed or relied on is `invalid`:
+ * it may hold a deny rule or a ceiling, so it never reads as no policy.
+ */
+export function readContinuationPolicy(path = continuationPolicyPath()): PolicyLoad {
+  let raw: unknown;
+  let error: string | null = null;
   try {
-    if (!existsSync(path)) return EMPTY_POLICY;
-    return parseContinuationPolicy(JSON.parse(readFileSync(path, "utf8")));
-  } catch {
-    return EMPTY_POLICY;
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      reportedProblems.delete(path);
+      return { status: "missing", policy: EMPTY_POLICY };
+    }
+    error = code ? `it cannot be read (${code})` : "it is not valid JSON";
   }
+  error ??= policyDocumentProblem(raw);
+  if (error === null) {
+    reportedProblems.delete(path);
+    return { status: "ok", policy: parseContinuationPolicy(raw) };
+  }
+  if (reportedProblems.get(path) !== error) {
+    reportedProblems.set(path, error);
+    console.warn(`[openscout-runtime] ${invalidPolicyReason(error)} Fix ${path} to restore its rules and grants.`);
+  }
+  return { status: "invalid", policy: { ...EMPTY_POLICY, ceiling: "ask", problem: error }, error };
+}
+
+/** The policy to apply. An invalid file yields one that asks for everything: see `readContinuationPolicy`. */
+export function loadContinuationPolicy(path = continuationPolicyPath()): ContinuationPolicyFile {
+  return readContinuationPolicy(path).policy;
+}
+
+/** What the operator is told when a call is held because the policy file is invalid. */
+export function invalidPolicyReason(problem: string): string {
+  return `Scout's permission policy file is invalid: ${problem}. Every request comes to you until it is fixed.`;
+}
+
+/**
+ * Why a policy document cannot be relied on, or null. `parseContinuationPolicy`
+ * drops what it cannot read. Dropping an allow rule or a grant that gives
+ * something only makes the file stricter, so that does not count. Losing a
+ * ceiling, a level, a deny or ask rule, or the folder one is for would quietly
+ * loosen it, so that does.
+ */
+export function policyDocumentProblem(raw: unknown): string | null {
+  const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!isObject(raw)) return "it is not a JSON object";
+  if (raw.version !== 1) return `"version" must be 1`;
+  const isLevel = (value: unknown) => typeof value === "string" && normalizeContinuationLevel(value) !== undefined;
+  const levels = CONTINUATION_LEVELS.join(", ");
+  if (raw.ceiling !== undefined && !isLevel(raw.ceiling)) return `"ceiling" must be one of ${levels}`;
+  const listProblem = (value: unknown, at: string): string | null => {
+    if (value === undefined) return null;
+    if (!isObject(value)) return `"${at}" must be an object`;
+    for (const list of PERMISSION_LISTS) {
+      const rules = value[list];
+      if (rules === undefined) continue;
+      if (!Array.isArray(rules)) return `"${at}.${list}" must be a list of rules`;
+      if (list === "allow") continue;
+      const kept = parsePermissionRuleList(rules) ?? [];
+      const lost = rules.findIndex((rule) => typeof rule !== "string" || !kept.includes(rule.trim()));
+      if (lost >= 0) return `"${at}.${list}[${lost}]" is not a rule Scout can apply`;
+    }
+    return null;
+  };
+  const restricts = (lists: unknown) => isObject(lists)
+    && [lists.ask, lists.deny].some((rules) => Array.isArray(rules) && rules.length > 0);
+  const names = (path: unknown) => typeof path === "string" && isAbsolute(path.trim()) && resolve(path.trim()) !== resolve(sep);
+  const grants = raw.grants;
+  if (grants !== undefined && !Array.isArray(grants)) return `"grants" must be a list`;
+  for (const [index, grant] of (grants ?? []).entries()) {
+    const at = `grants[${index}]`;
+    if (!isObject(grant)) return `"${at}" must be an object`;
+    if (!isLevel(grant.level)) return `"${at}.level" must be one of ${levels}`;
+    const problem = listProblem(grant.permissions, `${at}.permissions`);
+    if (problem) return problem;
+    if (normalizeContinuationLevel(grant.level as string) !== "ask" && !restricts(grant.permissions)) continue;
+    if (grant.scope !== "project" && grant.scope !== "session") return `"${at}.scope" must be "project" or "session"`;
+    if (grant.scope === "project" && !names(grant.path)) return `"${at}.path" must be an absolute path other than /`;
+  }
+  if (raw.projectRules !== undefined && !isObject(raw.projectRules)) return `"projectRules" must be an object`;
+  for (const [folder, lists] of Object.entries(raw.projectRules ?? {})) {
+    const problem = listProblem(lists, `projectRules[${folder}]`);
+    if (problem) return problem;
+    if (restricts(lists) && !names(folder)) return `"projectRules[${folder}]" must be keyed by an absolute path other than /`;
+  }
+  return listProblem(raw.permissions, "permissions");
 }
 
 function within(directory: string, root: string): boolean {
@@ -500,11 +640,22 @@ type GrantMatch = { grant: ProjectGrant; worktree?: string };
  * grant, and that one over a grant on a broad folder around the worktree.
  * Directories that are not all in one worktree get what the folder grants
  * alone say; a repository's grant can then only make that stricter.
+ *
+ * The policy's ceiling caps the result, whichever grant it came from.
  */
 export function resolveContinuationGrant(
   policy: ContinuationPolicyFile,
   pane: ContinuationPaneScope,
   options: { inherit?: boolean } = {},
+): ResolvedContinuationGrant {
+  return capContinuationGrant(policy, writtenGrant(policy, pane, options));
+}
+
+/** The grant as the file has it, before the ceiling. */
+function writtenGrant(
+  policy: ContinuationPolicyFile,
+  pane: ContinuationPaneScope,
+  options: { inherit?: boolean },
 ): ResolvedContinuationGrant {
   const paneIds = new Set([pane.paneId, pane.terminalId].filter((value): value is string => Boolean(value)));
   const session = policy.grants.find((grant) =>
@@ -597,7 +748,7 @@ export type ContinuationAuditEntry = {
   list?: string;
   /** Where the rule is defined: `policy` or `project:<path>`. */
   ruleScope?: string;
-  /** The built-in deny rules this operator allow rule lifted. */
+  /** The Scout safety holds this operator allow rule lifted. */
   overrides?: string[];
   /** The escalation signal the call raised, its line for the phone, and the untrusted source behind it. */
   signal?: string;

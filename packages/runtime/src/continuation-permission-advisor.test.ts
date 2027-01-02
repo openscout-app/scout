@@ -148,7 +148,7 @@ describe("advisePermissions", () => {
     });
   });
 
-  test("hard-excludes denied clusters, unanswered clusters, built-in denies, and secret touches", () => {
+  test("hard-excludes denied clusters, unanswered clusters, safety holds, and secret touches", () => {
     const entries: Array<Record<string, unknown>> = [];
     // 1. Cluster with 1 denial among approvals -> excluded.
     for (let i = 0; i < 4; i++) {
@@ -198,7 +198,7 @@ describe("advisePermissions", () => {
         reason: "workspace does not auto-continue unknown",
       });
     }
-    // 3. Built-in deny family (rm -rf) even if somehow answered -> excluded.
+    // 3. Safety hold family (rm -rf) even if somehow answered -> excluded.
     for (let i = 0; i < 3; i++) {
       const reqId = `rm-rf-${i}`;
       entries.push({

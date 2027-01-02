@@ -85,6 +85,7 @@ export type {
   CodexAppServerSessionOptions,
   CodexAppServerShutdownOptions,
   CodexAppServerSteerOptions,
+  CodexAppServerThreadPermissions,
   CodexAppServerThreadResult,
   CodexAppServerTurnStartResult,
   CodexAppServerTurnResult,

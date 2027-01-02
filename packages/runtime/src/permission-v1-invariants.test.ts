@@ -9,13 +9,13 @@ import {
   PermissionFlapBreakerError,
   type PermissionDecisionLog,
 } from "./broker-permission-service.js";
+import { claudePermissionModeArgsForProject } from "./claude-permission-mode.js";
 import { parseContinuationDialog } from "./continuation/dialog.js";
 import type { ContinuationPolicyFile } from "./continuation/grants.js";
 import { agentConfigTarget, autoProjectRoot } from "./continuation/shell.js";
 import { PermissionSignals } from "./continuation/signals.js";
 import {
   classifyTmuxDispatchGuard,
-  claudePermissionModeArgsForProject,
   scoutCliAllowedToolRules,
 } from "./local-agents.js";
 import type { ManagedPermissionPrompt } from "./managed-permission.js";
@@ -23,6 +23,10 @@ import { NativePermissionRequests, type NativePermissionAsk } from "./native-per
 import { compileCodexPermissionProfile } from "./permission-policy.js";
 import { decideNativeToolSupervisor } from "./permission-supervisor.js";
 import { hasUnboundedTmuxPermissionDialog, parseTmuxPermission, tmuxPermissionPrompt } from "./tmux-permission.js";
+
+/** The flag a grant adds for an operator who set no mode of their own in Claude. */
+const claudeFloor = (projectPath: string, launchArgs: readonly string[], policy: ContinuationPolicyFile) =>
+  claudePermissionModeArgsForProject(projectPath, launchArgs, policy, null);
 
 const CLAUDE_V2_1_341_DIALOG = [
   "────────────────────────────────────────────────────────────────────────────────",
@@ -585,16 +589,16 @@ describe("Permission v1 invariants (storm prevention, structured hooks, and clea
         { scope: "project", path: "/workspace/silent", level: "silent" },
       ],
     };
-    expect(claudePermissionModeArgsForProject("/workspace/ws", [], policy)).toEqual(["--permission-mode", "acceptEdits"]);
-    expect(claudePermissionModeArgsForProject("/workspace/auto", [], policy)).toEqual(["--permission-mode", "auto"]);
+    expect(claudeFloor("/workspace/ws", [], policy)).toEqual(["--permission-mode", "acceptEdits"]);
+    expect(claudeFloor("/workspace/auto", [], policy)).toEqual(["--permission-mode", "auto"]);
     // Never inject acceptEdits when explicit Edit/Write/Bash deny/ask rules or stricter child grants exist.
-    expect(claudePermissionModeArgsForProject("/workspace/ws-guarded", [], policy)).toEqual([]);
-    expect(claudePermissionModeArgsForProject("/workspace/ws-bash-guarded", [], policy)).toEqual([]);
-    expect(claudePermissionModeArgsForProject("/workspace/ws-with-child", [], policy)).toEqual([]);
+    expect(claudeFloor("/workspace/ws-guarded", [], policy)).toEqual([]);
+    expect(claudeFloor("/workspace/ws-bash-guarded", [], policy)).toEqual([]);
+    expect(claudeFloor("/workspace/ws-with-child", [], policy)).toEqual([]);
     // Never silently pass bypassPermissions, never override explicit caller flag, and never inject for ungranted project.
-    expect(claudePermissionModeArgsForProject("/workspace/silent", [], policy)).toEqual([]);
-    expect(claudePermissionModeArgsForProject("/workspace/ungranted", [], policy)).toEqual([]);
-    expect(claudePermissionModeArgsForProject("/workspace/ws", ["--permission-mode", "plan"], policy)).toEqual([]);
+    expect(claudeFloor("/workspace/silent", [], policy)).toEqual([]);
+    expect(claudeFloor("/workspace/ungranted", [], policy)).toEqual([]);
+    expect(claudeFloor("/workspace/ws", ["--permission-mode", "plan"], policy)).toEqual([]);
   });
 
   test("Claude auto floor ignores stricter grants and path-scoped rules on sibling worktrees", () => {
@@ -606,10 +610,10 @@ describe("Permission v1 invariants (storm prevention, structured hooks, and clea
         { scope: "project", path: "/workspace/other-worktree", level: "ask" },
       ],
     };
-    expect(claudePermissionModeArgsForProject("/workspace/my-worktree", [], siblingGrant)).toEqual(["--permission-mode", "auto"]);
+    expect(claudeFloor("/workspace/my-worktree", [], siblingGrant)).toEqual(["--permission-mode", "auto"]);
     // The stricter grant still governs launches that contain it or sit inside it.
-    expect(claudePermissionModeArgsForProject("/workspace", [], siblingGrant)).toEqual([]);
-    expect(claudePermissionModeArgsForProject("/workspace/other-worktree", [], siblingGrant)).toEqual([]);
+    expect(claudeFloor("/workspace", [], siblingGrant)).toEqual([]);
+    expect(claudeFloor("/workspace/other-worktree", [], siblingGrant)).toEqual([]);
 
     const siblingReadAsk: ContinuationPolicyFile = {
       allowModel: false,
@@ -617,14 +621,14 @@ describe("Permission v1 invariants (storm prevention, structured hooks, and clea
       grants: [{ scope: "project", path: "/workspace", level: "workspace" }],
       permissions: { ask: ["Read(//workspace/other-worktree/foo.ts)"] },
     };
-    expect(claudePermissionModeArgsForProject("/workspace/my-worktree", [], siblingReadAsk)).toEqual(["--permission-mode", "auto"]);
+    expect(claudeFloor("/workspace/my-worktree", [], siblingReadAsk)).toEqual(["--permission-mode", "auto"]);
 
     const siblingEditDeny: ContinuationPolicyFile = {
       ...siblingReadAsk,
       permissions: { deny: ["Edit(//workspace/other-worktree/**)"] },
     };
-    expect(claudePermissionModeArgsForProject("/workspace/my-worktree", [], siblingEditDeny)).toEqual(["--permission-mode", "auto"]);
-    expect(claudePermissionModeArgsForProject("/workspace/other-worktree", [], siblingEditDeny)).toEqual([]);
+    expect(claudeFloor("/workspace/my-worktree", [], siblingEditDeny)).toEqual(["--permission-mode", "auto"]);
+    expect(claudeFloor("/workspace/other-worktree", [], siblingEditDeny)).toEqual([]);
 
     // Rules that reach the launch root (unscoped, root-relative, an ancestor path, or Bash) still block auto.
     for (const rules of [
@@ -636,13 +640,13 @@ describe("Permission v1 invariants (storm prevention, structured hooks, and clea
       { deny: ["Read(//workspace/my-worktree/.env)"] },
       { ask: ["WebFetch"] },
     ]) {
-      expect(claudePermissionModeArgsForProject("/workspace/my-worktree", [], { ...siblingReadAsk, permissions: rules })).toEqual([]);
+      expect(claudeFloor("/workspace/my-worktree", [], { ...siblingReadAsk, permissions: rules })).toEqual([]);
     }
 
     // Turbo never lifts an ungranted folder or a silent grant, and never overrides a caller flag.
-    expect(claudePermissionModeArgsForProject("/elsewhere", [], siblingGrant)).toEqual([]);
-    expect(claudePermissionModeArgsForProject("/workspace/my-worktree", ["--permission-mode", "default"], siblingGrant)).toEqual([]);
-    expect(claudePermissionModeArgsForProject("/workspace/silent", [], {
+    expect(claudeFloor("/elsewhere", [], siblingGrant)).toEqual([]);
+    expect(claudeFloor("/workspace/my-worktree", ["--permission-mode", "default"], siblingGrant)).toEqual([]);
+    expect(claudeFloor("/workspace/silent", [], {
       ...siblingGrant,
       grants: [{ scope: "project", path: "/workspace/silent", level: "silent" }],
     })).toEqual([]);

@@ -21,9 +21,10 @@ import {
   permissionStats,
   readContinuationAudit,
   readPermissionLog,
+  readPermissionMode,
   resetContinuationAuditCache,
 } from "./continuation/permission-log.js";
-import { DEFAULT_PERMISSION_RULES } from "./continuation/rules.js";
+import { DEFAULT_PERMISSION_RULES, SAFETY_HOLD_RULES } from "./continuation/rules.js";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -150,23 +151,26 @@ describe("rule writes and the dry run", () => {
     expect(push.matches[0]).toMatchObject({ wouldBe: "unchanged", shadowedBy: { rule: "Bash(git push:*)", list: "ask" } });
   });
 
-  test("a dry run shows an allow that lifts a default deny, and the record labels it", () => {
+  test("a dry run shows an allow that lifts a safety hold, and the record labels it", () => {
     const { audit, policy } = scratch();
     writeFileSync(policy, JSON.stringify({ version: 1, grants: [{ scope: "project", path: project, level: "workspace" }] }));
+    // A refusal from before Scout stopped denying on its own, and a hold as it is recorded now.
     appendContinuationAudit(line({ at: 1, outcome: "denied", decision: "denied", command: "rm -rf ./dist", rule: "Bash(rm -rf:*)", list: "deny" }), audit);
-    appendContinuationAudit(line({ at: 2, outcome: "denied", decision: "denied", command: "rm -rf ./src", rule: "Bash(rm -rf:*)", list: "deny" }), audit);
+    appendContinuationAudit(line({ at: 2, outcome: "asked", decision: "asked", command: "rm -rf ./src", rule: "Bash(rm -rf:*)", list: "ask", ruleScope: "scout-safety" }), audit);
     const narrow = dryRunPermissionRule({ list: "allow", rule: "Bash(rm -rf ./dist:*)", project }, loadContinuationPolicy(policy), audit);
     expect(narrow.matches).toHaveLength(1);
     expect(narrow.matches[0]).toMatchObject({
       command: "rm -rf ./dist", wouldBe: "allow", overrides: ["Bash(rm -rf:*)"],
-      wouldBeLabel: "allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))",
+      wouldBeLabel: "allow Bash(rm -rf ./dist:*) (overrides Scout safety hold Bash(rm -rf:*))",
     });
     const broad = dryRunPermissionRule({ list: "allow", rule: "Bash(*)", project }, loadContinuationPolicy(policy), audit);
-    expect(broad.matches.map((row) => row.shadowedBy?.rule)).toEqual(["Bash(rm -rf:*)", "Bash(rm -rf:*)"]);
+    const shadow = { rule: "Bash(rm -rf:*)", list: "ask", scope: "scout-safety" };
+    expect(broad.matches.map((row) => row.shadowedBy)).toEqual([shadow, shadow] as never);
 
     appendContinuationAudit(line({ at: 3, rule: "Bash(rm -rf ./dist:*)", list: "allow", overrides: ["Bash(rm -rf:*)"], command: "rm -rf ./dist" }), audit);
-    expect(readPermissionLog({ since: 3 }, audit)[0]?.label).toBe("allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))");
-    expect(readPermissionLog({ since: 2, until: 2 }, audit)[0]?.label).toBe("deny Bash(rm -rf:*)");
+    expect(readPermissionLog({ since: 3 }, audit)[0]?.label).toBe("allow Bash(rm -rf ./dist:*) (overrides Scout safety hold Bash(rm -rf:*))");
+    expect(readPermissionLog({ since: 2, until: 2 }, audit)[0]?.label).toBe("Scout safety hold Bash(rm -rf:*)");
+    expect(readPermissionLog({ until: 1 }, audit)[0]?.label).toBe("deny Bash(rm -rf:*)");
   });
 
   test("the first ask rule written keeps the default asks; a project rule changes no grant", () => {
@@ -183,7 +187,52 @@ describe("rule writes and the dry run", () => {
     // A project without a grant does not get one: an `ask` grant would turn Turbo off there.
     expect(raw.grants).toEqual(grants);
     const view = permissionRulesView(loadContinuationPolicy(policy), policy);
-    expect(view.scopes.find((scope) => scope.scope === "policy")?.lists.deny[0]).toEqual({ rule: "Bash(rm -rf:*)", builtin: true });
+    expect(view.status).toBe("ok");
+    expect(view.scopes.find((scope) => scope.scope === "policy")?.lists.deny).toEqual([]);
+    expect(view.scopes.find((scope) => scope.scope === "scout-safety")?.lists).toEqual({
+      allow: [], deny: [], ask: SAFETY_HOLD_RULES.map((rule) => ({ rule, builtin: true })),
+    });
+  });
+
+  test("the first deny rule written is the only one: Scout copies none of its own into the file", () => {
+    const { audit, policy } = scratch();
+    appendPermissionRule({ list: "deny", rule: "Bash(npm publish:*)" }, policy, audit);
+    expect(JSON.parse(readFileSync(policy, "utf8")).permissions).toEqual({ deny: ["Bash(npm publish:*)"] });
+    expect(permissionRulesView(loadContinuationPolicy(policy), policy).diagnostics).toEqual([]);
+  });
+
+  test("the rules view points out denies an older Scout copied in, and says which to delete", () => {
+    const { policy } = scratch();
+    writeFileSync(policy, JSON.stringify({ version: 1, grants: [], permissions: { deny: [...SAFETY_HOLD_RULES, "Bash(npm publish:*)"] } }));
+    const view = permissionRulesView(loadContinuationPolicy(policy), policy);
+    expect(view.diagnostics).toMatchObject([{ kind: "copied-denies", scope: "policy", fix: expect.stringContaining(`first ${SAFETY_HOLD_RULES.length} entries`) }]);
+    // Until then they read as the operator's own, and refuse.
+    expect(decideNativeToolSupervisor({ projectRoot: project, cwd: project, toolName: "Bash", toolInput: { command: "sudo ls" } }, loadContinuationPolicy(policy)))
+      .toMatchObject({ act: "deny", ruleScope: "policy", reason: "deny rule Bash(sudo:*)" });
+  });
+
+  test("the rules view names a ceiling, and what it holds back", () => {
+    const { policy } = scratch();
+    writeFileSync(policy, JSON.stringify({
+      version: 1, ceiling: "workspace", permissions: { defaultMode: "auto" },
+      grants: [{ scope: "project", path: project, level: "silent" }, { scope: "project", path: "/work/other", level: "workspace" }],
+    }));
+    const view = permissionRulesView(loadContinuationPolicy(policy), policy);
+    expect(view).toMatchObject({ status: "ok", ceiling: "workspace" });
+    expect(view.diagnostics).toMatchObject([{ kind: "ceiling", message: `The ceiling is workspace, so these get workspace at most: Turbo, project:${project} (silent).` }]);
+    expect(readPermissionMode(policy)).toMatchObject({ mode: "auto", ceiling: "workspace" });
+  });
+
+  test("the views say when there is no file, and when the one there is invalid", () => {
+    const { policy } = scratch();
+    expect(permissionRulesView(loadContinuationPolicy(policy), policy)).toMatchObject({ status: "missing", diagnostics: [] });
+    writeFileSync(policy, JSON.stringify({ version: 1, ceiling: "strict" }));
+    const error = `"ceiling" must be one of ask, workspace, unattended, silent`;
+    const view = permissionRulesView(loadContinuationPolicy(policy), policy);
+    expect(view).toMatchObject({ status: "invalid", error });
+    expect(view).not.toHaveProperty("ceiling");
+    expect(view.diagnostics).toMatchObject([{ kind: "invalid-policy", message: expect.stringContaining(error), fix: expect.stringContaining(policy) }]);
+    expect(readPermissionMode(policy)).toMatchObject({ mode: "default", error });
   });
 
   test("refuses a malformed rule, an unknown list, a relative project, and a file it cannot read", () => {
@@ -193,6 +242,10 @@ describe("rule writes and the dry run", () => {
     expect(() => appendPermissionRule({ list: "allow", rule: "Bash", project: "app" }, policy, audit)).toThrow("absolute");
     writeFileSync(policy, "{ not json");
     expect(() => appendPermissionRule({ list: "ask", rule: "Bash(curl:*)" }, policy, audit)).toThrow("not valid JSON");
+    const broken = JSON.stringify({ version: 1, permissions: { deny: "Bash(curl:*)" } });
+    writeFileSync(policy, broken);
+    expect(() => appendPermissionRule({ list: "ask", rule: "Bash(curl:*)" }, policy, audit)).toThrow(`"permissions.deny" must be a list of rules`);
+    expect(readFileSync(policy, "utf8")).toBe(broken);
   });
 });
 

@@ -65,13 +65,28 @@ describe("turbo allows everything except disallows", () => {
     });
   }
 
-  test("deny rules deny; hosted CI triggers ask", () => {
-    expect(bash(turbo, "rm -rf x")).toMatchObject({ act: "deny", rule: "Bash(rm -rf:*)" });
-    expect(bash(turbo, "sudo x")).toMatchObject({ act: "deny", rule: "Bash(sudo:*)" });
-    expect(bash(turbo, "git push --force origin x")).toMatchObject({ act: "deny", list: "deny" });
-    expect(native(turbo, "Read", { file_path: `${app}/.env` })).toMatchObject({ act: "deny", rule: "Read(//**/.env)" });
+  test("destructive and secret calls are held for the operator, never refused; hosted CI triggers ask", () => {
+    const held = (rule: string) => ({ act: "notify", list: "ask", rule, ruleScope: "scout-safety", reason: `Scout safety hold ${rule}` });
+    expect(bash(turbo, "rm -rf x")).toMatchObject(held("Bash(rm -rf:*)"));
+    expect(bash(turbo, "sudo x")).toMatchObject(held("Bash(sudo:*)"));
+    expect(bash(turbo, "git reset --hard")).toMatchObject(held("Bash(git reset --hard:*)"));
+    expect(native(turbo, "Read", { file_path: `${app}/.env` })).toMatchObject(held("Read(//**/.env)"));
     expect(bash(turbo, "gh workflow run release.yml")).toMatchObject({ act: "notify", list: "ask", rule: "Bash(gh workflow run:*)" });
     expect(bash(turbo, "gh run rerun 123")).toMatchObject({ act: "notify", list: "ask", rule: "Bash(gh run rerun:*)" });
+  });
+
+  test.each([
+    "git push -f", "git push -f origin x", "git push origin x -f", "git push -uf origin x", "git push --force", "git push origin x --force",
+    "git push --force-with-lease", "git push --force-with-lease=x origin x", "git push origin +x", "git -C pkg push -f origin x",
+    "bun test && git push -f origin x",
+  ])("a forced push is held, however it is spelled: %s", (command) => {
+    for (const verdict of [bash(turbo, command), managed(turbo, claude(command)), managed(turbo, codex(command))]) {
+      expect(verdict).toMatchObject({ act: "notify", risk: "destructive", ruleScope: "scout-safety" });
+    }
+  });
+
+  test.each(["git push origin feat-f", "git push -u origin x", "git push origin force-layout", "git push --follow-tags origin x"])("a plain push still goes through: %s", (command) => {
+    expect(bash(turbo, command)).toMatchObject({ act: "continue", rule: "mode:auto" });
   });
 
   test("hosted CI triggers ask even when the operator's ask list leaves them out", () => {
@@ -86,8 +101,10 @@ describe("turbo allows everything except disallows", () => {
     expect(bash(file, "curl https://x.example")).toMatchObject({ act: "continue", rule: "mode:auto" });
   });
 
-  test("a deny the operator wrote still denies, and an operator allow still lifts a built-in deny", () => {
-    expect(bash(policy({ deny: ["Bash(git push:*)"] }), "git push origin x")).toMatchObject({ act: "deny", rule: "Bash(git push:*)" });
+  test("a deny the operator wrote still denies, and an operator allow still lifts a safety hold", () => {
+    expect(bash(policy({ deny: ["Bash(git push:*)"] }), "git push origin x")).toMatchObject({ act: "deny", rule: "Bash(git push:*)", ruleScope: "policy", reason: "deny rule Bash(git push:*)" });
+    // The same words as a safety hold, but written by the operator: refused, not held.
+    expect(bash(policy({ deny: ["Bash(rm -rf:*)"] }), "rm -rf x")).toMatchObject({ act: "deny", ruleScope: "policy", reason: "deny rule Bash(rm -rf:*)" });
     expect(bash(policy({ allow: ["Bash(rm -rf ./dist)"] }), "rm -rf ./dist")).toMatchObject({ act: "continue", overrides: ["Bash(rm -rf:*)"] });
   });
 

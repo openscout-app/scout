@@ -40,7 +40,8 @@ import {
 } from "@openscout/agent-sessions/local";
 import { epochMs } from "@openscout/protocol";
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
-import type { CodexApprovalPolicy, CodexSandboxMode } from "./permission-policy.js";
+import { loadContinuationPolicy } from "./continuation/grants.js";
+import { capCodexPosture, type CodexApprovalPolicy, type CodexSandboxMode, type CodexThreadPosture } from "./permission-policy.js";
 
 export {
   resolveCodexExecutableCandidates,
@@ -67,6 +68,11 @@ type SessionRequestOptions = CodexAppServerSessionOptions & {
   sandbox?: CodexSandboxMode;
   crewRole?: string;
   minimalBackgroundMcp?: boolean;
+  /**
+   * The operator's own Codex posture, for a session no Scout profile covers.
+   * It replaces `approvalPolicy` and `sandbox` when the thread starts.
+   */
+  configuredPosture?: () => CodexThreadPosture;
 };
 
 type InvocationOptions = CodexAppServerInvocationOptions & SessionRequestOptions;
@@ -1174,7 +1180,20 @@ export function backgroundCodexMcpOverrides(config: string): string[] {
   }
 }
 
-async function withPreparedManagedCodexEnvironment<T extends SessionRequestOptions>(options: T): Promise<T> {
+/**
+ * The permissions each Codex thread starts or resumes with: the operator's own
+ * posture when no Scout profile covers the session, then the policy's ceiling.
+ * Every Codex launch in the runtime passes through here.
+ */
+function withThreadPermissions<T extends SessionRequestOptions>(options: T): T {
+  return {
+    ...options,
+    resolveThreadPermissions: (asked) => capCodexPosture(options.configuredPosture?.() ?? asked, loadContinuationPolicy().ceiling),
+  };
+}
+
+async function withPreparedManagedCodexEnvironment<T extends SessionRequestOptions>(request: T): Promise<T> {
+  const options = withThreadPermissions(request);
   // An attached app-server already has its own CODEX_HOME and auth; Scout's
   // environment never reaches it.
   if (options.connection?.mode === "attach") return options;

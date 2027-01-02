@@ -12,9 +12,11 @@
  * Precedence: deny, then ask, then allow, then the mode. A project grant may
  * carry its own lists; they join the file's lists for calls inside it.
  *
- * Without an explicit list in the file, the built-in defaults apply. Their
- * deny and ask rules only tighten. Their allow rules only name what the
- * `auto` mode's risk classes already pass: they never allow by themselves.
+ * Scout ships no deny rule: only the operator refuses a call. Without an
+ * explicit ask or allow list in the file, the built-in defaults apply. The ask
+ * rules only tighten. The allow rules only name what the `auto` mode's risk
+ * classes already pass: they never allow by themselves. `SAFETY_HOLD_RULES`
+ * apply beside them, and keep a few calls from being approved automatically.
  */
 
 import { homedir } from "node:os";
@@ -37,6 +39,8 @@ export type PermissionRuleScope = {
   rules: PermissionRuleSet;
   /** Lists taken from the built-in defaults because the file names none. */
   builtin: Partial<Record<PermissionList, boolean>>;
+  /** Scout's own safety holds. Their ask rules stay in Turbo, and an operator allow that names one lifts it. */
+  hold?: boolean;
   /**
    * The names a path goes by in this scope, and the scope's folder. Relative
    * patterns then start at the folder the rule was saved for, whichever
@@ -50,13 +54,14 @@ export type PermissionRuleMatch = {
   list: PermissionList;
   rule: string;
   scope: string;
-  /**
-   * A built-in rule. A built-in allow is a label for an `auto` judgement and
-   * never allows by itself; a built-in deny gives way to an operator allow
-   * that names its command family.
-   */
+  /** A built-in rule. A built-in allow is a label for an `auto` judgement and never allows by itself. */
   builtin: boolean;
-  /** The built-in deny rules this operator allow lifts. */
+  /**
+   * One of Scout's safety holds, not a rule the operator wrote. It gives way to
+   * an operator allow that names its command family.
+   */
+  hold?: boolean;
+  /** The safety holds this operator allow lifts. */
   overrides?: string[];
 };
 
@@ -72,21 +77,36 @@ export type PermissionCall = {
 };
 
 /**
- * The defaults, from the permission watcher's study. Deny and ask apply
- * everywhere. Allow names the build, test and read families the `auto` mode
- * already passes inside a grant.
+ * Destructive and secret calls Scout never approves on its own, in any mode.
+ * They hold the call for the operator. They never refuse it: a deny comes only
+ * from a rule the operator wrote.
+ */
+export const SAFETY_HOLD_RULES: readonly string[] = Object.freeze([
+  "Bash(rm -rf:*)",
+  "Bash(rm -fr:*)",
+  "Bash(git reset --hard:*)",
+  "Bash(git push --force:*)",
+  "Bash(git push * --force*)",
+  "Bash(sudo:*)",
+  "Read(//**/.env)",
+  "Read(//**/.env.*)",
+]);
+
+/** The scope name Scout's own safety holds carry in verdicts and records. */
+export const SAFETY_HOLD_SCOPE = "scout-safety";
+
+/** Scout's safety holds as a rule scope. They apply whatever lists the policy file names. */
+export function safetyHoldScope(): PermissionRuleScope {
+  return { scope: SAFETY_HOLD_SCOPE, rules: { allow: [], ask: [...SAFETY_HOLD_RULES], deny: [] }, builtin: { ask: true }, hold: true };
+}
+
+/**
+ * The defaults, from the permission watcher's study. Ask applies everywhere.
+ * Allow names the build, test and read families the `auto` mode already passes
+ * inside a grant. There is no default deny.
  */
 export const DEFAULT_PERMISSION_RULES: Readonly<PermissionRuleSet> = Object.freeze({
-  deny: [
-    "Bash(rm -rf:*)",
-    "Bash(rm -fr:*)",
-    "Bash(git reset --hard:*)",
-    "Bash(git push --force:*)",
-    "Bash(git push * --force*)",
-    "Bash(sudo:*)",
-    "Read(//**/.env)",
-    "Read(//**/.env.*)",
-  ],
+  deny: [],
   ask: [
     "Bash(git push:*)",
     "Bash(gh pr create:*)",
@@ -136,11 +156,12 @@ export const HOSTED_CI_ASK_RULES: readonly string[] = Object.freeze([
 
 /**
  * The scopes Turbo (`defaultMode: "auto"`) reads: allow everything except
- * disallows. Every deny stays. Asks the operator wrote stay. The built-in
- * asks give way, except the hosted CI triggers, which always ask.
+ * disallows. Every deny stays. Asks the operator wrote stay. Scout's safety
+ * holds stay. The built-in asks give way, except the hosted CI triggers, which
+ * always ask.
  */
 export function turboPermissionScopes(scopes: readonly PermissionRuleScope[]): PermissionRuleScope[] {
-  const kept = scopes.map((scope) => scope.builtin.ask ? { ...scope, rules: { ...scope.rules, ask: [] } } : scope);
+  const kept = scopes.map((scope) => scope.builtin.ask && !scope.hold ? { ...scope, rules: { ...scope.rules, ask: [] } } : scope);
   kept.push({ scope: "turbo", rules: { allow: [], ask: [...HOSTED_CI_ASK_RULES], deny: [] }, builtin: { ask: true } });
   return kept;
 }
@@ -236,7 +257,9 @@ export function permissionRuleMatches(rule: string, call: PermissionCall): boole
 
 /**
  * The rule that decides a call: any deny, then any ask, then any allow,
- * across every scope. Null means the mode decides.
+ * across every scope. Null means the mode decides. Among asks the operator's
+ * come first, then Scout's safety holds, then the built-in defaults, so the
+ * rule a verdict names is the one with the most say.
  */
 export function matchPermissionRules(
   scopes: readonly PermissionRuleScope[],
@@ -256,65 +279,85 @@ export function matchPermissionRules(
   };
   const matches = (list: PermissionList): PermissionRuleMatch[] => scopes.flatMap((scope) => scope.rules[list]
     .filter((rule) => covers(scope, list, rule))
-    .map((rule) => ({ list, rule, scope: scope.scope, builtin: scope.builtin[list] === true })));
+    .map((rule) => ({
+      list, rule, scope: scope.scope, builtin: scope.builtin[list] === true,
+      ...(scope.hold && list === "ask" ? { hold: true } : {}),
+    })));
 
-  const denies = matches("deny");
-  // A deny the operator wrote always wins.
-  const written = denies.find((match) => !match.builtin);
+  const deny = matches("deny")[0];
+  if (deny) return deny;
+  const asks = matches("ask");
+  const written = asks.find((match) => !match.builtin);
   if (written) return written;
-  // A built-in deny gives way only to an allow the operator wrote that names
-  // every denied command family (see `namesDeniedFamily`).
-  const lifted = denies.length
+  // A safety hold gives way only to an allow the operator wrote that names
+  // every held command family (see `namesHeldFamily`).
+  const holds = asks.filter((match) => match.hold);
+  const lifted = holds.length
     ? matches("allow").find((allow) => !allow.builtin && liftCovers(allow.rule, call)
-      && denies.every((deny) => namesDeniedFamily(allow.rule, deny.rule)))
+      && holds.every((hold) => namesHeldFamily(allow.rule, hold.rule)))
     : undefined;
-  if (denies.length && !lifted) return denies[0]!;
-  const ask = matches("ask")[0];
+  if (holds.length && !lifted) return holds[0]!;
+  const ask = asks.find((match) => !match.hold);
   if (ask) return ask;
-  if (lifted) return { ...lifted, overrides: denies.map((deny) => deny.rule) };
+  if (lifted) return { ...lifted, overrides: holds.map((hold) => hold.rule) };
   return matches("allow")[0] ?? null;
 }
 
+/** A rule as the record shows it: `allow Bash(rm -rf ./dist:*) (overrides Scout safety hold Bash(rm -rf:*))`. */
+export function permissionRuleLabel(match: { list: string; rule: string; scope?: string; overrides?: readonly string[] }): string {
+  if (match.scope === SAFETY_HOLD_SCOPE) return `Scout safety hold ${match.rule}`;
+  const label = `${match.list} ${match.rule}`;
+  return match.overrides?.length ? `${label} (overrides Scout safety hold ${match.overrides.join(", ")})` : label;
+}
+
+/** How much say a match has, in the order `matchPermissionRules` reads them: 0 for no match. */
+export function permissionMatchRank(match: PermissionRuleMatch | null): number {
+  if (!match) return 0;
+  if (match.list === "deny") return 5;
+  if (match.list === "ask") return match.hold ? 3 : match.builtin ? 2 : 4;
+  return match.builtin ? 0 : 1;
+}
+
 /**
- * True when an operator's allow rule names the command family a built-in
- * deny rule covers, so it may lift that deny for the calls it matches.
+ * True when an operator's allow rule names the command family a safety hold
+ * covers, so it may lift that hold for the calls it matches.
  *
  * - Bash: the allow's fixed text (everything before its first wildcard)
- *   starts with the deny's command and spells every fixed word of the deny,
+ *   starts with the hold's command and spells every fixed word of the hold,
  *   in order. `Bash(rm -rf ./dist:*)` names `Bash(rm -rf:*)`; `Bash(*)`,
  *   `Bash`, `Bash(rm:*)` do not, and `Bash(git push:*)` does not name
  *   `Bash(git push * --force*)`.
- * - Read/Edit/Write: the allow's last path segment starts with the deny's
+ * - Read/Edit/Write: the allow's last path segment starts with the hold's
  *   fixed file name. `Read(./.env.example)` names `Read(//**\/.env.*)`;
  *   `Read(**)` and `Read` do not.
  * - Any other tool: never.
  */
-export function namesDeniedFamily(allowRule: string, denyRule: string): boolean {
+export function namesHeldFamily(allowRule: string, holdRule: string): boolean {
   const allow = parsePermissionRule(allowRule);
-  const deny = parsePermissionRule(denyRule);
-  if (!allow || !deny || allow.pattern === null || deny.pattern === null) return false;
-  const sameTool = allow.tool === deny.tool || (deny.tool === "Edit" && allow.tool === "Write");
+  const hold = parsePermissionRule(holdRule);
+  if (!allow || !hold || allow.pattern === null || hold.pattern === null) return false;
+  const sameTool = allow.tool === hold.tool || (hold.tool === "Edit" && allow.tool === "Write");
   if (!sameTool) return false;
-  if (deny.tool === "Bash") {
+  if (hold.tool === "Bash") {
     const fixed = (pattern: string) => pattern.replace(/:\*$/, "").split(/\s+/).filter(Boolean);
     let allowWords = fixedPrefix(allow.pattern.replace(/:\*$/, "")).split(/\s+/).filter(Boolean);
-    const denyWords = fixed(deny.pattern).map((word) => word.split(/[*?]/)[0]!).filter(Boolean);
+    const heldWords = fixed(hold.pattern).map((word) => word.split(/[*?]/)[0]!).filter(Boolean);
     // `sudo rm -rf ./dist` names the rm family too: a wrapper runs the words after it.
-    while (allowWords.length > 1 && allowWords[0] !== denyWords[0] && /^(?:sudo|doas|env|nohup|time|exec|command)$/.test(allowWords[0]!)) allowWords = allowWords.slice(1);
-    if (!denyWords.length || allowWords[0] !== denyWords[0]) return false;
+    while (allowWords.length > 1 && allowWords[0] !== heldWords[0] && /^(?:sudo|doas|env|nohup|time|exec|command)$/.test(allowWords[0]!)) allowWords = allowWords.slice(1);
+    if (!heldWords.length || allowWords[0] !== heldWords[0]) return false;
     let at = 0;
-    for (const word of denyWords) {
+    for (const word of heldWords) {
       while (at < allowWords.length && !allowWords[at]!.startsWith(word)) at++;
       if (at === allowWords.length) return false;
       at++;
     }
     return true;
   }
-  if (deny.tool === "Read" || deny.tool === "Edit" || deny.tool === "Write") {
+  if (hold.tool === "Read" || hold.tool === "Edit" || hold.tool === "Write") {
     const name = (pattern: string) => pattern.replace(/\/+$/, "").split("/").pop() ?? "";
-    const denyName = fixedPrefix(name(deny.pattern));
+    const heldName = fixedPrefix(name(hold.pattern));
     const allowName = name(allow.pattern);
-    return denyName.length > 0 && fixedPrefix(allowName).startsWith(denyName);
+    return heldName.length > 0 && fixedPrefix(allowName).startsWith(heldName);
   }
   return false;
 }

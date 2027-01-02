@@ -46,9 +46,10 @@ describe("permission supervisor", () => {
     expect(decidePermissionSupervisor(prompt(claude("../outside.ts", "Edit file")), grants()).act).toBe("notify");
   });
 
-  test("denies rm -rf by the default deny rule at workspace level", () => {
+  test("holds rm -rf for the operator at workspace level, and says the hold is Scout's", () => {
     expect(decidePermissionSupervisor(prompt(claude("rm -rf dist")), grants())).toMatchObject({
-      act: "deny", risk: "destructive", rule: "Bash(rm -rf:*)", list: "deny",
+      act: "notify", risk: "destructive", rule: "Bash(rm -rf:*)", list: "ask", ruleScope: "scout-safety",
+      reason: "Scout safety hold Bash(rm -rf:*)",
     });
   });
 
@@ -61,8 +62,8 @@ describe("permission supervisor", () => {
     expect(decidePermissionSupervisor(prompt(claude(command)), grants())).toMatchObject({ act: "notify", risk });
   });
 
-  test("cat .env meets the built-in .env deny, as a Read would", () => {
-    expect(decidePermissionSupervisor(prompt(claude("cat .env")), grants())).toMatchObject({ act: "deny", list: "deny", rule: "Read(//**/.env)", risk: "secrets" });
+  test("cat .env meets the .env safety hold, as a Read would", () => {
+    expect(decidePermissionSupervisor(prompt(claude("cat .env")), grants())).toMatchObject({ act: "notify", ruleScope: "scout-safety", rule: "Read(//**/.env)", risk: "secrets" });
   });
 
   test("never turns folder trust into a one-time approval", () => {
@@ -114,9 +115,9 @@ describe("permission supervisor", () => {
     expect(decideNativeToolSupervisor({
       projectRoot: project, cwd: project, toolName: "Bash", toolInput: { command: inlineEnvCheck },
     }, { ...grants(), defaultMode: "auto" })).toMatchObject({ act: "continue", rule: "mode:auto" });
-    expect(decidePermissionSupervisor(prompt(claude("cat .env")), grants())).toMatchObject({ act: "deny", risk: "secrets" });
-    expect(decidePermissionSupervisor(prompt(claude("cat .env.local")), grants())).toMatchObject({ act: "deny", risk: "secrets" });
-    expect(decidePermissionSupervisor(prompt(claude("cat .env.example")), grants())).toMatchObject({ act: "deny", rule: "Read(//**/.env.*)" });
+    expect(decidePermissionSupervisor(prompt(claude("cat .env")), grants())).toMatchObject({ act: "notify", ruleScope: "scout-safety", risk: "secrets" });
+    expect(decidePermissionSupervisor(prompt(claude("cat .env.local")), grants())).toMatchObject({ act: "notify", ruleScope: "scout-safety", risk: "secrets" });
+    expect(decidePermissionSupervisor(prompt(claude("cat .env.example")), grants())).toMatchObject({ act: "notify", ruleScope: "scout-safety", rule: "Read(//**/.env.*)" });
   });
 
   test("escalates malformed Codex commands and file changes", () => {
@@ -266,7 +267,7 @@ describe("permission supervisor", () => {
       projectRoot: project,
       toolName: "run_command",
       toolInput: { CommandLine: "rm -rf dist" },
-    }, grants("silent"))).toMatchObject({ act: "deny", risk: "destructive", rule: "Bash(rm -rf:*)" });
+    }, grants("silent"))).toMatchObject({ act: "notify", ruleScope: "scout-safety", risk: "destructive", rule: "Bash(rm -rf:*)" });
 
     expect(decideNativeToolSupervisor({
       projectRoot: project,
@@ -363,7 +364,7 @@ describe("permission supervisor", () => {
         act: "continue", list: "allow", rule: "Bash(git push:*)",
       });
       // Quoted command substitution, chaining, or outside paths must never auto-approve.
-      expect(run('gh pr create --title "$(rm -rf /)"', policy).act).toBe("deny");
+      expect(run('gh pr create --title "$(rm -rf /)"', policy)).toMatchObject({ act: "notify", ruleScope: "scout-safety" });
       expect(run('gh pr create --title "$(whoami)"', policy).act).toBe("notify");
       expect(run('gh pr create --title "ok" && git push', policy).act).toBe("notify");
       expect(run('cat "/etc/passwd"', policy).act).toBe("notify");

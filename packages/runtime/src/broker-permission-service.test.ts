@@ -1024,6 +1024,12 @@ describe("the decision record", () => {
     expect(isDeputyEligiblePermission(basePrompt, { act: "notify", reason: "pipe to shell", risk: "network", grant: "project:/work/app", signal: "download-execute" })).toBe(false);
     expect(isDeputyEligiblePermission(basePrompt, { act: "notify", reason: "writes Scout's permission rules", risk: "unknown", grant: "project:/work/app" })).toBe(false);
     expect(isDeputyEligiblePermission({ ...basePrompt, supervisorVerdict: null }, { act: "notify", reason: "unknown", risk: "unknown", grant: "project:/work/app" })).toBe(false);
+    // A deputy is an agent, so it approves nothing past the policy's ceiling.
+    const network: PermissionSupervisorVerdict = { act: "notify", reason: "workspace does not auto-continue network", risk: "network", grant: "project:/work/app" };
+    expect(isDeputyEligiblePermission(basePrompt, network)).toBe(true);
+    expect(isDeputyEligiblePermission(basePrompt, { ...network, ceiling: "unattended" })).toBe(true);
+    expect(isDeputyEligiblePermission(basePrompt, { ...network, ceiling: "workspace" })).toBe(false);
+    expect(isDeputyEligiblePermission(basePrompt, { ...network, risk: "unknown", ceiling: "ask" })).toBe(false);
 
     // Deputy timeout escalates cleanly to operatorId without stranding the flight.
     const timeoutHarness = harness({

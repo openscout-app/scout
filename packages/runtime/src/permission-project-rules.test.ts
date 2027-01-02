@@ -13,7 +13,7 @@ import {
 import { permissionHistory, saveHistoricalRule } from "./continuation/permission-history.js";
 import { appendPermissionRule, dryRunPermissionRule, permissionRulesView } from "./continuation/permission-log.js";
 import type { PermissionList } from "./continuation/rules.js";
-import { claudePermissionModeArgsForProject } from "./local-agents.js";
+import { claudePermissionModeArgsForProject } from "./claude-permission-mode.js";
 import { decideNativeToolSupervisor, decidePermissionSupervisor } from "./permission-supervisor.js";
 import { execSystemFile } from "./system-probes/exec.js";
 
@@ -56,6 +56,9 @@ const write = (file: ContinuationPolicyFile, cwd: string, path: string, projectR
 const level = (file: ContinuationPolicyFile, cwd: string, foregroundCwd = cwd) => resolveContinuationGrant(file, { herdrSession: "", paneId: "", cwd, foregroundCwd });
 const save = (list: PermissionList, rule: string, project: string) => appendPermissionRule({ list, rule, project }, policyPath, auditPath);
 const written = () => JSON.parse(readFileSync(policyPath, "utf8"));
+/** The flag a grant adds for an operator who set no mode of their own in Claude. */
+const claudeFloor = (projectPath: string, launchArgs: readonly string[], file: ContinuationPolicyFile) =>
+  claudePermissionModeArgsForProject(projectPath, launchArgs, file, null);
 
 describe("saving a project rule", () => {
   // Turbo judges under any grant that is not `ask`; this one covers the whole fixture.
@@ -112,7 +115,7 @@ describe("saving a project rule", () => {
     for (const projectRules of ["all", [], { [main]: [] }]) {
       const before = JSON.stringify({ ...start, projectRules });
       writeFileSync(policyPath, before);
-      expect(() => save("deny", "Bash(make ship:*)", main)).toThrow("is not an object");
+      expect(() => save("deny", "Bash(make ship:*)", main)).toThrow("must be an object");
       expect(readFileSync(policyPath, "utf8")).toBe(before);
     }
   });
@@ -291,7 +294,7 @@ describe("an inherited grant stays inside the worktree", () => {
 });
 
 test("Claude's launch floor follows the repository's grant, and its stricter rules and subfolders", () => {
-  const floor = (document: Record<string, unknown>) => claudePermissionModeArgsForProject(worktree, [], policy(document));
+  const floor = (document: Record<string, unknown>) => claudeFloor(worktree, [], policy(document));
   const grants = [grant(main, "workspace")];
   expect(floor({ grants })).toEqual(["--permission-mode", "acceptEdits"]);
   // `auto` can write outside the worktree without asking Scout, so only the worktree's own grant gives it.
@@ -302,7 +305,7 @@ test("Claude's launch floor follows the repository's grant, and its stricter rul
   expect(floor({ grants, projectRules: { [main]: { deny: [`Edit(/${main}/src/**)`] } } })).toEqual([]);
   expect(floor({ grants, projectRules: { [join(main, "restricted")]: { ask: ["Edit"] } } })).toEqual([]);
   expect(floor({ grants: [...grants, grant(join(main, "restricted"), "ask")] })).toEqual([]);
-  expect(claudePermissionModeArgsForProject(forged, [], policy({ grants }))).toEqual([]);
+  expect(claudeFloor(forged, [], policy({ grants }))).toEqual([]);
 });
 
 test("the rules view points out ask grants, with the edit that lifts each, and leaves the file alone", () => {

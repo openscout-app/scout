@@ -21,6 +21,7 @@ import type {
 } from "@openscout/agent-sessions";
 import { withClaudeCredential } from "@openscout/agent-sessions/claude-credential";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
+import { capClaudePermissionMode } from "./claude-permission-mode.js";
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
 import { RequesterWaitTimeoutError } from "./requester-timeout.js";
 import { resolveClaudeExecutable } from "./tool-resolution.js";
@@ -1291,7 +1292,11 @@ class ClaudeStreamJsonSession {
       "--output-format", "stream-json",
       "--include-partial-messages",
       ...(this.options.systemPrompt ? ["--append-system-prompt", this.options.systemPrompt] : []),
-      ...(this.options.nativeSession || interrupted ? stripResumeArgs(this.options.launchArgs ?? []) : this.options.launchArgs ?? []),
+      // Claude keeps the mode the operator configured for it. Only a policy ceiling lowers it, read at each start.
+      ...capClaudePermissionMode(
+        this.options.nativeSession || interrupted ? stripResumeArgs(this.options.launchArgs ?? []) : this.options.launchArgs ?? [],
+        this.options.cwd,
+      ),
       ...claudeStreamJsonResumeArgs(this.claudeSessionId, this.options.nativeSession, claudeNativeSessionExists),
     ];
 

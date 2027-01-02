@@ -3,6 +3,7 @@ import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import { summarizePermissionBlocker, type PermissionWaitDetail } from "./broker-blocked-reply.js";
 import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-permission.js";
+import { continuationAllowsRisk } from "./continuation/decide.js";
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
 import { redactPromptText } from "./permission-sign-in.js";
 import { PERMISSION_SUPERVISOR_ACTOR_ID, permissionHold, type PermissionHeldBy, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
@@ -73,6 +74,8 @@ export function isDeputyEligiblePermission(
   if (verdict.list === "ask" || verdict.list === "deny") return false;
   if (verdict.signal === "download-execute") return false;
   if (verdict.grant === "error") return false;
+  // A deputy is an agent. Past the policy's ceiling only the operator approves.
+  if (verdict.ceiling && !continuationAllowsRisk(verdict.ceiling, verdict.risk)) return false;
   if (DEPUTY_BLOCKED_REASON_RE.test(verdict.reason)) return false;
   return true;
 }

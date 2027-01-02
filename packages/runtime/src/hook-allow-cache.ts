@@ -36,10 +36,12 @@ export function resolveHookAllowCacheDirectory(): string {
 
 /**
  * True only when the operator has no active continuation grants, custom rules,
- * project rules, or automatic mode. Older hook clients used this to decide
- * whether to cache a read-only deferral to the harness.
+ * project rules, ceiling, or automatic mode, and no policy file Scout could not
+ * read. Older hook clients used this to decide whether to cache a read-only
+ * deferral to the harness.
  */
 export function isFastPathEligiblePolicy(policy: ContinuationPolicyFile): boolean {
+  if (policy.problem !== undefined || policy.ceiling) return false;
   if (policy.grants.length > 0) return false;
   if (policy.defaultMode === "auto") return false;
   if (policy.projectRules && Object.keys(policy.projectRules).length > 0) return false;
