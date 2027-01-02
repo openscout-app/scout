@@ -107,13 +107,20 @@ test("clicking Show more expands in place even after tasks finish, and Show fewe
 });
 
 test("a row opens in place, and its links go to Scout through the host", async () => {
-  const card = await workCard([listed(row("a", { questions: [{ id: "q", text: "Cover Android?", options: ["Yes"], since: null }] }), row("b"))]);
+  const card = await workCard([listed(row("a", { questions: [
+    { id: "q", text: "Cover Android?", options: ["Yes"], since: null },
+    { id: "permission-17", permission: true, text: "Run tests?", options: ["Allow once"], since: null },
+  ] }), row("b"))]);
   await card.result(receipt);
   expect(await card.click("row:a")).toContain("Cover Android?");
   await card.click("answer");
+  await card.click("answer:permission-17");
   await card.click("open:b");
   await card.click("scout");
-  expect(card.links).toEqual(["http://127.0.0.1:1/inbox", "http://127.0.0.1:1/work/b", "http://127.0.0.1:1/work"]);
+  expect(card.links).toEqual([
+    "http://127.0.0.1:1/inbox", "http://127.0.0.1:1/inbox?request=permission%3Apermission-17",
+    "http://127.0.0.1:1/work/b", "http://127.0.0.1:1/work",
+  ]);
   expect(card.calls.every((call) => call.name === "scout_flight_tail")).toBe(true);
   expect(await card.click("row:a")).not.toContain("Cover Android?");
 });

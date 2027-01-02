@@ -851,7 +851,11 @@ function status(r) {
 	return `<span class="${r.mark === "part" ? "l-part" : "l-pill"}" title="${esc((r.lead ?? "") + r.status)}"><i class="l-wait"></i><span>${r.lead ? `<span class="l-lead">${esc(r.lead)}</span>` : ""}${esc(r.status)}</span></span>`;
 }
 function detail(r, v, now) {
-	const asks = r.questions.map((q) => `<div class="l-q"><p>${esc(q.text)}</p><p class="l-dim">${esc([q.options.join(" / "), q.since && `waiting ${span(q.since, now)}`].filter(Boolean).join(" · "))}</p>${v.web ? ctrl("answer", "Answer in Scout", "l-link l-main", `Answer in Scout ${ARROW}`) : ""}</div>`).join("");
+	const answer = (id) => {
+		const label = id ? "Review in Scout" : "Answer in Scout";
+		return ctrl(id ? `answer:${id}` : "answer", label, "l-link l-main", `${label} ${ARROW}`);
+	};
+	const asks = r.questions.map((q) => `<div class="l-q"><p>${esc(q.text)}</p><p class="l-dim">${esc([q.options.join(" / "), q.since && `waiting ${span(q.since, now)}`].filter(Boolean).join(" · "))}</p>${v.web ? answer(q.permission ? q.id : undefined) : ""}</div>`).join("");
 	const sec = (n, items) => items.length ? `<section><h4>${n}</h4><ul>${items.join("")}</ul></section>` : "";
 	const lists = sec("Parts", r.parts.map((p) => `<li><span>${esc(p.label)}</span>${p.waits ? `<b><i class="l-wait"></i>${esc([p.state, span(p.since, now)].filter(Boolean).join(" · "))}</b>` : `<span>${esc(p.state)}</span>`}</li>`)) + sec("Latest", r.latest.map((s) => `<li><span>${esc(s.text)}</span><time>${span(s.ts, now)}</time></li>`));
 	const tag = actorOf(r), id = (r.flightId ?? (r.key.startsWith("note:") ? r.key.slice(5) : null))?.split("-").at(-1)?.slice(-6);
@@ -1139,6 +1143,10 @@ function planHtml(v) {
 	const note = !started && v.asked ? v.asked === "sent" ? "Asked in the chat to start it." : "This chat did not take the message." : noteWords(plan, live);
 	return `<section class="plan" data-standing="${standing}" aria-label="${esc(`Scout plan: ${plan.title}`)}">` + `<header class="p-head">${scoutMark()}<b>${headWord(plan, live)}</b><span${full(plan.title)}</span>${plan.source === "board" && v.web ? ctrl(`open:${plan.id}`, `Open plan: ${plan.title}`, "l-link", `Open ${ARROW}`) : ""}</header>` + `<ul class="p-rows${drawn && !started ? " p-quiet" : ""}"${drawn ? " data-rail" : ""}><li class="p-labels" aria-hidden="true"><span></span>${labels.map(([cls, text]) => `<span class="${cls}">${text}</span>`).join("")}</li>` + shown.map((stage) => row(v, stage, drawn)).join("") + (shared ? `<li class="p-brief"${covered ? " data-off" : ""} style="grid-row:2/span ${shared};--span:${shared}"><span><b>${plan.mode === "relay" ? "One brief, handed down the line." : "The same brief."}</b> ${esc(plan.brief ?? "")}</span></li>` : "") + "</ul>" + (long ? ctrl(v.all ? "less" : "more", fold, `l-more p-more${v.all ? " l-less" : ""}`, `${fold} ${CHEV}`) : "") + `<footer class="p-foot"><span role="status">${esc(note)}</span>${v.canStart && !started && v.asked !== "sent" ? ctrl("start", `Start ${plan.title}`, "c-btn pri", "Start") : ""}</footer></section>`;
 }
+var indexes = new Set(["/", "/work", "/work/board", "/sessions", "/hosts", "/inbox", "/messages", "/chats", "/ops/tail"]);
+function permissionInboxPath(id) {
+	return `/inbox?request=${encodeURIComponent("permission:" + id)}`;
+}
 var rows = [];
 var more = 0;
 var summary = null;
@@ -1265,7 +1273,7 @@ function act(key) {
 	} else if (verb === "start")
 		start(plan);
 	else {
-		const url = verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work") : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});
+		const url = key.startsWith("answer:") ? card.page(permissionInboxPath(id)) : verb !== "open" ? card.page(verb === "answer" ? "/inbox" : "/work") : plan ? card.page(`/work/${encodeURIComponent(id)}`) : workLink(rows.find((e) => e.key === id) ?? {});
 		if (url) {
 			card.linkFallback = null;
 			openCardLink(card, url);

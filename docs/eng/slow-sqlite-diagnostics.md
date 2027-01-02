@@ -7,6 +7,7 @@ to change this threshold; `0` disables instrumentation. Invalid values use the
 100 ms default. Existing processes require a controlled restart to load changes.
 
 Warnings go to the process's existing stderr/log destination, not into SQLite.
+Each one is also a `query` line in the shared [slow event log](slow-events.md).
 They contain a fixed database role, PID, method, elapsed milliseconds, success or
 failure, a truncated SHA-256 fingerprint of the input SQL, and up to four
 repository-relative caller locations when available. No SQL text, parameters,

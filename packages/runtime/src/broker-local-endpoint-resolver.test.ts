@@ -1053,6 +1053,22 @@ describe("BrokerLocalEndpointResolver", () => {
     expect(harness.persistedEndpoints).toEqual([endpoint]);
   });
 
+  test("a cold named wake preserves the introduction only when the same conversation resumes", async () => {
+    const intro = { version: 1, sessionId: "native-1", harness: "claude", via: "claude_stream_json" };
+    for (const externalSessionId of ["native-1", "native-2"]) {
+      const endpoint = testEndpoint({ harness: "claude", transport: "claude_stream_json", metadata: { externalSessionId } });
+      const harness = createResolver({ bindings: { "agent-1": { actor: testActor(), agent: testAgent(), endpoint } } });
+      await harness.runtime.upsertEndpoint({ ...endpoint, state: "offline",
+        metadata: { externalSessionId: "native-1", scoutIntroduction: intro } });
+      const resolved = await harness.resolver.resolveLocalEndpointForInvocation(testInvocation({
+        ensureAwake: true, execution: { session: "new" },
+      }));
+      expect(harness.ensuredBindings).toHaveLength(1);
+      expect(resolved?.metadata?.scoutIntroduction).toEqual(externalSessionId === "native-1" ? intro : undefined);
+      expect(harness.persistedEndpoints.at(-1)).toEqual(resolved);
+    }
+  });
+
   test("spawns an isolated endpoint for an exact runtime instead of reusing a live durable endpoint", async () => {
     const isolatedEndpoint = testEndpoint({
       id: "isolated-endpoint",

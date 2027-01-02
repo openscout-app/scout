@@ -8,6 +8,34 @@ export function encodeSseFrame(eventName: string, payload: unknown, id?: string)
   return Buffer.from(`${id === undefined ? "" : `id: ${id}\n`}event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
 }
 
+/** The two live tail protocols share a 15 second idle beat. Each connection
+ * still owns its payload, backpressure check, access rules and cleanup. */
+export function createSseHeartbeat(every = setInterval, cancel = clearInterval) {
+  const readers = new Set<() => void>();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  return (beat: () => void) => {
+    const run = () => {
+      try { beat(); } catch { stop(); }
+    };
+    function stop() {
+      if (readers.delete(run) && readers.size === 0) {
+        cancel(timer);
+        timer = undefined;
+      }
+    }
+    readers.add(run);
+    if (!timer) {
+      timer = every(() => {
+        for (const reader of [...readers]) if (readers.has(reader)) reader();
+      }, 15_000);
+      timer.unref?.();
+    }
+    return stop;
+  };
+}
+
+export const onTailHeartbeat = createSseHeartbeat();
+
 const jsonBytes = new WeakMap<object, number>();
 
 /**

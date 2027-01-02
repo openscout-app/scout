@@ -35,7 +35,7 @@ describe("parseWaitCommandOptions", () => {
 
 describe("renderWaitCommandResult", () => {
   test("renders completed invocation output", () => {
-    const output = renderWaitCommandResult({
+    const completed: Parameters<typeof renderWaitCommandResult>[0] = {
       input: "ref:abc123",
       found: true,
       timedOut: false,
@@ -62,12 +62,22 @@ describe("renderWaitCommandResult", () => {
       summary: "Review complete.",
       error: null,
       nextAction: null,
-    });
+    };
 
-    expect(output).toContain("Invocation: inv-1");
-    expect(output).toContain("Flight: flt-1");
-    expect(output).toContain("Resolved: ref");
-    expect(output).toContain("Output:\nLooks good.");
+    expect(renderWaitCommandResult(completed)).toBe("Looks good.");
+    const refused = { tool: "Write", reason: "Access denied.", refusedBy: "operator", at: 1, count: 1 };
+    expect(renderWaitCommandResult({
+      ...completed,
+      flight: { ...completed.flight!, metadata: { permissionRefusals: [refused] } },
+    })).toBe("Looks good.\n\nRefused call: Write. Access denied.");
+    for (const patch of [{ timedOut: true }, { error: "no answer" }, { output: "   " }]) {
+      expect(renderWaitCommandResult({ ...completed, ...patch })).toContain("Flight: flt-1");
+    }
+    const failed = renderWaitCommandResult({
+      ...completed, flight: { ...completed.flight!, state: "failed" }, error: "worker exited",
+    });
+    expect(failed).toContain("State: failed");
+    expect(failed).toContain("Error: worker exited");
   });
 });
 
