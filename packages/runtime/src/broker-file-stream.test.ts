@@ -3,7 +3,9 @@ import { createServer } from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createFileStreamHandler } from "./broker-file-stream.js";
+import { conversationFollows, createFileStreamHandler } from "./broker-file-stream.js";
+import { openSpineKernel } from "./spine/index.js";
+import { isLocalSharedConversation } from "./spine/peer-changes.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike, RuntimeRequestTransportContext } from "./portable-types.js";
 import type { TailEvent } from "./tail/types.js";
 
@@ -96,3 +98,75 @@ test("mesh follow binds a live session to its peer, streams edits while pinned a
     await rm(cwd, { recursive: true, force: true });
   }
 }, 7000);
+
+test("followers share an exact conversation read and observe only committed changes to their scope", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "tail-changes-"));
+  const kernel = openSpineKernel({ dbPath: join(cwd, "db.sqlite"), nodeId: "local", heartbeatMs: 0 });
+  const room = { id: "room", kind: "channel", title: "Room", visibility: "private", shareMode: "shared", authorityNodeId: "local" };
+  const post = (id: string, conversationId = room.id) => ({
+    idem: id, op: "message.post" as const, record: {
+      id, conversationId, actorId: "a", originNodeId: "local", class: "agent",
+      body: id, visibility: "private", policy: "durable", createdAt: 1,
+    },
+  });
+  const { writer, reader } = kernel;
+  const first = new AbortController(), second = new AbortController(), other = new AbortController();
+  try {
+    writer.commit({ op: "conversation.put", idem: "open", record: room });
+    writer.commit({ op: "conversation.put", idem: "b", record: { ...room, id: "other" } });
+    const scopes: boolean[] = [];
+    let subscriptions = 0;
+    const follow = conversationFollows({
+      subscribe: changed => {
+        subscriptions++;
+        const stop = writer.subscribeConversationChanges(changed);
+        return () => { subscriptions--; stop(); };
+      },
+      read(id, remote) {
+        scopes.push(remote);
+        const row = reader.get("conversation", id).record;
+        if (remote && !isLocalSharedConversation(row, "local")) return;
+        return [];
+      },
+    });
+    const received: string[] = [];
+    follow(room.id, "peer", first.signal, rows => received.push(rows ? "one" : "lost"));
+    follow(room.id, "peer", second.signal, rows => received.push(rows ? "two" : "revoked"));
+    follow(room.id, undefined, other.signal, () => received.push("local"));
+    // A write in the gap before the opening read joins it.
+    writer.commit(post("m1"));
+    await Promise.resolve();
+    expect(subscriptions).toBe(2);
+    expect(scopes).toEqual([true, false]);
+    expect(received).toEqual(["one", "two", "local"]);
+    expect(writer.commit(post("m1")).replayed).toBeTrue();
+    writer.commit(post("another", "other"));
+    expect(() => writer.commitBatch([post("rollback")], {
+      beforeCommitInTx() { throw Error("undo"); },
+    })).toThrow("undo");
+    await Promise.resolve();
+    expect(scopes).toHaveLength(2);
+    writer.commitBatch([post("m2"), post("m3")]);
+    writer.commit(post("m4"));
+    await Promise.resolve();
+    expect(scopes).toEqual([true, false, true, false]);
+    expect(received.slice(3)).toEqual(["one", "two", "local"]);
+    first.abort();
+    writer.commit(post("m5"));
+    writer.commit({ op: "conversation.put", idem: "private", record: { ...room, shareMode: "local" } });
+    await Promise.resolve();
+    expect(received.slice(6)).toEqual(["revoked", "local"]);
+    expect(subscriptions).toBe(1);
+    writer.commit(post("m6"));
+    other.abort();
+    await Promise.resolve();
+    expect(subscriptions).toBe(0);
+    expect(scopes).toHaveLength(6);
+  } finally {
+    first.abort();
+    second.abort();
+    other.abort();
+    kernel.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

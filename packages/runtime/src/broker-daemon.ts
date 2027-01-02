@@ -9177,13 +9177,17 @@ const routeRequest = createBrokerHttpRouter({
         method: "POST", signal, redirect: "error", headers: { "content-type": "application/json" }, body,
       });
     },
-    messages: async (conversationId, remote) => {
-      const visible = () => !remote || isLocalSharedConversation(
-        spineBridge.kernel.reader.get("conversation", conversationId).record, nodeId);
-      if (!visible()) return;
-      const rows = await brokerService.readMessages?.({ conversationId, limit: 6, since: Date.now() - 172800000 });
-      if (!visible()) return;
-      return rows?.filter(row => !remote || row.originNodeId === nodeId);
+    conversations: {
+      subscribe: changed => spineBridge.kernel.writer.subscribeConversationChanges(changed),
+      read: (conversationId, remote) => {
+        if (remote && !isLocalSharedConversation(
+          spineBridge.kernel.reader.get("conversation", conversationId).record, nodeId)) return;
+        // The viewer selected one exact conversation. Do not merge aliases
+        // or scan the runtime roster. Keep its existing two-day preview.
+        const since = Date.now() - 2 * 24 * 60 * 60 * 1000;
+        const rows = journal.listMessages({ conversationId, limit: 6, since });
+        return rows.filter(row => !remote || row.originNodeId === nodeId);
+      },
     },
   }),
   meshPeerLinks: {

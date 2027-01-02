@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { open, realpath, lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { savedFileChanges } from "./saved-file-changes.js";
 import { promisify } from "node:util";
 import type { TailEvent } from "./types.js";
 
@@ -125,7 +125,7 @@ export class SessionFiles {
       end: line(raw.endLine ?? input.endLine), preview: path ? preview.slice(0, 4096) : undefined };
   }
 
-  async *watch(path: string, signal: AbortSignal, interval = 500) {
+  async *watch(path: string, signal: AbortSignal) {
     if (!this.files.has(path)) throw Error("File was not observed in this session");
     const root = await realpath(this.root);
     if (root === "/" || root === homedir() || (await lstat(resolve(this.root))).isSymbolicLink()) {
@@ -133,7 +133,7 @@ export class SessionFiles {
     }
     const file = resolve(root, path);
     let version = "", first = true, missing = false;
-    while (!signal.aborted) {
+    for await (const _ of savedFileChanges(root, path, signal)) {
       try {
         const result = await readVersion(file, version);
         if (result && !signal.aborted) {
@@ -150,7 +150,6 @@ export class SessionFiles {
         version = "";
         missing = true;
       }
-      if (!signal.aborted) await sleep(interval, undefined, { signal }).catch(() => {});
     }
   }
 }
