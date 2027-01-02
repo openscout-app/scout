@@ -1,3 +1,4 @@
+import { workerRouteFormatter, workStartRefusal } from "../../lib/work-route.ts";
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { formatPlanMachines } from "../../lib/machine-context.ts";
 import { SCOUT_INCLUDE_HEADER, parseRunContractInput, type ObservedSessionRadarRow } from "@openscout/protocol";
@@ -1735,7 +1736,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         brief: z.string().min(1).describe("Task brief."),
         title: z.string().min(1).optional().describe("Concise title."),
         mode: z.enum(WORK_PLAN_MODES).optional().describe("panel (default) | relay | bakeoff | pool | sweep."),
-        workers: z.array(z.string().min(1)).optional().describe("Worker specs (roles, harnesses, profiles, RuntimeSpecs, or @host)."),
+        workers: z.array(z.string().min(1)).optional().describe("Worker specs (roles, harnesses, profiles, model names, RuntimeSpecs, or @host)."),
         synthesize: z.union([z.string().min(1), z.literal(false)]).optional().describe("Synthesizer/judge target, or false to disable."),
         items: z.array(z.string().min(1)).optional().describe("Work items (pool mode)."),
         minCompleted: z.number().int().min(1).optional().describe("Minimum non-optional completions. Pool defaults to all, panel/bakeoff to one."),
@@ -1808,6 +1809,9 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
             headers: { [SCOUT_INCLUDE_HEADER]: "machine" },
             body: spec,
             signal: AbortSignal.timeout(30_000),
+          }).catch((error: unknown) => {
+            const refusal = workStartRefusal(error);
+            throw refusal ? new Error(refusal) : error;
           });
       const firstFlightId = result.workers.find((w) => w.flightId)?.flightId ?? null;
       const structuredContent = {
@@ -1815,11 +1819,13 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         flightId: firstFlightId,
         workUrl: result.followUrl,
       };
-      const workerLines = result.workers.map((w, i) =>
+      const routeLines = workerRouteFormatter();
+      const workerLines = result.workers.flatMap((w, i) => [
         `  ${i + 1}. ${w.label}${w.flightId ? ` (${w.flightId})` : ""} — ${w.state}`,
-      );
+        ...routeLines(w),
+      ]);
       if (result.synthesizer) {
-        workerLines.push(`  -> ${result.synthesizer.label} — ${result.synthesizer.state}`);
+        workerLines.push(`  -> ${result.synthesizer.label} — ${result.synthesizer.state}`, ...routeLines(result.synthesizer));
       }
       const text = [
         `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind} · ${result.state})`,

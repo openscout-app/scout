@@ -59,6 +59,12 @@ export const PROFILE_DEFAULT_HARNESS: Readonly<Record<string, string>> = {
   oc: "opencode",
 };
 
+/** The harness whose model family names (`sonnet`) launch the newest model of that family. */
+export const MODEL_FAMILY_ALIAS_HARNESS: CodingAgentHarness = "claude";
+
+/** Harnesses that name the paying provider at the start of a model id. */
+export const PROVIDER_IN_MODEL_ID_HARNESSES: ReadonlySet<string> = new Set<CodingAgentHarness>(["opencode", "pi"]);
+
 export type CodingAgentHostSignalDescriptor = {
   harness: CodingAgentHarness;
   signal: string;
