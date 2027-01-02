@@ -91,7 +91,7 @@ function table(value: unknown): Record<string, unknown> | null {
  * delegates to it outright otherwise so the managed-runtime exclusion stays
  * single-sourced.
  */
-function codexConfigDirectory(
+export function codexConfigDirectory(
   env: NodeJS.ProcessEnv,
   home: string,
   bagProvided: boolean,

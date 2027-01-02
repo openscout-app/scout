@@ -393,6 +393,7 @@ import {
   writeMeshApprovalsConfig,
 } from "./mesh-approvals.js";
 import { normalizeCodexAppServerLaunchArgs } from "./codex-app-server.js";
+import { readHarnessAccounts } from "./harness-accounts.js";
 import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, lastDependencyLinkReport, recordDependencyLinkReport, runtimeCheckoutRoot } from "./dependency-links.js";
 import { createFileStreamHandler } from "./broker-file-stream.js";
 import { isLocalSharedConversation } from "./spine/peer-changes.js";
@@ -8820,6 +8821,7 @@ workOrchestrator = routeAliasDatabase
       ...(rolePasses?.watch ? { watch: rolePasses.watch } : {}),
       getWorkItem: (workId) => runtime.collaborationRecord(workId),
       runtimeCatalog: () => runtimeCatalogService.current(),
+      readHarnessAccounts: () => readHarnessAccounts(),
       getFlight: (flightId) => {
         const found = journal.getFlight(flightId) ?? runtime.flight(flightId);
         if (!found) return undefined;
@@ -8837,7 +8839,7 @@ workOrchestrator = routeAliasDatabase
       },
       resolveCrewRole: async (role, projectPath) => {
         const resolved = await resolveCrewRoleForAsk(role, { projectRoot: projectPath });
-        if (!resolved.ok) return null;
+        if (!resolved.ok) return resolved.code === "role_unavailable" ? { unavailable: resolved.error } : null;
         return {
           role: resolved.role,
           harness: resolved.selectedSpec.harness,

@@ -47,6 +47,15 @@ import { PROFILE_DEFAULT_HARNESS } from "./harness-adapter/coding-agent-descript
 import type { DesignSweepParams } from "./vercel-board/design-sweep.js";
 import type { WorkRunStore, WorkRunRecord, WorkRunState } from "./work-evidence.js";
 import type { WatchService } from "./watch-service.js";
+import type { HarnessAccounts } from "./harness-accounts.js";
+import {
+  describeWorkerRoute,
+  describeWorkModelCandidates,
+  resolveWorkModelName,
+  unconfirmedRouteWarnings,
+  workerAnswer,
+  type WorkRouteFacts,
+} from "./work-worker-routes.js";
 
 const WORK_PLAN_LIFECYCLE_PREFIX = "scout.work.";
 
@@ -125,11 +134,16 @@ export interface BrokerWorkOrchestratorDeps {
   getWorkItem?: (workId: string) => CollaborationRecord | undefined;
   getFlight?: (flightId: string) => FlightRecord | undefined;
   readFlightReply?: (flight: FlightRecord, invocation?: InvocationRequest) => Promise<string | null> | string | null;
-  resolveCrewRole?: (role: string, projectPath: string) => Promise<WorkOrchestratorCrewResolution | null>;
+  /** Null when no such role is configured. `unavailable` says why a configured role cannot run now. */
+  resolveCrewRole?: (
+    role: string, projectPath: string,
+  ) => Promise<WorkOrchestratorCrewResolution | { unavailable: string } | null>;
   listConfiguredCrewRoles?: (projectPath: string) => Promise<WorkOrchestratorCrewResolution[]>;
   listReadyHarnesses?: (projectPath: string) => Promise<string[]>;
   /** The catalog dispatch resolves model aliases with. */
   runtimeCatalog?: () => ScoutOwnedRuntimeCatalog | undefined;
+  /** The accounts behind this host's harnesses, and the models each one lists. */
+  readHarnessAccounts?: () => Promise<HarnessAccounts>;
   prepareWorkerWorktree?: (input: PrepareWorkPlanWorktreeInput) => Promise<PreparedWorkPlanWorktree>;
   /** Resolves and attaches a plan's watcher. */
   watch?: Pick<WatchService, "bind" | "attachBound">;
@@ -699,7 +713,7 @@ function nextAttempt(prior: WorkPlanResolvedWorker, at: number) {
   return {
     workId: null, invocationId: null, flightId: null,
     state: "planned" as const,
-    summary: null, output: null, error: null, startedAt: null, completedAt: null,
+    summary: null, output: null, error: null, startedAt: null, completedAt: null, answered: null,
     attempt: (prior.attempt ?? 0) + 1,
     reassignedFrom: {
       label: prior.label,
@@ -821,9 +835,32 @@ export class BrokerWorkOrchestrator {
     }
   }
 
+  /** A failed account read leaves every route unverified. It never stops a plan. */
+  private async routeFacts(): Promise<WorkRouteFacts> {
+    const accounts = (await this.deps.readHarnessAccounts?.().catch(() => undefined)) ?? {};
+    return { catalog: this.deps.runtimeCatalog?.(), accounts };
+  }
+
+  /** A bare name that is no role, profile or harness: one known model, or an error that lists the choices. */
+  private workerForModelName(name: string, facts: WorkRouteFacts): { harness: string; model: string } {
+    const resolution = resolveWorkModelName(name, facts);
+    if (resolution.kind === "match") return resolution.candidate;
+    const choices = resolution.candidates.length ? `\n${describeWorkModelCandidates(resolution.candidates, facts)}` : "";
+    if (resolution.kind === "ambiguous") {
+      throw makeHttpError(400, `"${name}" matches ${resolution.candidates.length} models. Name one of these workers:${choices}`, "ambiguous_model_name");
+    }
+    throw makeHttpError(
+      400,
+      `"${name}" is not a crew role, profile, harness or model Scout knows. Bind a role with "scout crew set ${name} <runtime>", or pass a harness, profile or <harness>/<model> (e.g. codex, claude, opus).`
+        + (choices && ` Models with a similar name:${choices}`),
+      "unknown_crew_role",
+    );
+  }
+
   private async resolveSingleWorker(
     rawToken: string,
     options: {
+      facts: WorkRouteFacts;
       index: number;
       stageRole: "worker" | "synthesizer" | "stage";
       stageIndex: number;
@@ -839,14 +876,8 @@ export class BrokerWorkOrchestrator {
 
     if (parsed.kind === "role" && parsed.role) {
       const crew = await this.deps.resolveCrewRole?.(parsed.role, options.projectPath);
-      if (!crew) {
-        throw makeHttpError(
-          400,
-          `Crew role "${parsed.role}" is not configured. Bind it with "scout crew set ${parsed.role} <runtime>" or pass a harness/profile (e.g. codex, claude, opus).`,
-          "unknown_crew_role",
-        );
-      }
-      return {
+      if (crew && "unavailable" in crew) throw makeHttpError(400, crew.unavailable, "crew_role_unavailable");
+      if (crew) return {
         index: options.index,
         label: workerLabelFor(parsed, { role: crew.role, harness: crew.harness, model: crew.model }),
         raw: parsed.raw,
@@ -866,6 +897,7 @@ export class BrokerWorkOrchestrator {
         flightId: null,
         state: "planned",
       };
+      parsed = { ...parsed, kind: "runtime", ...this.workerForModelName(parsed.role, options.facts) };
     }
 
     if (parsed.kind === "profile") {
@@ -1238,6 +1270,17 @@ export class BrokerWorkOrchestrator {
     return null;
   }
 
+  private withRoute(worker: WorkPlanResolvedWorker, facts: WorkRouteFacts): WorkPlanResolvedWorker {
+    return { ...worker, route: describeWorkerRoute(worker, facts) };
+  }
+
+  /** A harness can report its model just after the flight completes, so one run's detail looks again. */
+  private readonly withLateAnswer = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
+    if (worker.state !== "completed" || worker.answered?.model || !worker.flightId) return worker;
+    const answered = workerAnswer(this.deps.getFlight?.(worker.flightId));
+    return answered ? { ...worker, answered } : worker;
+  };
+
   /** Name what a worker runs, on a response only: a persisted model would override the profile at dispatch. */
   private readonly withRuntime = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
     const { harness, model } = resolveLaunchRuntime(worker, this.deps.runtimeCatalog?.());
@@ -1261,6 +1304,7 @@ export class BrokerWorkOrchestrator {
         error: live.error ?? worker.error ?? null,
         startedAt: live.startedAt ?? worker.startedAt ?? null,
         completedAt: live.completedAt ?? worker.completedAt ?? null,
+        answered: workerAnswer(live) ?? worker.answered ?? null,
       };
     };
 
@@ -1924,6 +1968,7 @@ export class BrokerWorkOrchestrator {
       }
 
       const warnings: string[] = [];
+      const facts = await this.routeFacts();
       const explicitTokens = (spec.workers ?? []).map((w) => w.trim()).filter(Boolean);
       let workers: WorkPlanResolvedWorker[] = [];
       let synthesizer: WorkPlanResolvedWorker | null = null;
@@ -1944,6 +1989,7 @@ export class BrokerWorkOrchestrator {
         if (explicitTokens.length > 0) {
           for (let i = 0; i < explicitTokens.length; i += 1) {
             templates.push(await this.resolveSingleWorker(explicitTokens[i]!, {
+              facts,
               index: i,
               stageRole: "worker",
               stageIndex: 0,
@@ -1972,6 +2018,7 @@ export class BrokerWorkOrchestrator {
         });
         if (typeof spec.synthesize === "string" && spec.synthesize.trim()) {
           synthesizer = await this.resolveSingleWorker(spec.synthesize.trim(), {
+            facts,
             index: workers.length,
             stageRole: "synthesizer",
             stageIndex: 1,
@@ -1982,6 +2029,7 @@ export class BrokerWorkOrchestrator {
         const stageRole = mode === "relay" ? "stage" : "worker";
         for (let i = 0; i < explicitTokens.length; i += 1) {
           workers.push(await this.resolveSingleWorker(explicitTokens[i]!, {
+            facts,
             index: i,
             stageRole,
             stageIndex: mode === "relay" ? i : 0,
@@ -1990,6 +2038,7 @@ export class BrokerWorkOrchestrator {
         }
         if ((mode === "panel" || mode === "bakeoff") && typeof spec.synthesize === "string" && spec.synthesize.trim()) {
           synthesizer = await this.resolveSingleWorker(spec.synthesize.trim(), {
+            facts,
             index: workers.length,
             stageRole: "synthesizer",
             stageIndex: 1,
@@ -2004,6 +2053,7 @@ export class BrokerWorkOrchestrator {
             synthesizer = null;
           } else if (typeof spec.synthesize === "string" && spec.synthesize.trim()) {
             synthesizer = await this.resolveSingleWorker(spec.synthesize.trim(), {
+              facts,
               index: workers.length,
               stageRole: "synthesizer",
               stageIndex: 1,
@@ -2031,6 +2081,10 @@ export class BrokerWorkOrchestrator {
           );
         }
       }
+
+      workers = workers.map((worker) => this.withRoute(worker, facts));
+      synthesizer = synthesizer && this.withRoute(synthesizer, facts);
+      warnings.push(...unconfirmedRouteWarnings(synthesizer ? [...workers, synthesizer] : workers));
 
       const coverage = coverageOf(mode, workers, { minCompleted: spec.minCompleted, optionalIndices: spec.optionalIndices });
       if (coverage && (coverage.optionalIndices.some((i) => i >= workers.length)
@@ -2256,7 +2310,12 @@ export class BrokerWorkOrchestrator {
   detail(id: string): WorkRunSummary | null {
     const hit = this.findRunByIdOrWorkId(id);
     if (hit) {
-      return this.toSummary(hit.run, hit.params);
+      const summary = this.toSummary(hit.run, hit.params);
+      return {
+        ...summary,
+        workers: summary.workers.map(this.withLateAnswer),
+        synthesizer: summary.synthesizer && this.withLateAnswer(summary.synthesizer),
+      };
     }
     if (this.deps.workSweeps) {
       const directSweep = this.deps.workSweeps.detail(id)
@@ -2658,12 +2717,14 @@ export class BrokerWorkOrchestrator {
     // Resolve outside the lock: crew roles can take a moment to resolve.
     let resolved: WorkPlanResolvedWorker;
     if (token) {
-      resolved = await this.resolveSingleWorker(token, {
+      const facts = await this.routeFacts();
+      resolved = this.withRoute(await this.resolveSingleWorker(token, {
+        facts,
         index: 0,
         stageRole: "worker",
         stageIndex: 0,
         projectPath: initialParams.projectPath,
-      });
+      }), facts);
     } else {
       const template = initialParams.workers[initialParams.workers.length - 1];
       if (!template) throw makeHttpError(400, "worker is required.", "missing_worker");
@@ -2706,6 +2767,7 @@ export class BrokerWorkOrchestrator {
         error: null,
         startedAt: null,
         completedAt: null,
+        answered: null,
         addedAt: this.now(),
         attempt: 0,
         reassignedFrom: null,
@@ -2837,12 +2899,14 @@ export class BrokerWorkOrchestrator {
     if (!current || !Number.isSafeInteger(index)) {
       throw makeHttpError(404, `No member ${index} in this run.`, "work_member_not_found");
     }
-    const resolved = await this.resolveSingleWorker(token, {
+    const facts = await this.routeFacts();
+    const resolved = this.withRoute(await this.resolveSingleWorker(token, {
+      facts,
       index,
       stageRole: current.stageRole === "item" || current.stageRole === "page" ? "worker" : current.stageRole,
       stageIndex: current.stageIndex,
       projectPath: initialParams.projectPath,
-    });
+    }), facts);
 
     const cancelledFlightIds = await this.withRunLock(runId, async () => {
       const fresh = this.deps.runs.getRun(runId);
@@ -3025,6 +3089,7 @@ export class BrokerWorkOrchestrator {
         output: replyText ?? worker.output ?? null,
         error: live.error ?? (phase === "failed" ? (live.summary ?? "Worker flight failed.") : null),
         completedAt: live.completedAt ?? this.now(),
+        answered: workerAnswer(live),
       };
     };
 
@@ -3446,6 +3511,7 @@ export class BrokerWorkOrchestrator {
         output: replyText ?? worker.output ?? null,
         error: flight.error ?? (phase === "failed" ? (flight.summary ?? "Worker flight failed.") : null),
         completedAt,
+        answered: workerAnswer(flight),
       });
 
       if (params.mode === "panel" || params.mode === "bakeoff" || params.mode === "pool") {
