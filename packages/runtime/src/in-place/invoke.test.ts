@@ -151,9 +151,13 @@ describe("inPlaceSessionForEndpoint", () => {
 
 describe("invokeSessionInPlace", () => {
   test("an idle session takes the ask at once and its transcript answer is the reply", async () => {
-    const session = harness({ probes: [live("idle")], replies: [{ state: "pending", accepted: true }, { state: "answered", text: "It passes." }] });
+    const session = harness({
+      probes: [live("idle")],
+      input: { prompt: via => `the ask via ${via}\n\nScout task inv-1` },
+      replies: [{ state: "pending", accepted: true }, { state: "answered", text: "It passes." }],
+    });
     expect(await session.run()).toEqual({ output: "It passes.", delivery: { ...TERMINAL_RECEIPT, heldMs: 0, replySource: "transcript" } });
-    expect(session.typed).toEqual(["the ask\n\nScout task inv-1"]);
+    expect(session.typed).toEqual(["the ask via herdr\n\nScout task inv-1"]);
     expect(session.progress).toEqual(["Delivered to app:0199aaaa in Herdr work · w1:p2. Waiting for its reply."]);
   });
 
@@ -161,7 +165,7 @@ describe("invokeSessionInPlace", () => {
     const place = { via: "claude-attach", location: "Claude background job abcdef01" } as const;
     const session = harness({
       probes: [{ live: true, ...place, activity: "idle" }],
-      input: { backgroundPrompt: "Short task inv-1" },
+      input: { prompt: via => via === "claude-attach" ? "Short task inv-1" : "Long task inv-1" },
       deliveries: [{ ok: true, ...place }], replies: [{ state: "answered", text: "done" }],
     });
     expect(await session.run()).toMatchObject({ output: "done", delivery: { method: "claude-attach", replySource: "transcript" } });

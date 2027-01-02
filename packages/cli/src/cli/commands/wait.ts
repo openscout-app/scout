@@ -25,7 +25,7 @@ import {
   formatTargetHarnessError,
   type ScoutErrorOrigin,
 } from "../../lib/core/broker/broker-capability.ts";
-import { refusalDetailLines, waitingDetailLines, waitingNextStep } from "../../lib/waiting-guidance.ts";
+import { completedWaitAnswer, refusalDetailLines, waitingDetailLines, waitingNextStep } from "../../lib/waiting-guidance.ts";
 import { waitForWorkRun } from "./work.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
@@ -61,7 +61,7 @@ export function renderWaitCommandHelp(): string {
     "The ref stays good for the whole ask. If the ask moves to another flight, the wait follows it there.",
     "The timeout is only your wait budget. It does not cancel or fail the underlying work.",
     "If still pending, wait on the same ref again or run scout status <ref> --json; do not submit a duplicate ask.",
-    "Inspect the returned terminal state, output, and error before reporting completion.",
+    "A completed wait prints the answer. Use --json for the full receipt, state and routing details.",
     "",
     "Remote A2A: use <taskId> or a2a:<taskId> with OPENSCOUT_A2A_TOKEN + OPENSCOUT_A2A_TOKEN_ORIGIN or OPENSCOUT_A2A_ISSUER.",
     "Examples:",
@@ -274,6 +274,9 @@ export function renderWaitCommandResult(result: ScoutWaitCommandResult): string 
   if (!result.found || !result.resolution) {
     return `Wait ref ${result.input} was not found.`;
   }
+
+  const answer = completedWaitAnswer(result);
+  if (answer) return answer;
 
   const lines = [
     `Invocation: ${result.invocationId}`,

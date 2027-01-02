@@ -23,6 +23,7 @@ import {
   isAntigravityHarness,
   isCardlessSessionSpawnTransport,
 } from "./harness-adapter/runtime-descriptors.js";
+import { preserveSessionIntroduction } from "./local-agents/agent-records.js";
 import { findLiveClaudeSession } from "./claude-session-records.js";
 import type { antigravitySessionLockOwner } from "./harness-adapter/antigravity-app-socket.js";
 import { sessionObservationMetadata, type LocalEndpointSessionObservation } from "./session-observation.js";
@@ -460,7 +461,7 @@ export async function wakeLocalHarnessSession(
   };
   try {
     const actor = buildCardlessSessionActor(cardlessInput);
-    const endpoint = buildCardlessSessionEndpoint(cardlessInput);
+    const endpoint = preserveSessionIntroduction(existing, buildCardlessSessionEndpoint(cardlessInput));
     if (session.codexBackgroundHome) {
       endpoint.metadata = { ...endpoint.metadata, codexBackgroundHome: session.codexBackgroundHome };
     }
@@ -571,7 +572,7 @@ async function forkLiveClaudeSession(
   };
   try {
     const actor = buildCardlessSessionActor(cardlessInput);
-    const built = buildCardlessSessionEndpoint(cardlessInput);
+    const built = preserveSessionIntroduction(prior, buildCardlessSessionEndpoint(cardlessInput));
     const endpoint: AgentEndpoint = {
       ...built,
       metadata: {

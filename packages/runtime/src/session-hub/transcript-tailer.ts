@@ -18,6 +18,8 @@ export interface TranscriptTailOptions {
   projectRoot?: string;
   now?: () => number;
   maxReadBytes?: number;
+  /** Inspect redacted words and the redacted turn before harness markup was removed. */
+  projectUserText?: (text: string, original: string) => string | null;
   /** A single-session grant must not follow rotation or rewind on truncation. */
   pinned?: { dev: number; ino: number; startOffset: number };
 }
@@ -55,8 +57,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function truncateText(text: string, maxChars: number): string {
-  const safe = redactHookText(text);
+function truncateText(
+  text: string, maxChars: number, project?: TranscriptTailOptions["projectUserText"], original = text,
+): string {
+  const redacted = redactHookText(text);
+  const safe = project ? project(redacted, original === text ? redacted : redactHookText(original)) ?? "" : redacted;
   return safe.length > maxChars ? `${safe.slice(0, maxChars - 1)}…` : safe;
 }
 
@@ -255,7 +260,7 @@ function parseClaudeLine(
         kind: "turn.user",
         turnId,
         payload: {
-          text: truncateText(text, MAX_TEXT_CHARS),
+          text: truncateText(text, MAX_TEXT_CHARS, options.projectUserText, raw),
           ...(gitBranch ? { gitBranch } : {}),
         },
         at,
@@ -363,7 +368,7 @@ function parseCodexLine(
             eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
             kind: "turn.user",
             turnId,
-            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
+            payload: { text: truncateText(operatorText, MAX_TEXT_CHARS, options.projectUserText, raw) },
             at,
           });
         }
@@ -438,7 +443,7 @@ function parseCodexLine(
           eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
           kind: "turn.user",
           turnId,
-          payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
+          payload: { text: truncateText(operatorText, MAX_TEXT_CHARS, options.projectUserText, payload.message) },
           at,
         });
       }

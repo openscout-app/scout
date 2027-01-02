@@ -749,9 +749,16 @@ export async function runAskWithOptions(
         wait: inlineResult.wait,
       }),
     },
-    (value) => [value.output,
-      value.receipt.workPageUnavailable ? "Work was recorded, but its page is unavailable on this broker." : null,
-      value.links.work ? `Follow the task: ${value.links.work}` : null].filter(Boolean).join("\n"),
+    (value) => {
+      if (value.receipt.ok && value.wait.status === "completed" && value.output.trim() && !value.receipt.workPageUnavailable) {
+        return value.output;
+      }
+      return [
+        value.output,
+        value.receipt.workPageUnavailable ? "Work was recorded, but its page is unavailable on this broker." : null,
+        value.links.work ? `Follow the task: ${value.links.work}` : null,
+      ].filter(Boolean).join("\n");
+    },
   );
   if (!finalReceipt.ok) {
     process.exitCode = 1;
