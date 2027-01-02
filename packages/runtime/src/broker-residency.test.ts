@@ -265,12 +265,13 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
       updatedAt,
       acceptanceState: "none",
       state,
-      ...(ownerId ? { ownerId } : state === "working" ? { ownerId: "agent-hot" } : {}),
+      ...(ownerId ? { ownerId } : {}),
       ...(metadata ? { metadata } : {}),
     });
 
     await store.commitEntries([
       { kind: "agent.upsert", agent: makeAgent("agent-hot", recentAt) },
+      { kind: "agent.upsert", agent: makeAgent("agent-working", coldAt) },
       { kind: "agent.upsert", agent: makeAgent("agent-cold", coldAt) },
       { kind: "agent.upsert", agent: makeAgent("agent-warm-review", coldAt) },
       {
@@ -284,6 +285,13 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
         kind: "agent.endpoint.upsert",
         endpoint: {
           id: "ep-hot-stale-sibling", agentId: "agent-hot", state: "idle", nodeId: "node",
+          harness: "codex", transport: "tmux", metadata: { lastSeenAt: coldAt },
+        },
+      },
+      {
+        kind: "agent.endpoint.upsert",
+        endpoint: {
+          id: "ep-working-stale", agentId: "agent-working", state: "idle", nodeId: "node",
           harness: "codex", transport: "tmux", metadata: { lastSeenAt: coldAt },
         },
       },
@@ -351,7 +359,7 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
         },
       },
       { kind: "agent.upsert", agent: makeAgent("agent-dormant-review", coldAt) },
-      { kind: "collaboration.record", record: makeWork("work-working-old", "working", coldAt) },
+      { kind: "collaboration.record", record: makeWork("work-working-old", "working", coldAt, undefined, "agent-working") },
       { kind: "collaboration.record", record: makeWork("work-review-warm", "review", warmAt, undefined, "agent-warm-review") },
       { kind: "collaboration.record", record: makeWork("work-review-cold", "review", coldAt) },
       { kind: "collaboration.record", record: makeWork("work-dormant-cold", "review", coldAt, { dormantAt: coldAt }, "agent-dormant-review") },
@@ -396,13 +404,16 @@ test("two-tier 24h/72h recency constants cool old records and fetch cold history
 
     // Hot (<= 24h) agents, endpoints, conversations (including old ones with recent lastMessageAt),
     // and terminal flights/invocations (aged by completion time) stay hot in RAM.
-    // Ordinary sibling endpoints age independently of their hot agent (ep-hot-stale-sibling stays cold).
+    // Ordinary sibling endpoints age independently of their hot agent (ep-hot-stale-sibling stays cold),
+    // while mandatory live participants (agent-working owning work-working-old) keep their active-field endpoints hot.
     // Warm-window review participants are pinned hot while dormant/cold agents stay out of hot RAM.
     expect(residentRows(view.agents).map(a => a.id)).toContain("agent-hot");
+    expect(residentRows(view.agents).map(a => a.id)).toContain("agent-working");
     expect(residentRows(view.agents).map(a => a.id)).toContain("agent-warm-review");
     expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-cold");
     expect(residentRows(view.agents).map(a => a.id)).not.toContain("agent-dormant-review");
     expect(residentRows(view.endpoints).map(e => e.id)).toContain("ep-hot");
+    expect(residentRows(view.endpoints).map(e => e.id)).toContain("ep-working-stale");
     expect(residentRows(view.endpoints).map(e => e.id)).not.toContain("ep-hot-stale-sibling");
     expect(residentRows(view.endpoints).map(e => e.id)).not.toContain("ep-cold");
     expect(residentRows(view.conversations).map(c => c.id)).toContain("conv-hot");
@@ -510,6 +521,14 @@ test("BrokerBoardService reads cold closed cards with parent context, preserves 
       { kind: "collaboration.record", record: workItem("work-dormant-child", "review", closed10dAt, { parentId: "work-open", metadata: { dormantAt: closed10dAt } }) },
       { kind: "collaboration.record", record: workItem("work-cold-parent", "done", closed10dAt) },
       { kind: "collaboration.record", record: workItem("work-closed-48h", "done", closed48hAt, { parentId: "work-cold-parent" }) },
+      { kind: "collaboration.record", record: workItem("work-closed-49h", "done", closed48hAt - hour) },
+      { kind: "collaboration.record", record: workItem("work-closed-50h", "done", closed48hAt - 2 * hour) },
+      {
+        kind: "collaboration.record",
+        record: workItem("work-other-lifecycle-done", "done", closed48hAt + 1000, {
+          metadata: { workLifecycleId: "scout.dev-review" },
+        }),
+      },
       { kind: "collaboration.record", record: workItem("work-closed-10d", "done", closed10dAt) },
     ]);
 
@@ -520,6 +539,8 @@ test("BrokerBoardService reads cold closed cards with parent context, preserves 
     expect(runtime.peek().collaborationRecords["work-open"]).toBeDefined();
     expect(runtime.peek().collaborationRecords["work-dormant-child"]).toBeDefined();
     expect(runtime.peek().collaborationRecords["work-closed-48h"]).toBeUndefined();
+    expect(runtime.peek().collaborationRecords["work-closed-49h"]).toBeUndefined();
+    expect(runtime.peek().collaborationRecords["work-closed-50h"]).toBeUndefined();
     expect(runtime.peek().collaborationRecords["work-cold-parent"]).toBeUndefined();
     expect(runtime.peek().collaborationRecords["work-closed-10d"]).toBeUndefined();
 
@@ -532,30 +553,7 @@ test("BrokerBoardService reads cold closed cards with parent context, preserves 
       childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(r => r.parentId === recordId),
       listWorkItems: () => Object.values(runtime.peek().collaborationRecords)
         .filter((r): r is WorkItemRecord => r.kind === "work_item"),
-      listClosedWorkItemsSince: (sinceMs) => {
-        const out: WorkItemRecord[] = [];
-        for (const state of ["done", "cancelled"] as const) {
-          let afterUpdatedAt: number | undefined;
-          let afterId: string | undefined;
-          while (true) {
-            const page = store.listCollaborationRecords({
-              kind: "work_item",
-              state,
-              orderByUpdatedAt: true,
-              updatedAfter: sinceMs,
-              ...(afterUpdatedAt !== undefined && afterId !== undefined ? { afterUpdatedAt, afterId } : {}),
-              limit: 2, // exercise keyset pagination across pages
-            });
-            if (page.length === 0) break;
-            for (const record of page) if (record.kind === "work_item") out.push(record);
-            if (page.length < 2) break;
-            const last = page[page.length - 1]!;
-            afterUpdatedAt = last.updatedAt;
-            afterId = last.id;
-          }
-        }
-        return out;
-      },
+      queryClosedWork: query => store.queryBoardClosedWork(query),
       durableWorkItem: workId => store.getCollaborationRecord(workId),
       durableWorkItems: workIds => store.getWorkItems(workIds),
       createId: prefix => `${prefix}-test`,
@@ -576,11 +574,43 @@ test("BrokerBoardService reads cold closed cards with parent context, preserves 
     const ids = board.cards.map(card => card.workId);
     expect(ids).toContain("work-open");
     expect(ids).toContain("work-closed-48h");
+    expect(ids).toContain("work-closed-49h");
+    expect(ids).toContain("work-closed-50h");
+    expect(ids).not.toContain("work-other-lifecycle-done");
     expect(ids).not.toContain("work-closed-10d");
     expect(ids).not.toContain("work-dormant-child");
     const coldCard = board.cards.find(card => card.workId === "work-closed-48h");
     expect(coldCard?.title).toBe("Card work-closed-48h");
     expect(coldCard?.parentTitle).toBe("Card work-cold-parent");
+
+    // Keyset pagination (perColumn=1) walks all 3 cold done cards across 3 pages with authoritative counts,
+    // without another lifecycle's closed card consuming budget or skewing counts.
+    const page1 = boards.read("default", { perColumn: 1 });
+    expect(page1.page?.columnCounts.done).toBe(3);
+    expect(page1.page?.totalCount).toBe(4);
+    expect(page1.cards.filter(c => c.column === "done").map(c => c.workId)).toEqual(["work-closed-48h"]);
+    expect(page1.page?.nextByColumn.done).toBeTruthy();
+
+    const page2 = boards.read("default", { column: "done", perColumn: 1, cursor: page1.page!.nextByColumn.done! });
+    expect(page2.cards.map(c => c.workId)).toEqual(["work-closed-49h"]);
+    expect(page2.page?.columnCounts.done).toBe(3);
+    expect(page2.page?.nextByColumn.done).toBeTruthy();
+
+    const page3 = boards.read("default", { column: "done", perColumn: 1, cursor: page2.page!.nextByColumn.done! });
+    expect(page3.cards.map(c => c.workId)).toEqual(["work-closed-50h"]);
+    expect(page3.page?.columnCounts.done).toBe(3);
+    expect(page3.page?.nextByColumn.done).toBeUndefined();
+
+    // Counted-work check: paging a single cold closed card runs in fixed SQL statements
+    // and hydrates O(perColumn) rows regardless of total closed history.
+    const { assertAction } = await import("./sql-gate.js");
+    const counted = assertAction(
+      aux.readDb as never,
+      () => boards.read("default", { column: "done", perColumn: 1 }),
+      { statements: 6, rows: 12, bytes: 65536 },
+    );
+    expect(counted.cards.map(c => c.workId)).toEqual(["work-closed-48h"]);
+    expect(counted.page?.columnCounts.done).toBe(3);
 
     // Explicit includeDormant=true still surfaces dormant non-terminal work after rotation.
     const withDormant = boards.read("default", { includeDormant: true });

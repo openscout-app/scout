@@ -67,6 +67,7 @@ import {
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
+import type { BoardClosedWorkPage, BoardClosedWorkQuery } from "./sqlite-store.js";
 import { isCollaborationDormant } from "./registry.js";
 import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { planNativeWorkSwarm, planWorkTaskCheckpoint, swarmBackEdgesFor } from "./broker-board-swarm.js";
@@ -485,8 +486,8 @@ export interface BrokerWorkLifecycleServiceOptions {
   listEvents(options: { recordId?: string; limit?: number }): CollaborationEvent[];
   childrenOf(recordId: string): CollaborationRecord[];
   listWorkItems(): WorkItemRecord[];
-  /** Fresh durable lookup for all closed work items updated on or after `sinceMs` when evicted from hot RAM. */
-  listClosedWorkItemsSince?: (sinceMs: number) => WorkItemRecord[];
+  /** Bounded fixed-statement durable query for closed work items since `sinceMs`. */
+  queryClosedWork?: (query: BoardClosedWorkQuery) => BoardClosedWorkPage;
   durableWorkItem?: (workId: string) => CollaborationRecord | undefined;
   /** These work items as one batch. */
   durableWorkItems?: (workIds: readonly string[]) => WorkItemRecord[];
@@ -629,12 +630,47 @@ export class BrokerWorkLifecycleService {
     const paged = query.perColumn !== undefined;
     const machine = this.options.registry.get(lifecycleId)!;
     const stationOf = (record: WorkItemRecord) => currentWorkStation(machine, { ...record, placement: workPlacementOf(record) });
+    if (paged) {
+      const size = query.perColumn!;
+      if (!Number.isSafeInteger(size) || size < 1 || size > 500) throw new WorkLifecycleError(400, "perColumn must be between 1 and 500.");
+      if (query.column !== undefined && !machine.stations.has(query.column)) throw new WorkLifecycleError(400, "Unknown board column.");
+    } else if (query.column !== undefined || query.cursor !== undefined) {
+      throw new WorkLifecycleError(400, "Column paging requires perColumn.");
+    }
+    const after = paged && query.cursor !== undefined
+      ? boardCursor(query.cursor, lifecycleId, query.column, query.closedSince, query.filter)
+      : null;
+
+    const queryColumnIsNonTerminal = query.column !== undefined
+      && !isWorkItemTerminalState(machine.stations.get(query.column)!.state);
+    const closedDurablePage = this.options.queryClosedWork && !query.filter
+      ? this.options.queryClosedWork({
+          sinceMs: closedSince,
+          lifecycleId,
+          defaultLifecycleId: this.options.registry.defaultId,
+          otherLifecycleIds: this.options.registry.list()
+            .map(entry => entry.lifecycle.id)
+            .filter(id => id !== this.options.registry.defaultId),
+          includeDormant: query.includeDormant === true,
+          defaultStationByState: {
+            done: machine.stationForState("done"),
+            cancelled: machine.stationForState("cancelled"),
+          },
+          validStations: [...machine.stations.keys()],
+          ...(query.column !== undefined ? { station: query.column } : {}),
+          ...(after ? { cursor: after } : {}),
+          limit: queryColumnIsNonTerminal ? 0 : (paged ? query.perColumn! : limit),
+          perStation: paged,
+        })
+      : undefined;
+
     const byId = new Map<string, WorkItemRecord>();
     for (const record of this.options.listWorkItems()) {
+      if (closedDurablePage && isWorkItemTerminalState(record.state)) continue;
       byId.set(record.id, record);
     }
-    if (this.options.listClosedWorkItemsSince) {
-      for (const record of this.options.listClosedWorkItemsSince(closedSince)) {
+    if (closedDurablePage) {
+      for (const record of closedDurablePage.records) {
         if (!byId.has(record.id)) byId.set(record.id, record);
       }
     }
@@ -648,17 +684,18 @@ export class BrokerWorkLifecycleService {
     let selected: WorkItemRecord[];
     if (paged) {
       const size = query.perColumn!;
-      if (!Number.isSafeInteger(size) || size < 1 || size > 500) throw new WorkLifecycleError(400, "perColumn must be between 1 and 500.");
-      if (query.column !== undefined && !machine.stations.has(query.column)) throw new WorkLifecycleError(400, "Unknown board column.");
-      const after = query.cursor === undefined ? null : boardCursor(query.cursor, lifecycleId, query.column, query.closedSince, query.filter);
       const columns = new Map(summary.lifecycle.stations.map(({ id }) => [id, {
         count: 0, shown: 0, last: undefined as WorkItemRecord | undefined, next: null as string | null,
       }]));
+      const encodeCursor = (station: string, tail: WorkItemRecord) =>
+        Buffer.from(JSON.stringify([lifecycleId, station, query.closedSince ?? null, tail.updatedAt, tail.id, ...(query.filter ? [query.filter] : [])])).toString("base64url");
       selected = [];
       for (const record of records) {
         const station = stationOf(record);
         const column = columns.get(station)!;
-        column.count++;
+        if (!closedDurablePage || !isWorkItemTerminalState(record.state)) {
+          column.count++;
+        }
         if (query.column !== undefined && station !== query.column) continue;
         if (after && (record.updatedAt > after.at || (record.updatedAt === after.at && record.id <= after.id))) continue;
         if (column.shown < size) {
@@ -666,17 +703,27 @@ export class BrokerWorkLifecycleService {
           column.shown++;
           column.last = record;
         } else if (!column.next) {
-          const tail = column.last!;
-          column.next = Buffer.from(JSON.stringify([lifecycleId, station, query.closedSince ?? null, tail.updatedAt, tail.id, ...(query.filter ? [query.filter] : [])])).toString("base64url");
+          column.next = encodeCursor(station, column.last!);
         }
       }
+      if (closedDurablePage) {
+        for (const [station, count] of Object.entries(closedDurablePage.stationCounts)) {
+          const column = columns.get(station);
+          if (!column) continue;
+          column.count += count;
+          if (!column.next && closedDurablePage.hasMoreByStation[station] && column.last) {
+            column.next = encodeCursor(station, column.last);
+          }
+        }
+      }
+      let totalCount = 0;
+      for (const col of columns.values()) totalCount += col.count;
       page = {
-        totalCount: records.length,
+        totalCount,
         columnCounts: Object.fromEntries(Array.from(columns, ([id, col]) => [id, col.count])),
         nextByColumn: Object.fromEntries(Array.from(columns).flatMap(([id, col]) => col.next ? [[id, col.next]] : [])),
       };
     } else {
-      if (query.column !== undefined || query.cursor !== undefined) throw new WorkLifecycleError(400, "Column paging requires perColumn.");
       selected = records.slice(0, limit);
     }
     const items = selected.map(record => {

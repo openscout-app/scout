@@ -192,6 +192,21 @@ export function joinBoard(
           if (dep.id && !merged[dep.id]) merged[dep.id] = dep;
         }
       }
+      // Also batch-load any cold swarm sibling tasks referenced by loaded swarm roots so
+      // lane-head commits and feedback-cycle detection see the complete swarm graph.
+      const missingSiblings = new Set<string>();
+      for (const record of Object.values(merged)) {
+        const root = workSwarmRootOf(record);
+        if (!root) continue;
+        for (const taskId of root.taskWorkIds) {
+          if (taskId && !merged[taskId]) missingSiblings.add(taskId);
+        }
+      }
+      if (missingSiblings.size > 0) {
+        for (const sibling of durableWorkItems([...missingSiblings])) {
+          if (sibling.id && !merged[sibling.id]) merged[sibling.id] = sibling;
+        }
+      }
     }
     allRecords = merged;
   }
