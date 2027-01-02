@@ -11,6 +11,9 @@ import {
   endpointCandidateState,
   endpointMatchesTargetSession,
   endpointSessionAliasValues,
+  endpointSessionIdentityValues,
+  endpointStronglyMatchesSession,
+  harnessSessionIdFromMetadata,
   homeEndpointForAgent,
   isInactiveLocalAgent,
   isStaleLocalEndpoint,
@@ -104,6 +107,39 @@ describe("broker endpoint selection", () => {
     expect(endpointMatchesTargetSession(target, handle!)).toBe(true);
     expect(endpointMatchesTargetSession(target, " missing ")).toBe(false);
     expect(endpointMatchesTargetSession(target, "   ")).toBe(false);
+  });
+
+  test("an observed id proves identity but does not route, and a transport name routes but proves nothing", () => {
+    const relayCopy = endpoint({
+      agentId: "agent-relay",
+      harness: "claude",
+      transport: "tmux",
+      sessionId: "scout-session",
+      metadata: { observedSessionId: " native-1 ", tmuxSession: "work" },
+    });
+
+    expect(endpointSessionIdentityValues(relayCopy)).toEqual(["scout-session", "agent-relay", "native-1"]);
+    expect(endpointStronglyMatchesSession(relayCopy, "native-1")).toBe(true);
+    expect(endpointStronglyMatchesSession(relayCopy, "native-1", "codex")).toBe(false);
+    expect(endpointMatchesTargetSession(relayCopy, "native-1")).toBe(false);
+
+    expect(endpointMatchesTargetSession(relayCopy, "work")).toBe(true);
+    expect(endpointStronglyMatchesSession(relayCopy, "work")).toBe(false);
+    expect(endpointStronglyMatchesSession(relayCopy, " ")).toBe(false);
+
+    // Every bound provider id does both.
+    for (const key of ["externalSessionId", "threadId", "nativeSessionId"]) {
+      const bound = endpoint({ metadata: { [key]: "native-2" } });
+      expect(endpointMatchesTargetSession(bound, "native-2")).toBe(true);
+      expect(endpointStronglyMatchesSession(bound, "native-2")).toBe(true);
+    }
+  });
+
+  test("reads the bound harness id before the observed one", () => {
+    expect(harnessSessionIdFromMetadata({ externalSessionId: "bound", observedSessionId: "observed" })).toBe("bound");
+    expect(harnessSessionIdFromMetadata({ externalSessionId: null, observedSessionId: "observed", nativeSessionId: "native" })).toBe("observed");
+    expect(harnessSessionIdFromMetadata({ nativeSessionId: "native" })).toBe("native");
+    expect(harnessSessionIdFromMetadata(undefined)).toBeNull();
   });
 
   test("gives projections of one native context the same opaque handle", () => {

@@ -3,6 +3,7 @@ import type { LaunchScopes } from "./memory/session-bootstrap.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { existingCodexNativeSession } from "@openscout/agent-sessions/local";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
+import { harnessSessionIdFromMetadata } from "./broker-endpoint-selection.js";
 import { macHostLaunchAdmission, warmWorkerContinuation } from "./host-launch-admission.js";
 import { FailedRunError, failureCauseForError } from "./failed-run-error.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
@@ -454,13 +455,7 @@ export function renderLocalAgentSystemPromptTemplate(
   const basePrompt = buildLocalAgentBasePrompt(context);
   const projectContext = buildLocalAgentProjectContextPrompt(context);
   const collaborationPrompt = buildLocalAgentCollaborationPrompt(context);
-  const protocolPrompt = options.transport === "codex_app_server"
-    || options.transport === "claude_stream_json"
-    || options.transport === "pi_rpc"
-    || options.transport === "grok_acp"
-    || options.transport === "kimi_acp"
-    || options.transport === "antigravity_acp"
-    || options.transport === "devin_acp"
+  const protocolPrompt = isDirectLocalAgentTransport(options.transport)
     ? buildLocalAgentDirectProtocolPrompt(context)
     : buildLocalAgentTmuxProtocolPrompt(context);
   const variables: Record<string, string> = {
@@ -625,8 +620,16 @@ const acpAdapterByTransport = {
   antigravity_acp: "antigravity-acp",
 } as const;
 
-function isLazyAcpTransport(transport: string | undefined): transport is "grok_acp" | "kimi_acp" | "devin_acp" | "antigravity_acp" {
-  return transport === "grok_acp" || transport === "kimi_acp" || transport === "devin_acp" || transport === "antigravity_acp";
+type AcpRelayTransport = keyof typeof acpAdapterByTransport;
+
+/**
+ * ACP workers are lazy stdio children. Coming online only records the agent;
+ * the first prompt starts the process, and an idle one may be parked. So "no
+ * process" does not mean "not alive", unlike Codex, Claude stream-json and Pi,
+ * whose worker is started when the agent comes online, or tmux, whose session is.
+ */
+function isLazyAcpTransport(transport: string | undefined): transport is AcpRelayTransport {
+  return typeof transport === "string" && Object.hasOwn(acpAdapterByTransport, transport);
 }
 
 function normalizeLocalAgentHarness(value: string | undefined): AgentHarness {
@@ -685,6 +688,13 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "opencode_acp";
   }
 
+  // ACP by default; tmux when the agent card asks for it.
+  if (harness === "grok") {
+    return value === "tmux" ? "tmux" : "grok_acp";
+  }
+
+  // This harness id names the ACP transport. The tmux launcher has no command
+  // for it, so a tmux value inherited from another profile does not apply.
   if (harness === "grok-acp") {
     return "grok_acp";
   }
@@ -705,7 +715,7 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "pi_rpc";
   }
 
-  if (value === "grok_acp" || value === "kimi_acp" || value === "cursor_acp" || value === "opencode_acp" || value === "antigravity_acp" || value === "devin_acp") {
+  if (isLazyAcpTransport(value)) {
     return value;
   }
 
@@ -1720,19 +1730,8 @@ export async function getLocalAgentContextState(agentId: string): Promise<LocalA
 }
 
 export async function getLocalAgentEndpointSessionSnapshot(endpoint: AgentEndpoint): Promise<SessionState | null> {
-  if (endpoint.transport === "codex_app_server") {
-    return getCodexAppServerAgentSnapshot(buildCodexEndpointSessionOptions(endpoint));
-  }
-
-  if (endpoint.transport === "claude_stream_json") {
-    return getClaudeStreamJsonAgentSnapshot(buildClaudeEndpointSessionOptions(endpoint));
-  }
-
-  if (endpoint.transport === "pi_rpc") {
-    return getPiRpcAgentSnapshot(buildPiEndpointSessionOptions(endpoint));
-  }
-
-  return null;
+  const target = structuredTargetForEndpoint(endpoint);
+  return target ? structuredTargetSnapshot(target) : null;
 }
 
 // Registered Codex workers run under the qualified agent id. The display
@@ -1875,14 +1874,7 @@ export async function shutdownLocalSessionEndpoint(endpoint: AgentEndpoint): Pro
     return;
   }
 
-  if (
-    endpoint.transport === "grok_acp"
-    || endpoint.transport === "kimi_acp"
-    || endpoint.transport === "cursor_acp"
-    || endpoint.transport === "opencode_acp"
-    || endpoint.transport === "antigravity_acp"
-    || endpoint.transport === "devin_acp"
-  ) {
+  if (isLazyAcpTransport(endpoint.transport)) {
     await shutdownAcpAgentSession({
       adapterType: acpAdapterByTransport[endpoint.transport],
       sessionId: endpointRuntimeInstanceId(endpoint),
@@ -2282,6 +2274,7 @@ export function buildCodexAgentSessionOptions(
   launchArgs: string[];
   threadId?: string;
   requireExistingThread?: boolean;
+  crewRole?: string;
   permissionProfile: ScoutPermissionProfile;
   approvalPolicy: CodexApprovalPolicy;
   sandbox: CodexSandboxMode;
@@ -2293,6 +2286,7 @@ export function buildCodexAgentSessionOptions(
     permissionProfile: permissionPosture.profile,
     approvalPolicy: permissionPosture.approvalPolicy,
     sandbox: permissionPosture.sandbox,
+    ...(record.crewRole ? { crewRole: record.crewRole } : {}),
     ...(record.permissionProfile ? {} : { configuredPosture: () => operatorCodexPosture(location.launchArgs) }),
   });
 }
@@ -2319,6 +2313,7 @@ export function buildClaudeAgentSessionOptions(
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
+  crewRole?: string;
 } {
   return {
     agentName,
@@ -2329,6 +2324,7 @@ export function buildClaudeAgentSessionOptions(
     runtimeDirectory: relayAgentRuntimeDirectory(agentName),
     logsDirectory: relayAgentLogsDirectory(agentName),
     launchArgs: normalizeClaudeRuntimeLaunchArgs(record.launchArgs),
+    ...(record.crewRole ? { crewRole: record.crewRole } : {}),
   };
 }
 
@@ -2737,12 +2733,7 @@ function isLocalAgentRecordOnline(agentName: string, record: LocalAgentRecord): 
     return isPiRpcAgentAlive(buildPiAgentSessionOptions(agentName, normalizedRecord));
   }
 
-  if (normalizedRecord.transport === "grok_acp"
-    || normalizedRecord.transport === "kimi_acp"
-    || normalizedRecord.transport === "cursor_acp"
-    || normalizedRecord.transport === "opencode_acp"
-    || normalizedRecord.transport === "antigravity_acp"
-    || normalizedRecord.transport === "devin_acp") {
+  if (isLazyAcpTransport(normalizedRecord.transport)) {
     return areHarnessBinariesAvailable(normalizedRecord);
   }
 
@@ -2791,14 +2782,9 @@ export function isLocalAgentEndpointAlive(endpoint: AgentEndpoint): boolean {
     return isPiRpcAgentAlive(buildPiEndpointSessionOptions(endpoint));
   }
 
-  if (
-    endpoint.transport === "grok_acp"
-    || endpoint.transport === "kimi_acp"
-    || endpoint.transport === "cursor_acp"
-    || endpoint.transport === "opencode_acp"
-    || endpoint.transport === "antigravity_acp"
-    || endpoint.transport === "devin_acp"
-  ) {
+  // The next prompt starts a lazy ACP worker, so only a recorded offline state
+  // makes its endpoint dead. Whether a process is live now is `hasLiveAcpWorker`.
+  if (isLazyAcpTransport(endpoint.transport)) {
     return endpoint.state !== "offline";
   }
 
@@ -5318,11 +5304,114 @@ export async function observeLocalAgentEndpointSession(
   });
 }
 
-async function observedRuntimeMetadataAfterInvocation(
+type StructuredLocalTurn = {
+  endpoint: AgentEndpoint;
+  invocation: InvocationRequest;
+  hooks: LocalAgentInvocationHooks;
+  definitionId: string;
+};
+
+type AcpTargetOptions = ReturnType<typeof sessionBootstrap> & {
+  sessionId: string;
+  cwd: string;
+  crewRole?: string;
+};
+
+/** ACP takes these on the session, not on the command line. */
+type AcpRequestedSettings = { model?: string; reasoningEffort?: string };
+
+/** A worker that takes its prompt over a protocol, with the options its session was opened with. */
+type StructuredLocalTarget = { harness: AgentHarness | undefined } & (
+  | {
+    transport: "codex_app_server";
+    options: ReturnType<typeof buildCodexEndpointSessionOptions> | ReturnType<typeof buildCodexAgentSessionOptions>;
+    /** The thread belongs to another Codex client too, so join its turn instead of queueing one. */
+    borrowed: boolean;
+  }
+  | { transport: "claude_stream_json"; options: ReturnType<typeof buildClaudeEndpointSessionOptions> }
+  | { transport: "pi_rpc"; options: ReturnType<typeof buildPiEndpointSessionOptions> }
+  | { transport: AcpRelayTransport; options: AcpTargetOptions; settings: AcpRequestedSettings }
+);
+
+/** The target a cardless or isolated endpoint describes by itself. Null for a terminal transport. */
+function structuredTargetForEndpoint(endpoint: AgentEndpoint): StructuredLocalTarget | null {
+  const { harness, transport } = endpoint;
+  if (transport === "codex_app_server") {
+    return { harness, transport, options: buildCodexEndpointSessionOptions(endpoint), borrowed: isSessionBackedEndpoint(endpoint) };
+  }
+  if (transport === "claude_stream_json") {
+    return { harness, transport, options: buildClaudeEndpointSessionOptions(endpoint) };
+  }
+  if (transport === "pi_rpc") {
+    return { harness, transport, options: buildPiEndpointSessionOptions(endpoint) };
+  }
+  if (!isLazyAcpTransport(transport)) return null;
+  return { harness, transport, settings: {
+    model: endpointMetadataString(endpoint, "model"),
+    reasoningEffort: endpointMetadataString(endpoint, "reasoningEffort"),
+  }, options: {
+    ...endpointBootstrap(endpoint),
+    sessionId: endpointRuntimeInstanceId(endpoint),
+    cwd: endpointCwd(endpoint),
+    crewRole: endpointMetadataString(endpoint, "crewRole"),
+  } };
+}
+
+/**
+ * The target a registered agent's record describes. The worker runs under the
+ * qualified agent id, so its options never come from the endpoint's display alias.
+ */
+async function structuredTargetForRecord(
   endpoint: AgentEndpoint,
-): Promise<Record<string, unknown>> {
+  record: LocalAgentRecord,
+  definitionId: string,
+  replyThread?: string,
+): Promise<StructuredLocalTarget | null> {
+  const { harness, transport } = record;
+  if (transport === "codex_app_server") {
+    return { harness, transport, borrowed: false, options: replyThread
+      ? await registeredCodexReplyOptions(endpoint, record, replyThread)
+      : registeredCodexOptions(endpoint, record) };
+  }
+  if (isLazyAcpTransport(transport)) {
+    const launchArgs = record.launchArgs ?? [];
+    // A card keeps the model and effort it was configured with as launch arguments.
+    return { harness, transport, settings: {
+      model: endpointMetadataString(endpoint, "model")
+        ?? readLaunchModelForHarness(normalizeLocalAgentHarness(harness), launchArgs),
+      reasoningEffort: endpointMetadataString(endpoint, "reasoningEffort")
+        ?? readFlagValue(launchArgs, "--reasoning-effort") ?? readFlagValue(launchArgs, "--effort"),
+    }, options: {
+      ...endpointBootstrap(endpoint, record),
+      sessionId: record.tmuxSession || endpoint.agentId,
+      cwd: record.cwd,
+      crewRole: record.crewRole,
+    } };
+  }
+  if (transport !== "claude_stream_json" && transport !== "pi_rpc") return null;
+  const systemPrompt = renderLocalAgentSystemPromptTemplate(
+    record.systemPrompt || buildLocalAgentSystemPromptTemplate(),
+    buildLocalAgentTemplateContext(definitionId, record.project, record.cwd),
+    { transport },
+  );
+  return transport === "pi_rpc"
+    ? { harness, transport, options: buildPiAgentSessionOptions(endpoint.agentId, record, systemPrompt) }
+    : { harness, transport, options: buildClaudeAgentSessionOptions(endpoint.agentId, record, systemPrompt) };
+}
+
+async function structuredTargetSnapshot(target: StructuredLocalTarget): Promise<SessionState | null> {
+  switch (target.transport) {
+    case "codex_app_server": return getCodexAppServerAgentSnapshot(target.options);
+    case "claude_stream_json": return getClaudeStreamJsonAgentSnapshot(target.options);
+    case "pi_rpc": return getPiRpcAgentSnapshot(target.options);
+    default: return null;
+  }
+}
+
+/** What the worker itself reports it ran, read from the session that took the turn. */
+async function observedRuntimeMetadata(target: StructuredLocalTarget): Promise<Record<string, unknown>> {
   try {
-    const snapshot = await getLocalAgentEndpointSessionSnapshot(endpoint);
+    const snapshot = await structuredTargetSnapshot(target);
     if (!snapshot) {
       return {};
     }
@@ -5334,7 +5423,7 @@ async function observedRuntimeMetadataAfterInvocation(
       ? String((nativeRuntime as Record<string, unknown>).modelProvider).trim() : undefined;
     return {
       observedRuntime: {
-        harness: endpoint.harness,
+        harness: target.harness,
         ...(model ? { model } : {}),
         ...(modelProvider ? { modelProvider } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -5346,6 +5435,206 @@ async function observedRuntimeMetadataAfterInvocation(
     // into a failure. The resolution record remains explicitly unknown.
     return {};
   }
+}
+
+/** Kimi and Cursor take neither setting; OpenCode and Devin take the model only. */
+function acpAdapterOptions(transport: AcpRelayTransport, settings: AcpRequestedSettings): Record<string, unknown> | undefined {
+  switch (transport) {
+    case "grok_acp":
+    case "antigravity_acp":
+      return acpModelOptions(settings.model, settings.reasoningEffort);
+    case "opencode_acp":
+    case "devin_acp":
+      return acpModelOptions(settings.model, undefined);
+    default:
+      return undefined;
+  }
+}
+
+/** Run one turn on a structured worker. Every endpoint and registered agent comes through here. */
+async function invokeStructuredLocalTransport(
+  turn: StructuredLocalTurn,
+  target: StructuredLocalTarget,
+): Promise<LocalAgentInvocationResult> {
+  const { endpoint, invocation, hooks, definitionId } = turn;
+  const renderPrompt = (sessionId?: string | null) => endpointInvocationPrompt(endpoint, definitionId, invocation, sessionId);
+  const introduction = (id?: string | null) => automaticIntroduction(endpoint, invocation, endpoint.transport, id);
+  // ACP harnesses report their native session id only when the turn returns.
+  // Bind it to the endpoint as soon as the session exists, so a long or
+  // interrupted turn can still be found by that id while it works.
+  const knownExternalSessionId = endpointMetadataString(endpoint, "externalSessionId");
+  const onNativeSession = hooks.onSessionObserved
+    ? (nativeSessionId: string) => nativeSessionId === knownExternalSessionId
+      ? undefined
+      : hooks.onSessionObserved!({ externalSessionId: nativeSessionId })
+    : undefined;
+
+  if (target.transport === "codex_app_server") {
+    const invoke = target.borrowed ? sendCodexAppServerAgentForBroker : invokeCodexAppServerAgentForBroker;
+    const result = await invoke({
+      ...target.options,
+      prompt: renderPrompt(),
+      replyContext: buildScoutReplyContext(endpoint.agentId, invocation),
+      onSubmission: hooks.onCodexSubmission,
+    });
+    return {
+      output: result.output,
+      externalSessionId: result.threadId,
+      metadata: {
+        ...introduction(result.threadId),
+        ...await observedRuntimeMetadata(target),
+        ...(result.usage ? { usage: result.usage } : {}),
+        ...(result.codexAppServer ? { codexAppServer: result.codexAppServer } : {}),
+      },
+    };
+  }
+
+  if (target.transport === "claude_stream_json") {
+    const result = await invokeClaudeStreamJsonAgent({
+      ...target.options,
+      ...(onNativeSession ? { onNativeSession } : {}),
+      prompt: renderPrompt,
+    });
+    return {
+      output: result.output,
+      externalSessionId: result.sessionId,
+      metadata: {
+        ...introduction(result.sessionId),
+        ...await observedRuntimeMetadata(target),
+        ...(result.usage ? { usage: result.usage } : {}),
+      },
+    };
+  }
+
+  if (target.transport === "pi_rpc") {
+    const result = await invokePiRpcAgent({ ...target.options, prompt: renderPrompt() });
+    const externalSessionId = providerSessionIdFromMetadata(result.metadata);
+    return {
+      output: result.output,
+      externalSessionId,
+      metadata: { ...result.metadata, ...await observedRuntimeMetadata(target), ...introduction(externalSessionId) },
+    };
+  }
+
+  const resumeSessionId = knownExternalSessionId ?? endpointMetadataString(endpoint, "nativeSessionId");
+  // Context-aware interactive pairing / in-app review launch: when the caller
+  // requests `foreground` or `attached` placement for a fresh Antigravity
+  // conversation, open it inside the live Antigravity App view rather than
+  // spawning a background headless ACP worker.
+  const placement = invocation.execution?.placement ?? endpointMetadataString(endpoint, "placement");
+  if (isAntigravityAcpTransport(target.transport) && !resumeSessionId
+    && (placement === "foreground" || placement === "attached")) {
+    return pairInAntigravityApp(turn, { placement, model: target.settings.model, onNativeSession });
+  }
+
+  const providers = await import("./local-agents/acp-providers.js");
+  const invokeByTransport: Record<AcpRelayTransport, typeof invokeAntigravityAcpAgent> = {
+    grok_acp: providers.invokeGrokAcpAgent,
+    kimi_acp: providers.invokeKimiAcpAgent,
+    cursor_acp: providers.invokeCursorAcpAgent,
+    opencode_acp: providers.invokeOpencodeAcpAgent,
+    devin_acp: providers.invokeDevinAcpAgent,
+    antigravity_acp: invokeAntigravityAcpAgent,
+  };
+  const adapterOptions = acpAdapterOptions(target.transport, target.settings);
+  const result = await invokeByTransport[target.transport]({
+    ...target.options,
+    poolKey: endpoint.id,
+    resumeSessionId,
+    prompt: renderPrompt(),
+    ...(onNativeSession ? { onNativeSession } : {}),
+    timeoutMs: invocation.timeoutMs,
+    hardCeilingMs: invocation.execution?.turnBudgetMs,
+    ...(adapterOptions ? { adapterOptions } : {}),
+  });
+  return {
+    output: result.output,
+    externalSessionId: result.sessionId,
+    metadata: result.metadata,
+  };
+}
+
+/** Open a conversation in the running Antigravity App and wait for its answer there. */
+async function pairInAntigravityApp(
+  turn: StructuredLocalTurn,
+  options: {
+    placement: string;
+    model?: string;
+    onNativeSession?: (nativeSessionId: string) => Promise<void> | void;
+  },
+): Promise<LocalAgentInvocationResult> {
+  const { endpoint, invocation, hooks, definitionId } = turn;
+  const agentRuntimeId = endpoint.agentId;
+  const { ANTIGRAVITY_APP_LOCATION, askAntigravityApp } = await import("./harness-adapter/antigravity-app-socket.js");
+  const flightId = createLocalAgentFlightId();
+  const askedAt = nowSeconds();
+  const marker = invocation.id;
+  const created = await askAntigravityApp({
+    op: "create",
+    title: String(endpoint.metadata?.displayName ?? definitionId),
+    ...(options.model ? { model: options.model } : {}),
+    prompt: invocation.action === "wake"
+      ? transcriptInvocationPrompt(invocation, agentRuntimeId)
+      : withScoutTaskMarker(buildLocalAgentNudge(agentRuntimeId, invocation, flightId), marker),
+  });
+  if (!created.ok || !created.sessionId) {
+    throw new DeliveryBlockedError({
+      stage: "in_place_unreachable",
+      summary: "Antigravity App is not reachable for an in-app pairing session.",
+      message:
+        created.ok
+          ? "Antigravity App did not return a conversation ID."
+          : `${created.message} Open Antigravity App with the Scout plugin enabled to pair in the app view, or use background placement for headless execution.`,
+    });
+  }
+  const { sessionId } = created;
+  const delivered = (output: string, replySource: "none" | "scout_reply" | "transcript"): LocalAgentInvocationResult => ({
+    output,
+    externalSessionId: sessionId,
+    metadata: {
+      nativeSurface: "antigravity_app",
+      placement: options.placement,
+      lastInPlaceDelivery: {
+        via: "antigravity-app",
+        location: ANTIGRAVITY_APP_LOCATION,
+        surface: "protocol",
+        replySource,
+        at: Date.now(),
+      },
+    },
+  });
+  await options.onNativeSession?.(sessionId);
+  if (invocation.action === "wake") return delivered("", "none");
+
+  const replyWaitMs = inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS);
+  const deadline = Date.now() + replyWaitMs;
+  let reader: SessionReplyReader | null = null;
+  while (Date.now() < deadline) {
+    if (hooks.shouldContinue?.() === false) {
+      return { output: "", externalSessionId: sessionId };
+    }
+    const explicit = localAgentReplyFromSnapshot(
+      await readBrokerReplySnapshot({ agentRuntimeId, invocation, askedAt, flightId }),
+      { agentRuntimeId, invocation, flightId, askedAt },
+    );
+    if (explicit !== null) return delivered(explicit, "scout_reply");
+    reader ??= await openSessionReplyReader({
+      sessionId,
+      harness: ANTIGRAVITY_HARNESS,
+      marker,
+      fromOffset: 0,
+    }).catch(() => null);
+    if (reader) {
+      const holder = await readSessionHolderState(sessionId, ANTIGRAVITY_HARNESS, { outsideScout: true }).catch(() => null);
+      const reply = await reader.read({ idle: Boolean(holder?.idle) });
+      if (reply.state === "answered") return delivered(reply.text, "transcript");
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+  }
+  throw new RequesterWaitTimeoutError({
+    label: String(endpoint.metadata?.displayName ?? agentRuntimeId),
+    timeoutMs: replyWaitMs,
+  });
 }
 
 export async function invokeLocalAgentEndpoint(
@@ -5361,8 +5650,6 @@ export async function invokeLocalAgentEndpoint(
 
   const agentRuntimeId = endpoint.agentId;
   const definitionId = String(endpoint.metadata?.definitionId ?? endpoint.metadata?.agentName ?? endpoint.agentId);
-  const renderPrompt = (sessionId?: string | null) => endpointInvocationPrompt(endpoint, definitionId, invocation, sessionId);
-  const introduction = (id?: string | null) => automaticIntroduction(endpoint, invocation, endpoint.transport, id);
   const registry = await readLocalAgentRegistry();
   // Exact per-invocation runtime overrides attach a session endpoint to the
   // durable agent id. They must execute from the endpoint's isolated launch
@@ -5370,15 +5657,6 @@ export async function invokeLocalAgentEndpoint(
   const existing = endpoint.metadata?.isolatedExecution === true
     ? undefined
     : registry[agentRuntimeId];
-  // ACP harnesses report their native session id only when the turn returns.
-  // Bind it to the endpoint as soon as the session exists, so a long or
-  // interrupted turn can still be found by that id while it works.
-  const knownExternalSessionId = endpointMetadataString(endpoint, "externalSessionId");
-  const acpNativeSession = hooks.onSessionObserved
-    ? (nativeSessionId: string) => nativeSessionId === knownExternalSessionId
-      ? undefined
-      : hooks.onSessionObserved!({ externalSessionId: nativeSessionId })
-    : undefined;
   // invocation.timeoutMs is a caller wait budget. Local harness execution keeps
   // tracking until the agent produces a terminal result or broker-visible reply.
 
@@ -5386,317 +5664,14 @@ export async function invokeLocalAgentEndpoint(
     ?? (typeof invocation.metadata?.crewRole === "string" && invocation.metadata.crewRole.trim()
       ? invocation.metadata.crewRole.trim()
       : undefined);
+  const turn = { endpoint, invocation, hooks, definitionId };
 
-  const launchEndpoint = crewRole && !endpoint.metadata?.crewRole
-    ? { ...endpoint, metadata: { ...endpoint.metadata, crewRole } } : endpoint;
-  if (!existing && endpoint.transport === "codex_app_server") {
+  if (!existing && isDirectLocalAgentTransport(endpoint.transport)) {
+    const launchEndpoint = crewRole && !endpoint.metadata?.crewRole
+      ? { ...endpoint, metadata: { ...endpoint.metadata, crewRole } } : endpoint;
+    // ACP workers start on the prompt itself, so this is a no-op for them.
     await ensureLocalSessionEndpointOnline(launchEndpoint);
-    const invoke = isSessionBackedEndpoint(endpoint)
-      ? sendCodexAppServerAgentForBroker
-      : invokeCodexAppServerAgentForBroker;
-    const result = await invoke({
-      ...buildCodexEndpointSessionOptions(launchEndpoint),
-      ...(crewRole ? { crewRole } : {}),
-      prompt: renderPrompt(),
-      replyContext: buildScoutReplyContext(agentRuntimeId, invocation),
-      onSubmission: hooks.onCodexSubmission,
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.threadId,
-      metadata: {
-        ...introduction(result.threadId),
-        ...await observedRuntimeMetadataAfterInvocation(endpoint),
-        ...(result.usage ? { usage: result.usage } : {}),
-        ...(result.codexAppServer ? { codexAppServer: result.codexAppServer } : {}),
-      },
-    };
-  }
-
-  if (!existing && endpoint.transport === "claude_stream_json") {
-    await ensureLocalSessionEndpointOnline(launchEndpoint);
-    const result = await invokeClaudeStreamJsonAgent({
-      ...buildClaudeEndpointSessionOptions(launchEndpoint),
-      ...(crewRole ? { crewRole } : {}),
-      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      prompt: renderPrompt,
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.sessionId,
-      metadata: {
-        ...introduction(result.sessionId),
-        ...await observedRuntimeMetadataAfterInvocation(endpoint),
-        ...(result.usage ? { usage: result.usage } : {}),
-      },
-    };
-  }
-
-  if (!existing && endpoint.transport === "pi_rpc") {
-    await ensureLocalSessionEndpointOnline(launchEndpoint);
-    const result = await invokePiRpcAgent({
-      ...buildPiEndpointSessionOptions(launchEndpoint),
-      prompt: renderPrompt(),
-    });
-    const metadata = {
-      ...(result.metadata ?? {}),
-      ...await observedRuntimeMetadataAfterInvocation(endpoint),
-    };
-
-    return {
-      output: result.output,
-      externalSessionId: providerSessionIdFromMetadata(metadata),
-      metadata: { ...metadata, ...introduction(providerSessionIdFromMetadata(metadata)) },
-    };
-  }
-
-  if (!existing && (endpoint.transport === "grok_acp" || endpoint.transport === "antigravity_acp")) {
-    const antigravity = endpoint.transport === "antigravity_acp";
-    const requestedPlacement = invocation.execution?.placement ?? endpointMetadataString(endpoint, "placement");
-    const resumeSessionId = endpointMetadataString(endpoint, "externalSessionId") ?? endpointMetadataString(endpoint, "nativeSessionId");
-    const model = endpointMetadataString(endpoint, "model");
-    const reasoningEffort = endpointMetadataString(endpoint, "reasoningEffort");
-
-    // Context-aware interactive pairing / in-app review launch: when the caller
-    // requests `foreground` or `attached` placement for a fresh Antigravity
-    // conversation, open it inside the live Antigravity App view rather than
-    // spawning a background headless ACP worker.
-    if (antigravity && !resumeSessionId && (requestedPlacement === "foreground" || requestedPlacement === "attached")) {
-      const { ANTIGRAVITY_APP_LOCATION, askAntigravityApp } = await import("./harness-adapter/antigravity-app-socket.js");
-      const flightId = createLocalAgentFlightId();
-      const askedAt = nowSeconds();
-      const marker = invocation.id;
-      const createPrompt = invocation.action === "wake"
-        ? transcriptInvocationPrompt(invocation, agentRuntimeId)
-        : withScoutTaskMarker(buildLocalAgentNudge(agentRuntimeId, invocation, flightId), marker);
-      const created = await askAntigravityApp({
-        op: "create",
-        title: String(endpoint.metadata?.displayName ?? definitionId),
-        ...(model ? { model } : {}),
-        prompt: createPrompt,
-      });
-      if (!created.ok || !created.sessionId) {
-        throw new DeliveryBlockedError({
-          stage: "in_place_unreachable",
-          summary: "Antigravity App is not reachable for an in-app pairing session.",
-          message:
-            created.ok
-              ? "Antigravity App did not return a conversation ID."
-              : `${created.message} Open Antigravity App with the Scout plugin enabled to pair in the app view, or use background placement for headless execution.`,
-        });
-      }
-      await acpNativeSession?.(created.sessionId);
-      if (invocation.action === "wake") {
-        return {
-          output: "",
-          externalSessionId: created.sessionId,
-          metadata: {
-            nativeSurface: "antigravity_app",
-            placement: requestedPlacement,
-            lastInPlaceDelivery: {
-              via: "antigravity-app",
-              location: ANTIGRAVITY_APP_LOCATION,
-              surface: "protocol",
-              replySource: "none",
-              at: Date.now(),
-            },
-          },
-        };
-      }
-      const replyWaitMs = inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS);
-      const deadline = Date.now() + replyWaitMs;
-      let reader: SessionReplyReader | null = null;
-      while (Date.now() < deadline) {
-        if (hooks.shouldContinue?.() === false) {
-          return { output: "", externalSessionId: created.sessionId };
-        }
-        const explicit = localAgentReplyFromSnapshot(
-          await readBrokerReplySnapshot({ agentRuntimeId, invocation, askedAt, flightId }),
-          { agentRuntimeId, invocation, flightId, askedAt },
-        );
-        if (explicit !== null) {
-          return {
-            output: explicit,
-            externalSessionId: created.sessionId,
-            metadata: {
-              nativeSurface: "antigravity_app",
-              placement: requestedPlacement,
-              lastInPlaceDelivery: {
-                via: "antigravity-app",
-                location: ANTIGRAVITY_APP_LOCATION,
-                surface: "protocol",
-                replySource: "scout_reply",
-                at: Date.now(),
-              },
-            },
-          };
-        }
-        reader ??= await openSessionReplyReader({
-          sessionId: created.sessionId,
-          harness: ANTIGRAVITY_HARNESS,
-          marker,
-          fromOffset: 0,
-        }).catch(() => null);
-        if (reader) {
-          const holder = await readSessionHolderState(created.sessionId, ANTIGRAVITY_HARNESS, { outsideScout: true }).catch(() => null);
-          const reply = await reader.read({ idle: Boolean(holder?.idle) });
-          if (reply.state === "answered") {
-            return {
-              output: reply.text,
-              externalSessionId: created.sessionId,
-              metadata: {
-                nativeSurface: "antigravity_app",
-                placement: requestedPlacement,
-                lastInPlaceDelivery: {
-                  via: "antigravity-app",
-                  location: ANTIGRAVITY_APP_LOCATION,
-                  surface: "protocol",
-                  replySource: "transcript",
-                  at: Date.now(),
-                },
-              },
-            };
-          }
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
-      }
-      throw new RequesterWaitTimeoutError({
-        label: String(endpoint.metadata?.displayName ?? agentRuntimeId),
-        timeoutMs: replyWaitMs,
-      });
-    }
-
-    const { invokeGrokAcpAgent } = await import("./local-agents/acp-providers.js");
-    const invoke = antigravity ? invokeAntigravityAcpAgent : invokeGrokAcpAgent;
-    const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
-    const sessionId = endpointRuntimeInstanceId(endpoint);
-    const adapterOptions = acpModelOptions(model, reasoningEffort);
-    const result = await invoke({
-      sessionId,
-      poolKey: endpoint.id,
-      ...endpointBootstrap(launchEndpoint),
-      resumeSessionId,
-      cwd,
-      prompt: renderPrompt(),
-      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? (antigravity ? "Google Antigravity" : "Grok ACP")),
-      timeoutMs: invocation.timeoutMs,
-      hardCeilingMs: invocation.execution?.turnBudgetMs,
-      ...(crewRole ? { crewRole } : {}),
-      ...(adapterOptions ? { adapterOptions } : {}),
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.sessionId,
-      metadata: result.metadata,
-    };
-  }
-
-  if (!existing && endpoint.transport === "kimi_acp") {
-    const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
-    const sessionId = endpointRuntimeInstanceId(endpoint);
-    const { invokeKimiAcpAgent } = await import("./local-agents/acp-providers.js");
-    const result = await invokeKimiAcpAgent({
-      sessionId,
-      poolKey: endpoint.id,
-      ...endpointBootstrap(launchEndpoint),
-      resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
-      cwd,
-      prompt: renderPrompt(),
-      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Kimi Code ACP"),
-      timeoutMs: invocation.timeoutMs,
-      hardCeilingMs: invocation.execution?.turnBudgetMs,
-      ...(crewRole ? { crewRole } : {}),
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.sessionId,
-      metadata: result.metadata,
-    };
-  }
-
-  if (!existing && endpoint.transport === "opencode_acp") {
-    const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
-    const sessionId = endpointRuntimeInstanceId(endpoint);
-    const model = endpointMetadataString(endpoint, "model");
-    const { invokeOpencodeAcpAgent } = await import("./local-agents/acp-providers.js");
-    const result = await invokeOpencodeAcpAgent({
-      sessionId,
-      poolKey: endpoint.id,
-      ...endpointBootstrap(launchEndpoint),
-      resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
-      cwd,
-      prompt: renderPrompt(),
-      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "OpenCode ACP"),
-      timeoutMs: invocation.timeoutMs,
-      hardCeilingMs: invocation.execution?.turnBudgetMs,
-      ...(crewRole ? { crewRole } : {}),
-      ...(model ? { adapterOptions: { model } } : {}),
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.sessionId,
-      metadata: result.metadata,
-    };
-  }
-
-  if (!existing && endpoint.transport === "devin_acp") {
-    const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
-    const sessionId = endpointRuntimeInstanceId(endpoint);
-    const model = endpointMetadataString(endpoint, "model");
-    const { invokeDevinAcpAgent } = await import("./local-agents/acp-providers.js");
-    const result = await invokeDevinAcpAgent({
-      sessionId,
-      poolKey: endpoint.id,
-      ...endpointBootstrap(launchEndpoint),
-      resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
-      cwd,
-      prompt: renderPrompt(),
-      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Devin ACP"),
-      timeoutMs: invocation.timeoutMs,
-      hardCeilingMs: invocation.execution?.turnBudgetMs,
-      ...(crewRole ? { crewRole } : {}),
-      ...(model ? { adapterOptions: { model } } : {}),
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.sessionId,
-      metadata: result.metadata,
-    };
-  }
-
-  if (!existing && endpoint.transport === "cursor_acp") {
-    const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
-    const sessionId = endpointRuntimeInstanceId(endpoint);
-    const { invokeCursorAcpAgent } = await import("./local-agents/acp-providers.js");
-    const result = await invokeCursorAcpAgent({
-      sessionId,
-      poolKey: endpoint.id,
-      ...endpointBootstrap(launchEndpoint),
-      resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
-      cwd,
-      prompt: renderPrompt(),
-      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      name: String(endpoint.metadata?.agentName ?? endpoint.metadata?.definitionId ?? "Cursor ACP"),
-      timeoutMs: invocation.timeoutMs,
-      hardCeilingMs: invocation.execution?.turnBudgetMs,
-      ...(crewRole ? { crewRole } : {}),
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.sessionId,
-      metadata: result.metadata,
-    };
+    return invokeStructuredLocalTransport(turn, structuredTargetForEndpoint(launchEndpoint)!);
   }
 
   if (isAttachedLiveTerminalEndpoint(endpoint)) {
@@ -5706,7 +5681,7 @@ export async function invokeLocalAgentEndpoint(
   const projectRoot = endpoint.projectRoot ?? endpoint.cwd;
   const requestedHarness = invocation.execution?.harness;
 
-  const record = existing ?? (
+  const record = existing ? { ...existing, crewRole: existing.crewRole ?? crewRole } : (
     projectRoot
       ? {
         definitionId,
@@ -5763,119 +5738,8 @@ export async function invokeLocalAgentEndpoint(
   // A cold exact reply must resume the selected thread before any generic
   // warmup, which may otherwise start a new thread for the card.
   const onlineRecord = replyThread ? selectedRecord : await ensureLocalAgentOnline(agentRuntimeId, selectedRecord);
-  if (onlineRecord.transport === "codex_app_server") {
-    const result = await invokeCodexAppServerAgentForBroker({
-      ...(replyThread
-        ? await registeredCodexReplyOptions(endpoint, onlineRecord, replyThread)
-        : registeredCodexOptions(endpoint, onlineRecord)),
-      prompt: renderPrompt(),
-      replyContext: buildScoutReplyContext(agentRuntimeId, invocation),
-      onSubmission: hooks.onCodexSubmission,
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.threadId,
-      metadata: { ...introduction(result.threadId), ...(result.usage ? { usage: result.usage } : {}) },
-    };
-  }
-
-  if (onlineRecord.transport === "claude_stream_json") {
-    const result = await invokeClaudeStreamJsonAgent({
-      ...buildClaudeAgentSessionOptions(
-        agentRuntimeId,
-        onlineRecord,
-        renderLocalAgentSystemPromptTemplate(
-          onlineRecord.systemPrompt || buildLocalAgentSystemPromptTemplate(),
-          buildLocalAgentTemplateContext(definitionId, onlineRecord.project, onlineRecord.cwd),
-          { transport: "claude_stream_json" },
-        ),
-      ),
-      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      prompt: renderPrompt,
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: result.sessionId,
-      metadata: { ...introduction(result.sessionId), ...(result.usage ? { usage: result.usage } : {}) },
-    };
-  }
-
-  if (onlineRecord.transport === "pi_rpc") {
-    const result = await invokePiRpcAgent({
-      ...buildPiAgentSessionOptions(
-        agentRuntimeId,
-        onlineRecord,
-        renderLocalAgentSystemPromptTemplate(
-          onlineRecord.systemPrompt || buildLocalAgentSystemPromptTemplate(),
-          buildLocalAgentTemplateContext(definitionId, onlineRecord.project, onlineRecord.cwd),
-          { transport: "pi_rpc" },
-        ),
-      ),
-      prompt: renderPrompt(),
-    });
-
-    return {
-      output: result.output,
-      externalSessionId: providerSessionIdFromMetadata(result.metadata),
-      metadata: { ...result.metadata, ...introduction(providerSessionIdFromMetadata(result.metadata)) },
-    };
-  }
-
-  if (
-    onlineRecord.transport === "grok_acp"
-    || onlineRecord.transport === "kimi_acp"
-    || onlineRecord.transport === "cursor_acp"
-    || onlineRecord.transport === "opencode_acp"
-    || onlineRecord.transport === "antigravity_acp"
-    || onlineRecord.transport === "devin_acp"
-  ) {
-    const commonOptions = {
-      sessionId: onlineRecord.tmuxSession || agentRuntimeId,
-      poolKey: endpoint.id,
-      ...endpointBootstrap(launchEndpoint, onlineRecord),
-      resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
-      cwd: onlineRecord.cwd,
-      prompt: renderPrompt(),
-      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
-      name: definitionId,
-      timeoutMs: invocation.timeoutMs,
-      hardCeilingMs: invocation.execution?.turnBudgetMs,
-    };
-    const endpointModel = endpointMetadataString(endpoint, "model");
-    const modelOptions = endpointModel ? { adapterOptions: { model: endpointModel } } : {};
-    const modelAndEffortOptions = acpModelOptions(
-      endpointModel,
-      endpointMetadataString(endpoint, "reasoningEffort"),
-    );
-    const {
-      invokeGrokAcpAgent,
-      invokeKimiAcpAgent,
-      invokeOpencodeAcpAgent,
-      invokeDevinAcpAgent,
-      invokeCursorAcpAgent,
-    } = await import("./local-agents/acp-providers.js");
-    const result = onlineRecord.transport === "grok_acp"
-      ? await invokeGrokAcpAgent({
-        ...commonOptions,
-        ...(modelAndEffortOptions ? { adapterOptions: modelAndEffortOptions } : {}),
-      })
-      : onlineRecord.transport === "kimi_acp"
-        ? await invokeKimiAcpAgent(commonOptions)
-        : onlineRecord.transport === "opencode_acp"
-          ? await invokeOpencodeAcpAgent({ ...commonOptions, ...modelOptions })
-          : onlineRecord.transport === "antigravity_acp"
-            ? await invokeAntigravityAcpAgent({ ...commonOptions, adapterOptions: modelAndEffortOptions })
-            : onlineRecord.transport === "devin_acp"
-              ? await invokeDevinAcpAgent({ ...commonOptions, ...modelOptions })
-              : await invokeCursorAcpAgent(commonOptions);
-    return {
-      output: result.output,
-      externalSessionId: result.sessionId,
-      metadata: result.metadata,
-    };
-  }
+  const target = await structuredTargetForRecord(endpoint, onlineRecord, definitionId, replyThread);
+  if (target) return invokeStructuredLocalTransport(turn, target);
 
   const nativeSessionId = exactClaudeNativeSessionForDelivery(endpoint, invocation);
   if (nativeSessionId) {
@@ -5927,18 +5791,11 @@ export async function invokeLocalAgentEndpoint(
   // reconcile) would otherwise leave the endpoint unbound for its whole life.
   // Note: `endpoint.sessionId` holds the tmux session name for tmux endpoints;
   // Claude's native hook session id lives in `externalSessionId` / `observedSessionId`.
-  const readObservedClaudeSessionId = (metadata: Record<string, unknown> | undefined): string | null => {
-    for (const key of ["externalSessionId", "observedSessionId", "nativeSessionId"] as const) {
-      const value = metadata?.[key];
-      if (typeof value === "string" && value.trim()) return value.trim();
-    }
-    return null;
-  };
-  let observedClaudeSessionId = readObservedClaudeSessionId(endpoint.metadata);
+  let observedClaudeSessionId = harnessSessionIdFromMetadata(endpoint.metadata);
   if (hooks.onSessionObserved && endpointSessionIdIsUnverified(endpoint)) {
     const early = await observedSessionMetadata(4);
     if (early.metadata) {
-      observedClaudeSessionId = readObservedClaudeSessionId(early.metadata) ?? observedClaudeSessionId;
+      observedClaudeSessionId = harnessSessionIdFromMetadata(early.metadata) ?? observedClaudeSessionId;
       await Promise.resolve(hooks.onSessionObserved(early.metadata)).catch(() => undefined);
     }
   }

@@ -45,6 +45,8 @@ import {
   resolveLocalAgentBunScoutEntry,
   resolveLocalAgentScoutCliPath,
   startLocalAgent,
+  stopLocalAgent,
+  updateLocalAgentConfig,
   stripLocalAgentReplyMetadata,
   waitForLocalAgentReply,
   continuedSessionReplyWaitSeconds,
@@ -1367,6 +1369,8 @@ describe("local agent prompts", () => {
       });
       expect(result.externalSessionId).toBe(threadId);
       expect(result.output).toBe("Reply context observed");
+      // A registered agent reports the same runtime evidence as a cardless one.
+      expect(result.metadata).toMatchObject({ codexAppServer: { pid }, observedRuntime: { harness: "codex" } });
       expect(JSON.parse(readFileSync(fixture.observedContextPath, "utf8"))).toMatchObject({ pid, resumedSandbox: "workspace-write" });
       expect((await ensureLocalSessionEndpointOnline(endpoint)).metadata?.codexAppServer).toMatchObject({ pid });
       await stop();
@@ -1374,6 +1378,107 @@ describe("local agent prompts", () => {
       expect((await ensureLocalSessionEndpointOnline(endpoint)).externalSessionId).toBe(threadId);
     } finally { await stop(); }
   });
+
+  const acpTestEnv = ["GROK_CLI_BIN", "CURSOR_CLI_BIN", "OPENCODE_BIN", "SCOUT_XAI_API_KEY", "CURSOR_API_KEY", "OPENSCOUT_NODE_ID"] as const;
+  const savedAcpTestEnv = acpTestEnv.map((key) => [key, process.env[key]] as const);
+  afterEach(() => {
+    for (const [key, value] of savedAcpTestEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  /**
+   * One ACP agent for any harness binary. It logs what it was started with and
+   * told to use. The adapters look in the home folder before PATH, so the
+   * override must name the fake or the test would start the installed CLI.
+   */
+  function installFakeAcp(root: string, binary: string, override: "GROK_CLI_BIN" | "CURSOR_CLI_BIN" | "OPENCODE_BIN"): { log: () => string } {
+    process.env[override] = join(root, binary);
+    process.env.SCOUT_XAI_API_KEY = "test-key";
+    process.env.CURSOR_API_KEY = "test-key";
+    const logPath = join(root, `${binary}.log`);
+    writeFileSync(join(root, binary), `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+const log = (line) => appendFileSync(${JSON.stringify(logPath)}, line + "\\n");
+log("start:role=" + (process.env.OPENSCOUT_CREW_ROLE ?? "none"));
+process.on("exit", () => log("exit"));
+process.on("SIGTERM", () => process.exit(0));
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const { id, method, params = {} } = JSON.parse(line);
+  if (id === undefined) continue;
+  const reply = (result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [{ id: "xai.api_key" }, { id: "cursor_login" }] });
+  else if (method === "session/new") reply({ sessionId: "native-acp-1", models: { currentModelId: "default" } });
+  else if (method === "session/set_model") { log("model=" + params.modelId + " effort=" + params._meta?.reasoningEffort); reply({}); }
+  else if (method === "session/prompt") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "acp ok" } } } }));
+    reply({ stopReason: "end_turn" });
+  } else reply({});
+}
+`, "utf8");
+    chmodSync(join(root, binary), 0o755);
+    process.env.PATH = `${root}:${originalPath ?? ""}`;
+    return { log: () => existsSync(logPath) ? readFileSync(logPath, "utf8") : "" };
+  }
+
+  async function registerAcpAgent(root: string, input: Partial<Parameters<typeof startLocalAgent>[0]>) {
+    process.env.OPENSCOUT_NODE_QUALIFIER = "test-node";
+    // The worker is keyed by its endpoint, whose id includes the node id.
+    process.env.OPENSCOUT_NODE_ID = "test-node";
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(root, "support");
+    const project = join(root, "project");
+    mkdirSync(join(project, ".git"), { recursive: true });
+    const status = await startLocalAgent({ projectPath: project, agentName: "worker", ensureOnline: false, ...input });
+    const binding = (await loadRegisteredLocalAgentBindings("test-node")).find((entry) => entry.agent.id === status.agentId)!;
+    const invoke = (metadata: Record<string, unknown> = {}) => invokeLocalAgentEndpoint(binding.endpoint, {
+      id: "inv-acp", requesterId: "peer", requesterNodeId: "test-node", targetAgentId: status.agentId,
+      action: "consult", task: "check", ensureAwake: true, stream: false, createdAt: 1, timeoutMs: 5_000, metadata,
+    });
+    return { status, endpoint: binding.endpoint, invoke };
+  }
+
+  test("a registered Grok agent defaults to ACP with its role, model and effort, and keeps an explicit tmux", async () => {
+    const root = mkdtempSync(join(tmpdir(), "openscout-grok-default-"));
+    tempPaths.add(root);
+    const grok = installFakeAcp(root, "grok", "GROK_CLI_BIN");
+    const { status, invoke } = await registerAcpAgent(root, { harness: "grok", model: "grok-4.6", reasoningEffort: "low" });
+    try {
+      expect(status.transport).toBe("grok_acp");
+      const result = await invoke({ crewRole: "reviewer" });
+      expect(result).toMatchObject({ output: "acp ok", externalSessionId: "native-acp-1" });
+      expect(grok.log()).toContain("start:role=reviewer");
+      expect(grok.log()).toContain("model=grok-4.6 effort=low");
+    } finally {
+      await stopLocalAgent(status.agentId);
+    }
+
+    const config = (await getLocalAgentConfig(status.agentId))!;
+    await updateLocalAgentConfig(status.agentId, { ...config, runtime: { ...config.runtime, transport: "tmux" } });
+    expect((await getLocalAgentConfig(status.agentId))?.runtime.transport).toBe("tmux");
+  });
+
+  test.each([["cursor", "cursor-agent", "CURSOR_CLI_BIN"], ["opencode", "opencode", "OPENCODE_BIN"]] as const)(
+    "stopping a registered %s agent ends its ACP worker", async (harness, binary, override) => {
+      const root = mkdtempSync(join(tmpdir(), `openscout-${harness}-stop-`));
+      tempPaths.add(root);
+      const worker = installFakeAcp(root, binary, override);
+      const { status, endpoint, invoke } = await registerAcpAgent(root, { harness });
+      // Registered and idle: no process yet, and still alive until marked offline.
+      expect(worker.log()).toBe("");
+      expect(isLocalAgentEndpointAlive(endpoint)).toBe(true);
+      expect(isLocalAgentEndpointAlive({ ...endpoint, state: "offline" })).toBe(false);
+
+      expect((await invoke()).output).toBe("acp ok");
+      expect(worker.log()).not.toContain("exit");
+      await stopLocalAgent(status.agentId);
+      for (let attempt = 0; attempt < 40 && !worker.log().includes("exit"); attempt += 1) await Bun.sleep(25);
+      expect(worker.log()).toContain("exit");
+    },
+  );
 
   test("Codex broker invocation writes reply context outside the app-server driver", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-local-codex-reply-context-test-"));

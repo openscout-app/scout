@@ -16,11 +16,20 @@ import { isBrokerRunnableLocalAgentTransport } from "./local-agent-transports.js
 import { routingRegistryVersion, type RuntimeRegistrySnapshot } from "./registry.js";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 
+/** Metadata that binds an endpoint to the harness's own id for its session. */
+const PROVIDER_SESSION_METADATA_KEYS = ["externalSessionId", "threadId", "nativeSessionId"] as const;
+
+/**
+ * Metadata that routes a session address to an endpoint, including the names
+ * of its transport (runtime, tmux, pairing).
+ *
+ * `observedSessionId` is left out on purpose. A relay-registry copy of a tmux
+ * session carries only that id (see relay-endpoint-session-observation.ts). If
+ * it routed, the copy would compete with the endpoint that runs the session.
+ */
 export const ENDPOINT_SESSION_ALIAS_METADATA_KEYS = [
   "sessionId",
-  "externalSessionId",
-  "threadId",
-  "nativeSessionId",
+  ...PROVIDER_SESSION_METADATA_KEYS,
   "runtimeSessionId",
   "runtimeInstanceId",
   "tmuxSession",
@@ -28,25 +37,37 @@ export const ENDPOINT_SESSION_ALIAS_METADATA_KEYS = [
 ] as const;
 
 /**
- * Keys that prove an endpoint is the addressed session. The alias list above
- * also contains transport coincidences (tmux, pairing, runtime). Those do not
- * make two records the same session.
+ * Metadata that proves which session an endpoint is, once it has been found.
+ * What the harness itself reported counts here. A shared transport name does
+ * not: two records can share a tmux session without being the same session.
  */
-export function endpointStronglyMatchesSession(endpoint: AgentEndpoint, sessionId: string, harness?: AgentHarness): boolean {
-  if (harness && endpoint.harness !== harness) return false;
-  const wanted = sessionId.trim();
-  if (!wanted) return false;
-  const metadata = endpoint.metadata;
+export const ENDPOINT_SESSION_IDENTITY_METADATA_KEYS = [
+  "sessionId",
+  ...PROVIDER_SESSION_METADATA_KEYS,
+  "observedSessionId",
+] as const;
+
+/** Every id that proves which session this endpoint is. */
+export function endpointSessionIdentityValues(endpoint: AgentEndpoint): string[] {
   const values = [
     endpoint.sessionId,
     endpoint.agentId,
-    metadata?.sessionId,
-    metadata?.nativeSessionId,
-    metadata?.externalSessionId,
-    metadata?.threadId,
-    metadata?.observedSessionId,
+    ...ENDPOINT_SESSION_IDENTITY_METADATA_KEYS.map((key) => metadataStringValue(endpoint.metadata, key)),
   ];
-  return values.some((value) => typeof value === "string" && value.trim() === wanted);
+  return [...new Set(values.map((value) => value?.trim()).filter((value): value is string => Boolean(value)))];
+}
+
+/** Whether this endpoint is the addressed session, not only reachable through one of its aliases. */
+export function endpointStronglyMatchesSession(endpoint: AgentEndpoint, sessionId: string, harness?: AgentHarness): boolean {
+  if (harness && endpoint.harness !== harness) return false;
+  return endpointSessionIdentityValues(endpoint).includes(sessionId.trim());
+}
+
+/** The harness's own id for the session: the bound id first, then the one it was observed running. */
+export function harnessSessionIdFromMetadata(metadata: Record<string, unknown> | undefined): string | null {
+  return metadataStringValue(metadata, "externalSessionId")
+    ?? metadataStringValue(metadata, "observedSessionId")
+    ?? metadataStringValue(metadata, "nativeSessionId");
 }
 
 function metadataStringValue(metadata: Record<string, unknown> | undefined, key: string): string | null {
@@ -376,6 +397,13 @@ export function endpointMatchesTargetSession(endpoint: AgentEndpoint, sessionId:
   return endpointSessionAliasValues(endpoint).includes(normalizedSessionId);
 }
 
+/**
+ * Which of an agent's local endpoints takes a turn. Lower runs first.
+ *
+ * A tmux pane is a running session the operator can watch, so it wins. A
+ * headless Claude stream-json worker goes last: it would open a second copy of
+ * the conversation beside that pane. Every other transport sits between.
+ */
 export function localEndpointPreferenceRank(endpoint: AgentEndpoint): number {
   if (endpoint.transport === "tmux") {
     return 0;
@@ -386,6 +414,7 @@ export function localEndpointPreferenceRank(endpoint: AgentEndpoint): number {
   return 10;
 }
 
+/** Transport preference first, then the endpoint with the most recent turn. */
 export function compareLocalEndpointPreference(left: AgentEndpoint, right: AgentEndpoint): number {
   const rankDelta = localEndpointPreferenceRank(left) - localEndpointPreferenceRank(right);
   if (rankDelta !== 0) {
