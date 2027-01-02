@@ -18,7 +18,7 @@ import { registryRetentionPlan } from "./broker-registry-retention.js";
 import { actorLogPage, registrySeedPages, retiredActorPage } from "./spine/schema.js";
 import { assertAction, assertPlan } from "./sql-gate.js";
 import { resolveBrokerRouteTarget } from "./scout-dispatcher.js";
-import { endpointsForSession } from "./broker-endpoint-selection.js";
+import { endpointsForAgent, endpointsForSession } from "./broker-endpoint-selection.js";
 import { findDirectConversation } from "./broker-conversation-helpers.js";
 import { buildMeshMessageBundle } from "./mesh-forwarding.js";
 import { createBrokerCoreService, readLocalAgentRecords } from "./broker-core-service.js";
@@ -167,6 +167,8 @@ test("residency never pins a record that left the active field, or one only a to
   add("aged", {}, {}, { updatedAt: old });
   for (const [id, metadata] of Object.entries(offField)) {
     add(id, { lastSeenAt: now, ...metadata });
+    // An archived/off-field agent whose endpoint still looks live must not be re-pinned through that endpoint.
+    add("agent-only-" + id, { lastSeenAt: now }, { lastSeenAt: now, ...metadata });
     // Work in flight keeps the agent resident, but not a registration it has left behind.
     add("busy-" + id, { lastSeenAt: now, ...metadata }, {});
     full.flights["f-" + id] = { id: "f-" + id, invocationId: "i-" + id, requesterId: "operator",
@@ -315,5 +317,14 @@ describe("services over 600 cold sessions", () => {
     expect(moved.target).toMatchObject({ kind: "session", endpointId: "ep9", agentId: "s9" });
     // One for the lookup and one for the stored target snapshot.
     expect(reads.filter(read => read.startsWith("endpoints:"))).toEqual(["endpoints:1", "endpoints:1"]);
+  });
+
+  test("unversioned cold snapshots batch session and agent endpoint lookups instead of 1-row proxy faults", () => {
+    const { snapshot, reads } = coldView(full);
+    expect(endpointsForSession(snapshot, "scout-9").map(ep => ep.id)).toEqual(["ep9"]);
+    expect(reads).toEqual(["endpoints:256", "endpoints:256", "endpoints:88"]);
+    reads.length = 0;
+    expect(endpointsForAgent(snapshot, "s9").map(ep => ep.id)).toEqual(["ep9"]);
+    expect(reads).toEqual(["endpoints:1"]);
   });
 });

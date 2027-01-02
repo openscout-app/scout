@@ -233,8 +233,10 @@ export function pinRegistry(
       continue;
     }
     if (e.metadata?.managedByScout === true || !["offline", "stopped", "failed", "superseded", "unreachable"].includes(e.state)) {
+      const ownerAgent = agents[e.agentId];
+      if (ownerAgent && !isAgentOnActiveField(ownerAgent)) continue;
       const endpointAt = directoryRecordActivityAt(e, ENDPOINT_ACTIVITY_KEYS);
-      const agentAt = directoryRecordActivityAt(agents[e.agentId], AGENT_ACTIVITY_KEYS);
+      const agentAt = directoryRecordActivityAt(ownerAgent, AGENT_ACTIVITY_KEYS);
       const activityAt = endpointAt || agentAt;
       if (isAgedPastRecencyWindow(activityAt, recency.hotWindowMs, now)) continue;
       pinnedEndpoints.add(e.id);

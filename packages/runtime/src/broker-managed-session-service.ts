@@ -153,6 +153,12 @@ export class BrokerManagedSessionService {
       endpoint.transport === "pairing_bridge"
       && endpoint.nodeId === this.options.nodeId
       && isManagedPairingSessionMetadata(endpoint.metadata))];
+    const directory = agentDirectory(agents);
+    const agentNames = new Map<string, string>();
+    for (const endpoint of managedEndpoints) {
+      const agent = directory[endpoint.agentId];
+      agentNames.set(endpoint.agentId, agent?.handle ?? agent?.displayName ?? endpoint.agentId);
+    }
 
     for (const endpoint of managedEndpoints) {
       const externalSessionId = pairingExternalSessionId(endpoint);
@@ -191,13 +197,12 @@ export class BrokerManagedSessionService {
         continue;
       }
 
-      const agent = agentDirectory(agents)[endpoint.agentId];
       const nextEndpoint = buildManagedPairingEndpointBinding({
         agentId: endpoint.agentId,
         nodeId: this.options.nodeId,
         session: sessionSnapshot.session,
         existingEndpoint: endpoint,
-        agentName: agent?.handle ?? agent?.displayName ?? endpoint.agentId,
+        agentName: agentNames.get(endpoint.agentId) ?? endpoint.agentId,
       });
       if (!sameSerializedRecord(endpoint, nextEndpoint)) {
         await this.options.persistEndpoint(nextEndpoint);

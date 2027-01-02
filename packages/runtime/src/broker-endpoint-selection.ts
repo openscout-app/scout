@@ -1,4 +1,4 @@
-import { agentDirectory, isAgentDormant, registryValues } from "./registry.js";
+import { agentDirectory, endpointCandidates, isAgentDormant, registryValues } from "./registry.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import type {
@@ -336,13 +336,13 @@ function routingEndpointIndex(snapshot: RuntimeRegistrySnapshot): RoutingEndpoin
 export function endpointsForAgent(snapshot: RuntimeRegistrySnapshot, agentId: string): readonly AgentEndpoint[] {
   const index = routingEndpointIndex(snapshot);
   return index ? [...registryValues(snapshot.endpoints, index.byAgentId.get(agentId) ?? [])]
-    : Object.values(snapshot.endpoints).filter(endpoint => endpoint.agentId === agentId);
+    : endpointCandidates(snapshot.endpoints, { agentId });
 }
 
 export function endpointsForSession(snapshot: RuntimeRegistrySnapshot, sessionId: string): readonly AgentEndpoint[] {
   const index = routingEndpointIndex(snapshot);
   return index ? [...registryValues(snapshot.endpoints, index.bySessionAlias.get(sessionId.trim()) ?? [])]
-    : Object.values(snapshot.endpoints).filter(endpoint => endpointMatchesTargetSession(endpoint, sessionId));
+    : [...registryValues(snapshot.endpoints)].filter(endpoint => endpointMatchesTargetSession(endpoint, sessionId));
 }
 
 export function endpointSessionAliasValues(endpoint: AgentEndpoint): string[] {
