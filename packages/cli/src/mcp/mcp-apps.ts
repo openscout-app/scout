@@ -1277,9 +1277,9 @@ export function registerScoutMcpApps(
     if (hasAnyTool("scua_status", "scua_drive_status", "scua_layer_snapshot", "scua_screenshot", "scua_wm_windows")) {
       registerAppResource("scout-viewport-app", SCOUT_VIEWPORT_APP_URI, "viewport.html", "Scout Computer Viewport", "Inline Scout Computer capture viewer, click-to-target crosshair, drive lease HUD, and window stage map.");
     }
-    if (hasAnyTool("decision_read")) {
-      registerAppResource("scout-decision-app", SCOUT_DECISION_APP_URI, "decision.html", "Scout Operator Decisions", "Inline operator decision cards and permission triage queue.");
-    }
+  }
+  if (hasAnyTool("decision_read")) {
+    registerAppResource("scout-decision-app", SCOUT_DECISION_APP_URI, "decision.html", "Scout Operator Decisions", "Inline operator decision cards and permission triage queue.");
   }
   if (hasAnyTool("board_read")) {
     registerAppResource("scout-board-app", SCOUT_BOARD_APP_URI, "board.html", "Scout Board", "Inline Scout board: a work lifecycle as columns, with each card's owner, lease and active flight.");

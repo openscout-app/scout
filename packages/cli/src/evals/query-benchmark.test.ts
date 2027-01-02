@@ -15,9 +15,9 @@ describe("query benchmark harness and kill criterion", () => {
     expect(report.aggregates.correctCount).toBe(5);
     expect(report.aggregates.comparableJoinCount).toBe(3);
 
-    // Profile schema budget verification.
+    // Profile schema budget verification (coordination keeps core views while omitting scua_*).
     expect(report.profiles.coordination.visibleTools).toBeLessThan(report.profiles.default.visibleTools);
-    expect(report.profiles.coordinationSavingsPct).toBeGreaterThanOrEqual(25);
+    expect(report.profiles.coordinationSavingsPct).toBeGreaterThanOrEqual(20);
     expect(report.profiles.querySchemaDeltaBytes).toBeGreaterThan(0);
     expect(report.profiles.querySchemaDeltaBytes).toBeLessThanOrEqual(2048);
 

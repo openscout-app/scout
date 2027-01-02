@@ -6,7 +6,7 @@ import { deferred } from "../lazy.ts";
 
 const routeContext = deferred(() => import("../../lib/core/mesh/route-context.ts"));
 
-export function registerRouteContext(server: McpServer, deps?: RouteContextDeps, prompt = false) {
+export function registerRouteContext(server: McpServer, deps?: RouteContextDeps, prompt = true) {
   server.registerTool("route_context", {
     title: "Find a Scout Recipient",
     description: "One discovery call for a roughly remembered recipient: live mesh machines, agents, exact conversation addresses, work summaries, projects and local indexed topic matches. Separate recipient clues from the message body. Send unambiguous matches with ask; clarify competing matches with the user. Missing or truncated coverage is not uniqueness. This tool never sends, starts agents, indexes transcripts or restarts services.",
